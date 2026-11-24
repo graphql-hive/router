@@ -141,6 +141,9 @@ pub enum SubgraphExecutorError {
     )]
     #[strum(serialize = "SUBGRAPH_COST_ESTIMATED_TOO_EXPENSIVE")]
     CostEstimatedTooExpensive,
+    #[error("Apollo Connectors: {0}")]
+    #[strum(serialize = "CONNECTOR_EXECUTION_ERROR")]
+    ConnectorExecutionError(String),
 }
 
 impl SubgraphExecutorError {
@@ -223,7 +226,9 @@ impl SubgraphExecutorError {
             | Self::HttpCallbackFailure(CallbackFailure::Operation(_))
             | Self::HttpCallbackNoSingle
             | Self::HttpCallbackNotConfigured
-            | Self::CostEstimatedTooExpensive => None,
+            | Self::CostEstimatedTooExpensive
+            // a failed connector fetch belongs to the operation, not the websocket
+            | Self::ConnectorExecutionError(_) => None,
         }
     }
 
