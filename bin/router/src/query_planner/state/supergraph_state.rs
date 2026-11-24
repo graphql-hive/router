@@ -15,7 +15,7 @@ use crate::query_planner::{
         demand_control::{CostDirective, ListSizeDirective},
         directives::{
             AuthenticatedDirective, ContextDirective, FederationDirective, InaccessibleDirective,
-            JoinEnumValueDirective, JoinFieldDirective, JoinGraphDirective,
+            JoinDirectiveDirective, JoinEnumValueDirective, JoinFieldDirective, JoinGraphDirective,
             JoinImplementsDirective, JoinTypeDirective, JoinUnionMemberDirective, PolicyDirective,
             RequiresScopesDirective,
         },
@@ -226,6 +226,8 @@ pub struct SupergraphState {
     /// Each subgraph's resolvable `@key`s, by entity type, parsed once. The graph's entity moves
     /// use them, and the executor's `SchemaMetadata` shares them.
     pub entity_keys: Arc<EntityKeys>,
+    /// `@join__directive` definitions applied to the schema (e.g. Apollo Connectors `@source`).
+    pub schema_join_directives: Vec<JoinDirectiveDirective>,
 }
 
 impl SupergraphState {
@@ -256,6 +258,7 @@ impl SupergraphState {
         let query_type = schema.query_type().name.to_string();
         let mutation_type = schema.mutation_type().map(|t| t.name.to_string());
         let subscription_type = schema.subscription_type().map(|t| t.name.to_string());
+        let schema_join_directives = Self::extract_schema_join_directives(schema);
 
         let mut instance = Self {
             definitions,
@@ -274,6 +277,7 @@ impl SupergraphState {
             mutation_type,
             subscription_type,
             entity_keys: Arc::default(),
+            schema_join_directives,
         };
 
         // Group the join types by subgraph in one pass. Scanning every definition for every
@@ -381,6 +385,18 @@ impl SupergraphState {
                 field.resolvable_in = indices.into_boxed_slice();
             }
         }
+    }
+
+    fn extract_schema_join_directives(schema: &SchemaDocument) -> Vec<JoinDirectiveDirective> {
+        let Some(schema_def) = schema.definitions.iter().find_map(|def| match def {
+            input::Definition::SchemaDefinition(sd) => Some(sd),
+            _ => None,
+        }) else {
+            return Vec::new();
+        };
+        let mut dirs = Self::extract_directives::<JoinDirectiveDirective>(&schema_def.directives);
+        dirs.sort();
+        dirs
     }
 
     pub fn resolve_graph_id(&self, graph_id: &str) -> Result<SubgraphName, SupergraphStateError> {
@@ -865,6 +881,9 @@ impl SupergraphState {
                         join_field: Self::extract_directives::<JoinFieldDirective>(
                             &field.directives,
                         ),
+                        join_directives: Self::extract_directives::<JoinDirectiveDirective>(
+                            &field.directives,
+                        ),
                         authenticated: linked_specs
                             .extract_authenticated_directives(&field.directives),
                         requires_scopes: linked_specs
@@ -914,6 +933,7 @@ impl SupergraphState {
                         join_field: Self::extract_directives::<JoinFieldDirective>(
                             &field.directives,
                         ),
+                        join_directives: Vec::new(),
                         authenticated: Default::default(),
                         requires_scopes: Default::default(),
                         policy: Default::default(),
@@ -950,6 +970,9 @@ impl SupergraphState {
             join_implements: Self::extract_directives::<JoinImplementsDirective>(
                 &interface_type.directives,
             ),
+            type_join_directives: Self::extract_directives::<JoinDirectiveDirective>(
+                &interface_type.directives,
+            ),
             authenticated: linked_specs
                 .extract_authenticated_directives(&interface_type.directives),
             requires_scopes: linked_specs
@@ -973,6 +996,9 @@ impl SupergraphState {
             fields,
             join_type: Self::extract_directives::<JoinTypeDirective>(&object_type.directives),
             join_implements: Self::extract_directives::<JoinImplementsDirective>(
+                &object_type.directives,
+            ),
+            type_join_directives: Self::extract_directives::<JoinDirectiveDirective>(
                 &object_type.directives,
             ),
             root_type,
@@ -1122,6 +1148,8 @@ pub struct SupergraphObjectType {
     pub fields: HashMap<String, SupergraphField>,
     pub join_type: Vec<JoinTypeDirective>,
     pub join_implements: Vec<JoinImplementsDirective>,
+    /// `@join__directive` on the object/interface (e.g. Apollo `@connect` on a type).
+    pub type_join_directives: Vec<JoinDirectiveDirective>,
     pub root_type: Option<OperationKind>,
     pub used_in_subgraphs: HashSet<String>,
     pub requires_scopes: Vec<RequiresScopesDirective>,
@@ -1187,6 +1215,7 @@ pub struct SupergraphInterfaceType {
     pub fields: HashMap<String, SupergraphField>,
     pub join_type: Vec<JoinTypeDirective>,
     pub join_implements: Vec<JoinImplementsDirective>,
+    pub type_join_directives: Vec<JoinDirectiveDirective>,
     pub used_in_subgraphs: HashSet<String>,
     pub requires_scopes: Vec<RequiresScopesDirective>,
     pub policy: Vec<PolicyDirective>,
@@ -1360,6 +1389,8 @@ pub struct SupergraphField {
     pub field_type: TypeNode,
     pub inaccessible: bool,
     pub join_field: Vec<JoinFieldDirective>,
+    /// `@join__directive` on this field (Apollo Connectors `@connect`, etc.).
+    pub join_directives: Vec<JoinDirectiveDirective>,
     pub requires_scopes: Vec<RequiresScopesDirective>,
     pub policy: Vec<PolicyDirective>,
     pub authenticated: Vec<AuthenticatedDirective>,
