@@ -27,7 +27,9 @@
 //! string, this enables abstract-type (interface / union) resolution from a single connector.
 
 use regex_automata::meta::Regex;
-use sonic_rs::{json, Array as SonicArray, JsonContainerTrait, JsonValueTrait, Object as SonicObject, Value};
+use sonic_rs::{
+    json, Array as SonicArray, JsonContainerTrait, JsonValueTrait, Object as SonicObject, Value,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Selection {
@@ -212,7 +214,11 @@ fn parse_ident(lx: &mut Lexer<'_>) -> Option<String> {
     while lx.pos < lx.src.len() && is_ident_cont(lx.src[lx.pos]) {
         lx.pos += 1;
     }
-    Some(std::str::from_utf8(&lx.src[start..lx.pos]).ok()?.to_string())
+    Some(
+        std::str::from_utf8(&lx.src[start..lx.pos])
+            .ok()?
+            .to_string(),
+    )
 }
 
 fn parse_string_lit(lx: &mut Lexer<'_>) -> Result<String, ParseError> {
@@ -314,9 +320,8 @@ fn parse_object_inner(lx: &mut Lexer<'_>) -> Result<Lit, ParseError> {
         let key = if matches!(lx.peek(), Some(b'\'') | Some(b'"')) {
             parse_string_lit(lx)?
         } else {
-            parse_ident(lx).ok_or_else(|| {
-                ParseError("expected identifier or string as object key".into())
-            })?
+            parse_ident(lx)
+                .ok_or_else(|| ParseError("expected identifier or string as object key".into()))?
         };
         lx.skip_ws();
         let v = if lx.peek() == Some(b':') {
@@ -606,9 +611,8 @@ fn parse_path(lx: &mut Lexer<'_>) -> Result<Path, ParseError> {
                     break;
                 }
             }
-            let name = parse_ident(lx).ok_or_else(|| {
-                ParseError("expected identifier after path separator '>'".into())
-            })?;
+            let name = parse_ident(lx)
+                .ok_or_else(|| ParseError("expected identifier after path separator '>'".into()))?;
             steps.push(Step::Field(name));
             continue;
         }
@@ -735,10 +739,12 @@ fn parse_named_field(lx: &mut Lexer<'_>) -> Result<Option<NamedField>, ParseErro
                 (Head::Key(k), None) => k.clone(),
                 (_, Some(Step::Field(name))) => name.clone(),
                 (Head::Key(k), Some(_)) => k.clone(),
-                _ => return Err(ParseError(format!(
-                    "selection path requires an alias (no obvious GraphQL field name): '{}'",
-                    lx.rest()
-                ))),
+                _ => {
+                    return Err(ParseError(format!(
+                        "selection path requires an alias (no obvious GraphQL field name): '{}'",
+                        lx.rest()
+                    )))
+                }
             };
             (alias, p)
         }
@@ -939,17 +945,12 @@ fn apply_method(current: &Value, name: &str, args: &[Lit], ctx: &EvalCtx) -> Opt
             }
         }
         "slice" => {
-            let start = resolved_args
-                .first()
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
+            let start = resolved_args.first().and_then(|v| v.as_i64()).unwrap_or(0);
             let end = resolved_args.get(1).and_then(|v| v.as_i64());
             if let Some(arr) = current.as_array() {
                 let len = arr.len() as i64;
                 let s = clamp_index(start, len) as usize;
-                let e = end
-                    .map(|e| clamp_index(e, len))
-                    .unwrap_or(len) as usize;
+                let e = end.map(|e| clamp_index(e, len)).unwrap_or(len) as usize;
                 let mut out = Vec::new();
                 for (i, el) in arr.iter().enumerate() {
                     if i >= s && i < e {
@@ -1065,7 +1066,9 @@ fn apply_method(current: &Value, name: &str, args: &[Lit], ctx: &EvalCtx) -> Opt
             Some(json!(s))
         }
         "hasKey" => {
-            let key = resolved_args.first().and_then(|v| v.as_str().map(str::to_string))?;
+            let key = resolved_args
+                .first()
+                .and_then(|v| v.as_str().map(str::to_string))?;
             Some(json!(current.get(&key).is_some()))
         }
         "filter" => apply_filter(current, args, ctx),
@@ -1102,10 +1105,7 @@ fn apply_method(current: &Value, name: &str, args: &[Lit], ctx: &EvalCtx) -> Opt
         "replace" => {
             let s = current.as_str()?;
             let needle = resolved_args.first().and_then(|v| v.as_str())?;
-            let repl = resolved_args
-                .get(1)
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let repl = resolved_args.get(1).and_then(|v| v.as_str()).unwrap_or("");
             Some(json!(s.replace(needle, repl)))
         }
         "split" => {
@@ -1595,12 +1595,8 @@ mod tests {
     #[test]
     fn parse_basic_pairs_and_eval() {
         let sel = parse_selection("id name").unwrap();
-        let v = apply_selection_to(
-            &json!({"id": 1, "name": "x"}),
-            &sel,
-            &ctx(&json!({}), 200),
-        )
-        .unwrap();
+        let v = apply_selection_to(&json!({"id": 1, "name": "x"}), &sel, &ctx(&json!({}), 200))
+            .unwrap();
         assert_eq!(v, json!({"id": 1, "name": "x"}));
     }
 
@@ -1651,8 +1647,8 @@ mod tests {
 
     #[test]
     fn status_match_picks_branch() {
-        let sel = parse_selection("ok:$status->match([200,'OK'],[404,'NotFound'],[_,'Other'])")
-            .unwrap();
+        let sel =
+            parse_selection("ok:$status->match([200,'OK'],[404,'NotFound'],[_,'Other'])").unwrap();
         let v200 = apply_selection_to(&json!({}), &sel, &ctx(&json!({}), 200)).unwrap();
         assert_eq!(v200, json!({"ok": "OK"}));
         let v404 = apply_selection_to(&json!({}), &sel, &ctx(&json!({}), 404)).unwrap();
@@ -1664,19 +1660,11 @@ mod tests {
     #[test]
     fn coalesce_and_default_dashes() {
         let sel = parse_selection("v: $.a | $.b --- $('fallback')").unwrap();
-        let v = apply_selection_to(
-            &json!({"a": null, "b": null}),
-            &sel,
-            &ctx(&json!({}), 200),
-        )
-        .unwrap();
+        let v = apply_selection_to(&json!({"a": null, "b": null}), &sel, &ctx(&json!({}), 200))
+            .unwrap();
         assert_eq!(v, json!({"v": "fallback"}));
-        let v2 = apply_selection_to(
-            &json!({"a": null, "b": "ok"}),
-            &sel,
-            &ctx(&json!({}), 200),
-        )
-        .unwrap();
+        let v2 = apply_selection_to(&json!({"a": null, "b": "ok"}), &sel, &ctx(&json!({}), 200))
+            .unwrap();
         assert_eq!(v2, json!({"v": "ok"}));
     }
 
@@ -1913,12 +1901,8 @@ mod tests {
             author,
             json!({"__typename": "Author", "id": "a-1", "name": "Ada"})
         );
-        let err = apply_selection_to(
-            &json!({"resultType": "movie"}),
-            &sel,
-            &ctx(&json!({}), 200),
-        )
-        .unwrap();
+        let err = apply_selection_to(&json!({"resultType": "movie"}), &sel, &ctx(&json!({}), 200))
+            .unwrap();
         assert_eq!(
             err,
             json!({"__typename": "SearchError", "message": "bad search result type: movie"})
@@ -1927,10 +1911,8 @@ mod tests {
 
     #[test]
     fn object_shorthand_in_match_arm() {
-        let sel = parse_selection(
-            "... type->match(['book', { __typename: 'Book', author }])",
-        )
-        .unwrap();
+        let sel =
+            parse_selection("... type->match(['book', { __typename: 'Book', author }])").unwrap();
         let v = apply_selection_to(
             &json!({"type": "book", "author": "Lin"}),
             &sel,
