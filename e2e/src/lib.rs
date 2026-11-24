@@ -19,6 +19,8 @@ mod compression;
 #[cfg(test)]
 mod conditional_directives;
 #[cfg(test)]
+mod connectors;
+#[cfg(test)]
 mod context;
 #[cfg(test)]
 mod coprocessor;
