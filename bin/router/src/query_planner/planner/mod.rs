@@ -18,6 +18,7 @@ use crate::query_planner::{
         selection_item::SelectionItem,
         selection_set::{InlineFragmentSelection, SelectionSet},
     },
+    connector_plan::ConnectorPlanBook,
     consumer_schema::ConsumerSchema,
     graph::{edge::PlannerOverrideContext, error::GraphError, Graph},
     planner::{best::find_best_combination, fetch::fetch_graph::FetchGraph},
@@ -100,6 +101,8 @@ pub struct Planner {
     supergraph: Arc<SupergraphState>,
     pub consumer_schema: Arc<ConsumerSchema>,
     options: QueryPlannerOptions,
+    /// Precompiled connector metadata (Apollo `@connect` / `@join__directive`), if any.
+    pub connector_plan_book: Option<Arc<ConnectorPlanBook>>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -142,12 +145,14 @@ impl Planner {
             unsafe { std::mem::transmute::<Graph<'_>, Graph<'static>>(graph) };
 
         let consumer_schema = ConsumerSchema::new_from_supergraph(parsed_supergraph, options.defer);
+        let connector_plan_book = ConnectorPlanBook::from_supergraph(&supergraph);
 
         Ok(Planner {
             graph,
             consumer_schema: Arc::new(consumer_schema),
             supergraph,
             options,
+            connector_plan_book,
         })
     }
 
@@ -239,6 +244,7 @@ impl Planner {
             &self.supergraph,
             &self.options,
             cancellation_token,
+            self.connector_plan_book.as_deref(),
         )?;
 
         Ok(query_plan)
