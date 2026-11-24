@@ -9,6 +9,10 @@ use crate::query_planner::{
         selection_set::{FieldSelection, SelectionSet},
         value::Value,
     },
+    connector_plan::{
+        entity_connector_field_hint, root_connector_field_hint, ConnectorFetchKey,
+        ConnectorPlanBook, ConnectorTransportPlan,
+    },
     planner::{
         fetch::{
             fetch_step_data::{FetchStepData, FetchStepKind},
@@ -257,6 +261,14 @@ pub struct FetchNode<S: PlanState = Executable> {
     /// the same thing in one wave share it.
     #[serde(skip)]
     pub entity_reuse: Option<std::sync::Arc<EntityReuse>>,
+    /// Human-readable connector step (Apollo-style), e.g. `GET /reviews/{$args.id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_label: Option<String>,
+    /// The key of the connector in the supergraph's plan book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_lookup_key: Option<ConnectorFetchKey>,
+    #[serde(skip)]
+    pub connector_transport: Option<std::sync::Arc<ConnectorTransportPlan>>,
 }
 
 /// What a fetch with `@fromContext` arguments needs at execution time.
@@ -822,6 +834,7 @@ impl FetchNode<Planning> {
         supergraph: &SupergraphState,
         options: &QueryPlannerOptions,
         depends_on: FetchIdList,
+        connector_book: Option<&ConnectorPlanBook>,
     ) -> Result<Self, QueryPlanError> {
         let context = FetchContext::new(
             step.context_variable_definitions
@@ -900,6 +913,20 @@ impl FetchNode<Planning> {
                 )
             }
         };
+        let connector = connector_book.and_then(|book| {
+            let (subgraph, parent_type, field) = if step.is_entity_call() {
+                entity_connector_field_hint(step)?
+            } else {
+                let (parent_type, field) = root_connector_field_hint(step)?;
+                (step.service_name.0.clone(), parent_type, field)
+            };
+            let key = ConnectorFetchKey { subgraph, parent_type, field };
+            book.get(&key).map(|transport| (key, transport))
+        });
+        let (connector_label, connector_lookup_key, connector_transport) = match connector {
+            Some((key, transport)) => (Some(transport.apollo_plan_label(&key.subgraph)), Some(key), Some(transport)),
+            None => (None, None, None),
+        };
         Ok(FetchNode {
             id: step.id,
             service_name: step.service_name.0.clone(),
@@ -917,6 +944,9 @@ impl FetchNode<Planning> {
             depends_on,
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,
+            connector_label,
+            connector_lookup_key,
+            connector_transport,
         })
     }
 }
@@ -963,8 +993,9 @@ impl PlanNode<Planning> {
         supergraph: &SupergraphState,
         options: &QueryPlannerOptions,
         depends_on: FetchIdList,
+        connector_book: Option<&ConnectorPlanBook>,
     ) -> Result<Option<Self>, QueryPlanError> {
-        let mut fetch = FetchNode::from_fetch_step(step, supergraph, options, depends_on)?;
+        let mut fetch = FetchNode::from_fetch_step(step, supergraph, options, depends_on, connector_book)?;
 
         if !matches!(fetch.operation_kind, Some(OperationKind::Subscription)) {
             fetch.run_if = match step_runs_when(step) {
@@ -1068,7 +1099,8 @@ pretty_without_ids!(
 impl<S: PlanState> PlanFmt for FetchNode<S> {
     fn plan_fmt(&self, f: &mut FmtFormatter<'_>, depth: usize, ids: bool) -> FmtResult {
         let indent = get_indent(depth);
-        write!(f, "{indent}Fetch(service: \"{}\"", self.service_name)?;
+        let service = self.connector_label.as_deref().unwrap_or(&self.service_name);
+        write!(f, "{indent}Fetch(service: \"{service}\"")?;
         if ids {
             write!(f, ", id: {}", self.id)?;
         }

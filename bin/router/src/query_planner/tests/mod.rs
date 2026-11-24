@@ -1,5 +1,6 @@
 mod alias;
 mod arguments;
+mod connectors_supergraph;
 mod context;
 mod defer;
 mod defer_plans;

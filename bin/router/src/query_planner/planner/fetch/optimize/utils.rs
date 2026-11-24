@@ -484,6 +484,12 @@ impl FetchStepData {
             return false;
         }
 
+        if other.flags.contains(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT)
+            && matches!(self.kind, FetchStepKind::Root)
+        {
+            return false;
+        }
+
         // Is `this` FetchStep the only one `other` waits for?
         let is_only_parent = (fetch_graph.parents_of(other_index).count() == 1
             && fetch_graph
