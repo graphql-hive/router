@@ -267,6 +267,7 @@ impl SubgraphExecutorMap {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_http_endpoint_map(
         subgraph_endpoint_map: &HashMap<SubgraphName, String>,
         traffic_shaping: SupergraphTrafficShapingConfig,
