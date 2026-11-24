@@ -287,7 +287,7 @@ pub fn sonic_value_dot_step<'a>(
 ) -> Option<&'a sonic_rs::Value> {
     if let Ok(idx) = seg.parse::<usize>() {
         let arr = cur.as_array()?;
-        arr.iter().nth(idx)
+        arr.get(idx)
     } else {
         cur.get(seg)
     }
@@ -704,7 +704,7 @@ fn parse_connector_batch(
         return None;
     }
     Some(ConnectorBatchSettings {
-        max_size: ((max_size as u32).min(10_000)).max(1),
+        max_size: (max_size as u32).clamp(1, 10_000),
     })
 }
 
@@ -918,6 +918,7 @@ fn body_template_from_json_value(v: &serde_json::Value) -> Option<String> {
     Some(v.to_string())
 }
 
+#[allow(clippy::type_complexity)]
 fn compile_header_templates(
     http: &serde_json::Map<String, serde_json::Value>,
 ) -> (Vec<(String, ArgTemplate)>, Vec<(String, String)>) {
