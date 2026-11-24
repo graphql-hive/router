@@ -5,7 +5,7 @@ mod connectors_supergraph_tests {
         ConnectorPlanBook, ENTITY_CONNECTOR_FIELD,
     };
     use crate::query_planner::graph::edge::PlannerOverrideContext;
-    use crate::query_planner::planner::plan_nodes::{FetchNode, PlanNode};
+    use crate::query_planner::planner::plan_nodes::planning::{FetchNode, PlanNode};
     use crate::query_planner::state::supergraph_state::{SupergraphDefinition, SupergraphState};
     use crate::query_planner::utils::parsing::{parse_operation, parse_schema};
 
@@ -141,14 +141,6 @@ mod connectors_supergraph_tests {
                     collect_connector_labels(child, out);
                 }
             }
-            PlanNode::Condition(c) => {
-                if let Some(n) = &c.if_clause {
-                    collect_connector_labels(n, out);
-                }
-                if let Some(n) = &c.else_clause {
-                    collect_connector_labels(n, out);
-                }
-            }
             PlanNode::Subscription(s) => push_fetch_label(&s.primary, out),
             PlanNode::Defer(d) => {
                 if let Some(n) = d.primary.node.as_deref() {
@@ -186,7 +178,7 @@ mod connectors_supergraph_tests {
         )
         .expect("plan");
         let mut labels = Vec::new();
-        if let Some(node) = &plan.node {
+        if let Some(node) = plan.node() {
             collect_connector_labels(node, &mut labels);
         }
         assert!(
