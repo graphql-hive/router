@@ -1,0 +1,9 @@
+query {
+  products {
+    name
+    variants {
+      id
+      name
+    }
+  }
+}
