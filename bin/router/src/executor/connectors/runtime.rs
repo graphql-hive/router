@@ -98,7 +98,7 @@ pub async fn execute_connector_transport(
                             "connector: failed to serialize envelope: {e}"
                         ))
                     })?;
-                    return SubgraphResponse::deserialize_from_bytes(Bytes::from(bytes));
+                    return SubgraphResponse::deserialize_from_bytes(Bytes::from(bytes), None);
                 }
                 if reps.len() > 1 {
                     if reps.len() > batch_cfg.max_size as usize {
@@ -146,7 +146,7 @@ pub async fn execute_connector_transport(
                             "connector: failed to serialize envelope: {e}"
                         ))
                     })?;
-                    return SubgraphResponse::deserialize_from_bytes(Bytes::from(bytes));
+                    return SubgraphResponse::deserialize_from_bytes(Bytes::from(bytes), None);
                 }
             }
         }
@@ -173,7 +173,7 @@ pub async fn execute_connector_transport(
                     "connector: failed to serialize envelope: {e}"
                 ))
             })?;
-            SubgraphResponse::deserialize_from_bytes(Bytes::from(bytes))
+            SubgraphResponse::deserialize_from_bytes(Bytes::from(bytes), None)
         }
         ConnectorHttpOutcome::UpstreamError(resp) => Ok(resp),
     }
@@ -1073,7 +1073,7 @@ fn subgraph_response_upstream_connector_error(
             "connector: failed to serialize GraphQL error envelope: {e}"
         ))
     })?);
-    SubgraphResponse::deserialize_from_bytes(bytes)
+    SubgraphResponse::deserialize_from_bytes(bytes, None)
 }
 
 fn build_http_url(base: &str, path_rendered: &str) -> Result<String, SubgraphExecutorError> {

@@ -1811,6 +1811,8 @@ impl<'exec> Executor<'exec> {
             custom_scalar_paths: fetch_node.custom_scalar_paths.as_ref(),
             raw_variable_values: None,
             affected_path: Some(flatten_node.path.as_ref()),
+            connector_transport: fetch_node.connector_transport.as_ref(),
+            connector_lookup_key: fetch_node.connector_lookup_key.as_ref(),
         })
         .boxed()
     }
