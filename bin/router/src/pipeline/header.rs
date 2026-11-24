@@ -1,9 +1,15 @@
+use crate::executor::projection::defer::IncrementalFormat;
+use crate::pipeline::multipart_subscribe::{
+    APOLLO_MULTIPART_HTTP_CONTENT_TYPE, INCREMENTAL_DELIVERY_CONTENT_TYPE,
+    INCREMENTAL_DELIVERY_DEFER_CONTENT_TYPE, INCREMENTAL_DELIVERY_LEGACY_DEFER_CONTENT_TYPE,
+};
+use crate::pipeline::sse::SSE_HEADER;
 use crate::telemetry::logging::targets;
 use headers_accept::Accept;
 use http::{header::ACCEPT, Method};
 use mediatype::{
     names::{HTML, TEXT},
-    MediaType, Name, ReadParams, WriteParams,
+    MediaType, Name, ReadParams,
 };
 use ntex::web::HttpRequest;
 use std::str::FromStr;
@@ -82,7 +88,7 @@ impl SingleContentType {
 // IMPORTANT: make sure that the serialized string representations are valid because
 //            there is an unwrap in the StreamContentType::media_types() method.
 /// Streamable content types for GraphQL responses.
-#[derive(PartialEq, Default, Debug, IntoStaticStr, EnumString, AsRefStr, EnumIter)]
+#[derive(PartialEq, Debug, IntoStaticStr, EnumString, AsRefStr, EnumIter)]
 pub enum StreamContentType {
     // The order of the variants here matters for negotiation with `Accept: */*`.
     /// Incremental Delivery over HTTP (`multipart/mixed`)
@@ -90,9 +96,11 @@ pub enum StreamContentType {
     /// Default for subscriptions.
     ///
     /// Read more: https://github.com/graphql/graphql-over-http/blob/c144dbd89cbea6bde0045205e34e01002f9f9ba0/rfcs/IncrementalDelivery.md
-    #[default]
+    ///
+    /// Holds the `@defer` format the client named with `deferSpec` or `incrementalSpec`, `None`
+    /// when it named none.
     #[strum(serialize = "multipart/mixed")]
-    IncrementalDelivery,
+    IncrementalDelivery(Option<IncrementalFormat>),
     /// GraphQL over SSE (`text/event-stream`)
     ///
     /// Only "distinct connection mode" at the moment.
@@ -122,7 +130,7 @@ impl TryFrom<&MediaType<'_>> for StreamContentType {
             {
                 return Ok(StreamContentType::ApolloMultipartHTTP);
             } else {
-                return Ok(StreamContentType::IncrementalDelivery);
+                return Ok(StreamContentType::IncrementalDelivery(None));
             }
         } else if ty == "text" && subty == "event-stream" {
             return Ok(StreamContentType::SSE);
@@ -146,7 +154,43 @@ static STREAM_CONTENT_TYPE_MEDIA_TYPES: LazyLock<Vec<MediaType<'static>>> = Lazy
         .collect()
 });
 
+impl Default for StreamContentType {
+    fn default() -> Self {
+        StreamContentType::IncrementalDelivery(None)
+    }
+}
+
 impl StreamContentType {
+    /// The `@defer` format to answer in, `None` for a transport that can't carry `@defer`.
+    /// The current spec when the client named no version.
+    pub fn defer_format(&self) -> Option<IncrementalFormat> {
+        match self {
+            StreamContentType::IncrementalDelivery(format) => Some(format.unwrap_or_default()),
+            StreamContentType::SSE => Some(IncrementalFormat::Spec),
+            StreamContentType::ApolloMultipartHTTP => None,
+        }
+    }
+
+    /// The content type of a response with `@defer` parts. `deferred` is whether anything is
+    /// deferred: with nothing deferred the whole response is the only part, and a client that
+    /// named no `@defer` version gets plain `multipart/mixed`, like before `@defer`.
+    pub fn defer_content_type(&self, deferred: bool) -> &'static str {
+        match self {
+            StreamContentType::SSE => SSE_HEADER,
+            StreamContentType::IncrementalDelivery(Some(IncrementalFormat::Legacy)) => {
+                INCREMENTAL_DELIVERY_LEGACY_DEFER_CONTENT_TYPE
+            }
+            StreamContentType::IncrementalDelivery(Some(IncrementalFormat::Spec)) => {
+                INCREMENTAL_DELIVERY_DEFER_CONTENT_TYPE
+            }
+            StreamContentType::IncrementalDelivery(None) if deferred => {
+                INCREMENTAL_DELIVERY_DEFER_CONTENT_TYPE
+            }
+            StreamContentType::IncrementalDelivery(None) => INCREMENTAL_DELIVERY_CONTENT_TYPE,
+            StreamContentType::ApolloMultipartHTTP => APOLLO_MULTIPART_HTTP_CONTENT_TYPE,
+        }
+    }
+
     // no consts until https://github.com/picoHz/mediatype/pull/25 lands
     pub fn media_types() -> &'static Vec<MediaType<'static>> {
         &STREAM_CONTENT_TYPE_MEDIA_TYPES
@@ -264,31 +308,6 @@ impl RequestAccepts for HttpRequest {
 
             ClientPipelineError::InvalidHeaderValue(ACCEPT)
         })?;
-
-        // strip multipart/mixed boundaries before negotiation since the server chooses the response boundary
-        // as per the spec. furthermore, the incremental delivery and apollo multipart specs already have
-        // their boundaries defined in the spec and we use those boundaries when generating the response
-        let boundary = Name::new_unchecked("boundary");
-        let accept = if accept.media_types().any(|media_type| {
-            media_type.ty().as_str() == "multipart"
-                && media_type.subty().as_str() == "mixed"
-                && media_type.get_param(boundary).is_some()
-        }) {
-            accept
-                .media_types()
-                .map(|media_type| {
-                    let mut media_type = media_type.to_ref();
-                    if media_type.ty.as_str() == "multipart" && media_type.subty.as_str() == "mixed"
-                    {
-                        media_type.remove_params(boundary);
-                    }
-                    media_type
-                })
-                .collect::<Accept>()
-        } else {
-            accept
-        };
-
         if laboratory_enabled && self.method() == Method::GET {
             // if the client GETs we negotiate with the all supported media type, including HTML
             // to see if the client wants Laboratory. we negotiate with everything because browsers
@@ -302,22 +321,36 @@ impl RequestAccepts for HttpRequest {
             }
         }
 
-        let agreed_single: Option<SingleContentType> = accept
-            .negotiate(SingleContentType::media_types().iter())
-            .and_then(|t| t.try_into().ok()); // we dont care about the conversion error, it _should_ not happen
-
-        let agreed_stream = accept
-            .negotiate(StreamContentType::media_types().iter())
-            .and_then(|t| t.try_into().ok()); // we dont care about the conversion error, it _should_ not happen
+        // each type we can send gets the `q` of the most specific entry that matches it, see
+        // `quality`. The highest wins, the earlier entry on a tie, then our own order
+        let agreed_single = best([
+            (SingleContentType::JSON, quality(&accept, JSON)),
+            (
+                SingleContentType::GraphQLResponseJSON,
+                quality(&accept, GRAPHQL_RESPONSE_JSON),
+            ),
+        ]);
+        // `multipart/mixed` goes out in a `@defer` format the client takes, see
+        // `incremental_delivery`
+        let incremental = incremental_delivery(&accept);
+        let agreed_stream = best([
+            (
+                StreamContentType::IncrementalDelivery(incremental.and_then(|(format, _)| format)),
+                incremental.map(|(_, quality)| quality),
+            ),
+            (StreamContentType::SSE, quality(&accept, SSE)),
+            (
+                StreamContentType::ApolloMultipartHTTP,
+                quality(&accept, APOLLO_MULTIPART),
+            ),
+        ]);
 
         match (agreed_single, agreed_stream) {
             (Some(single), Some(stream)) => Ok(ResponseMode::Dual(single, stream)),
             (Some(single), None) => Ok(ResponseMode::SingleOnly(single)),
             (None, Some(stream)) => Ok(ResponseMode::StreamOnly(stream)),
-            // at this point we treat no content type as "user explicitly does not support any known types"
-            // this is because only empty accept header or */* is treated as "accept everything" and we check
-            // that above
-            (None, None) => Err(ClientPipelineError::UnsupportedContentType.into()),
+            // nothing the client takes, an empty header or `*/*` takes everything
+            (None, None) => Err(ClientPipelineError::NotAcceptable.into()),
         }
     }
 }
@@ -338,7 +371,7 @@ mod tests {
                 true,
                 ResponseMode::Dual(
                     SingleContentType::JSON,
-                    StreamContentType::IncrementalDelivery,
+                    StreamContentType::IncrementalDelivery(None),
                 ),
             ),
             (
@@ -347,7 +380,7 @@ mod tests {
                 true,
                 ResponseMode::Dual(
                     SingleContentType::JSON,
-                    StreamContentType::IncrementalDelivery,
+                    StreamContentType::IncrementalDelivery(None),
                 ),
             ),
             (
@@ -420,7 +453,7 @@ mod tests {
                 true,
                 ResponseMode::Dual(
                     SingleContentType::JSON,
-                    StreamContentType::IncrementalDelivery,
+                    StreamContentType::IncrementalDelivery(None),
                 ),
             ),
             (
@@ -432,7 +465,7 @@ mod tests {
                 false,
                 ResponseMode::Dual(
                     SingleContentType::JSON,
-                    StreamContentType::IncrementalDelivery,
+                    StreamContentType::IncrementalDelivery(None),
                 ),
             ),
             (
@@ -442,7 +475,7 @@ mod tests {
                 false,
                 ResponseMode::Dual(
                     SingleContentType::JSON,
-                    StreamContentType::IncrementalDelivery,
+                    StreamContentType::IncrementalDelivery(None),
                 ),
             ),
             (
@@ -483,12 +516,154 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(PipelineError::Client(
-                    ClientPipelineError::UnsupportedContentType
-                ))
+                Err(PipelineError::Client(ClientPipelineError::NotAcceptable))
             ),
-            "expected UnsupportedContentType, got {:?}",
+            "expected NotAcceptable, got {:?}",
             result
+        );
+    }
+
+    /// RFC 9110 §12.5.1: the most specific entry decides, `q=0` turns a type off, names are
+    /// case-insensitive, and when nothing is left it's 406.
+    #[test]
+    fn negotiation_follows_rfc_9110() {
+        use IncrementalFormat::{Legacy, Spec};
+        use SingleContentType::JSON;
+        use StreamContentType::{IncrementalDelivery as Multipart, SSE};
+        let negotiate = |accept: &str| {
+            TestRequest::default()
+                .header(ACCEPT, accept)
+                .to_http_request()
+                .negotiate(false)
+        };
+        let cases: [(&str, Option<ResponseMode>); 20] = [
+            // a version turned off leaves the other one
+            (
+                "multipart/mixed;deferSpec=20220824;q=0, multipart/mixed",
+                Some(ResponseMode::StreamOnly(Multipart(None))),
+            ),
+            // plain `multipart/mixed` takes the legacy format too
+            (
+                "multipart/mixed;incrementalSpec=v0.2;q=0, multipart/mixed",
+                Some(ResponseMode::StreamOnly(Multipart(Some(Legacy)))),
+            ),
+            (
+                "multipart/mixed;incrementalSpec=v0.2;q=0, multipart/mixed;deferSpec=20220824",
+                Some(ResponseMode::StreamOnly(Multipart(Some(Legacy)))),
+            ),
+            ("multipart/mixed;incrementalSpec=v0.2;q=0", None),
+            ("multipart/mixed;q=0", None),
+            // a more specific `q=0` wins over a wildcard
+            (
+                "multipart/mixed;q=0, */*",
+                Some(ResponseMode::Dual(JSON, SSE)),
+            ),
+            (
+                "multipart/mixed;q=0, application/json, */*;q=0.5",
+                Some(ResponseMode::Dual(JSON, SSE)),
+            ),
+            ("multipart/mixed;q=0, multipart/*", None),
+            (
+                "multipart/mixed;incrementalSpec=v0.2;q=0, */*",
+                Some(ResponseMode::Dual(JSON, Multipart(Some(Legacy)))),
+            ),
+            (
+                "multipart/mixed;deferSpec=20220824;q=0, multipart/mixed;incrementalSpec=v0.2;q=0, */*",
+                Some(ResponseMode::Dual(JSON, SSE)),
+            ),
+            // case-insensitive names
+            (
+                "Multipart/Mixed;DeferSpec=20220824",
+                Some(ResponseMode::StreamOnly(Multipart(Some(Legacy)))),
+            ),
+            // versions we don't speak, or both on one entry, are nothing we can send
+            ("multipart/mixed;deferSpec=20230101", None),
+            ("multipart/mixed;incrementalSpec=v0.3", None),
+            ("multipart/mixed;deferSpec=20220824;incrementalSpec=v0.2", None),
+            // the higher `q` wins, the earlier entry on a tie
+            (
+                "multipart/mixed;deferSpec=20220824;q=0.5, multipart/mixed;incrementalSpec=v0.2;q=0.9",
+                Some(ResponseMode::StreamOnly(Multipart(Some(Spec)))),
+            ),
+            (
+                "multipart/mixed;deferSpec=20220824, multipart/mixed;incrementalSpec=v0.2",
+                Some(ResponseMode::StreamOnly(Multipart(Some(Legacy)))),
+            ),
+            (
+                "multipart/mixed, text/event-stream",
+                Some(ResponseMode::StreamOnly(Multipart(None))),
+            ),
+            (
+                "text/event-stream, multipart/mixed",
+                Some(ResponseMode::StreamOnly(SSE)),
+            ),
+            // `charset` and `boundary` aren't compared
+            (
+                "application/json;charset=utf-8",
+                Some(ResponseMode::SingleOnly(JSON)),
+            ),
+            (
+                r#"multipart/mixed;boundary="abc";deferSpec=20220824"#,
+                Some(ResponseMode::StreamOnly(Multipart(Some(Legacy)))),
+            ),
+        ];
+        for (accept, expected) in cases {
+            match (negotiate(accept), expected) {
+                (Ok(mode), Some(expected)) => assert_eq!(mode, expected, "{accept}"),
+                (Err(PipelineError::Client(ClientPipelineError::NotAcceptable)), None) => {}
+                (result, expected) => panic!("{accept}: {result:?}, expected {expected:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn multipart_with_a_defer_version_we_dont_speak_is_left_out() {
+        let negotiate = |accept: &str| {
+            TestRequest::default()
+                .method(Method::POST)
+                .header(ACCEPT, accept)
+                .to_http_request()
+                .negotiate(false)
+        };
+        // the other types still negotiate
+        assert_eq!(
+            negotiate("multipart/mixed;incrementalSpec=v0.3, application/json").unwrap(),
+            ResponseMode::SingleOnly(SingleContentType::JSON)
+        );
+        assert_eq!(
+            negotiate("multipart/mixed;deferSpec=20230101, text/event-stream").unwrap(),
+            ResponseMode::StreamOnly(StreamContentType::SSE)
+        );
+        // a supported one next to it still counts, and its format comes along
+        assert_eq!(
+            negotiate("multipart/mixed;incrementalSpec=v0.3, multipart/mixed;deferSpec=20220824")
+                .unwrap(),
+            ResponseMode::StreamOnly(StreamContentType::IncrementalDelivery(Some(
+                IncrementalFormat::Legacy
+            )))
+        );
+        // `q=0` on a version turns off that format only, sorted first or not
+        assert_eq!(
+            negotiate("multipart/mixed;deferSpec=20220824;q=0, multipart/mixed").unwrap(),
+            ResponseMode::StreamOnly(StreamContentType::IncrementalDelivery(None))
+        );
+        assert_eq!(
+            negotiate(
+                "multipart/mixed;incrementalSpec=v0.2;q=0, multipart/mixed;deferSpec=20220824"
+            )
+            .unwrap(),
+            ResponseMode::StreamOnly(StreamContentType::IncrementalDelivery(Some(
+                IncrementalFormat::Legacy
+            )))
+        );
+        // nothing left is nothing acceptable
+        let result = negotiate("multipart/mixed;incrementalSpec=v0.3");
+        assert!(
+            matches!(
+                result,
+                Err(PipelineError::Client(ClientPipelineError::NotAcceptable))
+            ),
+            "expected NotAcceptable, got {result:?}"
         );
     }
 
@@ -503,5 +678,228 @@ mod tests {
             .negotiate(true)
             .expect("unable to parse accept header");
         assert_eq!(agreed, ResponseMode::Laboratory);
+    }
+}
+
+/// A response type we can send: its type, subtype and the parameters that set it apart.
+type Representation = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+const JSON: Representation = ("application", "json", &[]);
+const GRAPHQL_RESPONSE_JSON: Representation = ("application", "graphql-response+json", &[]);
+const SSE: Representation = ("text", "event-stream", &[]);
+const APOLLO_MULTIPART: Representation = ("multipart", "mixed", &[("subscriptionSpec", "1.0")]);
+const INCREMENTAL_SPEC: Representation = ("multipart", "mixed", &[("incrementalSpec", "v0.2")]);
+const INCREMENTAL_LEGACY: Representation = ("multipart", "mixed", &[("deferSpec", "20220824")]);
+
+/// How much the client wants a type, see [`quality`].
+#[derive(Debug, Clone, Copy)]
+struct Quality {
+    q: f32,
+    /// Where the entry that decided it is in the parsed `Accept`, ties go to the earlier one.
+    entry: usize,
+    /// That entry names one of the type's parameters, like a `@defer` version.
+    named: bool,
+}
+
+/// The `q` the client gives `representation`, RFC 9110 §12.5.1: the most specific entry that
+/// matches it decides, a more specific `q=0` turns it off whatever `*/*` says. An entry matches
+/// when its type and subtype do, `*` matching any, and each of its parameters is one the type has.
+/// Names are case-insensitive, `q`, `boundary` and `charset` aren't compared. `None` when no
+/// entry matches or the one that decides says `q=0`.
+fn quality(accept: &Accept, representation: Representation) -> Option<Quality> {
+    let mut best: Option<(Specificity, Quality)> = None;
+    for (entry, media_type) in accept.media_types().enumerate() {
+        let Some((specificity, quality)) =
+            entry_quality(&media_type.to_ref(), entry, representation)
+        else {
+            continue;
+        };
+        // the parsed entries are sorted, so the first of equal specificity is the client's first
+        if best.is_some_and(|(most, _)| specificity <= most) {
+            continue;
+        }
+        best = Some((specificity, quality));
+    }
+    best.map(|(_, quality)| quality)
+        .filter(|quality| quality.q > 0.0)
+}
+
+/// How specific an entry is: a concrete type, a concrete subtype, how many parameters it compares.
+type Specificity = (bool, bool, usize);
+
+/// What the `entry`th entry of `Accept` says about `representation`, `None` when it doesn't match.
+fn entry_quality(
+    media_type: &MediaType,
+    entry: usize,
+    (ty, subty, params): Representation,
+) -> Option<(Specificity, Quality)> {
+    let entry_ty = media_type.ty.as_str();
+    let entry_subty = media_type.subty.as_str();
+    if entry_ty != "*" && !entry_ty.eq_ignore_ascii_case(ty) {
+        return None;
+    }
+    if entry_subty != "*" && !same_subtype(entry_subty, media_type.suffix.as_ref(), subty) {
+        return None;
+    }
+    let mut q = 1.0;
+    let mut compared = 0;
+    for (name, value) in media_type.params.iter() {
+        let name = name.as_str();
+        let value = value.unquoted_str();
+        if name.eq_ignore_ascii_case("q") {
+            q = value.parse::<f32>().unwrap_or(1.0);
+            continue;
+        }
+        if name.eq_ignore_ascii_case("boundary") || name.eq_ignore_ascii_case("charset") {
+            continue;
+        }
+        let has_it = params.iter().any(|(own_name, own_value)| {
+            own_name.eq_ignore_ascii_case(name) && own_value.eq_ignore_ascii_case(&value)
+        });
+        if !has_it {
+            return None;
+        }
+        compared += 1;
+    }
+    let specificity = (entry_ty != "*", entry_subty != "*", compared);
+    let quality = Quality {
+        q,
+        entry,
+        named: compared > 0,
+    };
+    Some((specificity, quality))
+}
+
+/// Whether `subty` and `suffix`, how `graphql-response+json` is parsed, spell `full`, without
+/// building the string: it runs for every entry of every request.
+fn same_subtype(subty: &str, suffix: Option<&Name<'_>>, full: &str) -> bool {
+    match suffix {
+        None => subty.eq_ignore_ascii_case(full),
+        Some(suffix) => full.split_once('+').is_some_and(|(own_subty, own_suffix)| {
+            own_subty.eq_ignore_ascii_case(subty)
+                && own_suffix.eq_ignore_ascii_case(suffix.as_str())
+        }),
+    }
+}
+
+/// The candidate the client wants most, the earlier entry on a tie, then the earlier candidate.
+fn best<T>(candidates: impl IntoIterator<Item = (T, Option<Quality>)>) -> Option<T> {
+    let mut best: Option<(T, Quality)> = None;
+    for (candidate, quality) in candidates {
+        let Some(quality) = quality else { continue };
+        if best.as_ref().is_some_and(|(_, most)| !quality.beats(most)) {
+            continue;
+        }
+        best = Some((candidate, quality));
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+impl Quality {
+    /// Wanted more: a higher `q`, or the same from an earlier entry.
+    fn beats(&self, other: &Quality) -> bool {
+        self.q > other.q || (self.q == other.q && self.entry < other.entry)
+    }
+}
+
+/// The `@defer` format `multipart/mixed` goes out in, with how much the client wants it: the
+/// current one (`incrementalSpec=v0.2`) or the legacy one (`deferSpec=20220824`), whichever the
+/// client wants more, the current one on a tie of the same entry. A plain `multipart/mixed` takes
+/// both, a version with `q=0` turns off that one only. The format is named only when the client
+/// named it, or for the legacy one, which goes out labeled. `None` when the client takes neither.
+fn incremental_delivery(accept: &Accept) -> Option<(Option<IncrementalFormat>, Quality)> {
+    let current =
+        quality(accept, INCREMENTAL_SPEC).map(|q| (q.named.then_some(IncrementalFormat::Spec), q));
+    let legacy = quality(accept, INCREMENTAL_LEGACY).map(|q| (Some(IncrementalFormat::Legacy), q));
+    best(
+        [current, legacy]
+            .into_iter()
+            .flatten()
+            .map(|(format, q)| ((format, q), Some(q))),
+    )
+}
+
+#[cfg(test)]
+mod defer_accept_tests {
+    use super::{incremental_delivery as chosen_format, Accept, StreamContentType};
+    use crate::executor::projection::defer::IncrementalFormat::{Legacy, Spec};
+    use std::str::FromStr;
+
+    /// What `negotiate` agrees on for a client that takes `multipart/mixed`.
+    fn incremental_delivery(accept: &str) -> StreamContentType {
+        let accept = Accept::from_str(accept).expect("valid accept header");
+        StreamContentType::IncrementalDelivery(
+            chosen_format(&accept).and_then(|(format, _)| format),
+        )
+    }
+
+    #[test]
+    fn single_part_keeps_the_version() {
+        let cases = [
+            (
+                "multipart/mixed;deferSpec=20220824",
+                r#"multipart/mixed;boundary="-";deferSpec=20220824"#,
+            ),
+            (
+                "multipart/mixed;incrementalSpec=v0.2",
+                r#"multipart/mixed;boundary="-";incrementalSpec=v0.2"#,
+            ),
+            ("multipart/mixed", r#"multipart/mixed;boundary="-""#),
+            ("*/*", r#"multipart/mixed;boundary="-""#),
+            (
+                r#"multipart/mixed;subscriptionSpec="1.0""#,
+                r#"multipart/mixed;boundary="-""#,
+            ),
+        ];
+        for (accept, expected) in cases {
+            assert_eq!(
+                incremental_delivery(accept).defer_content_type(false),
+                expected,
+                "{accept}"
+            );
+        }
+    }
+
+    #[test]
+    fn picks_the_defer_format() {
+        let cases = [
+            ("multipart/mixed;deferSpec=20220824, application/json", Legacy),
+            (r#"application/json, multipart/mixed; deferSpec="20220824""#, Legacy),
+            ("multipart/mixed;incrementalSpec=v0.2", Spec),
+            // no version is the current spec
+            ("multipart/mixed", Spec),
+            ("*/*", Spec),
+            ("application/json;deferSpec=20220824", Spec),
+            // the highest `q` wins
+            (
+                "multipart/mixed;incrementalSpec=v0.2;q=1, multipart/mixed;deferSpec=20220824;q=0.5",
+                Spec,
+            ),
+            (
+                "multipart/mixed;incrementalSpec=v0.2;q=0.5, multipart/mixed;deferSpec=20220824",
+                Legacy,
+            ),
+            // `q=0` is "not this one"
+            ("multipart/mixed;deferSpec=20220824;q=0, multipart/mixed", Spec),
+            // the first one on a tie
+            (
+                "multipart/mixed;deferSpec=20220824, multipart/mixed;incrementalSpec=v0.2",
+                Legacy,
+            ),
+            // a version we don't speak doesn't count
+            ("multipart/mixed;incrementalSpec=v0.3, multipart/mixed;deferSpec=20220824;q=0.1", Legacy),
+            ("multipart/mixed;deferSpec=20230101;q=1, multipart/mixed;deferSpec=20220824;q=0.1", Legacy),
+        ];
+        for (accept, expected) in cases {
+            assert_eq!(
+                incremental_delivery(accept).defer_format(),
+                Some(expected),
+                "{accept}"
+            );
+        }
     }
 }

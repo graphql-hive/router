@@ -1,4 +1,5 @@
 use crate::query_planner::ast::arguments::ArgumentsMap;
+use crate::query_planner::ast::defer::DeferId;
 use crate::query_planner::ast::merge_path::{Condition, FieldPathSegment, MergePath, Segment};
 use crate::query_planner::ast::operation::{OperationDefinition, VariableDefinition};
 use crate::query_planner::ast::selection_item::SelectionItem;
@@ -79,6 +80,7 @@ pub(crate) struct PlannedRequires {
     arguments: Option<ArgumentsMap>,
     conditions: Vec<Condition>,
     current_condition: Option<Condition>,
+    defer: Option<DeferId>,
 }
 
 #[derive(Debug, Clone)]
@@ -323,6 +325,11 @@ impl FetchGraph {
                     continue;
                 }
                 let other_step = &self.graph[other];
+                // a step can wait for its own deferred part or the primary one, never for
+                // another part: the primary part would wait for deferred work
+                if other_step.defer.is_some() && other_step.defer != step.defer {
+                    continue;
+                }
                 if !can_stand_in_for(other_step, step, &path[..len], same_subgraph) {
                     continue;
                 }
@@ -769,7 +776,7 @@ impl Display for FetchGraph {
     }
 }
 
-/// The `@include`/`@skip` conditions a query node sits under.
+/// The `@include`/`@skip` conditions a query node sits under, and the deferred part it's in.
 #[derive(Clone, Copy, Default)]
 struct Conditions<'a> {
     /// All of them, top first. A step created here copies them into `gated_by`.
@@ -778,6 +785,9 @@ struct Conditions<'a> {
     /// `from_root`, but `None` right after entering a subgraph: the field we entered through
     /// already has it.
     current: Option<&'a Condition>,
+    /// The deferred part the node is fetched for, `None` for the primary part. Steps of
+    /// different parts never merge.
+    defer: Option<DeferId>,
 }
 
 impl Conditions<'_> {
@@ -841,6 +851,7 @@ fn create_fetch_step_for_entity_call(
         flags,
         condition: condition.cloned(),
         gated_by: conditions.from_root.to_vec(),
+        defer: conditions.defer,
         ..FetchStepData::new(
             id,
             subgraph_name.clone(),
@@ -854,6 +865,50 @@ fn create_fetch_step_for_entity_call(
     fetch_graph.entity_owners.insert(step_index, owner_index);
 
     step_index
+}
+
+/// A root fetch of its own for the fields of a deferred part at the root of a query, when
+/// `parent`, the subgraph's root fetch they'd join, is for another part. The root type has no key
+/// to go back into the subgraph through, a root fetch is how. `None` anywhere else.
+fn deferred_root_fetch(
+    fetch_graph: &mut FetchGraph,
+    parent: NodeIndex,
+    fetch_path: &MergePath,
+    conditions: Conditions<'_>,
+) -> Result<Option<NodeIndex>, FetchGraphError> {
+    let step = fetch_graph.get_step_data(parent)?;
+    if conditions.defer.is_none()
+        || step.defer == conditions.defer
+        || step.kind != FetchStepKind::Root
+        || step.operation_kind != OperationKind::Query
+        || !fetch_path.is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(grandparent) = fetch_graph
+        .parents_of(parent)
+        .next()
+        .map(|edge| edge.source())
+    else {
+        return Ok(None);
+    };
+    let service_name = step.service_name.clone();
+    let Some(type_name) = step.output.try_as_single().map(str::to_string) else {
+        return Ok(None);
+    };
+    let mutation_field_position = step.mutation_field_position;
+    // a root fetch can also sit deeper, where a field returns `Query`
+    let response_path = step.response_path.clone();
+    Ok(Some(create_fetch_step_for_root_move(
+        fetch_graph,
+        grandparent,
+        &service_name,
+        &type_name,
+        OperationKind::Query,
+        mutation_field_position,
+        &response_path,
+        conditions,
+    )))
 }
 
 // TODO: simplfy args
@@ -873,6 +928,7 @@ fn create_fetch_step_for_root_move(
     let idx = fetch_graph.add_step(FetchStepData {
         condition: condition.cloned(),
         gated_by: conditions.from_root.to_vec(),
+        defer: conditions.defer,
         mutation_field_position,
         ..FetchStepData::new(
             id,
@@ -998,6 +1054,7 @@ fn ensure_fetch_step_for_subgraph(
                     response_path,
                     condition,
                     conditions.from_root,
+                    conditions.defer,
                 )
                     // the requested key fields have to be part of the input
                     && step.input.contains(key.type_name, &key.selection_set)
@@ -1075,6 +1132,7 @@ fn ensure_fetch_step_for_requirement(
                         response_path,
                         condition,
                         conditions.from_root,
+                        conditions.defer,
                     ) && step.context_rewrites.is_none()
                         && step
                             .input
@@ -1298,6 +1356,7 @@ impl<'a> Builder<'a> {
                             selections: requirement.selection_set.clone(),
                             skip_if: None,
                             include_if: None,
+                            defer: None,
                         })
                     })
                     .collect(),
@@ -1739,6 +1798,31 @@ impl<'a> Builder<'a> {
         created_from_requires: bool,
     ) -> Result<Vec<NodeIndex>, FetchGraphError> {
         let condition = conditions.current;
+        // a deferred fragment at the root of a query gets a root fetch of its own, so a slow root
+        // field in it can't hold up the primary part. A fragment that's only there for its
+        // `@defer`, on the same type with nothing to keep, goes on in the parent's fetch.
+        let deferred_parent = match deferred_root_fetch(
+            &mut self.fetch_graph,
+            parent_fetch_step_index,
+            fetch_path,
+            conditions,
+        )? {
+            Some(root_fetch) => Some(root_fetch),
+            None => (query_node.defer.is_some() && query_node.condition.is_none())
+                .then_some(parent_fetch_step_index),
+        };
+        if let Some(parent) = deferred_parent {
+            return self.process_children_for_fetch_steps(
+                query_node,
+                parent,
+                response_path,
+                fetch_path,
+                requiring_fetch_step_index,
+                conditions,
+                created_from_requires,
+            );
+        }
+
         let condition_on_step = condition.is_some_and(|c| {
             self.fetch_graph.is_condition_on_step(
                 parent_fetch_step_index,
@@ -1774,6 +1858,7 @@ impl<'a> Builder<'a> {
                             c.to_include_if()
                         }
                     }),
+                    defer: None,
                 })],
             },
         )?;
@@ -1868,6 +1953,7 @@ impl<'a> Builder<'a> {
                 include_if: segment_condition
                     .as_ref()
                     .and_then(Condition::to_include_if),
+                defer: None,
             }));
         }
         self.fetch_graph.add_output(
@@ -2215,6 +2301,7 @@ impl<'a> Builder<'a> {
                 arguments: query_node.selection_arguments().cloned(),
                 conditions: conditions.from_root.to_vec(),
                 current_condition: conditions.current.cloned(),
+                defer: conditions.defer,
             });
         if let Some(&step) = planned
             .as_ref()
@@ -2955,6 +3042,11 @@ impl<'a> Builder<'a> {
         created_from_requires: bool,
     ) -> Result<Vec<NodeIndex>, FetchGraphError> {
         let graph = self.graph;
+        // a node of a deferred part starts that part for everything below it
+        let conditions = Conditions {
+            defer: query_node.defer.or(conditions.defer),
+            ..conditions
+        };
         // a condition of its own goes on top of the ones around it
         let with_own;
         let conditions = match &query_node.condition {
@@ -2963,6 +3055,7 @@ impl<'a> Builder<'a> {
                 Conditions {
                     from_root: &with_own,
                     current: Some(own),
+                    defer: conditions.defer,
                 }
             }
             Some(own) => Conditions {
@@ -3312,6 +3405,7 @@ mod tests {
             ))),
             conditions: Vec::new(),
             current_condition: None,
+            defer: None,
         };
         let mut steps: HashMap<_, _, BuildHasherDefault<SameHash>> = HashMap::default();
         steps.insert(planned(1), 1);

@@ -126,7 +126,8 @@ export type PlanNode =
   | SequenceNode
   | ParallelNode
   | FlattenNode
-  | SubscriptionNode;
+  | SubscriptionNode
+  | DeferNode;
 
 /**
  * A fetch's number in its plan. Fetches name the fetches they wait for by it, in `dependsOn`.
@@ -148,6 +149,8 @@ export interface FetchNode {
   contextVariables?: string[];
   /** The fetch runs when any of these holds, always when missing. */
   runIf?: ConditionGroup[];
+  /** The deferred part the fetch is for, missing for the primary part. */
+  defer?: number;
   id: FetchId;
   /**
    * The fetches whose data this fetch reads, it can start once they're all done. Empty for a
@@ -189,6 +192,8 @@ export interface BatchFetchNode {
   operation: string;
   customScalarPaths?: CustomScalarPaths;
   entityBatch: EntityBatch;
+  /** The deferred part the batch is for, missing for the primary part. */
+  defer?: number;
   /** The first of the ids in `completes`. */
   id: FetchId;
   /** What the fetches merged into this batch waited for, without those fetches themselves. */
@@ -288,3 +293,26 @@ export interface FlattenNode {
   node: PlanNode;
 }
 
+export interface DeferNode {
+  kind: "Defer";
+  primary: DeferPrimary;
+  deferred: DeferredNode[];
+}
+
+export interface DeferPrimary {
+  subselection: string | null;
+  node: PlanNode | null;
+}
+
+export interface DeferredNode {
+  depends: DeferDependency[];
+  label?: string;
+  queryPath: string[];
+  subselection?: string;
+  node?: PlanNode;
+}
+
+export interface DeferDependency {
+  id: string;
+  deferLabel?: string;
+}

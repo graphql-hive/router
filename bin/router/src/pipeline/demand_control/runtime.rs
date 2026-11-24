@@ -399,6 +399,16 @@ impl DemandControlRuntime {
             PlanNode::Parallel(parallel) => {
                 FormulaPlanNode::Aggregate(parallel.nodes.iter().map(&mut child).collect())
             }
+            PlanNode::Defer(defer) => {
+                let primary = defer.primary.node.as_deref().map(&mut child);
+                let deferred = defer
+                    .deferred
+                    .iter()
+                    .filter_map(|node| node.node.as_deref())
+                    .map(&mut child)
+                    .collect::<Vec<_>>();
+                FormulaPlanNode::Aggregate(primary.into_iter().chain(deferred).collect())
+            }
         }
     }
 }

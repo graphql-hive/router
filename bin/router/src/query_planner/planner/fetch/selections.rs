@@ -90,6 +90,7 @@ impl FetchStepSelections {
                             include_if: None,
                             skip_if: None,
                             selections: selections.clone(),
+                            defer: None,
                         });
                     };
 
@@ -98,6 +99,7 @@ impl FetchStepSelections {
                         include_if: condition.to_include_if(),
                         skip_if: condition.to_skip_if(),
                         selections: selections_for_wrapper,
+                        defer: None,
                     })
                 })
                 .collect(),
@@ -429,6 +431,7 @@ impl FetchStepSelections {
                 selections,
                 skip_if,
                 include_if,
+                defer: None,
             }));
     }
 
@@ -519,7 +522,13 @@ impl FetchStepSelections {
             .or_else(|| self.try_as_single())
             .map(str::to_string);
         let several = other.is_fetching_multiple_types();
-        for (other_definition_name, selection_set) in other.selections {
+        // a type with nothing selected has nothing to move, `self` may not even have it, like a
+        // root fetch whose fields all went to a deferred part's own root fetch
+        for (other_definition_name, selection_set) in other
+            .selections
+            .into_iter()
+            .filter(|(_, selection_set)| !selection_set.is_empty())
+        {
             let path = path_of_type(several, fetch_path, &other_definition_name);
             let definition_name = into.as_deref().unwrap_or(&other_definition_name);
             let current = self

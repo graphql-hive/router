@@ -106,6 +106,7 @@ pub fn create_normalized_document<'a>(
             .expect("mutation root type should exist");
         operation.selection_set.items = mutation_fields::order_root_fields(items, root_type)?;
     }
+    ast::defer::number_defers(&mut operation);
 
     Ok(NormalizedDocument {
         operation,
@@ -2906,3 +2907,5 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod defer_tests;

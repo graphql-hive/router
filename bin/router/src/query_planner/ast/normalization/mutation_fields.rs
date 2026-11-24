@@ -73,6 +73,7 @@ fn split_root_fragment_per_field(item: SelectionItem, out: &mut Vec<SelectionIte
                 selections: SelectionSet { items: vec![piece] },
                 skip_if: fragment.skip_if.clone(),
                 include_if: fragment.include_if.clone(),
+                defer: fragment.defer.clone(),
             })
         }));
     }
@@ -347,6 +348,7 @@ fn wrap(
         selections: SelectionSet { items },
         skip_if: None,
         include_if: None,
+        defer: None,
     });
     for (variable, on) in conditions.iter().rev() {
         item = SelectionItem::InlineFragment(InlineFragmentSelection {
@@ -354,6 +356,7 @@ fn wrap(
             selections: SelectionSet { items: vec![item] },
             skip_if: (!on).then(|| variable.clone()),
             include_if: on.then(|| variable.clone()),
+            defer: None,
         });
     }
     item
@@ -507,6 +510,7 @@ mod tests {
             selections: SelectionSet { items },
             skip_if: condition.filter(|(_, on)| !on).map(|(v, _)| v.to_string()),
             include_if: condition.filter(|(_, on)| *on).map(|(v, _)| v.to_string()),
+            defer: None,
         })
     }
 
