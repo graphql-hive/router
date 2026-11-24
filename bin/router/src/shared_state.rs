@@ -10,6 +10,7 @@ use crate::executor::executors::inflight::{InFlightCleanupGuard, InFlightMap};
 use crate::executor::extensions::{compile::compile_extensions_plan, plan::ExtensionsPlan};
 use crate::executor::headers::sanitizer::is_never_join_header;
 use crate::executor::plugin_trait::RouterPluginBoxed;
+use crate::response_cache::ResponseCache;
 use crate::telemetry::logging::targets;
 use crate::telemetry::metrics::catalog::values::SubscriptionEndReason;
 use crate::telemetry::metrics::subscription_metrics::SubscriptionTransport;
@@ -483,6 +484,7 @@ pub struct RouterSharedState {
     pub active_subscriptions: ActiveSubscriptions,
     /// The storage manager for the router.
     pub storage_manager: Arc<StorageManager>,
+    pub response_cache: Option<Arc<ResponseCache>>,
     laboratory_html: OnceLock<Bytes>,
 }
 
@@ -497,6 +499,7 @@ impl RouterSharedState {
         plugins: Option<Arc<Vec<RouterPluginBoxed>>>,
         active_subscriptions: ActiveSubscriptions,
         storage_manager: Arc<StorageManager>,
+        response_cache: Option<Arc<ResponseCache>>,
     ) -> Result<Self, SharedStateError> {
         let parse_cache = build_cache(&router_config.cache.router.parsing);
         let coprocessor = router_config
@@ -543,6 +546,7 @@ impl RouterSharedState {
             long_lived_client_count: Arc::new(AtomicUsize::new(0)),
             active_subscriptions,
             storage_manager,
+            response_cache,
             laboratory_html: OnceLock::new(),
         })
     }

@@ -73,9 +73,10 @@ use crate::query_planner::{
     },
     planner::error::QueryPlanError,
     planner::plan_nodes::planning::{
-        custom_scalar_paths_for_entities_selection, entities_field, representations_variable,
-        BatchFetchNode, ConditionGroup, CustomScalarPaths, EntityBatch, EntityBatchAlias,
-        EntityReuse, FetchContext, FetchId, FetchIdList, FetchRewrite, FlattenNodePath, PlanNode,
+        custom_scalar_paths_for_entities_selection, draft_operation_digest, entities_field,
+        representations_variable, BatchFetchNode, ConditionGroup, CustomScalarPaths, EntityBatch,
+        EntityBatchAlias, EntityReuse, FetchContext, FetchId, FetchIdList, FetchRewrite,
+        FlattenNodePath, OperationDigest, PlanNode, UnbatchedFetch,
     },
     planner::QueryPlannerOptions,
     state::supergraph_state::{OperationKind, SupergraphState, TypeNode},
@@ -203,6 +204,29 @@ impl<'a> BatchFetchBuilder<'a> {
             context: representative.context.clone(),
             run_if: representative.run_if.clone(),
             entity_reuse,
+            // without it the alias isn't cached, which beats failing the plan
+            unbatched: representative
+                .unbatched
+                .as_ref()
+                .and_then(|unbatched| {
+                    unbatched
+                        .digest(supergraph, &representative.service_name)
+                        .inspect_err(|error| {
+                            tracing::warn!(
+                                target: crate::telemetry::logging::targets::CORE,
+                                subgraph = %representative.service_name,
+                                %error,
+                                "entity fetch can't be keyed for the response cache, it isn't cached"
+                            )
+                        })
+                        .ok()
+                })
+                .map(|operation_digest| {
+                    std::sync::Arc::new(UnbatchedFetch {
+                        operation_digest,
+                        variable_usages: representative.variable_usages.clone(),
+                    })
+                }),
         });
 
         Ok(())
@@ -330,6 +354,7 @@ impl<'a> BatchFetchBuilder<'a> {
             defer: first_candidate.defer,
             depends_on: FetchIdList::new(),
             completes: FetchIdList::new(),
+            response_cache: (),
         })
     }
 }
@@ -366,6 +391,33 @@ struct EntityFetch {
     shape_key: ShapeKey,
     non_representations_variable_definitions: Vec<VariableDefinition>,
     entity_reuse: Option<std::sync::Arc<EntityReuse>>,
+    /// What the fetch sends unbatched, for the response cache key of its alias. `None` when
+    /// the response cache is off.
+    unbatched: Option<UnbatchedOperation>,
+}
+
+/// An entity fetch's own operation. Entity fetches are still drafts while batching runs, see
+/// `finish_drafts`, so their text doesn't exist yet. Only the ones that end up as an alias
+/// get written out here.
+#[derive(Clone)]
+enum UnbatchedOperation {
+    Written(OperationDigest),
+    Draft(OperationDefinition),
+}
+
+impl UnbatchedOperation {
+    fn digest(
+        &self,
+        supergraph: &SupergraphState,
+        subgraph: &str,
+    ) -> Result<OperationDigest, QueryPlanError> {
+        match self {
+            Self::Written(digest) => Ok(*digest),
+            Self::Draft(operation) => {
+                draft_operation_digest(operation.clone(), supergraph, subgraph)
+            }
+        }
+    }
 }
 
 impl EntityFetch {
@@ -383,7 +435,11 @@ impl EntityFetch {
             && self.run_if == right.run_if
     }
 
-    fn from_node(index: usize, node: &PlanNode) -> Result<Option<Self>, QueryPlanError> {
+    fn from_node(
+        index: usize,
+        node: &PlanNode,
+        response_cache: bool,
+    ) -> Result<Option<Self>, QueryPlanError> {
         // We only batch Flatten(Fetch) as those represent the entity calls
         let PlanNode::Flatten(flatten_node) = node else {
             return Ok(None);
@@ -500,6 +556,15 @@ impl EntityFetch {
             shape_key,
             non_representations_variable_definitions,
             entity_reuse: fetch_node.entity_reuse.clone(),
+            unbatched: response_cache.then(|| {
+                if fetch_node.operation.is_draft() {
+                    UnbatchedOperation::Draft(fetch_node.operation.document.operation.clone())
+                } else {
+                    UnbatchedOperation::Written(OperationDigest::of(
+                        &fetch_node.operation.operation.document_str,
+                    ))
+                }
+            }),
         }))
     }
 }
@@ -526,7 +591,7 @@ pub(super) fn optimize_parallel_node(
 ) -> Result<Vec<PlanNode>, QueryPlanError> {
     // Find all `Flatten(Fetch)` candidates
     // and group by subgraph.
-    let candidates_by_subgraph = partition_by_subgraph(&nodes)?;
+    let candidates_by_subgraph = partition_by_subgraph(&nodes, options.response_cache)?;
 
     let mut batch_node_replacements: HashMap<usize, PlanNode> = HashMap::new();
     let mut removed_indices: HashSet<usize> = HashSet::new();
@@ -661,6 +726,7 @@ type SubgraphPart = (String, Option<DeferId>);
 /// times, so they don't share a request.
 fn partition_by_subgraph(
     nodes: &[PlanNode],
+    response_cache: bool,
 ) -> Result<HashMap<SubgraphPart, Vec<EntityFetch>>, QueryPlanError> {
     // the fetches that could be entity calls, by subgraph, before copying anything out of them:
     // one alone in its subgraph has nothing to batch with
@@ -682,7 +748,7 @@ fn partition_by_subgraph(
             continue;
         }
         for index in indexes {
-            if let Some(candidate) = EntityFetch::from_node(index, &nodes[index])? {
+            if let Some(candidate) = EntityFetch::from_node(index, &nodes[index], response_cache)? {
                 candidates_by_subgraph
                     .entry((candidate.service_name.clone(), candidate.defer))
                     .or_default()
@@ -1043,6 +1109,51 @@ mod tests {
           },
         },
         "#);
+    }
+
+    /// Aliases keep what they'd send unbatched only for the response cache.
+    #[test]
+    fn unbatched_fetches_are_kept_only_with_the_response_cache() {
+        let supergraph = test_supergraph_state();
+        let requires_query = "query { ... on Product { upc } }";
+        let entities_query = "
+          query($representations:[_Any!]!) {
+            _entities(representations: $representations) {
+              ... on Product { shippingEstimate }
+            }
+          }
+        ";
+        let unbatched = |response_cache: bool| {
+            let nodes = vec![
+                flatten_entity_fetch_node(
+                    1,
+                    "inventory",
+                    "products",
+                    requires_query,
+                    entities_query,
+                ),
+                flatten_entity_fetch_node(
+                    2,
+                    "inventory",
+                    "products",
+                    requires_query,
+                    entities_query,
+                ),
+            ];
+            let options = QueryPlannerOptions {
+                response_cache,
+                ..Default::default()
+            };
+            let PlanNode::BatchFetch(batch) =
+                optimize_root_node(PlanNode::parallel(nodes), &supergraph, &options)
+                    .expect("optimize should work")
+            else {
+                panic!("expected one BatchFetch");
+            };
+            batch.entity_batch.aliases[0].unbatched.is_some()
+        };
+        assert!(!unbatched(false));
+        assert!(unbatched(true));
     }
 
     /// Same variable name with incompatible types should block batching,
@@ -2900,6 +3011,7 @@ mod tests {
             depends_on: FetchIdList::new(),
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,
+            response_cache: (),
         };
 
         let path = FlattenNodePath::from(&MergePath::new(vec![
@@ -2985,6 +3097,7 @@ mod tests {
             depends_on: FetchIdList::new(),
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,
+            response_cache: (),
         }
     }
 

@@ -62,6 +62,10 @@ harness = false
 name = "coprocessor_benches"
 harness = false
 
+[[bench]]
+name = "response_cache_benches"
+harness = false
+
 
 [dependencies]
 hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.24" }
@@ -122,6 +126,7 @@ percent-encoding = "2.3.2"
 matchit = "0.9.2"
 
 moka = { workspace = true }
+fred = { version = "10.1.0", default-features = false, features = ["i-keys", "i-scripts", "i-sorted-sets", "enable-rustls"] }
 ulid = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v7", "fast-rng"] }
 tokio-util = { workspace = true }

@@ -20,6 +20,8 @@ pub struct ExecutionContext<'a> {
     pub response_headers_aggregator: ResponseHeaderAggregator,
     pub extensions_aggregator: ExtensionsAggregator<'a>,
     pub subgraph_response_cost_tracker: SubgraphResponseCostTracker<'a>,
+    /// Labels for the CDN cache tag header, when it's on.
+    pub cdn_labels: Option<crate::response_cache::cdn::CdnLabels<'a>>,
 }
 
 impl<'a> Default for ExecutionContext<'a> {
@@ -31,6 +33,7 @@ impl<'a> Default for ExecutionContext<'a> {
             response_headers_aggregator: Default::default(),
             extensions_aggregator: Default::default(),
             subgraph_response_cost_tracker: SubgraphResponseCostTracker::new(),
+            cdn_labels: None,
         }
     }
 }

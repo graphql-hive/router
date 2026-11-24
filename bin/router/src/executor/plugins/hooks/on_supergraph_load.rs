@@ -97,6 +97,7 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
                         Some((name.clone(), subgraph.max_aliases_per_request?))
                     })
                     .collect(),
+                response_cache: config.response_cache.enabled,
             },
             traffic_shaping: (&config.traffic_shaping).into(),
             override_subgraph_urls: config.override_subgraph_urls.clone(),
@@ -216,6 +217,16 @@ impl From<&Supergraph> for SupergraphSnapshot {
     }
 }
 
+#[cfg(test)]
+impl SupergraphOptions {
+    /// The defaults, with what the response cache reads from the supergraph.
+    pub fn with_response_cache() -> Self {
+        let mut options = Self::default();
+        options.query_planner.response_cache = true;
+        options
+    }
+}
+
 impl Supergraph {
     /// Same as [`Self::from_sdl`], but takes an already-parsed supergraph document.
     pub fn from_document(
@@ -224,8 +235,28 @@ impl Supergraph {
         options: SupergraphOptions,
     ) -> Result<Self, SupergraphBuildError> {
         let planner = Planner::new_from_supergraph(&document, options.query_planner.clone())?;
+        // only the response cache reads these, and the tag formats warn about broken ones
+        let response_cache = options.query_planner.response_cache;
         let metadata = Arc::new(SchemaMetadata {
             entity_keys: Arc::clone(&planner.supergraph().entity_keys),
+            subgraph_schema_hashes: if response_cache {
+                crate::response_cache::schema_hash::SubgraphSchemaHashes::from_supergraph(&document)
+            } else {
+                Default::default()
+            },
+            cache_tag_formats: if response_cache {
+                crate::response_cache::tags::CacheTagFormats::from_supergraph(
+                    &document,
+                    &planner.supergraph().entity_keys,
+                    planner
+                        .consumer_schema
+                        .document
+                        .query_type_name()
+                        .map_or("Query", |name| name.as_str()),
+                )
+            } else {
+                Default::default()
+            },
             ..planner.consumer_schema.schema_metadata()
         });
 

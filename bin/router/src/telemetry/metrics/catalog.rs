@@ -62,6 +62,147 @@ pub mod values {
         }
     }
 
+    /// The `result` of a response cache lookup.
+    #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
+    #[strum(serialize_all = "snake_case")]
+    pub enum ResponseCacheLookup {
+        Hit,
+        Miss,
+        /// The client sent `no-cache`.
+        Bypass,
+    }
+
+    impl ResponseCacheLookup {
+        pub fn as_str(self) -> &'static str {
+            self.into()
+        }
+    }
+
+    /// The `result` of a fetch through the response cache, over its lookups.
+    #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
+    #[strum(serialize_all = "snake_case")]
+    pub enum ResponseCacheFetch {
+        /// Every lookup hit, no subgraph request.
+        Hit,
+        /// Some entities hit, the rest went to the subgraph.
+        PartialHit,
+        Miss,
+        /// The client sent `no-cache`.
+        Bypass,
+    }
+
+    impl ResponseCacheFetch {
+        pub fn as_str(self) -> &'static str {
+            self.into()
+        }
+    }
+
+    /// The `result` of a response the response cache could store, per entry: stored, or why
+    /// it wasn't.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+    #[strum(serialize_all = "snake_case")]
+    pub enum ResponseCacheWrite {
+        Stored,
+        /// The store failed or timed out.
+        Failed,
+        /// Over `max_entry_size`.
+        TooLarge,
+        /// The request ran so long that an invalidation since it started may be forgotten.
+        TooOld,
+        /// A cache tag couldn't be built.
+        UnmatchedTags,
+        /// The client sent `no-store`.
+        Bypass,
+        /// No `max-age`, `s-maxage`, `fallback_ttl` or `@cacheControl` lifetime.
+        NoLifetime,
+        /// `no-store` or `no-cache` from the subgraph, or a header that doesn't parse.
+        NoStore,
+        /// The response sets a cookie.
+        SetCookie,
+        /// A non-2xx status.
+        ErrorStatus,
+        /// GraphQL errors that cover the entry.
+        Errors,
+        /// Its `Age` used up its lifetime, or can't be read.
+        Expired,
+        /// `Vary` names a header outside `key_headers`, or `*`.
+        Vary,
+        /// Private, but the request has no scope id.
+        PrivateWithoutScope,
+    }
+
+    impl ResponseCacheWrite {
+        pub fn as_str(self) -> &'static str {
+            self.into()
+        }
+    }
+
+    /// The `result` of a request to the invalidation endpoint.
+    #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
+    #[strum(serialize_all = "snake_case")]
+    pub enum ResponseCacheInvalidation {
+        /// The entries were removed. `202`.
+        Removed,
+        /// A bad, too large or too slow body, or a bad element: nothing removed. `400`, `413`
+        /// or `408`.
+        Invalid,
+        /// A missing or wrong key. `401`.
+        Unauthorized,
+        /// The store failed. `500`.
+        Failed,
+    }
+
+    impl ResponseCacheInvalidation {
+        pub fn as_str(self) -> &'static str {
+            self.into()
+        }
+    }
+
+    /// Why the CDN cache tag header made a response private.
+    #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
+    #[strum(serialize_all = "snake_case")]
+    pub enum ResponseCacheCdnPrivate {
+        /// A cache tag couldn't be built.
+        UnbuiltTag,
+        /// A label the CDN rejects, or past the header's size or tag count.
+        HeaderLimit,
+    }
+
+    impl ResponseCacheCdnPrivate {
+        pub fn as_str(self) -> &'static str {
+            self.into()
+        }
+    }
+
+    /// How a store operation went.
+    #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
+    #[strum(serialize_all = "snake_case")]
+    pub enum ResponseCacheStoreResult {
+        Ok,
+        /// Failed or timed out.
+        Error,
+    }
+
+    impl ResponseCacheStoreResult {
+        pub fn as_str(self) -> &'static str {
+            self.into()
+        }
+    }
+
+    /// A store operation.
+    #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
+    #[strum(serialize_all = "snake_case")]
+    pub enum ResponseCacheOperation {
+        Read,
+        Write,
+    }
+
+    impl ResponseCacheOperation {
+        pub fn as_str(self) -> &'static str {
+            self.into()
+        }
+    }
+
     /// Why a client subscription ended, recorded on the `ended_total` counter.
     ///
     /// Defaults to `ClientDisconnected` when a guard drops without an explicit
@@ -150,6 +291,9 @@ pub mod labels {
     pub const STATUS: &str = "status";
     pub const ERROR_TYPE: &str = "error.type";
     pub const SUBGRAPH_NAME: &str = "subgraph.name";
+    pub const RESPONSE_CACHE_FETCH_KIND: &str = "response_cache.fetch_kind";
+    pub const RESPONSE_CACHE_OPERATION: &str = "response_cache.operation";
+    pub const RESPONSE_CACHE_REASON: &str = "response_cache.reason";
     pub const SUPERGRAPH_NAME: &str = "supergraph.name";
     pub const SUBSCRIPTION_TRANSPORT: &str = "subscription.transport";
     pub const SUBSCRIPTION_END_REASON: &str = "subscription.end_reason";
@@ -226,6 +370,20 @@ pub mod names {
     pub const SUBGRAPH_REQUESTS_PENDING: &str = "hive.router.subgraph.requests.pending";
     pub const SUBGRAPH_REQUEST_SLOT_WAIT_DURATION: &str =
         "hive.router.subgraph.request.slot_wait.duration";
+    pub const RESPONSE_CACHE_LOOKUPS_TOTAL: &str = "hive.router.response_cache.lookups_total";
+    pub const RESPONSE_CACHE_FETCHES_TOTAL: &str = "hive.router.response_cache.fetches_total";
+    pub const RESPONSE_CACHE_WRITES_TOTAL: &str = "hive.router.response_cache.writes_total";
+    pub const RESPONSE_CACHE_STORE_DURATION: &str = "hive.router.response_cache.store.duration";
+    pub const RESPONSE_CACHE_CDN_PRIVATE_TOTAL: &str =
+        "hive.router.response_cache.cdn.private_responses_total";
+    pub const RESPONSE_CACHE_INVALIDATION_DURATION: &str =
+        "hive.router.response_cache.invalidation.duration";
+    pub const RESPONSE_CACHE_INVALIDATION_REMOVED_TOTAL: &str =
+        "hive.router.response_cache.invalidation.removed_entries_total";
+    pub const RESPONSE_CACHE_PAUSED: &str = "hive.router.response_cache.paused";
+    pub const RESPONSE_CACHE_MEMORY_SIZE: &str = "hive.router.response_cache.memory.size";
+    pub const RESPONSE_CACHE_MEMORY_EVICTIONS_TOTAL: &str =
+        "hive.router.response_cache.memory.evictions_total";
     pub const COPROCESSOR_REQUESTS_TOTAL: &str = "hive.router.coprocessor.requests_total";
     pub const COPROCESSOR_DURATION: &str = "hive.router.coprocessor.duration";
     pub const COPROCESSOR_ERRORS_TOTAL: &str = "hive.router.coprocessor.errors_total";
@@ -544,6 +702,48 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
             labels::RESULT,
         ],
     ),
+    (
+        names::RESPONSE_CACHE_LOOKUPS_TOTAL,
+        &[
+            labels::SUPERGRAPH_NAME,
+            labels::SUBGRAPH_NAME,
+            labels::RESPONSE_CACHE_FETCH_KIND,
+            labels::RESULT,
+        ],
+    ),
+    (
+        names::RESPONSE_CACHE_FETCHES_TOTAL,
+        &[
+            labels::SUPERGRAPH_NAME,
+            labels::SUBGRAPH_NAME,
+            labels::RESPONSE_CACHE_FETCH_KIND,
+            labels::RESULT,
+        ],
+    ),
+    (
+        names::RESPONSE_CACHE_WRITES_TOTAL,
+        &[
+            labels::SUPERGRAPH_NAME,
+            labels::SUBGRAPH_NAME,
+            labels::RESULT,
+        ],
+    ),
+    (
+        names::RESPONSE_CACHE_STORE_DURATION,
+        &[labels::RESPONSE_CACHE_OPERATION, labels::RESULT],
+    ),
+    (
+        names::RESPONSE_CACHE_CDN_PRIVATE_TOTAL,
+        &[labels::SUPERGRAPH_NAME, labels::RESPONSE_CACHE_REASON],
+    ),
+    (
+        names::RESPONSE_CACHE_INVALIDATION_DURATION,
+        &[labels::RESULT],
+    ),
+    (names::RESPONSE_CACHE_INVALIDATION_REMOVED_TOTAL, &[]),
+    (names::RESPONSE_CACHE_PAUSED, &[]),
+    (names::RESPONSE_CACHE_MEMORY_SIZE, &[]),
+    (names::RESPONSE_CACHE_MEMORY_EVICTIONS_TOTAL, &[]),
     (
         names::COPROCESSOR_REQUESTS_TOTAL,
         &[labels::COPROCESSOR_STAGE],

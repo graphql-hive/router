@@ -10,6 +10,7 @@ pub mod http_client_metrics;
 pub mod http_server_metrics;
 pub mod persisted_documents_metrics;
 pub mod request_dedupe_metrics;
+pub mod response_cache_metrics;
 pub mod setup;
 pub mod subscription_metrics;
 pub mod supergraph_metrics;
@@ -28,6 +29,7 @@ use crate::telemetry::metrics::http_client_metrics::HttpClientMetrics;
 use crate::telemetry::metrics::http_server_metrics::HttpServerMetrics;
 use crate::telemetry::metrics::persisted_documents_metrics::PersistedDocumentsMetrics;
 use crate::telemetry::metrics::request_dedupe_metrics::RequestDedupeMetrics;
+use crate::telemetry::metrics::response_cache_metrics::ResponseCacheMetrics;
 use crate::telemetry::metrics::subscription_metrics::SubscriptionMetrics;
 use crate::telemetry::metrics::supergraph_metrics::SupergraphMetrics;
 use crate::telemetry::metrics::websocket_pool_metrics::WebSocketPoolMetrics;
@@ -46,6 +48,7 @@ pub struct Metrics {
     pub websocket_pool: WebSocketPoolMetrics,
     pub request_dedupe: RequestDedupeMetrics,
     pub connection_limit: ConnectionLimitMetrics,
+    pub response_cache: ResponseCacheMetrics,
 }
 
 impl Metrics {
@@ -64,6 +67,7 @@ impl Metrics {
             websocket_pool: WebSocketPoolMetrics::new(meter),
             request_dedupe: RequestDedupeMetrics::new(meter),
             connection_limit: ConnectionLimitMetrics::new(meter),
+            response_cache: ResponseCacheMetrics::new(meter),
         }
     }
 }

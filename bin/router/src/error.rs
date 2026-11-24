@@ -37,4 +37,6 @@ pub enum RouterInitError {
     TlsCertificatesError(#[from] TlsCertificatesError),
     #[error(transparent)]
     StorageError(#[from] StorageError),
+    #[error(transparent)]
+    ResponseCacheError(#[from] crate::response_cache::ResponseCacheError),
 }

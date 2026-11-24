@@ -5,6 +5,7 @@ use super::graphql::{
     GraphQLValidateSpan, GraphQLVariableCoercionSpan,
 };
 use super::http_request::{HttpClientRequestSpan, HttpInflightRequestSpan, HttpServerRequestSpan};
+use super::response_cache::{ResponseCacheInvalidationSpan, ResponseCacheLookupSpan};
 use crate::config::telemetry::{ClientIpHeaderConfig, ClientIpHeaderTrustedProxiesConfig};
 use crate::telemetry::metrics::demand_control_metrics::DemandControlResultCode;
 use crate::telemetry::traces::spans::http_request::HttpServerSpanRequest;
@@ -972,5 +973,76 @@ fn test_graphql_subgraph_operation_span() {
         layer.assert_recorded_value(&span, attributes::GRAPHQL_OPERATION_NAME, "GetMe");
         layer.assert_recorded_value(&span, attributes::GRAPHQL_OPERATION_TYPE, "query");
         layer.assert_recorded_value(&span, attributes::GRAPHQL_DOCUMENT_HASH, "hash123");
+    });
+}
+
+#[test]
+fn test_response_cache_lookup_span() {
+    let layer = RecordingLayer::default();
+    let subscriber = Registry::default().with(layer.clone());
+
+    with_default(subscriber, || {
+        let span = ResponseCacheLookupSpan::new("products", "entity", 3);
+        assert_fields(
+            &span,
+            &[
+                attributes::HIVE_KIND,
+                attributes::OTEL_KIND,
+                attributes::HIVE_GRAPHQL_SUBGRAPH_NAME,
+                attributes::HIVE_RESPONSE_CACHE_FETCH_KIND,
+                attributes::HIVE_RESPONSE_CACHE_KEYS,
+                attributes::HIVE_RESPONSE_CACHE_HITS,
+                attributes::HIVE_RESPONSE_CACHE_RESULT,
+            ],
+        );
+        layer.assert_recorded_value(&span, attributes::HIVE_KIND, "response_cache.lookup");
+        layer.assert_recorded_value(&span, attributes::HIVE_GRAPHQL_SUBGRAPH_NAME, "products");
+        layer.assert_not_recorded(&span, attributes::HIVE_RESPONSE_CACHE_RESULT);
+
+        span.record_result(3, 2, false);
+        layer.assert_recorded_value(&span, attributes::HIVE_RESPONSE_CACHE_HITS, "2");
+        layer.assert_recorded_value(&span, attributes::HIVE_RESPONSE_CACHE_RESULT, "partial_hit");
+        span.record_result(3, 3, false);
+        layer.assert_recorded_value(&span, attributes::HIVE_RESPONSE_CACHE_RESULT, "hit");
+        span.record_result(3, 0, false);
+        layer.assert_recorded_value(&span, attributes::HIVE_RESPONSE_CACHE_RESULT, "miss");
+        span.record_result(3, 0, true);
+        layer.assert_recorded_value(&span, attributes::HIVE_RESPONSE_CACHE_RESULT, "bypass");
+    });
+}
+
+#[test]
+fn test_response_cache_invalidation_span() {
+    let layer = RecordingLayer::default();
+    let subscriber = Registry::default().with(layer.clone());
+
+    with_default(subscriber, || {
+        let span = ResponseCacheInvalidationSpan::new();
+        assert_fields(
+            &span,
+            &[
+                attributes::HIVE_KIND,
+                attributes::OTEL_KIND,
+                attributes::OTEL_STATUS_CODE,
+                attributes::HIVE_RESPONSE_CACHE_INVALIDATION_RESULT,
+                attributes::HIVE_RESPONSE_CACHE_INVALIDATION_REMOVED,
+            ],
+        );
+        span.record_removed(7);
+        span.record_result("removed");
+        layer.assert_recorded_value(
+            &span,
+            attributes::HIVE_RESPONSE_CACHE_INVALIDATION_REMOVED,
+            "7",
+        );
+        layer.assert_recorded_value(
+            &span,
+            attributes::HIVE_RESPONSE_CACHE_INVALIDATION_RESULT,
+            "removed",
+        );
+        layer.assert_not_recorded(&span, attributes::OTEL_STATUS_CODE);
+
+        span.record_result("failed");
+        layer.assert_recorded_value(&span, attributes::OTEL_STATUS_CODE, "Error");
     });
 }

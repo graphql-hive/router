@@ -14,6 +14,7 @@ mod jwt;
 pub mod pipeline;
 pub mod plugins;
 pub mod query_planner;
+pub mod response_cache;
 mod schema_state;
 mod shared_state;
 mod storage;
@@ -878,6 +879,20 @@ pub async fn configure_app_from_config(
             config: max_aliases_config.clone(),
         }));
     }
+    let response_cache = crate::response_cache::ResponseCache::from_config(
+        &router_config.response_cache,
+        telemetry_context_arc.metrics.response_cache.clone(),
+    )
+    .await?;
+    if let Some(response_cache) = &response_cache {
+        start_invalidation_endpoint(
+            router_config,
+            response_cache,
+            &schema_state_arc,
+            bg_tasks_manager,
+        )
+        .await?;
+    }
     let metrics_enabled = router_config.telemetry.metrics.is_enabled();
     let shared_state = Arc::new(RouterSharedState::new(
         router_config,
@@ -888,6 +903,7 @@ pub async fn configure_app_from_config(
         plugins_arc,
         active_subscriptions.clone(),
         storage_manager,
+        response_cache,
     )?);
 
     if metrics_enabled {
@@ -899,6 +915,59 @@ pub async fn configure_app_from_config(
     }
 
     Ok((shared_state, schema_state_arc))
+}
+
+/// Binds the response cache invalidation endpoint, when it's on, and runs it in the
+/// background.
+async fn start_invalidation_endpoint(
+    router_config: &'static HiveRouterConfig,
+    response_cache: &Arc<crate::response_cache::ResponseCache>,
+    schema_state: &Arc<SchemaState>,
+    bg_tasks_manager: &mut background_tasks::BackgroundTasksManager,
+) -> Result<(), RouterInitError> {
+    use crate::response_cache::{invalidation::InvalidationServer, ResponseCacheError};
+
+    let config = &router_config.response_cache.invalidation;
+    if !config.enabled {
+        return Ok(());
+    }
+    let shared_key = config
+        .shared_key
+        .as_ref()
+        .ok_or_else(|| ResponseCacheError::Invalidation("shared_key is required".into()))?;
+    let shared_key = crate::telemetry::utils::resolve_value_or_expression(
+        shared_key,
+        "response_cache shared_key",
+    )
+    .map_err(|e| ResponseCacheError::Invalidation(e.to_string()))?;
+    if !config.path.starts_with('/') {
+        return Err(ResponseCacheError::Invalidation(format!(
+            "path must start with '/', got '{}'",
+            config.path
+        ))
+        .into());
+    }
+    if shared_key.chars().count() < 32 {
+        return Err(ResponseCacheError::Invalidation(
+            "shared_key must be at least 32 characters".into(),
+        )
+        .into());
+    }
+    let schema_state = Arc::clone(schema_state);
+    let server = InvalidationServer::bind(
+        config.listen,
+        config.path.clone(),
+        shared_key,
+        Arc::clone(response_cache),
+        Arc::new(move || schema_state.loaded_metadata()),
+    )
+    .await
+    .map_err(|e| {
+        ResponseCacheError::Invalidation(format!("failed to bind {}: {e}", config.listen))
+    })?;
+    info!(target: targets::CORE, address = %config.listen, path = config.path, "response cache invalidation endpoint listening");
+    bg_tasks_manager.register_task(server);
+    Ok(())
 }
 
 /// The application state of the router's web servers.

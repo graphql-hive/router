@@ -65,6 +65,9 @@ pub struct QueryPlannerOptions {
     pub max_aliases_per_request: Option<usize>,
     /// Per-subgraph overrides of `max_aliases_per_request`, keyed by subgraph name.
     pub subgraph_max_aliases_per_request: HashMap<String, usize>,
+    /// The response cache is on. Only then does a batch keep what each alias would send on
+    /// its own, for the cache keys. Off, planning skips that work.
+    pub response_cache: bool,
 }
 
 impl Default for QueryPlannerOptions {
@@ -78,6 +81,7 @@ impl Default for QueryPlannerOptions {
             allow_expose: false,
             max_aliases_per_request: None,
             subgraph_max_aliases_per_request: HashMap::new(),
+            response_cache: false,
         }
     }
 }
