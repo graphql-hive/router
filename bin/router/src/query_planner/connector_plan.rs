@@ -661,7 +661,9 @@ fn parse_is_success_value(v: &serde_json::Value) -> ConnectorIsSuccess {
     }
 }
 
-fn parse_connector_is_success(args: &serde_json::Map<String, serde_json::Value>) -> ConnectorIsSuccess {
+fn parse_connector_is_success(
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> ConnectorIsSuccess {
     if let Some(v) = args.get("isSuccess") {
         return parse_is_success_value(v);
     }
@@ -813,12 +815,14 @@ fn register_connect_for_join_directive(
     let connect_error_extensions = parse_connector_errors_field(args, "extensions");
     // For `errors.extensions` Apollo merges source-then-connect *at runtime*; we keep both raw
     // expressions so the runtime can evaluate and merge them.
-    let connector_error_extensions =
-        match (source_error_extensions.as_ref(), connect_error_extensions.as_ref()) {
-            (Some(s), Some(c)) => Some(format!("{s}\n{c}")),
-            (Some(_), None) => source_error_extensions,
-            (None, _) => connect_error_extensions,
-        };
+    let connector_error_extensions = match (
+        source_error_extensions.as_ref(),
+        connect_error_extensions.as_ref(),
+    ) {
+        (Some(s), Some(c)) => Some(format!("{s}\n{c}")),
+        (Some(_), None) => source_error_extensions,
+        (None, _) => connect_error_extensions,
+    };
     let connector_batch = parse_connector_batch(args);
     let path = ArgTemplate::compile(&pick.1);
     let body = http
@@ -826,8 +830,8 @@ fn register_connect_for_join_directive(
         .and_then(body_template_from_json_value)
         .map(|s| ArgTemplate::compile(&s));
     let (headers, headers_propagate) = compile_header_templates(http);
-    let form_urlencoded = headers_imply_form_urlencoded(&source_headers)
-        || headers_imply_form_urlencoded(&headers);
+    let form_urlencoded =
+        headers_imply_form_urlencoded(&source_headers) || headers_imply_form_urlencoded(&headers);
     let raw_path = pick.1.clone();
     let register_entity_connector_key = raw_path.contains("{$this")
         || path.uses_batch_variable()
@@ -1021,10 +1025,16 @@ pub fn list_root_field_and_element_type_from_fetch_path(
     None
 }
 
-fn parent_type_of_list_field(supergraph: &SupergraphState, fetch_path: &MergePath, list_field: &str) -> String {
-    let Some(i) = fetch_path.inner.iter().position(|s| {
-        matches!(s, Segment::Field(n, _, _) if n.field_name() == list_field)
-    }) else {
+fn parent_type_of_list_field(
+    supergraph: &SupergraphState,
+    fetch_path: &MergePath,
+    list_field: &str,
+) -> String {
+    let Some(i) = fetch_path
+        .inner
+        .iter()
+        .position(|s| matches!(s, Segment::Field(n, _, _) if n.field_name() == list_field))
+    else {
         return supergraph.query_type.clone();
     };
     if i == 0 {
@@ -1052,16 +1062,15 @@ pub fn query_field_connector_list_field_coverage(
         _ => return None,
     };
     let field = obj.fields.get(list_field_name)?;
-    let jd = field
-        .join_directives
-        .iter()
-        .find(|d| d.name == "connect")?;
+    let jd = field.join_directives.iter().find(|d| d.name == "connect")?;
     let args = jd.args.as_ref()?;
     let sel = args.get("selection")?.as_str()?;
     Some(parse_connector_list_top_level_field_names(sel))
 }
 
-fn parse_connector_list_top_level_field_names(selection: &str) -> std::collections::HashSet<String> {
+fn parse_connector_list_top_level_field_names(
+    selection: &str,
+) -> std::collections::HashSet<String> {
     use std::collections::HashSet;
     let mut out = HashSet::new();
     let rest = selection.trim();
@@ -1078,11 +1087,7 @@ fn parse_connector_list_top_level_field_names(selection: &str) -> std::collectio
             continue;
         }
         let name = t.split(':').next().unwrap_or(t).trim();
-        if !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_')
-        {
+        if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             out.insert(name.to_string());
         }
     }
@@ -1142,10 +1147,7 @@ pub fn join_type_entity_key_selection<'a>(
         SupergraphDefinition::Object(o) => o,
         _ => return None,
     };
-    let jt = obj
-        .join_type
-        .iter()
-        .find(|j| j.graph_id == graph_id)?;
+    let jt = obj.join_type.iter().find(|j| j.graph_id == graph_id)?;
     let key_fieldset = jt.key.as_ref()?.trim();
     if key_fieldset.is_empty() {
         return None;
@@ -1201,10 +1203,7 @@ mod connector_template_tests {
         let t = ArgTemplate::compile("/products/{$this.id}/{$args.flag}");
         let args = json!({"flag": "ok"});
         let this = json!({"id": "42"});
-        assert_eq!(
-            t.render(&args, Some(&this)).unwrap(),
-            "/products/42/ok"
-        );
+        assert_eq!(t.render(&args, Some(&this)).unwrap(), "/products/42/ok");
     }
 
     #[test]
