@@ -842,7 +842,7 @@ fn step_index(arr: &SonicArray, idx: i64) -> Option<&Value> {
     if real < 0 || real >= len {
         return None;
     }
-    arr.iter().nth(real as usize)
+    arr.get(real as usize)
 }
 
 fn step_field(v: &Value, name: &str) -> Option<Value> {
@@ -854,7 +854,7 @@ fn step_field(v: &Value, name: &str) -> Option<Value> {
         }
         return Some(Value::from(out));
     }
-    v.get(name).map(|x| x.clone())
+    v.get(name).cloned()
 }
 
 fn apply_step(current: &Value, step: &Step, ctx: &EvalCtx) -> Option<Value> {
@@ -1158,12 +1158,8 @@ fn apply_avg(current: &Value) -> Option<Value> {
         if el.is_null() {
             continue;
         }
-        if let Some(n) = el.as_f64() {
-            sum += n;
-            count += 1;
-        } else {
-            return None;
-        }
+        sum += el.as_f64()?;
+        count += 1;
     }
     if count == 0 {
         return None;
@@ -1248,11 +1244,11 @@ fn apply_min_max(current: &Value, op: &str) -> Option<Value> {
         match best {
             None => best = Some(el.clone()),
             Some(ref b) => {
-                let take = match (op, compare_values(el, b)) {
-                    ("min", Some(std::cmp::Ordering::Less)) => true,
-                    ("max", Some(std::cmp::Ordering::Greater)) => true,
-                    _ => false,
-                };
+                let take = matches!(
+                    (op, compare_values(el, b)),
+                    ("min", Some(std::cmp::Ordering::Less))
+                        | ("max", Some(std::cmp::Ordering::Greater))
+                );
                 if take {
                     best = Some(el.clone());
                 }
@@ -1330,7 +1326,7 @@ fn apply_get(current: &Value, key: &Value) -> Option<Value> {
             if i < 0 || i >= len {
                 return None;
             }
-            return arr.iter().nth(i as usize).cloned();
+            return arr.get(i as usize).cloned();
         }
         if let Some(s) = current.as_str() {
             let chars: Vec<char> = s.chars().collect();
@@ -1392,7 +1388,7 @@ fn truthy(v: &Value) -> bool {
         return !s.is_empty();
     }
     if let Some(a) = v.as_array() {
-        return a.len() > 0;
+        return !a.is_empty();
     }
     if let Some(o) = v.as_object() {
         return o.iter().count() > 0;
