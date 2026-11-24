@@ -731,7 +731,7 @@ fn parse_connect_query_params_from_http(
 fn register_connect_for_join_directive(
     by_key: &mut HashMap<ConnectorFetchKey, Arc<ConnectorTransportPlan>>,
     sources: &HashMap<String, ConnectorSourcePlan>,
-    graph_id_to_subgraph: &HashMap<String, String>,
+    graph_id_to_subgraph: &ahash::HashMap<String, String>,
     type_name: &str,
     field_key: &str,
     jd: &JoinDirectiveDirective,
@@ -988,7 +988,7 @@ pub fn list_field_and_element_type_for_connector_split(
     let s = &fetch_path.inner;
     let i = s.iter().position(|seg| matches!(seg, Segment::List))?;
     let list_field = match i.checked_sub(1).and_then(|j| s.get(j)) {
-        Some(Segment::Field(name, _, _)) => name.clone(),
+        Some(Segment::Field(name, _, _)) => name.field_name().to_string(),
         _ => return None,
     };
     let edge_ix = query_node.edge_from_parent?;
@@ -997,7 +997,7 @@ pub fn list_field_and_element_type_for_connector_split(
     let Node::SubgraphType(t) = head_node else {
         return None;
     };
-    Some((list_field, t.name.clone()))
+    Some((list_field, t.name.to_string()))
 }
 
 /// After a list segment in `fetch_path`, returns the list field name and element concrete type.
@@ -1008,7 +1008,7 @@ pub fn list_root_field_and_element_type_from_fetch_path(
     for (i, seg) in s.iter().enumerate() {
         if matches!(seg, Segment::List) {
             let list_field = match i.checked_sub(1).and_then(|j| s.get(j)) {
-                Some(Segment::Field(name, _, _)) => name.clone(),
+                Some(Segment::Field(name, _, _)) => name.field_name().to_string(),
                 _ => continue,
             };
             let elem = s.iter().skip(i + 1).find_map(|seg| match seg {
@@ -1023,7 +1023,7 @@ pub fn list_root_field_and_element_type_from_fetch_path(
 
 fn parent_type_of_list_field(supergraph: &SupergraphState, fetch_path: &MergePath, list_field: &str) -> String {
     let Some(i) = fetch_path.inner.iter().position(|s| {
-        matches!(s, Segment::Field(n, _, _) if n == list_field)
+        matches!(s, Segment::Field(n, _, _) if n.field_name() == list_field)
     }) else {
         return supergraph.query_type.clone();
     };
@@ -1126,11 +1126,11 @@ pub fn should_split_field_to_connector_entity_fetch(
 }
 
 /// Federation `@key` fields as `_entities` input for `typename` on subgraph `subgraph_name`.
-pub fn join_type_entity_key_selection(
-    supergraph: &SupergraphState,
+pub fn join_type_entity_key_selection<'a>(
+    supergraph: &'a SupergraphState,
     subgraph_name: &str,
     typename: &str,
-) -> Option<TypeAwareSelection> {
+) -> Option<TypeAwareSelection<'a>> {
     let graph_id = supergraph
         .known_subgraphs
         .iter()
@@ -1166,9 +1166,10 @@ pub fn join_type_entity_key_selection(
         arguments: None,
         skip_if: None,
         include_if: None,
+        omit_from_response: false,
     }));
     Some(TypeAwareSelection {
-        type_name: typename.to_string(),
+        type_name: obj.name.as_str(),
         selection_set: SelectionSet { items },
     })
 }
@@ -1181,7 +1182,7 @@ pub fn root_connector_field_hint(
         return None;
     }
     let (parent_type, _) = step.input.iter().next()?;
-    let selection_set: SelectionSet = (&step.output).into();
+    let selection_set = step.output.to_root_selection_set(parent_type);
     let first = selection_set.items.first()?;
     match first {
         SelectionItem::Field(f) => Some((parent_type.clone(), f.name.clone())),
