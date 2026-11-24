@@ -2,7 +2,7 @@ use graphql_tools::parser::schema::{Directive, Value};
 
 use super::directive_trait::FederationDirective;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JoinDirectiveDirective {
     pub graphs: Vec<String>,
     pub name: String,
@@ -12,16 +12,6 @@ pub struct JoinDirectiveDirective {
 
 impl JoinDirectiveDirective {
     pub const NAME: &str = "join__directive";
-}
-
-impl Default for JoinDirectiveDirective {
-    fn default() -> Self {
-        Self {
-            graphs: Default::default(),
-            name: Default::default(),
-            args: None,
-        }
-    }
 }
 
 pub(crate) fn graphql_value_to_json(

@@ -27,6 +27,7 @@ enum ConnectorHttpOutcome {
     UpstreamError(SubgraphResponse<'static>),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_connector_transport(
     plan: &ConnectorTransportPlan,
     subgraph_name: &str,
@@ -177,6 +178,7 @@ pub async fn execute_connector_transport(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connector_execute_http_once(
     plan: &ConnectorTransportPlan,
     field_name: &str,
@@ -854,7 +856,7 @@ fn encode_args_object_as_query_string(args: &SonicValue) -> Result<String, Subgr
         if v.is_null() {
             continue;
         }
-        let ek = query_pct_encode_component(k.as_ref());
+        let ek = query_pct_encode_component(k);
         if let Some(items) = v.as_array() {
             for it in items.iter() {
                 if it.is_null() {
