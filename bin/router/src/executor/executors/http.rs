@@ -160,6 +160,7 @@ enum ApqError {
     Failed,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum HashOnlyResult<'a> {
     Done(SubgraphResponse<'static>),
     Rejected(SubgraphExecutionRequest<'a>, ApqError),
