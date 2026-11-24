@@ -479,6 +479,9 @@ mod tests {
             connection_fingerprint: None,
             query_hash: None,
             is_query: false,
+            connector_transport: None,
+            connector_lookup_key: None,
+            client_request_headers: None,
         }
     }
 
