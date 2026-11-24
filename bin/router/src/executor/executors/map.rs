@@ -23,12 +23,14 @@ use crate::vrl::expressions::{
 use dashmap::DashMap;
 use futures::{stream::BoxStream, FutureExt};
 use hive_console_sdk::circuit_breaker::{CircuitBreakerBuilder, CircuitBreakerError};
-use http::{StatusCode, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use crate::query_planner::connector_plan::ConnectorPlanBook;
 use recloser::AsyncRecloser;
 use tokio::sync::Semaphore;
 use tracing::{debug, error};
 
 use crate::executor::{
+    connectors::execute_connector_transport,
     execution::{
         client_request_details::ClientRequestDetails, demand_control::DemandControlExecutionContext,
     },
@@ -51,6 +53,20 @@ use crate::executor::{
     plugins::hooks,
     response::subgraph_response::SubgraphResponse,
 };
+
+fn ntex_to_http_header_map(src: &ntex::http::HeaderMap) -> HeaderMap {
+    let mut out = HeaderMap::with_capacity(src.len());
+    for (k, v) in src.iter() {
+        let Ok(name) = HeaderName::from_bytes(k.as_str().as_bytes()) else {
+            continue;
+        };
+        let Ok(val) = HeaderValue::from_bytes(v.as_ref()) else {
+            continue;
+        };
+        out.append(name, val);
+    }
+    out
+}
 
 type SubgraphName = String;
 type SubgraphEndpoint = String;
@@ -211,6 +227,7 @@ pub struct SubgraphExecutorMap {
     /// initialized-only lookups. Pool keys include the logical subgraph, resolved WebSocket
     /// endpoint, and inbound connection fingerprint.
     websocket_pool: Arc<WebSocketPool>,
+    connector_plan_book: Option<Arc<ConnectorPlanBook>>,
 }
 
 impl SubgraphExecutorMap {
@@ -246,6 +263,7 @@ impl SubgraphExecutorMap {
             telemetry_context,
             callback_subscriptions: Arc::new(DashMap::new()),
             websocket_pool: Arc::new(WebSocketPool::default()),
+            connector_plan_book: None,
         })
     }
 
@@ -257,6 +275,7 @@ impl SubgraphExecutorMap {
         callback: Option<HttpCallbackRuntimeConfig>,
         telemetry_context: Arc<TelemetryContext>,
         active_callback_subscriptions: CallbackSubscriptionsMap,
+        connector_plan_book: Option<Arc<ConnectorPlanBook>>,
     ) -> Result<Self, SubgraphExecutorError> {
         let config = Arc::new(SubgraphExecutorConfig {
             traffic_shaping,
@@ -275,6 +294,7 @@ impl SubgraphExecutorMap {
         let mut subgraph_executor_map =
             SubgraphExecutorMap::new(config.clone(), global_timeout, telemetry_context)?;
         subgraph_executor_map.callback_subscriptions = active_callback_subscriptions;
+        subgraph_executor_map.connector_plan_book = connector_plan_book;
 
         // The `all` expression is configured once but evaluated against each subgraph.
         // It only applies as a fallback when there is no per-subgraph override.
@@ -481,6 +501,36 @@ impl SubgraphExecutorMap {
         let mut execution_result = match execution_result {
             Some(execution_result) => execution_result,
             None => {
+                let connector_plan = execution_request
+                    .connector_transport
+                    .clone()
+                    .or_else(|| {
+                        self.connector_plan_book.as_ref().and_then(|book| {
+                            execution_request
+                                .connector_lookup_key
+                                .as_ref()
+                                .and_then(|k| book.get(k))
+                        })
+                    });
+
+                if let Some(plan) = connector_plan {
+                    let owned_client_headers = execution_request
+                        .client_request_headers
+                        .map(ntex_to_http_header_map);
+                    let resp = execute_connector_transport(
+                        plan.as_ref(),
+                        subgraph_name,
+                        execution_request.query,
+                        execution_request.variables.as_ref(),
+                        execution_request.headers.clone(),
+                        owned_client_headers.as_ref(),
+                        self.client.as_ref(),
+                        timeout,
+                    )
+                    .await?;
+                    return Ok(resp);
+                }
+
                 debug!(target: targets::EXECUTOR, operation = execution_request.query, dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "executing subgraph request");
                 summary::record(|s| s.record_subgraph(subgraph_name));
                 let call_started_at = Instant::now();

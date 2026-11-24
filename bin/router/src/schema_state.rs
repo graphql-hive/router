@@ -230,6 +230,7 @@ impl RouterSupergraphRuntime {
             context.callback.clone(),
             context.telemetry.clone(),
             context.callback_subscriptions.clone(),
+            snapshot.planner.connector_plan_book.clone(),
         )?);
         let operation_name_forward_config = Arc::new(OperationNameForwardConfig::new(
             &snapshot.options.traffic_shaping,
