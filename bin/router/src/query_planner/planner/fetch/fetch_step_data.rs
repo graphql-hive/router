@@ -32,6 +32,8 @@ bitflags! {
         /// Made to fetch what a `@requires` field needs, not the field itself. The steps
         /// `drop_covered_requirement_steps` looks at.
         const FETCHES_REQUIREMENTS = 1 << 3;
+        /// An entity fetch split from a list connector that must not merge back into that fetch.
+        const CONNECTOR_LIST_ENTITY_SPLIT = 1 << 4;
     }
 }
 
