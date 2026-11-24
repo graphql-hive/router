@@ -6,6 +6,7 @@ use petgraph::{
 };
 
 use crate::query_planner::{
+    connector_plan::ConnectorPlanBook,
     planner::{
         plan_nodes::{finish_drafts, planning::PlanNode, FetchIdList},
         query_plan::optimize::optimize_parallel_node,
@@ -31,6 +32,7 @@ pub fn build_query_plan_from_fetch_graph(
     supergraph: &SupergraphState,
     options: &QueryPlannerOptions,
     cancellation_token: &CancellationToken,
+    connector_plan_book: Option<&ConnectorPlanBook>,
 ) -> Result<QueryPlan, QueryPlanError> {
     let root_index = fetch_graph.root_index.ok_or(QueryPlanError::NoRoot)?;
 
@@ -104,8 +106,13 @@ pub fn build_query_plan_from_fetch_graph(
             depends_on.sort_unstable();
             depends_on.dedup();
             // inline for one or two ids, so the copy doesn't allocate
-            let node =
-                PlanNode::from_fetch_step(step_data, supergraph, options, depends_on.clone())?;
+            let node = PlanNode::from_fetch_step(
+                step_data,
+                supergraph,
+                options,
+                depends_on.clone(),
+                connector_plan_book,
+            )?;
             provides[step_index.index()] = match node {
                 Some(_) => smallvec![step_data.id],
                 None => depends_on,

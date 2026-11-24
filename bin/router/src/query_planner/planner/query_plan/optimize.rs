@@ -2900,6 +2900,9 @@ mod tests {
             depends_on: FetchIdList::new(),
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,
+            connector_label: None,
+            connector_lookup_key: None,
+            connector_transport: None,
         };
 
         let path = FlattenNodePath::from(&MergePath::new(vec![
@@ -2985,6 +2988,9 @@ mod tests {
             depends_on: FetchIdList::new(),
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,
+            connector_label: None,
+            connector_lookup_key: None,
+            connector_transport: None,
         }
     }
 
