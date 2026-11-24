@@ -7,10 +7,10 @@ use std::{
 use aws_lc_rs::digest;
 
 use crate::executor::response::shaped::ResponseShape;
+use crate::query_planner::connector_plan::{ConnectorFetchKey, ConnectorTransportPlan};
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use crate::query_planner::connector_plan::{ConnectorFetchKey, ConnectorTransportPlan};
 use http::{HeaderMap, Uri};
 use ntex::http::HeaderMap as NtexHeaderMap;
 use sonic_rs::Value;

@@ -1534,7 +1534,8 @@ struct PrepareExecutionJobOpts<'exec> {
     raw_variable_values: Option<Vec<(&'exec str, Vec<u8>)>>,
     // and the path to the representations in the original response for error handling and normalization
     affected_path: Option<ResponsePathRef<'exec>>,
-    connector_transport: Option<&'exec Arc<crate::query_planner::connector_plan::ConnectorTransportPlan>>,
+    connector_transport:
+        Option<&'exec Arc<crate::query_planner::connector_plan::ConnectorTransportPlan>>,
     connector_lookup_key: Option<&'exec crate::query_planner::connector_plan::ConnectorFetchKey>,
 }
 

@@ -14,6 +14,7 @@ use crate::config::{
     },
 };
 use crate::executor::executors::inflight::InFlightMap;
+use crate::query_planner::connector_plan::ConnectorPlanBook;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::TelemetryContext;
 use crate::vrl::expressions::{
@@ -24,7 +25,6 @@ use dashmap::DashMap;
 use futures::{stream::BoxStream, FutureExt};
 use hive_console_sdk::circuit_breaker::{CircuitBreakerBuilder, CircuitBreakerError};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
-use crate::query_planner::connector_plan::ConnectorPlanBook;
 use recloser::AsyncRecloser;
 use tokio::sync::Semaphore;
 use tracing::{debug, error};
@@ -501,17 +501,14 @@ impl SubgraphExecutorMap {
         let mut execution_result = match execution_result {
             Some(execution_result) => execution_result,
             None => {
-                let connector_plan = execution_request
-                    .connector_transport
-                    .clone()
-                    .or_else(|| {
-                        self.connector_plan_book.as_ref().and_then(|book| {
-                            execution_request
-                                .connector_lookup_key
-                                .as_ref()
-                                .and_then(|k| book.get(k))
-                        })
-                    });
+                let connector_plan = execution_request.connector_transport.clone().or_else(|| {
+                    self.connector_plan_book.as_ref().and_then(|book| {
+                        execution_request
+                            .connector_lookup_key
+                            .as_ref()
+                            .and_then(|k| book.get(k))
+                    })
+                });
 
                 if let Some(plan) = connector_plan {
                     let owned_client_headers = execution_request

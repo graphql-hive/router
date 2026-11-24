@@ -484,7 +484,9 @@ impl FetchStepData {
             return false;
         }
 
-        if other.flags.contains(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT)
+        if other
+            .flags
+            .contains(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT)
             && matches!(self.kind, FetchStepKind::Root)
         {
             return false;

@@ -73,7 +73,8 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn ecommerce_supergraph_type_level_connect_on_product_and_price() {
-        let sdl = include_str!("../../../fixture/tests/ecommerce-listings-products.supergraph.graphql");
+        let sdl =
+            include_str!("../../../fixture/tests/ecommerce-listings-products.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let product = state.definitions.get("Product").expect("Product");
@@ -95,7 +96,8 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn ecommerce_connector_plan_book_keys() {
-        let sdl = include_str!("../../../fixture/tests/ecommerce-listings-products.supergraph.graphql");
+        let sdl =
+            include_str!("../../../fixture/tests/ecommerce-listings-products.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("connector book");
@@ -182,11 +184,15 @@ mod connectors_supergraph_tests {
             collect_connector_labels(node, &mut labels);
         }
         assert!(
-            labels.iter().any(|l| l.contains("products.ecomm http: GET /products")),
+            labels
+                .iter()
+                .any(|l| l.contains("products.ecomm http: GET /products")),
             "root `Query.products` connector label; got {labels:?}"
         );
         assert!(
-            labels.iter().any(|l| l.contains("products.ecomm http: GET /products/{$this.id}")),
+            labels
+                .iter()
+                .any(|l| l.contains("products.ecomm http: GET /products/{$this.id}")),
             "expected type-level `$this` connector on entity fetch after list root; got {labels:?}"
         );
     }
@@ -204,7 +210,10 @@ mod connectors_supergraph_tests {
                 field: "searchPosts".into(),
             })
             .expect("searchPosts");
-        assert_eq!(plan.connect_query_params, ConnectQueryParams::SpreadFieldArgs);
+        assert_eq!(
+            plan.connect_query_params,
+            ConnectQueryParams::SpreadFieldArgs
+        );
         let (_, tenant_tmpl) = plan
             .source_query_param_templates
             .iter()
@@ -219,7 +228,8 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn connector_plan_book_is_success_status_list() {
-        let sdl = include_str!("../../../fixture/tests/connectors-is-success-404.supergraph.graphql");
+        let sdl =
+            include_str!("../../../fixture/tests/connectors-is-success-404.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
@@ -238,7 +248,8 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn connector_plan_book_http_path_segments() {
-        let sdl = include_str!("../../../fixture/tests/connectors-http-path-segments.supergraph.graphql");
+        let sdl =
+            include_str!("../../../fixture/tests/connectors-http-path-segments.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
@@ -255,7 +266,8 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn connector_plan_book_connect_on_interface_type_field() {
-        let sdl = include_str!("../../../fixture/tests/connectors-interface-connect.supergraph.graphql");
+        let sdl =
+            include_str!("../../../fixture/tests/connectors-interface-connect.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
@@ -304,10 +316,7 @@ mod connectors_supergraph_tests {
             })
             .expect("searchPosts");
         assert!(
-            plan
-                .source_headers
-                .iter()
-                .any(|(n, _)| n == "X-Api-From"),
+            plan.source_headers.iter().any(|(n, _)| n == "X-Api-From"),
             "expected @source http.headers on transport"
         );
         assert!(
