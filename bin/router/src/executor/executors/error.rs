@@ -129,6 +129,9 @@ pub enum SubgraphExecutorError {
     )]
     #[strum(serialize = "SUBGRAPH_COST_ESTIMATED_TOO_EXPENSIVE")]
     CostEstimatedTooExpensive,
+    #[error("Apollo Connectors: {0}")]
+    #[strum(serialize = "CONNECTOR_EXECUTION_ERROR")]
+    ConnectorExecutionError(String),
 }
 
 impl SubgraphExecutorError {
