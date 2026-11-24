@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use bytes::Bytes;
-use graphql_tools::parser::parse_query;
-use graphql_tools::parser::query::{Definition, OperationDefinition, Selection};
-use graphql_tools::parser::schema::Value as GqlValue;
 use crate::query_planner::connector_plan::{
     connector_json_scalar_as_string, ArgTemplate, ConnectQueryParams, ConnectorHttpMethod,
     ConnectorIsSuccess, ConnectorTransportPlan,
 };
+use bytes::Bytes;
+use graphql_tools::parser::parse_query;
+use graphql_tools::parser::query::{Definition, OperationDefinition, Selection};
+use graphql_tools::parser::schema::Value as GqlValue;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, StatusCode, Uri, Version};
 use http_body_util::{BodyExt, Full};
@@ -66,8 +66,7 @@ pub async fn execute_connector_transport(
                     let mut mapped_rows: Vec<SonicValue> = Vec::new();
                     for chunk in reps.chunks(batch_cfg.max_size as usize) {
                         let batch_val = SonicValue::from(chunk.to_vec());
-                        let args_full =
-                            field_arguments_to_sonic(&field.arguments, variables)?;
+                        let args_full = field_arguments_to_sonic(&field.arguments, variables)?;
                         match connector_execute_http_once(
                             plan,
                             &field_name,
@@ -120,8 +119,7 @@ pub async fn execute_connector_transport(
                         owned.insert("representations".into(), json!([rep.clone()]));
                         let ref_map: HashMap<&str, &SonicValue> =
                             owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                        let args_one =
-                            field_arguments_to_sonic(&field.arguments, Some(&ref_map))?;
+                        let args_one = field_arguments_to_sonic(&field.arguments, Some(&ref_map))?;
                         let this_one = Some(rep);
                         match connector_execute_http_once(
                             plan,
@@ -215,23 +213,10 @@ async fn connector_execute_http_once(
         client_headers,
         &plan.source_headers_propagate,
     )?;
-    apply_header_templates(
-        &mut req_headers,
-        &plan.headers,
-        args_json,
-        this_json,
-        batch,
-    )?;
+    apply_header_templates(&mut req_headers, &plan.headers, args_json, this_json, batch)?;
     apply_header_propagation(&mut req_headers, client_headers, &plan.headers_propagate)?;
 
-    let body_bytes = build_request_body(
-        plan,
-        args_json,
-        this_json,
-        batch,
-        &method,
-        &req_headers,
-    )?;
+    let body_bytes = build_request_body(plan, args_json, this_json, batch, &method, &req_headers)?;
     if !body_bytes.is_empty() && !header_map_has_name(&req_headers, "content-type") {
         req_headers.insert(
             http::header::CONTENT_TYPE,
@@ -294,12 +279,7 @@ async fn connector_execute_http_once(
 
     let json = parsed.map_err(SubgraphExecutorError::ConnectorExecutionError)?;
     let mapped = map_upstream_json_to_connector_output(
-        plan,
-        &json,
-        status_u16,
-        args_json,
-        this_json,
-        batch,
+        plan, &json, status_u16, args_json, this_json, batch,
     )?;
     Ok(ConnectorHttpOutcome::Mapped(mapped))
 }
@@ -369,9 +349,10 @@ fn render_connector_error_message(
         response,
     };
     let v = json_selection::eval_path(Some(body), &path, &ctx)?;
-    let s = v.as_str().map(|s| s.to_string()).or_else(|| {
-        sonic_rs::to_string(&v).ok()
-    })?;
+    let s = v
+        .as_str()
+        .map(|s| s.to_string())
+        .or_else(|| sonic_rs::to_string(&v).ok())?;
     if s.is_empty() {
         None
     } else {
@@ -404,9 +385,7 @@ fn render_connector_error_extensions(
         response,
     };
     if let Ok(sel) = json_selection::parse_selection(raw) {
-        if !sel.fields.is_empty()
-            && sel.fields.iter().all(|f| !f.spread && !f.alias.is_empty())
-        {
+        if !sel.fields.is_empty() && sel.fields.iter().all(|f| !f.spread && !f.alias.is_empty()) {
             if let Ok(v) = json_selection::apply_selection_to(body, &sel, &ctx) {
                 return Some(v);
             }
@@ -526,10 +505,7 @@ fn first_entity_this_value(
         if *k != "representations" {
             continue;
         }
-        return Ok(v
-            .as_array()
-            .and_then(|a| a.first())
-            .cloned());
+        return Ok(v.as_array().and_then(|a| a.first()).cloned());
     }
     Ok(None)
 }
@@ -561,7 +537,9 @@ fn apply_header_templates(
 }
 
 fn header_map_has_name(headers: &HeaderMap, needle: &str) -> bool {
-    headers.keys().any(|k| k.as_str().eq_ignore_ascii_case(needle))
+    headers
+        .keys()
+        .any(|k| k.as_str().eq_ignore_ascii_case(needle))
 }
 
 /// `headers: [{ name: "X", from: "Y" }]` (or `{ name: "X" }` shorthand) — copy the incoming
@@ -918,12 +896,8 @@ fn append_connector_query_params(
     batch: Option<&SonicValue>,
 ) -> Result<String, SubgraphExecutorError> {
     let mut u = url.to_string();
-    let src_q = encode_query_param_templates(
-        &plan.source_query_param_templates,
-        args,
-        this,
-        batch,
-    )?;
+    let src_q =
+        encode_query_param_templates(&plan.source_query_param_templates, args, this, batch)?;
     if !src_q.is_empty() {
         u = append_raw_query_fragment(&u, &src_q);
     }
@@ -1180,11 +1154,13 @@ fn path_is_scalar_root(p: &json_selection::Path) -> bool {
     use json_selection::{Head, Step};
     match &p.head {
         Head::Status | Head::Lit(_) => true,
-        Head::Root | Head::ArgsRoot | Head::ThisRoot | Head::BatchRoot | Head::ResponseRoot | Head::At => true,
-        Head::Key(_) => p
-            .steps
-            .iter()
-            .any(|s| matches!(s, Step::Method(_, _))),
+        Head::Root
+        | Head::ArgsRoot
+        | Head::ThisRoot
+        | Head::BatchRoot
+        | Head::ResponseRoot
+        | Head::At => true,
+        Head::Key(_) => p.steps.iter().any(|s| matches!(s, Step::Method(_, _))),
     }
 }
 

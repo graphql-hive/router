@@ -361,10 +361,7 @@ type Query
             .get("updatePostTitle")
             .expect("updatePostTitle");
         assert_eq!(json_scalar_as_string(post.get("id").expect("id")), "99");
-        assert_eq!(
-            post.get("title").and_then(|v| v.as_str()),
-            Some("Renamed")
-        );
+        assert_eq!(post.get("title").and_then(|v| v.as_str()), Some("Renamed"));
 
         wait_until_mock_matched(&mock_upstream)
             .await
@@ -459,7 +456,11 @@ type Query
             .await;
 
         let res = router
-            .send_graphql_request(r#"mutation { removePost(id: "7") { id title } }"#, None, None)
+            .send_graphql_request(
+                r#"mutation { removePost(id: "7") { id title } }"#,
+                None,
+                None,
+            )
             .await;
 
         assert!(res.status().is_success());
@@ -674,11 +675,7 @@ type Query
             .await;
 
         let res = router
-            .send_graphql_request(
-                r#"query { widgetPost(id: "42") { id title } }"#,
-                None,
-                None,
-            )
+            .send_graphql_request(r#"query { widgetPost(id: "42") { id title } }"#, None, None)
             .await;
 
         assert!(res.status().is_success());
@@ -745,9 +742,7 @@ type Query
             .expect("error message");
         assert_eq!(msg, "Access denied 99");
 
-        let extensions = first
-            .get("extensions")
-            .expect("error.extensions");
+        let extensions = first.get("extensions").expect("error.extensions");
         assert_eq!(
             extensions.get("code").and_then(|v| v.as_str()),
             Some("FORBIDDEN_ACCESS"),
@@ -831,9 +826,7 @@ type Query
             Some("backend offline"),
             "errors.message must come from `$.error` in the response body"
         );
-        let extensions = first
-            .get("extensions")
-            .expect("error.extensions");
+        let extensions = first.get("extensions").expect("error.extensions");
         assert_eq!(
             extensions.get("code").and_then(|v| v.as_str()),
             Some("UPSTREAM_FAILURE"),
@@ -880,9 +873,7 @@ type Query
             .expect_at_least(1)
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"id":"v-9","slug":"intro","__typename":"Video","duration":120}"#,
-            )
+            .with_body(r#"{"id":"v-9","slug":"intro","__typename":"Video","duration":120}"#)
             .create();
 
         let sdl = include_str!("../fixtures/connectors_interface_root.supergraph.graphql")
@@ -913,10 +904,7 @@ type Query
         assert!(res.status().is_success());
         let body = res.json_body().await;
         assert!(body.get("errors").is_none(), "{body:?}");
-        let node = body
-            .get("data")
-            .and_then(|d| d.get("node"))
-            .expect("node");
+        let node = body.get("data").and_then(|d| d.get("node")).expect("node");
         assert_eq!(
             node.get("__typename").and_then(|v| v.as_str()),
             Some("Article")
@@ -940,10 +928,7 @@ type Query
         assert!(res.status().is_success());
         let body = res.json_body().await;
         assert!(body.get("errors").is_none(), "{body:?}");
-        let node = body
-            .get("data")
-            .and_then(|d| d.get("node"))
-            .expect("node");
+        let node = body.get("data").and_then(|d| d.get("node")).expect("node");
         assert_eq!(
             node.get("__typename").and_then(|v| v.as_str()),
             Some("Video")
@@ -1014,7 +999,10 @@ type Query
             .expect("products array");
         assert_eq!(products.len(), 2);
         let book = &products[0];
-        assert_eq!(book.get("__typename").and_then(|v| v.as_str()), Some("Book"));
+        assert_eq!(
+            book.get("__typename").and_then(|v| v.as_str()),
+            Some("Book")
+        );
         assert_eq!(book.get("id").and_then(|v| v.as_str()), Some("b-1"));
         assert_eq!(book.get("author").and_then(|v| v.as_str()), Some("Ada"));
         let movie = &products[1];
@@ -1023,11 +1011,10 @@ type Query
             Some("Movie")
         );
         assert_eq!(movie.get("id").and_then(|v| v.as_str()), Some("m-1"));
-        assert_eq!(
-            movie.get("director").and_then(|v| v.as_str()),
-            Some("Lin")
-        );
-        wait_until_mock_matched(&m).await.expect("upstream products");
+        assert_eq!(movie.get("director").and_then(|v| v.as_str()), Some("Lin"));
+        wait_until_mock_matched(&m)
+            .await
+            .expect("upstream products");
     }
 
     #[ntex::test]
@@ -1038,9 +1025,10 @@ type Query
 
         let m = server
             .mock("GET", "/search")
-            .match_query(mockito::Matcher::AnyOf(vec![
-                mockito::Matcher::UrlEncoded("q".into(), "stuff".into()),
-            ]))
+            .match_query(mockito::Matcher::AnyOf(vec![mockito::Matcher::UrlEncoded(
+                "q".into(),
+                "stuff".into(),
+            )]))
             .expect_at_least(1)
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -1094,7 +1082,10 @@ type Query
             .and_then(|p| p.as_array().cloned())
             .expect("search array");
         assert_eq!(arr.len(), 3);
-        assert_eq!(arr[0].get("__typename").and_then(|v| v.as_str()), Some("Book"));
+        assert_eq!(
+            arr[0].get("__typename").and_then(|v| v.as_str()),
+            Some("Book")
+        );
         assert_eq!(arr[0].get("title").and_then(|v| v.as_str()), Some("T"));
         assert_eq!(
             arr[1].get("__typename").and_then(|v| v.as_str()),
