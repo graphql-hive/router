@@ -12,16 +12,12 @@
       "variables": {
         "__batch_reps_0": [
           {
-            "__typename": "Animal",
+            "__typename": "Cat",
             "id": "c1"
           },
           {
-            "__typename": "Animal",
+            "__typename": "Dog",
             "id": "d1"
-          },
-          {
-            "__typename": "Animal",
-            "id": "b1"
           }
         ],
         "__batch_reps_1": [

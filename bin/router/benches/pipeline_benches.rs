@@ -21,8 +21,8 @@
 //! `PIPELINE_ENTITY_REUSE=1` turns entity reuse on: the output is checked against the same
 //! reference, the request bodies against `requests-reuse.json`.
 //!
-//! Per request it prints thread CPU time (median, p10, p90), allocations and peak bytes over
-//! the live heap at the start of the request. Teardown is inside the measured region.
+//! Per request it prints thread CPU time (median, p10, p90), instructions retired (macOS),
+//! allocations and peak bytes over the live heap at the start of the request. Teardown is inside the measured region.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::collections::HashMap;
@@ -160,6 +160,29 @@ fn thread_cpu_ns() -> u64 {
     let mut ts = Timespec { sec: 0, nsec: 0 };
     unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
     ts.sec as u64 * 1_000_000_000 + ts.nsec as u64
+}
+
+/// Instructions the process retired so far. Code layout moves wall and CPU time by a few percent
+/// between builds of the same source, instructions barely move, so they're the number to compare
+/// small changes by. macOS only, 0 elsewhere.
+#[cfg(target_os = "macos")]
+fn process_instructions() -> u64 {
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    }
+    const RUSAGE_INFO_V4: i32 = 4;
+    // rusage_info_v4: a 16 byte uuid, then u64s, ri_instructions is the 30th of them
+    let mut info = [0u64; 2 + 64];
+    let pid = std::process::id() as i32;
+    if unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V4, info.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    info[2 + 29]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_instructions() -> u64 {
+    0
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -502,17 +525,19 @@ fn check_or_bless(workload: &Workload, output: &[u8], requests: &[(String, Vec<u
     } else {
         "requests.json"
     });
-    let requests_json = serde_json::Value::Array(
-        requests
-            .iter()
-            .map(|(subgraph, body)| {
-                serde_json::json!({
-                    "subgraph": subgraph,
-                    "body": parse_json(body, "a subgraph request body"),
-                })
+    // requests of one wave go out in whatever order the pipeline sends them, so compare them
+    // sorted
+    let mut requests_json: Vec<serde_json::Value> = requests
+        .iter()
+        .map(|(subgraph, body)| {
+            serde_json::json!({
+                "subgraph": subgraph,
+                "body": parse_json(body, "a subgraph request body"),
             })
-            .collect(),
-    );
+        })
+        .collect();
+    requests_json.sort_by_key(|request| request.to_string());
+    let requests_json = serde_json::Value::Array(requests_json);
 
     if bless {
         std::fs::create_dir_all(dir).unwrap();
@@ -539,6 +564,12 @@ fn check_or_bless(workload: &Workload, output: &[u8], requests: &[(String, Vec<u
     if !json_equal(&expected, &actual) {
         let actual_path = dir.join("output.actual.json");
         std::fs::write(&actual_path, output).unwrap();
+        // the requests usually say why
+        std::fs::write(
+            dir.join("requests.actual.json"),
+            serde_json::to_vec_pretty(&requests_json).unwrap(),
+        )
+        .unwrap();
         panic!(
             "{}: client output differs from the reference ({} vs {} bytes), see {}",
             workload.name,
@@ -547,7 +578,11 @@ fn check_or_bless(workload: &Workload, output: &[u8], requests: &[(String, Vec<u
             actual_path.display()
         );
     }
-    let expected_requests = parse_json(&std::fs::read(&requests_path).unwrap(), "requests.json");
+    let mut expected_requests =
+        parse_json(&std::fs::read(&requests_path).unwrap(), "requests.json");
+    if let serde_json::Value::Array(requests) = &mut expected_requests {
+        requests.sort_by_key(|request| request.to_string());
+    }
     if !json_equal(&expected_requests, &requests_json) {
         let actual_path = dir.join("requests.actual.json");
         std::fs::write(
@@ -573,6 +608,7 @@ fn check_or_bless(workload: &Workload, output: &[u8], requests: &[(String, Vec<u
 
 struct Stats {
     cpu_ns: Vec<u64>,
+    instructions: u64,
     allocs: usize,
     peak: usize,
 }
@@ -610,15 +646,18 @@ fn measure(runtime: &tokio::runtime::Runtime, workload: &Workload, iterations: u
     }
 
     let mut cpu_ns = Vec::with_capacity(iterations);
+    let instructions_before = process_instructions();
     for _ in 0..iterations {
         let start = thread_cpu_ns();
         // the output is dropped inside the measured region, like the rest of the request
         drop(std::hint::black_box(runtime.block_on(workload.run())));
         cpu_ns.push(thread_cpu_ns() - start);
     }
+    let instructions = (process_instructions() - instructions_before) / iterations as u64;
     cpu_ns.sort_unstable();
     Stats {
         cpu_ns,
+        instructions,
         allocs,
         peak,
     }
@@ -783,8 +822,8 @@ fn main() {
 
     println!();
     println!(
-        "{:<10} {:>10} {:>10} {:>10} {:>8} {:>10}",
-        "workload", "cpu p50µs", "p10", "p90", "allocs", "peak KB"
+        "{:<10} {:>10} {:>10} {:>10} {:>11} {:>8} {:>10}",
+        "workload", "cpu p50µs", "p10", "p90", "instr/req", "allocs", "peak KB"
     );
     for workload in &workloads {
         let iterations = if workload.name == "ct" {
@@ -794,11 +833,12 @@ fn main() {
         };
         let stats = measure(&runtime, workload, iterations);
         println!(
-            "{:<10} {:>10.1} {:>10.1} {:>10.1} {:>8} {:>10.1}",
+            "{:<10} {:>10.1} {:>10.1} {:>10.1} {:>11} {:>8} {:>10.1}",
             workload.name,
             percentile(&stats.cpu_ns, 0.5),
             percentile(&stats.cpu_ns, 0.1),
             percentile(&stats.cpu_ns, 0.9),
+            stats.instructions,
             stats.allocs,
             stats.peak as f64 / 1024.0
         );
