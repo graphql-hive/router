@@ -3887,6 +3887,98 @@ mod issues_e2e_tests {
     }
 
     #[ntex::test]
+    /// The indexed pipeline on issue 1309's subgraphs, asking for the pets too. `catalog` gets
+    /// two batched aliases: one for `whiskers`/`tricks`, with only `... on Cat` and `... on Dog`,
+    /// and one for `name`. The Bird is neither a Cat nor a Dog, so the first alias has nothing
+    /// to ask about it and leaves it out. It used to be sent as a bare `{"__typename":"Bird"}`,
+    /// which `catalog` can't find by type alone: the whole alias came back with an error, and
+    /// every pet's `whiskers`, `tricks` and `rank` with it.
+    async fn issue_1309_indexed_pipeline_leaves_out_an_entity_of_none_of_the_types() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                  supergraph:
+                    source: file
+                    path: src/issues/supergraph.1309.graphql
+                  query_planner:
+                    experimental_indexed_pipeline: true
+                  "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                "{ listings { id rank pet { __typename id name ... on Cat { whiskers } ... on Dog { tricks } } } }",
+                None,
+                None,
+            )
+            .await;
+
+        insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
+        {
+          "data": {
+            "listings": [
+              {
+                "id": "l1",
+                "rank": 12.0,
+                "pet": {
+                  "__typename": "Cat",
+                  "id": "c1",
+                  "name": "Tom",
+                  "whiskers": 12
+                }
+              },
+              {
+                "id": "l2",
+                "rank": 3.0,
+                "pet": {
+                  "__typename": "Dog",
+                  "id": "d1",
+                  "name": "Rex",
+                  "tricks": 3
+                }
+              },
+              {
+                "id": "l3",
+                "rank": 1.0,
+                "pet": {
+                  "__typename": "Bird",
+                  "id": "b1",
+                  "name": "Tweety"
+                }
+              }
+            ]
+          }
+        }
+        "#);
+
+        let bare_bird = subgraphs
+            .get_requests_log("catalog")
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap_or_default())
+                        .unwrap_or_default();
+                body["variables"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|variables| variables.values())
+                    .flat_map(|value| value.as_array().into_iter().flatten())
+                    .map(|representation| representation.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|representation| representation == r#"{"__typename":"Bird"}"#)
+            .count();
+        assert_eq!(bare_bird, 0, "catalog got a Bird it can't find by type");
+    }
+
+    #[ntex::test]
     /// https://github.com/graphql-hive/router/issues/1311
     ///
     /// The same photo entity appears under both department types. The response must use the

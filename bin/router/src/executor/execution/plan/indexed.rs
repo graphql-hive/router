@@ -2365,7 +2365,15 @@ impl<'r> RepresentationWriter<'r> {
                         return false;
                     }
                 }
-                if first && !applied.missing_field && (nested || applied.typename) {
+                // `__typename` alone only finds an entity when the subgraph can find it by type:
+                // its keys aren't known, or one of them is empty. Otherwise an entity of none of
+                // the selection's types is left out, like `project_requires` does
+                let typename_finds_it =
+                    type_keys.is_none_or(|type_keys| type_keys.iter().any(|key| key.is_empty()));
+                if first
+                    && !applied.missing_field
+                    && (nested || (applied.typename && typename_finds_it))
+                {
                     if let Some(type_name) = type_name {
                         self.key(parent_first, response_key);
                         self.buffer.push(b'{');
