@@ -729,22 +729,34 @@ async fn forward_early_response(
         }
     }
 
-    // a coprocessor break without a body, or a failed coprocessor stage, ends the operation
-    // with a status alone. `next` can't carry that and would close the whole connection, so
-    // the status is reported as the operation's error instead
-    if sonic_rs::from_slice::<sonic_rs::Value>(&body).is_err() {
-        let status = response.status();
-        let reason = status.canonical_reason().unwrap_or("Unknown status");
-        return Some(ServerMessage::error(
-            id,
-            &[GraphQLError::from_message_and_code(
-                format!("Operation ended with status {} {reason}", status.as_u16()),
-                reason.to_uppercase().replace(' ', "_"),
-            )],
-        ));
-    }
+    // a coprocessor break without a body or a failed coprocessor stage leaves the body
+    // empty, and a plugin can end the operation with a body that isn't JSON. `next` can
+    // carry neither and would close the whole connection, so the status is reported as
+    // the operation's error instead
+    let payload = match sonic_rs::from_slice::<sonic_rs::Value>(&body) {
+        Ok(payload) => payload,
+        Err(_) => {
+            let status = response.status();
+            let reason = status.canonical_reason().unwrap_or("Unknown status");
+            return Some(ServerMessage::error(
+                id,
+                &[GraphQLError::from_message_and_code(
+                    format!("Operation ended with status {} {reason}", status.as_u16()),
+                    reason.to_uppercase().replace(' ', "_"),
+                )],
+            ));
+        }
+    };
 
-    let _ = sink.send(ServerMessage::next(id, &body)).await;
+    let _ = sink
+        .send(
+            ServerMessage::Next {
+                id: id.to_string(),
+                payload,
+            }
+            .into(),
+        )
+        .await;
     Some(ServerMessage::complete(id))
 }
 
