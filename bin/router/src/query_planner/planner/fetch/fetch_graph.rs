@@ -3,7 +3,7 @@ use crate::query_planner::ast::merge_path::{Condition, FieldPathSegment, MergePa
 use crate::query_planner::ast::operation::{OperationDefinition, VariableDefinition};
 use crate::query_planner::ast::selection_item::SelectionItem;
 use crate::query_planner::ast::selection_set::{
-    FieldSelection, InlineFragmentSelection, SelectionSet,
+    find_selection_set_by_segments, FieldSelection, InlineFragmentSelection, SelectionSet,
 };
 use crate::query_planner::ast::type_aware_selection::TypeAwareSelection;
 use crate::query_planner::ast::value::Value;
@@ -15,9 +15,8 @@ use crate::query_planner::graph::Graph;
 use crate::query_planner::planner::fetch::fetch_step_data::{
     FetchStepData, FetchStepFlags, FetchStepKind,
 };
-use crate::query_planner::planner::fetch::response_keys::{place_of, ResponseKeys};
+use crate::query_planner::planner::fetch::response_keys::ResponseKeys;
 use crate::query_planner::planner::fetch::selections::FetchStepSelections;
-use crate::query_planner::planner::fetch::state::{MultiTypeFetchStep, SingleTypeFetchStep};
 use crate::query_planner::planner::plan_nodes::FetchId;
 use crate::query_planner::planner::plan_nodes::{
     FetchNodePathSegment, FetchRewrite, KeyRenamer, ValueSetter,
@@ -27,13 +26,15 @@ use crate::query_planner::planner::tree::query_tree_node::{MutationFieldPosition
 use crate::query_planner::planner::walker::path::OperationPath;
 use crate::query_planner::planner::walker::pathfinder::can_satisfy_edge;
 use crate::query_planner::planner::QueryPlannerOptions;
-use crate::query_planner::state::supergraph_state::{OperationKind, SubgraphName, SupergraphState};
+use crate::query_planner::state::supergraph_state::{
+    OperationKind, SubgraphName, SupergraphDefinition, SupergraphState,
+};
 use crate::query_planner::utils::cancellation::CancellationToken;
 use ahash::{HashMap, HashMapExt};
 use petgraph::algo::has_path_connecting;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex, NodeIndices, NodeReferences, StableDiGraph};
 use petgraph::visit::EdgeRef;
-use petgraph::visit::{Bfs, IntoNodeReferences};
+use petgraph::visit::{IntoNodeReferences, NodeIndexable};
 use petgraph::Directed;
 use petgraph::Direction;
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -42,6 +43,13 @@ use std::rc::Rc;
 use tracing::{instrument, trace};
 
 use super::error::FetchGraphError;
+
+mod several_types;
+
+use several_types::{
+    add_input_for_types, batched_call_hash, ensure_batched_fetch_step, joins_other_types,
+    planned_with, take_type, SeveralTypes,
+};
 
 /// Where a contextual argument reads its value from. Two arguments with the same one read the
 /// same value, so they share a variable.
@@ -74,19 +82,24 @@ pub(crate) struct PlannedRequires {
 }
 
 #[derive(Debug, Clone)]
-pub struct FetchGraph<State> {
-    pub(crate) graph: StableDiGraph<FetchStepData<State>, ()>,
+pub struct FetchGraph {
+    pub(crate) graph: StableDiGraph<FetchStepData, ()>,
     pub root_index: Option<NodeIndex>,
     pub(crate) operation_kind: OperationKind,
     /// The step whose output an entity call gets its representations from, so the step that
     /// holds the object the entity call extends. Only kept while the graph is built: merges
-    /// would make the indexes stale, so `to_multi_type` drops it.
+    /// would make the indexes stale, so `end_build` drops it.
     pub(crate) entity_owners: HashMap<NodeIndex, NodeIndex>,
-    /// For each entity call step, the type and subgraph its objects came from, as a graph node.
-    pub(crate) entity_sources: HashMap<NodeIndex, NodeIndex>,
-    /// For each entity call step, the entity move it was made for, so the subgraph it calls and
-    /// the key it calls it with.
-    pub(crate) entity_moves: HashMap<NodeIndex, EdgeIndex>,
+    /// For each entity call step and the type it calls (as a graph node), the type and subgraph
+    /// its objects came from, as a graph node. By type, as a step can take several, see
+    /// `several_types`.
+    pub(crate) entity_sources: HashMap<(NodeIndex, NodeIndex), NodeIndex>,
+    /// For each entity call step and the type it calls (as a graph node), the entity move it was
+    /// made for, so the key it calls the subgraph with.
+    pub(crate) entity_moves: HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
+    /// The steps that take several types, see `several_types`. Only kept while the graph is
+    /// built.
+    pub(crate) several_types: SeveralTypes,
     /// The keys of the fields the planner adds itself. Only needed while the graph is built.
     pub(crate) response_keys: ResponseKeys,
     pub(crate) context_producers: HashMap<(MergePath, (EdgeIndex, usize)), Vec<NodeIndex>>,
@@ -94,10 +107,10 @@ pub struct FetchGraph<State> {
     /// Only needed while the graph is built.
     pub(crate) context_variables: HashMap<ContextVariableKey, String>,
     pub(crate) context_variable_counter: usize,
-    /// Whether any step has `context_producers`. Merges only rename producers when one does,
-    /// as going through every step on each merge was most of what a merge cost. Only the
-    /// multi-type graph reads it, and `to_multi_type` works it out from the steps. Merges don't
-    /// add producers, they only combine or rename them.
+    /// Whether any step has `context_producers`, set wherever a step gets one. Renaming a
+    /// producer only goes through the steps when one does, as going through every step on each
+    /// merge was most of what a merge cost. Merges don't add producers, they only combine or
+    /// rename them.
     pub(crate) uses_context: bool,
     pub(crate) operation_variables: HashSet<String>,
     /// Each step's children by the entity call they make, see `entity_call_hash`, newest last. So
@@ -117,33 +130,24 @@ pub struct FetchGraph<State> {
     next_fetch_id: u32,
 }
 
-impl FetchGraph<SingleTypeFetchStep> {
-    pub fn to_multi_type(self) -> FetchGraph<MultiTypeFetchStep> {
-        // moves the steps over, same indices, nothing cloned
-        let new_graph = self
-            .graph
-            .map_owned(|_, step| step.into_multi_type(), |_, _| ());
-        let uses_context = new_graph
-            .node_weights()
-            .any(|step| !step.context_producers.is_empty());
-
+impl FetchGraph {
+    /// The graph once it's built, for the merges: what's only kept while building goes, the
+    /// merges would make it stale.
+    pub fn end_build(self) -> FetchGraph {
         FetchGraph {
-            graph: new_graph,
-            root_index: self.root_index,
-            operation_kind: self.operation_kind,
             entity_owners: HashMap::new(),
             entity_sources: HashMap::new(),
             entity_moves: HashMap::new(),
+            several_types: SeveralTypes::default(),
             response_keys: ResponseKeys::default(),
             context_producers: HashMap::new(),
             context_variables: HashMap::new(),
             context_variable_counter: 0,
-            uses_context,
             operation_variables: HashSet::new(),
             children_by_entity_call: None,
             planned_requires: HashMap::new(),
             satisfiable: HashMap::new(),
-            next_fetch_id: self.next_fetch_id,
+            ..self
         }
     }
 
@@ -155,6 +159,7 @@ impl FetchGraph<SingleTypeFetchStep> {
             entity_owners: HashMap::new(),
             entity_sources: HashMap::new(),
             entity_moves: HashMap::new(),
+            several_types: SeveralTypes::default(),
             response_keys: ResponseKeys::default(),
             context_producers: HashMap::new(),
             context_variables: HashMap::new(),
@@ -178,8 +183,17 @@ impl FetchGraph<SingleTypeFetchStep> {
         response_path: &MergePath,
         condition: Option<&Condition>,
     ) -> impl Iterator<Item = NodeIndex> + '_ {
-        let entity_call =
-            entity_call_hash(subgraph_name, input_type_name, response_path, condition);
+        self.children_making(
+            parent,
+            entity_call_hash(subgraph_name, input_type_name, response_path, condition),
+        )
+    }
+
+    fn children_making(
+        &self,
+        parent: NodeIndex,
+        entity_call: u64,
+    ) -> impl Iterator<Item = NodeIndex> + '_ {
         self.children_by_entity_call
             .as_ref()
             .expect("the children are indexed until the graph is built")
@@ -195,9 +209,8 @@ impl FetchGraph<SingleTypeFetchStep> {
                     child.index(),
                     parent.index(),
                 );
-                debug_assert_eq!(
-                    self.get_step_data(child).ok().and_then(entity_call_hash_of),
-                    Some(entity_call),
+                debug_assert!(
+                    self.entity_call_hashes_of(child).contains(&entity_call),
                     "indexed step [{}] changed what it's reused on",
                     child.index(),
                 );
@@ -205,7 +218,238 @@ impl FetchGraph<SingleTypeFetchStep> {
     }
 }
 
-impl FetchGraph<SingleTypeFetchStep> {
+impl FetchGraph {
+    /// A step made to fetch required fields can turn out to fetch nothing new: another step
+    /// already gets the same fields at the same spot in the response, like the user's own
+    /// selection of that field, or a field a `@provides` hands over. Whatever waits for it waits
+    /// for that other step instead, and it goes. Only when the other step starts no later and
+    /// runs whenever it would, so nothing waits longer and no value goes missing.
+    fn drop_covered_requirement_steps(&mut self, supergraph: &SupergraphState) {
+        let candidates: Vec<NodeIndex> = self
+            .graph
+            .node_indices()
+            .filter(|&index| {
+                let step = &self.graph[index];
+                step.flags.contains(FetchStepFlags::FETCHES_REQUIREMENTS)
+                    && step.output_rewrites.is_none()
+                    && !step.output.is_fetching_multiple_types()
+                    && !self.several_types.contains(index)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        // steps by the length of their response path, a candidate only looks at the shorter ones
+        let mut by_length: Vec<Vec<NodeIndex>> = Vec::new();
+        for index in self.graph.node_indices() {
+            let length = self.graph[index].response_path.inner.len();
+            if by_length.len() <= length {
+                by_length.resize_with(length + 1, Vec::new);
+            }
+            by_length[length].push(index);
+        }
+        let mut depths = vec![0; self.graph.node_bound()];
+        for candidate in candidates {
+            let Some(cover) = self.covering_step(supergraph, candidate, &by_length, &mut depths)
+            else {
+                continue;
+            };
+            // what read context from the candidate reads it from the cover, which returns the
+            // same fields at the same spot
+            let (dropped, kept) = (self.graph[candidate].id, self.graph[cover].id);
+            self.replace_context_producer(dropped, kept);
+            let children: Vec<NodeIndex> = self
+                .children_of(candidate)
+                .map(|edge| edge.target())
+                .collect();
+            let parents: Vec<NodeIndex> = self
+                .parents_of(candidate)
+                .map(|edge| edge.source())
+                .collect();
+            for &child in &children {
+                self.connect(cover, child);
+            }
+            self.remove_step(candidate);
+            // A child can need more than the requirement from what the candidate waited for, like
+            // the key of a `@requires` call. Without the candidate it'd stop waiting for that, so
+            // when nothing it still waits for returns all of its input, it waits for the
+            // candidate's parents too.
+            for &child in &children {
+                if !self.input_is_ready(supergraph, child) {
+                    for &parent in &parents {
+                        self.connect(parent, child);
+                    }
+                }
+            }
+            // what came after it can start earlier now, so their depths get worked out again.
+            // A step's depth is only known when its parents' are, so below one that isn't
+            // there's nothing to clear.
+            let mut below = children;
+            while let Some(index) = below.pop() {
+                if std::mem::take(&mut depths[index.index()]) != 0 {
+                    below.extend(self.children_of(index).map(|edge| edge.target()));
+                }
+            }
+        }
+    }
+
+    /// A step that already returns everything `candidate` does, at the same spot, see
+    /// `drop_covered_requirement_steps`.
+    fn covering_step(
+        &self,
+        supergraph: &SupergraphState,
+        candidate: NodeIndex,
+        by_length: &[Vec<NodeIndex>],
+        depths: &mut [u32],
+    ) -> Option<NodeIndex> {
+        let step = &self.graph[candidate];
+        let (type_name, output) = step.output.iter().next()?;
+        if output.is_empty() {
+            return None;
+        }
+        // `__typename` of an interface or a union is the concrete type, but an interface object's
+        // subgraph answers it with the interface's name. So that one has to come from the same
+        // subgraph, the rest is the same value wherever it comes from.
+        let same_subgraph = abstract_typename(supergraph, type_name, output);
+        let path = &step.response_path.inner;
+        let mut depth = None;
+        for len in (0..=path.len()).rev() {
+            let Some(steps) = by_length.get(len) else {
+                continue;
+            };
+            let rest = &path[len..];
+            for &other in steps {
+                if other == candidate || !self.graph.contains_node(other) {
+                    continue;
+                }
+                let other_step = &self.graph[other];
+                if !can_stand_in_for(other_step, step, &path[..len], same_subgraph) {
+                    continue;
+                }
+                // It starts no later. That also means it doesn't wait for the candidate or for
+                // anything after it, those all start later.
+                let depth = *depth.get_or_insert_with(|| self.depth(candidate, depths));
+                if self.depth(other, depths) > depth {
+                    continue;
+                }
+                if returns_at(other_step, rest, output) {
+                    return Some(other);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the steps `step` waits for, directly or not, return every field of its input at
+    /// its spot, for every type it reads, and run whenever it does. An abstract `__typename` only
+    /// counts from its own subgraph, like in `covering_step`.
+    fn input_is_ready(&self, supergraph: &SupergraphState, step: NodeIndex) -> bool {
+        let data = &self.graph[step];
+        if data.input.iter().next().is_none() {
+            return true;
+        }
+        let mut ancestors = Vec::new();
+        let mut seen = vec![false; self.graph.node_bound()];
+        let mut stack = vec![step];
+        while let Some(index) = stack.pop() {
+            for parent in self.parents_of(index).map(|edge| edge.source()) {
+                if !std::mem::replace(&mut seen[parent.index()], true) {
+                    ancestors.push(parent);
+                    stack.push(parent);
+                }
+            }
+        }
+        let last = data.response_path.len().checked_sub(1);
+        // every type the step reads, each at its own path: a step for several types, like
+        // `search.@|[Book|Movie]`, reads each type's input under that type's own condition
+        data.input.iter().all(|(type_name, input)| {
+            let typed = match (last, data.response_path.last()) {
+                (Some(last), Some(Segment::TypeCondition(type_names, _)))
+                    if type_names.len() > 1 =>
+                {
+                    Some(data.response_path.with_only_type_at(last, type_name))
+                }
+                _ => None,
+            };
+            let path = &typed.as_ref().unwrap_or(&data.response_path).inner;
+            input.items.iter().all(|item| {
+                let wanted = SelectionSet {
+                    items: vec![item.clone()],
+                };
+                let same_subgraph = abstract_typename(supergraph, type_name, &wanted);
+                let returns_it = |other: &FetchStepData| {
+                    let len = other.response_path.inner.len();
+                    if len > path.len() || *other.response_path.inner != path[..len] {
+                        return false;
+                    }
+                    if same_subgraph && other.service_name != data.service_name {
+                        return false;
+                    }
+                    if !other.runs_whenever(data) {
+                        return false;
+                    }
+                    returns_at(other, &path[len..], &wanted)
+                };
+                ancestors
+                    .iter()
+                    .any(|&ancestor| returns_it(&self.graph[ancestor]))
+            })
+        })
+    }
+
+    /// How many steps run one after another up to and including `index`, kept in `depths`.
+    /// A step at the root is 1.
+    fn depth(&self, index: NodeIndex, depths: &mut [u32]) -> u32 {
+        if depths[index.index()] == 0 {
+            depths[index.index()] = 1 + self
+                .parents_of(index)
+                .map(|edge| self.depth(edge.source(), depths))
+                .max()
+                .unwrap_or(0);
+        }
+        depths[index.index()]
+    }
+
+    /// Adds `selection_set` at `fetch_path` of the output of `step`, for the objects at
+    /// `response_path`.
+    fn add_output(
+        &mut self,
+        step: NodeIndex,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        selection_set: SelectionSet,
+    ) -> Result<(), FetchGraphError> {
+        self.get_step_data_mut(step)?
+            .add_output_at(response_path, fetch_path, selection_set)?;
+        Ok(())
+    }
+
+    /// Adds `__typename` at `fetch_path` of the output of `step`, for the objects at
+    /// `response_path`.
+    fn add_output_typename(
+        &mut self,
+        step: NodeIndex,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+    ) -> Result<(), FetchGraphError> {
+        self.get_step_data_mut(step)?
+            .add_output_typename_at(response_path, fetch_path)?;
+        Ok(())
+    }
+
+    /// Adds `selection_set` to the input of `step` for `type_name`.
+    fn add_input(
+        &mut self,
+        step: NodeIndex,
+        type_name: &str,
+        selection_set: &SelectionSet,
+    ) -> Result<(), FetchGraphError> {
+        self.get_step_data_mut(step)?
+            .input
+            .add_to(type_name, selection_set)?;
+        Ok(())
+    }
+
     /// A key or requirement of the objects at `response_path`, the way an entity call reads it.
     fn read_at<'selection>(
         &mut self,
@@ -216,7 +460,7 @@ impl FetchGraph<SingleTypeFetchStep> {
             type_name: selection.type_name,
             selection_set: self
                 .response_keys
-                .input(&place_of(response_path), &selection.selection_set),
+                .input(response_path, &selection.selection_set),
         }
     }
 
@@ -238,15 +482,65 @@ impl FetchGraph<SingleTypeFetchStep> {
             arguments: query_node.selection_arguments().cloned(),
             ..Default::default()
         };
-        let key = self
-            .response_keys
-            .wire_key(&place_of(response_path), &field);
+        let key = self.response_keys.wire_key(response_path, &field);
         (key != field.name).then_some(key)
     }
 }
 
-impl<State> FetchGraph<State> {
-    pub fn all_nodes(&self) -> NodeReferences<'_, FetchStepData<State>> {
+impl FetchGraph {
+    /// The hashes of the entity calls a step in the graph makes, what `children_by_entity_call`
+    /// files it under: `entity_call_hash` for each type it takes, or `batched_call_hash` when it's
+    /// batched.
+    fn entity_call_hashes_of(&self, index: NodeIndex) -> Vec<u64> {
+        let Some(step) = self.graph.node_weight(index) else {
+            return vec![];
+        };
+        if self.several_types.is_batched(index) {
+            return vec![batched_call_hash(
+                &step.service_name,
+                &step.response_path,
+                step.condition.as_ref(),
+            )];
+        }
+        step.input
+            .definition_names()
+            .map(|type_name| {
+                entity_call_hash(
+                    &step.service_name,
+                    type_name,
+                    &step.response_path,
+                    step.condition.as_ref(),
+                )
+            })
+            .collect()
+    }
+
+    /// Whether a step's entity call is for `type_name`: one of the types it takes. A step that
+    /// takes several, see `SelectionAttributes::types`, is the call for each of them.
+    fn is_entity_call_for(&self, index: NodeIndex, type_name: &str) -> bool {
+        self.graph
+            .node_weight(index)
+            .is_some_and(|step| step.input.selections_for_definition(type_name).is_some())
+    }
+
+    /// Files `child` under `parent` for each entity call it makes, see `children_by_entity_call`.
+    pub(super) fn index_entity_calls(&mut self, parent: NodeIndex, child: NodeIndex) {
+        if self.children_by_entity_call.is_none() {
+            return;
+        }
+        let hashes = self.entity_call_hashes_of(child);
+        let Some(index) = self.children_by_entity_call.as_mut() else {
+            return;
+        };
+        for entity_call in hashes {
+            let children = index.entry((parent, entity_call)).or_default();
+            if !children.contains(&child) {
+                children.push(child);
+            }
+        }
+    }
+
+    pub fn all_nodes(&self) -> NodeReferences<'_, FetchStepData> {
         self.graph.node_references()
     }
 
@@ -263,7 +557,7 @@ impl<State> FetchGraph<State> {
     pub fn get_step_data_mut(
         &mut self,
         index: NodeIndex,
-    ) -> Result<&mut FetchStepData<State>, FetchGraphError> {
+    ) -> Result<&mut FetchStepData, FetchGraphError> {
         self.graph.node_weight_mut(index).ok_or_else(|| {
             FetchGraphError::MissingStep(
                 index.index(),
@@ -273,7 +567,7 @@ impl<State> FetchGraph<State> {
     }
 }
 
-impl<State> FetchGraph<State> {
+impl FetchGraph {
     pub fn parents_of(&self, index: NodeIndex) -> petgraph::stable_graph::Edges<'_, (), Directed> {
         self.graph.edges_directed(index, Direction::Incoming)
     }
@@ -291,14 +585,11 @@ impl<State> FetchGraph<State> {
         self.is_descendant_of(a, b) || self.is_descendant_of(b, a)
     }
 
-    pub fn step_indices<'a>(&'a self) -> NodeIndices<'a, FetchStepData<State>> {
+    pub fn step_indices<'a>(&'a self) -> NodeIndices<'a, FetchStepData> {
         self.graph.node_indices()
     }
 
-    pub fn get_step_data(
-        &self,
-        index: NodeIndex,
-    ) -> Result<&FetchStepData<State>, FetchGraphError> {
+    pub fn get_step_data(&self, index: NodeIndex) -> Result<&FetchStepData, FetchGraphError> {
         self.graph.node_weight(index).ok_or_else(|| {
             FetchGraphError::MissingStep(index.index(), String::from("when getting step data"))
         })
@@ -313,17 +604,8 @@ impl<State> FetchGraph<State> {
             return edge.id();
         }
         let edge = self.graph.add_edge(parent_index, child_index, ());
-        if let (Some(index), Some(entity_call)) = (
-            self.children_by_entity_call.as_mut(),
-            self.graph
-                .node_weight(child_index)
-                .and_then(entity_call_hash_of),
-        ) {
-            index
-                .entry((parent_index, entity_call))
-                .or_default()
-                .push(child_index);
-        }
+        // only while the graph is built, see `children_by_entity_call`
+        self.index_entity_calls(parent_index, child_index);
         edge
     }
 
@@ -338,32 +620,9 @@ impl<State> FetchGraph<State> {
         self.graph.remove_node(index).is_some_and(|_| true)
     }
 
-    pub fn add_step(&mut self, data: FetchStepData<State>) -> NodeIndex {
+    pub fn add_step(&mut self, data: FetchStepData) -> NodeIndex {
         self.uses_context |= !data.context_producers.is_empty();
         self.graph.add_node(data)
-    }
-
-    pub fn bfs<F>(&self, root_index: NodeIndex, mut visitor: F) -> Option<NodeIndex>
-    where
-        F: FnMut(&NodeIndex, &FetchStepData<State>) -> bool,
-    {
-        self.graph.node_weight(root_index)?;
-
-        let mut bfs = Bfs::new(&self.graph, root_index);
-
-        while let Some(step_index) = bfs.next(&self.graph) {
-            // Get the data for the current step. bfs.next() should yield valid indices.
-            let step_data = self
-                .graph
-                .node_weight(step_index)
-                .expect("BFS returned invalid node index");
-
-            if visitor(&step_index, step_data) {
-                return Some(step_index);
-            }
-        }
-
-        None
     }
 
     /// Whether a field or fragment that `step_index` gets under `condition` can leave the
@@ -408,7 +667,7 @@ impl<State> FetchGraph<State> {
     }
 }
 
-impl FetchGraph<MultiTypeFetchStep> {
+impl FetchGraph {
     #[instrument(level = "trace", skip_all)]
     pub fn collect_variable_usages(&mut self) -> Result<(), FetchGraphError> {
         let nodes_idx = self.graph.node_indices().collect::<Vec<_>>();
@@ -429,13 +688,7 @@ impl FetchGraph<MultiTypeFetchStep> {
         &mut self,
         index1: NodeIndex,
         index2: NodeIndex,
-    ) -> Result<
-        (
-            &mut FetchStepData<MultiTypeFetchStep>,
-            &mut FetchStepData<MultiTypeFetchStep>,
-        ),
-        FetchGraphError,
-    > {
+    ) -> Result<(&mut FetchStepData, &mut FetchStepData), FetchGraphError> {
         // `index_twice_mut` panics when indexes are equal
         if index1 == index2 {
             return Err(FetchGraphError::SameNodeIndex(index1.index()));
@@ -459,7 +712,7 @@ impl FetchGraph<MultiTypeFetchStep> {
     }
 }
 
-impl<State> Display for FetchGraph<State> {
+impl Display for FetchGraph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "Nodes:")?;
         for node_index in self.graph.node_indices() {
@@ -538,10 +791,7 @@ impl Conditions<'_> {
     }
 }
 
-fn create_noop_fetch_step(
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    created_from_requires: bool,
-) -> NodeIndex {
+fn create_noop_fetch_step(fetch_graph: &mut FetchGraph, created_from_requires: bool) -> NodeIndex {
     let flags = if created_from_requires {
         FetchStepFlags::USED_FOR_REQUIRES
     } else {
@@ -550,30 +800,21 @@ fn create_noop_fetch_step(
 
     let id = fetch_graph.create_fetch_id();
     fetch_graph.add_step(FetchStepData {
-        id,
-        service_name: SubgraphName::any(),
-        response_path: MergePath::default(),
-        input: FetchStepSelections::new_empty(),
-        output: FetchStepSelections::new_empty(),
         flags,
-        condition: None,
-        gated_by: Vec::new(),
-        kind: FetchStepKind::Root,
-        operation_kind: OperationKind::Query,
-        input_rewrites: None,
-        output_rewrites: None,
-        variable_usages: None,
-        variable_definitions: None,
-        mutation_field_position: None,
-        context_rewrites: None,
-        context_variable_definitions: Vec::new(),
-        context_producers: BTreeSet::new(),
+        ..FetchStepData::new(
+            id,
+            SubgraphName::any(),
+            FetchStepKind::Root,
+            OperationKind::Query,
+            MergePath::default(),
+            FetchStepSelections::new_empty(),
+            FetchStepSelections::new_empty(),
+        )
     })
 }
-
 #[allow(clippy::too_many_arguments)]
 fn create_fetch_step_for_entity_call(
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
+    fetch_graph: &mut FetchGraph,
     owner_index: NodeIndex,
     subgraph_name: &SubgraphName,
     input_type_name: &str,
@@ -597,24 +838,18 @@ fn create_fetch_step_for_entity_call(
 
     let id = fetch_graph.create_fetch_id();
     let step_index = fetch_graph.add_step(FetchStepData {
-        id,
-        service_name: subgraph_name.clone(),
-        response_path: response_path.clone(),
-        input,
-        output: FetchStepSelections::new(output_type_name),
         flags,
         condition: condition.cloned(),
         gated_by: conditions.from_root.to_vec(),
-        kind: FetchStepKind::Entity,
-        operation_kind: OperationKind::Query,
-        input_rewrites: None,
-        output_rewrites: None,
-        variable_usages: None,
-        variable_definitions: None,
-        mutation_field_position: None,
-        context_rewrites: None,
-        context_variable_definitions: Vec::new(),
-        context_producers: BTreeSet::new(),
+        ..FetchStepData::new(
+            id,
+            subgraph_name.clone(),
+            FetchStepKind::Entity,
+            OperationKind::Query,
+            response_path.clone(),
+            input,
+            FetchStepSelections::new(output_type_name),
+        )
     });
     fetch_graph.entity_owners.insert(step_index, owner_index);
 
@@ -624,7 +859,7 @@ fn create_fetch_step_for_entity_call(
 // TODO: simplfy args
 #[allow(clippy::too_many_arguments)]
 fn create_fetch_step_for_root_move(
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
+    fetch_graph: &mut FetchGraph,
     root_step_index: NodeIndex,
     subgraph_name: &SubgraphName,
     type_name: &str,
@@ -636,24 +871,18 @@ fn create_fetch_step_for_root_move(
     let condition = conditions.current;
     let id = fetch_graph.create_fetch_id();
     let idx = fetch_graph.add_step(FetchStepData {
-        id,
-        service_name: subgraph_name.clone(),
-        response_path: response_path.clone(),
-        input: FetchStepSelections::new(type_name),
-        output: FetchStepSelections::new(type_name),
-        flags: FetchStepFlags::empty(),
         condition: condition.cloned(),
         gated_by: conditions.from_root.to_vec(),
-        kind: FetchStepKind::Root,
-        operation_kind,
-        variable_usages: None,
-        variable_definitions: None,
-        input_rewrites: None,
-        output_rewrites: None,
         mutation_field_position,
-        context_rewrites: None,
-        context_variable_definitions: Vec::new(),
-        context_producers: BTreeSet::new(),
+        ..FetchStepData::new(
+            id,
+            subgraph_name.clone(),
+            FetchStepKind::Root,
+            operation_kind,
+            response_path.clone(),
+            FetchStepSelections::new(type_name),
+            FetchStepSelections::new(type_name),
+        )
     });
 
     fetch_graph.connect(root_step_index, idx);
@@ -662,7 +891,9 @@ fn create_fetch_step_for_root_move(
 }
 
 /// The entity call a step makes, the part a step gets reused on: its subgraph, input type,
-/// response path and condition.
+/// response path and condition. Without the types of the type conditions on the path: a step
+/// can take more of those later, see `take_type`, and it's still found. The steps found still get
+/// their path compared.
 fn entity_call_hash(
     subgraph_name: &SubgraphName,
     input_type_name: &str,
@@ -675,76 +906,114 @@ fn entity_call_hash(
     subgraph_name.hash(&mut hasher);
     input_type_name.hash(&mut hasher);
     condition.hash(&mut hasher);
-    response_path.hash(&mut hasher);
+    hash_without_types(&response_path.inner, &mut hasher);
     hasher.finish()
 }
 
-/// `entity_call_hash` of a step already in the graph.
-fn entity_call_hash_of<State>(step: &FetchStepData<State>) -> Option<u64> {
-    let input_type_name = step.input.first_definition_name()?;
-    Some(entity_call_hash(
-        &step.service_name,
-        input_type_name,
-        &step.response_path,
-        step.condition.as_ref(),
-    ))
+/// Hashes `segments` without the types of their type conditions.
+fn hash_without_types(segments: &[Segment], hasher: &mut ahash::AHasher) {
+    use std::hash::Hash;
+
+    segments.len().hash(hasher);
+    for segment in segments {
+        match segment {
+            Segment::TypeCondition(_, condition) => {
+                0u8.hash(hasher);
+                condition.hash(hasher);
+            }
+            segment => {
+                1u8.hash(hasher);
+                segment.hash(hasher);
+            }
+        }
+    }
 }
 
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-fn ensure_fetch_step_for_subgraph(
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    parent_fetch_step_index: NodeIndex,
-    subgraph_name: &SubgraphName,
-    input_type_name: &str,
-    output_type_name: &str,
-    response_path: &MergePath,
-    key: Option<&TypeAwareSelection<'_>>,
-    requires: Option<&TypeAwareSelection<'_>>,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<NodeIndex, FetchGraphError> {
-    let condition = conditions.current;
-    let matching_child_index = if requires.is_some() {
-        None
-    } else {
-        fetch_graph
-            .same_entity_calls(
-                parent_fetch_step_index,
-                subgraph_name,
-                input_type_name,
-                response_path,
-                condition,
-            )
-            .find(|&child_index| {
-                fetch_graph.get_step_data(child_index).is_ok_and(|step| {
-                    step.matches_entity_call(
-                        subgraph_name,
-                        input_type_name,
-                        response_path,
-                        condition,
-                        conditions.from_root,
-                    )
-                        // the requested key fields have to be part of the input
-                        && key.is_none_or(|key| {
-                            step.input.definition_name() == key.type_name
-                                && step.input.selection_set().contains(&key.selection_set)
-                        })
-                        // a step made for requirements is only reused for requirements, and
-                        // the other way around: the optimizations keep the two apart too
-                        && step.flags.contains(FetchStepFlags::USED_FOR_REQUIRES)
-                            == created_from_requires
-                })
+/// Whether reading `nodes` takes a fetch of its own: an entity call or a reentry somewhere in
+/// them, or a requirement.
+fn takes_another_fetch(graph: &Graph<'_>, nodes: &[Rc<QueryTreeNode>]) -> bool {
+    nodes.iter().any(|node| {
+        !node.requirements.is_empty()
+            || node.context.is_some()
+            || node.edge_from_parent.is_some_and(|edge| {
+                !matches!(
+                    graph.edge(edge),
+                    Ok(Edge::FieldMove(_) | Edge::AbstractMove(_) | Edge::Selfie(_))
+                )
             })
-    };
+            || takes_another_fetch(graph, &node.children)
+    })
+}
+
+/// An entity call to find or make a step for: to `subgraph_name` under `parent`, for the objects
+/// of `input_type_name` at `response_path`, read with `key`.
+#[derive(Clone, Copy)]
+struct EntityCall<'a> {
+    parent: NodeIndex,
+    subgraph_name: &'a SubgraphName,
+    input_type_name: &'a str,
+    output_type_name: &'a str,
+    response_path: &'a MergePath,
+    key: &'a TypeAwareSelection<'a>,
+    conditions: Conditions<'a>,
+    /// Made while planning what a field with `@requires` needs.
+    created_from_requires: bool,
+}
+
+/// A step for `call`: one made for the same call when there is one, or a new one. `batchable`
+/// calls go to one step with the calls for other types at the same spot, see
+/// `ensure_batched_fetch_step`.
+fn ensure_fetch_step_for_subgraph(
+    fetch_graph: &mut FetchGraph,
+    call: EntityCall<'_>,
+    batchable: bool,
+) -> Result<NodeIndex, FetchGraphError> {
+    let EntityCall {
+        parent: parent_fetch_step_index,
+        subgraph_name,
+        input_type_name,
+        output_type_name,
+        response_path,
+        key,
+        conditions,
+        created_from_requires,
+    } = call;
+    if batchable && joins_other_types(response_path, input_type_name, output_type_name) {
+        return ensure_batched_fetch_step(fetch_graph, call);
+    }
+    let condition = conditions.current;
+    let matching_child_index = fetch_graph
+        .same_entity_calls(
+            parent_fetch_step_index,
+            subgraph_name,
+            input_type_name,
+            response_path,
+            condition,
+        )
+        .find(|&child_index| {
+            fetch_graph.is_entity_call_for(child_index, input_type_name)
+                && fetch_graph.get_step_data(child_index).is_ok_and(|step| {
+                    step.matches_entity_call(
+                    subgraph_name,
+                    response_path,
+                    condition,
+                    conditions.from_root,
+                )
+                    // the requested key fields have to be part of the input
+                    && step.input.contains(key.type_name, &key.selection_set)
+                    // a step made for requirements is only reused for requirements, and the
+                    // other way around: the optimizations keep the two apart too
+                    && step.flags.contains(FetchStepFlags::USED_FOR_REQUIRES)
+                        == created_from_requires
+                })
+        });
 
     match matching_child_index {
         Some(idx) => {
             trace!(
-                "found existing fetch step [{}] for entity move requirement({}) key({}) in children of {}",
+                "found existing fetch step [{}] for entity move key({}) in children of {}",
                 idx.index(),
-                requires.map(|r| r.to_string()).unwrap_or_default(),
-                key.map(|r| r.to_string()).unwrap_or_default(),
+                key,
                 parent_fetch_step_index.index(),
             );
             Ok(idx)
@@ -758,20 +1027,20 @@ fn ensure_fetch_step_for_subgraph(
                 output_type_name,
                 response_path,
                 conditions,
-                created_from_requires || requires.is_some(),
+                created_from_requires,
             );
-            if let Some(selection) = key {
-                let step = fetch_graph.get_step_data_mut(step_index)?;
-                step.input.add(&selection.selection_set)?
+            let step = fetch_graph.get_step_data_mut(step_index)?;
+            if created_from_requires {
+                step.flags |= FetchStepFlags::FETCHES_REQUIREMENTS;
             }
+            step.input.add(&key.selection_set)?;
 
             trace!(
-                "created a new fetch step [{}] subgraph({}) type({}) requirement({}) key({}) in children of {}",
+                "created a new fetch step [{}] subgraph({}) type({}) key({}) in children of {}",
                 step_index.index(),
                 subgraph_name,
                 input_type_name,
-                requires.map(|r| r.to_string()).unwrap_or_default(),
-                key.map(|r| r.to_string()).unwrap_or_default(),
+                key,
                 parent_fetch_step_index.index(),
             );
 
@@ -781,7 +1050,7 @@ fn ensure_fetch_step_for_subgraph(
 }
 
 fn ensure_fetch_step_for_requirement(
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
+    fetch_graph: &mut FetchGraph,
     parent_fetch_step_index: NodeIndex,
     subgraph_name: &SubgraphName,
     type_name: &str,
@@ -799,18 +1068,18 @@ fn ensure_fetch_step_for_requirement(
             condition,
         )
         .find(|&child_index| {
-            fetch_graph.get_step_data(child_index).is_ok_and(|step| {
-                step.matches_entity_call(
-                    subgraph_name,
-                    type_name,
-                    response_path,
-                    condition,
-                    conditions.from_root,
-                ) && step.context_rewrites.is_none()
-                    && step
-                        .input
-                        .contains(requirement.type_name, &requirement.selection_set)
-            })
+            fetch_graph.is_entity_call_for(child_index, type_name)
+                && fetch_graph.get_step_data(child_index).is_ok_and(|step| {
+                    step.matches_entity_call(
+                        subgraph_name,
+                        response_path,
+                        condition,
+                        conditions.from_root,
+                    ) && step.context_rewrites.is_none()
+                        && step
+                            .input
+                            .contains(requirement.type_name, &requirement.selection_set)
+                })
         });
 
     match matching_child_index {
@@ -848,126 +1117,108 @@ fn ensure_fetch_step_for_requirement(
     }
 }
 
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace", skip_all, fields(
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace", skip_all, fields(
   count = query_node.children.len(),
   parent_fetch_step_index = parent_fetch_step_index.index(),
   requiring_fetch_step_index = requiring_fetch_step_index.map(|s| s.index()),
   fetch_path = fetch_path.to_string(),
   response_path = response_path.to_string()
 ))]
-fn process_children_for_fetch_steps(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    if query_node.children.is_empty() {
-        return Ok(vec![parent_fetch_step_index]);
-    }
+    #[allow(clippy::too_many_arguments)]
+    fn process_children_for_fetch_steps(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        if query_node.children.is_empty() {
+            return Ok(vec![parent_fetch_step_index]);
+        }
 
-    let mut leaf_fetch_step_indexes: Vec<NodeIndex> = vec![];
-    for sub_step in query_node.children.iter() {
-        leaf_fetch_step_indexes.extend(process_query_node(
-            graph,
-            fetch_graph,
-            supergraph,
-            override_context,
-            sub_step,
-            Some(parent_fetch_step_index),
+        let mut leaf_fetch_step_indexes: Vec<NodeIndex> = vec![];
+        for sub_step in query_node.children.iter() {
+            leaf_fetch_step_indexes.extend(self.process_query_node(
+                sub_step,
+                Some(parent_fetch_step_index),
+                response_path,
+                fetch_path,
+                requiring_fetch_step_index,
+                conditions,
+                created_from_requires,
+            )?);
+        }
+
+        Ok(leaf_fetch_step_indexes)
+    }
+}
+
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace",skip_all, fields(
+  count = query_node.requirements.len(),
+  fetch_path = fetch_path.to_string(),
+  response_path = response_path.to_string()
+))]
+    fn process_requirements_for_fetch_steps(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        conditions: Conditions<'_>,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+    ) -> Result<(), FetchGraphError> {
+        if query_node.requirements.is_empty() {
+            return Ok(());
+        }
+
+        for req_query_node in query_node.requirements.iter() {
+            self.process_query_node(
+                req_query_node,
+                Some(parent_fetch_step_index),
+                response_path,
+                fetch_path,
+                requiring_fetch_step_index,
+                conditions,
+                true,
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
+impl<'a> Builder<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn process_noop_edge(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: Option<NodeIndex>,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        // We're at the root
+        let fetch_step_index = parent_fetch_step_index.unwrap_or_else(|| {
+            create_noop_fetch_step(&mut self.fetch_graph, created_from_requires)
+        });
+
+        self.process_children_for_fetch_steps(
+            query_node,
+            fetch_step_index,
             response_path,
             fetch_path,
             requiring_fetch_step_index,
             conditions,
             created_from_requires,
-        )?);
+        )
     }
-
-    Ok(leaf_fetch_step_indexes)
-}
-
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace",skip_all, fields(
-  count = query_node.requirements.len(),
-  fetch_path = fetch_path.to_string(),
-  response_path = response_path.to_string()
-))]
-fn process_requirements_for_fetch_steps(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    conditions: Conditions<'_>,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-) -> Result<(), FetchGraphError> {
-    if query_node.requirements.is_empty() {
-        return Ok(());
-    }
-
-    for req_query_node in query_node.requirements.iter() {
-        process_query_node(
-            graph,
-            fetch_graph,
-            supergraph,
-            override_context,
-            req_query_node,
-            Some(parent_fetch_step_index),
-            response_path,
-            fetch_path,
-            requiring_fetch_step_index,
-            conditions,
-            true,
-        )?;
-    }
-
-    Ok(())
-}
-
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-fn process_noop_edge(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: Option<NodeIndex>,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    // We're at the root
-    let fetch_step_index = parent_fetch_step_index
-        .unwrap_or_else(|| create_noop_fetch_step(fetch_graph, created_from_requires));
-
-    process_children_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        fetch_step_index,
-        response_path,
-        fetch_path,
-        requiring_fetch_step_index,
-        conditions,
-        created_from_requires,
-    )
 }
 
 /// The object types an entity call asks something of, when it's all in their fragments: every
@@ -983,8 +1234,8 @@ fn only_asked_types<'a>(
         };
         match graph.edge(edge_index)? {
             Edge::AbstractMove(type_name) => {
-                if !types.contains(&type_name.as_str()) {
-                    types.push(type_name.as_str());
+                if !types.contains(type_name) {
+                    types.push(type_name);
                 }
             }
             Edge::FieldMove(field_move) if field_move.name == "__typename" => {}
@@ -994,683 +1245,660 @@ fn only_asked_types<'a>(
     Ok(types)
 }
 
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace",skip_all, fields(
-  edge = graph.pretty_print_edge(edge_index, false),
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace",skip_all, fields(
+  edge = self.graph.pretty_print_edge(edge_index, false),
   parent_fetch_step_index = parent_fetch_step_index.index(),
   requiring_fetch_step_index = requiring_fetch_step_index.map(|f| f.index()),
 ))]
-fn process_entity_move_edge(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    edge_index: EdgeIndex,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    let edge = graph.edge(edge_index)?;
-    let (requirement, is_interface) = match edge {
-        Edge::EntityMove(em) => (
-            TypeAwareSelection {
-                selection_set: em.requirements.selection_set.clone(),
-                type_name: em.requirements.type_name,
-            },
-            em.is_interface,
-        ),
-        _ => {
-            return Err(FetchGraphError::UnexpectedEdgeMove(
-                "EntityMove".to_string(),
-            ))
-        }
-    };
-    let mut requirement = fetch_graph.read_at(response_path, &requirement);
-
-    let head_node_index = graph.get_edge_head(&edge_index)?;
-    let head_type = match graph.node(head_node_index)? {
-        Node::SubgraphType(t) => t,
-        _ => return Err(FetchGraphError::ExpectedSubgraphType),
-    };
-    let input_type_name = &head_type.name;
-
-    // A key of an interface, like `Animal @key(fields: "id")`, sends every animal. When all that's
-    // asked of them is in `... on Dog` and `... on Cat`, a Bird would go with nothing to ask of
-    // it, so the input only takes the types that are asked for. Not from an
-    // `@interfaceObject` though, its data has the interface's name in `__typename`.
-    let asked_types = only_asked_types(graph, query_node)?;
-    let narrowed = is_interface && !head_type.is_interface_object && !asked_types.is_empty();
-    if narrowed {
-        requirement.selection_set = SelectionSet {
-            items: asked_types
-                .into_iter()
-                .map(|type_name| {
-                    SelectionItem::InlineFragment(InlineFragmentSelection {
-                        type_condition: type_name.to_string(),
-                        selections: requirement.selection_set.clone(),
-                        skip_if: None,
-                        include_if: None,
-                    })
-                })
-                .collect(),
+    #[allow(clippy::too_many_arguments)]
+    fn process_entity_move_edge(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        edge_index: EdgeIndex,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        let graph = self.graph;
+        let edge = graph.edge(edge_index)?;
+        let (requirement, is_interface) = match edge {
+            Edge::EntityMove(em) => (&em.requirements, em.is_interface),
+            _ => {
+                return Err(FetchGraphError::UnexpectedEdgeMove(
+                    "EntityMove".to_string(),
+                ))
+            }
         };
-    }
+        let mut requirement = self.fetch_graph.read_at(response_path, requirement);
 
-    let tail_node_index = graph.get_edge_tail(&edge_index)?;
-    let tail_node = graph.node(tail_node_index)?;
-    let (output_type_name, subgraph_name) = match tail_node {
-        Node::SubgraphType(t) => (&t.name, &t.subgraph),
-        _ => return Err(FetchGraphError::ExpectedSubgraphType),
-    };
+        let head_node_index = graph.get_edge_head(&edge_index)?;
+        let head_type = match graph.node(head_node_index)? {
+            Node::SubgraphType(t) => t,
+            _ => return Err(FetchGraphError::ExpectedSubgraphType),
+        };
+        let input_type_name = &head_type.name;
 
-    let fetch_step_index = ensure_fetch_step_for_subgraph(
-        fetch_graph,
-        parent_fetch_step_index,
-        subgraph_name,
-        input_type_name,
-        output_type_name,
-        response_path,
-        Some(&requirement),
-        None,
-        conditions,
-        created_from_requires,
-    )?;
-    fetch_graph
-        .entity_sources
-        .entry(fetch_step_index)
-        .or_insert(head_node_index);
-    fetch_graph
-        .entity_moves
-        .entry(fetch_step_index)
-        .or_insert(edge_index);
+        // A key of an interface, like `Animal @key(fields: "id")`, sends every animal. When all that's
+        // asked of them is in `... on Dog` and `... on Cat`, a Bird would go with nothing to ask of
+        // it, so the input only takes the types that are asked for. Not from an
+        // `@interfaceObject` though, its data has the interface's name in `__typename`.
+        let asked_types = only_asked_types(graph, query_node)?;
+        let narrowed = is_interface && !head_type.is_interface_object && !asked_types.is_empty();
+        if narrowed {
+            requirement.selection_set = SelectionSet {
+                items: asked_types
+                    .into_iter()
+                    .map(|type_name| {
+                        SelectionItem::InlineFragment(InlineFragmentSelection {
+                            type_condition: type_name.to_string(),
+                            selections: requirement.selection_set.clone(),
+                            skip_if: None,
+                            include_if: None,
+                        })
+                    })
+                    .collect(),
+            };
+        }
 
-    let fetch_step = fetch_graph.get_step_data_mut(fetch_step_index)?;
-    trace!(
-        "adding input requirement '{}' to fetch step [{}]",
-        requirement,
-        fetch_step_index.index()
-    );
-    fetch_step.input.add(&requirement.selection_set)?;
+        let tail_node_index = graph.get_edge_tail(&edge_index)?;
+        let tail_node = graph.node(tail_node_index)?;
+        let (output_type_name, subgraph_name) = match tail_node {
+            Node::SubgraphType(t) => (&t.name, &t.subgraph),
+            _ => return Err(FetchGraphError::ExpectedSubgraphType),
+        };
 
-    if is_interface && !narrowed {
-        // We use `output_type_name` as there's no connection from `Interface` to `Object`,
-        // it's always Object -> Interface.
+        let fetch_step_index = ensure_fetch_step_for_subgraph(
+            &mut self.fetch_graph,
+            EntityCall {
+                parent: parent_fetch_step_index,
+                subgraph_name,
+                input_type_name,
+                output_type_name,
+                response_path,
+                key: &requirement,
+                conditions,
+                created_from_requires,
+            },
+            // a key that takes another fetch first makes this call wait, and a call it joins
+            // would wait with it. The batching pass after the build knows where they all run
+            !is_interface
+                && !head_type.is_interface_object
+                && !takes_another_fetch(graph, &query_node.requirements),
+        )?;
+        self.fetch_graph
+            .entity_sources
+            .entry((fetch_step_index, tail_node_index))
+            .or_insert(head_node_index);
+        self.fetch_graph
+            .entity_moves
+            .entry((fetch_step_index, tail_node_index))
+            .or_insert(edge_index);
+
         trace!(
-            "adding input rewrite '... on {} {{ __typename }}' to '{}' of [{}]",
-            output_type_name,
-            output_type_name,
+            "adding input requirement '{}' to fetch step [{}]",
+            requirement,
             fetch_step_index.index()
         );
+        add_input_for_types(
+            &mut self.fetch_graph,
+            fetch_step_index,
+            response_path,
+            input_type_name,
+            &requirement.selection_set,
+        )?;
+        let fetch_step = self.fetch_graph.get_step_data_mut(fetch_step_index)?;
 
-        fetch_step.add_input_rewrite(FetchRewrite::ValueSetter(ValueSetter {
-            path: vec![
-                FetchNodePathSegment::typename_equals_from_type(output_type_name.to_string()),
-                FetchNodePathSegment::Key("__typename".to_string()),
-            ],
-            set_value_to: output_type_name.to_string(),
-        }));
+        if is_interface && !narrowed {
+            // We use `output_type_name` as there's no connection from `Interface` to `Object`,
+            // it's always Object -> Interface.
+            trace!(
+                "adding input rewrite '... on {} {{ __typename }}' to '{}' of [{}]",
+                output_type_name,
+                output_type_name,
+                fetch_step_index.index()
+            );
 
-        fetch_step
-            .flags
-            .insert(FetchStepFlags::USED_FOR_TYPE_CONDITION);
+            fetch_step.add_input_rewrite(FetchRewrite::ValueSetter(ValueSetter {
+                path: vec![
+                    FetchNodePathSegment::typename_equals_from_type(output_type_name.to_string()),
+                    FetchNodePathSegment::Key("__typename".to_string()),
+                ],
+                set_value_to: output_type_name.to_string(),
+            }));
+
+            fetch_step
+                .flags
+                .insert(FetchStepFlags::USED_FOR_TYPE_CONDITION);
+        }
+
+        self.fetch_graph
+            .add_output_typename(parent_fetch_step_index, response_path, fetch_path)?;
+
+        // Make the fetch step a child of the parent fetch step
+        trace!(
+            "connecting fetch step to parent [{}] -> [{}]",
+            parent_fetch_step_index.index(),
+            fetch_step_index.index()
+        );
+        self.fetch_graph
+            .connect(parent_fetch_step_index, fetch_step_index);
+
+        self.process_requirements_for_fetch_steps(
+            query_node,
+            parent_fetch_step_index,
+            Some(fetch_step_index),
+            conditions,
+            response_path,
+            fetch_path,
+        )?;
+
+        self.process_children_for_fetch_steps(
+            query_node,
+            fetch_step_index,
+            response_path,
+            &MergePath::default(),
+            requiring_fetch_step_index,
+            conditions,
+            created_from_requires,
+        )
     }
-
-    let parent_fetch_step = fetch_graph.get_step_data_mut(parent_fetch_step_index)?;
-    parent_fetch_step
-        .output
-        .add_selection_typename(fetch_path)?;
-
-    // Make the fetch step a child of the parent fetch step
-    trace!(
-        "connecting fetch step to parent [{}] -> [{}]",
-        parent_fetch_step_index.index(),
-        fetch_step_index.index()
-    );
-    fetch_graph.connect(parent_fetch_step_index, fetch_step_index);
-
-    process_requirements_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        parent_fetch_step_index,
-        Some(fetch_step_index),
-        conditions,
-        response_path,
-        fetch_path,
-    )?;
-
-    process_children_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        fetch_step_index,
-        response_path,
-        &MergePath::default(),
-        requiring_fetch_step_index,
-        conditions,
-        created_from_requires,
-    )
 }
 
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace",skip_all, fields(
-  edge = graph.pretty_print_edge(edge_index, false),
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace",skip_all, fields(
+  edge = self.graph.pretty_print_edge(edge_index, false),
   parent_fetch_step_index = parent_fetch_step_index.index(),
   requiring_fetch_step_index = requiring_fetch_step_index.map(|f| f.index()),
 ))]
-fn process_interface_object_type_move_edge(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    edge_index: EdgeIndex,
-    object_type_name: &str,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    let edge = graph.edge(edge_index)?;
-    let requirement = match edge {
-        Edge::InterfaceObjectTypeMove(m) => TypeAwareSelection {
-            selection_set: m.requirements.selection_set.clone(),
-            type_name: m.requirements.type_name,
-        },
-        _ => {
-            return Err(FetchGraphError::UnexpectedEdgeMove(
-                "InterfaceObjectTypeMove".to_string(),
-            ))
+    #[allow(clippy::too_many_arguments)]
+    fn process_interface_object_type_move_edge(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        edge_index: EdgeIndex,
+        object_type_name: &str,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        let graph = self.graph;
+        let edge = graph.edge(edge_index)?;
+        let requirement = match edge {
+            Edge::InterfaceObjectTypeMove(m) => &m.requirements,
+            _ => {
+                return Err(FetchGraphError::UnexpectedEdgeMove(
+                    "InterfaceObjectTypeMove".to_string(),
+                ))
+            }
+        };
+        let requirement = self.fetch_graph.read_at(response_path, requirement);
+
+        let head_node_index = graph.get_edge_head(&edge_index)?;
+        let head_node = graph.node(head_node_index)?;
+        let head_subgraph_name = match head_node {
+            Node::SubgraphType(t) => &t.subgraph,
+            _ => return Err(FetchGraphError::ExpectedSubgraphType),
+        };
+
+        let tail_node_index = graph.get_edge_tail(&edge_index)?;
+        let tail_node = graph.node(tail_node_index)?;
+        let (interface_type_name, subgraph_name) = match tail_node {
+            Node::SubgraphType(t) => (&t.name, &t.subgraph),
+            // todo: FetchGraphError::MissingSubgraphName(tail_node.clone())
+            _ => return Err(FetchGraphError::ExpectedSubgraphType),
+        };
+
+        let step_for_children_index = ensure_fetch_step_for_subgraph(
+            &mut self.fetch_graph,
+            EntityCall {
+                parent: parent_fetch_step_index,
+                subgraph_name,
+                input_type_name: object_type_name,
+                output_type_name: interface_type_name,
+                response_path,
+                key: &requirement,
+                conditions,
+                created_from_requires,
+            },
+            false,
+        )?;
+
+        trace!(
+            "adding input requirement '{}' to fetch step [{}]",
+            requirement,
+            step_for_children_index.index()
+        );
+        let requirement_node_index = query_node.requirements.first().unwrap().node_index;
+        let key_to_reenter_subgraph = self
+            .find_satisfiable_key(requirement_node_index, requirement_node_index, false)?
+            .ok_or_else(no_satisfiable_key)?;
+        let key_to_reenter_subgraph = &self
+            .fetch_graph
+            .read_at(response_path, key_to_reenter_subgraph);
+        let step_for_children = self
+            .fetch_graph
+            .get_step_data_mut(step_for_children_index)?;
+        step_for_children.input.add(&requirement.selection_set)?;
+        trace!(
+            "adding key '{}' to fetch step [{}]",
+            key_to_reenter_subgraph,
+            step_for_children_index.index()
+        );
+        step_for_children
+            .input
+            .add(&key_to_reenter_subgraph.selection_set)?;
+
+        trace!(
+            "adding input rewrite '... on {} {{ __typename }}' to '{}' of [{}]",
+            interface_type_name,
+            interface_type_name,
+            step_for_children_index.index()
+        );
+        step_for_children.add_input_rewrite(FetchRewrite::ValueSetter(ValueSetter {
+            path: vec![
+                FetchNodePathSegment::typename_equals_from_type(interface_type_name.to_string()),
+                FetchNodePathSegment::Key("__typename".to_string()),
+            ],
+            set_value_to: interface_type_name.to_string(),
+        }));
+
+        self.fetch_graph
+            .add_output_typename(parent_fetch_step_index, response_path, fetch_path)?;
+
+        // In all cases it's `__typename` that needs to be resolved by another subgraph.
+        trace!("Creating a fetch step for requirement of @interfaceObject");
+        let step_for_requirements_index = create_fetch_step_for_entity_call(
+            &mut self.fetch_graph,
+            parent_fetch_step_index,
+            head_subgraph_name,
+            object_type_name,
+            interface_type_name,
+            response_path,
+            conditions,
+            false,
+        );
+        let step_for_requirements = self
+            .fetch_graph
+            .get_step_data_mut(step_for_requirements_index)?;
+        trace!(
+            "Adding {} to fetch([{}]).input",
+            key_to_reenter_subgraph,
+            step_for_requirements_index.index()
+        );
+        step_for_requirements
+            .input
+            .add(&key_to_reenter_subgraph.selection_set)?;
+
+        //
+        // Given `f0 { ... on User { f1 } }` where f1 is a field contributed by @interfaceObject,
+        // the requirement to resolve `f1` with `User` type condition is a real value of `__typename` field.
+        // - step_for_requirements    -> __typename
+        // - step_for_children        -> f1
+        // - parent                   -> f0
+        //
+        // parent -> step_for_requirements -> step_for_children
+        //
+        // f0 -> __typename -> f1
+        //
+
+        self.fetch_graph
+            .connect(parent_fetch_step_index, step_for_requirements_index);
+
+        trace!("Processing requirements");
+        let leaf_fetch_step_indexes = self.process_query_node(
+            query_node.requirements.first().unwrap(),
+            Some(step_for_requirements_index),
+            response_path,
+            &MergePath::default(),
+            None,
+            conditions,
+            true,
+        )?;
+
+        if leaf_fetch_step_indexes.is_empty() {
+            self.fetch_graph
+                .connect(step_for_requirements_index, step_for_children_index);
+        } else {
+            for idx in leaf_fetch_step_indexes {
+                self.fetch_graph.connect(idx, step_for_children_index);
+            }
         }
-    };
-    let requirement = fetch_graph.read_at(response_path, &requirement);
 
-    let head_node_index = graph.get_edge_head(&edge_index)?;
-    let head_node = graph.node(head_node_index)?;
-    let head_subgraph_name = match head_node {
-        Node::SubgraphType(t) => &t.subgraph,
-        _ => return Err(FetchGraphError::ExpectedSubgraphType),
-    };
-
-    let tail_node_index = graph.get_edge_tail(&edge_index)?;
-    let tail_node = graph.node(tail_node_index)?;
-    let (interface_type_name, subgraph_name) = match tail_node {
-        Node::SubgraphType(t) => (&t.name, &t.subgraph),
-        // todo: FetchGraphError::MissingSubgraphName(tail_node.clone())
-        _ => return Err(FetchGraphError::ExpectedSubgraphType),
-    };
-
-    let step_for_children_index = ensure_fetch_step_for_subgraph(
-        fetch_graph,
-        parent_fetch_step_index,
-        subgraph_name,
-        object_type_name,
-        interface_type_name,
-        response_path,
-        Some(&requirement),
-        None,
-        conditions,
-        created_from_requires,
-    )?;
-
-    trace!(
-        "adding input requirement '{}' to fetch step [{}]",
-        requirement,
-        step_for_children_index.index()
-    );
-    let requirement_node_index = query_node.requirements.first().unwrap().node_index;
-    let key_to_reenter_subgraph = find_satisfiable_key(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        requirement_node_index,
-        requirement_node_index,
-        false,
-    )?
-    .ok_or_else(no_satisfiable_key)?;
-    let key_to_reenter_subgraph = &fetch_graph.read_at(response_path, key_to_reenter_subgraph);
-    let step_for_children = fetch_graph.get_step_data_mut(step_for_children_index)?;
-    step_for_children.input.add(&requirement.selection_set)?;
-    trace!(
-        "adding key '{}' to fetch step [{}]",
-        key_to_reenter_subgraph,
-        step_for_children_index.index()
-    );
-    step_for_children
-        .input
-        .add(&key_to_reenter_subgraph.selection_set)?;
-
-    trace!(
-        "adding input rewrite '... on {} {{ __typename }}' to '{}' of [{}]",
-        interface_type_name,
-        interface_type_name,
-        step_for_children_index.index()
-    );
-    step_for_children.add_input_rewrite(FetchRewrite::ValueSetter(ValueSetter {
-        path: vec![
-            FetchNodePathSegment::typename_equals_from_type(interface_type_name.to_string()),
-            FetchNodePathSegment::Key("__typename".to_string()),
-        ],
-        set_value_to: interface_type_name.to_string(),
-    }));
-
-    let parent_fetch_step = fetch_graph.get_step_data_mut(parent_fetch_step_index)?;
-    parent_fetch_step
-        .output
-        .add_selection_typename(fetch_path)?;
-
-    // In all cases it's `__typename` that needs to be resolved by another subgraph.
-    trace!("Creating a fetch step for requirement of @interfaceObject");
-    let step_for_requirements_index = create_fetch_step_for_entity_call(
-        fetch_graph,
-        parent_fetch_step_index,
-        head_subgraph_name,
-        object_type_name,
-        interface_type_name,
-        response_path,
-        conditions,
-        false,
-    );
-    let step_for_requirements = fetch_graph.get_step_data_mut(step_for_requirements_index)?;
-    trace!(
-        "Adding {} to fetch([{}]).input",
-        key_to_reenter_subgraph,
-        step_for_requirements_index.index()
-    );
-    step_for_requirements
-        .input
-        .add(&key_to_reenter_subgraph.selection_set)?;
-
-    //
-    // Given `f0 { ... on User { f1 } }` where f1 is a field contributed by @interfaceObject,
-    // the requirement to resolve `f1` with `User` type condition is a real value of `__typename` field.
-    // - step_for_requirements    -> __typename
-    // - step_for_children        -> f1
-    // - parent                   -> f0
-    //
-    // parent -> step_for_requirements -> step_for_children
-    //
-    // f0 -> __typename -> f1
-    //
-
-    fetch_graph.connect(parent_fetch_step_index, step_for_requirements_index);
-
-    trace!("Processing requirements");
-    let leaf_fetch_step_indexes = process_query_node(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node.requirements.first().unwrap(),
-        Some(step_for_requirements_index),
-        response_path,
-        &MergePath::default(),
-        None,
-        conditions,
-        true,
-    )?;
-
-    if leaf_fetch_step_indexes.is_empty() {
-        fetch_graph.connect(step_for_requirements_index, step_for_children_index);
-    } else {
-        for idx in leaf_fetch_step_indexes {
-            fetch_graph.connect(idx, step_for_children_index);
-        }
+        trace!("Processing children");
+        self.process_children_for_fetch_steps(
+            query_node,
+            step_for_children_index,
+            response_path,
+            &MergePath::default(),
+            requiring_fetch_step_index,
+            conditions,
+            created_from_requires,
+        )
     }
-
-    trace!("Processing children");
-    process_children_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        step_for_children_index,
-        response_path,
-        &MergePath::default(),
-        requiring_fetch_step_index,
-        conditions,
-        created_from_requires,
-    )
 }
 
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace",skip_all, fields(
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace",skip_all, fields(
   subgraph = subgraph_name.0,
   type_name = type_name,
   parent_fetch_step_index = parent_fetch_step_index.index(),
 ))]
-fn process_subgraph_entrypoint_edge(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    subgraph_name: &SubgraphName,
-    type_name: &str,
-    operation_kind: OperationKind,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    let fetch_step_index = create_fetch_step_for_root_move(
-        fetch_graph,
-        parent_fetch_step_index,
-        subgraph_name,
-        type_name,
-        operation_kind,
-        query_node.mutation_field_position,
-        &MergePath::default(),
-        conditions.without_current(),
-    );
+    #[allow(clippy::too_many_arguments)]
+    fn process_subgraph_entrypoint_edge(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        subgraph_name: &SubgraphName,
+        type_name: &str,
+        operation_kind: OperationKind,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        let fetch_step_index = create_fetch_step_for_root_move(
+            &mut self.fetch_graph,
+            parent_fetch_step_index,
+            subgraph_name,
+            type_name,
+            operation_kind,
+            query_node.mutation_field_position,
+            &MergePath::default(),
+            conditions.without_current(),
+        );
 
-    process_children_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        fetch_step_index,
-        &MergePath::default(),
-        &MergePath::default(),
-        None,
-        conditions.without_current(),
-        created_from_requires,
-    )
+        self.process_children_for_fetch_steps(
+            query_node,
+            fetch_step_index,
+            &MergePath::default(),
+            &MergePath::default(),
+            None,
+            conditions.without_current(),
+            created_from_requires,
+        )
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace",skip_all, fields(
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace",skip_all, fields(
   parent_fetch_step_index = parent_fetch_step_index.index(),
 ))]
-fn process_subgraph_reentry(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    edge_index: EdgeIndex,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    created_from_requires: bool,
-    reentry_move: &ReentryMove,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    conditions: Conditions<'_>,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    let condition = conditions.current;
-    let node_index = graph.get_edge_tail(&edge_index).unwrap();
-    let node = graph.node(node_index).unwrap();
+    #[allow(clippy::too_many_arguments)]
+    fn process_subgraph_reentry(
+        &mut self,
+        edge_index: EdgeIndex,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        created_from_requires: bool,
+        reentry_move: &ReentryMove,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        conditions: Conditions<'_>,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        let graph = self.graph;
+        let condition = conditions.current;
+        let node_index = graph.get_edge_tail(&edge_index).unwrap();
+        let node = graph.node(node_index).unwrap();
 
-    let (type_name, subgraph_name) = match node {
-        Node::SubgraphType(subgraph_type) => (&subgraph_type.name, &subgraph_type.subgraph),
-        _ => return Err(FetchGraphError::ExpectedSubgraphType),
-    };
+        let (type_name, subgraph_name) = match node {
+            Node::SubgraphType(subgraph_type) => (&subgraph_type.name, &subgraph_type.subgraph),
+            _ => return Err(FetchGraphError::ExpectedSubgraphType),
+        };
 
-    // The re-entry field is part of the parent's response shape, but its children resolve in a
-    // separate (re-entered) fetch. Record the field in the parent output with a `__typename`
-    // so the parent operation stays valid.
-    //
-    let field_condition = fetch_graph.condition_to_apply(
-        parent_fetch_step_index,
-        requiring_fetch_step_index,
-        fetch_path,
-        condition,
-    );
-    let field_alias = fetch_graph.alias_at(
-        response_path,
-        query_node,
-        &reentry_move.name,
-        created_from_requires,
-    );
-    let parent_fetch_step = fetch_graph.get_step_data_mut(parent_fetch_step_index)?;
-    parent_fetch_step.output.add_at_path(
-        fetch_path,
-        SelectionSet {
-            items: vec![SelectionItem::Field(FieldSelection {
-                name: reentry_move.name.to_string(),
-                alias: field_alias.clone(),
-                selections: SelectionSet {
-                    items: vec![SelectionItem::Field(FieldSelection::new_typename())],
-                },
-                arguments: query_node.selection_arguments().cloned(),
-                skip_if: field_condition.as_ref().and_then(Condition::to_skip_if),
-                include_if: field_condition.as_ref().and_then(Condition::to_include_if),
-                omit_from_response: false,
-            })],
-        },
-    )?;
+        // The re-entry field is part of the parent's response shape, but its children resolve in a
+        // separate (re-entered) fetch. Record the field in the parent output with a `__typename`
+        // so the parent operation stays valid.
+        //
+        let field_condition = self.fetch_graph.condition_to_apply(
+            parent_fetch_step_index,
+            requiring_fetch_step_index,
+            fetch_path,
+            condition,
+        );
+        let field_alias = self.fetch_graph.alias_at(
+            response_path,
+            query_node,
+            &reentry_move.name,
+            created_from_requires,
+        );
+        self.fetch_graph.add_output(
+            parent_fetch_step_index,
+            response_path,
+            fetch_path,
+            SelectionSet {
+                items: vec![SelectionItem::Field(FieldSelection {
+                    name: reentry_move.name.to_string(),
+                    alias: field_alias.clone(),
+                    selections: SelectionSet {
+                        items: vec![SelectionItem::Field(FieldSelection::new_typename())],
+                    },
+                    arguments: query_node.selection_arguments().cloned(),
+                    skip_if: field_condition.as_ref().and_then(Condition::to_skip_if),
+                    include_if: field_condition.as_ref().and_then(Condition::to_include_if),
+                    omit_from_response: false,
+                })],
+            },
+        )?;
 
-    let segment_field = Rc::new(FieldPathSegment::new(
-        reentry_move.name.to_string(),
-        field_alias,
-    ));
-    let mut child_response_path = response_path.push(Segment::Field(segment_field, 0, None));
-    for _ in 0..reentry_move.list_depth {
-        child_response_path = child_response_path.push(Segment::List);
+        let segment_field = Rc::new(FieldPathSegment::new(
+            reentry_move.name.to_string(),
+            field_alias,
+        ));
+        let child_response_path = path_into_field(
+            response_path,
+            Segment::Field(segment_field, 0, None),
+            reentry_move.list_depth,
+        );
+
+        let fetch_step_index = create_fetch_step_for_root_move(
+            &mut self.fetch_graph,
+            parent_fetch_step_index,
+            subgraph_name,
+            type_name,
+            OperationKind::Query,
+            query_node.mutation_field_position,
+            &child_response_path,
+            conditions,
+        );
+
+        self.process_children_for_fetch_steps(
+            query_node,
+            fetch_step_index,
+            &child_response_path,
+            &MergePath::default(),
+            requiring_fetch_step_index,
+            conditions.without_current(),
+            created_from_requires,
+        )
     }
-
-    let fetch_step_index = create_fetch_step_for_root_move(
-        fetch_graph,
-        parent_fetch_step_index,
-        subgraph_name,
-        type_name,
-        OperationKind::Query,
-        query_node.mutation_field_position,
-        &child_response_path,
-        conditions,
-    );
-
-    process_children_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        fetch_step_index,
-        &child_response_path,
-        &MergePath::default(),
-        requiring_fetch_step_index,
-        conditions.without_current(),
-        created_from_requires,
-    )
 }
 
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace",skip_all, fields(
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace",skip_all, fields(
   parent_fetch_step_index = parent_fetch_step_index.index(),
   requiring_fetch_step_index = requiring_fetch_step_index.map(|f| f.index()),
   type_name = target_type_name,
   response_path = response_path.to_string(),
   fetch_path = fetch_path.to_string(),
 ))]
-fn process_selfie_edge(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-    target_type_name: &String,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    let condition = conditions.current;
-    let condition_on_step = condition.is_some_and(|c| {
-        fetch_graph.is_condition_on_step(parent_fetch_step_index, requiring_fetch_step_index, c)
-    });
+    #[allow(clippy::too_many_arguments)]
+    fn process_selfie_edge(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        target_type_name: &str,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        let condition = conditions.current;
+        let condition_on_step = condition.is_some_and(|c| {
+            self.fetch_graph.is_condition_on_step(
+                parent_fetch_step_index,
+                requiring_fetch_step_index,
+                c,
+            )
+        });
 
-    let parent_fetch_step = fetch_graph.get_step_data_mut(parent_fetch_step_index)?;
-    trace!(
-        "starting an inline fragment for type '{}' to fetch step [{}]",
-        parent_fetch_step_index.index(),
-        target_type_name,
-    );
-    parent_fetch_step.output.add_at_path(
-        fetch_path,
-        SelectionSet {
-            items: vec![SelectionItem::InlineFragment(InlineFragmentSelection {
-                type_condition: target_type_name.clone(),
-                selections: SelectionSet::default(),
-                skip_if: condition.and_then(|c| {
-                    if condition_on_step {
-                        None
-                    } else {
-                        c.to_skip_if()
-                    }
-                }),
-                include_if: condition.and_then(|c| {
-                    if condition_on_step {
-                        None
-                    } else {
-                        c.to_include_if()
-                    }
-                }),
-            })],
-        },
-    )?;
+        trace!(
+            "starting an inline fragment for type '{}' to fetch step [{}]",
+            parent_fetch_step_index.index(),
+            target_type_name,
+        );
+        self.fetch_graph.add_output(
+            parent_fetch_step_index,
+            response_path,
+            fetch_path,
+            SelectionSet {
+                items: vec![SelectionItem::InlineFragment(InlineFragmentSelection {
+                    type_condition: target_type_name.to_string(),
+                    selections: SelectionSet::default(),
+                    skip_if: condition.and_then(|c| {
+                        if condition_on_step {
+                            None
+                        } else {
+                            c.to_skip_if()
+                        }
+                    }),
+                    include_if: condition.and_then(|c| {
+                        if condition_on_step {
+                            None
+                        } else {
+                            c.to_include_if()
+                        }
+                    }),
+                })],
+            },
+        )?;
 
-    let segment_condition = if condition_on_step {
-        None
-    } else {
-        condition.cloned()
-    };
-    let child_response_path = response_path.push(Segment::TypeCondition(
-        Rc::new(BTreeSet::from([target_type_name.clone()])),
-        segment_condition.clone(),
-    ));
-    let child_fetch_path = fetch_path.push(Segment::TypeCondition(
-        Rc::new(BTreeSet::from([target_type_name.clone()])),
-        segment_condition,
-    ));
+        let segment_condition = if condition_on_step {
+            None
+        } else {
+            condition.cloned()
+        };
+        let child_response_path = response_path.push(Segment::TypeCondition(
+            Rc::new(BTreeSet::from([target_type_name.to_string()])),
+            segment_condition.clone(),
+        ));
+        let child_fetch_path = fetch_path.push(Segment::TypeCondition(
+            Rc::new(BTreeSet::from([target_type_name.to_string()])),
+            segment_condition,
+        ));
 
-    process_children_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        parent_fetch_step_index,
-        &child_response_path,
-        &child_fetch_path,
-        requiring_fetch_step_index,
-        conditions,
-        created_from_requires,
-    )
+        self.process_children_for_fetch_steps(
+            query_node,
+            parent_fetch_step_index,
+            &child_response_path,
+            &child_fetch_path,
+            requiring_fetch_step_index,
+            conditions,
+            created_from_requires,
+        )
+    }
 }
 
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace",skip_all, fields(
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace",skip_all, fields(
   parent_fetch_step_index = parent_fetch_step_index.index(),
   requiring_fetch_step_index = requiring_fetch_step_index.map(|f| f.index()),
   type_name = target_type_name,
   response_path = response_path.to_string(),
   fetch_path = fetch_path.to_string()
 ))]
-fn process_abstract_edge(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-    target_type_name: &String,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    let condition = conditions.current;
-    // Everything under the fragment has to stay behind its condition. The condition goes down to
-    // the children and each one applies it, but a child with a condition of its own carries only
-    // that one, like `name` in `... on Dog @include(if: $x) { name @skip(if: $y) }` would lose
-    // `$x`. So when a child has another condition, the fragment keeps its own, like a field does.
-    // Only the children need checking. Deeper down, whatever they sit under already applies it:
-    // a field carries it, an entity call is skipped with it, and a fragment checks again here.
-    let child_has_other_condition = condition.is_some_and(|condition| {
-        query_node
-            .children
-            .iter()
-            .any(|child| child.condition.as_ref().is_some_and(|c| c != condition))
-    });
-    let segment_condition = fetch_graph.condition_to_apply(
-        parent_fetch_step_index,
-        requiring_fetch_step_index,
-        fetch_path,
-        condition.filter(|_| child_has_other_condition),
-    );
+    #[allow(clippy::too_many_arguments)]
+    fn process_abstract_edge(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        target_type_name: &str,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        let condition = conditions.current;
+        // Everything under the fragment has to stay behind its condition. The condition goes down to
+        // the children and each one applies it, but a child with a condition of its own carries only
+        // that one, like `name` in `... on Dog @include(if: $x) { name @skip(if: $y) }` would lose
+        // `$x`. So when a child has another condition, the fragment keeps its own, like a field does.
+        // Only the children need checking. Deeper down, whatever they sit under already applies it:
+        // a field carries it, an entity call is skipped with it, and a fragment checks again here.
+        let child_has_other_condition = condition.is_some_and(|condition| {
+            query_node
+                .children
+                .iter()
+                .any(|child| child.condition.as_ref().is_some_and(|c| c != condition))
+        });
+        let segment_condition = self.fetch_graph.condition_to_apply(
+            parent_fetch_step_index,
+            requiring_fetch_step_index,
+            fetch_path,
+            condition.filter(|_| child_has_other_condition),
+        );
 
-    let parent_fetch_step = fetch_graph.get_step_data_mut(parent_fetch_step_index)?;
-    trace!(
+        trace!(
         "adding output field '__typename' and starting an inline fragment for type '{}' to fetch step [{}]",
         parent_fetch_step_index.index(),
         target_type_name,
     );
 
-    parent_fetch_step.output.add_at_path(
-        fetch_path,
-        SelectionSet {
-            items: vec![
-                SelectionItem::Field(FieldSelection::new_typename()),
-                SelectionItem::InlineFragment(InlineFragmentSelection {
-                    type_condition: target_type_name.clone(),
-                    selections: SelectionSet::default(),
-                    skip_if: segment_condition.as_ref().and_then(Condition::to_skip_if),
-                    include_if: segment_condition
-                        .as_ref()
-                        .and_then(Condition::to_include_if),
-                }),
-            ],
-        },
-    )?;
+        // the type, or all the ones it's planned for, see `SelectionAttributes::types`
+        let mut type_names = BTreeSet::from([target_type_name.to_string()]);
+        if let Some(types) = query_node
+            .selection_attributes
+            .as_ref()
+            .and_then(|attributes| attributes.types.as_ref())
+        {
+            type_names.extend(types.iter().cloned());
+        }
+        let mut items = vec![SelectionItem::Field(FieldSelection::new_typename())];
+        for type_name in type_names.iter() {
+            items.push(SelectionItem::InlineFragment(InlineFragmentSelection {
+                type_condition: type_name.clone(),
+                selections: SelectionSet::default(),
+                skip_if: segment_condition.as_ref().and_then(Condition::to_skip_if),
+                include_if: segment_condition
+                    .as_ref()
+                    .and_then(Condition::to_include_if),
+            }));
+        }
+        self.fetch_graph.add_output(
+            parent_fetch_step_index,
+            response_path,
+            fetch_path,
+            SelectionSet { items },
+        )?;
 
-    let child_response_path = response_path.push(Segment::TypeCondition(
-        Rc::new(BTreeSet::from([target_type_name.clone()])),
-        segment_condition.clone(),
-    ));
-    let child_fetch_path = fetch_path.push(Segment::TypeCondition(
-        Rc::new(BTreeSet::from([target_type_name.clone()])),
-        segment_condition,
-    ));
+        let type_names = Rc::new(type_names);
+        let child_response_path = response_path.push(Segment::TypeCondition(
+            Rc::clone(&type_names),
+            segment_condition.clone(),
+        ));
+        let child_fetch_path =
+            fetch_path.push(Segment::TypeCondition(type_names, segment_condition));
 
-    process_children_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        parent_fetch_step_index,
-        &child_response_path,
-        &child_fetch_path,
-        requiring_fetch_step_index,
-        conditions,
-        created_from_requires,
-    )
+        self.process_children_for_fetch_steps(
+            query_node,
+            parent_fetch_step_index,
+            &child_response_path,
+            &child_fetch_path,
+            requiring_fetch_step_index,
+            conditions,
+            created_from_requires,
+        )
+    }
 }
 
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace",skip_all, fields(
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace",skip_all, fields(
   parent_fetch_step_index = parent_fetch_step_index.index(),
   requiring_fetch_step_index = requiring_fetch_step_index.map(|f| f.index()),
   type_name = field_move.type_name,
@@ -1682,104 +1910,100 @@ fn process_abstract_edge(
   response_path = response_path.to_string(),
   fetch_path = fetch_path.to_string(),
 ))]
-fn process_plain_field_edge(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-    field_move: &FieldMove,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    let condition = conditions.current;
-    if let Some(requiring_fetch_step_index) = requiring_fetch_step_index {
-        trace!(
-            "connecting parent fetch step [{}] to requiring fetch step [{}]",
-            parent_fetch_step_index.index(),
-            requiring_fetch_step_index.index()
+    #[allow(clippy::too_many_arguments)]
+    fn process_plain_field_edge(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        field_move: &FieldMove,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        let condition = conditions.current;
+        if let Some(requiring_fetch_step_index) = requiring_fetch_step_index {
+            trace!(
+                "connecting parent fetch step [{}] to requiring fetch step [{}]",
+                parent_fetch_step_index.index(),
+                requiring_fetch_step_index.index()
+            );
+            self.fetch_graph
+                .connect(parent_fetch_step_index, requiring_fetch_step_index);
+        }
+
+        let segment_condition = self.fetch_graph.condition_to_apply(
+            parent_fetch_step_index,
+            requiring_fetch_step_index,
+            fetch_path,
+            condition,
         );
-        fetch_graph.connect(parent_fetch_step_index, requiring_fetch_step_index);
+
+        let field_alias = self.fetch_graph.alias_at(
+            response_path,
+            query_node,
+            field_move.name,
+            created_from_requires,
+        );
+        trace!(
+            "adding output field '{}' to fetch step [{}]",
+            field_move.name,
+            parent_fetch_step_index.index()
+        );
+
+        self.fetch_graph.add_output(
+            parent_fetch_step_index,
+            response_path,
+            fetch_path,
+            SelectionSet {
+                items: vec![SelectionItem::Field(FieldSelection {
+                    name: field_move.name.to_string(),
+                    alias: field_alias.clone(),
+                    selections: SelectionSet::default(),
+                    arguments: query_node.selection_arguments().cloned(),
+                    skip_if: segment_condition.as_ref().and_then(Condition::to_skip_if),
+                    include_if: segment_condition
+                        .as_ref()
+                        .and_then(Condition::to_include_if),
+                    omit_from_response: false,
+                })],
+            },
+        )?;
+
+        let segment_args_hash = query_node
+            .selection_arguments()
+            .map(|a| a.hash_u64())
+            .unwrap_or(0);
+        let segment_field = Rc::new(FieldPathSegment::new(
+            field_move.name.to_string(),
+            field_alias,
+        ));
+        let child_response_path = path_into_field(
+            response_path,
+            Segment::Field(
+                segment_field.clone(),
+                segment_args_hash,
+                segment_condition.clone(),
+            ),
+            field_move.list_depth,
+        );
+        let child_fetch_path = path_into_field(
+            fetch_path,
+            Segment::Field(segment_field, segment_args_hash, segment_condition),
+            field_move.list_depth,
+        );
+
+        self.process_children_for_fetch_steps(
+            query_node,
+            parent_fetch_step_index,
+            &child_response_path,
+            &child_fetch_path,
+            requiring_fetch_step_index,
+            conditions,
+            created_from_requires,
+        )
     }
-
-    let segment_condition = fetch_graph.condition_to_apply(
-        parent_fetch_step_index,
-        requiring_fetch_step_index,
-        fetch_path,
-        condition,
-    );
-
-    let field_alias = fetch_graph.alias_at(
-        response_path,
-        query_node,
-        field_move.name,
-        created_from_requires,
-    );
-    let parent_fetch_step = fetch_graph.get_step_data_mut(parent_fetch_step_index)?;
-    trace!(
-        "adding output field '{}' to fetch step [{}]",
-        field_move.name,
-        parent_fetch_step_index.index()
-    );
-
-    parent_fetch_step.output.add_at_path(
-        fetch_path,
-        SelectionSet {
-            items: vec![SelectionItem::Field(FieldSelection {
-                name: field_move.name.to_string(),
-                alias: field_alias.clone(),
-                selections: SelectionSet::default(),
-                arguments: query_node.selection_arguments().cloned(),
-                skip_if: segment_condition.as_ref().and_then(Condition::to_skip_if),
-                include_if: segment_condition
-                    .as_ref()
-                    .and_then(Condition::to_include_if),
-                omit_from_response: false,
-            })],
-        },
-    )?;
-
-    let segment_args_hash = query_node
-        .selection_arguments()
-        .map(|a| a.hash_u64())
-        .unwrap_or(0);
-    let segment_field = Rc::new(FieldPathSegment::new(
-        field_move.name.to_string(),
-        field_alias,
-    ));
-    let mut child_response_path = response_path.push(Segment::Field(
-        segment_field.clone(),
-        segment_args_hash,
-        segment_condition.clone(),
-    ));
-    let mut child_fetch_path = fetch_path.push(Segment::Field(
-        segment_field,
-        segment_args_hash,
-        segment_condition,
-    ));
-
-    for _ in 0..field_move.list_depth {
-        child_response_path = child_response_path.push(Segment::List);
-        child_fetch_path = child_fetch_path.push(Segment::List);
-    }
-
-    process_children_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        parent_fetch_step_index,
-        &child_response_path,
-        &child_fetch_path,
-        requiring_fetch_step_index,
-        conditions,
-        created_from_requires,
-    )
 }
 
 fn context_selection_rewrites(
@@ -1827,429 +2051,419 @@ struct Reentry<'a> {
     key_fetched_by: Vec<NodeIndex>,
 }
 
-/// The objects go back into the field's subgraph with one of its keys. When the subgraph they
-/// came from resolves one, it fetches it too. When it doesn't, like with `@key(fields: "id sku")`
-/// and `sku` coming from another subgraph, there's the entity call we're in: it was made with a
-/// key of this subgraph, so that key is in the response before it runs, whichever fetches put it
-/// there. We go in with the same key and wait for the same fetches. The call itself is the last
-/// resort: it's in this subgraph, so it resolves its own keys and returns one.
-fn decide_reentry<'a>(
-    graph: &'a Graph<'a>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &'a SupergraphState,
-    override_context: &'a PlannerOverrideContext,
-    head_node_index: NodeIndex,
-    response_path: &MergePath,
-    parent_fetch_step_index: NodeIndex,
-) -> Result<Reentry<'a>, FetchGraphError> {
-    let head_type_name = match graph.node(head_node_index)? {
-        Node::SubgraphType(t) => t.name,
-        _ => return Err(FetchGraphError::ExpectedSubgraphType),
-    };
-    let parent_fetch_step = fetch_graph.get_step_data(parent_fetch_step_index)?;
-    // In case of a field with `@requires`, the parent will be the current subgraph we're in.
-    let real_parent_fetch_step_index = match !parent_fetch_step
+impl<'a> Builder<'a> {
+    /// The objects go back into the field's subgraph with one of its keys. When the subgraph they
+    /// came from resolves one, it fetches it too. When it doesn't, like with `@key(fields: "id sku")`
+    /// and `sku` coming from another subgraph, there's the entity call we're in: it was made with a
+    /// key of this subgraph, so that key is in the response before it runs, whichever fetches put it
+    /// there. We go in with the same key and wait for the same fetches. The call itself is the last
+    /// resort: it's in this subgraph, so it resolves its own keys and returns one.
+    fn decide_reentry(
+        &mut self,
+        head_node_index: NodeIndex,
+        response_path: &MergePath,
+        parent_fetch_step_index: NodeIndex,
+    ) -> Result<Reentry<'a>, FetchGraphError> {
+        let graph = self.graph;
+        let head_type_name = match graph.node(head_node_index)? {
+            Node::SubgraphType(t) => t.name,
+            _ => return Err(FetchGraphError::ExpectedSubgraphType),
+        };
+        let parent_fetch_step = self.fetch_graph.get_step_data(parent_fetch_step_index)?;
+        // In case of a field with `@requires`, the parent will be the current subgraph we're in.
+        let real_parent_fetch_step_index = match !parent_fetch_step
         .output
         .is_selecting_definition(head_type_name)
         // The parent is an entity call of the same type, but the field sits deeper in its
         // output, like `User.other: User`. The keys can go right there.
         || parent_fetch_step.response_path.len() < response_path.len()
-    {
-        // If the parent's output resolves a different type, then it's a root type.
-        // We can use that as a parent.
-        true => parent_fetch_step_index,
-        // If the parent's output resolves the same type, it means we're in an entity call.
-        // We need to move up, as the entity call was created to fetch regular fields of the type
-        // (those without @requires).
-        //
-        // Example: Fetch Step was created to get `baz`
-        // {
-        //   foo
-        //   bar @requires(fields: "foo")
-        //   baz
-        // }
-        //
-        // We need to go to the step that holds the object that entity call extends. Not to
-        // "the parent of the parent": a step with `@requires` waits for every step that fetches
-        // one of the required fields, so it can have many parents.
-        false => *fetch_graph
-            .entity_owners
-            .get(&parent_fetch_step_index)
-            .ok_or_else(|| FetchGraphError::MissingEntityOwner(parent_fetch_step_index.index()))?,
-    };
-    let holder = if real_parent_fetch_step_index == parent_fetch_step_index {
-        Some(head_node_index)
-    } else {
-        fetch_graph
-            .entity_sources
-            .get(&parent_fetch_step_index)
-            .copied()
-    };
-    let own_key = |fetch_graph: &mut FetchGraph<SingleTypeFetchStep>| {
-        find_satisfiable_key(
-            graph,
-            fetch_graph,
-            supergraph,
-            override_context,
-            head_node_index,
-            head_node_index,
-            true,
-        )?
-        .ok_or_else(no_satisfiable_key)
-    };
-    let reentry = |from, holder, key| Reentry {
-        from,
-        holder,
-        key,
-        key_fetched_by: Vec::new(),
-    };
-    match holder {
-        Some(holder_node) if real_parent_fetch_step_index != parent_fetch_step_index => {
-            if let Some(key) = find_satisfiable_key(
-                graph,
-                fetch_graph,
-                supergraph,
-                override_context,
-                head_node_index,
-                holder_node,
-                true,
-            )? {
-                Ok(reentry(real_parent_fetch_step_index, holder, key))
-            } else if let Some(key) =
-                key_of_entity_call(graph, fetch_graph, parent_fetch_step_index, head_node_index)?
-            {
-                Ok(Reentry {
-                    from: real_parent_fetch_step_index,
-                    holder: None,
-                    key,
-                    key_fetched_by: fetch_graph
-                        .parents_of(parent_fetch_step_index)
-                        .map(|edge| edge.source())
-                        .collect(),
-                })
-            } else {
-                Ok(reentry(
-                    parent_fetch_step_index,
-                    Some(head_node_index),
-                    own_key(fetch_graph)?,
-                ))
-            }
-        }
-        // We don't know the subgraph the objects came from, or we're in it already.
-        _ => Ok(reentry(
-            real_parent_fetch_step_index,
+        {
+            // If the parent's output resolves a different type, then it's a root type.
+            // We can use that as a parent.
+            true => parent_fetch_step_index,
+            // If the parent's output resolves the same type, it means we're in an entity call.
+            // We need to move up, as the entity call was created to fetch regular fields of the type
+            // (those without @requires).
+            //
+            // Example: Fetch Step was created to get `baz`
+            // {
+            //   foo
+            //   bar @requires(fields: "foo")
+            //   baz
+            // }
+            //
+            // We need to go to the step that holds the object that entity call extends. Not to
+            // "the parent of the parent": a step with `@requires` waits for every step that fetches
+            // one of the required fields, so it can have many parents.
+            false => *self
+                .fetch_graph
+                .entity_owners
+                .get(&parent_fetch_step_index)
+                .ok_or_else(|| {
+                    FetchGraphError::MissingEntityOwner(parent_fetch_step_index.index())
+                })?,
+        };
+        let holder = if real_parent_fetch_step_index == parent_fetch_step_index {
+            Some(head_node_index)
+        } else {
+            self.fetch_graph
+                .entity_sources
+                .get(&(parent_fetch_step_index, head_node_index))
+                .copied()
+        };
+        let own_key = |this: &mut Self| {
+            this.find_satisfiable_key(head_node_index, head_node_index, true)?
+                .ok_or_else(no_satisfiable_key)
+        };
+        let reentry = |from, holder, key| Reentry {
+            from,
             holder,
-            own_key(fetch_graph)?,
-        )),
+            key,
+            key_fetched_by: Vec::new(),
+        };
+        match holder {
+            Some(holder_node) if real_parent_fetch_step_index != parent_fetch_step_index => {
+                if let Some(key) = self.find_satisfiable_key(head_node_index, holder_node, true)? {
+                    Ok(reentry(real_parent_fetch_step_index, holder, key))
+                } else if let Some(key) = key_of_entity_call(
+                    graph,
+                    &self.fetch_graph,
+                    parent_fetch_step_index,
+                    head_node_index,
+                )? {
+                    Ok(Reentry {
+                        from: real_parent_fetch_step_index,
+                        holder: None,
+                        key,
+                        key_fetched_by: self
+                            .fetch_graph
+                            .parents_of(parent_fetch_step_index)
+                            .map(|edge| edge.source())
+                            .collect(),
+                    })
+                } else {
+                    Ok(reentry(
+                        parent_fetch_step_index,
+                        Some(head_node_index),
+                        own_key(self)?,
+                    ))
+                }
+            }
+            // We don't know the subgraph the objects came from, or we're in it already.
+            _ => Ok(reentry(
+                real_parent_fetch_step_index,
+                holder,
+                own_key(self)?,
+            )),
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "trace",skip_all, fields(
+impl<'a> Builder<'a> {
+    #[instrument(level = "trace",skip_all, fields(
   parent_fetch_step_index = parent_fetch_step_index.index(),
   requiring_fetch_step_index = requiring_fetch_step_index.map(|s| s.index()),
 ))]
-fn process_requires_field_edge(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: NodeIndex,
-    response_path: &MergePath,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    field_move: &FieldMove,
-    edge_index: EdgeIndex,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    let requires = field_move.requirements.as_ref();
+    #[allow(clippy::too_many_arguments)]
+    fn process_requires_field_edge(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: NodeIndex,
+        response_path: &MergePath,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        field_move: &FieldMove,
+        edge_index: EdgeIndex,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        let graph = self.graph;
+        let requires = field_move.requirements.as_ref();
 
-    let head_node_index = graph.get_edge_head(&edge_index)?;
-    let head_node = graph.node(head_node_index)?;
-    let (head_type_name, head_subgraph_name, is_interface_object) = match head_node {
-        Node::SubgraphType(t) => (t.name, &t.subgraph, &t.is_interface_object),
-        _ => return Err(FetchGraphError::ExpectedSubgraphType),
-    };
+        let head_node_index = graph.get_edge_head(&edge_index)?;
+        let head_node = graph.node(head_node_index)?;
+        let (head_type_name, head_subgraph_name, is_interface_object) = match head_node {
+            Node::SubgraphType(t) => (t.name, &t.subgraph, &t.is_interface_object),
+            _ => return Err(FetchGraphError::ExpectedSubgraphType),
+        };
+        // the type, and the ones planned with it, see `SelectionAttributes::types`, all go into
+        // the same entity calls, with the same key and requirements
+        let planned_types = planned_with(response_path, head_type_name);
 
-    let reentry = decide_reentry(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        head_node_index,
-        response_path,
-        parent_fetch_step_index,
-    )?;
-    let requires_input = requires.map(|requires| fetch_graph.read_at(response_path, requires));
-    let key_input = fetch_graph.read_at(response_path, reentry.key);
-    let key_output = fetch_graph
-        .response_keys
-        .output(&place_of(response_path), &reentry.key.selection_set);
-    let field_alias = fetch_graph.alias_at(
-        response_path,
-        query_node,
-        field_move.name,
-        created_from_requires,
-    );
+        let reentry =
+            self.decide_reentry(head_node_index, response_path, parent_fetch_step_index)?;
+        let requires_input =
+            requires.map(|requires| self.fetch_graph.read_at(response_path, requires));
+        let key_input = self.fetch_graph.read_at(response_path, reentry.key);
+        let key_output = self
+            .fetch_graph
+            .response_keys
+            .output(response_path, &reentry.key.selection_set);
+        let field_alias = self.fetch_graph.alias_at(
+            response_path,
+            query_node,
+            field_move.name,
+            created_from_requires,
+        );
 
-    // A scalar with `@requires` that's been planned at this spot already, under the same
-    // conditions, has its value coming: whatever needs it now waits for that step.
-    let planned =
-        (query_node.children.is_empty() && field_move.context_arguments.is_empty()).then(|| {
-            PlannedRequires {
+        // A scalar with `@requires` that's been planned at this spot already, under the same
+        // conditions, has its value coming: whatever needs it now waits for that step.
+        let planned = (query_node.children.is_empty() && field_move.context_arguments.is_empty())
+            .then(|| PlannedRequires {
                 edge: edge_index,
                 response_path: response_path.clone(),
                 response_key: field_alias.clone(),
                 arguments: query_node.selection_arguments().cloned(),
                 conditions: conditions.from_root.to_vec(),
                 current_condition: conditions.current.cloned(),
+            });
+        if let Some(&step) = planned
+            .as_ref()
+            .and_then(|planned| self.fetch_graph.planned_requires.get(planned))
+        {
+            return Ok(vec![step]);
+        }
+
+        // Given `f0 { f1 @requires(fields: f2) }`, the field fetch gets `f1` with `f2` as input, and
+        // the requirements fetch (or the ones it leads to) gets `f2`, from where `f0` is:
+        // f0 -> f2 -> f1
+        // and with `f2 @requires(fields: f3)`: f0 -> f3 -> f2 -> f1, and so on.
+        trace!("Creating a fetch step for the field with @requires");
+        let field_fetch = if field_move.context_arguments.is_empty() {
+            ensure_fetch_step_for_requirement(
+                &mut self.fetch_graph,
+                reentry.from,
+                head_subgraph_name,
+                head_type_name,
+                response_path,
+                conditions,
+                requires_input
+                    .as_ref()
+                    .ok_or(FetchGraphError::MissingRequires)?,
+            )?
+        } else {
+            create_fetch_step_for_entity_call(
+                &mut self.fetch_graph,
+                reentry.from,
+                head_subgraph_name,
+                head_type_name,
+                head_type_name,
+                response_path,
+                conditions,
+                true,
+            )
+        };
+        if let Some(type_names) = planned_types {
+            for type_name in type_names {
+                take_type(&mut self.fetch_graph, field_fetch, type_name)?;
             }
-        });
-    if let Some(&step) = planned
-        .as_ref()
-        .and_then(|planned| fetch_graph.planned_requires.get(planned))
-    {
-        return Ok(vec![step]);
-    }
+        }
+        if let Some(holder_node) = reentry.holder {
+            self.fetch_graph
+                .entity_sources
+                .entry((field_fetch, head_node_index))
+                .or_insert(holder_node);
+        }
 
-    // Given `f0 { f1 @requires(fields: f2) }`, the field fetch gets `f1` with `f2` as input, and
-    // the requirements fetch (or the ones it leads to) gets `f2`, from where `f0` is:
-    // f0 -> f2 -> f1
-    // and with `f2 @requires(fields: f3)`: f0 -> f3 -> f2 -> f1, and so on.
-    trace!("Creating a fetch step for the field with @requires");
-    let field_fetch = if field_move.context_arguments.is_empty() {
-        ensure_fetch_step_for_requirement(
-            fetch_graph,
-            reentry.from,
-            head_subgraph_name,
-            head_type_name,
-            response_path,
-            conditions,
-            requires_input
-                .as_ref()
-                .ok_or(FetchGraphError::MissingRequires)?,
-        )?
-    } else {
-        create_fetch_step_for_entity_call(
-            fetch_graph,
-            reentry.from,
-            head_subgraph_name,
-            head_type_name,
-            head_type_name,
-            response_path,
-            conditions,
-            true,
-        )
-    };
-    if let Some(holder_node) = reentry.holder {
-        fetch_graph
-            .entity_sources
-            .entry(field_fetch)
-            .or_insert(holder_node);
-    }
-
-    let arguments = add_context_arguments(
-        fetch_graph,
-        query_node,
-        field_move,
-        edge_index,
-        response_path,
-        field_fetch,
-    )?;
-    let fetch_arguments_hash = arguments
-        .as_ref()
-        .map(|arguments| arguments.hash_u64())
-        .unwrap_or(0);
-    let field_fetch_step = fetch_graph.get_step_data_mut(field_fetch)?;
-
-    field_fetch_step.output.add_at_path(
-        &MergePath::default(),
-        SelectionSet {
-            items: vec![SelectionItem::Field(FieldSelection {
-                name: field_move.name.to_string(),
-                alias: field_alias.clone(),
-                selections: SelectionSet::default(),
-                arguments,
-                skip_if: None,
-                include_if: None,
-                omit_from_response: false,
-            })],
-        },
-    )?;
-
-    if *is_interface_object {
-        trace!(
-            "adding input rewrite '... on {} {{ __typename }}' to '{}' of [{}]",
-            head_type_name,
-            head_type_name,
-            field_fetch.index(),
-        );
-        field_fetch_step.add_input_rewrite(FetchRewrite::ValueSetter(ValueSetter {
-            path: vec![
-                FetchNodePathSegment::typename_equals_from_type(head_type_name.to_string()),
-                FetchNodePathSegment::Key("__typename".to_string()),
-            ],
-            set_value_to: head_type_name.to_string(),
-        }));
-    }
-
-    if let Some(requires_input) = &requires_input {
-        trace!(
-            "Adding {} to fetch([{}]).input (requires)",
-            requires_input,
-            field_fetch.index()
-        );
-        field_fetch_step.input.add(&requires_input.selection_set)?;
-    }
-    trace!(
-        "Adding {} to fetch([{}]).input (key re-enter)",
-        key_input,
-        field_fetch.index()
-    );
-    field_fetch_step.input.add(&key_input.selection_set)?;
-
-    let reentry_step = fetch_graph.get_step_data_mut(reentry.from)?;
-
-    let key_to_reenter_at = if reentry_step.response_path.len() > response_path.len() {
-        return Err(FetchGraphError::Internal(
-            "Response path is longer than expected".to_string(),
-        ));
-    } else {
-        response_path.slice_from(reentry_step.response_path.len())
-    };
-
-    trace!(
-        "Adding {} to fetch([{}]).output at path {}",
-        reentry.key,
-        reentry.from.index(),
-        key_to_reenter_at
-    );
-
-    // A key that's already in the response only needs us to wait for the fetches that put it there.
-    if reentry.key_fetched_by.is_empty() {
-        reentry_step
-            .output
-            .add_at_path(&key_to_reenter_at, key_output)?;
-
-        reentry_step
-            .output
-            .add_selection_typename(&key_to_reenter_at)?;
-    }
-    for &step in &reentry.key_fetched_by {
-        fetch_graph.connect(step, field_fetch);
-    }
-
-    // On a `@provides` path, some required fields only exist on that path. The subgraph can't
-    // return them from `_entities`, so the fetch that went through the path gets them, and
-    // whatever needs another fetch starts from there too.
-    let requirements_start_at_reentry = requires.is_none()
-        || head_node.is_using_provides()
-        || can_leave_from_holder(
-            graph,
-            fetch_graph,
-            supergraph,
-            override_context,
+        let arguments = add_context_arguments(
+            &mut self.fetch_graph,
             query_node,
             field_move,
-            &reentry,
-            *is_interface_object,
-        );
-    let (requirements_fetch, requirements_fetch_path) = if requirements_start_at_reentry {
-        (reentry.from, key_to_reenter_at)
-    } else {
-        let requirements_fetch = add_requirements_fetch(
-            graph,
-            fetch_graph,
-            supergraph,
-            override_context,
-            query_node,
-            &reentry,
-            &key_input,
-            head_subgraph_name,
-            head_type_name,
+            edge_index,
             response_path,
-            &key_to_reenter_at,
-            conditions,
+            field_fetch,
         )?;
-        (requirements_fetch, MergePath::default())
-    };
+        let fetch_arguments_hash = arguments
+            .as_ref()
+            .map(|arguments| arguments.hash_u64())
+            .unwrap_or(0);
+        let field_fetch_step = self.fetch_graph.get_step_data_mut(field_fetch)?;
 
-    let segment_field = Rc::new(FieldPathSegment::new(
-        field_move.name.to_string(),
-        field_alias,
-    ));
-    let mut child_response_path = response_path.push(Segment::Field(
-        segment_field.clone(),
-        fetch_arguments_hash,
-        None,
-    ));
-    let mut child_fetch_path =
-        MergePath::default().push(Segment::Field(segment_field, fetch_arguments_hash, None));
-
-    for _ in 0..field_move.list_depth {
-        child_response_path = child_response_path.push(Segment::List);
-        child_fetch_path = child_fetch_path.push(Segment::List);
-    }
-
-    trace!("Processing requirements");
-    let leaf_fetch_step_indexes = if requires.is_some() {
-        process_query_node(
-            graph,
-            fetch_graph,
-            supergraph,
-            override_context,
-            query_node
-                .requirements
-                .first()
-                .ok_or(FetchGraphError::MissingRequires)?,
-            Some(requirements_fetch),
+        field_fetch_step.add_output_at(
             response_path,
-            &requirements_fetch_path,
-            None,
-            conditions,
-            true,
-        )?
-    } else {
-        Vec::new()
-    };
+            &MergePath::default(),
+            SelectionSet {
+                items: vec![SelectionItem::Field(FieldSelection {
+                    name: field_move.name.to_string(),
+                    alias: field_alias.clone(),
+                    selections: SelectionSet::default(),
+                    arguments,
+                    skip_if: None,
+                    include_if: None,
+                    omit_from_response: false,
+                })],
+            },
+        )?;
 
-    // The field fetch waits for the whole chain of fetches the requirements make, or for the
-    // requirements fetch when that's all of it.
-    if leaf_fetch_step_indexes.is_empty() {
-        trace!("Connecting fetch that pulls requirements with fetch that resolves the field with @requires");
-        fetch_graph.connect(requirements_fetch, field_fetch);
-    } else {
-        trace!("Connecting leaf fetches of requirements to fetch with @requires");
-        for idx in leaf_fetch_step_indexes {
-            fetch_graph.connect(idx, field_fetch);
+        if *is_interface_object {
+            trace!(
+                "adding input rewrite '... on {} {{ __typename }}' to '{}' of [{}]",
+                head_type_name,
+                head_type_name,
+                field_fetch.index(),
+            );
+            field_fetch_step.add_input_rewrite(FetchRewrite::ValueSetter(ValueSetter {
+                path: vec![
+                    FetchNodePathSegment::typename_equals_from_type(head_type_name.to_string()),
+                    FetchNodePathSegment::Key("__typename".to_string()),
+                ],
+                set_value_to: head_type_name.to_string(),
+            }));
         }
-    }
 
-    if let Some(planned) = planned {
-        fetch_graph.planned_requires.insert(planned, field_fetch);
-    }
+        if let Some(requires_input) = &requires_input {
+            trace!(
+                "Adding {} to fetch([{}]).input (requires)",
+                requires_input,
+                field_fetch.index()
+            );
+            add_input_for_types(
+                &mut self.fetch_graph,
+                field_fetch,
+                response_path,
+                head_type_name,
+                &requires_input.selection_set,
+            )?;
+        }
+        trace!(
+            "Adding {} to fetch([{}]).input (key re-enter)",
+            key_input,
+            field_fetch.index()
+        );
+        add_input_for_types(
+            &mut self.fetch_graph,
+            field_fetch,
+            response_path,
+            head_type_name,
+            &key_input.selection_set,
+        )?;
 
-    trace!("Processing children");
-    process_children_for_fetch_steps(
-        graph,
-        fetch_graph,
-        supergraph,
-        override_context,
-        query_node,
-        field_fetch,
-        &child_response_path,
-        &child_fetch_path,
-        requiring_fetch_step_index,
-        conditions,
-        created_from_requires,
-    )
+        let reentry_step = self.fetch_graph.get_step_data_mut(reentry.from)?;
+
+        let key_to_reenter_at = if reentry_step.response_path.len() > response_path.len() {
+            return Err(FetchGraphError::Internal(
+                "Response path is longer than expected".to_string(),
+            ));
+        } else {
+            response_path.slice_from(reentry_step.response_path.len())
+        };
+
+        trace!(
+            "Adding {} to fetch([{}]).output at path {}",
+            reentry.key,
+            reentry.from.index(),
+            key_to_reenter_at
+        );
+
+        // A key that's already in the response only needs us to wait for the fetches that put it there.
+        if reentry.key_fetched_by.is_empty() {
+            self.fetch_graph.add_output(
+                reentry.from,
+                response_path,
+                &key_to_reenter_at,
+                key_output,
+            )?;
+            self.fetch_graph.add_output_typename(
+                reentry.from,
+                response_path,
+                &key_to_reenter_at,
+            )?;
+        }
+        for &step in &reentry.key_fetched_by {
+            self.fetch_graph.connect(step, field_fetch);
+        }
+
+        // On a `@provides` path, some required fields only exist on that path. The subgraph can't
+        // return them from `_entities`, so the fetch that went through the path gets them, and
+        // whatever needs another fetch starts from there too.
+        let leave_from_holder =
+            self.can_leave_from_holder(query_node, field_move, &reentry, *is_interface_object)?;
+        let requirements_start_at_reentry =
+            requires.is_none() || head_node.is_using_provides() || leave_from_holder;
+        let (requirements_fetch, requirements_fetch_path) = if requirements_start_at_reentry {
+            (reentry.from, key_to_reenter_at)
+        } else {
+            let requirements_fetch = self.add_requirements_fetch(
+                query_node,
+                &reentry,
+                &key_input,
+                head_node_index,
+                head_subgraph_name,
+                head_type_name,
+                response_path,
+                &key_to_reenter_at,
+                conditions,
+            )?;
+            (requirements_fetch, MergePath::default())
+        };
+
+        let segment_field = Rc::new(FieldPathSegment::new(
+            field_move.name.to_string(),
+            field_alias,
+        ));
+        let child_response_path = path_into_field(
+            response_path,
+            Segment::Field(segment_field.clone(), fetch_arguments_hash, None),
+            field_move.list_depth,
+        );
+        let child_fetch_path = path_into_field(
+            &MergePath::default(),
+            Segment::Field(segment_field, fetch_arguments_hash, None),
+            field_move.list_depth,
+        );
+
+        trace!("Processing requirements");
+        let leaf_fetch_step_indexes = if requires.is_some() {
+            self.process_query_node(
+                query_node
+                    .requirements
+                    .first()
+                    .ok_or(FetchGraphError::MissingRequires)?,
+                Some(requirements_fetch),
+                response_path,
+                &requirements_fetch_path,
+                None,
+                conditions,
+                true,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        // The field fetch waits for the whole chain of fetches the requirements make, or for the
+        // requirements fetch when that's all of it.
+        if leaf_fetch_step_indexes.is_empty() {
+            trace!("Connecting fetch that pulls requirements with fetch that resolves the field with @requires");
+            self.fetch_graph.connect(requirements_fetch, field_fetch);
+        } else {
+            trace!("Connecting leaf fetches of requirements to fetch with @requires");
+            for idx in leaf_fetch_step_indexes {
+                self.fetch_graph.connect(idx, field_fetch);
+            }
+        }
+
+        if let Some(planned) = planned {
+            self.fetch_graph
+                .planned_requires
+                .insert(planned, field_fetch);
+        }
+
+        trace!("Processing children");
+        self.process_children_for_fetch_steps(
+            query_node,
+            field_fetch,
+            &child_response_path,
+            &child_fetch_path,
+            requiring_fetch_step_index,
+            conditions,
+            created_from_requires,
+        )
+    }
 }
 
 /// Turns the field's `@fromContext` arguments into variables of `field_fetch`, waiting for the
 /// steps that produce them. Returns the arguments the field is asked with.
 fn add_context_arguments(
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
+    fetch_graph: &mut FetchGraph,
     query_node: &QueryTreeNode,
     field_move: &FieldMove,
     edge_index: EdgeIndex,
@@ -2284,6 +2498,7 @@ fn add_context_arguments(
             .get(&(ancestor_path.clone(), (edge_index, requirement.argument)))
             .cloned()
             .ok_or(FetchGraphError::UnsupportedContextInRequirement)?;
+        fetch_graph.uses_context |= !producers.is_empty();
         for producer in producers {
             let id = fetch_graph.get_step_data(producer)?.id;
             fetch_graph.connect(producer, field_fetch);
@@ -2319,7 +2534,7 @@ fn add_context_arguments(
         let selection = &argument.selections[requirement.selection];
         let output = fetch_graph
             .response_keys
-            .output(&place_of(&ancestor_path), &selection.selection_set);
+            .output(&ancestor_path, &selection.selection_set);
         let prefix = vec![FetchNodePathSegment::Parent; requirement.levels];
         let mut field_prefix = prefix.clone();
         field_prefix.push(FetchNodePathSegment::typename_equals_from_type(
@@ -2354,282 +2569,359 @@ fn add_context_arguments(
     Ok((!arguments.is_empty()).then_some(arguments))
 }
 
-/// The step that holds the objects goes back into their subgraph with the key, and the
-/// requirements leave from there. When all of them leave right away, to subgraphs whose keys the
-/// subgraph the objects came from resolves, that step would fetch nothing of its own: they can
-/// leave from the step that holds the objects instead, like other entity calls do, and share
-/// fetches with them.
-#[allow(clippy::too_many_arguments)]
-fn can_leave_from_holder(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    field_move: &FieldMove,
-    reentry: &Reentry<'_>,
-    is_interface_object: bool,
+impl<'a> Builder<'a> {
+    /// The step that holds the objects goes back into their subgraph with the key, and the
+    /// requirements leave from there. When all of them leave right away, to subgraphs whose keys the
+    /// subgraph the objects came from resolves, that step would fetch nothing of its own: they can
+    /// leave from the step that holds the objects instead, like other entity calls do, and share
+    /// fetches with them.
+    fn can_leave_from_holder(
+        &mut self,
+        query_node: &QueryTreeNode,
+        field_move: &FieldMove,
+        reentry: &Reentry<'_>,
+        is_interface_object: bool,
+    ) -> Result<bool, FetchGraphError> {
+        let (Some(holder), Some(requirements)) = (reentry.holder, query_node.requirements.first())
+        else {
+            return Ok(false);
+        };
+        if field_move.requirements.is_none()
+            || !reentry.key_fetched_by.is_empty()
+            || !field_move.context_arguments.is_empty()
+            || is_interface_object
+        {
+            return Ok(false);
+        }
+        self.leave_right_away(requirements, holder)
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// A new entity call back into the field's subgraph that the requirements leave from. Passes
+    /// along the keys they need to reach their subgraphs when the response has them already, or the
+    /// subgraph the objects came from can fetch them too.
+    #[allow(clippy::too_many_arguments)]
+    fn add_requirements_fetch(
+        &mut self,
+        query_node: &QueryTreeNode,
+        reentry: &Reentry<'_>,
+        key_input: &TypeAwareSelection<'_>,
+        head_node_index: NodeIndex,
+        subgraph_name: &SubgraphName,
+        type_name: &str,
+        response_path: &MergePath,
+        key_to_reenter_at: &MergePath,
+        conditions: Conditions<'_>,
+    ) -> Result<NodeIndex, FetchGraphError> {
+        let graph = self.graph;
+        trace!("Creating a fetch step for requirement of @requires");
+        let requirements_fetch = create_fetch_step_for_entity_call(
+            &mut self.fetch_graph,
+            reentry.from,
+            subgraph_name,
+            type_name,
+            type_name,
+            response_path,
+            conditions,
+            true,
+        );
+        self.fetch_graph
+            .get_step_data_mut(requirements_fetch)?
+            .flags |= FetchStepFlags::FETCHES_REQUIREMENTS;
+        trace!(
+            "Adding {} to fetch([{}]).input",
+            key_input,
+            requirements_fetch.index()
+        );
+        add_input_for_types(
+            &mut self.fetch_graph,
+            requirements_fetch,
+            response_path,
+            type_name,
+            &key_input.selection_set,
+        )?;
+        self.fetch_graph.connect(reentry.from, requirements_fetch);
+        for &step in &reentry.key_fetched_by {
+            self.fetch_graph.connect(step, requirements_fetch);
+        }
+
+        if let Some(holder_node) = reentry.holder {
+            self.fetch_graph
+                .entity_sources
+                .entry((requirements_fetch, head_node_index))
+                .or_insert(holder_node);
+        }
+
+        // The requirements need another key to reach their subgraph. When it's already in the
+        // response, a part of the key we go back in with, or the subgraph the objects came from can
+        // fetch it too, we pass it along instead of asking this subgraph for it.
+        let mut jump_keys = Vec::new();
+        if reentry.holder.is_some() || !reentry.key_fetched_by.is_empty() {
+            let requirements = query_node
+                .requirements
+                .first()
+                .ok_or(FetchGraphError::MissingRequires)?;
+            let jumps: Vec<EdgeIndex> = requirements
+                .children
+                .iter()
+                .filter_map(|child| child.edge_from_parent)
+                .collect();
+
+            for edge_ref in graph
+                .edges_from(requirements.node_index)
+                .filter(|edge_ref| jumps.contains(&edge_ref.id()))
+            {
+                let Edge::EntityMove(entity_move) = edge_ref.weight() else {
+                    continue;
+                };
+                let key = &entity_move.requirements;
+                if !reentry.key_fetched_by.is_empty() {
+                    if key.type_name == reentry.key.type_name
+                        && reentry.key.selection_set.contains(&key.selection_set)
+                    {
+                        jump_keys.push((key, false));
+                    }
+                    continue;
+                }
+                let Some(holder_node) = reentry.holder else {
+                    continue;
+                };
+                // Only what the holder's subgraph resolves on that spot, no jumps.
+                if self.satisfiable_from(&edge_ref, holder_node)? {
+                    jump_keys.push((key, true));
+                }
+            }
+        }
+        for (key, fetch_it) in jump_keys {
+            let input = self.fetch_graph.read_at(response_path, key);
+            add_input_for_types(
+                &mut self.fetch_graph,
+                requirements_fetch,
+                response_path,
+                type_name,
+                &input.selection_set,
+            )?;
+            if !fetch_it {
+                continue;
+            }
+            let output = self
+                .fetch_graph
+                .response_keys
+                .output(response_path, &key.selection_set);
+            self.fetch_graph
+                .add_output(reentry.from, response_path, key_to_reenter_at, output)?;
+        }
+
+        Ok(requirements_fetch)
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// A field marked with `@requires` tells us that in order to resolve it,
+    /// the subgraph needs data from another subgraph.
+    ///
+    /// This interaction ALWAYS involves an entity call,
+    /// but the trigger for resolving the field differs:
+    ///
+    /// 1.  Cross-Subgraph: If the field annotated with `@requires` is being
+    ///     fetched after an `EntityMove` brought us to the current subgraph from another,
+    ///     the `EntityMove` itself already handled fetching the necessary `@key` fields.
+    ///     We don't need to think about it, we just need to add the field set of `@requires(fields:)`
+    ///     to the `FetchStep` input.
+    ///
+    /// 2.  Root: If the field annotated with `@requires` is being fetched locally,
+    ///     because the query started from the root type,
+    ///     the `EntityMove` is needed, but the data to satisfy the key fields is all local.
+    ///     The subgraph effectively makes an "internal" entity call to itself.
+    ///     - We first fetch the fields needed to satisfy some resolvable `@key` of the
+    ///       entity type within this subgraph.
+    ///     - Then, we use that to resolve the fields specified in the `@requires(fields:)`.
+    ///     - This effectively splits the resolution within the subgraph: part comes from the
+    ///       main query path, part comes via the internal entity resolution triggered by `@requires`.
+    ///
+    /// The key fields need to be added to the output of the parent,
+    /// and input of the entity move.
+    ///
+    /// The key is one of `node_index`'s, and its fields are read from `from`, the subgraph type the
+    /// objects are in. `None` when `from` can't resolve any of them.
+    #[instrument(level = "trace",skip_all, fields(
+  node = self.graph.node(node_index).unwrap().to_string()
+))]
+    fn find_satisfiable_key(
+        &mut self,
+        node_index: NodeIndex,
+        from: NodeIndex,
+        local_only: bool,
+    ) -> Result<Option<&'a TypeAwareSelection<'a>>, FetchGraphError> {
+        let graph = self.graph;
+        // This could be improved...
+        // We added a flag to `can_satisfy_edge` and increased the complexity.
+
+        let mut entity_moves_edges_to_self: Vec<EdgeReference<'a>> = graph
+            .edges_from(node_index)
+            .filter(|edge_reference| {
+                let edge = graph.edge(edge_reference.id()).unwrap();
+                matches!(edge, Edge::EntityMove(_))
+                    && (!local_only || {
+                        let source = graph.node(node_index).unwrap();
+                        let target = graph.node(edge_reference.target()).unwrap();
+                        source.name_str() == target.name_str()
+                            && source.subgraph_name() == target.subgraph_name()
+                    })
+            })
+            .collect();
+        entity_moves_edges_to_self.sort_by_key(|edge| std::cmp::Reverse(edge.weight().cost()));
+
+        for edge_ref in entity_moves_edges_to_self {
+            if self.satisfiable_from(&edge_ref, from)? {
+                return edge_ref.weight().requirements().map(Some).ok_or_else(|| {
+                    FetchGraphError::Internal(String::from("Resolved empty Satisfiable Key"))
+                });
+            }
+        }
+
+        Ok(None)
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// Whether every requirement in `requirements` leaves right away, with an entity move the
+    /// subgraph of `holder` can make, see `process_requires_field_edge`.
+    fn leave_right_away(
+        &mut self,
+        requirements: &QueryTreeNode,
+        holder: NodeIndex,
+    ) -> Result<bool, FetchGraphError> {
+        let graph = self.graph;
+        if requirements.children.is_empty() {
+            return Ok(false);
+        }
+        for child in requirements.children.iter() {
+            let Some(edge_index) = child.edge_from_parent else {
+                return Ok(false);
+            };
+            let edge_ref = graph.edge_reference(edge_index);
+            if !matches!(edge_ref.weight(), Edge::EntityMove(_)) {
+                return Ok(false);
+            }
+            // only a question of whether a shortcut works, asked from another subgraph than the
+            // move's own: when the search can't answer it, the requirements go the usual way, and
+            // anything really wrong shows up there
+            match self.satisfiable_from(&edge_ref, holder) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(error) => {
+                    trace!("requirements don't leave from the holder: {}", error);
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// Whether the requirements of `edge_ref` resolve right where `from` is, without leaving its
+    /// subgraph. The same few keys get asked about for every `@requires` field, so the answer is kept.
+    fn satisfiable_from(
+        &mut self,
+        edge_ref: &EdgeReference<'_>,
+        from: NodeIndex,
+    ) -> Result<bool, FetchGraphError> {
+        let graph = self.graph;
+        let supergraph = self.supergraph;
+        let override_context = self.override_context;
+        if let Some(&satisfiable) = self.fetch_graph.satisfiable.get(&(edge_ref.id(), from)) {
+            return Ok(satisfiable);
+        }
+        let satisfiable = can_satisfy_edge(
+            graph,
+            supergraph,
+            override_context,
+            edge_ref,
+            &OperationPath {
+                root_node: from,
+                last_segment: None,
+                cost: 0,
+                union_context: None,
+                held: None,
+            },
+            &Default::default(),
+            true,
+            // It's safe to use a noop CancellationToken here,
+            // as the result of this function is guaranteed to be successful,
+            // and fast.
+            &CancellationToken::new(),
+        )?
+        .is_some();
+        self.fetch_graph
+            .satisfiable
+            .insert((edge_ref.id(), from), satisfiable);
+        Ok(satisfiable)
+    }
+}
+
+/// Whether `other`, at `prefix` of `step`'s response path, can give the fields `step` returns
+/// instead of it, see `FetchGraph::covering_step`. Same subgraph only when `same_subgraph`.
+fn can_stand_in_for(
+    other: &FetchStepData,
+    step: &FetchStepData,
+    prefix: &[Segment],
+    same_subgraph: bool,
 ) -> bool {
-    let (Some(holder), Some(requirements)) = (reentry.holder, query_node.requirements.first())
-    else {
-        return false;
-    };
-    if field_move.requirements.is_none()
-        || !reentry.key_fetched_by.is_empty()
-        || !field_move.context_arguments.is_empty()
-        || is_interface_object
-        || requirements.children.is_empty()
-    {
+    if *other.response_path.inner != *prefix {
         return false;
     }
-    requirements.children.iter().all(|child| {
-        let Some(edge_index) = child.edge_from_parent else {
-            return false;
-        };
-        let edge_ref = graph.edge_reference(edge_index);
-        matches!(edge_ref.weight(), Edge::EntityMove(_))
-            && satisfiable_from(
-                graph,
-                fetch_graph,
-                supergraph,
-                override_context,
-                &edge_ref,
-                holder,
-            )
-            // on purpose: this only checks whether a shortcut works, and if the check fails the
-            // requirements just take the usual way, which reports real errors
-            .unwrap_or(false)
+    if same_subgraph && other.service_name != step.service_name {
+        return false;
+    }
+    if other.output_rewrites.is_some() {
+        return false;
+    }
+    if other.mutation_field_position != step.mutation_field_position {
+        return false;
+    }
+    other.runs_whenever(step)
+}
+
+/// Whether `step` returns `wanted` at `rest`, the part of the path below its own, for any of
+/// its types.
+fn returns_at(step: &FetchStepData, rest: &[Segment], wanted: &SelectionSet) -> bool {
+    step.output.iter().any(|(_, selections)| {
+        find_selection_set_by_segments(selections, rest).is_some_and(|found| found.contains(wanted))
     })
 }
 
-/// A new entity call back into the field's subgraph that the requirements leave from. Passes
-/// along the keys they need to reach their subgraphs when the response has them already, or the
-/// subgraph the objects came from can fetch them too.
-#[allow(clippy::too_many_arguments)]
-fn add_requirements_fetch(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
+/// Whether `selection_set`, on `type_name`, asks for the `__typename` of something that isn't an
+/// object type, or of something it can't tell.
+fn abstract_typename(
     supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    reentry: &Reentry<'_>,
-    key_input: &TypeAwareSelection<'_>,
-    subgraph_name: &SubgraphName,
     type_name: &str,
-    response_path: &MergePath,
-    key_to_reenter_at: &MergePath,
-    conditions: Conditions<'_>,
-) -> Result<NodeIndex, FetchGraphError> {
-    trace!("Creating a fetch step for requirement of @requires");
-    let requirements_fetch = create_fetch_step_for_entity_call(
-        fetch_graph,
-        reentry.from,
-        subgraph_name,
-        type_name,
-        type_name,
-        response_path,
-        conditions,
-        true,
-    );
-    trace!(
-        "Adding {} to fetch([{}]).input",
-        key_input,
-        requirements_fetch.index()
-    );
-    fetch_graph
-        .get_step_data_mut(requirements_fetch)?
-        .input
-        .add(&key_input.selection_set)?;
-    fetch_graph.connect(reentry.from, requirements_fetch);
-    for &step in &reentry.key_fetched_by {
-        fetch_graph.connect(step, requirements_fetch);
-    }
-
-    if let Some(holder_node) = reentry.holder {
-        fetch_graph
-            .entity_sources
-            .entry(requirements_fetch)
-            .or_insert(holder_node);
-    }
-
-    // The requirements need another key to reach their subgraph. When it's already in the
-    // response, a part of the key we go back in with, or the subgraph the objects came from can
-    // fetch it too, we pass it along instead of asking this subgraph for it.
-    let mut jump_keys = Vec::new();
-    if reentry.holder.is_some() || !reentry.key_fetched_by.is_empty() {
-        let requirements = query_node
-            .requirements
-            .first()
-            .ok_or(FetchGraphError::MissingRequires)?;
-        let jumps: Vec<EdgeIndex> = requirements
-            .children
-            .iter()
-            .filter_map(|child| child.edge_from_parent)
-            .collect();
-
-        for edge_ref in graph
-            .edges_from(requirements.node_index)
-            .filter(|edge_ref| jumps.contains(&edge_ref.id()))
-        {
-            let Edge::EntityMove(entity_move) = edge_ref.weight() else {
-                continue;
-            };
-            let key = &entity_move.requirements;
-            if !reentry.key_fetched_by.is_empty() {
-                if key.type_name == reentry.key.type_name
-                    && reentry.key.selection_set.contains(&key.selection_set)
-                {
-                    jump_keys.push((key, false));
-                }
-                continue;
-            }
-            let Some(holder_node) = reentry.holder else {
-                continue;
-            };
-            // Only what the holder's subgraph resolves on that spot, no jumps.
-            if satisfiable_from(
-                graph,
-                fetch_graph,
-                supergraph,
-                override_context,
-                &edge_ref,
-                holder_node,
-            )? {
-                jump_keys.push((key, true));
-            }
+    selection_set: &SelectionSet,
+) -> bool {
+    let definition = supergraph.definitions.get(type_name);
+    selection_set.items.iter().any(|item| match item {
+        SelectionItem::Field(field) if field.is_typename() => {
+            !matches!(definition, Some(SupergraphDefinition::Object(_)))
         }
-    }
-    for (key, fetch_it) in jump_keys {
-        let input = fetch_graph.read_at(response_path, key);
-        fetch_graph
-            .get_step_data_mut(requirements_fetch)?
-            .input
-            .add(&input.selection_set)?;
-        if !fetch_it {
-            continue;
+        SelectionItem::Field(field) => {
+            !field.selections.is_empty()
+                && definition
+                    .and_then(|definition| definition.fields().get(&field.name))
+                    .is_none_or(|field_definition| {
+                        abstract_typename(
+                            supergraph,
+                            field_definition.field_type.inner_type(),
+                            &field.selections,
+                        )
+                    })
         }
-        let output = fetch_graph
-            .response_keys
-            .output(&place_of(response_path), &key.selection_set);
-        fetch_graph
-            .get_step_data_mut(reentry.from)?
-            .output
-            .add_at_path(key_to_reenter_at, output)?;
-    }
-
-    Ok(requirements_fetch)
-}
-
-/// A field marked with `@requires` tells us that in order to resolve it,
-/// the subgraph needs data from another subgraph.
-///
-/// This interaction ALWAYS involves an entity call,
-/// but the trigger for resolving the field differs:
-///
-/// 1.  Cross-Subgraph: If the field annotated with `@requires` is being
-///     fetched after an `EntityMove` brought us to the current subgraph from another,
-///     the `EntityMove` itself already handled fetching the necessary `@key` fields.
-///     We don't need to think about it, we just need to add the field set of `@requires(fields:)`
-///     to the `FetchStep` input.
-///
-/// 2.  Root: If the field annotated with `@requires` is being fetched locally,
-///     because the query started from the root type,
-///     the `EntityMove` is needed, but the data to satisfy the key fields is all local.
-///     The subgraph effectively makes an "internal" entity call to itself.
-///     - We first fetch the fields needed to satisfy some resolvable `@key` of the
-///       entity type within this subgraph.
-///     - Then, we use that to resolve the fields specified in the `@requires(fields:)`.
-///     - This effectively splits the resolution within the subgraph: part comes from the
-///       main query path, part comes via the internal entity resolution triggered by `@requires`.
-///
-/// The key fields need to be added to the output of the parent,
-/// and input of the entity move.
-///
-/// The key is one of `node_index`'s, and its fields are read from `from`, the subgraph type the
-/// objects are in. `None` when `from` can't resolve any of them.
-#[instrument(level = "trace",skip_all, fields(
-  node = graph.node(node_index).unwrap().to_string()
-))]
-fn find_satisfiable_key<'a>(
-    graph: &'a Graph<'a>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &'a SupergraphState,
-    override_context: &'a PlannerOverrideContext,
-    node_index: NodeIndex,
-    from: NodeIndex,
-    local_only: bool,
-) -> Result<Option<&'a TypeAwareSelection<'a>>, FetchGraphError> {
-    // This could be improved...
-    // We added a flag to `can_satisfy_edge` and increased the complexity.
-
-    let mut entity_moves_edges_to_self: Vec<EdgeReference<'a>> = graph
-        .edges_from(node_index)
-        .filter(|edge_reference| {
-            let edge = graph.edge(edge_reference.id()).unwrap();
-            matches!(edge, Edge::EntityMove(_))
-                && (!local_only || {
-                    let source = graph.node(node_index).unwrap();
-                    let target = graph.node(edge_reference.target()).unwrap();
-                    source.name_str() == target.name_str() && source.graph_id() == target.graph_id()
-                })
-        })
-        .collect();
-    entity_moves_edges_to_self.sort_by_key(|edge| std::cmp::Reverse(edge.weight().cost()));
-
-    for edge_ref in entity_moves_edges_to_self {
-        if satisfiable_from(
-            graph,
-            fetch_graph,
-            supergraph,
-            override_context,
-            &edge_ref,
-            from,
-        )? {
-            return edge_ref.weight().requirements().map(Some).ok_or_else(|| {
-                FetchGraphError::Internal(String::from("Resolved empty Satisfiable Key"))
-            });
+        SelectionItem::InlineFragment(fragment) => {
+            abstract_typename(supergraph, &fragment.type_condition, &fragment.selections)
         }
-    }
-
-    Ok(None)
-}
-
-/// Whether the requirements of `edge_ref` resolve right where `from` is, without leaving its
-/// subgraph. The same few keys get asked about for every `@requires` field, so the answer is kept.
-fn satisfiable_from(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    edge_ref: &EdgeReference<'_>,
-    from: NodeIndex,
-) -> Result<bool, FetchGraphError> {
-    if let Some(&satisfiable) = fetch_graph.satisfiable.get(&(edge_ref.id(), from)) {
-        return Ok(satisfiable);
-    }
-    let satisfiable = can_satisfy_edge(
-        graph,
-        supergraph,
-        override_context,
-        edge_ref,
-        &OperationPath {
-            root_node: from,
-            last_segment: None,
-            cost: 0,
-            union_context: None,
-        },
-        &Default::default(),
-        true,
-        // It's safe to use a noop CancellationToken here,
-        // as the result of this function is guaranteed to be successful,
-        // and fast.
-        &CancellationToken::new(),
-    )?
-    .is_some();
-    fetch_graph
-        .satisfiable
-        .insert((edge_ref.id(), from), satisfiable);
-    Ok(satisfiable)
+        SelectionItem::FragmentSpread(_) => true,
+    })
 }
 
 fn no_satisfiable_key() -> FetchGraphError {
@@ -2639,249 +2931,204 @@ fn no_satisfiable_key() -> FetchGraphError {
 /// The key the entity call `step` was made with, when it calls `node`.
 fn key_of_entity_call<'a>(
     graph: &'a Graph<'a>,
-    fetch_graph: &FetchGraph<SingleTypeFetchStep>,
+    fetch_graph: &FetchGraph,
     step: NodeIndex,
     node: NodeIndex,
 ) -> Result<Option<&'a TypeAwareSelection<'a>>, FetchGraphError> {
-    let Some(&edge_index) = fetch_graph.entity_moves.get(&step) else {
+    // `entity_moves` only holds moves by their own tail, see `process_entity_move_edge`
+    let Some(&edge_index) = fetch_graph.entity_moves.get(&(step, node)) else {
         return Ok(None);
     };
-    if graph.get_edge_tail(&edge_index)? != node {
-        return Ok(None);
-    }
     Ok(graph.edge(edge_index)?.requirements())
 }
 
-// TODO: simplfy args
-#[allow(clippy::too_many_arguments)]
-fn process_query_node(
-    graph: &Graph<'_>,
-    fetch_graph: &mut FetchGraph<SingleTypeFetchStep>,
-    supergraph: &SupergraphState,
-    override_context: &PlannerOverrideContext,
-    query_node: &QueryTreeNode,
-    parent_fetch_step_index: Option<NodeIndex>,
-    response_path: &MergePath,
-    fetch_path: &MergePath,
-    requiring_fetch_step_index: Option<NodeIndex>,
-    conditions: Conditions<'_>,
-    created_from_requires: bool,
-) -> Result<Vec<NodeIndex>, FetchGraphError> {
-    // a condition of its own goes on top of the ones around it
-    let with_own;
-    let conditions = match &query_node.condition {
-        Some(own) if conditions.from_root.last() != Some(own) => {
-            with_own = [conditions.from_root, std::slice::from_ref(own)].concat();
-            Conditions {
-                from_root: &with_own,
+impl<'a> Builder<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn process_query_node(
+        &mut self,
+        query_node: &QueryTreeNode,
+        parent_fetch_step_index: Option<NodeIndex>,
+        response_path: &MergePath,
+        fetch_path: &MergePath,
+        requiring_fetch_step_index: Option<NodeIndex>,
+        conditions: Conditions<'_>,
+        created_from_requires: bool,
+    ) -> Result<Vec<NodeIndex>, FetchGraphError> {
+        let graph = self.graph;
+        // a condition of its own goes on top of the ones around it
+        let with_own;
+        let conditions = match &query_node.condition {
+            Some(own) if conditions.from_root.last() != Some(own) => {
+                with_own = [conditions.from_root, std::slice::from_ref(own)].concat();
+                Conditions {
+                    from_root: &with_own,
+                    current: Some(own),
+                }
+            }
+            Some(own) => Conditions {
                 current: Some(own),
-            }
-        }
-        Some(own) => Conditions {
-            current: Some(own),
-            ..conditions
-        },
-        None => conditions,
-    };
-    if let Some(edge_index) = query_node.edge_from_parent {
-        let parent_fetch_step_index = parent_fetch_step_index.ok_or(FetchGraphError::IndexNone)?;
-        let edge = graph.edge(edge_index)?;
+                ..conditions
+            },
+            None => conditions,
+        };
+        if let Some(edge_index) = query_node.edge_from_parent {
+            let parent_fetch_step_index =
+                parent_fetch_step_index.ok_or(FetchGraphError::IndexNone)?;
+            let edge = graph.edge(edge_index)?;
 
-        if matches!(edge, Edge::FieldMove(_) | Edge::ReentryMove(_)) {
-            for requirement in query_node.context_requirements() {
-                fetch_graph
-                    .get_step_data_mut(parent_fetch_step_index)?
-                    .output
-                    .add_selection_typename(fetch_path)?;
-                let producers = process_query_node(
-                    graph,
-                    fetch_graph,
-                    supergraph,
-                    override_context,
-                    requirement,
-                    Some(parent_fetch_step_index),
-                    response_path,
-                    fetch_path,
-                    None,
-                    conditions,
-                    true,
-                )?;
-                let coordinate = requirement.context_coordinate().ok_or_else(|| {
-                    FetchGraphError::Internal("Missing context argument coordinate".to_string())
-                })?;
-                fetch_graph
-                    .context_producers
-                    .entry((response_path.clone(), coordinate))
-                    .or_default()
-                    .extend(producers);
-            }
-        }
-
-        match edge {
-            Edge::SubgraphEntrypoint {
-                name,
-                operation_kind,
-            } => {
-                let tail_node_index = graph.get_edge_tail(&edge_index)?;
-                let tail_node = graph.node(tail_node_index)?;
-                let type_name = match tail_node {
-                    Node::QueryRoot(t) => t,
-                    Node::MutationRoot(t) => t,
-                    Node::SubscriptionRoot(t) => t,
-                    Node::SubgraphType(t) => &t.name,
-                };
-
-                process_subgraph_entrypoint_edge(
-                    graph,
-                    fetch_graph,
-                    supergraph,
-                    override_context,
-                    query_node,
-                    parent_fetch_step_index,
-                    name,
-                    type_name,
-                    operation_kind.clone(),
-                    conditions,
-                    created_from_requires,
-                )
-            }
-            Edge::EntityMove(_) => process_entity_move_edge(
-                graph,
-                fetch_graph,
-                supergraph,
-                override_context,
-                query_node,
-                parent_fetch_step_index,
-                response_path,
-                fetch_path,
-                requiring_fetch_step_index,
-                edge_index,
-                conditions,
-                created_from_requires,
-            ),
-            Edge::ReentryMove(field) => process_subgraph_reentry(
-                graph,
-                fetch_graph,
-                supergraph,
-                edge_index,
-                override_context,
-                query_node,
-                parent_fetch_step_index,
-                created_from_requires,
-                field,
-                response_path,
-                fetch_path,
-                requiring_fetch_step_index,
-                conditions,
-            ),
-            Edge::FieldMove(field) => match !field.context_arguments.is_empty()
-                || (field.requirements.is_some()
-                    && !requirements_resolve_in_place(graph, query_node)?)
-            {
-                true => process_requires_field_edge(
-                    graph,
-                    fetch_graph,
-                    supergraph,
-                    override_context,
-                    query_node,
-                    parent_fetch_step_index,
-                    response_path,
-                    requiring_fetch_step_index,
-                    field,
-                    edge_index,
-                    conditions,
-                    created_from_requires,
-                ),
-                false => {
-                    // Required fields we can get from here go into the same fetch as the field.
-                    process_requirements_for_fetch_steps(
-                        graph,
-                        fetch_graph,
-                        supergraph,
-                        override_context,
-                        query_node,
+            if matches!(edge, Edge::FieldMove(_) | Edge::ReentryMove(_)) {
+                for requirement in query_node.context_requirements() {
+                    self.fetch_graph.add_output_typename(
                         parent_fetch_step_index,
-                        requiring_fetch_step_index,
-                        conditions,
                         response_path,
                         fetch_path,
                     )?;
-                    process_plain_field_edge(
-                        graph,
-                        fetch_graph,
-                        supergraph,
-                        override_context,
-                        query_node,
-                        parent_fetch_step_index,
-                        requiring_fetch_step_index,
+                    let producers = self.process_query_node(
+                        requirement,
+                        Some(parent_fetch_step_index),
                         response_path,
                         fetch_path,
-                        field,
+                        None,
+                        conditions,
+                        true,
+                    )?;
+                    let coordinate = requirement.context_coordinate().ok_or_else(|| {
+                        FetchGraphError::Internal("Missing context argument coordinate".to_string())
+                    })?;
+                    self.fetch_graph
+                        .context_producers
+                        .entry((response_path.clone(), coordinate))
+                        .or_default()
+                        .extend(producers);
+                }
+            }
+
+            match edge {
+                Edge::SubgraphEntrypoint {
+                    name,
+                    operation_kind,
+                } => {
+                    let tail_node_index = graph.get_edge_tail(&edge_index)?;
+                    let tail_node = graph.node(tail_node_index)?;
+                    let type_name = match tail_node {
+                        Node::QueryRoot(t) => t,
+                        Node::MutationRoot(t) => t,
+                        Node::SubscriptionRoot(t) => t,
+                        Node::SubgraphType(t) => &t.name,
+                    };
+
+                    self.process_subgraph_entrypoint_edge(
+                        query_node,
+                        parent_fetch_step_index,
+                        name,
+                        type_name,
+                        operation_kind.clone(),
                         conditions,
                         created_from_requires,
                     )
                 }
-            },
-            Edge::Selfie(type_name) => process_selfie_edge(
-                graph,
-                fetch_graph,
-                supergraph,
-                override_context,
+                Edge::EntityMove(_) => self.process_entity_move_edge(
+                    query_node,
+                    parent_fetch_step_index,
+                    response_path,
+                    fetch_path,
+                    requiring_fetch_step_index,
+                    edge_index,
+                    conditions,
+                    created_from_requires,
+                ),
+                Edge::ReentryMove(field) => self.process_subgraph_reentry(
+                    edge_index,
+                    query_node,
+                    parent_fetch_step_index,
+                    created_from_requires,
+                    field,
+                    response_path,
+                    fetch_path,
+                    requiring_fetch_step_index,
+                    conditions,
+                ),
+                Edge::FieldMove(field) => match !field.context_arguments.is_empty()
+                    || (field.requirements.is_some()
+                        && !requirements_resolve_in_place(graph, query_node)?)
+                {
+                    true => self.process_requires_field_edge(
+                        query_node,
+                        parent_fetch_step_index,
+                        response_path,
+                        requiring_fetch_step_index,
+                        field,
+                        edge_index,
+                        conditions,
+                        created_from_requires,
+                    ),
+                    false => {
+                        // Required fields we can get from here go into the same fetch as the field.
+                        self.process_requirements_for_fetch_steps(
+                            query_node,
+                            parent_fetch_step_index,
+                            requiring_fetch_step_index,
+                            conditions,
+                            response_path,
+                            fetch_path,
+                        )?;
+                        self.process_plain_field_edge(
+                            query_node,
+                            parent_fetch_step_index,
+                            requiring_fetch_step_index,
+                            response_path,
+                            fetch_path,
+                            field,
+                            conditions,
+                            created_from_requires,
+                        )
+                    }
+                },
+                Edge::Selfie(type_name) => self.process_selfie_edge(
+                    query_node,
+                    parent_fetch_step_index,
+                    requiring_fetch_step_index,
+                    response_path,
+                    fetch_path,
+                    type_name,
+                    conditions,
+                    created_from_requires,
+                ),
+                Edge::AbstractMove(type_name) => self.process_abstract_edge(
+                    query_node,
+                    parent_fetch_step_index,
+                    requiring_fetch_step_index,
+                    response_path,
+                    fetch_path,
+                    type_name,
+                    conditions,
+                    created_from_requires,
+                ),
+                Edge::InterfaceObjectTypeMove(InterfaceObjectTypeMove {
+                    object_type_name, ..
+                }) => self.process_interface_object_type_move_edge(
+                    query_node,
+                    parent_fetch_step_index,
+                    response_path,
+                    fetch_path,
+                    requiring_fetch_step_index,
+                    edge_index,
+                    object_type_name,
+                    conditions,
+                    created_from_requires,
+                ),
+            }
+        } else {
+            self.process_noop_edge(
                 query_node,
                 parent_fetch_step_index,
-                requiring_fetch_step_index,
-                response_path,
-                fetch_path,
-                type_name,
-                conditions,
-                created_from_requires,
-            ),
-            Edge::AbstractMove(type_name) => process_abstract_edge(
-                graph,
-                fetch_graph,
-                supergraph,
-                override_context,
-                query_node,
-                parent_fetch_step_index,
-                requiring_fetch_step_index,
-                response_path,
-                fetch_path,
-                type_name,
-                conditions,
-                created_from_requires,
-            ),
-            Edge::InterfaceObjectTypeMove(InterfaceObjectTypeMove {
-                object_type_name, ..
-            }) => process_interface_object_type_move_edge(
-                graph,
-                fetch_graph,
-                supergraph,
-                override_context,
-                query_node,
-                parent_fetch_step_index,
                 response_path,
                 fetch_path,
                 requiring_fetch_step_index,
-                edge_index,
-                object_type_name,
                 conditions,
                 created_from_requires,
-            ),
+            )
         }
-    } else {
-        process_noop_edge(
-            graph,
-            fetch_graph,
-            supergraph,
-            override_context,
-            query_node,
-            parent_fetch_step_index,
-            response_path,
-            fetch_path,
-            requiring_fetch_step_index,
-            conditions,
-            created_from_requires,
-        )
     }
 }
 
@@ -2921,7 +3168,21 @@ fn requirements_resolve_in_place(
     Ok(true)
 }
 
-pub fn find_graph_roots<State>(graph: &FetchGraph<State>) -> Vec<NodeIndex> {
+/// `path`, then the field `field` and a list segment per level of lists it returns. One
+/// allocation, where pushing them one by one copies the path each time.
+fn path_into_field(path: &MergePath, field: Segment, list_depth: usize) -> MergePath {
+    MergePath {
+        inner: path
+            .inner
+            .iter()
+            .cloned()
+            .chain(std::iter::once(field))
+            .chain(std::iter::repeat_n(Segment::List, list_depth))
+            .collect(),
+    }
+}
+
+pub fn find_graph_roots(graph: &FetchGraph) -> Vec<NodeIndex> {
     let mut roots = Vec::new();
 
     // Iterate over all nodes in the graph
@@ -2936,6 +3197,14 @@ pub fn find_graph_roots<State>(graph: &FetchGraph<State>) -> Vec<NodeIndex> {
     roots
 }
 
+/// Builds the fetch graph: what every step of the build reads, and the graph it builds.
+struct Builder<'a> {
+    graph: &'a Graph<'a>,
+    supergraph: &'a SupergraphState,
+    override_context: &'a PlannerOverrideContext,
+    fetch_graph: FetchGraph,
+}
+
 #[instrument(level = "trace", skip(graph, query_tree, supergraph, override_context), fields(
     requirements_count = query_tree.root.requirements.len(),
     children_count = query_tree.root.children.len(),
@@ -2948,7 +3217,7 @@ pub fn build_fetch_graph_from_query_tree(
     operation: &OperationDefinition,
     options: &QueryPlannerOptions,
     cancellation_token: &CancellationToken,
-) -> Result<FetchGraph<MultiTypeFetchStep>, FetchGraphError> {
+) -> Result<FetchGraph, FetchGraphError> {
     let mut fetch_graph = FetchGraph::new(
         operation
             .operation_kind
@@ -2966,11 +3235,13 @@ pub fn build_fetch_graph_from_query_tree(
         .map(|variable| variable.name.clone())
         .collect();
 
-    process_query_node(
+    let mut builder = Builder {
         graph,
-        &mut fetch_graph,
         supergraph,
         override_context,
+        fetch_graph,
+    };
+    builder.process_query_node(
         &query_tree.root,
         None,
         &MergePath::default(),
@@ -2979,6 +3250,7 @@ pub fn build_fetch_graph_from_query_tree(
         Conditions::default(),
         false,
     )?;
+    let mut fetch_graph = builder.fetch_graph;
 
     trace!("Done");
 
@@ -2999,7 +3271,10 @@ pub fn build_fetch_graph_from_query_tree(
 
     // fine to unwrap as we have already checked the length
     fetch_graph.root_index = Some(*root_indexes.first().unwrap());
-    let mut fetch_graph = fetch_graph.to_multi_type();
+    fetch_graph.drop_covered_requirement_steps(supergraph);
+    let several_types = std::mem::take(&mut fetch_graph.several_types);
+    let mut fetch_graph = fetch_graph.end_build();
+    fetch_graph.finish_batched_steps(several_types.into_steps(), supergraph)?;
     fetch_graph.optimize(supergraph, options, cancellation_token)?;
     fetch_graph.collect_variable_usages()?;
 
@@ -3046,6 +3321,207 @@ mod tests {
 
     use super::*;
 
+    /// A selection set written as a query, like `{ id }`.
+    fn parse(query: &str) -> SelectionSet {
+        use graphql_tools::parser::query::{Definition, OperationDefinition};
+        match crate::query_planner::utils::parsing::parse_operation(query)
+            .definitions
+            .first()
+        {
+            Some(Definition::Operation(OperationDefinition::SelectionSet(set))) => {
+                set.clone().into()
+            }
+            _ => panic!("expected a selection set"),
+        }
+    }
+
+    /// `media.@|[types]`
+    fn media_path(types: &[&str]) -> MergePath {
+        MergePath::new(vec![
+            Segment::Field(
+                Rc::new(FieldPathSegment::named("media".to_string())),
+                0,
+                None,
+            ),
+            Segment::List,
+            Segment::TypeCondition(
+                Rc::new(types.iter().map(|name| name.to_string()).collect()),
+                None,
+            ),
+        ])
+    }
+
+    /// A step to `service` at `response_path`, reading and returning a selection set per type.
+    fn step(
+        fetch_graph: &mut FetchGraph,
+        service: &str,
+        response_path: MergePath,
+        input: &[(&str, &str)],
+        output: &[(&str, &str)],
+        gated_by: Vec<Condition>,
+    ) -> NodeIndex {
+        let selections = |types: &[(&str, &str)]| {
+            let mut selections = FetchStepSelections::new_empty();
+            for (type_name, query) in types {
+                selections.add_definition(type_name);
+                selections.add_to(type_name, &parse(query)).unwrap();
+            }
+            selections
+        };
+        let id = fetch_graph.create_fetch_id();
+        let kind = if input.is_empty() {
+            FetchStepKind::Root
+        } else {
+            FetchStepKind::Entity
+        };
+        fetch_graph.add_step(FetchStepData {
+            gated_by,
+            ..FetchStepData::new(
+                id,
+                SubgraphName(service.to_string()),
+                kind,
+                OperationKind::Query,
+                response_path,
+                selections(input),
+                selections(output),
+            )
+        })
+    }
+
+    fn book_and_movie() -> SupergraphState {
+        crate::query_planner::tests::testkit::read_supergraph_state(
+            "fixture/tests/group-key-resolvable.supergraph.graphql",
+        )
+    }
+
+    /// A step for `Book` and `Movie` reads each one's key under its own type: Book's key in a
+    /// step before it doesn't make Movie's ready, not even with the same `id` field.
+    #[test]
+    fn input_is_ready_only_with_the_key_of_every_type() {
+        let supergraph = book_and_movie();
+        let ready = |parent_output: &str| {
+            let mut fetch_graph = FetchGraph::new(OperationKind::Query);
+            let parent = step(
+                &mut fetch_graph,
+                "a",
+                MergePath::default(),
+                &[],
+                &[("Query", parent_output)],
+                Vec::new(),
+            );
+            let child = step(
+                &mut fetch_graph,
+                "b",
+                media_path(&["Book", "Movie"]),
+                &[
+                    ("Book", "{ __typename id }"),
+                    ("Movie", "{ __typename id }"),
+                ],
+                &[("Book", "{ title }"), ("Movie", "{ title }")],
+                Vec::new(),
+            );
+            fetch_graph.connect(parent, child);
+            fetch_graph.input_is_ready(&supergraph, child)
+        };
+        assert!(!ready("{ media { ... on Book { __typename id } } }"));
+        assert!(ready(
+            "{ media { ... on Book { __typename id } ... on Movie { __typename id } } }"
+        ));
+    }
+
+    /// A step before it counts only when it runs whenever the step does: one under
+    /// `@skip(if: $s)` covers a step under the same, not one without it. One without any
+    /// covers both.
+    #[test]
+    fn input_is_ready_only_from_a_step_that_runs_whenever_it_does() {
+        let supergraph = book_and_movie();
+        let skip = || vec![Condition::Skip("s".to_string())];
+        let ready = |parent_gates: Vec<Condition>, child_gates: Vec<Condition>| {
+            let mut fetch_graph = FetchGraph::new(OperationKind::Query);
+            let parent = step(
+                &mut fetch_graph,
+                "a",
+                MergePath::default(),
+                &[],
+                &[("Query", "{ media { ... on Book { __typename id } } }")],
+                parent_gates,
+            );
+            let child = step(
+                &mut fetch_graph,
+                "b",
+                media_path(&["Book"]),
+                &[("Book", "{ __typename id }")],
+                &[("Book", "{ title }")],
+                child_gates,
+            );
+            fetch_graph.connect(parent, child);
+            fetch_graph.input_is_ready(&supergraph, child)
+        };
+        assert!(!ready(skip(), Vec::new()), "guarded covers unguarded");
+        assert!(ready(skip(), skip()), "guarded covers the same guard");
+        assert!(ready(Vec::new(), Vec::new()), "unguarded covers unguarded");
+        assert!(ready(Vec::new(), skip()), "unguarded covers guarded");
+    }
+
+    /// The pass drops a requirement fetch another step already makes, and the step after it
+    /// waits for that one instead. When that one doesn't return the key the step after reads,
+    /// the step keeps waiting for the dropped fetch's parent, which does.
+    #[test]
+    fn dropped_requirement_fetch_keeps_the_parent_with_the_key() {
+        let supergraph = book_and_movie();
+        let mut fetch_graph = FetchGraph::new(OperationKind::Query);
+        let root = create_noop_fetch_step(&mut fetch_graph, false);
+        let with_key = step(
+            &mut fetch_graph,
+            "a",
+            MergePath::default(),
+            &[],
+            &[("Query", "{ media { ... on Book { __typename id } } }")],
+            Vec::new(),
+        );
+        // returns `title` too, but not the key
+        let cover = step(
+            &mut fetch_graph,
+            "c",
+            MergePath::default(),
+            &[],
+            &[("Query", "{ media { ... on Book { title } } }")],
+            Vec::new(),
+        );
+        let requirement = step(
+            &mut fetch_graph,
+            "b",
+            media_path(&["Book"]),
+            &[("Book", "{ __typename id }")],
+            &[("Book", "{ title }")],
+            Vec::new(),
+        );
+        fetch_graph.get_step_data_mut(requirement).unwrap().flags |=
+            FetchStepFlags::FETCHES_REQUIREMENTS;
+        let requires = step(
+            &mut fetch_graph,
+            "d",
+            media_path(&["Book"]),
+            &[("Book", "{ __typename id title }")],
+            &[("Book", "{ summary }")],
+            Vec::new(),
+        );
+        fetch_graph.connect(root, with_key);
+        fetch_graph.connect(root, cover);
+        fetch_graph.connect(with_key, requirement);
+        fetch_graph.connect(requirement, requires);
+
+        fetch_graph.drop_covered_requirement_steps(&supergraph);
+
+        assert!(!fetch_graph.graph.contains_node(requirement), "dropped");
+        let parents: Vec<NodeIndex> = fetch_graph
+            .parents_of(requires)
+            .map(|edge| edge.source())
+            .collect();
+        assert!(parents.contains(&cover), "waits for the cover");
+        assert!(parents.contains(&with_key), "keeps waiting for the key");
+    }
+
     /// A step added after a removal still gets an id no other step has.
     #[test]
     fn fetch_ids_are_not_reused_after_a_removal() {
@@ -3087,7 +3563,7 @@ mod tests {
         let newer = add_child(parent, &users);
         let under_other_parent = add_child(other_parent, &users);
 
-        let found = |fetch_graph: &FetchGraph<SingleTypeFetchStep>, parent: NodeIndex| {
+        let found = |fetch_graph: &FetchGraph, parent: NodeIndex| {
             fetch_graph
                 .same_entity_calls(parent, &users, "User", &path, None)
                 .collect::<Vec<_>>()
@@ -3106,5 +3582,92 @@ mod tests {
             1
         );
         assert_eq!(found(&fetch_graph, parent), vec![newer, older]);
+    }
+
+    /// A step made for `Movie` that takes `Book` too, as the two are planned together, is the
+    /// entity call for both: a path for the group can take either type, and its lookup finds the
+    /// same step, whether the step got the type before it was connected or after.
+    #[test]
+    fn step_for_several_types_is_found_by_each_of_them() {
+        let mut fetch_graph = FetchGraph::new(OperationKind::Query);
+        let subgraph = SubgraphName("a".to_string());
+        let path = media_path(&["Book", "Movie"]);
+        let parent = create_noop_fetch_step(&mut fetch_graph, false);
+        let step = create_fetch_step_for_entity_call(
+            &mut fetch_graph,
+            parent,
+            &subgraph,
+            "Movie",
+            "Movie",
+            &path,
+            Conditions::default(),
+            true,
+        );
+        several_types::take_type(&mut fetch_graph, step, "Book").unwrap();
+        fetch_graph.connect(parent, step);
+
+        let found = |fetch_graph: &FetchGraph, type_name: &str| {
+            fetch_graph
+                .same_entity_calls(parent, &subgraph, type_name, &path, None)
+                .filter(|&child| fetch_graph.is_entity_call_for(child, type_name))
+                .collect::<Vec<NodeIndex>>()
+        };
+        assert_eq!(found(&fetch_graph, "Movie"), vec![step]);
+        assert_eq!(found(&fetch_graph, "Book"), vec![step]);
+
+        // connected first, given the type after
+        let other = create_fetch_step_for_entity_call(
+            &mut fetch_graph,
+            parent,
+            &subgraph,
+            "Movie",
+            "Movie",
+            &media_path(&["Book", "Song"]),
+            Conditions::default(),
+            true,
+        );
+        fetch_graph.connect(parent, other);
+        several_types::take_type(&mut fetch_graph, other, "Song").unwrap();
+        let found_song: Vec<NodeIndex> = fetch_graph
+            .same_entity_calls(
+                parent,
+                &subgraph,
+                "Song",
+                &media_path(&["Book", "Song"]),
+                None,
+            )
+            .filter(|&child| fetch_graph.is_entity_call_for(child, "Song"))
+            .collect();
+        assert_eq!(found_song, vec![other]);
+    }
+
+    /// A step that takes the types planned with its own, like an entity call whose key takes
+    /// another fetch and so isn't batched, is one of the steps for several types, and gets
+    /// finished like them once the graph is built.
+    #[test]
+    fn step_given_the_types_planned_with_its_own_is_tracked() {
+        let mut fetch_graph = FetchGraph::new(OperationKind::Query);
+        let subgraph = SubgraphName("a".to_string());
+        let path = media_path(&["Book", "Movie"]);
+        let parent = create_noop_fetch_step(&mut fetch_graph, false);
+        let step = create_fetch_step_for_entity_call(
+            &mut fetch_graph,
+            parent,
+            &subgraph,
+            "Movie",
+            "Movie",
+            &path,
+            Conditions::default(),
+            false,
+        );
+        several_types::add_input_for_types(
+            &mut fetch_graph,
+            step,
+            &path,
+            "Movie",
+            &parse("{ id }"),
+        )
+        .unwrap();
+        assert!(fetch_graph.several_types.contains(step));
     }
 }

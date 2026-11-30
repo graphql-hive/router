@@ -1,20 +1,19 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
-    marker::PhantomData,
+    rc::Rc,
 };
 
-use crate::query_planner::{
-    ast::{
-        merge_path::{Condition, MergePath},
-        selection_item::SelectionItem,
-        selection_set::{
-            find_selection_set_by_path_mut, merge_selection_set, response_keys_conflict,
-            selection_items_are_subset_of, FieldSelection, InlineFragmentSelection,
-            ResponseKeyConflict, SelectionSet,
-        },
+use crate::query_planner::ast::{
+    merge_path::{Condition, MergePath, Segment},
+    selection_item::SelectionItem,
+    selection_set::{
+        find_selection_set_by_path, find_selection_set_by_path_mut,
+        find_selection_sets_by_path_mut, merge_mutation_root, merge_selection_set,
+        merge_selection_set_owned, path_through_condition, response_keys_conflict,
+        selection_items_are_subset_of, FieldSelection, InlineFragmentSelection,
+        ResponseKeyConflict, SelectionSet,
     },
-    planner::fetch::state::{MultiTypeFetchStep, SingleTypeFetchStep},
 };
 
 #[derive(Debug, thiserror::Error, Clone)]
@@ -28,12 +27,29 @@ pub enum FetchStepSelectionsError {
 }
 
 #[derive(Debug, Clone)]
-pub struct FetchStepSelections<State> {
+pub struct FetchStepSelections {
     selections: BTreeMap<String, SelectionSet>,
-    _state: PhantomData<State>,
 }
 
-impl Display for FetchStepSelections<SingleTypeFetchStep> {
+/// Where the objects of `type_name` are, when a step's selections move to `fetch_path` of
+/// another step. With one type that's `fetch_path`. With several, like `search.@|[Book|Movie]`
+/// or `search.@`, each type's fields go under its own type condition there: `search.@|[Movie]`.
+fn path_of_type(several: bool, fetch_path: &MergePath, type_name: &str) -> MergePath {
+    if !several || fetch_path.is_empty() {
+        return fetch_path.clone();
+    }
+    match fetch_path.last() {
+        Some(Segment::TypeCondition(..)) => {
+            fetch_path.with_only_type_at(fetch_path.len() - 1, type_name)
+        }
+        _ => fetch_path.push(Segment::TypeCondition(
+            Rc::new(BTreeSet::from([type_name.to_string()])),
+            None,
+        )),
+    }
+}
+
+impl Display for FetchStepSelections {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let as_selection_set: SelectionSet = self.into();
 
@@ -41,7 +57,7 @@ impl Display for FetchStepSelections<SingleTypeFetchStep> {
     }
 }
 
-impl FetchStepSelections<MultiTypeFetchStep> {
+impl FetchStepSelections {
     /// Meant for input and output of entity calls.
     pub fn to_non_root_selection_set(&self) -> SelectionSet {
         self.wrap_in_type_fragments()
@@ -215,61 +231,32 @@ fn try_lift_condition(
     Some((condition, lifted_selections))
 }
 
-impl From<&FetchStepSelections<SingleTypeFetchStep>> for SelectionSet {
-    fn from(value: &FetchStepSelections<SingleTypeFetchStep>) -> Self {
+impl From<&FetchStepSelections> for SelectionSet {
+    fn from(value: &FetchStepSelections) -> Self {
         let (_type_name, selections) = value.selections.iter().next().unwrap();
 
         selections.clone()
     }
 }
 
-impl FetchStepSelections<SingleTypeFetchStep> {
-    pub fn into_multi_type(self) -> FetchStepSelections<MultiTypeFetchStep> {
-        FetchStepSelections {
-            _state: Default::default(),
-            selections: self.selections,
-        }
-    }
-
-    pub fn definition_name(&self) -> &str {
-        self.first_definition_name()
-            .expect("SingleTypeFetchStep should have exactly one selection")
-    }
-
-    pub fn selection_set(&self) -> &SelectionSet {
-        self.selections
-            .iter()
-            .next()
-            .expect("SingleTypeFetchStep should have exactly one selection")
-            .1
-    }
-
-    pub fn selection_set_mut(&mut self) -> &mut SelectionSet {
-        self.selections
-            .iter_mut()
-            .next()
-            .expect("SingleTypeFetchStep should have exactly one selection")
-            .1
-    }
-
+impl FetchStepSelections {
+    /// Adds `selection_set` at `fetch_path` of `definition_name`, or of the only type there is.
     pub fn add_at_path(
         &mut self,
+        definition_name: Option<&str>,
         fetch_path: &MergePath,
         selection_set: SelectionSet,
     ) -> Result<(), FetchStepSelectionsError> {
-        let def_name = self.definition_name().to_string();
-
-        self.add_at_path_inner(&def_name, fetch_path, selection_set, false)
+        self.add_at_path_of(definition_name, fetch_path, selection_set, false)
     }
 
     pub fn add_selection_typename(
         &mut self,
+        definition_name: Option<&str>,
         fetch_path: &MergePath,
     ) -> Result<(), FetchStepSelectionsError> {
-        let def_name = self.definition_name().to_string();
-
-        self.add_at_path_inner(
-            &def_name,
+        self.add_at_path_of(
+            definition_name,
             fetch_path,
             SelectionSet {
                 items: vec![SelectionItem::Field(FieldSelection::new_typename())],
@@ -277,9 +264,83 @@ impl FetchStepSelections<SingleTypeFetchStep> {
             true,
         )
     }
+
+    fn add_at_path_of(
+        &mut self,
+        definition_name: Option<&str>,
+        fetch_path: &MergePath,
+        selection_set: SelectionSet,
+        as_first: bool,
+    ) -> Result<(), FetchStepSelectionsError> {
+        // no type means the only one, a step with several has to say which
+        debug_assert!(
+            definition_name.is_some() || self.selections.len() == 1,
+            "the step takes several types"
+        );
+        let current = match definition_name {
+            Some(definition_name) => self.selections.get_mut(definition_name),
+            None => self.selections.values_mut().next(),
+        }
+        .ok_or_else(|| {
+            FetchStepSelectionsError::UnexpectedMissingDefinition(
+                definition_name.unwrap_or_default().to_string(),
+            )
+        })?;
+        add_at_each_path(
+            current,
+            fetch_path,
+            selection_set,
+            as_first,
+            definition_name.unwrap_or_default(),
+        )
+    }
 }
 
-impl<State> FetchStepSelections<State> {
+/// Merges `selection_set` into `current` at `fetch_path`, and when a type condition on it has
+/// several types, under each of them: a step that took the objects of several branches, like
+/// `product.|[Book|Movie].reviews.@`, merged into one that has them apart.
+fn add_at_each_path(
+    current: &mut SelectionSet,
+    fetch_path: &MergePath,
+    selection_set: SelectionSet,
+    as_first: bool,
+    definition_name: &str,
+) -> Result<(), FetchStepSelectionsError> {
+    let missing = || {
+        FetchStepSelectionsError::MissingPathInSelection(
+            fetch_path.to_string(),
+            definition_name.to_string(),
+        )
+    };
+    let several_types = fetch_path.inner.iter().any(
+        |segment| matches!(segment, Segment::TypeCondition(type_names, _) if type_names.len() > 1),
+    );
+    if !several_types {
+        let at_path = find_selection_set_by_path_mut(current, fetch_path).ok_or_else(missing)?;
+        merge_selection_set_owned(at_path, selection_set, as_first)?;
+        return Ok(());
+    }
+    let mut found = Vec::new();
+    if !find_selection_sets_by_path_mut(current, &fetch_path.inner, &mut found) {
+        return Err(missing());
+    }
+    // the last one takes `selection_set` itself, the others a copy
+    let last = found.pop();
+    for at_path in found {
+        merge_selection_set_owned(at_path, selection_set.clone(), as_first)?;
+    }
+    if let Some(at_path) = last {
+        merge_selection_set_owned(at_path, selection_set, as_first)?;
+    }
+    Ok(())
+}
+
+impl FetchStepSelections {
+    /// The types it has selections for.
+    pub fn definition_names(&self) -> impl Iterator<Item = &str> {
+        self.selections.keys().map(String::as_str)
+    }
+
     /// The first type name, which on a single-type step is its only one.
     pub fn first_definition_name(&self) -> Option<&str> {
         self.selections.keys().next().map(String::as_str)
@@ -339,35 +400,9 @@ impl<State> FetchStepSelections<State> {
     pub fn selections_for_definition(&self, definition_name: &str) -> Option<&SelectionSet> {
         self.selections.get(definition_name)
     }
-
-    fn add_at_path_inner(
-        &mut self,
-        definition_name: &str,
-        fetch_path: &MergePath,
-        selection_set: SelectionSet,
-        as_first: bool,
-    ) -> Result<(), FetchStepSelectionsError> {
-        let current = self
-            .selections_for_definition_mut(definition_name)
-            .ok_or_else(|| {
-                FetchStepSelectionsError::UnexpectedMissingDefinition(definition_name.to_string())
-            })?;
-
-        let selection_set_at_path = find_selection_set_by_path_mut(current, fetch_path)
-            .ok_or_else(|| {
-                FetchStepSelectionsError::MissingPathInSelection(
-                    fetch_path.to_string(),
-                    definition_name.to_string(),
-                )
-            })?;
-
-        merge_selection_set(selection_set_at_path, &selection_set, as_first)?;
-
-        Ok(())
-    }
 }
 
-impl FetchStepSelections<MultiTypeFetchStep> {
+impl FetchStepSelections {
     fn wrap_definition_selection_with_condition(
         def_name: &str,
         selection_set: &mut SelectionSet,
@@ -379,36 +414,22 @@ impl FetchStepSelections<MultiTypeFetchStep> {
         if selection_set.items.is_empty() {
             return;
         }
-        let prev = selection_set.clone();
-        match condition {
-            Condition::Include(var_name) => {
-                selection_set.items =
-                    vec![SelectionItem::InlineFragment(InlineFragmentSelection {
-                        type_condition: def_name.to_string(),
-                        selections: prev,
-                        skip_if: None,
-                        include_if: Some(var_name.clone()),
-                    })];
-            }
-            Condition::Skip(var_name) => {
-                selection_set.items =
-                    vec![SelectionItem::InlineFragment(InlineFragmentSelection {
-                        type_condition: def_name.to_string(),
-                        selections: prev,
-                        skip_if: Some(var_name.clone()),
-                        include_if: None,
-                    })];
-            }
+        let (skip_if, include_if) = match condition {
+            Condition::Include(var_name) => (None, Some(var_name.clone())),
+            Condition::Skip(var_name) => (Some(var_name.clone()), None),
             Condition::SkipAndInclude { skip, include } => {
-                selection_set.items =
-                    vec![SelectionItem::InlineFragment(InlineFragmentSelection {
-                        type_condition: def_name.to_string(),
-                        selections: prev,
-                        skip_if: Some(skip.clone()),
-                        include_if: Some(include.clone()),
-                    })];
+                (Some(skip.clone()), Some(include.clone()))
             }
-        }
+        };
+        let selections = std::mem::take(selection_set);
+        selection_set
+            .items
+            .push(SelectionItem::InlineFragment(InlineFragmentSelection {
+                type_condition: def_name.to_string(),
+                selections,
+                skip_if,
+                include_if,
+            }));
     }
 
     pub fn selecting_same_types(&self, other: &Self) -> bool {
@@ -446,6 +467,24 @@ impl FetchStepSelections<MultiTypeFetchStep> {
         }
     }
 
+    /// Where what a step that only runs under `condition` returns at `fetch_path` goes in ours:
+    /// `fetch_path`, or the same through a fragment under `condition` that holds the object, see
+    /// `path_through_condition`. A conditional step merged in before put its fields there, and
+    /// the steps below it still have its path. Only with one type of ours.
+    pub fn path_under_condition(&self, fetch_path: &MergePath, condition: &Condition) -> MergePath {
+        let Some(current) = self
+            .try_as_single()
+            .and_then(|type_name| self.selections_for_definition(type_name))
+        else {
+            return fetch_path.clone();
+        };
+        if find_selection_set_by_path(current, fetch_path).is_some() {
+            return fetch_path.clone();
+        }
+        path_through_condition(current, &fetch_path.inner, condition)
+            .map_or_else(|| fetch_path.clone(), MergePath::new)
+    }
+
     pub fn iter_selections(&self) -> impl Iterator<Item = (&String, &SelectionSet)> {
         self.selections.iter()
     }
@@ -467,19 +506,56 @@ impl FetchStepSelections<MultiTypeFetchStep> {
             .insert(abstract_type.to_string(), selection_set);
     }
 
-    pub fn migrate_from_another(
+    /// Moves `other`'s selections to `fetch_path` here: into `definition_name` when given, into
+    /// the only type here when there's one, else each into its own type. With several types in
+    /// `other`, each type's go under its own type condition, see `path_of_type`.
+    pub fn migrate(
         &mut self,
-        other: &Self,
+        other: Self,
         fetch_path: &MergePath,
+        definition_name: Option<&str>,
     ) -> Result<(), FetchStepSelectionsError> {
-        let maybe_merge_into = self.try_as_single().map(|str| str.to_string());
-
-        for (definition_name, selection_set) in other.iter_selections() {
-            let target_type = maybe_merge_into.as_ref().unwrap_or(definition_name);
-            self.add_at_path_inner(target_type, fetch_path, selection_set.clone(), false)?;
+        let into = definition_name
+            .or_else(|| self.try_as_single())
+            .map(str::to_string);
+        let several = other.is_fetching_multiple_types();
+        for (other_definition_name, selection_set) in other.selections {
+            let path = path_of_type(several, fetch_path, &other_definition_name);
+            let definition_name = into.as_deref().unwrap_or(&other_definition_name);
+            let current = self
+                .selections_for_definition_mut(definition_name)
+                .ok_or_else(|| {
+                    FetchStepSelectionsError::UnexpectedMissingDefinition(
+                        definition_name.to_string(),
+                    )
+                })?;
+            add_at_each_path(current, &path, selection_set, false, definition_name)?;
         }
-
         Ok(())
+    }
+
+    /// Adds `other` after ours at a mutation's root, see `merge_mutation_root`.
+    pub fn migrate_mutation_root(&mut self, other: Self) -> Result<(), FetchStepSelectionsError> {
+        for (definition_name, selection_set) in other.selections {
+            let current = self
+                .selections_for_definition_mut(&definition_name)
+                .ok_or_else(|| {
+                    FetchStepSelectionsError::UnexpectedMissingDefinition(definition_name.clone())
+                })?;
+            merge_mutation_root(current, selection_set)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the selections out, leaving none.
+    pub fn take(&mut self) -> Self {
+        Self {
+            selections: std::mem::take(&mut self.selections),
+        }
+    }
+
+    pub fn remove_definition(&mut self, definition_name: &str) {
+        self.selections.remove(definition_name);
     }
 
     pub fn wrap_with_condition(&mut self, condition: Condition) {
@@ -491,7 +567,7 @@ impl FetchStepSelections<MultiTypeFetchStep> {
     pub fn wrap_with_condition_for_types(
         &mut self,
         condition: Condition,
-        type_names: &BTreeSet<&str>,
+        type_names: &BTreeSet<String>,
     ) {
         for (def_name, selection_set) in self.selections.iter_mut() {
             if type_names.contains(def_name.as_str()) {
@@ -534,26 +610,51 @@ impl FetchStepSelections<MultiTypeFetchStep> {
     }
 }
 
-impl FetchStepSelections<SingleTypeFetchStep> {
+impl FetchStepSelections {
+    /// Adds to the only type of a step that has one.
     pub fn add(&mut self, selection_set: &SelectionSet) -> Result<(), FetchStepSelectionsError> {
-        merge_selection_set(self.selection_set_mut(), selection_set, false)?;
+        debug_assert!(self.selections.len() == 1, "the step takes several types");
+        let current = self
+            .selections
+            .values_mut()
+            .next()
+            .expect("a step built for one type has its selections");
+        merge_selection_set(current, selection_set, false)?;
 
         Ok(())
+    }
+
+    pub fn add_to(
+        &mut self,
+        definition_name: &str,
+        selection_set: &SelectionSet,
+    ) -> Result<(), FetchStepSelectionsError> {
+        let current = self
+            .selections_for_definition_mut(definition_name)
+            .ok_or_else(|| {
+                FetchStepSelectionsError::UnexpectedMissingDefinition(definition_name.to_string())
+            })?;
+        merge_selection_set(current, selection_set, false)?;
+
+        Ok(())
+    }
+
+    /// Makes room for another type, for an entity call that takes several.
+    pub fn add_definition(&mut self, definition_name: &str) {
+        self.selections
+            .entry(definition_name.to_string())
+            .or_default();
     }
 
     pub fn new(definition_name: &str) -> Self {
         let mut map = BTreeMap::new();
         map.insert(definition_name.to_string(), SelectionSet::default());
 
-        Self {
-            _state: Default::default(),
-            selections: map,
-        }
+        Self { selections: map }
     }
 
     pub fn new_empty() -> Self {
         Self {
-            _state: Default::default(),
             selections: Default::default(),
         }
     }
@@ -561,7 +662,7 @@ impl FetchStepSelections<SingleTypeFetchStep> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, marker::PhantomData};
+    use std::collections::BTreeMap;
 
     use graphql_tools::parser::query::{Definition, OperationDefinition};
 
@@ -570,7 +671,7 @@ mod tests {
     use crate::query_planner::utils::parsing::parse_operation;
     use crate::query_planner::utils::pretty_display::PrettyDisplay;
 
-    use super::{FetchStepSelections, MultiTypeFetchStep};
+    use super::FetchStepSelections;
 
     fn parse_selection_set(input: &str) -> SelectionSet {
         let op = parse_operation(input);
@@ -581,9 +682,7 @@ mod tests {
         }
     }
 
-    fn multi_type_from_top_level_inline_fragments(
-        query: &str,
-    ) -> FetchStepSelections<MultiTypeFetchStep> {
+    fn multi_type_from_top_level_inline_fragments(query: &str) -> FetchStepSelections {
         let parsed = parse_selection_set(query);
         let mut map = BTreeMap::<String, SelectionSet>::new();
 
@@ -598,10 +697,7 @@ mod tests {
                 .push(SelectionItem::InlineFragment(inline_fragment));
         }
 
-        FetchStepSelections {
-            selections: map,
-            _state: PhantomData,
-        }
+        FetchStepSelections { selections: map }
     }
 
     struct PrettySelectionSet(SelectionSet);

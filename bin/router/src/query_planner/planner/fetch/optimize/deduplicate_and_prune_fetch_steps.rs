@@ -6,10 +6,10 @@ use tracing::{instrument, trace};
 
 use crate::query_planner::planner::fetch::{
     error::FetchGraphError, fetch_graph::FetchGraph,
-    optimize::utils::is_reachable_via_alternative_upstream_path, state::MultiTypeFetchStep,
+    optimize::utils::is_reachable_via_alternative_upstream_path,
 };
 
-impl FetchGraph<MultiTypeFetchStep> {
+impl FetchGraph {
     /// Removes redundant direct dependencies from a FetchStep graph.
     ///
     /// ```text

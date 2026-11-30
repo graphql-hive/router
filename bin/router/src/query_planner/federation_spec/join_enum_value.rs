@@ -12,6 +12,10 @@ impl JoinEnumValueDirective {
 }
 
 impl FederationDirective for JoinEnumValueDirective {
+    fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.graph.cmp(&other.graph)
+    }
+
     fn directive_name() -> &'static str {
         Self::NAME
     }
@@ -33,17 +37,5 @@ impl FederationDirective for JoinEnumValueDirective {
         }
 
         result
-    }
-}
-
-impl Ord for JoinEnumValueDirective {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.graph.cmp(&other.graph)
-    }
-}
-
-impl PartialOrd for JoinEnumValueDirective {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
     }
 }

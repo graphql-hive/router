@@ -8,6 +8,7 @@ use petgraph::graph::{EdgeIndex, NodeIndex};
 use petgraph::visit::NodeRef;
 use tracing::{instrument, trace};
 
+use crate::query_planner::ast::arguments::ArgumentsMap;
 use crate::query_planner::ast::merge_path::Condition;
 use crate::query_planner::ast::selection_set::InlineFragmentSelection;
 use crate::query_planner::graph::edge::PlannerOverrideContext;
@@ -23,7 +24,7 @@ use crate::query_planner::{
     },
     planner::{
         tree::query_tree_node::QueryTreeNode,
-        walker::best_path::{find_best_paths, pick_shared_paths, BestPathTracker},
+        walker::best_path::{find_best_requirement_paths, pick_shared_paths, BestPathTracker},
     },
     state::supergraph_state::{SupergraphDefinition, SupergraphState},
 };
@@ -31,7 +32,9 @@ use crate::query_planner::{
 use super::{
     error::WalkOperationError,
     excluded::ExcludedFromLookup,
-    path::{ContextRequirement, OperationPath, PathSegment, SelectionAttributes, UnionContext},
+    path::{
+        ContextRequirement, OperationPath, PathSegment, PathStep, SelectionAttributes, UnionContext,
+    },
 };
 
 #[derive(Debug)]
@@ -41,54 +44,7 @@ pub struct EdgeRequirements<'graph> {
 }
 
 // Fx sets: small, and made for every search, see `ExcludedFromLookup`
-pub type VisitedGraphs<'graph> = FxHashSet<&'graph str>;
 type ActiveEdgeChecks = FxHashSet<(NodeIndex, EdgeIndex)>;
-
-struct IndirectPathsLookupQueue<'graph> {
-    queue: Vec<(
-        VisitedGraphs<'graph>,
-        FxHashSet<&'graph TypeAwareSelection<'graph>>,
-        OperationPath<'graph>,
-    )>,
-}
-
-impl<'graph> IndirectPathsLookupQueue<'graph> {
-    pub fn new_from_excluded(
-        excluded: &ExcludedFromLookup<'graph>,
-        path: &OperationPath<'graph>,
-    ) -> Self {
-        IndirectPathsLookupQueue {
-            queue: vec![(
-                excluded.graph_ids.clone(),
-                excluded
-                    .requirement
-                    .clone()
-                    .into_iter()
-                    .collect::<FxHashSet<_>>(),
-                path.clone(),
-            )],
-        }
-    }
-
-    pub fn add(
-        &mut self,
-        visited_graphs: VisitedGraphs<'graph>,
-        selections: FxHashSet<&'graph TypeAwareSelection<'graph>>,
-        path: OperationPath<'graph>,
-    ) {
-        self.queue.push((visited_graphs, selections, path));
-    }
-
-    pub fn pop(
-        &mut self,
-    ) -> Option<(
-        VisitedGraphs<'graph>,
-        FxHashSet<&'graph TypeAwareSelection<'graph>>,
-        OperationPath<'graph>,
-    )> {
-        self.queue.pop()
-    }
-}
 
 /// What a move out of a path needs, when it can be made: the tree of the paths to its
 /// requirements (`None` when it has none) and its context requirements.
@@ -105,10 +61,41 @@ type CheckedRequirement = Option<SatisfiedMove>;
 /// indirect paths from the same paths, so each of them would check the same moves again. Only
 /// the first step of a search with nothing excluded yet goes here, the rest depends on the search.
 #[derive(Default)]
-pub struct MoveRequirements<'graph> {
+pub struct SearchCache<'graph> {
     /// By the path's last segment, root and the edge. The segment is kept, so its address isn't
     /// reused by another path while it's a key.
     checked: RefCell<HashMap<(usize, NodeIndex, EdgeIndex), Vec<CheckedMove<'graph>>>>,
+    /// The indirect searches done so far, by the node they started from, the field and its
+    /// arguments, so aliases of a field with other arguments don't scan each other's. A field
+    /// gets searched for from the same node many times in one operation, like under every type
+    /// of a union. What a search finds doesn't depend on how the path got to that node: the
+    /// requirements are resolved from there on. Only on the type it got down to, see
+    /// `OperationPath::narrowed_to`, so that's in the key too, and on the subgraphs the object
+    /// came through since its field, see `OperationPath::object_sources`: a trip into one of
+    /// those is free. So the steps it found go on from the next path too, without searching
+    /// again.
+    searches: RefCell<SearchesByStart<'graph>>,
+}
+
+type SearchesByStart<'graph> = HashMap<
+    (
+        NodeIndex,
+        Option<&'graph str>,
+        &'graph str,
+        Option<&'graph ArgumentsMap>,
+    ),
+    Vec<IndirectSearch<'graph>>,
+>;
+
+type ObjectSources = (Vec<Option<u16>>, Vec<NodeIndex>);
+
+struct IndirectSearch<'graph> {
+    union_context: Option<UnionContext<'graph>>,
+    /// The path's `object_sources`, sorted, without repeats
+    sources: ObjectSources,
+    field: &'graph FieldSelection,
+    target_subgraph_ids: Option<Box<[u16]>>,
+    found: Rc<[Vec<PathStep>]>,
 }
 
 struct CheckedMove<'graph> {
@@ -117,7 +104,84 @@ struct CheckedMove<'graph> {
     requirement: CheckedRequirement,
 }
 
-impl<'graph> MoveRequirements<'graph> {
+impl<'graph> SearchCache<'graph> {
+    /// What a search for the field `target` from `path` found from the same node before, see
+    /// `searches`, or else `search`. Only for a search that starts with nothing excluded, which
+    /// `Walk::find_indirect_paths` checks. Not with `@fromContext` fields in the graph: they read
+    /// their value from an ancestor, so a search depends on the whole path.
+    pub(super) fn indirect_paths(
+        &self,
+        graph: &'graph Graph<'graph>,
+        path: &OperationPath<'graph>,
+        target: &NavigationTarget<'graph, '_>,
+        search: impl FnOnce() -> Result<Vec<OperationPath<'graph>>, WalkOperationError>,
+    ) -> Result<Vec<OperationPath<'graph>>, WalkOperationError> {
+        let &NavigationTarget::Field {
+            field,
+            target_subgraph_ids,
+            ..
+        } = target
+        else {
+            return search();
+        };
+        if graph.has_context_arguments() {
+            return search();
+        }
+        let key = (
+            path.tail(),
+            path.narrowed_to(graph),
+            field.name.as_str(),
+            field.arguments(),
+        );
+        let sources = {
+            let (mut entered, mut came_from) = path.object_sources(graph);
+            entered.sort_unstable();
+            entered.dedup();
+            came_from.sort_unstable();
+            came_from.dedup();
+            (entered, came_from)
+        };
+        let found = self.searches.borrow().get(&key).and_then(|searches| {
+            searches
+                .iter()
+                .find(|search| {
+                    // the name and arguments are in the key already
+                    search.union_context == path.union_context
+                        && search.sources == sources
+                        && search.target_subgraph_ids.as_deref() == target_subgraph_ids
+                        && same_selections(&search.field.selections, &field.selections)
+                })
+                .map(|search| Rc::clone(&search.found))
+        });
+        if let Some(found) = found {
+            return Ok(found
+                .iter()
+                .map(|steps| path.replay(graph, steps, target))
+                .collect());
+        }
+        let paths = search()?;
+        // kept only when every path found goes on from ours, so its steps can go on from the
+        // next path. Searches only ever extend the path they start from, this is a safety net
+        if let Some(found) = paths
+            .iter()
+            .map(|found| found.steps_after(path))
+            .collect::<Option<Vec<_>>>()
+        {
+            self.searches
+                .borrow_mut()
+                .entry(key)
+                .or_default()
+                .push(IndirectSearch {
+                    union_context: path.union_context.clone(),
+                    sources,
+                    field,
+                    target_subgraph_ids: target_subgraph_ids.map(Box::from),
+                    found: found.into(),
+                });
+        }
+        Ok(paths)
+    }
+
     fn get_or_check(
         &self,
         path: &OperationPath<'graph>,
@@ -153,31 +217,59 @@ impl<'graph> MoveRequirements<'graph> {
     }
 }
 
+/// Whether a search for `a` finds what one for `b` does: the same field with the same arguments
+/// and selections, which is all `RequirementCycleChecker` looks at. Not the alias or conditions.
+fn same_field(a: &FieldSelection, b: &FieldSelection) -> bool {
+    a.name == b.name
+        && a.arguments() == b.arguments()
+        && same_selections(&a.selections, &b.selections)
+}
+
+fn same_selections(a: &SelectionSet, b: &SelectionSet) -> bool {
+    a.items.len() == b.items.len()
+        && a.items.iter().zip(&b.items).all(|pair| match pair {
+            (SelectionItem::Field(a), SelectionItem::Field(b)) => same_field(a, b),
+            (SelectionItem::InlineFragment(a), SelectionItem::InlineFragment(b)) => {
+                a.type_condition == b.type_condition
+                    && same_selections(&a.selections, &b.selections)
+            }
+            (SelectionItem::FragmentSpread(a), SelectionItem::FragmentSpread(b)) => a == b,
+            _ => false,
+        })
+}
+
+/// Where a search goes. The field is the operation's, kept as long as the operation, the
+/// subgraphs it may end in are often worked out for one field only, so they can live shorter.
 #[derive(Debug)]
-pub enum NavigationTarget<'op> {
+pub enum NavigationTarget<'op, 'ids> {
     Field {
         field: &'op FieldSelection,
-        target_subgraph_ids: Option<&'op [u16]>,
+        target_subgraph_ids: Option<&'ids [u16]>,
         /// The field's alias and arguments, for every path advanced to it
         attributes: Rc<SelectionAttributes>,
     },
-    ConcreteType(&'op str, Option<Condition>),
+    /// A type condition, and the types it's planned for with it, see `SelectionAttributes::types`.
+    ConcreteType(&'op str, Option<Condition>, Option<Rc<SelectionAttributes>>),
 }
 
-impl<'op> NavigationTarget<'op> {
-    pub fn field(field: &'op FieldSelection, target_subgraph_ids: Option<&'op [u16]>) -> Self {
+impl<'op, 'ids> NavigationTarget<'op, 'ids> {
+    pub fn field(field: &'op FieldSelection) -> Self {
         NavigationTarget::Field {
             field,
-            target_subgraph_ids,
+            target_subgraph_ids: None,
             attributes: Rc::new(SelectionAttributes {
                 alias: field.alias.clone(),
                 arguments: field.arguments.clone(),
+                types: None,
             }),
         }
     }
 
     /// The same field target, limited to these subgraphs.
-    pub fn in_subgraphs(&self, target_subgraph_ids: Option<&'op [u16]>) -> Self {
+    pub fn in_subgraphs<'other>(
+        &self,
+        target_subgraph_ids: Option<&'other [u16]>,
+    ) -> NavigationTarget<'op, 'other> {
         match self {
             NavigationTarget::Field {
                 field, attributes, ..
@@ -186,8 +278,8 @@ impl<'op> NavigationTarget<'op> {
                 target_subgraph_ids,
                 attributes: Rc::clone(attributes),
             },
-            NavigationTarget::ConcreteType(type_name, condition) => {
-                NavigationTarget::ConcreteType(type_name, condition.clone())
+            NavigationTarget::ConcreteType(type_name, condition, group) => {
+                NavigationTarget::ConcreteType(type_name, condition.clone(), group.clone())
             }
         }
     }
@@ -199,18 +291,18 @@ enum NavigationTargetKey<'op> {
     ConcreteType(&'op str),
 }
 
-impl<'op> From<&'op NavigationTarget<'op>> for NavigationTargetKey<'op> {
-    fn from(target: &'op NavigationTarget<'op>) -> Self {
+impl<'op> From<&'op NavigationTarget<'op, '_>> for NavigationTargetKey<'op> {
+    fn from(target: &'op NavigationTarget<'op, '_>) -> Self {
         match target {
             NavigationTarget::Field { field, .. } => NavigationTargetKey::Field(&field.name),
-            NavigationTarget::ConcreteType(type_name, _) => {
+            NavigationTarget::ConcreteType(type_name, _, _) => {
                 NavigationTargetKey::ConcreteType(type_name)
             }
         }
     }
 }
 
-struct PathSearch<'graph> {
+pub(super) struct PathSearch<'graph> {
     graph: &'graph Graph<'graph>,
     supergraph: &'graph SupergraphState,
     override_context: &'graph PlannerOverrideContext,
@@ -221,7 +313,7 @@ struct PathSearch<'graph> {
 }
 
 impl<'graph> PathSearch<'graph> {
-    fn new(
+    pub(super) fn new(
         graph: &'graph Graph<'graph>,
         supergraph: &'graph SupergraphState,
         override_context: &'graph PlannerOverrideContext,
@@ -235,25 +327,6 @@ impl<'graph> PathSearch<'graph> {
             active_edge_checks: ActiveEdgeChecks::default(),
         }
     }
-}
-
-#[instrument(level = "trace", skip_all, fields(
-  path = path.pretty_print(graph),
-  current_cost = path.cost
-))]
-#[allow(clippy::too_many_arguments)]
-pub fn find_indirect_paths<'graph>(
-    graph: &'graph Graph<'graph>,
-    supergraph: &'graph SupergraphState,
-    override_context: &'graph PlannerOverrideContext,
-    path: &OperationPath<'graph>,
-    target: &NavigationTarget<'_>,
-    excluded: &ExcludedFromLookup<'graph>,
-    cancellation_token: &'graph CancellationToken,
-    moves: Option<&MoveRequirements<'graph>>,
-) -> Result<Vec<OperationPath<'graph>>, WalkOperationError> {
-    PathSearch::new(graph, supergraph, override_context, cancellation_token)
-        .find_indirect_paths(path, target, excluded, moves)
 }
 
 impl<'graph> PathSearch<'graph> {
@@ -274,12 +347,12 @@ impl<'graph> PathSearch<'graph> {
                 Some(SupergraphDefinition::Union(union)) if union.types.iter().any(|name| name == current_type_name))
     }
 
-    fn find_indirect_paths(
+    pub(super) fn find_indirect_paths(
         &mut self,
         path: &OperationPath<'graph>,
-        target: &NavigationTarget<'_>,
+        target: &NavigationTarget<'_, '_>,
         excluded: &ExcludedFromLookup<'graph>,
-        moves: Option<&MoveRequirements<'graph>>,
+        moves: Option<&SearchCache<'graph>>,
     ) -> Result<Vec<OperationPath<'graph>>, WalkOperationError> {
         let graph = self.graph;
         let cancellation_token = self.cancellation_token;
@@ -294,25 +367,31 @@ impl<'graph> PathSearch<'graph> {
         let target_key = NavigationTargetKey::from(target);
         let tail_node_index = path.tail();
         let tail_node = graph.node(tail_node_index)?;
-        let source_graph_id = tail_node
-            .graph_id()
+        let source_subgraph = tail_node
+            .subgraph_name()
             .ok_or(WalkOperationError::TailMissingInfo(tail_node_index))?;
 
         let requirement_cycle_checker =
             RequirementCycleChecker::new(self.supergraph, tail_node.name_str());
 
         // Respect the path's current union scope when targeting a concrete type.
-        if let NavigationTarget::ConcreteType(type_name, _) = target {
+        if let NavigationTarget::ConcreteType(type_name, _, _) = target {
             if !path.can_resolve_union_member(type_name) {
                 return Ok(Vec::new());
             }
         }
 
-        let mut queue = IndirectPathsLookupQueue::new_from_excluded(excluded, path);
+        // last in, first out: the subgraphs and keys each path can't go to or through again
+        let mut queue = vec![(
+            ExcludedFromLookup {
+                graph_ids: excluded.graph_ids.clone(),
+                requirement: excluded.requirement.clone(),
+            },
+            path.clone(),
+        )];
 
-        while let Some(item) = queue.pop() {
+        while let Some((visited, path)) = queue.pop() {
             cancellation_token.bail_if_cancelled()?;
-            let (visited_graphs, visited_key_fields, path) = item;
             // only the first item is the path the search started from
             let first_step_moves = moves.take();
 
@@ -334,7 +413,7 @@ impl<'graph> PathSearch<'graph> {
                 );
 
                 let edge_tail = graph.node(edge_ref.target().id())?;
-                let edge_tail_graph_id = edge_tail.graph_id().unwrap();
+                let edge_tail_subgraph = edge_tail.subgraph_name().unwrap();
 
                 let is_resolvable = match target {
                     NavigationTarget::Field {
@@ -351,18 +430,18 @@ impl<'graph> PathSearch<'graph> {
                     continue;
                 }
 
-                if visited_graphs.contains(edge_tail_graph_id) {
+                if visited.graph_ids.contains(edge_tail_subgraph) {
                     trace!(
-                    "Ignoring, graph is excluded and already visited (current: {}, visited: {:?})",
-                    edge_tail_graph_id,
-                    visited_graphs
-                );
+                        "Ignoring, graph is excluded and already visited (current: {}, visited: {:?})",
+                        edge_tail_subgraph,
+                        visited.graph_ids
+                    );
                     continue;
                 }
 
                 let edge = edge_ref.weight();
 
-                if edge_tail_graph_id == source_graph_id
+                if edge_tail_subgraph == source_subgraph
                     && !matches!(edge, Edge::InterfaceObjectTypeMove(..))
                 {
                     // Prevent a situation where we are going back to the same graph
@@ -399,7 +478,7 @@ impl<'graph> PathSearch<'graph> {
                 // That's because in some other path, we will or already have checked the other edge.
                 let requirements_already_checked = match edge.requirements() {
                     Some(selection_requirements) => {
-                        visited_key_fields.contains(selection_requirements)
+                        visited.requirement.contains(selection_requirements)
                     }
                     None => false,
                 };
@@ -409,12 +488,11 @@ impl<'graph> PathSearch<'graph> {
                     continue;
                 }
 
-                let mut new_excluded_graph_ids = visited_graphs.clone();
-                new_excluded_graph_ids.insert(edge_tail_graph_id);
-                let new_excluded = ExcludedFromLookup {
-                    graph_ids: new_excluded_graph_ids,
-                    requirement: visited_key_fields.clone(),
+                let mut new_excluded = ExcludedFromLookup {
+                    graph_ids: visited.graph_ids.clone(),
+                    requirement: visited.requirement.clone(),
                 };
+                new_excluded.graph_ids.insert(edge_tail_subgraph);
 
                 let mut check = || -> Result<CheckedRequirement, WalkOperationError> {
                     let Some(paths) =
@@ -423,7 +501,7 @@ impl<'graph> PathSearch<'graph> {
                         return Ok(None);
                     };
                     Ok(Some(SatisfiedMove {
-                        requirement_tree: QueryTreeNode::from_paths(graph, &paths.paths, None)?,
+                        requirement_tree: QueryTreeNode::from_paths(graph, &paths.paths)?,
                         context_requirements: paths.context_requirements,
                     }))
                 };
@@ -432,64 +510,50 @@ impl<'graph> PathSearch<'graph> {
                     None => check()?,
                 };
 
-                match can_be_satisfied {
-                    None => {
-                        trace!("Requirements not satisfied, continue look up...");
-                        continue;
+                let Some(SatisfiedMove {
+                    requirement_tree,
+                    context_requirements,
+                }) = can_be_satisfied
+                else {
+                    trace!("Requirements not satisfied, continue look up...");
+                    continue;
+                };
+                trace!(
+                    "Advancing path to {}",
+                    graph.pretty_print_edge(edge_ref.id(), false)
+                );
+
+                let next_resolution_path = path.advance(
+                    graph,
+                    &edge_ref,
+                    requirement_tree,
+                    context_requirements,
+                    target,
+                );
+
+                let direct_paths = self.find_direct_paths(&next_resolution_path, target)?;
+
+                if !direct_paths.is_empty() {
+                    trace!(
+                        "Found {} direct paths to {}",
+                        direct_paths.len(),
+                        graph.pretty_print_edge(edge_ref.id(), false)
+                    );
+
+                    for direct_path in direct_paths {
+                        tracker.add(direct_path)?;
                     }
-                    Some(SatisfiedMove {
-                        requirement_tree,
-                        context_requirements,
-                    }) => {
-                        trace!(
-                            "Advancing path to {}",
-                            graph.pretty_print_edge(edge_ref.id(), false)
-                        );
 
-                        let next_resolution_path = path.advance(
-                            graph,
-                            &edge_ref,
-                            requirement_tree,
-                            context_requirements,
-                            target,
-                        );
-
-                        let direct_paths = self.find_direct_paths(&next_resolution_path, target)?;
-
-                        if !direct_paths.is_empty() {
-                            trace!(
-                                "Found {} direct paths to {}",
-                                direct_paths.len(),
-                                graph.pretty_print_edge(edge_ref.id(), false)
-                            );
-
-                            for direct_path in direct_paths {
-                                tracker.add(&direct_path)?;
-                            }
-
-                            trace!("Continuing to next edge");
-                            continue;
-                        } else {
-                            trace!("No direct paths found");
-
-                            let mut new_visited_graphs = visited_graphs.clone();
-                            new_visited_graphs.insert(edge_tail_graph_id);
-
-                            let next_requirements = match edge.requirements() {
-                                Some(requirements) => {
-                                    let mut new_visited_key_fields = visited_key_fields.clone();
-                                    new_visited_key_fields.insert(requirements);
-                                    new_visited_key_fields
-                                }
-                                None => visited_key_fields.clone(),
-                            };
-
-                            queue.add(new_visited_graphs, next_requirements, next_resolution_path);
-
-                            trace!("going deeper");
-                        }
-                    }
+                    trace!("Continuing to next edge");
+                    continue;
                 }
+                trace!("No direct paths found, going deeper");
+
+                // what the step excluded, and the key it used, are out for the paths after it
+                if let Some(requirements) = edge.requirements() {
+                    new_excluded.requirement.insert(requirements);
+                }
+                queue.push((new_excluded, next_resolution_path));
             }
         }
 
@@ -512,7 +576,7 @@ impl<'graph> PathSearch<'graph> {
         &mut self,
         path: &OperationPath<'graph>,
         edge_ref: &EdgeReference<'graph>,
-        target: &NavigationTarget<'_>,
+        target: &NavigationTarget<'_, '_>,
     ) -> Result<Option<OperationPath<'graph>>, WalkOperationError> {
         let graph = self.graph;
         trace!(
@@ -534,7 +598,7 @@ impl<'graph> PathSearch<'graph> {
                 let next_resolution_path = path.advance(
                     graph,
                     edge_ref,
-                    QueryTreeNode::from_paths(graph, &paths.paths, None)?,
+                    QueryTreeNode::from_paths(graph, &paths.paths)?,
                     paths.context_requirements,
                     target,
                 );
@@ -549,79 +613,13 @@ impl<'graph> PathSearch<'graph> {
     }
 }
 
-pub fn find_self_referencing_direct_path<'graph>(
-    graph: &'graph Graph<'graph>,
-    supergraph: &'graph SupergraphState,
-    override_context: &'graph PlannerOverrideContext,
-    path: &OperationPath<'graph>,
-    type_name: &'graph str,
-    condition: &Condition,
-    cancellation_token: &'graph CancellationToken,
-) -> Result<OperationPath<'graph>, WalkOperationError> {
-    let path_tail_index = path.tail();
-    let mut path_search = PathSearch::new(graph, supergraph, override_context, cancellation_token);
-
-    for edge_ref in graph
-        .edges_from(path_tail_index)
-        .filter(move |e| match e.weight() {
-            Edge::Selfie(t) => t == type_name,
-            _ => false,
-        })
-    {
-        if let Some(new_path) = path_search.try_advance_direct_path(
-            path,
-            &edge_ref,
-            &NavigationTarget::ConcreteType(type_name, Some(condition.clone())),
-        )? {
-            trace!("Finished finding direct path, found one",);
-            return Ok(new_path);
-        }
-    }
-
-    trace!("Finished finding direct path, found none",);
-
-    Err(WalkOperationError::NoPathsFound(type_name.to_string()))
-}
-
-#[instrument(level = "trace", skip_all, fields(
-    path = path.pretty_print(graph),
-    current_cost = path.cost,
-))]
-pub fn find_direct_paths<'graph>(
-    graph: &'graph Graph<'graph>,
-    supergraph: &'graph SupergraphState,
-    override_context: &'graph PlannerOverrideContext,
-    path: &OperationPath<'graph>,
-    target: &NavigationTarget<'_>,
-    cancellation_token: &'graph CancellationToken,
-) -> Result<Vec<OperationPath<'graph>>, WalkOperationError> {
-    PathSearch::new(graph, supergraph, override_context, cancellation_token)
-        .find_direct_paths(path, target)
-}
-
-#[instrument(level = "trace", skip_all, fields(
-    path = path.pretty_print(graph),
-    current_cost = path.cost,
-))]
-pub fn find_direct_path<'graph>(
-    graph: &'graph Graph<'graph>,
-    supergraph: &'graph SupergraphState,
-    override_context: &'graph PlannerOverrideContext,
-    path: &OperationPath<'graph>,
-    target: &NavigationTarget<'_>,
-    cancellation_token: &'graph CancellationToken,
-) -> Result<Option<OperationPath<'graph>>, WalkOperationError> {
-    PathSearch::new(graph, supergraph, override_context, cancellation_token)
-        .find_direct_path(path, target)
-}
-
 /// Edges from the path's tail that lead straight to `target`, nothing when the path's union
 /// scope rules the target type out.
 fn direct_edges<'graph, 't>(
     graph: &'graph Graph<'graph>,
     override_context: &'graph PlannerOverrideContext,
     path: &OperationPath<'graph>,
-    target: &'t NavigationTarget<'_>,
+    target: &'t NavigationTarget<'_, '_>,
 ) -> Box<dyn Iterator<Item = EdgeReference<'graph>> + 't>
 where
     'graph: 't,
@@ -629,7 +627,7 @@ where
     let path_tail_index = path.tail();
 
     match target {
-        NavigationTarget::ConcreteType(type_name, _)
+        NavigationTarget::ConcreteType(type_name, _, _)
             if !path.can_resolve_union_member(type_name) =>
         {
             Box::new(std::iter::empty())
@@ -650,7 +648,7 @@ where
                 None => Box::new(edges),
             }
         }
-        NavigationTarget::ConcreteType(type_name, _condition) => Box::new(
+        NavigationTarget::ConcreteType(type_name, _, _) => Box::new(
             graph
                 .edges_from(path_tail_index)
                 .filter(move |e| match e.weight() {
@@ -663,10 +661,45 @@ where
 }
 
 impl<'graph> PathSearch<'graph> {
-    fn find_direct_path(
+    /// Keeps the fragment's condition at the type through a selfie edge, see `stay_at` in the
+    /// walker. `None` when there's no selfie for the type.
+    pub(super) fn find_self_referencing_direct_path(
         &mut self,
         path: &OperationPath<'graph>,
-        target: &NavigationTarget<'_>,
+        type_name: &'graph str,
+        condition: &Condition,
+    ) -> Result<Option<OperationPath<'graph>>, WalkOperationError> {
+        let graph = self.graph;
+        for edge_ref in graph
+            .edges_from(path.tail())
+            .filter(move |e| match e.weight() {
+                Edge::Selfie(t) => *t == type_name,
+                _ => false,
+            })
+        {
+            if let Some(new_path) = self.try_advance_direct_path(
+                path,
+                &edge_ref,
+                &NavigationTarget::ConcreteType(type_name, Some(condition.clone()), None),
+            )? {
+                trace!("Finished finding direct path, found one",);
+                return Ok(Some(new_path));
+            }
+        }
+
+        trace!("Finished finding direct path, found none",);
+
+        Ok(None)
+    }
+
+    #[instrument(level = "trace", skip_all, fields(
+        path = path.pretty_print(self.graph),
+        current_cost = path.cost,
+    ))]
+    pub(super) fn find_direct_path(
+        &mut self,
+        path: &OperationPath<'graph>,
+        target: &NavigationTarget<'_, '_>,
     ) -> Result<Option<OperationPath<'graph>>, WalkOperationError> {
         for edge_ref in direct_edges(self.graph, self.override_context, path, target) {
             if let Some(next_path) = self.try_advance_direct_path(path, &edge_ref, target)? {
@@ -679,10 +712,14 @@ impl<'graph> PathSearch<'graph> {
         Ok(None)
     }
 
-    fn find_direct_paths(
+    #[instrument(level = "trace", skip_all, fields(
+        path = path.pretty_print(self.graph),
+        current_cost = path.cost,
+    ))]
+    pub(super) fn find_direct_paths(
         &mut self,
         path: &OperationPath<'graph>,
-        target: &NavigationTarget<'_>,
+        target: &NavigationTarget<'_, '_>,
     ) -> Result<Vec<OperationPath<'graph>>, WalkOperationError> {
         let mut result: Vec<OperationPath<'graph>> = vec![];
 
@@ -792,7 +829,7 @@ impl<'graph> PathSearch<'graph> {
                     }
                     let destination = graph.node(key_edge.target())?;
                     if destination.name_str() == parent.name_str()
-                        && destination.graph_id() == parent.graph_id()
+                        && destination.subgraph_name() == parent.subgraph_name()
                         && self
                             .can_satisfy_edge(&key_edge, path, excluded, true)?
                             .is_some()
@@ -844,7 +881,7 @@ impl<'graph> PathSearch<'graph> {
                     else {
                         return Ok(None);
                     };
-                    let mut tree = QueryTreeNode::from_paths(graph, &paths, None)?
+                    let mut tree = QueryTreeNode::from_paths(graph, &paths)?
                         .map(|tree| Rc::try_unwrap(tree).unwrap_or_else(|tree| (*tree).clone()))
                         .unwrap_or_else(|| QueryTreeNode::new_root(&ancestor.tail()));
                     let mut cost = 0;
@@ -892,6 +929,8 @@ impl<'graph> PathSearch<'graph> {
         let cancellation_token = self.cancellation_token;
         let mut requirements: VecDeque<MoveRequirement> = VecDeque::new();
         let mut tied_paths_per_leaf: Vec<Vec<OperationPath<'graph>>> = vec![];
+        // where `path`'s object is fetched from, for the leaves with more than one path
+        let mut entered: Option<Vec<Option<u16>>> = None;
 
         for selection in selection_set.items.iter() {
             // context selections can carry type conditions for other ancestor types,
@@ -922,63 +961,56 @@ impl<'graph> PathSearch<'graph> {
             cancellation_token.bail_if_cancelled()?;
             match &requirement.selection {
                 SelectionItem::Field(selection_field_requirement) => {
-                    let result = self.validate_field_requirement(
+                    let Some(next_paths) = self.validate_field_requirement(
                         &requirement,
                         selection_field_requirement,
                         excluded,
                         use_only_direct_edges,
-                    )?;
-
-                    match result {
-                        Some((next_paths, next_requirements)) => {
-                            trace!("Paths for {}", selection_field_requirement);
-
-                            for next_path in next_paths.iter() {
-                                trace!("  Path {} is valid", next_path.pretty_print(graph));
-                            }
-
-                            if selection_field_requirement.is_leaf() {
-                                let best_paths = find_best_paths(next_paths);
-                                trace!(
-                                    "Found {} best paths for this leaf requirement",
-                                    best_paths.len()
-                                );
-                                tied_paths_per_leaf.push(best_paths);
-                            }
-
-                            for req in next_requirements.into_iter().rev() {
-                                requirements.push_front(req);
-                            }
-                        }
-                        None => {
-                            return Ok(None);
-                        }
+                    )?
+                    else {
+                        return Ok(None);
                     };
+                    trace!("Paths for {}", selection_field_requirement);
+                    for next_path in next_paths.iter() {
+                        trace!("  Path {} is valid", next_path.pretty_print(graph));
+                    }
+
+                    if selection_field_requirement.is_leaf() {
+                        let best_paths = if next_paths.len() < 2 {
+                            next_paths
+                        } else {
+                            let entered =
+                                entered.get_or_insert_with(|| path.object_sources(graph).0);
+                            find_best_requirement_paths(graph, path, entered, next_paths)
+                        };
+                        trace!(
+                            "Found {} best paths for this leaf requirement",
+                            best_paths.len()
+                        );
+                        tied_paths_per_leaf.push(best_paths);
+                    } else {
+                        push_requirements_under(
+                            &mut requirements,
+                            requirement.selection,
+                            next_paths,
+                        );
+                    }
                 }
                 SelectionItem::InlineFragment(fragment_selection) => {
-                    let fragment_requirements = self.validate_fragment_requirement(
+                    let Some(next_paths) = self.validate_fragment_requirement(
                         &requirement,
                         fragment_selection,
                         excluded,
                         use_only_direct_edges,
-                    )?;
-
-                    match fragment_requirements {
-                        Some((next_paths, next_requirements)) => {
-                            trace!("Paths for {}", fragment_selection);
-
-                            for next_path in next_paths.iter() {
-                                trace!("  Path {} is valid", next_path.pretty_print(graph));
-                            }
-
-                            for req in next_requirements.into_iter().rev() {
-                                requirements.push_front(req);
-                            }
-                        }
-                        None => {
-                            return Ok(None);
-                        }
+                    )?
+                    else {
+                        return Ok(None);
                     };
+                    trace!("Paths for {}", fragment_selection);
+                    for next_path in next_paths.iter() {
+                        trace!("  Path {} is valid", next_path.pretty_print(graph));
+                    }
+                    push_requirements_under(&mut requirements, requirement.selection, next_paths);
                 }
                 SelectionItem::FragmentSpread(_) => {
                     // No processing needed for FragmentSpread
@@ -987,7 +1019,7 @@ impl<'graph> PathSearch<'graph> {
         }
 
         let paths_to_requirements: Vec<OperationPath<'graph>> =
-            pick_shared_paths(tied_paths_per_leaf)
+            pick_shared_paths(path, tied_paths_per_leaf)
                 .map(|best_path| path.build_requirement_continuation_path(&best_path))
                 .collect();
 
@@ -1005,10 +1037,41 @@ pub struct MoveRequirement<'graph> {
     pub selection: &'graph SelectionItem,
 }
 
-type FieldRequirementsResult<'graph> =
-    Option<(Vec<OperationPath<'graph>>, Vec<MoveRequirement<'graph>>)>;
-type FragmentRequirementsResult<'graph> =
-    Option<(Vec<OperationPath<'graph>>, Vec<MoveRequirement<'graph>>)>;
+/// What's selected under `selection`, each read from all of `paths`, to the front of
+/// `requirements` in the order it's selected.
+fn push_requirements_under<'graph>(
+    requirements: &mut VecDeque<MoveRequirement<'graph>>,
+    selection: &'graph SelectionItem,
+    paths: Vec<OperationPath<'graph>>,
+) {
+    let Some(items) = selection.selections().filter(|items| !items.is_empty()) else {
+        return;
+    };
+    let paths = Rc::new(paths);
+    for item in items.iter().rev() {
+        requirements.push_front(MoveRequirement {
+            selection: item,
+            paths: Rc::clone(&paths),
+        });
+    }
+}
+
+/// The direct paths of each path first, then the indirect ones, `None` when there are none.
+fn requirement_paths<'graph>(
+    direct: Vec<Vec<OperationPath<'graph>>>,
+    indirect: Vec<Vec<OperationPath<'graph>>>,
+) -> Option<Vec<OperationPath<'graph>>> {
+    // sized up front, so the moves below don't reallocate
+    let total: usize = direct.iter().chain(&indirect).map(Vec::len).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut next_paths = Vec::with_capacity(total);
+    for paths in direct.into_iter().chain(indirect) {
+        next_paths.extend(paths);
+    }
+    Some(next_paths)
+}
 
 impl<'graph> PathSearch<'graph> {
     #[instrument(level = "trace", skip_all, fields(field = field.name))]
@@ -1018,7 +1081,7 @@ impl<'graph> PathSearch<'graph> {
         field: &FieldSelection,
         excluded: &ExcludedFromLookup<'graph>,
         use_only_direct_edges: bool,
-    ) -> Result<FieldRequirementsResult<'graph>, WalkOperationError> {
+    ) -> Result<Option<Vec<OperationPath<'graph>>>, WalkOperationError> {
         let mut direct_path_results: Vec<Vec<OperationPath<'graph>>> =
             Vec::with_capacity(move_requirement.paths.len());
         let mut indirect_path_results: Vec<Vec<OperationPath<'graph>>> =
@@ -1030,11 +1093,13 @@ impl<'graph> PathSearch<'graph> {
             self.graph,
         )?;
 
-        let direct_target = NavigationTarget::field(field, None);
+        let direct_target = NavigationTarget::field(field);
         let indirect_target = direct_target.in_subgraphs(target_subgraph_ids.as_deref());
         for path in move_requirement.paths.iter() {
             let direct_paths = self.find_direct_paths(path, &direct_target)?;
-            // Skip looking for indirect paths if we already found direct paths to a leaf
+            // Skip looking for indirect paths if we already found direct paths to a leaf. Unlike
+            // the walker, even one that needs `@requires` itself: a requirement takes the cheapest
+            // way, it doesn't go through the plan choice that weighs waves.
             let found_direct_paths_to_leaf = !direct_paths.is_empty() && field.is_leaf();
             direct_path_results.push(direct_paths);
 
@@ -1048,48 +1113,10 @@ impl<'graph> PathSearch<'graph> {
             indirect_path_results.push(indirect_paths);
         }
 
-        // sum of direct and indirect
-        let total_capacity: usize = direct_path_results.iter().map(|v| v.len()).sum::<usize>()
-            + indirect_path_results.iter().map(|v| v.len()).sum::<usize>();
-
-        let mut next_paths: Vec<OperationPath<'graph>> = Vec::with_capacity(total_capacity);
-
-        // These extend calls should not reallocate `next_paths`.
-        for paths_vec in direct_path_results {
-            next_paths.extend(paths_vec);
-        }
-        // No need to check use_only_direct_edges again, indirect_path_results_vecs will be empty if not used.
-        for paths_vec in indirect_path_results {
-            next_paths.extend(paths_vec);
-        }
-
-        if next_paths.is_empty() {
-            return Ok(None);
-        }
-
-        if move_requirement.selection.selections().is_none()
-            || move_requirement
-                .selection
-                .selections()
-                .is_some_and(|s| s.is_empty())
-        {
-            // No sub-selections, next_paths is returned directly.
-            return Ok(Some((next_paths, vec![])));
-        }
-
-        let shared_next_paths_for_subs = Rc::new(next_paths.clone());
-        let next_requirements: Vec<MoveRequirement<'graph>> = move_requirement
-            .selection
-            .selections()
-            .unwrap() // Safe due to the check above
-            .iter()
-            .map(|selection_item| MoveRequirement {
-                selection: selection_item,
-                paths: Rc::clone(&shared_next_paths_for_subs),
-            })
-            .collect();
-
-        Ok(Some((next_paths, next_requirements)))
+        Ok(requirement_paths(
+            direct_path_results,
+            indirect_path_results,
+        ))
     }
 }
 
@@ -1101,7 +1128,7 @@ impl<'graph> PathSearch<'graph> {
         fragment_selection: &InlineFragmentSelection,
         excluded: &ExcludedFromLookup<'graph>,
         use_only_direct_edges: bool,
-    ) -> Result<FragmentRequirementsResult<'graph>, WalkOperationError> {
+    ) -> Result<Option<Vec<OperationPath<'graph>>>, WalkOperationError> {
         let type_name = &fragment_selection.type_condition;
         // Collect all Vec<OperationPath<'graph>> results from find_direct_paths
         let mut direct_path_results: Vec<Vec<OperationPath<'graph>>> =
@@ -1118,7 +1145,7 @@ impl<'graph> PathSearch<'graph> {
                     path,
                     // @skip/@include can't be used in @requires and @provides,
                     // that's why we pass no condition
-                    &NavigationTarget::ConcreteType(type_name, None),
+                    &NavigationTarget::ConcreteType(type_name, None, None),
                 )?);
             }
         }
@@ -1131,53 +1158,16 @@ impl<'graph> PathSearch<'graph> {
                 path_from_rc,
                 // @skip/@include can't be used in @requires and @provides,
                 // that's why we pass no condition
-                &NavigationTarget::ConcreteType(type_name, None),
+                &NavigationTarget::ConcreteType(type_name, None, None),
                 excluded,
                 None,
             )?);
         }
 
-        // sum of direct and indirect
-        let total_capacity: usize = direct_path_results.iter().map(|v| v.len()).sum::<usize>()
-            + indirect_path_results.iter().map(|v| v.len()).sum::<usize>();
-
-        let mut next_paths: Vec<OperationPath<'graph>> = Vec::with_capacity(total_capacity);
-
-        // These extend calls should not reallocate `next_paths`.
-        for paths_vec in direct_path_results {
-            next_paths.extend(paths_vec);
-        }
-        for paths_vec in indirect_path_results {
-            next_paths.extend(paths_vec);
-        }
-
-        if next_paths.is_empty() {
-            return Ok(None);
-        }
-
-        if requirement.selection.selections().is_none()
-            || requirement
-                .selection
-                .selections()
-                .is_some_and(|s| s.is_empty())
-        {
-            // No sub-selections, next_paths is returned directly.
-            return Ok(Some((next_paths, vec![])));
-        }
-
-        let shared_next_paths_for_subs = Rc::new(next_paths.clone());
-        let next_requirements: Vec<MoveRequirement<'graph>> = requirement
-            .selection
-            .selections()
-            .unwrap() // Safe due to the check above
-            .iter()
-            .map(|selection_item| MoveRequirement {
-                selection: selection_item,
-                paths: Rc::clone(&shared_next_paths_for_subs),
-            })
-            .collect();
-
-        Ok(Some((next_paths, next_requirements)))
+        Ok(requirement_paths(
+            direct_path_results,
+            indirect_path_results,
+        ))
     }
 }
 

@@ -56,6 +56,17 @@ impl Provided {
         provided
     }
 
+    /// The same, read as `... on type_name { ... }`. A condition on `type_name` itself in it
+    /// goes, it's the same type.
+    pub fn on_type(mut self, type_name: &str) -> Self {
+        if let Some(same) = self.on_types.remove(type_name) {
+            self.merge(same);
+        }
+        let mut wrapped = Self::default();
+        wrapped.on_types.insert(type_name.to_string(), self);
+        wrapped
+    }
+
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty() && self.on_types.is_empty()
     }

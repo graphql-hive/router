@@ -40,25 +40,4 @@ impl QueryTree {
 
         Ok(QueryTree::new(root_node))
     }
-
-    #[instrument(level = "trace",skip_all, fields(
-      tree_count = trees.len()
-    ))]
-    pub fn merge_trees(trees: Vec<QueryTree>) -> QueryTree {
-        if trees.is_empty() {
-            panic!("merge_trees cannot be called with an empty Vec<QueryTree>.");
-        }
-
-        let mut iter = trees.into_iter();
-        // `unwrap()` is safe here because we've just checked that `trees` is not empty.
-        let mut accumulator = iter.next().unwrap();
-
-        // Iterate over the remaining trees in the iterator.
-        for item in iter {
-            let accumulator_root_mut = Rc::make_mut(&mut accumulator.root);
-            accumulator_root_mut.merge_nodes(&item.root);
-        }
-
-        accumulator
-    }
 }

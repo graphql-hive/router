@@ -18,23 +18,30 @@ pub enum WalkOperationError {
     #[error("Field '{0}' not found in type '{1}'")]
     FieldNotFound(String, String),
     #[error("No paths found for selection item: {0}")]
-    NoPathsFound(String),
+    NoPathsFound(Unreachable),
     #[error(transparent)]
     CancellationError(#[from] CancellationError),
-    /// In case of a shareable field resolving an interface, all object types implementing the interface
-    /// must resolve the field in the same way.
-    ///
-    /// If one of the fields (defined by the interface) is @external in one of the object types,
-    /// it means that the Query Planner would have to decide which subgraph to pick from to resolve the field
-    /// of each individual object type.
-    /// This would result in more than one request being made to the subgraphs.
-    ///
-    /// See: https://github.com/graphql-hive/federation-gateway-audit/blob/514fec87122d561a4f7b12a66a91a6a35b1a76a7/src/test-suites/corrupted-supergraph-node-id/test.ts#L6-L11
-    #[error("The shareable field '{field_name}' on interface '{type_name}' is not resolvable by all of its object types in all subgraphs, which violates the '@shareable' contract.")]
-    InconsistentShareableField {
-        field_name: String,
+}
+
+/// What the walker found no path to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unreachable {
+    /// A field, and the type the paths to it were at.
+    Field {
         type_name: String,
+        field_name: String,
     },
+    /// Anything else, like a type condition, as written.
+    Selection(String),
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreachable::Field { field_name, .. } => f.write_str(field_name),
+            Unreachable::Selection(selection) => f.write_str(selection),
+        }
+    }
 }
 
 impl From<GraphError> for WalkOperationError {

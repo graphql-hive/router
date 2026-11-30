@@ -36,7 +36,6 @@ use crate::query_planner::{
     },
     planner::fetch::{
         error::FetchGraphError, fetch_graph::FetchGraph, fetch_step_data::FetchStepData,
-        state::MultiTypeFetchStep,
     },
     planner::QueryPlannerOptions,
     state::{
@@ -45,7 +44,7 @@ use crate::query_planner::{
     },
 };
 
-impl FetchGraph<MultiTypeFetchStep> {
+impl FetchGraph {
     #[instrument(level = "trace", skip_all)]
     pub(crate) fn fold_concrete_selections_to_interfaces(
         &mut self,
@@ -67,11 +66,16 @@ impl FetchGraph<MultiTypeFetchStep> {
         let mut changed = false;
         let step_indices = self.step_indices().collect::<Vec<_>>();
 
+        let root_index = self.root_index;
         for index in step_indices {
-            let step = self.get_step_data_mut(index)?;
-            let Ok(subgraph) = supergraph.subgraph_state(&step.service_name) else {
+            // the root step fetches nothing, it has no subgraph
+            if root_index == Some(index) {
                 continue;
-            };
+            }
+            let step = self.get_step_data_mut(index)?;
+            let subgraph = supergraph.subgraph_state(&step.service_name).map_err(|_| {
+                FetchGraphError::MissingSubgraphName(step.service_name.0.as_str().into())
+            })?;
 
             changed |= StepConverter {
                 root_type_name,
@@ -119,10 +123,7 @@ struct FoldCandidate<'a> {
 }
 
 impl<'a> StepConverter<'a> {
-    fn rewrite_step(
-        &self,
-        step: &mut FetchStepData<MultiTypeFetchStep>,
-    ) -> Result<bool, FetchGraphError> {
+    fn rewrite_step(&self, step: &mut FetchStepData) -> Result<bool, FetchGraphError> {
         let mut changed = false;
         changed |= self.rewrite_root_output(step)?;
         changed |= self.rewrite_nested_output(step)?;
@@ -138,10 +139,7 @@ impl<'a> StepConverter<'a> {
     /// into
     ///
     ///   `{ Media: { id } }`
-    fn rewrite_root_output(
-        &self,
-        step: &mut FetchStepData<MultiTypeFetchStep>,
-    ) -> Result<bool, FetchGraphError> {
+    fn rewrite_root_output(&self, step: &mut FetchStepData) -> Result<bool, FetchGraphError> {
         // Only rewrite if the step is at the root (no response path).
         if !step.response_path.inner.is_empty() {
             return Ok(false);
@@ -181,10 +179,7 @@ impl<'a> StepConverter<'a> {
     /// After:
     ///
     /// `{ media { id } }`
-    fn rewrite_nested_output(
-        &self,
-        step: &mut FetchStepData<MultiTypeFetchStep>,
-    ) -> Result<bool, FetchGraphError> {
+    fn rewrite_nested_output(&self, step: &mut FetchStepData) -> Result<bool, FetchGraphError> {
         let mut changed = false;
 
         for (definition_name, selection_set) in step.output.iter_selections_mut() {
@@ -450,7 +445,7 @@ impl<'a> StepConverter<'a> {
         selection_set
             .iter_fields_and_fragments_of_same_type(type_name)
             .all(|field| {
-                field.name == "__typename"
+                field.is_typename()
                     || interface_fields
                         .iter()
                         .any(|interface_field| interface_field.name == field.name)
@@ -474,7 +469,7 @@ impl<'a> StepConverter<'a> {
         for item in &selection_set.items {
             match item {
                 SelectionItem::Field(field) => {
-                    if field.name == "__typename" {
+                    if field.is_typename() {
                         continue;
                     }
 

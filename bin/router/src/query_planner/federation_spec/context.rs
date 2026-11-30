@@ -13,6 +13,10 @@ impl ContextDirective {
 }
 
 impl FederationDirective for ContextDirective {
+    fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.name.cmp(&other.name)
+    }
+
     fn directive_name() -> &'static str {
         Self::NAME
     }

@@ -1,6 +1,7 @@
 use crate::query_planner::ast::requires::RequiresSelectionSet;
 use crate::query_planner::{
     ast::{
+        document::Document,
         merge_path::Condition,
         minification::minify_operation,
         operation::{split_group, OperationDefinition, PlanningFetchOperation, VariableDefinition},
@@ -10,8 +11,8 @@ use crate::query_planner::{
     },
     planner::{
         fetch::{
-            fetch_step_data::FetchStepData, selections::FetchStepSelections,
-            state::MultiTypeFetchStep,
+            fetch_step_data::{FetchStepData, FetchStepKind},
+            selections::FetchStepSelections,
         },
         QueryPlannerOptions,
     },
@@ -59,9 +60,6 @@ pub mod planning {
     pub type SequenceNode = super::SequenceNode<Planning>;
     pub type ParallelNode = super::ParallelNode<Planning>;
     pub type SubscriptionNode = super::SubscriptionNode<Planning>;
-    pub type DeferNode = super::DeferNode<Planning>;
-    pub type DeferPrimary = super::DeferPrimary<Planning>;
-    pub type DeferredNode = super::DeferredNode<Planning>;
 }
 
 mod path;
@@ -175,55 +173,12 @@ pub enum PlanNode<S: PlanState = Executable> {
     Parallel(ParallelNode<S>),
     Flatten(FlattenNode<S>),
     Subscription(Box<SubscriptionNode<S>>),
-    Defer(Box<DeferNode<S>>),
 }
 
 impl<S: PlanState> PlanNode<S> {
-    pub fn as_fetch(&self) -> Option<&FetchNode<S>> {
-        match self {
-            PlanNode::Fetch(node) => Some(node),
-            _ => None,
-        }
-    }
-
     pub fn as_batch_fetch(&self) -> Option<&BatchFetchNode<S>> {
         match self {
             PlanNode::BatchFetch(node) => Some(node),
-            _ => None,
-        }
-    }
-
-    pub fn as_sequence(&self) -> Option<&SequenceNode<S>> {
-        match self {
-            PlanNode::Sequence(node) => Some(node),
-            _ => None,
-        }
-    }
-
-    pub fn as_parallel(&self) -> Option<&ParallelNode<S>> {
-        match self {
-            PlanNode::Parallel(node) => Some(node),
-            _ => None,
-        }
-    }
-
-    pub fn as_flatten(&self) -> Option<&FlattenNode<S>> {
-        match self {
-            PlanNode::Flatten(node) => Some(node),
-            _ => None,
-        }
-    }
-
-    pub fn as_subscription(&self) -> Option<&SubscriptionNode<S>> {
-        match self {
-            PlanNode::Subscription(node) => Some(node),
-            _ => None,
-        }
-    }
-
-    pub fn as_defer(&self) -> Option<&DeferNode<S>> {
-        match self {
-            PlanNode::Defer(node) => Some(node),
             _ => None,
         }
     }
@@ -407,34 +362,14 @@ struct CustomScalarPathState {
 }
 
 impl CustomScalarPathState {
-    fn mark_custom_scalar<I, S>(&mut self, path: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut node = self;
-        for segment in path {
-            node = node
-                .children
-                .entry(segment.as_ref().to_string())
-                .or_default();
+    /// The state under `key`, made the first time it's asked for. The key is only copied then.
+    fn child(&mut self, key: &str) -> &mut Self {
+        if !self.children.contains_key(key) {
+            self.children.insert(key.to_string(), Self::default());
         }
-        node.custom_scalar_seen = true;
-    }
-
-    fn mark_standard_scalar<I, S>(&mut self, path: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut node = self;
-        for segment in path {
-            node = node
-                .children
-                .entry(segment.as_ref().to_string())
-                .or_default();
-        }
-        node.standard_scalar_seen = true;
+        self.children
+            .get_mut(key)
+            .expect("the child was just made if it wasn't there")
     }
 
     fn into_custom_scalar_paths(self) -> Option<CustomScalarPaths> {
@@ -457,9 +392,9 @@ impl CustomScalarPathState {
     }
 }
 
+/// Marks what `selections` read under `node`, the state at their spot in the response.
 fn collect_custom_scalar_path_state(
-    path_kinds: &mut CustomScalarPathState,
-    response_path: &mut Vec<String>,
+    node: &mut CustomScalarPathState,
     parent_type_name: &str,
     selections: &SelectionSet,
     supergraph: &SupergraphState,
@@ -477,33 +412,27 @@ fn collect_custom_scalar_path_state(
                     continue;
                 };
 
-                let response_key = field.selection_identifier();
                 let field_type_name = field_def.field_type.inner_type();
-
-                response_path.push(response_key.to_string());
+                let child = node.child(field.selection_identifier());
 
                 if supergraph.is_custom_scalar_type(field_type_name) {
-                    path_kinds.mark_custom_scalar(response_path.iter().map(String::as_str));
+                    child.custom_scalar_seen = true;
                 } else {
-                    path_kinds.mark_standard_scalar(response_path.iter().map(String::as_str));
+                    child.standard_scalar_seen = true;
 
                     if !field.selections.is_empty() {
                         collect_custom_scalar_path_state(
-                            path_kinds,
-                            response_path,
+                            child,
                             field_type_name,
                             &field.selections,
                             supergraph,
                         );
                     }
                 }
-
-                response_path.pop();
             }
             SelectionItem::InlineFragment(fragment) => {
                 collect_custom_scalar_path_state(
-                    path_kinds,
-                    response_path,
+                    node,
                     &fragment.type_condition,
                     &fragment.selections,
                     supergraph,
@@ -515,23 +444,18 @@ fn collect_custom_scalar_path_state(
 }
 
 fn custom_scalar_paths_from_fetch_output(
-    output: &FetchStepSelections<MultiTypeFetchStep>,
+    output: &FetchStepSelections,
     supergraph: &SupergraphState,
     entities_root_key: Option<&str>,
 ) -> Option<CustomScalarPaths> {
     let mut state = CustomScalarPathState::default();
 
     for (type_name, selection_set) in output.iter_selections() {
-        let mut response_path = entities_root_key
-            .map(|root| vec![root.to_string()])
-            .unwrap_or_default();
-        collect_custom_scalar_path_state(
-            &mut state,
-            &mut response_path,
-            type_name,
-            selection_set,
-            supergraph,
-        );
+        let node = match entities_root_key {
+            Some(root) => state.child(root),
+            None => &mut state,
+        };
+        collect_custom_scalar_path_state(node, type_name, selection_set, supergraph);
     }
 
     state.into_custom_scalar_paths()
@@ -551,14 +475,11 @@ pub fn custom_scalar_paths_for_entities_selection(
     supergraph: &SupergraphState,
 ) -> Option<CustomScalarPaths> {
     let mut state = CustomScalarPathState::default();
-    let mut response_path = Vec::new();
 
     for item in &selection_set.items {
         if let SelectionItem::InlineFragment(fragment) = item {
-            response_path.clear();
             collect_custom_scalar_path_state(
                 &mut state,
-                &mut response_path,
                 &fragment.type_condition,
                 &fragment.selections,
                 supergraph,
@@ -657,43 +578,6 @@ pub struct SubscriptionNode<S: PlanState = Executable> {
     pub primary: FetchNode<S>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
-#[serde(bound = "")]
-pub struct DeferNode<S: PlanState = Executable> {
-    pub primary: DeferPrimary<S>,
-    pub deferred: Vec<DeferredNode<S>>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(bound = "")]
-pub struct DeferPrimary<S: PlanState = Executable> {
-    pub subselection: Option<String>,
-    pub node: Option<Box<PlanNode<S>>>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
-#[serde(bound = "")]
-pub struct DeferredNode<S: PlanState = Executable> {
-    pub depends: Vec<DeferDependency>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    pub query_path: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subselection: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub node: Option<Box<PlanNode<S>>>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct DeferDependency {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub defer_label: Option<String>,
-}
-
 impl<S: PlanState> PlanNode<S> {
     pub fn into_nodes(self) -> Vec<PlanNode<S>> {
         match self {
@@ -701,27 +585,6 @@ impl<S: PlanState> PlanNode<S> {
             PlanNode::Parallel(node) => node.nodes,
             other => vec![other],
         }
-    }
-
-    /// If the node is a Sequence, returns its children. Otherwise, returns the node itself in a Vec.
-    /// This is used to "splice" nodes into a parent Sequence without creating nested Sequences.
-    pub fn flatten_sequence(self) -> Vec<PlanNode<S>> {
-        match self {
-            PlanNode::Sequence(node) => node.nodes,
-            other => vec![other],
-        }
-    }
-
-    /// Flattens nested Parallel nodes into a single list of nodes.
-    pub fn flatten_parallel(nodes: Vec<PlanNode<S>>) -> Vec<PlanNode<S>> {
-        let mut flattened = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            match node {
-                PlanNode::Parallel(p) => flattened.extend(p.nodes),
-                other => flattened.push(other),
-            }
-        }
-        flattened
     }
 
     pub fn sequence(mut nodes: Vec<PlanNode<S>>) -> PlanNode<S> {
@@ -739,37 +602,19 @@ impl<S: PlanState> PlanNode<S> {
             PlanNode::Parallel(ParallelNode { nodes })
         }
     }
-
-    pub fn is_fetching_node(&self) -> bool {
-        match self {
-            PlanNode::Fetch(_) | PlanNode::BatchFetch(_) => true,
-            PlanNode::Flatten(flatten_node) => {
-                matches!(flatten_node.node.as_ref(), PlanNode::Fetch(_))
-            }
-            _ => false,
-        }
-    }
 }
 
-fn create_input_selection_set(
-    input_selections: &FetchStepSelections<MultiTypeFetchStep>,
-) -> SelectionSet {
+fn create_input_selection_set(input_selections: &FetchStepSelections) -> SelectionSet {
     let selection_set = input_selections.to_non_root_selection_set();
 
     selection_set.strip_for_plan_input()
 }
 
 fn create_output_operation(
-    step: &FetchStepData<MultiTypeFetchStep>,
+    step: &FetchStepData,
     supergraph: &SupergraphState,
-) -> PlanningFetchOperation {
-    let mut variables = vec![VariableDefinition {
-        name: "representations".to_string(),
-        variable_type: TypeNode::NonNull(Box::new(TypeNode::List(Box::new(TypeNode::NonNull(
-            Box::new(TypeNode::Named("_Any".to_string())),
-        ))))),
-        default_value: None,
-    }];
+) -> OperationDefinition {
+    let mut variables = vec![representations_variable("representations".to_string())];
 
     if let Some(additional_vars) = &step.variable_definitions {
         variables.extend(additional_vars.clone());
@@ -778,57 +623,140 @@ fn create_output_operation(
     let mut selections = step.output.to_non_root_selection_set();
     typename::add_typename_for_projection_to_entities(&mut selections, supergraph);
 
-    let operation_def = OperationDefinition {
+    OperationDefinition {
         name: None,
         operation_kind: Some(OperationKind::Query),
         variable_definitions: Some(variables),
         selection_set: SelectionSet {
-            items: vec![SelectionItem::Field(FieldSelection {
-                name: "_entities".to_string(),
+            items: vec![SelectionItem::Field(entities_field(
+                None,
+                "representations".to_string(),
                 selections,
-                alias: None,
-                arguments: Some(
-                    (
-                        "representations".to_string(),
-                        Value::Variable("representations".to_string()),
-                    )
-                        .into(),
-                ),
-                skip_if: None,
-                include_if: None,
-                omit_from_response: false,
-            })],
+            ))],
         },
-    };
+    }
+}
 
-    let document = minify_operation(operation_def, supergraph).expect("Failed to minify");
+/// `$name: [_Any!]!`, the objects an entity call sends.
+pub(crate) fn representations_variable(name: String) -> VariableDefinition {
+    VariableDefinition {
+        name,
+        variable_type: TypeNode::NonNull(Box::new(TypeNode::List(Box::new(TypeNode::NonNull(
+            Box::new(TypeNode::Named("_Any".to_string())),
+        ))))),
+        default_value: None,
+    }
+}
 
-    PlanningFetchOperation::from_anonymous_operation(document)
+/// `alias: _entities(representations: $variable) { selections }`
+pub(crate) fn entities_field(
+    alias: Option<String>,
+    variable: String,
+    selections: SelectionSet,
+) -> FieldSelection {
+    FieldSelection {
+        name: "_entities".to_string(),
+        selections,
+        alias,
+        arguments: Some(("representations".to_string(), Value::Variable(variable)).into()),
+        skip_if: None,
+        include_if: None,
+        omit_from_response: false,
+    }
+}
+
+/// Writes out the operations of the fetches that are still drafts, see
+/// `PlanningFetchOperation::draft`: the ones that didn't get batched.
+pub(crate) fn finish_drafts(
+    node: &mut PlanNode<Planning>,
+    supergraph: &SupergraphState,
+) -> Result<(), QueryPlanError> {
+    match node {
+        PlanNode::Fetch(fetch) => finish_draft(fetch, supergraph)?,
+        PlanNode::Flatten(flatten) => finish_drafts(&mut flatten.node, supergraph)?,
+        PlanNode::Sequence(SequenceNode { nodes }) | PlanNode::Parallel(ParallelNode { nodes }) => {
+            for node in nodes {
+                finish_drafts(node, supergraph)?;
+            }
+        }
+        PlanNode::Subscription(subscription) => {
+            finish_draft(&mut subscription.primary, supergraph)?
+        }
+        PlanNode::BatchFetch(_) => {}
+    }
+    Ok(())
+}
+
+fn finish_draft(
+    fetch: &mut FetchNode<Planning>,
+    supergraph: &SupergraphState,
+) -> Result<(), QueryPlanError> {
+    if !fetch.operation.is_draft() {
+        return Ok(());
+    }
+    let operation = std::mem::replace(
+        &mut fetch.operation.document.operation,
+        OperationDefinition {
+            name: None,
+            operation_kind: None,
+            selection_set: SelectionSet::default(),
+            variable_definitions: None,
+        },
+    );
+    fetch.operation = PlanningFetchOperation::from_anonymous_operation(minify(
+        operation,
+        supergraph,
+        &fetch.service_name,
+    )?);
+    Ok(())
+}
+
+/// `minify_operation`, failing as a planning error.
+fn minify(
+    operation: OperationDefinition,
+    supergraph: &SupergraphState,
+    subgraph: &str,
+) -> Result<Document, QueryPlanError> {
+    minify_operation(operation, supergraph, Some(subgraph)).map_err(|error| {
+        QueryPlanError::Internal(format!("Failed to minify an operation: {error}"))
+    })
 }
 
 impl FetchNode<Planning> {
     /// `depends_on` is the fetches whose data it reads, see [`FetchNode::depends_on`].
     pub fn from_fetch_step(
-        step: &FetchStepData<MultiTypeFetchStep>,
+        step: &FetchStepData,
         supergraph: &SupergraphState,
         options: &QueryPlannerOptions,
         depends_on: FetchIdList,
-    ) -> Self {
-        match step.is_entity_call() {
-            true => {
+    ) -> Result<Self, QueryPlanError> {
+        let context = FetchContext::new(
+            step.context_variable_definitions
+                .iter()
+                .map(|var| var.name.clone())
+                .collect(),
+            step.context_rewrites.clone(),
+        );
+        // what differs between an entity call and a root fetch
+        let (operation_kind, operation, custom_scalar_paths, planner_requires) = match step.kind {
+            FetchStepKind::Entity => {
                 let planner_requires = create_input_selection_set(&step.input);
-                let mut operation = create_output_operation(step, supergraph);
+                let operation = create_output_operation(step, supergraph);
+                // written out once batching is done, see `finish_drafts`. One with contextual
+                // arguments is never batched, and gets its groups from the written-out one.
+                let mut operation = if step.context_variable_definitions.is_empty() {
+                    PlanningFetchOperation::draft(operation)
+                } else {
+                    PlanningFetchOperation::from_anonymous_operation(minify(
+                        operation,
+                        supergraph,
+                        &step.service_name.0,
+                    )?)
+                };
                 let custom_scalar_paths = custom_scalar_paths_from_fetch_output(
                     &step.output,
                     supergraph,
                     Some("_entities"),
-                );
-                let context = FetchContext::new(
-                    step.context_variable_definitions
-                        .iter()
-                        .map(|var| var.name.clone())
-                        .collect(),
-                    step.context_rewrites.clone(),
                 );
                 if !step.context_variable_definitions.is_empty()
                     && !step
@@ -844,32 +772,19 @@ impl FetchNode<Planning> {
                         .map(str::to_string)
                         .collect();
                     operation.operation.set_max_context_groups(
-                        options
-                            .max_aliases_per_request(&step.service_name.0)
-                            .unwrap_or(usize::MAX),
+                        options.max_aliases_per_request(&step.service_name.0),
                         group_variables,
                         custom_scalar_paths.as_ref(),
                     );
                 }
-                FetchNode {
-                    id: step.id,
-                    service_name: step.service_name.0.clone(),
-                    variable_usages: step.variable_usages.clone(),
-                    operation_kind: Some(OperationKind::Query),
+                (
+                    OperationKind::Query,
                     operation,
                     custom_scalar_paths,
-                    requires: Some(RequiresSelectionSet::from(&planner_requires)),
-                    planner_requires: Some(Box::new(planner_requires)),
-                    input_rewrites: step.input_rewrites.clone(),
-                    output_rewrites: step.output_rewrites.clone(),
-                    context,
-                    run_if: None,
-                    depends_on,
-                    reuse_waits: FetchIdList::new(),
-                    entity_reuse: None,
-                }
+                    Some(planner_requires),
+                )
             }
-            false => {
+            FetchStepKind::Root => {
                 let root_type_name = supergraph.expect_root_type_name(Some(&step.operation_kind));
                 let mut selection_set = step.output.to_root_selection_set(root_type_name);
                 typename::add_typename_for_projection(
@@ -883,50 +798,44 @@ impl FetchNode<Planning> {
                     selection_set,
                     variable_definitions: step.variable_definitions.clone(),
                 };
-                let document =
-                    minify_operation(operation_def, supergraph).expect("Failed to minify");
-
-                FetchNode {
-                    id: step.id,
-                    service_name: step.service_name.0.clone(),
-                    variable_usages: step.variable_usages.clone(),
-                    operation_kind: Some(step.operation_kind.clone()),
-                    planner_requires: None,
-                    operation: PlanningFetchOperation::from_anonymous_operation(document),
-                    custom_scalar_paths: custom_scalar_paths_from_fetch_output(
-                        &step.output,
-                        supergraph,
-                        None,
-                    ),
-                    requires: None,
-                    input_rewrites: step.input_rewrites.clone(),
-                    output_rewrites: step.output_rewrites.clone(),
-                    context: FetchContext::new(
-                        step.context_variable_definitions
-                            .iter()
-                            .map(|var| var.name.clone())
-                            .collect(),
-                        step.context_rewrites.clone(),
-                    ),
-                    run_if: None,
-                    depends_on,
-                    reuse_waits: FetchIdList::new(),
-                    entity_reuse: None,
-                }
+                let document = minify(operation_def, supergraph, &step.service_name.0)?;
+                (
+                    step.operation_kind.clone(),
+                    PlanningFetchOperation::from_anonymous_operation(document),
+                    custom_scalar_paths_from_fetch_output(&step.output, supergraph, None),
+                    None,
+                )
             }
-        }
+        };
+        Ok(FetchNode {
+            id: step.id,
+            service_name: step.service_name.0.clone(),
+            variable_usages: step.variable_usages.clone(),
+            operation_kind: Some(operation_kind),
+            operation,
+            custom_scalar_paths,
+            requires: planner_requires.as_ref().map(RequiresSelectionSet::from),
+            planner_requires: planner_requires.map(Box::new),
+            input_rewrites: step.input_rewrites.clone(),
+            output_rewrites: step.output_rewrites.clone(),
+            context,
+            run_if: None,
+            depends_on,
+            reuse_waits: FetchIdList::new(),
+            entity_reuse: None,
+        })
     }
 }
 
 impl PlanNode<Planning> {
     /// `depends_on` is the fetches whose data it reads, see [`FetchNode::depends_on`].
     pub fn from_fetch_step(
-        step: &FetchStepData<MultiTypeFetchStep>,
+        step: &FetchStepData,
         supergraph: &SupergraphState,
         options: &QueryPlannerOptions,
         depends_on: FetchIdList,
-    ) -> Option<Self> {
-        let mut fetch = FetchNode::from_fetch_step(step, supergraph, options, depends_on);
+    ) -> Result<Option<Self>, QueryPlanError> {
+        let mut fetch = FetchNode::from_fetch_step(step, supergraph, options, depends_on)?;
 
         // A fetch runs when the `@include`/`@skip` around it hold and any of its fields is asked
         // for. The step has the innermost condition, its path has the ones around it, and the
@@ -940,14 +849,16 @@ impl PlanNode<Planning> {
                     .chain(&step.gated_by)
             };
             // conditions that can't all hold, it never runs
-            let around = ConditionGroup::new(
+            let Some(around) = ConditionGroup::new(
                 path_conditions()
                     .filter_map(Condition::to_include_if)
                     .collect(),
                 path_conditions()
                     .filter_map(Condition::to_skip_if)
                     .collect(),
-            )?;
+            ) else {
+                return Ok(None);
+            };
             fetch.run_if = conditions::run_if(
                 &around,
                 step.output
@@ -956,11 +867,11 @@ impl PlanNode<Planning> {
             );
             // no field can ever be asked for, it never runs
             if fetch.run_if.as_ref().is_some_and(Vec::is_empty) {
-                return None;
+                return Ok(None);
             }
         }
 
-        Some(if !step.response_path.is_empty() {
+        Ok(Some(if !step.response_path.is_empty() {
             PlanNode::Flatten(FlattenNode {
                 path: step.response_path.clone().into(),
                 node: Box::new(PlanNode::Fetch(Box::new(fetch))),
@@ -969,7 +880,7 @@ impl PlanNode<Planning> {
             PlanNode::Subscription(Box::new(SubscriptionNode { primary: fetch }))
         } else {
             PlanNode::Fetch(Box::new(fetch))
-        })
+        }))
     }
 }
 
@@ -1139,7 +1050,6 @@ impl<S: PlanState> PrettyDisplay for PlanNode<S> {
             PlanNode::Sequence(node) => node.pretty_fmt(f, depth),
             PlanNode::Parallel(node) => node.pretty_fmt(f, depth),
             PlanNode::Subscription(node) => node.pretty_fmt(f, depth),
-            _ => Ok(()),
         }
     }
 }
@@ -1153,8 +1063,7 @@ pub fn hash_minified_query(minified_query: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use crate::query_planner::{
-        planner::fetch::{selections::FetchStepSelections, state::SingleTypeFetchStep},
-        state::supergraph_state::SupergraphState,
+        planner::fetch::selections::FetchStepSelections, state::supergraph_state::SupergraphState,
         utils::parsing::parse_schema,
     };
 
@@ -1198,7 +1107,7 @@ mod tests {
         );
         let supergraph = SupergraphState::new(&schema);
 
-        let mut output = FetchStepSelections::<SingleTypeFetchStep>::new_empty().into_multi_type();
+        let mut output = FetchStepSelections::new_empty();
         output.declare_known_type("TypeA");
         output.declare_known_type("TypeB");
         *output.selections_for_definition_mut("TypeA").unwrap() = selection_set_for_field("meta");

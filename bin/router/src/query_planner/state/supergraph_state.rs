@@ -285,12 +285,9 @@ impl SupergraphState {
                 let sources = definitions_by_subgraph
                     .entry(join_type.graph_id.as_str())
                     .or_default();
-                // A type can repeat @join__type for one subgraph, keep those together.
-                match sources.last_mut() {
-                    Some((name, _, join_types)) if *name == def_name => {
-                        join_types.push(join_type.clone())
-                    }
-                    _ => sources.push((def_name, definition, vec![join_type.clone()])),
+                // A type can repeat @join__type for one subgraph, it's there once.
+                if sources.last().is_none_or(|(name, _)| *name != def_name) {
+                    sources.push((def_name, definition));
                 }
             }
         }
@@ -1019,7 +1016,7 @@ impl SupergraphState {
             })
             .collect::<Vec<D>>();
 
-        result.sort();
+        result.sort_by(D::sort_order);
         result
     }
 

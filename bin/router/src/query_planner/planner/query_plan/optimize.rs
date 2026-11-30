@@ -59,6 +59,8 @@ use std::{
 
 use xxhash_rust::xxh3::Xxh3;
 
+use crate::query_planner::ast::semantic_eq::SemanticEq;
+
 use crate::query_planner::{
     ast::requires::RequiresSelectionSet,
     ast::{
@@ -66,14 +68,13 @@ use crate::query_planner::{
         minification::minify_operation,
         operation::{OperationDefinition, PlanningFetchOperation, VariableDefinition},
         selection_item::SelectionItem,
-        selection_set::{FieldSelection, SelectionSet},
-        value::Value,
+        selection_set::SelectionSet,
     },
     planner::error::QueryPlanError,
     planner::plan_nodes::planning::{
-        custom_scalar_paths_for_entities_selection, BatchFetchNode, ConditionGroup,
-        CustomScalarPaths, EntityBatch, EntityBatchAlias, EntityReuse, FetchContext, FetchId,
-        FetchIdList, FetchRewrite, FlattenNodePath, PlanNode,
+        custom_scalar_paths_for_entities_selection, entities_field, representations_variable,
+        BatchFetchNode, ConditionGroup, CustomScalarPaths, EntityBatch, EntityBatchAlias,
+        EntityReuse, FetchContext, FetchId, FetchIdList, FetchRewrite, FlattenNodePath, PlanNode,
     },
     planner::QueryPlannerOptions,
     state::supergraph_state::{OperationKind, SupergraphState, TypeNode},
@@ -164,21 +165,11 @@ impl<'a> BatchFetchBuilder<'a> {
             self.get_or_create_representations_var(representative, &merge_paths);
 
         self.operation_selection_items
-            .push(SelectionItem::Field(FieldSelection {
-                name: "_entities".to_string(),
-                selections: representative.entities_selection.clone(),
-                alias: Some(alias.clone()),
-                arguments: Some(
-                    (
-                        "representations".to_string(),
-                        Value::Variable(representations_variable_name.clone()),
-                    )
-                        .into(),
-                ),
-                skip_if: None,
-                include_if: None,
-                omit_from_response: false,
-            }));
+            .push(SelectionItem::Field(entities_field(
+                Some(alias.clone()),
+                representations_variable_name.clone(),
+                representative.entities_selection.clone(),
+            )));
 
         if let Some(alias_paths) = custom_scalar_paths_for_entities_selection(
             &representative.entities_selection,
@@ -258,21 +249,7 @@ impl<'a> BatchFetchBuilder<'a> {
         );
 
         self.operation_variable_definitions
-            .push(VariableDefinition {
-                name: name.clone(),
-                // [_Any!]!
-                variable_type: TypeNode::NonNull(
-                    // [
-                    Box::new(TypeNode::List(
-                        Box::new(TypeNode::NonNull(
-                            // _Any
-                            Box::new(TypeNode::Named("_Any".to_string())),
-                        )),
-                        // !
-                    )), // ]
-                ), // !
-                default_value: None,
-            });
+            .push(representations_variable(name.clone()));
 
         self.representations_var_by_input_key
             .insert(representations_input_key, name.clone());
@@ -298,7 +275,12 @@ impl<'a> BatchFetchBuilder<'a> {
             variable_definitions: Some(self.operation_variable_definitions),
         };
 
-        let document = minify_operation(operation_definition, supergraph).map_err(|error| {
+        let document = minify_operation(
+            operation_definition,
+            supergraph,
+            Some(&first_candidate.service_name),
+        )
+        .map_err(|error| {
             QueryPlanError::Internal(format!(
                 "Failed to minify batched entities operation: {error}"
             ))
@@ -389,8 +371,9 @@ impl EntityFetch {
     /// We verify all parts are identical, not only the hash value.
     fn eq_shape(&self, right: &EntityFetch) -> bool {
         self.shape_key == right.shape_key
-            && self.requires == right.requires
-            && self.entities_selection == right.entities_selection
+            // in any order: a representation is an object, its fields have no order
+            && self.requires.semantic_eq(&right.requires)
+            && self.entities_selection.semantic_eq(&right.entities_selection)
             && self.input_rewrites == right.input_rewrites
             && self.output_rewrites == right.output_rewrites
             && self.context == right.context
@@ -531,102 +514,8 @@ struct VariableCompatibleGroup {
     variables: Vec<VariableDefinition>,
 }
 
-pub(super) fn optimize_top_level_sequence(nodes: Vec<PlanNode>) -> Vec<PlanNode> {
-    optimize_plan_sequence(nodes)
-}
-
-pub(super) fn optimize_root_node(
-    node: PlanNode,
-    supergraph: &SupergraphState,
-    options: &QueryPlannerOptions,
-) -> Result<PlanNode, QueryPlanError> {
-    // Single entry point for optimizer rewrites.
-    PlanOptimizer {
-        supergraph,
-        options,
-    }
-    .optimize_node(node)
-}
-
-struct PlanOptimizer<'a> {
-    supergraph: &'a SupergraphState,
-    options: &'a QueryPlannerOptions,
-}
-
-impl PlanOptimizer<'_> {
-    fn optimize_node(&self, node: PlanNode) -> Result<PlanNode, QueryPlanError> {
-        match node {
-            PlanNode::Fetch(_) | PlanNode::BatchFetch(_) => Ok(node),
-            PlanNode::Flatten(flatten_node) => {
-                if !matches!(flatten_node.node.as_ref(), PlanNode::Fetch(_)) {
-                    return Err(QueryPlanError::Internal(format!(
-                        "FlattenNode is expected to wrap a FetchNode, got {:?}",
-                        flatten_node.node.as_ref()
-                    )));
-                }
-
-                Ok(PlanNode::Flatten(flatten_node))
-            }
-            PlanNode::Sequence(mut sequence_node) => {
-                sequence_node.nodes = self.optimize_children(sequence_node.nodes)?;
-                sequence_node.nodes = optimize_plan_sequence(sequence_node.nodes);
-                Ok(PlanNode::sequence(sequence_node.nodes))
-            }
-            PlanNode::Parallel(parallel_node) => {
-                // If all children are fetching nodes, skip recursive optimize walk.
-                let optimized_nodes = if parallel_node
-                    .nodes
-                    .iter()
-                    .all(|node| node.is_fetching_node())
-                {
-                    parallel_node.nodes
-                } else {
-                    self.optimize_children(parallel_node.nodes)?
-                };
-
-                let optimized_nodes = PlanNode::flatten_parallel(optimized_nodes);
-                let optimized_nodes =
-                    optimize_parallel_node(optimized_nodes, self.supergraph, self.options)?;
-
-                Ok(PlanNode::parallel(optimized_nodes))
-            }
-            PlanNode::Subscription(subscription_node) => {
-                // self.optimize_node on a FetchNode returns itself, no need to optimize
-                Ok(PlanNode::Subscription(subscription_node))
-            }
-            PlanNode::Defer(mut defer_node) => {
-                self.optimize_optional_child(&mut defer_node.primary.node)?;
-
-                for deferred in defer_node.deferred.iter_mut() {
-                    self.optimize_optional_child(&mut deferred.node)?;
-                }
-
-                Ok(PlanNode::Defer(defer_node))
-            }
-        }
-    }
-
-    fn optimize_children(&self, nodes: Vec<PlanNode>) -> Result<Vec<PlanNode>, QueryPlanError> {
-        nodes
-            .into_iter()
-            .map(|node| self.optimize_node(node))
-            .collect()
-    }
-
-    fn optimize_optional_child(
-        &self,
-        node: &mut Option<Box<PlanNode>>,
-    ) -> Result<(), QueryPlanError> {
-        if let Some(current_node) = node.take() {
-            *node = Some(Box::new(self.optimize_node(*current_node)?));
-        }
-
-        Ok(())
-    }
-}
-
 /// Merge entity fetches in a `Parallel` block into `BatchFetch` nodes
-fn optimize_parallel_node(
+pub(super) fn optimize_parallel_node(
     nodes: Vec<PlanNode>,
     supergraph: &SupergraphState,
     options: &QueryPlannerOptions,
@@ -658,9 +547,7 @@ fn optimize_parallel_node(
 
             // every shape group is one alias, so a batch carrying more aliases than the
             // subgraph allows is split into several batches. no limit, no split.
-            let max_aliases = options
-                .max_aliases_per_request(&first_candidate.service_name)
-                .unwrap_or(usize::MAX);
+            let max_aliases = options.max_aliases_per_request(&first_candidate.service_name);
 
             for chunk in shape_groups.chunks(max_aliases) {
                 // a single fetch has nothing to batch with, keep the original node
@@ -683,8 +570,13 @@ fn optimize_parallel_node(
                 }
 
                 // Build one `BatchFetch` node from each final group
-                let batch_fetch_node =
-                    build_batched_fetch_node(chunk, &variables, supergraph, max_aliases)?;
+                let batch_fetch_node = build_batched_fetch_node(
+                    &chunk[0][0],
+                    chunk,
+                    &variables,
+                    supergraph,
+                    max_aliases,
+                )?;
 
                 batch_node_replacements.insert(
                     first_index,
@@ -761,14 +653,32 @@ fn shared_entity_reuse(shape_group: &[EntityFetch]) -> Option<std::sync::Arc<Ent
 fn partition_by_subgraph(
     nodes: &[PlanNode],
 ) -> Result<HashMap<String, Vec<EntityFetch>>, QueryPlanError> {
-    let mut candidates_by_subgraph: HashMap<String, Vec<EntityFetch>> = HashMap::new();
-
+    // the fetches that could be entity calls, by subgraph, before copying anything out of them:
+    // one alone in its subgraph has nothing to batch with
+    let mut indexes_by_subgraph: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, node) in nodes.iter().enumerate() {
-        if let Some(candidate) = EntityFetch::from_node(index, node)? {
-            candidates_by_subgraph
-                .entry(candidate.service_name.clone())
-                .or_default()
-                .push(candidate);
+        if let PlanNode::Flatten(flatten_node) = node {
+            if let PlanNode::Fetch(fetch_node) = flatten_node.node.as_ref() {
+                indexes_by_subgraph
+                    .entry(fetch_node.service_name.as_str())
+                    .or_default()
+                    .push(index);
+            }
+        }
+    }
+
+    let mut candidates_by_subgraph: HashMap<String, Vec<EntityFetch>> = HashMap::new();
+    for indexes in indexes_by_subgraph.into_values() {
+        if indexes.len() < 2 {
+            continue;
+        }
+        for index in indexes {
+            if let Some(candidate) = EntityFetch::from_node(index, &nodes[index])? {
+                candidates_by_subgraph
+                    .entry(candidate.service_name.clone())
+                    .or_default()
+                    .push(candidate);
+            }
         }
     }
 
@@ -957,18 +867,12 @@ fn merge_variable_definitions(
 /// The executor calls `_entities` once per alias.
 /// Then it spreads results to all paths covered by that alias.
 fn build_batched_fetch_node(
+    first_candidate: &EntityFetch,
     shape_groups: &[Vec<EntityFetch>],
     merged_non_representation_variables: &[VariableDefinition],
     supergraph: &SupergraphState,
     max_aliases: usize,
 ) -> Result<BatchFetchNode, QueryPlanError> {
-    let first_candidate = shape_groups
-        .first()
-        .and_then(|group| group.first())
-        .ok_or_else(|| {
-            QueryPlanError::Internal("Batched entities candidates were empty".to_string())
-        })?;
-
     let mut builder =
         BatchFetchBuilder::new(merged_non_representation_variables, shape_groups.len());
 
@@ -1004,24 +908,6 @@ fn build_batched_fetch_node(
     Ok(batch)
 }
 
-fn optimize_plan_sequence(nodes: Vec<PlanNode>) -> Vec<PlanNode> {
-    // Flatten nested Sequence nodes.
-    // If a Sequence contains another Sequence, we can inline inner nodes,
-    // because execution order stays the same.
-    let mut flattened_nodes = Vec::with_capacity(nodes.len());
-
-    for node in nodes {
-        match node {
-            PlanNode::Sequence(sequence_node) => {
-                flattened_nodes.extend(sequence_node.nodes);
-            }
-            other => flattened_nodes.push(other),
-        }
-    }
-
-    flattened_nodes
-}
-
 #[cfg(test)]
 mod tests {
     use ahash::HashSet;
@@ -1055,7 +941,24 @@ mod tests {
         utils::parsing::{parse_operation, parse_schema},
     };
 
-    use super::{next_unique_representations_var_name, optimize_root_node};
+    use super::{next_unique_representations_var_name, optimize_parallel_node};
+    use crate::query_planner::planner::error::QueryPlanError;
+
+    /// What planning does with a wave: its entity calls to one subgraph share a request.
+    fn optimize_root_node(
+        node: PlanNode,
+        supergraph: &SupergraphState,
+        options: &QueryPlannerOptions,
+    ) -> Result<PlanNode, QueryPlanError> {
+        let PlanNode::Parallel(parallel) = node else {
+            return Ok(node);
+        };
+        Ok(PlanNode::parallel(optimize_parallel_node(
+            parallel.nodes,
+            supergraph,
+            options,
+        )?))
+    }
 
     #[test]
     fn next_unique_representations_variable_name_skips_used_values() {

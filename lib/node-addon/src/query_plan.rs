@@ -17,8 +17,8 @@ use hive_router::{
         graph::{PlannerOverrideContext, PERCENTAGE_SCALE_FACTOR},
         planner::{
             plan_nodes::planning::{
-                BatchFetchNode, DeferDependency, FetchContext, FetchId, FetchNode, FlattenNodePath,
-                PlanNode, QueryPlan,
+                BatchFetchNode, FetchContext, FetchId, FetchNode, FlattenNodePath, PlanNode,
+                QueryPlan,
             },
             Planner, PlannerError,
         },
@@ -310,25 +310,6 @@ struct JsBatchFetchNode<'a> {
     max_context_groups: Option<u32>,
 }
 
-#[derive(Serialize)]
-struct JsDeferPrimary<'a> {
-    subselection: &'a Option<String>,
-    node: Option<JsPlanNode<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct JsDeferredNode<'a> {
-    depends: &'a [DeferDependency],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    label: &'a Option<String>,
-    query_path: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    subselection: &'a Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    node: Option<JsPlanNode<'a>>,
-}
-
 // same shape as the router's `PlanNode`, only with ids on the fetches
 #[derive(Serialize)]
 #[serde(tag = "kind")]
@@ -347,10 +328,6 @@ enum JsTaggedPlanNode<'a> {
     },
     Subscription {
         primary: JsFetchNode<'a>,
-    },
-    Defer {
-        primary: JsDeferPrimary<'a>,
-        deferred: Vec<JsDeferredNode<'a>>,
     },
 }
 
@@ -383,23 +360,6 @@ impl Serialize for JsPlanNode<'_> {
             },
             PlanNode::Subscription(subscription) => JsTaggedPlanNode::Subscription {
                 primary: (&subscription.primary).into(),
-            },
-            PlanNode::Defer(defer) => JsTaggedPlanNode::Defer {
-                primary: JsDeferPrimary {
-                    subselection: &defer.primary.subselection,
-                    node: defer.primary.node.as_deref().map(JsPlanNode),
-                },
-                deferred: defer
-                    .deferred
-                    .iter()
-                    .map(|deferred| JsDeferredNode {
-                        depends: &deferred.depends,
-                        label: &deferred.label,
-                        query_path: &deferred.query_path,
-                        subselection: &deferred.subselection,
-                        node: deferred.node.as_deref().map(JsPlanNode),
-                    })
-                    .collect(),
             },
         }
         .serialize(serializer)

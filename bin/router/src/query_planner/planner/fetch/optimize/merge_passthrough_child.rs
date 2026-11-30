@@ -1,24 +1,19 @@
 use std::collections::{HashSet, VecDeque};
 
-use petgraph::{
-    graph::NodeIndex,
-    visit::{EdgeRef, NodeRef},
-    Direction,
-};
+use petgraph::{graph::NodeIndex, visit::EdgeRef, Direction};
 use tracing::{instrument, trace};
 
 use crate::query_planner::{
-    ast::selection_set::selection_items_are_subset_of,
+    ast::{merge_path::MergePath, selection_set::selection_items_are_subset_of},
     planner::fetch::{
         error::FetchGraphError,
         fetch_graph::FetchGraph,
-        fetch_step_data::{FetchStepData, FetchStepFlags},
+        fetch_step_data::{FetchStepData, FetchStepFlags, NestedPlace},
         optimize::utils::MergedSteps,
-        state::MultiTypeFetchStep,
     },
 };
 
-impl FetchGraph<MultiTypeFetchStep> {
+impl FetchGraph {
     /// When a child has the input identical as the output,
     /// it gets squashed into its parent.
     /// Its children becomes children of the parent.
@@ -141,13 +136,13 @@ impl FetchGraph<MultiTypeFetchStep> {
     }
 }
 
-impl FetchStepData<MultiTypeFetchStep> {
+impl FetchStepData {
     pub(crate) fn can_merge_passthrough_child(
         &self,
         self_index: NodeIndex,
         other_index: NodeIndex,
         other: &Self,
-        fetch_graph: &FetchGraph<MultiTypeFetchStep>,
+        fetch_graph: &FetchGraph,
     ) -> bool {
         if !self.can_merge_context(other) {
             return false;
@@ -173,6 +168,11 @@ impl FetchStepData<MultiTypeFetchStep> {
             return false;
         }
 
+        // with several types of our own, the path has to say which one it's under
+        if self.place_of_nested(&other.response_path).is_none() {
+            return false;
+        }
+
         // Every type it fetches has to be in its input already, not just one of them.
         other
             .output
@@ -195,10 +195,24 @@ impl FetchStepData<MultiTypeFetchStep> {
 fn perform_passthrough_child_merge(
     self_index: NodeIndex,
     other_index: NodeIndex,
-    fetch_graph: &mut FetchGraph<MultiTypeFetchStep>,
+    fetch_graph: &mut FetchGraph,
 ) -> Result<(), FetchGraphError> {
     let (me, other) = fetch_graph.get_pair_of_steps_mut(self_index, other_index)?;
-    let path = other.response_path.slice_from(me.response_path.len());
+    let (type_name, path) = match me
+        .place_of_nested(&other.response_path)
+        .ok_or(FetchGraphError::MismatchedResponsePath)?
+    {
+        NestedPlace::Type { type_name, rest } => {
+            let path = other.response_path.slice_from(rest);
+            // under a conditional step merged in before, see `path_under_condition`
+            let path = match &other.condition {
+                Some(condition) => me.output.path_under_condition(&path, condition),
+                None => path,
+            };
+            (Some(type_name.to_string()), path)
+        }
+        NestedPlace::EachType => (None, MergePath::default()),
+    };
 
     trace!(
         "merging fetch steps [{}] + [{}] at path {}",
@@ -207,51 +221,16 @@ fn perform_passthrough_child_merge(
         path
     );
 
-    me.output.migrate_from_another(&other.output, &path)?;
+    match type_name {
+        Some(type_name) => me
+            .output
+            .migrate(other.output.take(), &path, Some(&type_name))?,
+        None => me.output.migrate(other.output.take(), &path, None)?,
+    }
     me.merge_context_metadata(other);
-    let source_id = other.id;
-    let target_id = me.id;
 
-    let mut children_indexes: Vec<NodeIndex> = vec![];
-    let mut parents_indexes: Vec<NodeIndex> = vec![];
-    for edge_ref in fetch_graph.children_of(other_index) {
-        children_indexes.push(edge_ref.target().id());
-    }
-
-    for edge_ref in fetch_graph.parents_of(other_index) {
-        // We ignore self_index
-        if edge_ref.source().id() != self_index {
-            parents_indexes.push(edge_ref.source().id());
-        }
-    }
-
-    // Replace parents:
-    // 1. Add self -> child
-    for child_index in children_indexes {
-        trace!(
-            "migrating parent [{}] to child [{}]",
-            self_index.index(),
-            child_index.index()
-        );
-
-        fetch_graph.connect(self_index, child_index);
-    }
-
-    // 2. Add parent -> self
-    for parent_index in parents_indexes {
-        trace!(
-            "linking parent [{}] to self [{}]",
-            parent_index.index(),
-            self_index.index()
-        );
-
-        fetch_graph.connect(parent_index, self_index);
-    }
-
-    // 3. Drop other -> child and parent -> other
     trace!("removing other [{}] from graph", other_index.index());
-    fetch_graph.replace_context_producer(source_id, target_id);
-    fetch_graph.remove_step(other_index);
+    fetch_graph.replace_step(other_index, self_index);
 
     Ok(())
 }

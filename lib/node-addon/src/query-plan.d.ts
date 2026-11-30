@@ -69,8 +69,7 @@ export type PlanNode =
   | SequenceNode
   | ParallelNode
   | FlattenNode
-  | SubscriptionNode
-  | DeferNode;
+  | SubscriptionNode;
 
 /**
  * A fetch's number in its plan. Fetches name the fetches they wait for by it, in `dependsOn`.
@@ -232,26 +231,3 @@ export interface FlattenNode {
   node: PlanNode;
 }
 
-export interface DeferNode {
-  kind: "Defer";
-  primary: DeferPrimary;
-  deferred: DeferredNode[];
-}
-
-export interface DeferPrimary {
-  subselection: string | null;
-  node: PlanNode | null;
-}
-
-export interface DeferredNode {
-  depends: DeferDependency[];
-  label?: string;
-  queryPath: string[];
-  subselection?: string;
-  node?: PlanNode;
-}
-
-export interface DeferDependency {
-  id: string;
-  deferLabel?: string;
-}

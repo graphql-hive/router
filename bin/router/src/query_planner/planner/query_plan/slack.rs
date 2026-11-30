@@ -23,22 +23,17 @@ use petgraph::{
 
 use crate::query_planner::{
     ast::selection_set::SelectionSet,
-    planner::{
-        error::QueryPlanError,
-        fetch::{fetch_graph::FetchGraph, state::MultiTypeFetchStep},
-    },
+    planner::{error::QueryPlanError, fetch::fetch_graph::FetchGraph},
     state::supergraph_state::OperationKind,
     utils::cancellation::{CancelTick, CancellationError, CancellationToken},
 };
 
 use super::entity_reuse::{covers, key_mask, wanted, KeyMask};
 
-type MultiTypeFetchGraph = FetchGraph<MultiTypeFetchStep>;
-
 /// The wave of every step, by index: the earliest one, or a later one where it joins other calls
 /// to its subgraph.
 pub(super) fn schedule_entity_batches(
-    fetch_graph: &MultiTypeFetchGraph,
+    fetch_graph: &FetchGraph,
     root: NodeIndex,
     entity_reuse: bool,
     cancellation_token: &CancellationToken,
@@ -57,6 +52,8 @@ pub(super) fn schedule_entity_batches(
     Ok(schedule.earliest)
 }
 
+const TICKS_PER_CLOCK_READ: NonZeroU32 = NonZeroU32::new(16).unwrap();
+
 /// Moves calls, one subgraph at a time, to the waves where they share a request with other calls
 /// to their subgraph. The result can make more requests than `baseline`, checking that is up to
 /// the caller.
@@ -69,7 +66,7 @@ fn greedy_batch_schedule(
     let mut reuse = ReuseIndex::new(input, entity_reuse);
     // ticks once per call looked at and once per candidate compared, so a scan of thousands of
     // calls still stops soon after the deadline. The clock is read every 16 ticks.
-    let mut tick = cancellation_token.throttle_check(NonZeroU32::new(16).unwrap());
+    let mut tick = cancellation_token.throttle_check(TICKS_PER_CLOCK_READ);
     let mut schedule = baseline.clone();
     for steps in input
         .movable_by_subgraph
@@ -87,7 +84,7 @@ fn greedy_batch_schedule(
 
 /// The steps of a fetch graph, and the entity calls that can move.
 struct SchedulingInput<'a> {
-    graph: &'a MultiTypeFetchGraph,
+    graph: &'a FetchGraph,
     root: NodeIndex,
     /// every step but the root, parents first
     topological_order: Vec<NodeIndex>,
@@ -97,7 +94,7 @@ struct SchedulingInput<'a> {
 }
 
 impl<'a> SchedulingInput<'a> {
-    fn new(graph: &'a MultiTypeFetchGraph, root: NodeIndex) -> Result<Self, QueryPlanError> {
+    fn new(graph: &'a FetchGraph, root: NodeIndex) -> Result<Self, QueryPlanError> {
         let topological_order: Vec<NodeIndex> = toposort(&graph.graph, None)
             .map_err(|_| QueryPlanError::Internal("the fetch graph has a cycle".to_string()))?
             .into_iter()
@@ -532,14 +529,13 @@ mod tests {
             fetch_graph::FetchGraph,
             fetch_step_data::{FetchStepData, FetchStepFlags, FetchStepKind},
             selections::FetchStepSelections,
-            state::SingleTypeFetchStep,
         },
         state::supergraph_state::{OperationKind, SubgraphName},
     };
 
     use super::{
         greedy_batch_schedule, schedule_entity_batches, CancellationError, CancellationToken,
-        MultiTypeFetchGraph, QueryPlanError, Schedule, SchedulingInput,
+        QueryPlanError, Schedule, SchedulingInput,
     };
 
     /// Builds a fetch graph from named entity calls.
@@ -550,8 +546,8 @@ mod tests {
     fn call_graph(
         calls: &str,
         operation_kind: OperationKind,
-    ) -> (MultiTypeFetchGraph, NodeIndex, Vec<Call<'_>>) {
-        let mut graph = FetchGraph::<SingleTypeFetchStep>::new(operation_kind);
+    ) -> (FetchGraph, NodeIndex, Vec<Call<'_>>) {
+        let mut graph = FetchGraph::new(operation_kind);
         let root = add_step(&mut graph, "root", FetchStepKind::Root, &[]);
         let mut calls_in_order = Vec::new();
         let mut steps: HashMap<&str, NodeIndex> = HashMap::new();
@@ -584,7 +580,7 @@ mod tests {
             steps.insert(name, step);
         }
         graph.root_index = Some(root);
-        (graph.to_multi_type(), root, calls_in_order)
+        (graph.end_build(), root, calls_in_order)
     }
 
     struct Call<'a> {
@@ -687,7 +683,7 @@ mod tests {
     }
 
     fn add_step(
-        graph: &mut FetchGraph<SingleTypeFetchStep>,
+        graph: &mut FetchGraph,
         subgraph: &str,
         kind: FetchStepKind,
         fields: &[&str],

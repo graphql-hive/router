@@ -22,6 +22,8 @@ impl CancellationToken {
 
     #[inline]
     pub fn bail_if_cancelled(&self) -> Result<(), CancellationError> {
+        #[cfg(test)]
+        tests::count_check(self)?;
         self.bail_if_timedout()?;
 
         if self.0.is_cancelled() {
@@ -92,5 +94,49 @@ impl<'a> CancelTick<'a> {
         self.ticks += 1;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::cell::Cell;
+
+    use super::{CancellationError, CancellationToken};
+
+    thread_local! {
+        static CHECKS_LEFT: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Tests only: every token on this thread cancels itself at the `checks`-th check, so a
+    /// test can land the cancellation anywhere in planning. Until the returned guard is dropped,
+    /// a failing test included.
+    pub(crate) fn cancel_at_check(checks: u32) -> CancelAtCheck {
+        CHECKS_LEFT.set(Some(checks));
+        CancelAtCheck
+    }
+
+    /// Turns `cancel_at_check` off when dropped.
+    #[must_use]
+    pub(crate) struct CancelAtCheck;
+
+    impl Drop for CancelAtCheck {
+        fn drop(&mut self) {
+            CHECKS_LEFT.set(None);
+        }
+    }
+
+    pub(super) fn count_check(token: &CancellationToken) -> Result<(), CancellationError> {
+        match CHECKS_LEFT.get() {
+            Some(0 | 1) => {
+                CHECKS_LEFT.set(Some(0));
+                token.cancel();
+                Err(CancellationError::Cancelled)
+            }
+            Some(left) => {
+                CHECKS_LEFT.set(Some(left - 1));
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 }

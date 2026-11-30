@@ -78,23 +78,6 @@ impl PlanNode<Planning> {
                     primary: subscription.primary.into_executable(supergraph),
                 }))
             }
-            Self::Defer(defer) => PlanNode::Defer(Box::new(DeferNode {
-                primary: DeferPrimary {
-                    subselection: defer.primary.subselection,
-                    node: defer.primary.node.map(|node| boxed(*node)),
-                },
-                deferred: defer
-                    .deferred
-                    .into_iter()
-                    .map(|node| DeferredNode {
-                        depends: node.depends,
-                        label: node.label,
-                        query_path: node.query_path,
-                        subselection: node.subselection,
-                        node: node.node.map(|node| boxed(*node)),
-                    })
-                    .collect(),
-            })),
         }
     }
 }

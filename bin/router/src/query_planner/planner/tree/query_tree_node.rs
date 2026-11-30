@@ -5,9 +5,7 @@ use tracing::{instrument, trace};
 use crate::query_planner::{
     ast::{arguments::ArgumentsMap, merge_path::Condition},
     graph::{error::GraphError, Graph},
-    planner::walker::path::{
-        same_attributes, ContextRequirement, OperationPath, PathSegment, SelectionAttributes,
-    },
+    planner::walker::path::{ContextRequirement, OperationPath, PathSegment, SelectionAttributes},
 };
 
 use super::query_tree::QueryTree;
@@ -65,7 +63,7 @@ impl<'a> MergeIdentity<'a> {
             && self.mutation_field_position == node.mutation_field_position
             && self.condition == node.condition.as_ref()
             && self.context_coordinate == node.context_coordinate()
-            && same_attributes(self.selection_attributes, &node.selection_attributes)
+            && *self.selection_attributes == node.selection_attributes
     }
 
     /// The node `QueryTreeNode::from_path_segment_sequences` makes of `segment`, with `position`
@@ -207,26 +205,19 @@ impl QueryTreeNode {
     pub fn from_paths(
         graph: &Graph<'_>,
         paths: &[OperationPath],
-        mutation_field_position: MutationFieldPosition,
     ) -> Result<Option<Rc<Self>>, GraphError> {
-        if paths.is_empty() {
-            return Ok(None);
-        }
-
+        // the first path's tree, with the others merged into it in order
         let mut trees = paths
             .iter()
-            .map(|path| {
-                // TODO: cover with ?
-                QueryTree::from_path(graph, path, mutation_field_position)
-                    .expect("expected tree to be built but it failed")
-            })
-            .collect::<Vec<_>>();
-
-        if trees.len() == 1 {
-            return Ok(Some(trees.remove(0).root));
+            .map(|path| QueryTree::from_path(graph, path, None));
+        let Some(first) = trees.next() else {
+            return Ok(None);
+        };
+        let mut root = first?.root;
+        for tree in trees {
+            Rc::make_mut(&mut root).merge_nodes(&tree?.root);
         }
-
-        Ok(Some(QueryTree::merge_trees(trees).root))
+        Ok(Some(root))
     }
 
     #[instrument(level = "trace",skip(graph, segments), fields(
@@ -253,7 +244,7 @@ impl QueryTreeNode {
         );
 
         // Creates the QueryTreeNode representing the state after traversing this edge
-        let tail_node_index = graph.get_edge_tail(edge_at_index)?;
+        let tail_node_index = segment_at_index.tail_node();
         let mut tree_node = QueryTreeNode::new(
             &tail_node_index,
             Some(edge_at_index),

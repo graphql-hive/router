@@ -67,6 +67,7 @@ mod context_tests {
                 &override_context,
                 query.executable_operation(),
                 &cancellation,
+                None,
             )
             .unwrap();
             let path = &paths.root_field_groups[0][0][0];
@@ -416,7 +417,10 @@ mod graph_tests {
             let Edge::FieldMove(field_move) = edge_ref.weight() else {
                 unreachable!()
             };
-            assert!(field_move.override_label.is_some());
+            assert!(matches!(
+                field_move.override_rule,
+                crate::query_planner::graph::edge::OverrideRule::WhenActive(_)
+            ));
             assert!(field_move.join_field.as_ref().unwrap().provides.is_some());
             targets.push(graph.node(*to)?.display_name());
         }
@@ -435,7 +439,10 @@ mod graph_tests {
             let Edge::FieldMove(field_move) = edge_ref.weight() else {
                 unreachable!()
             };
-            assert!(matches!(&field_move.overridden_by, Some((b, Some(_))) if b == "b"));
+            assert!(matches!(
+                field_move.override_rule,
+                crate::query_planner::graph::edge::OverrideRule::UnlessActive(_)
+            ));
         }
 
         Ok(())
@@ -529,9 +536,12 @@ mod graph_tests {
         );
 
         // Validate root nodes
-        assert_eq!(graph.root_query_node(), &Node::QueryRoot("Query".into()));
-        assert_eq!(graph.root_mutation_node(), None);
-        assert_eq!(graph.root_subscription_node(), None);
+        assert_eq!(
+            graph.graph[graph.query_root],
+            Node::QueryRoot("Query".into())
+        );
+        assert_eq!(graph.mutation_root, None);
+        assert_eq!(graph.subscription_root, None);
 
         let (incoming, outgoing) = find_node(&graph, "Product/products");
         // One 🤳 edge, even though Product has three @join__type(graph: PRODUCTS).
@@ -774,5 +784,44 @@ mod graph_tests {
             assert_eq!(outgoing.edges_field("id").len(), 1);
             assert_eq!(outgoing.edges_field("__typename").len(), 1);
         }
+    }
+
+    /// wfg's `Type38.field770` is `ID!` in two subgraphs and `String!` in another: a scalar
+    /// whose type differs isn't narrowed, so there's no narrowed node and nothing to look up.
+    #[test]
+    fn scalar_with_another_type_in_a_subgraph_is_not_narrowed() {
+        let supergraph_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture/wfg/supergraph.graphql");
+        let graph = init_test(
+            &std::fs::read_to_string(supergraph_path).expect("Unable to read input file"),
+        );
+
+        assert!(graph.narrowed_fields.is_empty());
+        assert!(graph
+            .graph
+            .node_weights()
+            .all(|node| node.narrowed_field_type().is_none()));
+    }
+
+    /// A key is compared by its fields, not by how it's written: `"id,"` is the same `id` key.
+    #[test]
+    fn keys_written_differently_are_the_same_key() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixture/tests/interface-value-type-explosion.supergraph.graphql");
+        let sdl = std::fs::read_to_string(path).unwrap().replace(
+            r#"type Book implements Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id")"#,
+            r#"type Book implements Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id,")"#,
+        );
+        assert!(sdl.contains(r#"key: "id,""#));
+        let graph = init_test(&sdl);
+        // the key's text differs, so they aren't the same type everywhere
+        assert!(!graph.interchangeable("Book", "Magazine"));
+        // but for `dimensions` from A they're planned alike, with one key
+        assert!(graph.interchangeable_for(
+            "Book",
+            "Magazine",
+            ["dimensions"].into_iter(),
+            ["A"].into_iter()
+        ));
     }
 }
