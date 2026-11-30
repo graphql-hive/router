@@ -394,17 +394,19 @@ cmd_profile() {
         oha_run "$w" 0 $((WARMUP + DURATION + 2)) > /dev/null &
         local lg=$!
         sleep "$WARMUP"
-        perf record -e cpu-clock -F 999 -g --call-graph dwarf,16384 -o "$dir/perf.data" -p "$ROUTER_PID" -- sleep "$DURATION" 2> /dev/null
+        perf record -e cpu-clock -F 999 -g --call-graph dwarf,16384 -o "$dir/perf.data" -p "$ROUTER_PID" -- sleep "$DURATION" 2> "$dir/perf-record.log"
         perf trace -s -p "$ROUTER_PID" -o "$dir/syscalls.txt" -- sleep 3 2> /dev/null || echo "perf trace unavailable" > "$dir/syscalls.txt"
         wait "$lg"
         stop_pid "$ROUTER_PID"; ROUTER_PID=""
         stop_pid "$REPLAY_PID"; REPLAY_PID=""
         perf report -i "$dir/perf.data" --no-children --sort dso,sym --stdio --percent-limit 0.2 2> /dev/null > "$dir/self.txt"
-        perf script -i "$dir/perf.data" 2> /dev/null > "$dir/script.txt"
-        head -400 "$dir/script.txt" > "$dir/script-sample.txt" # raw format, to debug the categorizer
-        python3 "$HERE/summarize.py" categories < "$dir/script.txt" > "$dir/categories.txt"
-        rm -f "$dir/script.txt"
-        rm -f "$dir/perf.data" # hundreds of MB; the text reports are what gets committed
+        perf report -i "$dir/perf.data" --stats 2> /dev/null | grep -iE 'lost|samples' > "$dir/perf-stats.txt" || true
+        # folded stacks (one line per unique stack + count) are small enough to commit and can be
+        # re-analysed offline; perf.data and the raw script output are hundreds of MB
+        perf script -i "$dir/perf.data" 2> /dev/null \
+          | python3 "$HERE/summarize.py" fold "$dir/script-sample.txt" | gzip -9 > "$dir/stacks.folded.gz"
+        gzip -dc "$dir/stacks.folded.gz" | python3 "$HERE/summarize.py" categories > "$dir/categories.txt"
+        rm -f "$dir/perf.data"
         cat "$dir/categories.txt"
       done
     done

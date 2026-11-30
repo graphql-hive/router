@@ -3,7 +3,8 @@
 
   summarize.py row <run dir>        one JSON line for results.jsonl
   summarize.py table <results.jsonl> markdown medians + spread per config
-  perf script | summarize.py categories   CPU split by area (self and inclusive)
+  perf script | summarize.py fold          folded stacks (`root;...;leaf count`)
+  summarize.py categories < folded         CPU split by area, syscalls and their callers
 """
 import json
 import re
@@ -166,62 +167,105 @@ def owner(sym):
     return sym.split("<", 1)[0]
 
 
-def categorize(sym, dso):
+def frame_name(sym, dso):
+    """Short frame name for folded stacks: owner path plus method, no generics, no offset.
+    Kernel frames get a `[k]` suffix, frames perf couldn't resolve keep their dso."""
     if "kernel" in dso or dso.startswith("[") and dso != "[unknown]":
+        return re.sub(r"\+0x[0-9a-f]+$", "", sym) + "[k]"
+    if sym == "[unknown]":
+        return f"[unknown {dso.rsplit('/', 1)[-1]}]"
+    name = owner(sym)
+    clean = re.sub(r"\+0x[0-9a-f]+$", "", sym)
+    if clean.startswith("<") and ">::" in clean:
+        name += "::" + clean.rsplit(">::", 1)[1]
+    return name.replace(";", ",")
+
+
+def fold(stream, sample_path=None):
+    """perf script -> `root;...;leaf count`, one line per unique stack. Optionally keeps the
+    first 400 raw lines, to see perf's exact format when a category looks off."""
+    stacks = Counter()
+    frames = []
+    sample = open(sample_path, "w") if sample_path else None
+
+    def flush():
+        if frames:
+            stacks[";".join(reversed(frames))] += 1
+            frames.clear()
+
+    for n, line in enumerate(stream):
+        if sample and n < 400:
+            sample.write(line)
+        if not line.strip():
+            flush()
+        elif line[0] in " \t":
+            # the dso in the trailing parens never has parens itself, symbols can (`<T, ()>`)
+            m = re.match(r"\s+[0-9a-f]+\s+(.*)\s+\(([^()]*)\)\s*$", line)
+            if m:
+                frames.append(frame_name(m.group(1), m.group(2)))
+        else:
+            flush()
+    flush()
+    for stack, c in stacks.most_common():
+        print(f"{stack} {c}")
+
+
+def categorize(name):
+    if name.endswith("[k]"):
         return "kernel"
-    path = owner(sym)
-    for name, rx in COMPILED:
-        if rx.search(path):
-            return name
+    for cat, rx in COMPILED:
+        if rx.search(name):
+            return cat
     return "other"
 
 
 def categories(stream):
-    self_c, incl_c, sys_c, kfn_c = Counter(), Counter(), Counter(), Counter()
+    """Reads folded stacks. A sample belongs to the nearest frame, from the leaf up, that
+    matches a category: inlined helpers (`push`, `as_ref`, `poll_read`) match nothing."""
+    near_c, incl_c, sys_c, kfn_c = Counter(), Counter(), Counter(), Counter()
+    callers, unmatched = defaultdict(Counter), Counter()
     total = 0
-    frames = []
-
-    def flush():
-        nonlocal total
-        if not frames:
-            return
-        total += 1
-        cats = [categorize(s, d) for s, d in frames]
-        # inlined helpers (`push`, `as_ref`, `poll_read`) match nothing, so a sample belongs to
-        # the nearest frame from the leaf up that does
-        mine = next((c for c in cats if c != "other"), "other")
-        if mine == "kernel":
-            # attribute kernel time to the syscall it runs under, if any
-            sc = next((m for s, _ in frames if (m := KERNEL_SYSCALL.search(s))), None)
-            sys_c[next(g for g in sc.groups() if g) if sc else "irq/other"] += 1
-            kfn_c[owner(frames[0][0])] += 1
-        self_c[mine] += 1
-        incl_c.update(set(cats))
-        frames.clear()
-
     for line in stream:
-        if not line.strip():
-            flush()
+        stack, _, count = line.rstrip("\n").rpartition(" ")
+        if not stack:
             continue
-        if line[0] in " \t":
-            m = re.match(r"\s+[0-9a-f]+\s+(.*?)\s+\((.*)\)\s*$", line)
-            if m:
-                frames.append((m.group(1), m.group(2)))
-        else:
-            flush()
-    flush()
+        c = int(count)
+        total += c
+        frames = stack.split(";")[::-1]  # leaf first
+        cats = [categorize(f) for f in frames]
+        mine = next((x for x in cats if x != "other"), "other")
+        near_c[mine] += c
+        incl_c.update({x: c for x in set(cats)})
+        if mine == "kernel":
+            sc = next((m for f in frames if (m := KERNEL_SYSCALL.search(f))), None)
+            name = next(g for g in sc.groups() if g) if sc else "irq/other"
+            sys_c[name] += c
+            kfn_c[frames[0]] += c
+            # who made the syscall: nearest user frame with a category
+            user = [(f, x) for f, x in zip(frames, cats) if x != "kernel"]
+            who = next((f"{x}: {f}" for f, x in user if x != "other"),
+                       user[0][0] if user else "(no user frames)")
+            callers[name][who] += c
+        elif mine == "other":
+            unmatched[" <- ".join(frames[:3])] += c
     if not total:
         print("no samples")
         return
+    pct = lambda n: f"{n * 100 / total:5.1f}"
     print(f"{total} samples\n\ncategory          nearest%   inclusive%")
     for name in [n for n, _ in CATEGORIES] + ["kernel", "other"]:
-        print(f"{name:16} {self_c[name] * 100 / total:6.1f}   {incl_c[name] * 100 / total:6.1f}")
-    print("\nkernel self time by syscall (% of all samples)")
-    for name, c in sys_c.most_common(15):
-        print(f"  {name:24} {c * 100 / total:5.1f}")
-    print("\nkernel self time by function (% of all samples)")
-    for name, c in kfn_c.most_common(20):
-        print(f"  {name:40} {c * 100 / total:5.1f}")
+        print(f"{name:16}   {pct(near_c[name])}      {pct(incl_c[name])}")
+    print("\nkernel time by syscall (% of all samples), with its top user-space callers")
+    for name, n in sys_c.most_common(10):
+        print(f"  {name:24} {pct(n)}")
+        for who, k in callers[name].most_common(3):
+            print(f"      {pct(k)}  {who[:150]}")
+    print("\nkernel time by function (% of all samples)")
+    for name, n in kfn_c.most_common(15):
+        print(f"  {name:40} {pct(n)}")
+    print("\nuncategorized samples, top leaf frames (to fix the categories)")
+    for name, n in unmatched.most_common(15):
+        print(f"  {pct(n)}  {name[:200]}")
 
 
 if __name__ == "__main__":
@@ -230,6 +274,8 @@ if __name__ == "__main__":
         row(sys.argv[2])
     elif cmd == "table":
         table(sys.argv[2])
+    elif cmd == "fold":
+        fold(sys.stdin, sys.argv[2] if len(sys.argv) > 2 else None)
     elif cmd == "categories":
         categories(sys.stdin)
     else:
