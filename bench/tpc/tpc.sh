@@ -6,7 +6,7 @@
 #   bench/tpc/tpc.sh run       clean measurement matrix -> $OUT/results.jsonl
 #   bench/tpc/tpc.sh profile   one perf record per config -> $OUT/profiles/
 #   bench/tpc/tpc.sh env       machine description -> $OUT/env.txt
-set -euo pipefail
+set -Eeuo pipefail # -E: the ERR trap below also fires inside functions
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$HERE/../.." && pwd)"
@@ -44,7 +44,15 @@ is_linux() { [ "$(uname -s)" = Linux ]; }
 # first N entries of a cpu list like "2,3,4" or "2-9"
 first_cpus() {
   local list="$1" n="$2"
-  echo "$list" | tr ',' '\n' | while IFS=- read -r a b; do seq "$a" "${b:-$a}"; done | head -n "$n" | paste -sd, -
+  # one awk, no head: an early-closed pipe is a SIGPIPE failure under pipefail
+  awk -v list="$list" -v n="$n" 'BEGIN {
+    c = split(list, parts, ","); out = ""; k = 0
+    for (i = 1; i <= c && k < n; i++) {
+      r = split(parts[i], ab, "-"); hi = (r == 2) ? ab[2] : ab[1]
+      for (x = ab[1] + 0; x <= hi + 0 && k < n; x++) { out = out (k ? "," : "") x; k++ }
+    }
+    print out
+  }'
 }
 
 pinned() { # pinned <cpus> cmd...
