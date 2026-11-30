@@ -119,6 +119,7 @@ pub mod validation;
 pub mod websocket_server;
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub async fn graphql_request_handler(
     req: &mut HttpRequest,
     mut body_stream: web::types::Payload,
