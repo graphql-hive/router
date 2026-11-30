@@ -48,10 +48,12 @@ set_scheme() { case "$1" in h2|h1tls) SCHEME=https ;; *) SCHEME=http ;; esac; }
 router_url() { echo "$SCHEME://127.0.0.1:$ROUTER_PORT$1"; }
 expected_file() { case "$1" in h1tls|h2) echo "$DATA/expected-federation.json" ;; *) echo "$DATA/expected-$1.json" ;; esac; }
 
+# ECDSA: an RSA handshake costs ~1.5 ms of router CPU, 64 of them at the start of a run
+# queue up and set the p99 of a short run
 ensure_cert() {
-  [ -f "$DATA/cert.pem" ] && return 0
-  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=localhost \
-    -addext subjectAltName=IP:127.0.0.1 -keyout "$DATA/key.pem" -out "$DATA/cert.pem" 2> /dev/null
+  [ -f "$DATA/cert-ec.pem" ] && return 0
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj /CN=localhost \
+    -addext subjectAltName=IP:127.0.0.1 -keyout "$DATA/key-ec.pem" -out "$DATA/cert-ec.pem" 2> /dev/null
 }
 
 # first N entries of a cpu list like "2,3,4" or "2-9"
@@ -133,8 +135,8 @@ EOF
     cat >> "$1/router.config.yaml" <<EOF
   router:
     tls:
-      cert_file: $DATA/cert.pem
-      key_file: $DATA/key.pem
+      cert_file: $DATA/cert-ec.pem
+      key_file: $DATA/key-ec.pem
 EOF
   fi
 }
