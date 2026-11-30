@@ -30,6 +30,15 @@ codegen-units = 16
 incremental = true
 debug = "line-tables-only"
 
+# Perf A/B iteration: within ~1% of release, much faster to rebuild.
+# Final numbers still come from `release`.
+[profile.bench-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = true
