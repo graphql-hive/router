@@ -75,8 +75,9 @@ pub(crate) enum Transport<'a> {
     /// a long-lived client slot for as long as its stream is open.
     ///
     /// The identity is written to `metric_identity` rather than to the `HttpRequest` (an `Rc`),
-    /// so the pipeline's future stays `Send`. The caller moves it into the request once the
-    /// pipeline is done, whether the operation succeeded or not.
+    /// so the pipeline's future stays `Send`. The HTTP handler owns it outside the request
+    /// timeout and moves it into the request afterwards, so it's kept when the operation
+    /// fails or times out.
     Http {
         metric_identity: &'a mut Option<GraphQLOperationMetricIdentity>,
     },

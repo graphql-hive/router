@@ -49,7 +49,7 @@ use crate::{
         persisted_documents::PersistedDocumentsBackgroundTasks,
         request_extensions::{
             read_graphql_operation_metric_identity, read_graphql_response_metric_status,
-            write_graphql_response_metric_status,
+            write_graphql_operation_metric_identity, write_graphql_response_metric_status,
         },
         request_identifiers::RequestIdentifiersService,
         request_summary::RequestSummaryService,
@@ -315,6 +315,9 @@ async fn graphql_endpoint_dispatch(
         // It will be updated to the negotiated value if the negotiation succeeds,
         // inside the graphql_request_handler function.
         let mut response_mode = ResponseMode::default();
+        // filled in by the pipeline as it learns the operation's identity. It lives out here,
+        // so the request's metrics still name the operation when the request times out
+        let mut metric_identity = None;
 
         // boxed: the handler's future is ~24 KB, and held inline here (and again inside
         // `handle_timeout`) it made this future ~98 KB, copied every time ntex moved it
@@ -326,10 +329,14 @@ async fn graphql_endpoint_dispatch(
             &root_http_request_span,
             &mut response_mode,
             response_header_sink.clone(),
+            &mut metric_identity,
         ));
 
         // Handle the request with a timeout. If the timeout is reached, a timeout error response will be generated.
         let result = handle_timeout(req_handler_fut, app_state).await;
+        if let Some(identity) = metric_identity {
+            write_graphql_operation_metric_identity(request, identity);
+        }
         let mut response = match result {
             Ok(response) => response,
             // If the request handler returns an error, convert it to an HTTP response.

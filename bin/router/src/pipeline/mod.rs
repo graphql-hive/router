@@ -72,7 +72,7 @@ use crate::{
         progressive_override::RequestOverrideContext,
         query_plan::{plan_operation_with_cache, QueryPlanResult},
         request_extensions::{
-            write_graphql_operation_metric_identity, write_graphql_response_metric_status,
+            write_graphql_response_metric_status, GraphQLOperationMetricIdentity,
         },
     },
     schema_state::{SchemaState, SelectedSupergraph},
@@ -127,6 +127,7 @@ pub async fn graphql_request_handler(
     http_server_request_span: &HttpServerRequestSpan,
     response_mode: &mut ResponseMode,
     response_header_sink: ResponseHeaderSink,
+    metric_identity: &mut Option<GraphQLOperationMetricIdentity>,
 ) -> Result<web::HttpResponse, PipelineError> {
     // If an early CORS response is needed, return it immediately.
     if let Some(early_response) = shared_state
@@ -293,7 +294,6 @@ pub async fn graphql_request_handler(
             .is_some()
             .then(|| usage_reporting::request_details_from_ntex_request(req));
 
-        let mut metric_identity = None;
         let outcome = execute_operation(
             OperationRequest {
                 method: req.method(),
@@ -312,19 +312,12 @@ pub async fn graphql_request_handler(
                 operation_span,
                 started_at,
                 usage_request_details,
-                transport: Transport::Http {
-                    metric_identity: &mut metric_identity,
-                },
+                transport: Transport::Http { metric_identity },
             },
             shared_state,
             schema_state,
         )
-        .await;
-        // written whether the operation succeeded or not, so the request's metrics name it
-        if let Some(identity) = metric_identity {
-            write_graphql_operation_metric_identity(req, identity);
-        }
-        let outcome = outcome?;
+        .await?;
 
         let (shared_response, long_lived_client_guard) = match outcome {
             OperationOutcome::EarlyResponse(response) => return Ok(response),
