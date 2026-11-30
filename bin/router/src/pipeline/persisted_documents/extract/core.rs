@@ -6,6 +6,7 @@ use crate::config::persisted_documents::{
     PersistedDocumentExtractorConfig, PersistedDocumentUrlTemplate, PersistedDocumentsConfig,
 };
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
+use crate::pipeline::request_view::RequestView;
 use ntex::web::HttpRequest;
 use sonic_rs::OwnedLazyValue;
 use thiserror::Error;
@@ -41,6 +42,15 @@ impl<'a> From<&'a HttpRequest> for HttpRequestContext<'a> {
         Self::from_parts(
             req.uri().path().as_str(),
             req.uri().query().map(|q| q.as_str()),
+        )
+    }
+}
+
+impl<'a> From<RequestView<'a>> for HttpRequestContext<'a> {
+    fn from(request: RequestView<'a>) -> Self {
+        Self::from_parts(
+            request.uri.path().as_str(),
+            request.uri.query().map(|q| q.as_str()),
         )
     }
 }

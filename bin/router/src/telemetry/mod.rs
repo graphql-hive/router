@@ -102,7 +102,8 @@ pub struct Telemetry {
     pub metrics_provider: Option<SdkMeterProvider>,
     pub prometheus: Option<PrometheusRuntime>,
     pub context: TelemetryContext,
-    pub logging_writer_guard: tracing_appender::non_blocking::WorkerGuard,
+    /// `None` when the router doesn't install its own logging, as when it's embedded.
+    pub logging_writer_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
 }
 
 pub enum PrometheusRuntime {
@@ -195,7 +196,57 @@ impl Telemetry {
             metrics_provider,
             prometheus,
             context,
-            logging_writer_guard: stdout_guard,
+            logging_writer_guard: Some(stdout_guard),
+        })
+    }
+
+    /// Initializes telemetry for a router embedded in another application, without touching
+    /// any process-wide state: no tracing subscriber, no global tracer or meter provider.
+    ///
+    /// The router's logs go to whatever subscriber the host application installed. Router
+    /// metrics are still exported, through the router's own meter. Trace exporters and the
+    /// Prometheus endpoint aren't supported yet and are skipped with a warning, so the router
+    /// creates no spans of its own, as the HTTP server does when no trace exporter is set.
+    pub fn init_embedded(config: &HiveRouterConfig) -> Result<Self, TelemetryInitError> {
+        if config.telemetry.is_tracing_enabled() {
+            warn!(
+                target: targets::TELEMETRY,
+                "trace exporters aren't supported for an embedded router yet, skipping them"
+            );
+        }
+        // nothing would export the spans, so don't pay for them on every request
+        set_tracing_enabled(false);
+
+        let resource = build_resource(&config.telemetry)?;
+        let scope = build_scope();
+        let metrics_result = build_meter_provider_from_config(&config.telemetry, resource)?;
+        if metrics_result
+            .as_ref()
+            .is_some_and(|setup| setup.prometheus.is_some())
+        {
+            warn!(
+                target: targets::TELEMETRY,
+                "the Prometheus endpoint isn't supported for an embedded router yet, skipping it"
+            );
+        }
+
+        let metrics_provider = metrics_result.map(|setup| setup.provider);
+        let context = TelemetryContext::from_propagation_config_with_meter(
+            &config.telemetry.tracing.propagation,
+            &config.log,
+            metrics_provider
+                .as_ref()
+                .map(|provider| provider.meter_with_scope(scope)),
+            // no Datadog tracer runs embedded, so nothing replaces the sampler
+            false,
+        );
+
+        Ok(Self {
+            traces_provider: None,
+            metrics_provider,
+            prometheus: None,
+            context,
+            logging_writer_guard: None,
         })
     }
 
@@ -270,7 +321,7 @@ impl Telemetry {
                 metrics_provider: metrics_result.map(|setup| setup.provider),
                 prometheus,
                 context,
-                logging_writer_guard,
+                logging_writer_guard: Some(logging_writer_guard),
             },
             subscriber,
         ))

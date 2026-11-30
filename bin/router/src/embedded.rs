@@ -1,0 +1,683 @@
+//! Runs the router inside another application, without its HTTP server.
+
+use std::{
+    collections::HashMap,
+    ops::ControlFlow,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError,
+    },
+    time::Instant,
+};
+
+use http::{header::RETRY_AFTER, HeaderValue, Method, StatusCode};
+use ntex::{
+    http::{
+        body::{Body, ResponseBody},
+        HeaderMap,
+    },
+    router::Path,
+    url::Url,
+    util::Bytes,
+    web,
+};
+use serde::de::DeserializeOwned;
+use sonic_rs::Value;
+use tokio::sync::oneshot;
+use tracing::{error, info, Instrument};
+
+use crate::{
+    config::{
+        supergraph::SupergraphSource, traffic_shaping::WebSocketExecuteMode, HiveRouterConfig,
+    },
+    error::RouterInitError,
+    executor::{
+        coprocessor::stages::graphql::GraphqlResponseParts,
+        headers::response::ResponseHeaderSink,
+        hooks::on_graphql_params::GraphQLParams,
+        plugin_context::{PluginContext, PluginRequestState, RouterHttpRequest},
+        request_context::SharedRequestContext,
+    },
+    pipeline::{
+        client_identification::identify_client,
+        error::{pipeline_error_response, InternalPipelineError, PipelineError},
+        execution_request::{OperationPreparation, OperationPreparationResult},
+        header::{ResponseMode, SingleContentType},
+        operation::{execute_operation, OperationOutcome, OperationRequest, Transport},
+        request_view::RequestView,
+        timeout::handle_timeout_on_tokio,
+        usage_reporting,
+    },
+    schema_state::SelectedSupergraph,
+    telemetry::{
+        logging::{
+            request_id::WithRequestIdentifiers, summary, summary::WithRequestSummary, targets,
+        },
+        traces::spans::graphql::GraphQLOperationSpan,
+        HeaderExtractor, Telemetry,
+    },
+    PluginRegistry, RouterRuntime, RouterSharedState, SchemaState,
+};
+
+/// A router running inside another application, without its own HTTP server.
+///
+/// [`Router::builder`] starts the router on the caller's Tokio runtime. The router's startup
+/// and its background work (supergraph polling, JWKS refresh, usage reporting, the tasks
+/// plugins register) run on one thread the router owns, `hive-router`. That thread runs an
+/// ntex runtime on top of the caller's Tokio runtime, so plugins that spawn on ntex keep
+/// working. No second Tokio runtime is created.
+///
+/// `Router` is cheap to clone. Call [`Router::shutdown`] to stop it gracefully. Dropping the
+/// last clone stops it too, without waiting.
+#[derive(Clone)]
+pub struct Router {
+    inner: Arc<RouterInner>,
+}
+
+struct RouterInner {
+    shared_state: Arc<RouterSharedState>,
+    schema_state: Arc<SchemaState>,
+    /// The configured GraphQL endpoint. Operations executed in-process appear to plugins and
+    /// coprocessors as a `POST` to it.
+    graphql_uri: Url,
+    graphql_path: Path<Url>,
+    shut_down: AtomicBool,
+    /// Asks the router thread to shut down, with a sender for its acknowledgement. Dropped
+    /// with the last `Router`, which also tells the thread to shut down.
+    shutdown: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RouterBuildError {
+    #[error(transparent)]
+    Init(#[from] RouterInitError),
+    #[error("Router::builder(..).build() must be called from within a Tokio runtime")]
+    NoTokioRuntime,
+    #[error("failed to start the router thread: {0}")]
+    ThreadSpawn(std::io::Error),
+    #[error("the router thread stopped before the router started")]
+    ThreadStopped,
+    #[error("not supported by an embedded router yet: {0}")]
+    UnsupportedConfig(&'static str),
+}
+
+impl Router {
+    /// Configures a router. The config is kept for the life of the process.
+    pub fn builder(config: HiveRouterConfig) -> RouterBuilder {
+        RouterBuilder {
+            config,
+            plugins: PluginRegistry::new(),
+        }
+    }
+
+    /// Whether the router has a supergraph to run operations against.
+    ///
+    /// The supergraph loads in the background after [`RouterBuilder::build`] returns. Until
+    /// then, [`Router::execute`] responds with `503 Service Unavailable` and a `Retry-After`
+    /// header, as the HTTP server does. Use this for the application's readiness probe.
+    pub fn is_ready(&self) -> bool {
+        !self.inner.shut_down.load(Ordering::Relaxed)
+            && self.inner.schema_state.has_configured_supergraph()
+    }
+
+    /// Stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`,
+    /// then returns. Calling it again, or from another clone, returns right away.
+    ///
+    /// [`Router::execute`] fails with [`ExecuteError::ShutDown`] from then on.
+    pub async fn shutdown(&self) {
+        self.inner.shut_down.store(true, Ordering::Relaxed);
+        let shutdown = self
+            .inner
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(shutdown) = shutdown else {
+            return;
+        };
+
+        let (done_tx, done_rx) = oneshot::channel();
+        if shutdown.send(done_tx).is_ok() {
+            // `Err` means the router thread is gone already
+            let _ = done_rx.await;
+        }
+    }
+}
+
+pub struct RouterBuilder {
+    config: HiveRouterConfig,
+    plugins: PluginRegistry,
+}
+
+impl RouterBuilder {
+    /// The plugins the config can enable.
+    pub fn plugins(mut self, plugins: PluginRegistry) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
+    /// Starts the router and returns once it's ready: plugins are initialized and background
+    /// tasks are running.
+    ///
+    /// Doesn't install a tracing subscriber or global OpenTelemetry providers. The router's
+    /// logs and spans go to the subscriber the application installed.
+    pub async fn build(self) -> Result<Router, RouterBuildError> {
+        let tokio_handle =
+            tokio::runtime::Handle::try_current().map_err(|_| RouterBuildError::NoTokioRuntime)?;
+        reject_unsupported_config(&self.config)?;
+        let router_config = self.config.into_static();
+        let plugins = self.plugins;
+
+        // a router without its own HTTP server may still call TLS subgraphs
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<oneshot::Sender<()>>();
+
+        std::thread::Builder::new()
+            .name("hive-router".into())
+            .spawn(move || {
+                // ntex runs on the Tokio runtime it finds entered on its thread
+                let _tokio = tokio_handle.enter();
+                ntex::rt::System::build()
+                    .name("hive-router")
+                    .build(ntex::rt::DefaultRuntime)
+                    .block_on(run_router(router_config, plugins, started_tx, shutdown_rx));
+            })
+            .map_err(RouterBuildError::ThreadSpawn)?;
+
+        let (shared_state, schema_state) = started_rx
+            .await
+            .map_err(|_| RouterBuildError::ThreadStopped)??;
+
+        let graphql_uri: Url = router_config
+            .graphql_path()
+            .parse()
+            .unwrap_or_else(|_| Url::from_static("/graphql"));
+
+        Ok(Router {
+            inner: Arc::new(RouterInner {
+                shared_state,
+                schema_state,
+                graphql_path: Path::new(graphql_uri.clone()),
+                graphql_uri,
+                shut_down: AtomicBool::new(false),
+                shutdown: Mutex::new(Some(shutdown_tx)),
+            }),
+        })
+    }
+}
+
+/// Refuses config an embedded router can't run yet, rather than failing on the first operation.
+fn reject_unsupported_config(config: &HiveRouterConfig) -> Result<(), RouterBuildError> {
+    // a plugin picks that supergraph in `on_http_request`, which in-process operations skip,
+    // so the router would never have one to run against
+    if matches!(config.supergraph, SupergraphSource::Plugin) {
+        return Err(RouterBuildError::UnsupportedConfig(
+            "supergraph.source: plugin",
+        ));
+    }
+
+    // queries and mutations over a subgraph WebSocket run on the ntex runtime, and
+    // `execute` runs on the caller's
+    let traffic_shaping = &config.traffic_shaping;
+    let websocket_execution = std::iter::once(&traffic_shaping.all.websocket)
+        .chain(
+            traffic_shaping
+                .subgraphs
+                .values()
+                .filter_map(|subgraph| subgraph.websocket.as_ref()),
+        )
+        .any(|websocket| websocket.execute_mode == Some(WebSocketExecuteMode::Websocket));
+    if websocket_execution {
+        return Err(RouterBuildError::UnsupportedConfig(
+            "traffic_shaping websocket.execute_mode: websocket",
+        ));
+    }
+
+    Ok(())
+}
+
+type Started = Result<(Arc<RouterSharedState>, Arc<SchemaState>), RouterInitError>;
+
+/// Runs on the router thread: starts the router, then keeps its ntex runtime (and with it the
+/// background tasks) running until the router is shut down or dropped.
+async fn run_router(
+    router_config: &'static HiveRouterConfig,
+    plugins: PluginRegistry,
+    started_tx: oneshot::Sender<Started>,
+    shutdown_rx: oneshot::Receiver<oneshot::Sender<()>>,
+) {
+    let started = match Telemetry::init_embedded(router_config) {
+        Ok(telemetry) => RouterRuntime::start(router_config, telemetry, plugins).await,
+        Err(err) => Err(err.into()),
+    };
+    let runtime = match started {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            error!(target: targets::CORE, error = %err, "failed to start the embedded router");
+            let _ = started_tx.send(Err(err));
+            return;
+        }
+    };
+
+    info!(target: targets::CORE, "embedded router started");
+    if started_tx
+        .send(Ok((
+            runtime.shared_state.clone(),
+            runtime.schema_state.clone(),
+        )))
+        .is_err()
+    {
+        // the caller stopped waiting for `build`
+        runtime.shutdown().await;
+        return;
+    }
+
+    // `Err` when the last `Router` was dropped without `shutdown`
+    let done = shutdown_rx.await.ok();
+    info!(target: targets::CORE, "embedded router stopping, clearing background tasks");
+    runtime.shutdown().await;
+    if let Some(done) = done {
+        let _ = done.send(());
+    }
+}
+
+/// A GraphQL operation for [`Router::execute`].
+#[derive(Default)]
+pub struct ExecutionRequest {
+    params: GraphQLParams,
+    headers: HeaderMap,
+}
+
+impl ExecutionRequest {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            params: GraphQLParams {
+                query: Some(query.into()),
+                ..Default::default()
+            },
+            headers: HeaderMap::new(),
+        }
+    }
+
+    pub fn operation_name(mut self, operation_name: impl Into<String>) -> Self {
+        self.params.operation_name = Some(operation_name.into());
+        self
+    }
+
+    pub fn variable(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.params.variables.insert(name.into(), value.into());
+        self
+    }
+
+    pub fn variables(mut self, variables: HashMap<String, Value>) -> Self {
+        self.params.variables = variables;
+        self
+    }
+
+    pub fn extensions(mut self, extensions: HashMap<String, Value>) -> Self {
+        self.params.extensions = Some(extensions);
+        self
+    }
+
+    /// The request headers the operation runs with: JWT authentication, header propagation,
+    /// client identification and plugins read them as they would an HTTP request's.
+    ///
+    /// Takes ntex's `HeaderMap`. An `http::HeaderMap` converts into it, copying each value.
+    pub fn headers(mut self, headers: impl Into<HeaderMap>) -> Self {
+        self.headers = headers.into();
+        self
+    }
+}
+
+/// The response to an operation run with [`Router::execute`]: what an HTTP client would get,
+/// in the GraphQL over HTTP format (`application/graphql-response+json`).
+///
+/// Pipeline errors, like validation errors, failed authorization or a timeout, are part of
+/// it, with the status the HTTP server would use.
+pub struct ExecutionResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl ExecutionResponse {
+    /// Deserializes the body.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, sonic_rs::Error> {
+        sonic_rs::from_slice(&self.body)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExecuteError {
+    #[error("the router is shut down")]
+    ShutDown,
+    /// A plugin or coprocessor ended the operation with a streamed body, which an in-process
+    /// response can't carry.
+    #[error("the operation ended with a streamed response body, which isn't supported in-process")]
+    StreamedBody,
+}
+
+impl Router {
+    /// Runs a GraphQL operation through the router's pipeline, on the caller's runtime.
+    ///
+    /// What runs: client identification, JWT authentication from the passed headers, plugin
+    /// hooks from `on_graphql_params` on, the coprocessor `graphql.*` stages, authorization,
+    /// header propagation, progressive override, planning, execution, the request timeout,
+    /// deduplication and usage reporting. What doesn't: the HTTP server's own work (CORS, CSRF
+    /// prevention, content negotiation, body limits), `on_http_request`, and the coprocessor
+    /// `router.*` stages. `persisted_documents.require_id` doesn't apply either, because the
+    /// caller sends the query text.
+    ///
+    /// Plugins and coprocessors see the operation as a `POST` to the configured GraphQL
+    /// endpoint. Subscriptions aren't supported yet and get an error response.
+    ///
+    /// Plugin hooks run on the caller's runtime here, not on ntex's, so a hook that calls
+    /// `ntex::rt::spawn` panics. Background tasks plugins register aren't affected: they run
+    /// on the router's thread.
+    pub async fn execute(
+        &self,
+        request: ExecutionRequest,
+    ) -> Result<ExecutionResponse, ExecuteError> {
+        let inner = &*self.inner;
+        if inner.shut_down.load(Ordering::Relaxed) {
+            return Err(ExecuteError::ShutDown);
+        }
+
+        let ExecutionRequest { params, headers } = request;
+        let started_at = Instant::now();
+        let telemetry_context = &inner.shared_state.telemetry_context;
+        let parent_ctx = telemetry_context.extract_context(&HeaderExtractor(&headers));
+        let request_identifiers = Arc::new(
+            telemetry_context
+                .logging_correlation_extractor
+                .extract(&headers, &parent_ctx),
+        );
+
+        async {
+            let _summary = summary::SummaryOnDrop::new(started_at);
+            run_in_process(inner, params, &headers, started_at).await
+        }
+        .with_request_id(request_identifiers)
+        .with_request_summary()
+        .await
+    }
+}
+
+async fn run_in_process(
+    inner: &RouterInner,
+    params: GraphQLParams,
+    headers: &HeaderMap,
+    started_at: Instant,
+) -> Result<ExecutionResponse, ExecuteError> {
+    let shared_state = &inner.shared_state;
+    let request = RequestView {
+        method: &Method::POST,
+        uri: &inner.graphql_uri,
+        headers,
+    };
+    // as in the GraphQL over HTTP format, a request that fails before execution gets a 4xx
+    let response_mode = ResponseMode::SingleOnly(SingleContentType::GraphQLResponseJSON);
+    let request_context = SharedRequestContext::default();
+    let response_header_sink = ResponseHeaderSink::default();
+    let plugin_context = shared_state
+        .plugins
+        .is_some()
+        .then(|| Arc::new(PluginContext::default()));
+    // filled in once the supergraph is selected, and kept when the operation times out
+    let mut selected = None;
+
+    // the ntex response isn't `Send`, so it's taken apart before the coprocessor call. It's
+    // passed straight on, never bound, so it isn't held across that await
+    let parts = finish_response(
+        handle_timeout_on_tokio(
+            // boxed, as the HTTP handler's is: held inline it makes this future about 22 KB,
+            // copied every time the caller moves it
+            Box::pin(prepare_and_execute(
+                inner,
+                request,
+                &request_context,
+                params,
+                plugin_context.as_ref(),
+                &response_mode,
+                response_header_sink.clone(),
+                started_at,
+                &mut selected,
+            )),
+            shared_state,
+        )
+        .await,
+        shared_state,
+        plugin_context.as_deref(),
+        &request_context,
+        selected.as_ref(),
+        &response_mode,
+        &response_header_sink,
+    )?;
+    let Some(coprocessor) = shared_state.coprocessor.as_ref() else {
+        return Ok(parts.into());
+    };
+
+    let flow = coprocessor
+        .on_graphql_response_parts(parts, request, &request_context, || {
+            selected
+                .as_ref()
+                .map(|selected| selected.snapshot.public_schema.sdl.clone())
+        })
+        .await;
+
+    match flow {
+        Ok(ControlFlow::Continue(parts)) => Ok(parts.into()),
+        Ok(ControlFlow::Break(response)) => Ok(response_parts(response)?.into()),
+        Err(err) => {
+            tracing::warn!(target: targets::COPROCESSOR, error = ?err, "coprocessor graphql.response stage failed");
+            let response = pipeline_error_response(
+                err.into(),
+                plugin_context.as_deref(),
+                Some(&request_context),
+                selected.map(|selected| selected.snapshot.name.clone()),
+                shared_state,
+                &response_mode,
+            );
+            Ok(response_parts(response)?.into())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_and_execute<'a>(
+    inner: &'a RouterInner,
+    request: RequestView<'a>,
+    request_context: &'a SharedRequestContext,
+    params: GraphQLParams,
+    plugin_context: Option<&Arc<PluginContext>>,
+    response_mode: &'a ResponseMode,
+    response_header_sink: ResponseHeaderSink,
+    started_at: Instant,
+    selected: &mut Option<SelectedSupergraph>,
+) -> Result<web::HttpResponse, PipelineError> {
+    let shared_state = &inner.shared_state;
+
+    // the caller sends the query text, so `persisted_documents.require_id` doesn't apply
+    request_context.update(|ctx| ctx.persisted_documents.skip_enforcement = Some(true))?;
+
+    let client = identify_client(
+        request.headers,
+        request_context,
+        &shared_state.router_config.telemetry.client_identification,
+    )?;
+    let client_name = client.name.as_deref();
+    let client_version = client.version.as_deref();
+    summary::record(|s| {
+        s.set_client_info(client_name, client_version);
+        s.set_response_mode(response_mode.as_str());
+    });
+
+    let plugin_req_state = match (shared_state.plugins.as_ref(), plugin_context) {
+        (Some(plugins), Some(plugin_context)) => Some(PluginRequestState {
+            plugins: plugins.clone(),
+            router_http_request: RouterHttpRequest {
+                uri: request.uri,
+                method: request.method,
+                version: http::Version::HTTP_11,
+                headers: request.headers,
+                path: request.uri.path().as_str(),
+                query_string: "",
+                match_info: &inner.graphql_path,
+            },
+            context: plugin_context.clone(),
+            request_context: request_context.clone(),
+        }),
+        _ => None,
+    };
+
+    let Some(supergraph) = inner.schema_state.select_supergraph_for(None).await? else {
+        return Err(InternalPipelineError::NoSupergraphAvailable {
+            response_headers: vec![(RETRY_AFTER, HeaderValue::from_static("10"))],
+        }
+        .into());
+    };
+    let supergraph = selected.insert(supergraph);
+
+    let operation_span = GraphQLOperationSpan::new();
+    operation_span.record_supergraph_name(&supergraph.snapshot.name);
+    operation_span.record_hive_target(supergraph.snapshot.options.hive_target.as_deref());
+
+    let span = operation_span.clone();
+    async move {
+        let prepared = match OperationPreparation::prepare_with_params(
+            request,
+            request_context,
+            shared_state,
+            supergraph,
+            &plugin_req_state,
+            params,
+            client_name,
+            client_version,
+        )
+        .await?
+        {
+            OperationPreparationResult::Operation(prepared) => prepared,
+            OperationPreparationResult::EarlyResponse(response) => return Ok(response),
+        };
+        summary::record(|s| s.set_persisted_document_id(prepared.resolved_document_id.as_deref()));
+
+        let usage_request_details = supergraph
+            .runtime
+            .hive_usage_agent
+            .is_some()
+            .then(|| usage_reporting::request_details_from_view(request));
+
+        let outcome = execute_operation(
+            OperationRequest {
+                method: request.method,
+                uri: request.uri,
+                path_params: Default::default(),
+                headers: request.headers.clone(),
+                graphql_params: prepared.graphql_params,
+                resolved_document_id: prepared.resolved_document_id.as_deref(),
+                client_name,
+                client_version,
+                supergraph,
+                plugin_req_state,
+                request_context,
+                response_mode,
+                response_header_sink,
+                operation_span,
+                started_at,
+                usage_request_details,
+                transport: Transport::InProcess,
+            },
+            shared_state,
+            &inner.schema_state,
+        )
+        .await?;
+
+        match outcome {
+            OperationOutcome::EarlyResponse(response) => Ok(response),
+            OperationOutcome::Executed {
+                response,
+                long_lived_client_guard,
+            } => response.into_response(
+                response_mode,
+                &shared_state.telemetry_context.metrics,
+                long_lived_client_guard,
+            ),
+        }
+    }
+    .instrument(span)
+    .await
+}
+
+/// Renders a pipeline error as a response, applies the response header rules, and takes the
+/// response apart.
+fn finish_response(
+    result: Result<web::HttpResponse, PipelineError>,
+    shared_state: &RouterSharedState,
+    plugin_context: Option<&PluginContext>,
+    request_context: &SharedRequestContext,
+    selected: Option<&SelectedSupergraph>,
+    response_mode: &ResponseMode,
+    response_header_sink: &ResponseHeaderSink,
+) -> Result<GraphqlResponseParts, ExecuteError> {
+    let mut response = match result {
+        Ok(response) => response,
+        Err(err) => pipeline_error_response(
+            err,
+            plugin_context,
+            Some(request_context),
+            selected.map(|selected| selected.snapshot.name.clone()),
+            shared_state,
+            response_mode,
+        ),
+    };
+
+    if let Err(err) = response_header_sink
+        .take()
+        .modify_client_response_headers(response.headers_mut())
+    {
+        error!(target: targets::HEADER_MANIPULATION, error = %err, "failed to apply response header rules to the in-process response");
+    }
+
+    response_parts(response)
+}
+
+/// Takes an ntex response apart into its status, headers and body, without copying.
+fn response_parts(mut response: web::HttpResponse) -> Result<GraphqlResponseParts, ExecuteError> {
+    let headers = std::mem::take(response.headers_mut());
+    let body = match response.take_body() {
+        ResponseBody::Body(Body::Bytes(bytes)) | ResponseBody::Other(Body::Bytes(bytes)) => bytes,
+        ResponseBody::Body(Body::None | Body::Empty)
+        | ResponseBody::Other(Body::None | Body::Empty) => Bytes::new(),
+        _ => return Err(ExecuteError::StreamedBody),
+    };
+
+    Ok(GraphqlResponseParts {
+        status: response.status(),
+        headers,
+        body: Some(body),
+    })
+}
+
+impl From<GraphqlResponseParts> for ExecutionResponse {
+    fn from(parts: GraphqlResponseParts) -> Self {
+        Self {
+            status: parts.status,
+            headers: parts.headers,
+            body: parts.body.unwrap_or_default(),
+        }
+    }
+}
+
+/// Fails to compile when `Router::execute` stops being `Send`, which an application's
+/// multi-threaded runtime (an Axum handler, `tokio::spawn`) requires.
+const _: () = {
+    fn assert_send<T: Send>(_: T) {}
+
+    #[allow(dead_code)]
+    fn execute_is_send(router: &Router, request: ExecutionRequest) {
+        assert_send(router.execute(request));
+    }
+};
