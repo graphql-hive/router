@@ -14,13 +14,9 @@ pub struct GraphQLResponseMetricStatus(pub GraphQLResponseStatus);
 #[inline]
 pub fn write_graphql_operation_metric_identity(
     req: &HttpRequest,
-    operation_name: Option<String>,
-    operation_type: Option<&'static str>,
+    identity: GraphQLOperationMetricIdentity,
 ) {
-    req.extensions_mut().insert(GraphQLOperationMetricIdentity {
-        operation_name,
-        operation_type,
-    });
+    req.extensions_mut().insert(identity);
 }
 
 #[inline]

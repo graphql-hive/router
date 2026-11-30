@@ -71,7 +71,9 @@ use crate::{
         operation::{execute_operation, OperationOutcome, OperationRequest, Transport},
         progressive_override::RequestOverrideContext,
         query_plan::{plan_operation_with_cache, QueryPlanResult},
-        request_extensions::write_graphql_response_metric_status,
+        request_extensions::{
+            write_graphql_response_metric_status, GraphQLOperationMetricIdentity,
+        },
     },
     schema_state::{SchemaState, SelectedSupergraph},
     shared_state::{
@@ -117,6 +119,7 @@ pub mod validation;
 pub mod websocket_server;
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub async fn graphql_request_handler(
     req: &mut HttpRequest,
     mut body_stream: web::types::Payload,
@@ -125,6 +128,7 @@ pub async fn graphql_request_handler(
     http_server_request_span: &HttpServerRequestSpan,
     response_mode: &mut ResponseMode,
     response_header_sink: ResponseHeaderSink,
+    metric_identity: &mut Option<GraphQLOperationMetricIdentity>,
 ) -> Result<web::HttpResponse, PipelineError> {
     // If an early CORS response is needed, return it immediately.
     if let Some(early_response) = shared_state
@@ -309,7 +313,7 @@ pub async fn graphql_request_handler(
                 operation_span,
                 started_at,
                 usage_request_details,
-                transport: Transport::Http(req),
+                transport: Transport::Http { metric_identity },
             },
             shared_state,
             schema_state,

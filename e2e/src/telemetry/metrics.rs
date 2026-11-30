@@ -1839,3 +1839,74 @@ async fn test_otlp_request_dedupe_joined_total_absent_when_dedupe_disabled() {
         names::REQUEST_DEDUPE_JOINED_TOTAL
     );
 }
+
+/// Ensures a request that hits the router's `request_timeout` keeps its operation labels.
+///
+/// The operation's identity is learned while the pipeline runs, and the timeout drops the
+/// pipeline, so the HTTP server metrics must still name the operation and its type.
+#[ntex::test]
+async fn test_otlp_http_server_metrics_keep_operation_labels_on_router_timeout() {
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.http_metrics_endpoint();
+
+    let subgraphs = TestSubgraphs::builder()
+        .with_delay(Duration::from_secs(5))
+        .build()
+        .start()
+        .await;
+
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {}
+
+          traffic_shaping:
+            router:
+              request_timeout: 500ms
+
+          telemetry:
+            metrics:
+              exporters:
+                - kind: otlp
+                  endpoint: {}
+                  protocol: http
+                  interval: 30ms
+                  max_export_timeout: 2s
+      "#,
+            supergraph_path.to_str().unwrap(),
+            otlp_endpoint
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+
+    let res = router
+        .send_graphql_request("query UsersQuery { users { id } }", None, None)
+        .await;
+    assert_eq!(res.status(), ntex::http::StatusCode::GATEWAY_TIMEOUT);
+
+    wait_for_metrics_export().await;
+
+    let metrics = otlp_collector.metrics_view().await;
+    let attrs = [
+        (labels::HTTP_REQUEST_METHOD, "POST"),
+        (labels::HTTP_ROUTE, "/graphql"),
+        (labels::HTTP_RESPONSE_STATUS_CODE, "504"),
+        (labels::GRAPHQL_OPERATION_NAME, "UsersQuery"),
+        (labels::GRAPHQL_OPERATION_TYPE, "query"),
+        (
+            labels::GRAPHQL_RESPONSE_STATUS,
+            values::GraphQLResponseStatus::Error.as_str(),
+        ),
+    ];
+
+    assert_histogram_count(&metrics, names::HTTP_SERVER_REQUEST_DURATION, &attrs, 1);
+}
