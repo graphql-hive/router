@@ -111,7 +111,7 @@ def row(dirpath):
     print(json.dumps(r))
 
 
-METRICS = ["rps", "cpu_us_per_req", "instr_per_req", "cycles_per_req", "ipc", "syscalls_per_req",
+METRICS = ["rps", "lat_load", "cpu_us_per_req", "instr_per_req", "cycles_per_req", "ipc", "syscalls_per_req",
            "ctx_per_req", "migrations", "cache_miss_per_req", "p50_ms", "p99_ms", "p999_ms", "rss_peak_mb"]
 
 
@@ -119,6 +119,10 @@ def table(path):
     groups = defaultdict(list)
     for line in Path(path).read_text().splitlines():
         r = json.loads(line)
+        # share of max rps the latency pass really achieved; well below LATENCY_FRACTION means
+        # the router fell behind, and its latency is queueing, not service time
+        if r.get("lat_rps") and r.get("rps"):
+            r["lat_load"] = r["lat_rps"] / r["rps"]
         groups[(r["workload"], int(r["workers"]), r["variant"])].append(r)
     print("median over reps; ± is (max-min)/2/median, in %\n")
     print("| workload | workers | variant | n | " + " | ".join(METRICS) + " | conns/worker |")
