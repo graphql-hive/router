@@ -40,6 +40,7 @@ Needs: Rust toolchain, `wrk`, `oha` (`cargo install oha`), `jq`, `python3`, `per
 ```bash
 # perf counters + syscall tracepoint without root
 sudo sysctl kernel.perf_event_paranoid=-1
+sudo sysctl kernel.kptr_restrict=0          # kernel symbol names in profiles
 sudo chmod -R a+rx /sys/kernel/tracing /sys/kernel/debug 2>/dev/null || true
 
 bench/tpc/tpc.sh build          # PROFILE=release for final numbers

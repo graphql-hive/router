@@ -374,6 +374,8 @@ cmd_run() {
 cmd_profile() {
   [ -f "$DATA/replay.json" ] || die "no replay map, run: $0 record"
   is_linux || die "profile needs Linux perf"
+  [ "$(cat /proc/sys/kernel/kptr_restrict)" = 0 ] \
+    || die "kernel symbols are hidden, run: sudo sysctl kernel.kptr_restrict=0"
   ensure_cert
   cmd_env
   for n in $WORKERS; do
@@ -398,7 +400,10 @@ cmd_profile() {
         stop_pid "$ROUTER_PID"; ROUTER_PID=""
         stop_pid "$REPLAY_PID"; REPLAY_PID=""
         perf report -i "$dir/perf.data" --no-children --sort dso,sym --stdio --percent-limit 0.2 2> /dev/null > "$dir/self.txt"
-        perf script -i "$dir/perf.data" 2> /dev/null | python3 "$HERE/summarize.py" categories > "$dir/categories.txt"
+        perf script -i "$dir/perf.data" 2> /dev/null > "$dir/script.txt"
+        head -400 "$dir/script.txt" > "$dir/script-sample.txt" # raw format, to debug the categorizer
+        python3 "$HERE/summarize.py" categories < "$dir/script.txt" > "$dir/categories.txt"
+        rm -f "$dir/script.txt"
         rm -f "$dir/perf.data" # hundreds of MB; the text reports are what gets committed
         cat "$dir/categories.txt"
       done
