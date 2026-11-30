@@ -10,9 +10,11 @@ Everything here is an experiment. The router changes are env knobs that do nothi
 
 - `../replay-subgraph`: serves recorded subgraph responses from memory, so the router is
   the bottleneck, not the subgraphs.
-- `workloads/`: `small` (one fetch), `large` (one fetch, ~3.4 MB response). `federation` and
-  `h2` use `bench/operation.graphql`, the existing realistic federation query; `h2` sends it
-  over HTTP/2 (h2c, few connections, many streams).
+- `workloads/`: `small` (one fetch), `large` (one fetch, ~3.4 MB response). `federation`,
+  `h1tls` and `h2` use `bench/operation.graphql`, the existing realistic federation query.
+  ntex has no plaintext HTTP/2 (it only picks h2 through TLS ALPN), so `h2` runs over TLS
+  (few connections, many streams) and `h1tls` is the same query over HTTP/1.1 + TLS. Compare
+  h2 with h1tls, not with federation, or the TLS cost reads as an h2 cost.
 - `tpc.sh`: build / record / run / profile / env.
 - `summarize.py`: per-run rows, the summary table, and the CPU-by-area split of profiles.
 

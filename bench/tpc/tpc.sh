@@ -29,7 +29,7 @@ LOADGEN_CPUS="${LOADGEN_CPUS:-}"          # e.g. 14-19
 # matrix
 VARIANTS="${VARIANTS:-A0 A1}"             # see variant_env
 WORKERS="${WORKERS:-1 4}"
-WORKLOADS="${WORKLOADS:-small federation large h2}"
+WORKLOADS="${WORKLOADS:-small federation large h1tls h2}" # h1tls/h2: federation query over TLS
 REPS="${REPS:-5}"
 DURATION="${DURATION:-20}"                # seconds measured, after WARMUP
 WARMUP="${WARMUP:-5}"
@@ -40,6 +40,19 @@ LATENCY_FRACTION="${LATENCY_FRACTION:-0.7}" # fixed-rate latency pass at this sh
 
 die() { echo "error: $*" >&2; exit 1; }
 is_linux() { [ "$(uname -s)" = Linux ]; }
+
+# ntex only speaks HTTP/2 when TLS negotiates it (ALPN), there is no plaintext h2c.
+# h1tls is the same query over HTTP/1.1 + TLS, so h2 can be compared without the TLS cost.
+SCHEME=http
+set_scheme() { case "$1" in h2|h1tls) SCHEME=https ;; *) SCHEME=http ;; esac; }
+router_url() { echo "$SCHEME://127.0.0.1:$ROUTER_PORT$1"; }
+expected_file() { case "$1" in h1tls|h2) echo "$DATA/expected-federation.json" ;; *) echo "$DATA/expected-$1.json" ;; esac; }
+
+ensure_cert() {
+  [ -f "$DATA/cert.pem" ] && return 0
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=localhost \
+    -addext subjectAltName=IP:127.0.0.1 -keyout "$DATA/key.pem" -out "$DATA/cert.pem" 2> /dev/null
+}
 
 # first N entries of a cpu list like "2,3,4" or "2-9"
 first_cpus() {
@@ -62,7 +75,7 @@ pinned() { # pinned <cpus> cmd...
 
 wait_http() { # wait_http <url>
   for _ in $(seq 1 200); do
-    curl -fsS -o /dev/null "$1" 2>/dev/null && return 0
+    curl -kfsS -o /dev/null "$1" 2>/dev/null && return 0
     sleep 0.1
   done
   die "$1 did not come up"
@@ -116,6 +129,14 @@ http:
 traffic_shaping:
   http_client_mode: $3
 EOF
+  if [ "$SCHEME" = https ]; then
+    cat >> "$1/router.config.yaml" <<EOF
+  router:
+    tls:
+      cert_file: $DATA/cert.pem
+      key_file: $DATA/key.pem
+EOF
+  fi
 }
 
 start_router() { # start_router <dir> <cpus> [ENV=V ...]
@@ -125,7 +146,7 @@ start_router() { # start_router <dir> <cpus> [ENV=V ...]
   ( cd "$dir" && exec env ROUTER_CONFIG_FILE_PATH="$dir/router.config.yaml" HIVE_BENCH_SERVER_METRICS=1 "$@" \
       ${pin[@]+"${pin[@]}"} "$BIN/hive_router" ) > "$dir/router.log" 2>&1 &
   ROUTER_PID=$!
-  wait_http "http://127.0.0.1:$ROUTER_PORT/readiness"
+  wait_http "$(router_url /readiness)"
 }
 
 start_replay() {
@@ -136,7 +157,7 @@ start_replay() {
 
 operation_file() {
   case "$1" in
-    federation|h2) echo "$ROOT/bench/operation.graphql" ;;
+    federation|h1tls|h2) echo "$ROOT/bench/operation.graphql" ;;
     *) echo "$HERE/workloads/$1.graphql" ;;
   esac
 }
@@ -162,7 +183,7 @@ cmd_record() {
   write_router_config "$dir" 1 shared
   start_router "$dir" ""
   for w in small federation large; do
-    request_body "$w" | curl -fsS -H 'content-type: application/json' --data-binary @- "http://127.0.0.1:$ROUTER_PORT/graphql" > /dev/null
+    request_body "$w" | curl -fsS -H 'content-type: application/json' --data-binary @- "$(router_url /graphql)" > /dev/null
   done
   stop_pid "$ROUTER_PID"; ROUTER_PID=""
   stop_pid "$REPLAY_PID"; REPLAY_PID=""
@@ -187,7 +208,7 @@ PY
   start_replay "$dir"
   start_router "$dir" ""
   for w in small federation large; do
-    request_body "$w" | curl -fsS -H 'content-type: application/json' --data-binary @- "http://127.0.0.1:$ROUTER_PORT/graphql" > "$DATA/expected-$w.json"
+    request_body "$w" | curl -fsS -H 'content-type: application/json' --data-binary @- "$(router_url /graphql)" > "$DATA/expected-$w.json"
     if grep -q '"errors"' "$DATA/expected-$w.json"; then die "$w: router returned errors, see $DATA/expected-$w.json"; fi
     echo "$w: $(wc -c < "$DATA/expected-$w.json") bytes"
   done
@@ -243,9 +264,9 @@ oha_run() { # oha_run <workload> <rate|0> <duration>
   if [ "$w" = h2 ]; then args+=(--http2 -c "$H2_CONNECTIONS" -p "$H2_STREAMS"); else args+=(-c "$CONNECTIONS"); fi
   if [ "$rate" != 0 ]; then args+=(-q "$rate" --latency-correction); fi
   # subshell: pinned execs
-  ( pinned "$LOADGEN_CPUS" oha --no-tui --output-format json -z "${d}s" "${args[@]}" \
+  ( pinned "$LOADGEN_CPUS" oha --no-tui --insecure --output-format json -z "${d}s" "${args[@]}" \
     -m POST -H 'content-type: application/json' -d "$(request_body "$w")" \
-    "http://127.0.0.1:$ROUTER_PORT/graphql" )
+    "$(router_url /graphql)" )
 }
 
 # saturation pass: wrk (h1, validated by wrk.lua) or oha (h2), perf stat on the router meanwhile.
@@ -255,9 +276,9 @@ saturate() { # saturate <dir> <workload>
   if [ "$w" = h2 ]; then
     oha_run h2 0 "$total" > "$dir/sat.oha.json" &
   else
-    BENCH_OPERATION_FILE="$(operation_file "$w")" BENCH_EXPECTED_RESPONSE_FILE="$DATA/expected-$w.json" \
+    BENCH_OPERATION_FILE="$(operation_file "$w")" BENCH_EXPECTED_RESPONSE_FILE="$(expected_file "$w")" \
       pinned "$LOADGEN_CPUS" wrk -t"$(nproc_loadgen)" -c"$CONNECTIONS" -d"${total}s" --latency \
-      -s "$ROOT/bench/wrk.lua" "http://127.0.0.1:$ROUTER_PORT/graphql" > "$dir/sat.wrk.txt" 2>&1 &
+      -s "$ROOT/bench/wrk.lua" "$(router_url /graphql)" > "$dir/sat.wrk.txt" 2>&1 &
   fi
   local lg=$!
   sleep "$WARMUP"
@@ -277,9 +298,16 @@ saturate() { # saturate <dir> <workload>
     echo "$c0 $(ps -o time= -p "$ROUTER_PID")" > "$dir/ps_cpu.txt"
   fi
   wait "$lg"
+  if [ "$w" = h2 ]; then oha_ok "$dir/sat.oha.json"; fi
   if [ "$w" != h2 ] && grep -qE 'VALIDATION_(STATUS_FAILURES|GRAPHQL_ERRORS|RESPONSE_STRUCTURE_FAILURES)=[1-9]' "$dir/sat.wrk.txt"; then
     die "validation failures in $dir/sat.wrk.txt"
   fi
+}
+
+# oha counts failed requests as completed, a broken setup looks fast instead of failing
+oha_ok() { # oha_ok <json>
+  local rate; rate="$(jq '.summary.successRate' "$1")"
+  awk -v r="$rate" 'BEGIN { exit !(r >= 0.999) }' || die "$1: success rate $rate, see its errorDistribution"
 }
 
 sat_rps() { # sat_rps <dir> <workload>
@@ -297,6 +325,7 @@ one_run() { # one_run <variant> <workers> <workload> <rep>
   local dir="$OUT/runs/$v-w$n-$w-r$rep"
   mkdir -p "$dir"
   variant_env "$v"
+  set_scheme "$w"
   write_router_config "$dir" "$n" "$CLIENT_MODE"
   local cpus=""; [ -n "$ROUTER_CPUS" ] && cpus="$(first_cpus "$ROUTER_CPUS" "$n")"
   start_replay "$dir"
@@ -307,7 +336,7 @@ one_run() { # one_run <variant> <workers> <workload> <rep>
   saturate "$dir" "$w"
   local rps; rps="$(sat_rps "$dir" "$w")"
   local rate; rate="$(awk -v r="$rps" -v f="$LATENCY_FRACTION" 'BEGIN { printf "%d", r * f }')"
-  if command -v oha > /dev/null; then oha_run "$w" "$rate" "$DURATION" > "$dir/latency.oha.json"; fi
+  if command -v oha > /dev/null; then oha_run "$w" "$rate" "$DURATION" > "$dir/latency.oha.json"; oha_ok "$dir/latency.oha.json"; fi
   grep -E 'Vm(HWM|RSS)' "/proc/$ROUTER_PID/status" > "$dir/mem.txt" 2>/dev/null || ps -o rss= -p "$ROUTER_PID" > "$dir/mem.txt"
 
   stop_pid "$ROUTER_PID"; ROUTER_PID=""
@@ -319,6 +348,7 @@ one_run() { # one_run <variant> <workers> <workload> <rep>
 
 cmd_run() {
   [ -f "$DATA/replay.json" ] || die "no replay map, run: $0 record"
+  ensure_cert
   if ! command -v oha > /dev/null; then
     is_linux && die "oha missing (cargo install oha)"
     echo "warning: oha missing, skipping h2 and the fixed-rate latency pass" >&2
@@ -342,6 +372,7 @@ cmd_run() {
 cmd_profile() {
   [ -f "$DATA/replay.json" ] || die "no replay map, run: $0 record"
   is_linux || die "profile needs Linux perf"
+  ensure_cert
   cmd_env
   for n in $WORKERS; do
     for w in $WORKLOADS; do
@@ -349,6 +380,7 @@ cmd_profile() {
         local dir="$OUT/profiles/$v-w$n-$w"
         mkdir -p "$dir"
         variant_env "$v"
+        set_scheme "$w"
         write_router_config "$dir" "$n" "$CLIENT_MODE"
         local cpus=""; [ -n "$ROUTER_CPUS" ] && cpus="$(first_cpus "$ROUTER_CPUS" "$n")"
         start_replay "$dir"
