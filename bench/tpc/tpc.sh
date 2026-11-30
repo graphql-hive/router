@@ -392,7 +392,7 @@ cmd_profile() {
         oha_run "$w" 0 $((WARMUP + DURATION + 2)) > /dev/null &
         local lg=$!
         sleep "$WARMUP"
-        perf record -F 999 -g --call-graph dwarf,16384 -o "$dir/perf.data" -p "$ROUTER_PID" -- sleep "$DURATION" 2> /dev/null
+        perf record -e cpu-clock -F 999 -g --call-graph dwarf,16384 -o "$dir/perf.data" -p "$ROUTER_PID" -- sleep "$DURATION" 2> /dev/null
         perf trace -s -p "$ROUTER_PID" -o "$dir/syscalls.txt" -- sleep 3 2> /dev/null || echo "perf trace unavailable" > "$dir/syscalls.txt"
         wait "$lg"
         stop_pid "$ROUTER_PID"; ROUTER_PID=""
