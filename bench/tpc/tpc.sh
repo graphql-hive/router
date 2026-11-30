@@ -76,6 +76,8 @@ stop_pid() {
 
 cleanup() { stop_pid "${ROUTER_PID:-}"; stop_pid "${REPLAY_PID:-}"; stop_pid "${REAL_PID:-}"; }
 trap cleanup EXIT
+# set -e exits silently otherwise
+trap 'echo "error: tpc.sh line $LINENO: $BASH_COMMAND" >&2' ERR
 
 # variant -> router config bits + env. Keep each experiment one line here.
 variant_env() {
@@ -188,7 +190,8 @@ PY
 
 cmd_env() {
   mkdir -p "$OUT"
-  {
+  # best effort: missing files (no cpufreq in VMs, no numactl, ...) must not stop the run
+  ( set +e +o pipefail
     echo "date: $(date -u +%FT%TZ)"
     echo "git: $(git -C "$ROOT" rev-parse HEAD) $(git -C "$ROOT" status --porcelain | wc -l | tr -d ' ') dirty files"
     echo "profile: $PROFILE"; grep -A6 "^\[profile.$PROFILE\]" "$ROOT/Cargo.toml" || true
@@ -211,7 +214,7 @@ cmd_env() {
       echo "--- container"; [ -f /.dockerenv ] && echo docker || echo "no /.dockerenv"
     fi
     echo "--- tools"; for t in wrk oha perf; do ($t --version || $t version) 2>&1 | head -1 || true; done
-  } > "$OUT/env.txt" 2>&1
+  ) > "$OUT/env.txt" 2>&1
   echo "wrote $OUT/env.txt"
 }
 
