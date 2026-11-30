@@ -28,7 +28,7 @@ use crate::{
         long_lived_client_limit::{try_reserve_long_lived_client, LongLivedClientGuard},
         normalize::normalize_request_with_cache,
         parser::{parse_operation_with_cache, ParseResult},
-        request_extensions::write_graphql_operation_metric_identity,
+        request_extensions::GraphQLOperationMetricIdentity,
         usage_reporting,
         validation::validate_operation_with_cache,
     },
@@ -70,11 +70,16 @@ pub(crate) struct OperationRequest<'exec> {
 }
 
 /// Where the operation came from, for the bits that only make sense on one transport.
-#[derive(Clone, Copy)]
 pub(crate) enum Transport<'a> {
     /// The operation's identity goes into the request's metrics, and a subscription takes
     /// a long-lived client slot for as long as its stream is open.
-    Http(&'a web::HttpRequest),
+    ///
+    /// The identity is written to `metric_identity` rather than to the `HttpRequest` (an `Rc`),
+    /// so the pipeline's future stays `Send`. The caller moves it into the request once the
+    /// pipeline is done, whether the operation succeeded or not.
+    Http {
+        metric_identity: &'a mut Option<GraphQLOperationMetricIdentity>,
+    },
     /// The websocket server limits connections, not operations, and has no per-operation
     /// HTTP request to attach metrics to.
     WebSocket,
@@ -82,9 +87,16 @@ pub(crate) enum Transport<'a> {
 
 impl Transport<'_> {
     #[inline]
-    fn record_operation_identity(self, name: Option<&str>, operation_type: Option<&'static str>) {
-        if let Transport::Http(req) = self {
-            write_graphql_operation_metric_identity(req, name.map(str::to_owned), operation_type);
+    fn record_operation_identity(
+        &mut self,
+        name: Option<&str>,
+        operation_type: Option<&'static str>,
+    ) {
+        if let Transport::Http { metric_identity } = self {
+            **metric_identity = Some(GraphQLOperationMetricIdentity {
+                operation_name: name.map(str::to_owned),
+                operation_type,
+            });
         }
     }
 }
@@ -121,21 +133,20 @@ pub(crate) async fn execute_operation<'exec>(
         operation_span,
         started_at,
         usage_request_details,
-        transport,
+        mut transport,
     } = request;
 
     // set as early as possible, so metrics are attributed even when the operation fails
     transport.record_operation_identity(graphql_params.operation_name.as_deref(), None);
 
-    let parser_result =
-        parse_operation_with_cache(shared_state, &graphql_params, &plugin_req_state).await?;
-
-    let mut parser_payload = match parser_result {
-        ParseResult::Payload(payload) => payload,
-        ParseResult::EarlyResponse(response) => {
-            return Ok(OperationOutcome::EarlyResponse(response));
-        }
-    };
+    // matched in place, so the early response (not `Send`) isn't held across the next await
+    let mut parser_payload =
+        match parse_operation_with_cache(shared_state, &graphql_params, &plugin_req_state).await? {
+            ParseResult::Payload(payload) => payload,
+            ParseResult::EarlyResponse(response) => {
+                return Ok(OperationOutcome::EarlyResponse(response));
+            }
+        };
 
     summary::record(|s| {
         s.set_operation_name(parser_payload.operation_name.as_deref());
@@ -195,16 +206,15 @@ pub(crate) async fn execute_operation<'exec>(
         };
 
         if performed_mutations.body {
-            let parser_result =
-                parse_operation_with_cache(shared_state, &graphql_params, &plugin_req_state)
-                    .await?;
-
-            parser_payload = match parser_result {
-                ParseResult::Payload(payload) => payload,
-                ParseResult::EarlyResponse(response) => {
-                    return Ok(OperationOutcome::EarlyResponse(response));
-                }
-            };
+            parser_payload =
+                match parse_operation_with_cache(shared_state, &graphql_params, &plugin_req_state)
+                    .await?
+                {
+                    ParseResult::Payload(payload) => payload,
+                    ParseResult::EarlyResponse(response) => {
+                        return Ok(OperationOutcome::EarlyResponse(response));
+                    }
+                };
 
             request_context.update(|ctx| {
                 ctx.operation.update(
@@ -272,7 +282,8 @@ pub(crate) async fn execute_operation<'exec>(
     // operation, and regular queries must not count toward the limit.
     // TODO: SharedRouterResponse::Stream should be used for long-lived connection count
     // once we add support for things like @stream and @defer
-    let long_lived_client_guard = if is_subscription && matches!(transport, Transport::Http(_)) {
+    let long_lived_client_guard = if is_subscription && matches!(transport, Transport::Http { .. })
+    {
         match try_reserve_long_lived_client(shared_state) {
             Ok(guard) => guard,
             Err(error) => {
@@ -419,3 +430,20 @@ pub(crate) async fn execute_operation<'exec>(
         long_lived_client_guard,
     })
 }
+
+/// Fails to compile when `execute_operation`'s future stops being `Send`, so the pipeline
+/// can run on a multi-threaded runtime and not only on ntex's per-thread one. When this
+/// breaks, look for a non-`Send` value (an `Rc`, an ntex request or response) held across
+/// an await in the pipeline.
+const _: () = {
+    fn assert_send<T: Send>(_: T) {}
+
+    #[allow(dead_code)]
+    fn execute_operation_is_send<'exec>(
+        request: OperationRequest<'exec>,
+        shared_state: &'exec Arc<RouterSharedState>,
+        schema_state: &'exec Arc<SchemaState>,
+    ) {
+        assert_send(execute_operation(request, shared_state, schema_state));
+    }
+};

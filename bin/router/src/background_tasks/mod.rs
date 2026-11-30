@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use ntex::rt::{spawn_sendable, SendableJoinHandle};
 use std::future::Future;
+use tokio::task::JoinHandle;
 pub use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
@@ -14,8 +14,8 @@ pub trait BackgroundTask: Send + Sync {
 
 pub struct BackgroundTasksManager {
     cancellation_token: CancellationToken,
-    handles: Vec<SendableJoinHandle<()>>,
-    graceful_handles: Vec<SendableJoinHandle<()>>,
+    handles: Vec<JoinHandle<()>>,
+    graceful_handles: Vec<JoinHandle<()>>,
 }
 
 impl Default for BackgroundTasksManager {
@@ -44,7 +44,7 @@ impl BackgroundTasksManager {
         );
 
         let child_token = self.cancellation_token.clone();
-        let handle = spawn_sendable(async move {
+        let handle = tokio::spawn(async move {
             task.run(child_token).await;
         });
         self.handles.push(handle);
@@ -62,7 +62,7 @@ impl BackgroundTasksManager {
         );
 
         let child_token = self.cancellation_token.clone();
-        self.graceful_handles.push(spawn_sendable(async move {
+        self.graceful_handles.push(tokio::spawn(async move {
             task.run(child_token).await;
         }));
     }
@@ -71,7 +71,7 @@ impl BackgroundTasksManager {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.handles.push(spawn_sendable(f));
+        self.handles.push(tokio::spawn(f));
     }
 
     pub fn shutdown(&mut self) {
@@ -85,7 +85,7 @@ impl BackgroundTasksManager {
             .drain(..)
             .chain(self.graceful_handles.drain(..))
         {
-            handle.cancel();
+            handle.abort();
         }
         info!(target: targets::CORE, "all background tasks have been shut down.");
     }
@@ -98,7 +98,7 @@ impl BackgroundTasksManager {
         );
         self.cancellation_token.cancel();
         for handle in self.handles.drain(..) {
-            handle.cancel();
+            handle.abort();
         }
         for handle in self.graceful_handles.drain(..) {
             let _ = handle.await;

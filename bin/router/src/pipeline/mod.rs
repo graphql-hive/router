@@ -71,7 +71,9 @@ use crate::{
         operation::{execute_operation, OperationOutcome, OperationRequest, Transport},
         progressive_override::RequestOverrideContext,
         query_plan::{plan_operation_with_cache, QueryPlanResult},
-        request_extensions::write_graphql_response_metric_status,
+        request_extensions::{
+            write_graphql_operation_metric_identity, write_graphql_response_metric_status,
+        },
     },
     schema_state::{SchemaState, SelectedSupergraph},
     shared_state::{
@@ -291,6 +293,7 @@ pub async fn graphql_request_handler(
             .is_some()
             .then(|| usage_reporting::request_details_from_ntex_request(req));
 
+        let mut metric_identity = None;
         let outcome = execute_operation(
             OperationRequest {
                 method: req.method(),
@@ -309,12 +312,19 @@ pub async fn graphql_request_handler(
                 operation_span,
                 started_at,
                 usage_request_details,
-                transport: Transport::Http(req),
+                transport: Transport::Http {
+                    metric_identity: &mut metric_identity,
+                },
             },
             shared_state,
             schema_state,
         )
-        .await?;
+        .await;
+        // written whether the operation succeeded or not, so the request's metrics name it
+        if let Some(identity) = metric_identity {
+            write_graphql_operation_metric_identity(req, identity);
+        }
+        let outcome = outcome?;
 
         let (shared_response, long_lived_client_guard) = match outcome {
             OperationOutcome::EarlyResponse(response) => return Ok(response),
