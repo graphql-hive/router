@@ -4,6 +4,7 @@
 mod allocator;
 pub mod anonymize;
 pub mod background_tasks;
+mod bench_knobs;
 mod cache_state;
 pub mod config;
 mod consts;
@@ -689,8 +690,8 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
     // of them and can end up with none, sitting idle while the others queue. hand them out
     // in turn instead.
     server = server
-        .affinity(ntex::server::Affinity::Disabled)
-        .load_balancing(ntex::server::LoadBalancing::RoundRobin)
+        .affinity(bench_knobs::affinity())
+        .load_balancing(bench_knobs::load_balancing())
         .graceful_shutdown_timeout(router_config.shutdown_timeout());
 
     let tls_config = shared_state_clone
@@ -707,9 +708,12 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
         server.bind(&addr, cfg)
     }
     .map_err(|err| RouterInitError::HttpServerBindError(addr.to_string(), err))?
-    .run()
-    .await
-    .map_err(RouterInitError::HttpServerStartError);
+    .run();
+    let server_handle = maybe_error.clone();
+    let maybe_error = maybe_error
+        .await
+        .map_err(RouterInitError::HttpServerStartError);
+    bench_knobs::dump_server_metrics(&server_handle);
 
     info!(target: targets::CORE, "router stopped, clearing background tasks");
     bg_tasks_manager.graceful_shutdown().await;
