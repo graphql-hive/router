@@ -121,4 +121,6 @@ mod websocket_pool;
 
 pub use insta;
 pub use mockito;
+#[cfg(test)]
+mod embedded_router;
 pub mod testkit;

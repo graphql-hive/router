@@ -84,6 +84,9 @@ pub(crate) enum Transport<'a> {
     /// The websocket server limits connections, not operations, and has no per-operation
     /// HTTP request to attach metrics to.
     WebSocket,
+    /// Executed in-process by an embedded router, on the caller's runtime. There's no HTTP
+    /// request to attach metrics to, and subscriptions aren't supported yet.
+    InProcess,
 }
 
 impl Transport<'_> {
@@ -268,8 +271,12 @@ pub(crate) async fn execute_operation<'exec>(
         Some(OperationKind::Subscription)
     );
 
+    // in-process subscriptions aren't supported yet: their streams spawn on the ntex runtime,
+    // which the caller's thread doesn't have
     if is_subscription
-        && (!shared_state.router_config.subscriptions.enabled || !response_mode.can_stream())
+        && (!shared_state.router_config.subscriptions.enabled
+            || !response_mode.can_stream()
+            || matches!(transport, Transport::InProcess))
     {
         // check early, even though we check again planned execution below
         return Err(ClientPipelineError::SubscriptionsNotSupported.into());

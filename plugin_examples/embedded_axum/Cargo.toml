@@ -1,0 +1,21 @@
+[package]
+name = "embedded-axum-example"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+authors = ["The Guild"]
+repository = "https://github.com/graphql-hive/router"
+homepage = "https://github.com/graphql-hive/router"
+publish = false
+
+[[bin]]
+name = "axum_with_embedded_hive_router"
+path = "src/main.rs"
+
+[dependencies]
+hive-router = { version = "*", path = "../../bin/router" }
+axum = "0.8.9"
+http = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tracing-subscriber = "0.3.22"

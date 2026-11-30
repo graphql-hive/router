@@ -7,6 +7,7 @@ pub mod background_tasks;
 mod cache_state;
 pub mod config;
 mod consts;
+pub mod embedded;
 pub mod error;
 pub mod executor;
 mod http_utils;
@@ -14,6 +15,7 @@ mod jwt;
 pub mod pipeline;
 pub mod plugins;
 pub mod query_planner;
+pub mod router_runtime;
 mod schema_state;
 mod shared_state;
 mod storage;
@@ -73,6 +75,9 @@ pub use crate::config::humantime_serde;
 use crate::config::{
     http_server::HttpWorkersConfig, load_config, subscriptions::CallbackConfig, HiveRouterConfig,
 };
+pub use crate::embedded::{
+    ExecuteError, ExecutionRequest, ExecutionResponse, Router, RouterBuildError, RouterBuilder,
+};
 pub use crate::executor::execution::plan::PlanExecutionOutput;
 pub use crate::executor::executors::http::SubgraphHttpResponse;
 use crate::executor::headers::response::ResponseHeaderSink;
@@ -81,6 +86,7 @@ pub use crate::pipeline::authorization::user_auth_context::{
     AuthorizationMetadataError, UserAuthContext,
 };
 pub use crate::plugins::registry::PluginRegistry;
+pub use crate::router_runtime::RouterRuntime;
 use crate::telemetry::external_wait::{ExternalWaitTracker, WithExternalWaitTracker};
 use crate::telemetry::logging::request_id::{self, REQUEST_IDENTIFIERS};
 use crate::telemetry::metrics::catalog::values::GraphQLResponseStatus;
@@ -565,19 +571,13 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
     let websocket_path = router_config.websocket_path().map(|p| p.to_string());
     let callback_conf = router_config.callback_conf().cloned();
     let workers = resolve_http_workers(router_config.workers());
-    let mut bg_tasks_manager = background_tasks::BackgroundTasksManager::new();
-    let (shared_state, schema_state) = configure_app_from_config(
-        router_config,
-        telemetry.context.clone(),
-        &mut bg_tasks_manager,
-        plugin_registry,
-    )
-    .await?;
+    let mut runtime = RouterRuntime::start(router_config, telemetry, plugin_registry).await?;
+    let shared_state = runtime.shared_state.clone();
 
     let shared_state_clone = shared_state.clone();
     let app_state = RouterAppState {
         shared: shared_state.clone(),
-        schema: schema_state,
+        schema: runtime.schema_state.clone(),
     };
 
     // when `listen` is set, the callback route lives on a dedicated server bound to that address
@@ -619,7 +619,9 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
                 .map_err(|err| RouterInitError::HttpCallbackServerBindError(cb_addr, err))?
                 .run();
 
-            bg_tasks_manager.register_task(CallbackServer::from(cb_server));
+            runtime
+                .bg_tasks_manager
+                .register_task(CallbackServer::from(cb_server));
 
             None
         }
@@ -712,10 +714,7 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
     .map_err(RouterInitError::HttpServerStartError);
 
     info!(target: targets::CORE, "router stopped, clearing background tasks");
-    bg_tasks_manager.graceful_shutdown().await;
-    telemetry.graceful_shutdown().await;
-
-    invoke_shutdown_hooks(&shared_state_clone).await;
+    runtime.shutdown().await;
 
     maybe_error
 }
