@@ -1,0 +1,9 @@
+query Large {
+  topProducts(first: 20000) {
+    upc
+    name
+    price
+    weight
+    notes
+  }
+}

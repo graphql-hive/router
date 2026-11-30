@@ -1,0 +1,7 @@
+query Small {
+  topProducts {
+    upc
+    name
+    price
+  }
+}
