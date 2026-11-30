@@ -1820,6 +1820,25 @@ fn name_hash(name: &str) -> u64 {
 fn interchangeable_types(
     state: &SupergraphState,
 ) -> (HashMap<&str, u32>, HashMap<&str, TypeProfile<'_>>) {
+    // Fragments on two object types only sit side by side under a field of an interface or a
+    // union both are in, so only those types are ever compared. Most types of a big schema
+    // aren't in one, and a schema with none has nothing to work out.
+    let in_abstract_types: HashSet<&str> = state
+        .definitions
+        .iter()
+        .filter(|(_, definition)| {
+            matches!(
+                definition,
+                SupergraphDefinition::Interface(_) | SupergraphDefinition::Union(_)
+            )
+        })
+        .filter_map(|(name, _)| state.all_possible_types(name))
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    if in_abstract_types.len() < 2 {
+        return Default::default();
+    }
     // a type named in a field set, like `@provides(fields: "... on Book { title }")`, gets
     // something the others don't
     let Some(named_in_field_sets) = types_named_in_field_sets(state) else {
@@ -1847,6 +1866,9 @@ fn interchangeable_types(
         let SupergraphDefinition::Object(object) = definition else {
             continue;
         };
+        if !in_abstract_types.contains(name.as_str()) {
+            continue;
+        }
         // an interface object in some subgraph turns into these types with its own moves, and
         // an interface with a key is called as the interface, with a type rewritten per type
         let behind_interface_object = object.join_implements.iter().any(|join| {
