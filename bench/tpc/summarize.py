@@ -143,12 +143,12 @@ def table(path):
 
 # first match wins, checked against the symbol and its dso
 CATEGORIES = [
-    ("alloc", r"\bmi_|mimalloc|\bmalloc|\bfree\b|realloc|__rust_alloc|__rust_dealloc|__rdl_|jemalloc|\bje_|_int_malloc|_int_free"),
+    ("alloc", r"(^|_)mi_|mimalloc|\bmalloc|\bfree\b|realloc|__rust_alloc|__rust_dealloc|__rdl_|jemalloc|\bje_|_int_malloc|_int_free"),
     ("json", r"sonic_rs|serde_json|simd_json|\bryu\b|itoa|serde::de|serde::ser"),
-    ("tls", r"rustls|ring::|aws_lc"),
+    ("tls", r"^rustls|ntex_tls|^ring::|aws_lc"),
     ("sync", r"futex|pthread_mutex|parking_lot|std::sync::|drop_slow|crossbeam|thread_local::"),
     ("outbound_http", r"\bhyper::|hyper_util|\bh2::|reqwest|HttpClient|connection_age"),
-    ("inbound_http", r"ntex_http|ntex::http|ntex_h2|httparse|ntex_io|ntex_codec|ntex::web|ntex_dispatcher|ntex_router"),
+    ("inbound_http", r"ntex_service|ntex_http|ntex::http|ntex_h2|httparse|ntex_io|ntex_codec|ntex::web|ntex_dispatcher|ntex_router"),
     ("reactor_sched", r"tokio::runtime|tokio::io|tokio::net|ntex_rt|ntex_net|\bmio::|polling::|ntex_server|ntex_util|ntex_neon|io_uring"),
     ("graphql_exec", r"hive_router|executor|query_planner|graphql|projection|pipeline"),
     ("std_other", r"core::|alloc::|std::|memcpy|memmove|memset|__memcpy|__memmove"),
@@ -157,17 +157,27 @@ COMPILED = [(n, re.compile(p)) for n, p in CATEGORIES]
 KERNEL_SYSCALL = re.compile(r"__x64_sys_(\w+)|__arm64_sys_(\w+)|__se_sys_(\w+)")
 
 
+def owner(sym):
+    """The path a frame belongs to, without generic arguments: generics name other crates
+    (`as_ref<alloc::rc::Rc<ntex::web::..>>`) and would put the frame in the wrong bucket."""
+    sym = re.sub(r"\+0x[0-9a-f]+$", "", sym)
+    if sym.startswith("<"):  # `<Type as Trait>::method` or `<Type>::method`: the type owns it
+        return re.split(r" as |<|>", sym[1:], maxsplit=1)[0]
+    return sym.split("<", 1)[0]
+
+
 def categorize(sym, dso):
     if "kernel" in dso or dso.startswith("[") and dso != "[unknown]":
         return "kernel"
+    path = owner(sym)
     for name, rx in COMPILED:
-        if rx.search(sym):
+        if rx.search(path):
             return name
     return "other"
 
 
 def categories(stream):
-    self_c, incl_c, sys_c = Counter(), Counter(), Counter()
+    self_c, incl_c, sys_c, kfn_c = Counter(), Counter(), Counter(), Counter()
     total = 0
     frames = []
 
@@ -176,13 +186,17 @@ def categories(stream):
         if not frames:
             return
         total += 1
-        leaf_cat = categorize(*frames[0])
-        if leaf_cat == "kernel":
+        cats = [categorize(s, d) for s, d in frames]
+        # inlined helpers (`push`, `as_ref`, `poll_read`) match nothing, so a sample belongs to
+        # the nearest frame from the leaf up that does
+        mine = next((c for c in cats if c != "other"), "other")
+        if mine == "kernel":
             # attribute kernel time to the syscall it runs under, if any
             sc = next((m for s, _ in frames if (m := KERNEL_SYSCALL.search(s))), None)
             sys_c[next(g for g in sc.groups() if g) if sc else "irq/other"] += 1
-        self_c[leaf_cat] += 1
-        incl_c.update({categorize(s, d) for s, d in frames})
+            kfn_c[owner(frames[0][0])] += 1
+        self_c[mine] += 1
+        incl_c.update(set(cats))
         frames.clear()
 
     for line in stream:
@@ -199,12 +213,15 @@ def categories(stream):
     if not total:
         print("no samples")
         return
-    print(f"{total} samples\n\ncategory          self%   inclusive%")
+    print(f"{total} samples\n\ncategory          nearest%   inclusive%")
     for name in [n for n, _ in CATEGORIES] + ["kernel", "other"]:
         print(f"{name:16} {self_c[name] * 100 / total:6.1f}   {incl_c[name] * 100 / total:6.1f}")
     print("\nkernel self time by syscall (% of all samples)")
     for name, c in sys_c.most_common(15):
         print(f"  {name:24} {c * 100 / total:5.1f}")
+    print("\nkernel self time by function (% of all samples)")
+    for name, c in kfn_c.most_common(20):
+        print(f"  {name:40} {c * 100 / total:5.1f}")
 
 
 if __name__ == "__main__":
