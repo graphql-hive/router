@@ -21,6 +21,7 @@ mod embedded_router_e2e_tests {
                     OnGraphQLParamsStartHookPayload, OnGraphQLParamsStartHookResult,
                 },
                 on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+                on_supergraph_load::{Supergraph, SupergraphOptions},
             },
             plugin_trait::{RouterPlugin, StartHookPayload},
             registry::PluginRegistryError,
@@ -447,7 +448,13 @@ mod embedded_router_e2e_tests {
             .expect("executes");
 
         assert_eq!(response.status, StatusCode::FORBIDDEN);
-        insta::assert_snapshot!(body(&response), @r#"{"errors":[{"message":"blocked by a plugin","extensions":{"code":"BLOCKED"}}]}"#);
+        // the plugin's error serializes its keys in no fixed order
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+            serde_json::json!({
+                "errors": [{ "message": "blocked by a plugin", "extensions": { "code": "BLOCKED" } }]
+            })
+        );
         assert!(
             subgraphs.get_requests_log("accounts").is_none(),
             "the plugin ended the operation before execution"
@@ -565,17 +572,48 @@ mod embedded_router_e2e_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rejects_a_plugin_supergraph_source() {
+    async fn runs_against_a_supergraph_the_caller_provides() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
         let config =
             parse_yaml_config("supergraph:\n  source: plugin\n".to_string()).expect("valid config");
+        let router = Router::builder(config)
+            .build()
+            .await
+            .expect("router starts");
 
-        let result = Router::builder(config).build().await;
+        // nothing to load with `source: plugin`, the operations bring their supergraph
+        assert!(router.is_ready());
 
-        assert!(
-            matches!(result, Err(RouterBuildError::UnsupportedConfig(_))),
-            "unexpected result: {:?}",
-            result.err()
-        );
+        let without_supergraph = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+        assert_eq!(without_supergraph.status, StatusCode::SERVICE_UNAVAILABLE);
+        insta::assert_snapshot!(body(&without_supergraph), @r#"{"errors":[{"message":"Internal server error","extensions":{"code":"NO_SUPERGRAPH_AVAILABLE"}}]}"#);
+
+        let sdl = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql"),
+        )
+        .expect("supergraph file");
+        let supergraph = Supergraph::from_sdl(
+            "from_the_caller",
+            &crate::testkit::supergraph_with_subgraphs(&sdl, &subgraphs.url()),
+            SupergraphOptions::default(),
+        )
+        .expect("valid supergraph");
+
+        let response = router
+            .execute(
+                ExecutionRequest::new("query User($id: ID!) { user(id: $id) { name } }")
+                    .variable("id", "1")
+                    .supergraph(&supergraph),
+            )
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+        insta::assert_snapshot!(body(&response), @r#"{"data":{"user":{"name":"Uri Goldshtein"}}}"#);
+
+        router.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

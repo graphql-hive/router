@@ -34,7 +34,7 @@ use crate::{
     executor::{
         coprocessor::stages::graphql::GraphqlResponseParts,
         headers::response::ResponseHeaderSink,
-        hooks::on_graphql_params::GraphQLParams,
+        hooks::{on_graphql_params::GraphQLParams, on_supergraph_load::SupergraphSnapshot},
         plugin_context::{PluginContext, PluginRequestState, RouterHttpRequest},
         request_context::SharedRequestContext,
     },
@@ -81,6 +81,9 @@ struct RouterInner {
     /// coprocessors as a `POST` to it.
     graphql_uri: Url,
     graphql_path: Path<Url>,
+    /// `supergraph.source: plugin`: there's no configured supergraph, and each operation
+    /// brings its own with [`ExecutionRequest::supergraph`].
+    supergraph_per_operation: bool,
     shut_down: AtomicBool,
     /// Asks the router thread to shut down, with a sender for its acknowledgement. Dropped
     /// with the last `Router`, which also tells the thread to shut down.
@@ -110,14 +113,17 @@ impl Router {
         }
     }
 
-    /// Whether the router has a supergraph to run operations against.
+    /// Whether the router can run operations. Use this for the application's readiness probe.
     ///
-    /// The supergraph loads in the background after [`RouterBuilder::build`] returns. Until
-    /// then, [`Router::execute`] responds with `503 Service Unavailable` and a `Retry-After`
-    /// header, as the HTTP server does. Use this for the application's readiness probe.
+    /// The configured supergraph loads in the background after [`RouterBuilder::build`]
+    /// returns. Until then, [`Router::execute`] responds with `503 Service Unavailable` and a
+    /// `Retry-After` header, as the HTTP server does, unless the operation brings its own
+    /// supergraph with [`ExecutionRequest::supergraph`]. With `supergraph.source: plugin`
+    /// there's nothing to load, and the router is ready once it's started.
     pub fn is_ready(&self) -> bool {
         !self.inner.shut_down.load(Ordering::Relaxed)
-            && self.inner.schema_state.has_configured_supergraph()
+            && (self.inner.supergraph_per_operation
+                || self.inner.schema_state.has_configured_supergraph())
     }
 
     /// Stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`,
@@ -200,6 +206,10 @@ impl RouterBuilder {
                 shared_state,
                 schema_state,
                 graphql_path: Path::new(graphql_uri.clone()),
+                supergraph_per_operation: matches!(
+                    router_config.supergraph,
+                    SupergraphSource::Plugin
+                ),
                 graphql_uri,
                 shut_down: AtomicBool::new(false),
                 shutdown: Mutex::new(Some(shutdown_tx)),
@@ -210,14 +220,6 @@ impl RouterBuilder {
 
 /// Refuses config an embedded router can't run yet, rather than failing on the first operation.
 fn reject_unsupported_config(config: &HiveRouterConfig) -> Result<(), RouterBuildError> {
-    // a plugin picks that supergraph in `on_http_request`, which in-process operations skip,
-    // so the router would never have one to run against
-    if matches!(config.supergraph, SupergraphSource::Plugin) {
-        return Err(RouterBuildError::UnsupportedConfig(
-            "supergraph.source: plugin",
-        ));
-    }
-
     // queries and mutations over a subgraph WebSocket run on the ntex runtime, and
     // `execute` runs on the caller's
     let traffic_shaping = &config.traffic_shaping;
@@ -288,6 +290,7 @@ async fn run_router(
 pub struct ExecutionRequest {
     params: GraphQLParams,
     headers: HeaderMap,
+    supergraph: Option<SupergraphSnapshot>,
 }
 
 impl ExecutionRequest {
@@ -298,6 +301,7 @@ impl ExecutionRequest {
                 ..Default::default()
             },
             headers: HeaderMap::new(),
+            supergraph: None,
         }
     }
 
@@ -327,6 +331,21 @@ impl ExecutionRequest {
     /// Takes ntex's `HeaderMap`. An `http::HeaderMap` converts into it, copying each value.
     pub fn headers(mut self, headers: impl Into<HeaderMap>) -> Self {
         self.headers = headers.into();
+        self
+    }
+
+    /// The supergraph to run the operation against, instead of the router's configured one.
+    ///
+    /// This is how an in-process operation selects a supergraph: plugins select one with
+    /// `set_supergraph` in `on_http_request`, which doesn't run in-process. Required with
+    /// `supergraph.source: plugin`, where the router has no supergraph of its own.
+    ///
+    /// Takes a snapshot of a [`Supergraph`](crate::plugins::hooks::on_supergraph_load::Supergraph)
+    /// (or the supergraph itself, by reference). Keep the `Supergraph` alive for as long as
+    /// operations should use it, as a plugin does: the router caches what it builds for it
+    /// until it's dropped.
+    pub fn supergraph(mut self, supergraph: impl Into<SupergraphSnapshot>) -> Self {
+        self.supergraph = Some(supergraph.into());
         self
     }
 }
@@ -372,7 +391,9 @@ impl Router {
     /// caller sends the query text.
     ///
     /// Plugins and coprocessors see the operation as a `POST` to the configured GraphQL
-    /// endpoint. Subscriptions aren't supported yet and get an error response.
+    /// endpoint. It runs against the router's configured supergraph, or the one passed with
+    /// [`ExecutionRequest::supergraph`]. Subscriptions aren't supported yet and get an error
+    /// response.
     ///
     /// Plugin hooks run on the caller's runtime here, not on ntex's, so a hook that calls
     /// `ntex::rt::spawn` panics. Background tasks plugins register aren't affected: they run
@@ -386,7 +407,11 @@ impl Router {
             return Err(ExecuteError::ShutDown);
         }
 
-        let ExecutionRequest { params, headers } = request;
+        let ExecutionRequest {
+            params,
+            headers,
+            supergraph,
+        } = request;
         let started_at = Instant::now();
         let telemetry_context = &inner.shared_state.telemetry_context;
         let parent_ctx = telemetry_context.extract_context(&HeaderExtractor(&headers));
@@ -398,7 +423,7 @@ impl Router {
 
         async {
             let _summary = summary::SummaryOnDrop::new(started_at);
-            run_in_process(inner, params, &headers, started_at).await
+            run_in_process(inner, params, &headers, supergraph, started_at).await
         }
         .with_request_id(request_identifiers)
         .with_request_summary()
@@ -410,6 +435,7 @@ async fn run_in_process(
     inner: &RouterInner,
     params: GraphQLParams,
     headers: &HeaderMap,
+    supergraph: Option<SupergraphSnapshot>,
     started_at: Instant,
 ) -> Result<ExecutionResponse, ExecuteError> {
     let shared_state = &inner.shared_state;
@@ -440,6 +466,7 @@ async fn run_in_process(
                 request,
                 &request_context,
                 params,
+                supergraph,
                 plugin_context.as_ref(),
                 &response_mode,
                 response_header_sink.clone(),
@@ -492,6 +519,7 @@ async fn prepare_and_execute<'a>(
     request: RequestView<'a>,
     request_context: &'a SharedRequestContext,
     params: GraphQLParams,
+    supergraph: Option<SupergraphSnapshot>,
     plugin_context: Option<&Arc<PluginContext>>,
     response_mode: &'a ResponseMode,
     response_header_sink: ResponseHeaderSink,
@@ -533,7 +561,7 @@ async fn prepare_and_execute<'a>(
         _ => None,
     };
 
-    let Some(supergraph) = inner.schema_state.select_supergraph_for(None).await? else {
+    let Some(supergraph) = inner.schema_state.select_supergraph_for(supergraph).await? else {
         return Err(InternalPipelineError::NoSupergraphAvailable {
             response_headers: vec![(RETRY_AFTER, HeaderValue::from_static("10"))],
         }

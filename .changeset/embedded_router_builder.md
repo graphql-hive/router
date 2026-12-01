@@ -56,23 +56,38 @@ These belong to the router's HTTP server, so the application handles them:
 - Content negotiation (the response is always `application/graphql-response+json`)
 - Request body reading, decompression and size limits
 - HTTP server metrics, the health and readiness endpoints, and the landing page
-- The `on_http_request` plugin hook
+- The `on_http_request` plugin hook, so a plugin's `set_supergraph` doesn't apply (see [Choosing the supergraph](#choosing-the-supergraph))
 - Coprocessor stages `router.request` and `router.response`
 
 `persisted_documents.require_id` doesn't apply either, because the caller sends the query text.
+
+## Choosing the supergraph
+
+An operation runs against the router's configured supergraph. `ExecutionRequest::supergraph` runs it against another one, a `Supergraph` or a snapshot of it:
+
+```rust
+let supergraph = Supergraph::from_sdl("variant-a", &sdl, SupergraphOptions::default())?;
+
+let response = router
+    .execute(ExecutionRequest::new(query).supergraph(&supergraph))
+    .await?;
+```
+
+Over HTTP, a plugin picks a supergraph per request with `set_supergraph` in `on_http_request`. That hook doesn't run in-process, so the application picks it instead. Keep the `Supergraph` alive for as long as operations should use it, as a plugin does.
+
+With `supergraph.source: plugin`, the router has no supergraph of its own: every operation needs one, and one without it gets `503 Service Unavailable`.
 
 ## Not supported yet
 
 - Subscriptions. They get an error response.
 - Subgraphs configured with `traffic_shaping` `websocket.execute_mode: websocket` (`build` returns an error).
-- `supergraph.source: plugin` (`build` returns an error).
 - Plugin hooks that call `ntex::rt::spawn`. Hooks run on the application's runtime, so this panics. Background tasks plugins register aren't affected.
 - Trace exporters and the Prometheus endpoint. They're skipped with a warning.
 
 ## Startup, readiness and shutdown
 
 - `build` returns once plugins are initialized and background tasks are running. The router's startup and background work (supergraph polling, JWKS refresh, usage reporting, and plugin background tasks) run on one thread the router owns, which runs an ntex runtime on the application's Tokio runtime. No second Tokio runtime is created.
-- The supergraph loads in the background after `build` returns. `Router::is_ready` reports when it has. Until then, `execute` responds with `503 Service Unavailable` and a `Retry-After` header, as the HTTP server does.
+- The configured supergraph loads in the background after `build` returns. `Router::is_ready` reports when it has. Until then, `execute` responds with `503 Service Unavailable` and a `Retry-After` header, as the HTTP server does, unless the operation brings its own supergraph. With `supergraph.source: plugin` there's nothing to load, so the router is ready once `build` returns.
 - `shutdown` stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`. Dropping the last `Router` clone stops the router without waiting.
 - The router doesn't install a tracing subscriber or global OpenTelemetry providers. Its logs go to the application's subscriber, its metrics are still exported, and it creates no spans of its own.
 
