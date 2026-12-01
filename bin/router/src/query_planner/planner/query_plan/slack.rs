@@ -68,11 +68,20 @@ fn greedy_batch_schedule(
     // calls still stops soon after the deadline. The clock is read every 16 ticks.
     let mut tick = cancellation_token.throttle_check(TICKS_PER_CLOCK_READ);
     let mut schedule = baseline.clone();
-    for steps in input
+    // Subgraphs whose calls have to run first go first: a call that feeds another subgraph's call
+    // has an earlier deadline. Moving it moves the calls that wait for it, and if those were
+    // merged and pinned already, it'd have no room to move. With the same deadline, the subgraph
+    // with the most calls first.
+    let mut subgraphs: Vec<&Vec<NodeIndex>> = input
         .movable_by_subgraph
         .iter()
         .filter(|steps| steps.len() > 1)
-    {
+        .collect();
+    subgraphs.sort_by_key(|steps| {
+        let deadline = steps.iter().map(|&step| baseline.latest(step)).min();
+        (deadline, Reverse(steps.len()))
+    });
+    for steps in subgraphs {
         let mut candidates = BatchCandidates::new(steps, &reuse, &schedule);
         while let Some(batch_move) = candidates.next_move(&schedule, &mut reuse, &mut tick)? {
             schedule.apply_move(input, &batch_move);
@@ -728,11 +737,12 @@ mod tests {
     /// Without moves it's 6 requests: `c` in waves 0 and 1, `a` and `b` in wave 1,
     /// `x` in wave 0, and `d` in wave 2.
     ///
-    /// `c1` could join `c2` in wave 1, one `c` request less. But `a1` and `b1` wait for `c1`, so
-    /// they'd go to wave 2, away from the rest of their batches: an `a` and a `b` request more.
-    /// 7 requests is worse than 6, so the moves are dropped.
+    /// `c1` feeds `a1` and `b1`, so `c` is looked at first. `c1` joins `c2` in wave 1, one `c`
+    /// request less. `a1` and `b1` wait for `c1`, so they go to wave 2, away from the rest of their
+    /// batches. `b` gets its batch back there, `a` can't: `d` waits for `a2`. 6 requests is no
+    /// better than 6, and the moves would only make calls start later, so they're dropped.
     #[test]
-    fn falls_back_when_batch_cost_increases() {
+    fn falls_back_when_batch_cost_doesnt_drop() {
         let calls = "
             c1
             x
@@ -747,14 +757,13 @@ mod tests {
         ";
         let (moved, result) = fallback_schedules(calls);
         insta::assert_snapshot!(moved, @r"
-        requests: 7
+        requests: 6
         x
-        c1 c2   after x
-        a2 a3   after x
-        b2 b3   after x
-        a1      after c1
-        b1      after c1
-        d       after a2
+        c1 c2      after x
+        a2 a3      after x
+        a1         after c1
+        b1 b2 b3   after c1 x
+        d          after a2
         ");
         insta::assert_snapshot!(result, @r"
         requests: 6
@@ -767,11 +776,10 @@ mod tests {
         ");
     }
 
-    /// The same, but `c` has the most calls, so it's looked at before `a` and `b`. And `a2` and
-    /// `b2` have to stay in wave 1, `d1` and `d2` wait for them, so `a1` and `b1` can't get their
-    /// batches back in wave 2 either. The moves still cost 7 requests instead of 6.
+    /// The same, but `a2` and `b2` have to stay in wave 1, `d1` and `d2` wait for them, so `a1`
+    /// and `b1` can't get their batches back in wave 2. The moves cost 7 requests instead of 6.
     #[test]
-    fn falls_back_when_batch_cost_increases_and_its_subgraph_comes_first() {
+    fn falls_back_when_batch_cost_increases() {
         let calls = "
             c1
             x
