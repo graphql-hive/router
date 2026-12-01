@@ -67,25 +67,48 @@ fn greedy_batch_schedule(
     entity_reuse: bool,
     cancellation_token: &CancellationToken,
 ) -> Result<Schedule, CancellationError> {
-    let mut reuse = ReuseIndex::new(input, entity_reuse);
-    // ticks once per call looked at and once per candidate compared, so a scan of thousands of
-    // calls still stops soon after the deadline. The clock is read every 16 ticks.
-    let mut tick = cancellation_token.throttle_check(TICKS_PER_CLOCK_READ);
-    let mut schedule = baseline.clone();
-    // Subgraphs whose calls have to run first go first: a call that feeds another subgraph's call
-    // has an earlier deadline. Moving it moves the calls that wait for it, and if those were
-    // merged and pinned already, it'd have no room to move. With the same deadline, the subgraph
-    // with the most calls first.
+    let order = batch_order(input, baseline);
+    greedy_in_order(input, baseline, &order, entity_reuse, cancellation_token)
+}
+
+/// The subgraphs to batch, in the order they're looked at. Subgraphs whose calls have to run
+/// first go first: a call that feeds another subgraph's call has an earlier deadline. Moving it
+/// moves the calls that wait for it, and if those were merged and pinned already, it'd have no
+/// room to move. Only calls that can move count: one stuck in its wave can't join a batch, so it
+/// says nothing about which subgraph to look at first. With the same deadline, the subgraph with
+/// the most calls first.
+fn batch_order<'s>(input: &'s SchedulingInput<'_>, baseline: &Schedule) -> Vec<&'s Vec<NodeIndex>> {
     let mut subgraphs: Vec<&Vec<NodeIndex>> = input
         .movable_by_subgraph
         .iter()
         .filter(|steps| steps.len() > 1)
         .collect();
     subgraphs.sort_by_key(|steps| {
-        let deadline = steps.iter().map(|&step| baseline.latest(step)).min();
+        let deadline = steps
+            .iter()
+            .filter(|&&step| baseline.latest(step) > baseline.earliest(step))
+            .map(|&step| baseline.latest(step))
+            .min()
+            .unwrap_or(usize::MAX);
         (deadline, Reverse(steps.len()))
     });
-    for steps in subgraphs {
+    subgraphs
+}
+
+/// `greedy_batch_schedule`, the subgraphs looked at in `order`.
+fn greedy_in_order(
+    input: &SchedulingInput<'_>,
+    baseline: &Schedule,
+    order: &[&Vec<NodeIndex>],
+    entity_reuse: bool,
+    cancellation_token: &CancellationToken,
+) -> Result<Schedule, CancellationError> {
+    let mut reuse = ReuseIndex::new(input, entity_reuse);
+    // ticks once per call looked at and once per candidate compared, so a scan of thousands of
+    // calls still stops soon after the deadline. The clock is read every 16 ticks.
+    let mut tick = cancellation_token.throttle_check(TICKS_PER_CLOCK_READ);
+    let mut schedule = baseline.clone();
+    for &steps in order {
         let mut candidates = BatchCandidates::new(steps, &reuse, &schedule);
         while let Some(batch_move) = candidates.next_move(&schedule, &mut reuse, &mut tick)? {
             schedule.apply_move(input, &batch_move);
@@ -912,6 +935,29 @@ mod tests {
         a1 a2 a3   after c1 x
         c2         after x
         d          after a2
+        ");
+    }
+
+    /// `c0` can't move, `d0` and `d1` wait for it in the waves right after it, so it can't join
+    /// a batch and doesn't make `c` go first. `d` goes first: `d2` joins `d0` in wave 1, `c2` waits
+    /// for `d2` so it goes to wave 2, and `c1` follows it there. 4 requests. With `c` first, `c1`
+    /// and `c2` share wave 1 already, then `d2`'s move takes `c2` away from `c1` and saves nothing,
+    /// so the moves would be dropped: 5 requests.
+    #[test]
+    fn a_call_that_cant_move_doesnt_decide_which_subgraph_goes_first() {
+        let calls = "
+            c0
+            d0 after c0
+            d1 after d0
+            d2
+            c1 after c0
+            c2 after d2
+        ";
+        insta::assert_snapshot!(schedule(calls, false), @r"
+        c0
+        d0 d2   after c0
+        d1      after d0
+        c1 c2   after c0 d2
         ");
     }
 
