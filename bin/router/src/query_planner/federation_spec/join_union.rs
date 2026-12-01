@@ -13,6 +13,10 @@ impl JoinUnionMemberDirective {
 }
 
 impl FederationDirective for JoinUnionMemberDirective {
+    fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.graph.cmp(&other.graph)
+    }
+
     fn directive_name() -> &'static str {
         Self::NAME
     }
@@ -38,17 +42,5 @@ impl FederationDirective for JoinUnionMemberDirective {
         }
 
         result
-    }
-}
-
-impl Ord for JoinUnionMemberDirective {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.graph.cmp(&other.graph)
-    }
-}
-
-impl PartialOrd for JoinUnionMemberDirective {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
     }
 }

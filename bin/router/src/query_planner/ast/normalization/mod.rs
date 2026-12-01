@@ -3,6 +3,7 @@ use graphql_tools::parser::query::{self as query_ast, Definition, OperationDefin
 pub mod arguments_to_variables;
 pub mod context;
 pub mod error;
+mod mutation_fields;
 pub mod pipeline;
 pub mod utils;
 
@@ -83,11 +84,7 @@ pub fn normalize_operation(
         })
         .map(|n| n.to_string());
 
-    Ok(create_normalized_document(
-        supergraph,
-        op_def,
-        operation_name,
-    ))
+    create_normalized_document(supergraph, op_def, operation_name)
 }
 
 #[inline]
@@ -95,14 +92,25 @@ pub fn create_normalized_document<'a>(
     supergraph: &SupergraphState,
     operation_ast: query_ast::OperationDefinition<'a, String>,
     operation_name: Option<String>,
-) -> NormalizedDocument {
+) -> Result<NormalizedDocument, NormalizationError> {
     let mut operation: ast::operation::OperationDefinition = operation_ast.into();
     inject_skipped_typename_for_empty_composites(&mut operation, supergraph);
+    if matches!(
+        operation.operation_kind,
+        Some(crate::query_planner::state::supergraph_state::OperationKind::Mutation)
+    ) {
+        let items = std::mem::take(&mut operation.selection_set.items);
+        let root_type = supergraph
+            .mutation_type
+            .as_deref()
+            .expect("mutation root type should exist");
+        operation.selection_set.items = mutation_fields::order_root_fields(items, root_type)?;
+    }
 
-    NormalizedDocument {
+    Ok(NormalizedDocument {
         operation,
         operation_name,
-    }
+    })
 }
 
 fn inject_skipped_typename_for_empty_composites(

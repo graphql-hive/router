@@ -83,7 +83,7 @@ pub async fn plan_operation_with_cache(
         let plan_cache_capture = metrics.cache.plan.capture_request();
 
         let stable_override_context = StableOverrideContext::new(
-            &supergraph.snapshot.planner.supergraph,
+            supergraph.snapshot.planner.supergraph(),
             request_override_context,
         );
         let operation_for_plan_hash = if std::ptr::eq(
@@ -114,7 +114,7 @@ pub async fn plan_operation_with_cache(
                         plan,
                         filtered_operation_for_plan,
                         &normalized_operation.root_type_name,
-                        &supergraph.snapshot.planner.supergraph,
+                        supergraph.snapshot.planner.supergraph(),
                     ))
                 })
         };
@@ -168,7 +168,7 @@ pub async fn plan_operation_with_cache(
                         let demand_control = compile_demand_control(&plan);
                         PlannedQuery {
                             plan: Arc::new(
-                                plan.into_executable(&supergraph.snapshot.planner.supergraph),
+                                plan.into_executable(supergraph.snapshot.planner.supergraph()),
                             ),
                             demand_control,
                         }

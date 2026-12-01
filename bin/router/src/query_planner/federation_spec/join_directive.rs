@@ -13,6 +13,12 @@ impl JoinDirectiveDirective {
 }
 
 impl FederationDirective for JoinDirectiveDirective {
+    fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.graphs
+            .cmp(&other.graphs)
+            .then(self.name.cmp(&other.name))
+    }
+
     fn directive_name() -> &'static str {
         Self::NAME
     }
@@ -40,19 +46,5 @@ impl FederationDirective for JoinDirectiveDirective {
         }
 
         result
-    }
-}
-
-impl Ord for JoinDirectiveDirective {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.graphs
-            .cmp(&other.graphs)
-            .then(self.name.cmp(&other.name))
-    }
-}
-
-impl PartialOrd for JoinDirectiveDirective {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
     }
 }

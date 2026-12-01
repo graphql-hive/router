@@ -15,8 +15,6 @@ pub enum QueryPlanError {
     NoRoot,
     #[error("Failed to build a plan")]
     EmptyPlan,
-    #[error("Query planning finished with unresolved pending steps")]
-    UnexpectedPendingState,
     #[error("Internal Error: {0}")]
     Internal(String),
     #[error("Fetch {fetch} depends on fetch {dependency}, which doesn't come before it")]

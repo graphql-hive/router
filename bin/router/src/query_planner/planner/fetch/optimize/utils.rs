@@ -1,12 +1,10 @@
 use ahash::{HashMap, HashSet, HashSetExt};
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 
 use crate::query_planner::planner::plan_nodes::{FetchId, FetchNodePathSegment};
 
-use petgraph::{
-    graph::NodeIndex,
-    visit::{EdgeRef, NodeRef},
-};
+use petgraph::{graph::NodeIndex, visit::EdgeRef};
 use tracing::{instrument, trace};
 
 use crate::query_planner::{
@@ -19,8 +17,8 @@ use crate::query_planner::{
         fetch_graph::FetchGraph,
         fetch_step_data::{FetchStepData, FetchStepFlags, FetchStepKind},
         response_keys::read_as_written,
-        state::MultiTypeFetchStep,
     },
+    state::supergraph_state::OperationKind,
 };
 
 /// Where merged-away steps went, kept for a whole pass. Passes queue steps and pick merge pairs
@@ -46,8 +44,9 @@ impl MergedSteps {
 /// When merging an entity fetch into a non-entity target, the condition must
 /// stay attached to the source branch data, not to the whole target step.
 fn merge_source_condition_into_non_entity_target(
-    target: &FetchStepData<MultiTypeFetchStep>,
-    source: &mut FetchStepData<MultiTypeFetchStep>,
+    target: &FetchStepData,
+    source: &mut FetchStepData,
+    in_conditional_fragment: bool,
 ) -> Result<bool, FetchGraphError> {
     let Some(condition) = source.condition.clone() else {
         return Ok(false);
@@ -76,15 +75,14 @@ fn merge_source_condition_into_non_entity_target(
     for (_, selection_set) in input.iter_selections_mut() {
         read_as_written(selection_set);
     }
-    source
-        .output
-        .migrate_from_another(&input, &MergePath::default())?;
+    source.output.migrate(input, &MergePath::default(), None)?;
 
-    // Check if the condition is already enforced by the path
-    let condition_redundant = matches!(
-        source.response_path.last(),
-        Some(Segment::TypeCondition(_, Some(c)) | Segment::Field(_, _, Some(c))) if c == &condition
-    );
+    // Check if the condition is already enforced by the path, or by the fragment the fields go in
+    let condition_redundant = in_conditional_fragment
+        || matches!(
+            source.response_path.last(),
+            Some(Segment::TypeCondition(_, Some(c)) | Segment::Field(_, _, Some(c))) if c == &condition
+        );
 
     if !condition_redundant {
         source.output.wrap_with_condition(condition);
@@ -97,7 +95,7 @@ fn merge_source_condition_into_non_entity_target(
 pub(crate) fn perform_fetch_step_merge(
     target_index: NodeIndex,
     source_index: NodeIndex,
-    fetch_graph: &mut FetchGraph<MultiTypeFetchStep>,
+    fetch_graph: &mut FetchGraph,
     force_merge_inputs: bool,
 ) -> Result<(), FetchGraphError> {
     let (target, source) = fetch_graph.get_pair_of_steps_mut(target_index, source_index)?;
@@ -120,8 +118,6 @@ pub(crate) fn perform_fetch_step_merge(
             Default::default()
         };
     target.merge_context_metadata(source);
-    let source_id = source.id;
-    let target_id = target.id;
 
     // the merged call runs if either side does, but each side's input is only fetched under
     // that side's conditions, so remember it. a nested call we absorb doesn't count, it reads
@@ -134,7 +130,18 @@ pub(crate) fn perform_fetch_step_merge(
     {
         target.flags.insert(FetchStepFlags::CONDITIONAL_INPUT);
     }
-    let source_condition_merged = merge_source_condition_into_non_entity_target(target, source)?;
+    // A conditional source can sit below another one merged in before, whose fields are in
+    // `... on T @include(if: $a)` now, while the source's path doesn't say so. It goes in there.
+    let plain_path = source.response_path.slice_from(target.response_path.len());
+    let source_fetch_path = match &source.condition {
+        Some(condition) if !target.is_entity_call() => {
+            target.output.path_under_condition(&plain_path, condition)
+        }
+        _ => plain_path.clone(),
+    };
+    let in_conditional_fragment = source_fetch_path != plain_path;
+    let source_condition_merged =
+        merge_source_condition_into_non_entity_target(target, source, in_conditional_fragment)?;
     if !source_condition_merged {
         target.scope_fetch_conditions_before_merge(source);
     }
@@ -149,7 +156,6 @@ pub(crate) fn perform_fetch_step_merge(
         source.output.wrap_with_condition(gate);
     }
 
-    let source_fetch_path = source.response_path.slice_from(target.response_path.len());
     // At the same spot both steps write the same object. If the target fetches one type and
     // the source another, the source's fields would land on the target's type: `Cat` fields
     // on `Animal`. `can_merge` keeps such steps apart, so getting here is a bug.
@@ -170,9 +176,14 @@ pub(crate) fn perform_fetch_step_merge(
             }
         }
     }
-    target
-        .output
-        .migrate_from_another(&source.output, &source_fetch_path)?;
+    // a mutation's fields run in the order they're in, so at its root nothing moves ahead
+    if source_fetch_path.is_empty() && target.operation_kind == OperationKind::Mutation {
+        target.output.migrate_mutation_root(source.output.take())?;
+    } else {
+        target
+            .output
+            .migrate(source.output.take(), &source_fetch_path, None)?;
+    }
 
     if let Some(input_rewrites) = source.input_rewrites.take() {
         if !input_rewrites.is_empty() {
@@ -185,7 +196,7 @@ pub(crate) fn perform_fetch_step_merge(
     if force_merge_inputs {
         target
             .input
-            .migrate_from_another(&source.input, &MergePath::default())?;
+            .migrate(source.input.take(), &MergePath::default(), None)?;
     } else if target.input.selecting_same_types(&source.input) {
         // It's safe to not check if a condition was turned into an inline fragment,
         // because if a condition is present and "me" is a non-entity fetch step,
@@ -193,7 +204,7 @@ pub(crate) fn perform_fetch_step_merge(
         if target.response_path == source.response_path {
             target
                 .input
-                .migrate_from_another(&source.input, &MergePath::default())?;
+                .migrate(source.input.take(), &MergePath::default(), None)?;
         } else if !source.response_path.starts_with(&target.response_path) {
             return Err(FetchGraphError::MismatchedResponsePath);
         }
@@ -209,31 +220,7 @@ pub(crate) fn perform_fetch_step_merge(
         target.lift_shared_output_condition_to_fetch();
     }
 
-    let mut children_indexes: Vec<NodeIndex> = vec![];
-    let mut parents_indexes: Vec<NodeIndex> = vec![];
-    for edge_ref in fetch_graph.children_of(source_index) {
-        children_indexes.push(edge_ref.target().id());
-    }
-
-    for edge_ref in fetch_graph.parents_of(source_index) {
-        // We ignore self_index
-        if edge_ref.source().id() != target_index {
-            parents_indexes.push(edge_ref.source().id());
-        }
-    }
-
-    // Replace parents:
-    // 1. Add self -> child
-    for child_index in children_indexes.iter() {
-        fetch_graph.connect(target_index, *child_index);
-    }
-    // 2. Add parent -> self
-    for parent_index in parents_indexes {
-        fetch_graph.connect(parent_index, target_index);
-    }
-    // 3. Drop other -> child and parent -> other
-    fetch_graph.replace_context_producer(source_id, target_id);
-    fetch_graph.remove_step(source_index);
+    fetch_graph.replace_step(source_index, target_index);
 
     Ok(())
 }
@@ -247,7 +234,7 @@ pub(crate) fn perform_fetch_step_merge(
 /// The search starts from all direct parents of `child_index` *except*
 /// `target_ancestor_index`, and follows incoming edges from there.
 pub fn is_reachable_via_alternative_upstream_path(
-    graph: &FetchGraph<MultiTypeFetchStep>,
+    graph: &FetchGraph,
     child_index: NodeIndex,
     target_ancestor_index: NodeIndex,
 ) -> Result<bool, FetchGraphError> {
@@ -289,8 +276,30 @@ pub fn is_reachable_via_alternative_upstream_path(
     Ok(false)
 }
 
-impl FetchGraph<MultiTypeFetchStep> {
-    /// Steps that got context from `from` get it from `to` now, as `from` was merged into it.
+impl FetchGraph {
+    /// `into` takes `from`'s place: `from`'s children wait for it, `from`'s parents feed it, what
+    /// read context from `from` reads it from `into`, and `from` goes. Children first, then
+    /// parents.
+    pub(crate) fn replace_step(&mut self, from: NodeIndex, into: NodeIndex) {
+        let children: Vec<NodeIndex> = self.children_of(from).map(|edge| edge.target()).collect();
+        let parents: Vec<NodeIndex> = self
+            .parents_of(from)
+            .map(|edge| edge.source())
+            .filter(|&parent| parent != into)
+            .collect();
+        for child in children {
+            self.connect(into, child);
+        }
+        for parent in parents {
+            self.connect(parent, into);
+        }
+        let (from_id, into_id) = (self.graph[from].id, self.graph[into].id);
+        self.replace_context_producer(from_id, into_id);
+        self.remove_step(from);
+    }
+
+    /// Steps that got context from `from` get it from `to` now, as `from` was merged into it,
+    /// or dropped for it. Only when `uses_context` says some step has producers.
     pub(crate) fn replace_context_producer(&mut self, from: FetchId, to: FetchId) {
         if !self.uses_context {
             return;
@@ -301,7 +310,9 @@ impl FetchGraph<MultiTypeFetchStep> {
             }
         }
     }
+}
 
+impl FetchGraph {
     pub(crate) fn merge_context_producers(&mut self) -> Result<(), FetchGraphError> {
         if !self.operation_kind.is_query() {
             return Ok(());
@@ -368,7 +379,7 @@ impl FetchGraph<MultiTypeFetchStep> {
     }
 }
 
-impl FetchStepData<MultiTypeFetchStep> {
+impl FetchStepData {
     fn field_levels_between(&self, other: &Self) -> usize {
         let field_count = |path: &MergePath| {
             path.inner
@@ -452,7 +463,7 @@ impl FetchStepData<MultiTypeFetchStep> {
         self_index: NodeIndex,
         other_index: NodeIndex,
         other: &Self,
-        fetch_graph: &FetchGraph<MultiTypeFetchStep>,
+        fetch_graph: &FetchGraph,
     ) -> bool {
         if !self.can_merge_context(other) {
             return false;
@@ -660,6 +671,39 @@ impl FetchStepData<MultiTypeFetchStep> {
     }
 }
 
+/// Hashes a response path to group steps by: its fields with their `@skip`/`@include`, their
+/// arguments when `arguments`, and its type conditions when `type_conditions`. A grouping key
+/// only, each pass checks the steps it puts together.
+pub(super) fn hash_response_path(
+    path: &MergePath,
+    arguments: bool,
+    type_conditions: bool,
+    hasher: &mut impl Hasher,
+) {
+    for segment in path.inner.iter() {
+        match segment {
+            Segment::Field(field_name, arguments_hash, condition) => {
+                0u8.hash(hasher);
+                field_name.hash(hasher);
+                if arguments {
+                    arguments_hash.hash(hasher);
+                }
+                condition.hash(hasher);
+            }
+            Segment::List => 1u8.hash(hasher),
+            Segment::TypeCondition(types, condition) => {
+                if type_conditions {
+                    2u8.hash(hasher);
+                    for type_name in types.iter() {
+                        type_name.hash(hasher);
+                    }
+                    condition.hash(hasher);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::query_planner::planner::plan_nodes::FetchId;
@@ -675,7 +719,6 @@ mod tests {
             fetch_graph::FetchGraph,
             fetch_step_data::{FetchStepData, FetchStepFlags, FetchStepKind},
             selections::FetchStepSelections,
-            state::{MultiTypeFetchStep, SingleTypeFetchStep},
         },
         state::supergraph_state::{OperationKind, SubgraphName},
         utils::parsing::parse_operation,
@@ -686,7 +729,7 @@ mod tests {
     use super::{perform_fetch_step_merge, MergedSteps};
 
     /// Selections for one or more types, e.g. `&[("User", "{ id }"), ("Admin", "{ id }")]`.
-    fn selections(types: &[(&str, &str)]) -> FetchStepSelections<MultiTypeFetchStep> {
+    fn selections(types: &[(&str, &str)]) -> FetchStepSelections {
         let parse = |query: &str| -> SelectionSet {
             match parse_operation(query).definitions.first() {
                 Some(Definition::Operation(OperationDefinition::SelectionSet(s))) => {
@@ -696,14 +739,12 @@ mod tests {
             }
         };
 
-        let mut result = FetchStepSelections::<SingleTypeFetchStep>::new_empty().into_multi_type();
+        let mut result = FetchStepSelections::new_empty();
         for (type_name, query) in types {
-            let mut single = FetchStepSelections::<SingleTypeFetchStep>::new(type_name);
+            let mut single = FetchStepSelections::new(type_name);
             single.add(&parse(query)).unwrap();
             result.declare_known_type(type_name);
-            result
-                .migrate_from_another(&single.into_multi_type(), &MergePath::default())
-                .unwrap();
+            result.migrate(single, &MergePath::default(), None).unwrap();
         }
         result
     }
@@ -725,9 +766,9 @@ mod tests {
     fn entity_step(
         service: &str,
         response_path: MergePath,
-        input: FetchStepSelections<MultiTypeFetchStep>,
-        output: FetchStepSelections<MultiTypeFetchStep>,
-    ) -> FetchStepData<MultiTypeFetchStep> {
+        input: FetchStepSelections,
+        output: FetchStepSelections,
+    ) -> FetchStepData {
         FetchStepData {
             id: FetchId(0),
             service_name: SubgraphName(service.to_string()),
@@ -757,8 +798,7 @@ mod tests {
             planner::plan_nodes::{FetchNodePathSegment, KeyRenamer},
             state::supergraph_state::TypeNode,
         };
-        let mut graph =
-            FetchGraph::<SingleTypeFetchStep>::new(OperationKind::Query).to_multi_type();
+        let mut graph = FetchGraph::new(OperationKind::Query).end_build();
         let mut producer = entity_step(
             "a",
             path(&["user"]),
@@ -844,8 +884,7 @@ mod tests {
     /// single type. Otherwise it looks for `Order` in the parent, and fails.
     #[test]
     fn multi_type_parent_does_not_absorb_nested_call() {
-        let mut graph =
-            FetchGraph::<SingleTypeFetchStep>::new(OperationKind::Query).to_multi_type();
+        let mut graph = FetchGraph::new(OperationKind::Query).end_build();
 
         let parent = graph.add_step(entity_step(
             "orders",
@@ -876,8 +915,7 @@ mod tests {
     /// would only fetch at `a.@`, and the entities at `b.@` would be lost.
     #[test]
     fn same_type_entity_calls_at_unrelated_paths_do_not_merge() {
-        let mut graph =
-            FetchGraph::<SingleTypeFetchStep>::new(OperationKind::Query).to_multi_type();
+        let mut graph = FetchGraph::new(OperationKind::Query).end_build();
 
         let a = graph.add_step(entity_step(
             "catalog",
@@ -918,8 +956,7 @@ mod tests {
     /// type. Here it has the `User` fields but not the `Admin` ones.
     #[test]
     fn passthrough_needs_every_type_covered() {
-        let mut graph =
-            FetchGraph::<SingleTypeFetchStep>::new(OperationKind::Query).to_multi_type();
+        let mut graph = FetchGraph::new(OperationKind::Query).end_build();
 
         let parent = graph.add_step(entity_step(
             "accounts",

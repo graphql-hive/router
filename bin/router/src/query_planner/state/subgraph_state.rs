@@ -1,10 +1,9 @@
-use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ahash::{HashMap, HashMapExt};
 
 use tracing::instrument;
 
 use crate::query_planner::{
-    federation_spec::{directives::JoinFieldDirective, join_type::JoinTypeDirective},
-    state::supergraph_state::TypeNode,
+    federation_spec::directives::JoinFieldDirective, state::supergraph_state::TypeNode,
 };
 
 use super::supergraph_state::{
@@ -13,15 +12,13 @@ use super::supergraph_state::{
 
 pub type SubgraphId = String;
 
-/// A supergraph definition with its @join__type entries for one subgraph.
-pub type SubgraphDefinitionSource<'a> =
-    (&'a String, &'a SupergraphDefinition, Vec<JoinTypeDirective>);
+/// A supergraph definition that has a @join__type for the subgraph, with its name.
+pub type SubgraphDefinitionSource<'a> = (&'a String, &'a SupergraphDefinition);
 
 #[derive(Debug)]
 pub struct SubgraphState {
     pub graph_id: SubgraphId,
     pub definitions: HashMap<String, SubgraphDefinition>,
-    pub entity_type_names: HashSet<String>,
 }
 
 impl SubgraphState {
@@ -33,40 +30,29 @@ impl SubgraphState {
         let mut instance = Self {
             graph_id: graph_id.clone(),
             definitions: HashMap::new(),
-            entity_type_names: HashSet::new(),
         };
 
-        for (def_name, supergraph_def, relevant_join_types) in sources {
+        for (def_name, supergraph_def) in sources {
             let subgraph_def = match supergraph_def {
-                SupergraphDefinition::Object(supergraph_object_type) => Self::process_object_type(
-                    graph_id,
-                    &relevant_join_types,
-                    supergraph_object_type,
-                ),
+                SupergraphDefinition::Object(supergraph_object_type) => {
+                    Self::process_object_type(graph_id, supergraph_object_type)
+                }
                 SupergraphDefinition::Interface(supergraph_interface_type) => {
-                    Self::process_interface_type(
-                        graph_id,
-                        &relevant_join_types,
-                        supergraph_interface_type,
-                    )
+                    Self::process_interface_type(graph_id, supergraph_interface_type)
                 }
                 SupergraphDefinition::Enum(enum_type) => {
-                    Self::process_enum_type(graph_id, &relevant_join_types, enum_type)
+                    Self::process_enum_type(graph_id, enum_type)
                 }
                 SupergraphDefinition::Union(union_type) => {
-                    Self::process_union_type(graph_id, &relevant_join_types, union_type)
+                    Self::process_union_type(graph_id, union_type)
                 }
                 SupergraphDefinition::Scalar(scalar_type) => Self::process_scalar_type(scalar_type),
                 SupergraphDefinition::InputObject(scalar_type) => {
-                    Self::process_input_object_type(graph_id, &relevant_join_types, scalar_type)
+                    Self::process_input_object_type(graph_id, scalar_type)
                 }
             };
 
             if let Some(subgraph_def) = subgraph_def {
-                if subgraph_def.is_entity_type() {
-                    instance.entity_type_names.insert(def_name.clone());
-                }
-
                 instance.definitions.insert(def_name.clone(), subgraph_def);
             }
         }
@@ -76,7 +62,6 @@ impl SubgraphState {
 
     fn process_object_type(
         graph_id: &str,
-        graph_join_types: &[JoinTypeDirective],
         supergraph_object_type: &SupergraphObjectType,
     ) -> Option<SubgraphDefinition> {
         let relevant_fields: Vec<SubgraphField> = supergraph_object_type
@@ -87,7 +72,6 @@ impl SubgraphState {
                     name: field_name.to_string(),
                     join_field: maybe_join_field.clone(),
                     field_type: field_def.field_type.clone(),
-                    is_list: field_def.field_type.is_list(),
                 },
             )
             .collect();
@@ -99,7 +83,6 @@ impl SubgraphState {
         let subgraph_obj_type = SubgraphDefinition::Object(SubgraphObjectType {
             name: supergraph_object_type.name.to_string(),
             fields: relevant_fields,
-            join_types: graph_join_types.to_owned(),
         });
 
         Some(subgraph_obj_type)
@@ -112,7 +95,6 @@ impl SubgraphState {
 
     fn process_interface_type(
         graph_id: &str,
-        graph_join_types: &[JoinTypeDirective],
         supergraph_interface_type: &SupergraphInterfaceType,
     ) -> Option<SubgraphDefinition> {
         let relevant_fields: Vec<SubgraphField> = supergraph_interface_type
@@ -123,7 +105,6 @@ impl SubgraphState {
                     name: field_name.to_string(),
                     join_field: maybe_join_field.clone(),
                     field_type: field_def.field_type.clone(),
-                    is_list: field_def.field_type.is_list(),
                 },
             )
             .collect();
@@ -135,7 +116,6 @@ impl SubgraphState {
         let subgraph_interface_type = SubgraphDefinition::Interface(SubgraphInterfaceType {
             name: supergraph_interface_type.name.to_string(),
             fields: relevant_fields,
-            join_types: graph_join_types.to_owned(),
         });
 
         Some(subgraph_interface_type)
@@ -143,7 +123,6 @@ impl SubgraphState {
 
     fn process_enum_type(
         graph_id: &str,
-        graph_join_types: &[JoinTypeDirective],
         enum_type: &super::supergraph_state::SupergraphEnumType,
     ) -> Option<SubgraphDefinition> {
         let relevant_values = enum_type.values_of_subgraph(graph_id);
@@ -152,23 +131,13 @@ impl SubgraphState {
             return None;
         }
 
-        let values = relevant_values
-            .iter()
-            .map(|value| SubgraphEnumValueType {
-                name: value.name.to_string(),
-            })
-            .collect();
-
         Some(SubgraphDefinition::Enum(SubgraphEnumType {
             name: enum_type.name.to_string(),
-            values,
-            join_types: graph_join_types.to_owned(),
         }))
     }
 
     fn process_union_type(
         graph_id: &str,
-        graph_join_types: &[JoinTypeDirective],
         union_type: &super::supergraph_state::SupergraphUnionType,
     ) -> Option<SubgraphDefinition> {
         let relevant_types = union_type.relevant_types(graph_id);
@@ -179,8 +148,6 @@ impl SubgraphState {
 
         Some(SubgraphDefinition::Union(SubgraphUnionType {
             name: union_type.name.to_string(),
-            types: relevant_types.iter().map(|v| v.to_string()).collect(),
-            join_types: graph_join_types.to_owned(),
         }))
     }
 
@@ -196,7 +163,6 @@ impl SubgraphState {
     // https://github.com/graphql-hive/router/issues/80
     fn process_input_object_type(
         _graph_id: &str,
-        _graph_join_types: &[JoinTypeDirective],
         _scalar_type: &super::supergraph_state::SupergraphInputObjectType,
     ) -> Option<SubgraphDefinition> {
         // TODO: unimplemented!("not there yet")
@@ -239,13 +205,6 @@ impl SubgraphDefinition {
 #[derive(Debug)]
 pub struct SubgraphEnumType {
     pub name: String,
-    pub values: Vec<SubgraphEnumValueType>,
-    pub join_types: Vec<JoinTypeDirective>,
-}
-
-#[derive(Debug)]
-pub struct SubgraphEnumValueType {
-    pub name: String,
 }
 
 #[derive(Debug)]
@@ -261,8 +220,6 @@ pub struct SubgraphInputObjectType {
 #[derive(Debug)]
 pub struct SubgraphUnionType {
     pub name: String,
-    pub types: Vec<String>,
-    pub join_types: Vec<JoinTypeDirective>,
 }
 
 impl SubgraphDefinition {
@@ -285,37 +242,24 @@ impl SubgraphDefinition {
                 | SubgraphDefinition::Union(_)
         )
     }
-
-    pub fn is_entity_type(&self) -> bool {
-        match self {
-            SubgraphDefinition::Object(obj) => obj
-                .join_types
-                .iter()
-                .any(|jt| matches!((&jt.resolvable, &jt.key), (true, Some(_key)))),
-            _ => false,
-        }
-    }
 }
 
 #[derive(Debug)]
 pub struct SubgraphObjectType {
     pub name: String,
     pub fields: Vec<SubgraphField>,
-    pub join_types: Vec<JoinTypeDirective>,
 }
 
 #[derive(Debug)]
 pub struct SubgraphInterfaceType {
     pub name: String,
     pub fields: Vec<SubgraphField>,
-    pub join_types: Vec<JoinTypeDirective>,
 }
 
 #[derive(Debug)]
 pub struct SubgraphField {
     pub name: String,
     pub field_type: TypeNode,
-    pub is_list: bool,
     pub join_field: Option<JoinFieldDirective>,
 }
 

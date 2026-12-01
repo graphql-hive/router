@@ -36,12 +36,28 @@ pub enum SubgraphTypeSpecialization<'graph> {
     /// per-member specialized nodes and then abstract-move edges from those tails
     /// to the concrete member types.
     UnionMembers(UnionMembersData<'graph>),
+    /// The tail of a field that returns an interface but another type in this subgraph,
+    /// `@join__field(graph: A, type: "[Book]")`: named after the interface, with its fields, and
+    /// the moves to the types the field can be there only.
+    Narrowed(NarrowedFieldData<'graph>),
+}
+
+/// See `SubgraphTypeSpecialization::Narrowed`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NarrowedFieldData<'graph> {
+    /// The type owning the field
+    pub type_name: &'graph str,
+    pub field_name: &'graph str,
+    /// The type the field returns in this subgraph
+    pub to: &'graph str,
 }
 
 impl<'graph> SubgraphTypeSpecialization<'graph> {
     pub fn union_members_data(&self) -> Option<&UnionMembersData<'graph>> {
-        let SubgraphTypeSpecialization::UnionMembers(data) = self;
-        Some(data)
+        match self {
+            SubgraphTypeSpecialization::UnionMembers(data) => Some(data),
+            SubgraphTypeSpecialization::Narrowed(_) => None,
+        }
     }
 }
 
@@ -52,7 +68,7 @@ pub struct SubgraphType<'graph> {
     /// `subgraph`'s index in `SupergraphState::subgraph_names`. Set once the graph is built.
     pub(super) subgraph_index: u16,
     pub is_interface_object: bool,
-    specialization: Option<SubgraphTypeSpecialization<'graph>>,
+    pub(crate) specialization: Option<SubgraphTypeSpecialization<'graph>>,
     /// What a `@provides` path makes available on top of the plain node, like `{sku}`.
     /// Copies are keyed by it, so two paths that provide the same fields share a node.
     provided: Option<String>,
@@ -87,6 +103,10 @@ impl<'graph> Node<'graph> {
                         "{}/{} for {}.{}:{}",
                         st.name, st.subgraph.0, u.type_name, u.field_name, u.object_type_name
                     ),
+                    Some(SubgraphTypeSpecialization::Narrowed(n)) => format!(
+                        "{}/{} for {}.{} as {}",
+                        st.name, st.subgraph.0, n.type_name, n.field_name, n.to
+                    ),
                     None => st.plain_display_name(),
                 };
                 match &st.provided {
@@ -97,7 +117,7 @@ impl<'graph> Node<'graph> {
         }
     }
 
-    pub fn name_str(&self) -> &str {
+    pub fn name_str(&self) -> &'graph str {
         match self {
             Node::QueryRoot(name) => name,
             Node::MutationRoot(name) => name,
@@ -161,7 +181,8 @@ impl<'graph> Node<'graph> {
         })
     }
 
-    pub fn graph_id(&self) -> Option<&str> {
+    /// The name of the subgraph the node is in, none for a root.
+    pub fn subgraph_name(&self) -> Option<&str> {
         match self {
             Node::QueryRoot(_) => None,
             Node::MutationRoot(_) => None,
@@ -185,6 +206,15 @@ impl<'graph> Node<'graph> {
         self.subgraph_type()
             .and_then(|st| st.specialization.as_ref())
             .and_then(|s| s.union_members_data())
+    }
+
+    /// The type a narrowed field returns in this subgraph, on its tail, see
+    /// `SubgraphTypeSpecialization::Narrowed`.
+    pub fn narrowed_field_type(&self) -> Option<&str> {
+        match self.subgraph_type()?.specialization.as_ref()? {
+            SubgraphTypeSpecialization::Narrowed(data) => Some(data.to),
+            SubgraphTypeSpecialization::UnionMembers(_) => None,
+        }
     }
 }
 

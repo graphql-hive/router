@@ -6,17 +6,17 @@ use crate::query_planner::ast::fragment::FragmentDefinition;
 use crate::query_planner::ast::minification::error::MinificationError;
 use crate::query_planner::ast::minification::selection_id::{generate_selection_id, SelectionId};
 use crate::query_planner::ast::minification::stats::Stats;
+use crate::query_planner::ast::minification::Types;
 use crate::query_planner::ast::operation::OperationDefinition;
 use crate::query_planner::ast::selection_item::SelectionItem;
 use crate::query_planner::ast::selection_set::{
     FieldSelection, InlineFragmentSelection, SelectionSet,
 };
-use crate::query_planner::state::supergraph_state::SupergraphState;
 
 type Fragments = HashMap<SelectionId, FragmentDefinition>;
 
 pub fn transform_operation(
-    supergraph: &SupergraphState,
+    types: Types,
     stats: Stats,
     root_type_name: &str,
     operation: OperationDefinition,
@@ -33,7 +33,7 @@ pub fn transform_operation(
     let mut operation = operation;
 
     let new_selection_set = transform_selection_set(
-        supergraph,
+        types,
         &stats,
         &mut fragments,
         &mut next_fragment_name_idx,
@@ -56,7 +56,7 @@ pub fn transform_operation(
 }
 
 fn transform_selection_set(
-    supergraph: &SupergraphState,
+    types: Types,
     stats: &Stats,
     fragments: &mut Fragments,
     next_fragment_name_idx: &mut usize,
@@ -67,7 +67,7 @@ fn transform_selection_set(
     if stats.is_duplicated(&id) {
         // This is a duplicate, so replace it with a fragment spread
         let fragment_name = get_or_create_fragment(
-            supergraph,
+            types,
             stats,
             fragments,
             next_fragment_name_idx,
@@ -80,7 +80,7 @@ fn transform_selection_set(
         })
     } else {
         let new_items = transform_selection_set_items(
-            supergraph,
+            types,
             stats,
             fragments,
             next_fragment_name_idx,
@@ -93,7 +93,7 @@ fn transform_selection_set(
 }
 
 fn transform_selection_set_items(
-    supergraph: &SupergraphState,
+    types: Types,
     stats: &Stats,
     fragments: &mut Fragments,
     next_fragment_name_idx: &mut usize,
@@ -106,7 +106,7 @@ fn transform_selection_set_items(
         match item {
             SelectionItem::Field(field) => {
                 new_items.push(transform_field(
-                    supergraph,
+                    types,
                     stats,
                     fragments,
                     next_fragment_name_idx,
@@ -116,7 +116,7 @@ fn transform_selection_set_items(
             }
             SelectionItem::InlineFragment(fragment) => {
                 new_items.push(transform_inline_fragment(
-                    supergraph,
+                    types,
                     stats,
                     fragments,
                     next_fragment_name_idx,
@@ -134,14 +134,14 @@ fn transform_selection_set_items(
 }
 
 fn transform_inline_fragment(
-    supergraph: &SupergraphState,
+    types: Types,
     stats: &Stats,
     fragments: &mut Fragments,
     next_fragment_name_idx: &mut usize,
     fragment: &mut InlineFragmentSelection,
 ) -> Result<SelectionItem, MinificationError> {
     let new_selections = transform_selection_set(
-        supergraph,
+        types,
         stats,
         fragments,
         next_fragment_name_idx,
@@ -158,7 +158,7 @@ fn transform_inline_fragment(
 }
 
 fn transform_field(
-    supergraph: &SupergraphState,
+    types: Types,
     stats: &Stats,
     fragments: &mut Fragments,
     next_fragment_name_idx: &mut usize,
@@ -193,7 +193,7 @@ fn transform_field(
                 }
                 SelectionItem::InlineFragment(fragment) => {
                     let new_selections = transform_selection_set(
-                        supergraph,
+                        types,
                         stats,
                         fragments,
                         next_fragment_name_idx,
@@ -227,15 +227,11 @@ fn transform_field(
         }));
     }
 
-    let child_type_name = supergraph
-        .definitions
-        .get(type_name)
-        .and_then(|t| t.fields().get(&field.name))
-        .ok_or_else(|| MinificationError::FieldNotFound(field.name.clone(), type_name.to_string()))?
-        .field_type
-        .inner_type();
+    let child_type_name = types.field_type(type_name, &field.name).ok_or_else(|| {
+        MinificationError::FieldNotFound(field.name.clone(), type_name.to_string())
+    })?;
     let new_selections = transform_selection_set(
-        supergraph,
+        types,
         stats,
         fragments,
         next_fragment_name_idx,
@@ -254,7 +250,7 @@ fn transform_field(
 }
 
 pub fn get_or_create_fragment(
-    supergraph: &SupergraphState,
+    types: Types,
     stats: &Stats,
     fragments: &mut Fragments,
     next_fragment_name_idx: &mut usize,
@@ -275,7 +271,7 @@ pub fn get_or_create_fragment(
     fragments.insert(*id, placeholder);
 
     let new_items = transform_selection_set_items(
-        supergraph,
+        types,
         stats,
         fragments,
         next_fragment_name_idx,

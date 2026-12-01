@@ -74,6 +74,29 @@ impl Display for ConditionGroup {
     }
 }
 
+/// When a fetch runs, from the `@include`/`@skip` around it and on its fields.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RunsWhen {
+    Never,
+    Always,
+    /// When any of these holds, there's at least one.
+    When(Vec<ConditionGroup>),
+}
+
+impl RunsWhen {
+    /// Whether `then` holds whenever this does. Every group of this has to be covered by one of
+    /// `then`, a group `then` asks no more of.
+    pub fn implies(&self, then: &RunsWhen) -> bool {
+        match (self, then) {
+            (RunsWhen::Never, _) | (_, RunsWhen::Always) => true,
+            (RunsWhen::Always, _) | (_, RunsWhen::Never) => false,
+            (RunsWhen::When(when), RunsWhen::When(then)) => when
+                .iter()
+                .all(|group| then.iter().any(|holds| holds.covers(group))),
+        }
+    }
+}
+
 /// When any of `groups` holds: `None` when that's always, an empty list for never. Leaves out a
 /// group a smaller one already covers, `$a || ($a && $b)` is `$a`.
 pub fn any_of(mut groups: Vec<ConditionGroup>) -> Option<Vec<ConditionGroup>> {

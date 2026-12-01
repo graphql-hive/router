@@ -1,62 +1,52 @@
 use ahash::{HashMap, HashMapExt, HashSet};
 use std::collections::{BTreeSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use petgraph::{graph::NodeIndex, Direction};
+use rustc_hash::FxHasher;
 use tracing::{instrument, trace};
 
 use crate::query_planner::ast::merge_path::Condition;
-use crate::query_planner::planner::fetch::fetch_step_data::{
-    type_condition_types_from_response_path, FetchStepFlags, FetchStepKind,
-};
+use crate::query_planner::planner::fetch::fetch_step_data::FetchStepFlags;
 use crate::query_planner::planner::fetch::selections::FetchStepSelections;
-use crate::query_planner::state::supergraph_state::{SubgraphName, SupergraphState, TypeNode};
+use crate::query_planner::state::supergraph_state::{SupergraphState, TypeNode};
 use crate::query_planner::{
     ast::merge_path::{MergePath, Segment},
     planner::fetch::{
         error::FetchGraphError,
         fetch_graph::FetchGraph,
         fetch_step_data::FetchStepData,
-        optimize::utils::{perform_fetch_step_merge, MergedSteps},
-        state::MultiTypeFetchStep,
+        optimize::utils::{hash_response_path, perform_fetch_step_merge, MergedSteps},
     },
 };
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct BatchKey {
-    kind: FetchStepKind,
-    service_name: SubgraphName,
-    normalized_path_hash: u64,
-    response_path_len: usize,
-    type_condition_layout_hash: u64,
-    used_for_requires: bool,
-}
-
-impl BatchKey {
-    // This is only a coarse grouping key; `can_be_batched_with` remains the correctness check.
-    fn from_step(
-        step: &FetchStepData<MultiTypeFetchStep>,
-        normalized_path_hash: u64,
-        type_condition_layout_hash: u64,
-    ) -> Option<Self> {
-        // can't batch with anything, so it's left out rather than checked against every sibling
-        if !step.is_entity_call() || has_stacked_type_conditions(&step.response_path) {
-            return None;
-        }
-
-        Some(Self {
-            kind: step.kind.clone(),
-            service_name: step.service_name.clone(),
-            normalized_path_hash,
-            response_path_len: step.response_path.len(),
-            type_condition_layout_hash,
-            used_for_requires: step.flags.contains(FetchStepFlags::USED_FOR_REQUIRES),
-        })
+/// A coarse grouping key, `can_be_batched_with` is the check: the kind, subgraph, path without
+/// its type conditions, length, where the type conditions are and under what, and whether it's
+/// for `@requires`. `None` for a step that can't batch with anything, so it's left out rather than
+/// checked against every sibling.
+fn batch_key(step: &FetchStepData) -> Option<u64> {
+    if !step.is_entity_call() || has_stacked_type_conditions(&step.response_path) {
+        return None;
     }
+    let mut hasher = FxHasher::default();
+    step.kind.hash(&mut hasher);
+    step.service_name.hash(&mut hasher);
+    hash_response_path(&step.response_path, true, false, &mut hasher);
+    step.response_path.len().hash(&mut hasher);
+    for (position, segment) in step.response_path.inner.iter().enumerate() {
+        if let Segment::TypeCondition(_, condition) = segment {
+            position.hash(&mut hasher);
+            condition.hash(&mut hasher);
+        }
+    }
+    step.flags
+        .contains(FetchStepFlags::USED_FOR_REQUIRES)
+        .hash(&mut hasher);
+    Some(hasher.finish())
 }
 
-impl FetchGraph<MultiTypeFetchStep> {
+impl FetchGraph {
     /// Batches sibling entity fetches that only differ by type conditions.
     ///
     /// 1. Find compatible sibling fetches
@@ -93,8 +83,8 @@ impl FetchGraph<MultiTypeFetchStep> {
 
             // The map is for lookup; keeping groups in a Vec preserves sibling order and
             // therefore deterministic merge/selection order across planner instances.
-            let mut group_indexes = HashMap::<BatchKey, usize>::new();
-            let mut groups = Vec::<Vec<(NodeIndex, u64)>>::new();
+            let mut group_indexes = HashMap::<u64, usize>::new();
+            let mut groups = Vec::<Vec<NodeIndex>>::new();
             for sibling_index in &siblings_indices {
                 queue.push_back(*sibling_index);
 
@@ -102,15 +92,7 @@ impl FetchGraph<MultiTypeFetchStep> {
                     continue;
                 }
 
-                let current = self.get_step_data(*sibling_index)?;
-                let normalized_path = normalized_path_hash(&current.response_path);
-                let group_key = BatchKey::from_step(
-                    current,
-                    normalized_path,
-                    type_condition_layout_hash(&current.response_path),
-                );
-
-                let Some(group_key) = group_key else {
+                let Some(group_key) = batch_key(self.get_step_data(*sibling_index)?) else {
                     continue;
                 };
                 let group_index = match group_indexes.get(&group_key) {
@@ -122,7 +104,7 @@ impl FetchGraph<MultiTypeFetchStep> {
                         group_index
                     }
                 };
-                groups[group_index].push((*sibling_index, normalized_path));
+                groups[group_index].push(*sibling_index);
             }
 
             // If each candidate group contains only one step, no pair can be batched.
@@ -131,15 +113,15 @@ impl FetchGraph<MultiTypeFetchStep> {
             }
 
             for group in groups {
-                let mut targets = Vec::<(NodeIndex, u64)>::new();
+                let mut targets = Vec::<NodeIndex>::new();
 
-                for (source_index, source_normalized_path) in group {
+                for source_index in group {
                     if self.graph.node_weight(source_index).is_none() {
                         continue;
                     }
 
                     let mut merged = false;
-                    for (target_index, target_normalized_path) in &targets {
+                    for target_index in &targets {
                         if self.graph.node_weight(*target_index).is_none() {
                             continue;
                         }
@@ -174,12 +156,6 @@ impl FetchGraph<MultiTypeFetchStep> {
                             self.get_pair_of_steps_mut(*target_index, source_index)?;
                         let original_me_path = me.response_path.clone();
                         let original_other_path = other.response_path.clone();
-                        let possible_types_by_position = possible_types_by_position(
-                            supergraph,
-                            root_type,
-                            &original_me_path,
-                            *target_normalized_path,
-                        );
 
                         // Declare the source types on the target so subsequent compatible
                         // merges can add selections for those types.
@@ -204,25 +180,17 @@ impl FetchGraph<MultiTypeFetchStep> {
                         merged_step.response_path = merge_batched_response_paths(
                             &original_me_path,
                             &original_other_path,
-                            *target_normalized_path,
-                            &possible_types_by_position,
+                            &|position| {
+                                possible_types_at(
+                                    supergraph,
+                                    root_type,
+                                    &original_me_path,
+                                    position,
+                                )
+                            },
                         );
                         if merged_step.is_fetching_multiple_types() {
-                            if let Some(condition) = merged_step.condition.clone() {
-                                if let Some(conditioned_types) =
-                                    type_condition_types_from_response_path(
-                                        &merged_step.response_path,
-                                    )
-                                {
-                                    // Keep a fetch-level condition on only the matching type
-                                    // branches rather than gating the entire batched fetch.
-                                    merged_step.output.wrap_with_condition_for_types(
-                                        condition,
-                                        &conditioned_types,
-                                    );
-                                    merged_step.condition = None;
-                                }
-                            }
+                            merged_step.move_condition_to_path_types();
                         }
 
                         merged_steps.record(source_index, *target_index);
@@ -231,7 +199,7 @@ impl FetchGraph<MultiTypeFetchStep> {
                     }
 
                     if !merged {
-                        targets.push((source_index, source_normalized_path));
+                        targets.push(source_index);
                     }
                 }
             }
@@ -241,62 +209,224 @@ impl FetchGraph<MultiTypeFetchStep> {
     }
 }
 
-/// Every object type the value at each slot of `path` can be, keyed like the type conditions
-/// `merge_batched_response_paths` looks at: (path hash without type conditions, slot).
-/// A slot is left out when its type can't be worked out, and then nothing gets stripped there.
-/// The sets are borrowed from the supergraph, cloning them per merge was most of the time.
-fn possible_types_by_position<'a>(
-    supergraph: &'a SupergraphState,
+/// Whether `type_names` are every type the objects at `position` of `path` can be.
+fn covers_possible_types(
+    supergraph: &SupergraphState,
     root_type: &str,
     path: &MergePath,
-    normalized_path_key: u64,
-) -> HashMap<(u64, usize), &'a HashSet<String>> {
-    let mut result = HashMap::new();
+    position: usize,
+    type_names: &BTreeSet<String>,
+) -> bool {
+    possible_types_at(supergraph, root_type, path, position).is_some_and(|possible_types| {
+        possible_types
+            .iter()
+            .all(|type_name| type_names.contains(type_name))
+    })
+}
+
+impl FetchGraph {
+    /// Finishes the entity calls that took the objects at several spots or of several types while
+    /// the graph was built, see `Batch` in the builder, like batching them here would: a type
+    /// condition that took several types goes when it's every type the objects there can be, and
+    /// a condition on the call moves to the types under the type condition.
+    pub(crate) fn finish_batched_steps(
+        &mut self,
+        steps: impl IntoIterator<Item = NodeIndex>,
+        supergraph: &SupergraphState,
+    ) -> Result<(), FetchGraphError> {
+        let root_type = supergraph
+            .root_type_name(Some(&self.operation_kind))
+            .map_err(|err| FetchGraphError::Internal(err.to_string()))?;
+        for index in steps {
+            let step = self.get_step_data_mut(index)?;
+            // a type that has nothing to fetch, its fields went to other calls
+            let empty: Vec<String> = step
+                .output
+                .iter_selections()
+                .filter(|(_, output)| output.is_empty())
+                .map(|(type_name, _)| type_name.clone())
+                .collect();
+            if empty.len() < step.output.iter_selections().count() {
+                for type_name in &empty {
+                    step.output.remove_definition(type_name);
+                    step.input.remove_definition(type_name);
+                }
+                if let Some(Segment::TypeCondition(type_names, condition)) =
+                    step.response_path.last()
+                {
+                    let mut type_names = BTreeSet::clone(type_names);
+                    type_names.retain(|type_name| !empty.contains(type_name));
+                    let segment = Segment::TypeCondition(Rc::new(type_names), condition.clone());
+                    step.response_path = step
+                        .response_path
+                        .with_segment_at(step.response_path.len() - 1, segment);
+                }
+            }
+            // the type condition at the end goes when its types are every type there. Others
+            // stay until the merges are done: what a step merged into its parent takes goes
+            // under each of their types, see `strip_exhaustive_type_conditions`.
+            if let Some((Segment::TypeCondition(type_names, None), rest)) =
+                step.response_path.inner.split_last()
+            {
+                let position = rest
+                    .iter()
+                    .filter(|segment| !matches!(segment, Segment::TypeCondition(..)))
+                    .count();
+                if type_names.len() > 1
+                    && covers_possible_types(
+                        supergraph,
+                        root_type,
+                        &step.response_path,
+                        position,
+                        type_names,
+                    )
+                {
+                    step.response_path = MergePath::new(rest.to_vec());
+                }
+            }
+            if !step.is_fetching_multiple_types() {
+                continue;
+            }
+            step.move_condition_to_path_types();
+        }
+        Ok(())
+    }
+}
+
+impl FetchGraph {
+    /// Drops a type condition that took several types, while the graph was built, when they're
+    /// every type the objects there can be, like batching does as it merges. After the merges:
+    /// until then, see `add_at_each_path`, merging a step into its parent needs to know them.
+    pub(crate) fn strip_exhaustive_type_conditions(
+        &mut self,
+        supergraph: &SupergraphState,
+    ) -> Result<(), FetchGraphError> {
+        let root_type = supergraph
+            .root_type_name(Some(&self.operation_kind))
+            .map_err(|err| FetchGraphError::Internal(err.to_string()))?;
+        for step in self.graph.node_weights_mut() {
+            let several_types = step.response_path.inner.iter().any(|segment| {
+                matches!(segment, Segment::TypeCondition(type_names, None) if type_names.len() > 1)
+            });
+            if !several_types {
+                continue;
+            }
+            let original = step.response_path.clone();
+            let mut position = 0;
+            let mut kept = Vec::with_capacity(original.len());
+            for segment in original.inner.iter() {
+                match segment {
+                    Segment::TypeCondition(type_names, None)
+                        if type_names.len() > 1
+                            && covers_possible_types(
+                                supergraph, root_type, &original, position, type_names,
+                            ) => {}
+                    Segment::TypeCondition(..) => kept.push(segment.clone()),
+                    segment => {
+                        position += 1;
+                        kept.push(segment.clone());
+                    }
+                }
+            }
+            if kept.len() != original.len() {
+                step.response_path = MergePath::new(kept);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Every object type the value at slot `position` of `path` can be, the way
+/// `merge_batched_response_paths` counts slots: fields and lists, not type conditions. `None` when
+/// its type can't be worked out, and then nothing gets stripped there. Borrowed from the
+/// supergraph, and only for the slot asked about: working out every slot for every merge was
+/// most of what a merge cost.
+fn possible_types_at<'a>(
+    supergraph: &'a SupergraphState,
+    root_type: &'a str,
+    path: &MergePath,
+    position: usize,
+) -> Option<&'a HashSet<String>> {
     // The named type of the value at the current slot, and the type condition on it.
-    let mut current_type = Some(root_type.to_string());
+    let mut current_type = Some(root_type);
     let mut type_condition: Option<&BTreeSet<String>> = None;
-    let mut position = 0;
+    let mut slot = 0;
 
     for segment in path.inner.iter() {
         match segment {
-            Segment::TypeCondition(type_names, _) => type_condition = Some(type_names),
-            Segment::List => position += 1,
+            Segment::TypeCondition(type_names, _) => {
+                type_condition = Some(type_names);
+                continue;
+            }
+            Segment::List => slot += 1,
             Segment::Field(field, _, _) => {
-                let parent_type = type_condition
-                    .and_then(|type_names| type_names.first().cloned())
-                    .or(current_type);
-                current_type = parent_type.and_then(|parent_type| {
-                    supergraph
-                        .field_return_type_name(&parent_type, field.field_name())
-                        .map(str::to_string)
-                });
+                let field_type = |parent_type: &str| {
+                    supergraph.field_return_type_name(parent_type, field.field_name())
+                };
+                current_type = match type_condition {
+                    // under `[T1|T2]` the field can return another type on each, like `[XY]` on
+                    // `T1` and `[XYZ]` on `T2`: only one they all agree on is known
+                    Some(type_names) => {
+                        let mut types = type_names.iter().map(|name| field_type(name));
+                        let first = types.next().flatten();
+                        first.filter(|_| types.all(|other| other == first))
+                    }
+                    None => current_type.and_then(field_type),
+                };
                 type_condition = None;
-                position += 1;
+                slot += 1;
             }
         }
-
-        if matches!(segment, Segment::TypeCondition(..)) {
-            continue;
-        }
-        if let Some(possible_types) = current_type
-            .as_deref()
-            .and_then(|type_name| supergraph.all_possible_types(type_name))
-            // An interface nothing implements has an empty set. "Every type is merged" would be
-            // true for it, so leave it out and keep the type condition.
-            .filter(|possible_types| !possible_types.is_empty())
-        {
-            result.insert((normalized_path_key, position), possible_types);
+        if slot == position {
+            return current_type
+                .and_then(|type_name| supergraph.all_possible_types(type_name))
+                // An interface nothing implements has an empty set. "Every type is merged" would
+                // be true for it, so leave it out and keep the type condition.
+                .filter(|possible_types| !possible_types.is_empty());
         }
     }
 
-    result
+    None
 }
 
-fn merge_batched_response_paths(
+/// Whether two calls' response paths can be one call's: the same once the type conditions are
+/// left out, of one length, with type conditions at the same spots under the same `@skip` or
+/// `@include`, and other types at one spot at most. `a.@.b` and `a.@.b.c` can't, nor
+/// `a.@|[Book].b` and `a.@.b`, nor `|[Book] @skip(if: $x)` and `|[Book]`. `[A].child[X]` and
+/// `[B].child[Y]` can't either: `[A|B].child[X|Y]` also reads the Y children of A and the X
+/// children of B.
+fn paths_batch(left: &MergePath, right: &MergePath) -> bool {
+    if left.len() != right.len() || !left.eq_without_type_castings(right) {
+        return false;
+    }
+    let mut slots_with_other_types = 0;
+    for pair in left.inner.iter().zip(right.inner.iter()) {
+        match pair {
+            (
+                Segment::TypeCondition(left_types, left_condition),
+                Segment::TypeCondition(right_types, right_condition),
+            ) => {
+                if left_condition != right_condition {
+                    return false;
+                }
+                if left_types != right_types {
+                    slots_with_other_types += 1;
+                    if slots_with_other_types > 1 {
+                        return false;
+                    }
+                }
+            }
+            (Segment::TypeCondition(..), _) | (_, Segment::TypeCondition(..)) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn merge_batched_response_paths<'a>(
     me: &MergePath,
     other: &MergePath,
-    normalized_path_key: u64,
-    possible_types_by_position: &HashMap<(u64, usize), &HashSet<String>>,
+    possible_types_at: &dyn Fn(usize) -> Option<&'a HashSet<String>>,
 ) -> MergePath {
     // Merge rule at each slot (type-condition part only):
     // - If non-type-condition shape differs -> keep `me` unchanged
@@ -320,65 +450,50 @@ fn merge_batched_response_paths(
     // send representations without `__typename`.
     //
     // We merge only type-condition information and keep the rest of the path identical.
+    /// The types of the type conditions at `idx`, `None` when there's none, and the first
+    /// condition on them.
     fn consume_type_conditions<'a>(
         path: &'a MergePath,
         idx: &mut usize,
-    ) -> (bool, BTreeSet<&'a str>, Option<&'a Condition>) {
-        let mut had_type_condition = false;
-        let mut type_condition_members = BTreeSet::new();
+    ) -> (Option<BTreeSet<&'a str>>, Option<&'a Condition>) {
+        let mut type_condition_members: Option<BTreeSet<&str>> = None;
         let mut condition = None;
 
         while let Some(Segment::TypeCondition(type_names, type_condition)) = path.inner.get(*idx) {
-            had_type_condition = true;
-            type_condition_members.extend(type_names.iter().map(|s| s.as_str()));
+            type_condition_members
+                .get_or_insert_default()
+                .extend(type_names.iter().map(|s| s.as_str()));
             condition = condition.or(type_condition.as_ref());
             *idx += 1;
         }
 
-        (had_type_condition, type_condition_members, condition)
+        (type_condition_members, condition)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn merged_type_condition_segment(
-        normalized_path_key: u64,
+    /// The type condition at a spot where both sides have one, `None` when it goes.
+    fn merged_type_condition_segment<'a, 'p>(
         non_type_condition_position: usize,
-        type_condition_changed: bool,
-        me_had_type_condition: bool,
-        other_had_type_condition: bool,
-        merged_type_condition_members: BTreeSet<&str>,
+        me_types: BTreeSet<&'p str>,
+        mut other_types: BTreeSet<&'p str>,
         condition: Option<&Condition>,
-        possible_types_by_position: &HashMap<(u64, usize), &HashSet<String>>,
+        possible_types_at: &dyn Fn(usize) -> Option<&'a HashSet<String>>,
     ) -> Option<Segment> {
-        // We keep a type condition only when both sides had one at this position.
-        if !me_had_type_condition
-            || !other_had_type_condition
-            || merged_type_condition_members.is_empty()
-        {
-            return None;
-        }
-
         // If both sides had the same type condition already (for example |[Agency]),
         // keep it to preserve type-conditioned extraction semantics.
         // Example: dropping |[Agency] can send Self/Group values to agency fetches.
-        if !type_condition_changed {
-            return Some(Segment::TypeCondition(
-                Rc::new(
-                    merged_type_condition_members
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect(),
-                ),
-                condition.cloned(),
-            ));
+        let type_condition_changed = me_types != other_types;
+        let mut merged_type_condition_members = me_types;
+        merged_type_condition_members.append(&mut other_types);
+        if merged_type_condition_members.is_empty() {
+            return None;
         }
 
         // Strip the type condition only when the merged types are every type the value there
         // can be. What the siblings happen to ask for isn't enough: with `Animal` being
         // `Cat | Dog | Bird`, dropping `|[Cat|Dog]` would send birds too.
-        let possible_types =
-            possible_types_by_position.get(&(normalized_path_key, non_type_condition_position));
-        if condition.is_none()
-            && possible_types.is_some_and(|possible_types| {
+        if type_condition_changed
+            && condition.is_none()
+            && possible_types_at(non_type_condition_position).is_some_and(|possible_types| {
                 possible_types
                     .iter()
                     .all(|type_name| merged_type_condition_members.contains(type_name.as_str()))
@@ -413,28 +528,21 @@ fn merge_batched_response_paths(
     loop {
         // Read all type-condition segments at the current position from both paths.
         // Both have the same `@include`/`@skip` there, see `can_be_batched_with`.
-        let (me_had_type_condition, me_type_condition_members, condition) =
-            consume_type_conditions(me, &mut me_idx);
-        let (other_had_type_condition, mut other_type_condition_members, _) =
-            consume_type_conditions(other, &mut other_idx);
-        let type_condition_changed = me_type_condition_members != other_type_condition_members;
+        let (me_types, condition) = consume_type_conditions(me, &mut me_idx);
+        let (other_types, _) = consume_type_conditions(other, &mut other_idx);
 
-        // Combine type-condition type names from both sides (for example Book + User).
-        let mut merged_type_condition_members = me_type_condition_members;
-        merged_type_condition_members.append(&mut other_type_condition_members);
-
-        // Keep or remove type condition here based on merged and possible types.
-        if let Some(merged_type_condition_segment) = merged_type_condition_segment(
-            normalized_path_key,
-            non_type_condition_position,
-            type_condition_changed,
-            me_had_type_condition,
-            other_had_type_condition,
-            merged_type_condition_members,
-            condition,
-            possible_types_by_position,
-        ) {
-            merged.push(merged_type_condition_segment);
+        // A type condition stays only when both sides have one here, with both sides' types,
+        // like Book + User, unless they're every type there.
+        if let (Some(me_types), Some(other_types)) = (me_types, other_types) {
+            if let Some(segment) = merged_type_condition_segment(
+                non_type_condition_position,
+                me_types,
+                other_types,
+                condition,
+                possible_types_at,
+            ) {
+                merged.push(segment);
+            }
         }
 
         // Non-type-condition segments must match.
@@ -460,58 +568,6 @@ fn merge_batched_response_paths(
     MergePath::new(merged)
 }
 
-/// Hash the response path while ignoring type-condition members, so sibling type branches group.
-fn normalized_path_hash(path: &MergePath) -> u64 {
-    let mut hasher = DefaultHasher::new();
-
-    for segment in path.inner.iter() {
-        match segment {
-            Segment::Field(field_name, args_hash, condition) => {
-                "Field".hash(&mut hasher);
-                field_name.hash(&mut hasher);
-                args_hash.hash(&mut hasher);
-                match condition {
-                    Some(Condition::Skip(variable)) => {
-                        "Condition(Skip)".hash(&mut hasher);
-                        variable.hash(&mut hasher);
-                    }
-                    Some(Condition::Include(variable)) => {
-                        "Condition(Include)".hash(&mut hasher);
-                        variable.hash(&mut hasher);
-                    }
-                    Some(Condition::SkipAndInclude { skip, include }) => {
-                        "Condition(SkipAndInclude)".hash(&mut hasher);
-                        skip.hash(&mut hasher);
-                        include.hash(&mut hasher);
-                    }
-                    None => "Condition(None)".hash(&mut hasher),
-                }
-            }
-            Segment::List => {
-                "List".hash(&mut hasher);
-            }
-            // Ignore type conditions when building the normalized path hash.
-            Segment::TypeCondition(_, _) => {}
-        }
-    }
-
-    hasher.finish()
-}
-
-/// Keep candidates with different type-condition positions or directives in separate groups.
-fn type_condition_layout_hash(path: &MergePath) -> u64 {
-    let mut hasher = DefaultHasher::new();
-
-    for (position, segment) in path.inner.iter().enumerate() {
-        if let Segment::TypeCondition(_, condition) = segment {
-            position.hash(&mut hasher);
-            condition.hash(&mut hasher);
-        }
-    }
-
-    hasher.finish()
-}
-
 /// More than one type condition in a row. It means "both", which merging them as a union would
 /// get wrong, so such a step isn't batched.
 fn has_stacked_type_conditions(path: &MergePath) -> bool {
@@ -523,7 +579,7 @@ fn has_stacked_type_conditions(path: &MergePath) -> bool {
     })
 }
 
-impl FetchStepData<MultiTypeFetchStep> {
+impl FetchStepData {
     pub fn can_be_batched_with(&self, other: &Self, supergraph: &SupergraphState) -> bool {
         if !self.can_merge_context(other) {
             return false;
@@ -555,32 +611,7 @@ impl FetchStepData<MultiTypeFetchStep> {
             return false;
         }
 
-        // Paths must match after removing type conditions.
-        if !self
-            .response_path
-            .eq_without_type_castings(&other.response_path)
-        {
-            return false;
-        }
-
-        // Paths must have the same length.
-        // Example: a.@.b and a.@.b.c are not compatible.
-        if self.response_path.len() != other.response_path.len() {
-            return false;
-        }
-
-        // Type-condition segments must be in the same positions.
-        // Example: a.@|[Book].b and a.@.b are not compatible.
-        if self
-            .response_path
-            .inner
-            .iter()
-            .zip(other.response_path.inner.iter())
-            .any(|(left, right)| {
-                matches!(left, Segment::TypeCondition(_, _))
-                    != matches!(right, Segment::TypeCondition(_, _))
-            })
-        {
+        if !paths_batch(&self.response_path, &other.response_path) {
             return false;
         }
 
@@ -588,45 +619,9 @@ impl FetchStepData<MultiTypeFetchStep> {
             return false;
         }
 
-        // Type-condition conditions must also match at each position.
-        // Example: |[Book] @skip(if: $x) vs |[Book] with no condition.
-        if self
-            .response_path
-            .inner
-            .iter()
-            .zip(other.response_path.inner.iter())
-            .any(|(left, right)| match (left, right) {
-                (
-                    Segment::TypeCondition(_, left_condition),
-                    Segment::TypeCondition(_, right_condition),
-                ) => left_condition != right_condition,
-                _ => false,
-            })
-        {
-            return false;
-        }
-
         if has_stacked_type_conditions(&self.response_path)
             || has_stacked_type_conditions(&other.response_path)
         {
-            return false;
-        }
-
-        // The types may differ at one slot only. `[A].child[X]` and `[B].child[Y]` would become
-        // `[A|B].child[X|Y]`, which also reads the Y children of A and the X children of B.
-        let slots_with_other_types = self
-            .response_path
-            .inner
-            .iter()
-            .zip(other.response_path.inner.iter())
-            .filter(|(left, right)| {
-                matches!(
-                    (left, right),
-                    (Segment::TypeCondition(left, _), Segment::TypeCondition(right, _)) if left != right
-                )
-            })
-            .count();
-        if slots_with_other_types > 1 {
             return false;
         }
 
@@ -671,8 +666,8 @@ impl FetchStepData<MultiTypeFetchStep> {
 /// either that's the entity's own (`pet|[Cat]` and `pet|[Bird]`, the other side never reaches
 /// it), or the rest of the path is the same and so are the types both sides end up at.
 fn outputs_differ_for_a_shared_type(
-    left: &FetchStepSelections<MultiTypeFetchStep>,
-    right: &FetchStepSelections<MultiTypeFetchStep>,
+    left: &FetchStepSelections,
+    right: &FetchStepSelections,
     supergraph: &SupergraphState,
 ) -> bool {
     // both are sorted by type name
@@ -710,14 +705,14 @@ fn outputs_differ_for_a_shared_type(
 mod tests {
     use std::rc::Rc;
 
-    use ahash::{HashMap, HashMapExt, HashSet};
+    use ahash::HashSet;
 
     use crate::query_planner::{
         ast::merge_path::{Condition, FieldPathSegment, MergePath, Segment},
         planner::plan_nodes::FlattenNodePath,
     };
 
-    use super::{merge_batched_response_paths, normalized_path_hash};
+    use super::merge_batched_response_paths;
 
     fn path(type_name: &str) -> MergePath {
         path_with_condition(&[type_name], None)
@@ -758,9 +753,7 @@ mod tests {
         let me = path_with_condition(&["Book"], condition.clone());
         let other = path_with_condition(&["Book"], condition);
 
-        let normalized_path_key = normalized_path_hash(&me);
-        let merged =
-            merge_batched_response_paths(&me, &other, normalized_path_key, &HashMap::new());
+        let merged = merge_batched_response_paths(&me, &other, &|_| None);
 
         assert_eq!(merged, me);
     }
@@ -772,17 +765,11 @@ mod tests {
         let condition = Some(Condition::Include("a".to_string()));
         let me = path_with_condition(&["Book"], condition.clone());
         let other = path_with_condition(&["User"], condition.clone());
-        let normalized_path_key = normalized_path_hash(&me);
         let possible_types = HashSet::from_iter(["Book".to_string(), "User".to_string()]);
-        let possible_types_by_position =
-            HashMap::from_iter([((normalized_path_key, 2), &possible_types)]);
 
-        let merged = merge_batched_response_paths(
-            &me,
-            &other,
-            normalized_path_key,
-            &possible_types_by_position,
-        );
+        let merged = merge_batched_response_paths(&me, &other, &|position| {
+            (position == 2).then_some(&possible_types)
+        });
 
         assert_eq!(merged, path_with_condition(&["Book", "User"], condition));
     }
@@ -791,21 +778,15 @@ mod tests {
     fn keeps_non_exhaustive_type_list_in_flatten_path() {
         let me = path("Book");
         let other = path("User");
-        let normalized_path_key = normalized_path_hash(&me);
         let possible_types = HashSet::from_iter([
             "Book".to_string(),
             "User".to_string(),
             "Magazine".to_string(),
         ]);
-        let possible_types_by_position =
-            HashMap::from_iter([((normalized_path_key, 2), &possible_types)]);
 
-        let merged = merge_batched_response_paths(
-            &me,
-            &other,
-            normalized_path_key,
-            &possible_types_by_position,
-        );
+        let merged = merge_batched_response_paths(&me, &other, &|position| {
+            (position == 2).then_some(&possible_types)
+        });
 
         assert_eq!(
             format!("{}", FlattenNodePath::from(merged)),
@@ -817,17 +798,11 @@ mod tests {
     fn strips_type_list_when_type_conditions_are_exhaustive() {
         let me = path("Book");
         let other = path("User");
-        let normalized_path_key = normalized_path_hash(&me);
         let possible_types = HashSet::from_iter(["Book".to_string(), "User".to_string()]);
-        let possible_types_by_position =
-            HashMap::from_iter([((normalized_path_key, 2), &possible_types)]);
 
-        let merged = merge_batched_response_paths(
-            &me,
-            &other,
-            normalized_path_key,
-            &possible_types_by_position,
-        );
+        let merged = merge_batched_response_paths(&me, &other, &|position| {
+            (position == 2).then_some(&possible_types)
+        });
 
         assert_eq!(
             format!("{}", FlattenNodePath::from(merged)),

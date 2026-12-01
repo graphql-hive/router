@@ -37,8 +37,8 @@ pub(crate) mod join_union;
 
 fn normalize_fields_argument_value_mut(
     supergraph: &SupergraphState,
+    graph_id: &str,
     type_name: &str,
-    subgraph_name: &str,
     fields_str: &str,
 ) -> SelectionSet<'static, String> {
     let selection_set_str = format!("{{{fields_str}}}");
@@ -54,7 +54,7 @@ fn normalize_fields_argument_value_mut(
             mutation: supergraph.mutation_type.as_deref(),
             subscription: supergraph.subscription_type.as_deref(),
         }),
-        Some(subgraph_name),
+        Some(graph_id),
     )
     .unwrap_or_else(|err| panic!("Normalization error: {err}"));
 
@@ -107,7 +107,7 @@ pub struct FederationRules;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct SelectionCacheKey<'a> {
-    subgraph_name: &'a str,
+    graph_id: &'a str,
     type_name: &'a str,
     selection: &'a str,
 }
@@ -124,12 +124,12 @@ impl<'a> CachedFederationRules<'a> {
     fn parse_selection(
         &mut self,
         supergraph: &'a SupergraphState,
-        subgraph_name: &'a str,
+        graph_id: &'a str,
         type_name: &'a str,
         selection: &'a str,
     ) -> Arc<QuerySelectionSet<'static, String>> {
         let key = SelectionCacheKey {
-            subgraph_name,
+            graph_id,
             type_name,
             selection,
         };
@@ -138,10 +138,7 @@ impl<'a> CachedFederationRules<'a> {
         }
 
         let selection_set = Arc::new(normalize_fields_argument_value_mut(
-            supergraph,
-            type_name,
-            subgraph_name,
-            selection,
+            supergraph, graph_id, type_name, selection,
         ));
         self.selections.insert(key, Arc::clone(&selection_set));
         selection_set
@@ -150,12 +147,12 @@ impl<'a> CachedFederationRules<'a> {
     fn parse_type_aware_selection(
         &mut self,
         supergraph: &'a SupergraphState,
-        subgraph_name: &'a str,
+        graph_id: &'a str,
         type_name: &'a str,
         selection: &'a str,
     ) -> Arc<TypeAwareSelection<'a>> {
         let key = SelectionCacheKey {
-            subgraph_name,
+            graph_id,
             type_name,
             selection,
         };
@@ -163,7 +160,7 @@ impl<'a> CachedFederationRules<'a> {
             return Arc::clone(selection);
         }
 
-        let selection_set = self.parse_selection(supergraph, subgraph_name, type_name, selection);
+        let selection_set = self.parse_selection(supergraph, graph_id, type_name, selection);
         let selection = Arc::new(TypeAwareSelection {
             type_name,
             selection_set: selection_set.as_ref().clone().into(),
@@ -176,44 +173,58 @@ impl<'a> CachedFederationRules<'a> {
     pub(crate) fn parse_key(
         &mut self,
         supergraph: &'a SupergraphState,
-        subgraph_name: &'a str,
+        graph_id: &'a str,
         type_name: &'a str,
         key: &'a str,
     ) -> Arc<TypeAwareSelection<'a>> {
-        self.parse_type_aware_selection(supergraph, subgraph_name, type_name, key)
+        self.parse_type_aware_selection(supergraph, graph_id, type_name, key)
     }
 
     pub(crate) fn parse_requires(
         &mut self,
         supergraph: &'a SupergraphState,
-        subgraph_name: &'a str,
+        graph_id: &'a str,
         type_name: &'a str,
         requires: &'a str,
     ) -> Arc<TypeAwareSelection<'a>> {
-        self.parse_type_aware_selection(supergraph, subgraph_name, type_name, requires)
+        self.parse_type_aware_selection(supergraph, graph_id, type_name, requires)
     }
 
     pub(crate) fn parse_provides(
         &mut self,
         supergraph: &'a SupergraphState,
         join_field: &'a JoinFieldDirective,
-        subgraph_name: &'a str,
+        graph_id: &'a str,
         type_name: &'a str,
     ) -> Option<Arc<QuerySelectionSet<'static, String>>> {
         let provides = join_field.provides.as_deref()?;
-        Some(self.parse_selection(supergraph, subgraph_name, type_name, provides))
+        Some(self.parse_selection(supergraph, graph_id, type_name, provides))
     }
 }
 
 impl FederationRules {
+    /// A field set like `"id"` or `"... on Book { title }"`, as written. `None` when it doesn't
+    /// parse.
+    pub fn parse_field_set(fields: &str) -> Option<SelectionSet<'static, String>> {
+        let document = parse_query::<String>(&format!("{{{fields}}}"))
+            .ok()?
+            .into_static();
+        match document.definitions.into_iter().next()? {
+            Definition::Operation(OperationDefinition::SelectionSet(selection_set)) => {
+                Some(selection_set)
+            }
+            _ => None,
+        }
+    }
+
     pub fn parse_key<'a>(
         supergraph: &SupergraphState,
-        subgraph_name: &'a str,
+        graph_id: &'a str,
         type_name: &'a str,
         key: &str,
     ) -> TypeAwareSelection<'a> {
         let selection_set =
-            normalize_fields_argument_value_mut(supergraph, type_name, subgraph_name, key);
+            normalize_fields_argument_value_mut(supergraph, graph_id, type_name, key);
         TypeAwareSelection {
             type_name,
             selection_set: selection_set.into(),
@@ -222,7 +233,7 @@ impl FederationRules {
 
     pub fn parse_context_selection<'a>(
         supergraph: &SupergraphState,
-        subgraph_name: &str,
+        graph_id: &str,
         type_name: &'a str,
         selection: &str,
     ) -> TypeAwareSelection<'a> {
@@ -235,7 +246,7 @@ impl FederationRules {
             selection
         };
         let mut selection_set =
-            normalize_fields_argument_value_mut(supergraph, type_name, subgraph_name, fields);
+            normalize_fields_argument_value_mut(supergraph, graph_id, type_name, fields);
         selection_set.items.retain(|selection| {
             let Selection::InlineFragment(fragment) = selection else {
                 return true;
@@ -259,33 +270,6 @@ impl FederationRules {
             type_name,
             selection_set: selection_set.into(),
         }
-    }
-
-    pub fn parse_provides(
-        supergraph: &SupergraphState,
-        join_field: &JoinFieldDirective,
-        subgraph_name: &str,
-        type_name: &str,
-    ) -> Option<SelectionSet<'static, String>> {
-        if let Some(provides) = &join_field.provides {
-            return Some(normalize_fields_argument_value_mut(
-                supergraph,
-                type_name,
-                subgraph_name,
-                provides,
-            ));
-        }
-
-        None
-    }
-
-    pub fn parse_requires(
-        supergraph: &SupergraphState,
-        subgraph_name: &str,
-        type_name: &str,
-        requires: &str,
-    ) -> SelectionSet<'static, String> {
-        normalize_fields_argument_value_mut(supergraph, type_name, subgraph_name, requires)
     }
 
     /// Parses a single `@listSize(sizedFields: [...])` entry, written in

@@ -50,7 +50,7 @@ fn abstract_type_benchmarks(c: &mut Criterion) {
         }
         "#,
     );
-    let normalized = normalize_operation(&planner.supergraph, &document, None)
+    let normalized = normalize_operation(planner.supergraph(), &document, None)
         .expect("Failed to normalize operation");
     let (root_type_name, plan) =
         ProjectionPlan::from_operation(normalized.executable_operation(), &schema_metadata);
@@ -136,7 +136,7 @@ fn list_benchmarks(c: &mut Criterion) {
             "{{ items {{ {} }} }}",
             keys.iter().rev().cloned().collect::<Vec<_>>().join(" ")
         ));
-        let normalized = normalize_operation(&planner.supergraph, &document, None)
+        let normalized = normalize_operation(planner.supergraph(), &document, None)
             .expect("Failed to normalize operation");
         let (root_type_name, plan) =
             ProjectionPlan::from_operation(normalized.executable_operation(), &schema_metadata);

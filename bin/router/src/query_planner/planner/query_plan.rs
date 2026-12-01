@@ -1,5 +1,4 @@
 use smallvec::smallvec;
-use std::collections::VecDeque;
 
 use petgraph::{
     graph::NodeIndex,
@@ -8,9 +7,8 @@ use petgraph::{
 
 use crate::query_planner::{
     planner::{
-        fetch::state::MultiTypeFetchStep,
-        plan_nodes::{planning::PlanNode, FetchIdList},
-        query_plan::optimize::{optimize_root_node, optimize_top_level_sequence},
+        plan_nodes::{finish_drafts, planning::PlanNode, FetchIdList},
+        query_plan::optimize::optimize_parallel_node,
         QueryPlannerOptions,
     },
     state::supergraph_state::SupergraphState,
@@ -18,9 +16,7 @@ use crate::query_planner::{
 };
 
 use super::{
-    error::QueryPlanError,
-    fetch::fetch_graph::FetchGraph,
-    plan_nodes::planning::{ParallelNode, QueryPlan, SequenceNode},
+    error::QueryPlanError, fetch::fetch_graph::FetchGraph, plan_nodes::planning::QueryPlan,
 };
 
 mod entity_reuse;
@@ -31,7 +27,7 @@ pub static QUERY_PLAN_KIND: &str = "QueryPlan";
 
 #[tracing::instrument(level = "trace", skip_all)]
 pub fn build_query_plan_from_fetch_graph(
-    fetch_graph: FetchGraph<MultiTypeFetchStep>,
+    fetch_graph: FetchGraph,
     supergraph: &SupergraphState,
     options: &QueryPlannerOptions,
     cancellation_token: &CancellationToken,
@@ -48,7 +44,8 @@ pub fn build_query_plan_from_fetch_graph(
             .filter(|edge| edge.source() != root_index)
             .count() as u32;
     }
-    let mut queue: VecDeque<NodeIndex> = VecDeque::new();
+    // the steps of the next wave
+    let mut queue: Vec<NodeIndex> = Vec::new();
     let mut planned_nodes_count = 0;
 
     // Initialize the queue with direct children of the root_index.
@@ -56,7 +53,7 @@ pub fn build_query_plan_from_fetch_graph(
     for edge in fetch_graph.children_of(root_index) {
         let child_index = edge.target();
         if unplanned_parents[child_index.index()] == 0 {
-            queue.push_back(child_index);
+            queue.push(child_index);
         } else {
             return Err(QueryPlanError::Internal(format!(
                 "Root's child ({}) has more than one parent",
@@ -91,19 +88,12 @@ pub fn build_query_plan_from_fetch_graph(
 
     while !queue.is_empty() || later.iter().any(|steps| !steps.is_empty()) {
         if let Some(steps) = later.get_mut(wave) {
-            queue.extend(steps.drain(..));
+            queue.append(steps);
         }
         let mut current_wave_nodes: Vec<PlanNode> = Vec::new();
         let mut current_wave_steps = Vec::new();
-        let wave_size = queue.len();
-
-        for _ in 0..wave_size {
-            let step_index = queue.pop_front().ok_or_else(|| {
-                QueryPlanError::Internal(String::from(
-                    "Failed to pop a step from the queue. Queue should not be empty",
-                ))
-            })?;
-
+        // what's ready now becomes this wave, what it makes ready goes to the next one
+        for step_index in std::mem::take(&mut queue) {
             let step_data = fetch_graph.get_step_data(step_index)?;
             // the waves only keep the order, the fetch keeps what it really waits for. The root
             // provides nothing, so it doesn't add anything here
@@ -115,7 +105,7 @@ pub fn build_query_plan_from_fetch_graph(
             depends_on.dedup();
             // inline for one or two ids, so the copy doesn't allocate
             let node =
-                PlanNode::from_fetch_step(step_data, supergraph, options, depends_on.clone());
+                PlanNode::from_fetch_step(step_data, supergraph, options, depends_on.clone())?;
             provides[step_index.index()] = match node {
                 Some(_) => smallvec![step_data.id],
                 None => depends_on,
@@ -148,7 +138,7 @@ pub fn build_query_plan_from_fetch_graph(
                             }
                             later[child_wave].push(child_index);
                         }
-                        _ => queue.push_back(child_index),
+                        _ => queue.push(child_index),
                     }
                 }
             }
@@ -159,13 +149,13 @@ pub fn build_query_plan_from_fetch_graph(
         }
 
         wave += 1;
-        // a wave can end up empty when none of its fetches would ever run
+        // entity calls of a wave to one subgraph share a request
         if current_wave_nodes.len() > 1 {
-            overall_plan_sequence.push(PlanNode::Parallel(ParallelNode {
-                nodes: current_wave_nodes,
-            }));
-        } else {
-            overall_plan_sequence.extend(current_wave_nodes);
+            current_wave_nodes = optimize_parallel_node(current_wave_nodes, supergraph, options)?;
+        }
+        // a wave can end up empty when none of its fetches would ever run
+        if !current_wave_nodes.is_empty() {
+            overall_plan_sequence.push(PlanNode::parallel(current_wave_nodes));
         }
     }
 
@@ -186,18 +176,8 @@ pub fn build_query_plan_from_fetch_graph(
         return Ok(QueryPlan::empty());
     }
 
-    // First do light top-level normalization (e.g. flatten nested Sequence wrappers).
-    let overall_plan_sequence = optimize_top_level_sequence(overall_plan_sequence);
-
-    let root_node = match overall_plan_sequence.len() == 1 {
-        true => overall_plan_sequence.into_iter().next().unwrap(),
-        false => PlanNode::Sequence(SequenceNode {
-            nodes: overall_plan_sequence,
-        }),
-    };
-
-    // Then run full recursive optimization + batching rewrites.
-    let root_node = optimize_root_node(root_node, supergraph, options)?;
+    let mut root_node = PlanNode::sequence(overall_plan_sequence);
+    finish_drafts(&mut root_node, supergraph)?;
 
     QueryPlan::new(Some(root_node))
 }

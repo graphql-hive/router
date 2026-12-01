@@ -2,9 +2,9 @@ use ahash::{HashMap, HashMapExt};
 
 use crate::query_planner::ast::minification::error::MinificationError;
 use crate::query_planner::ast::minification::selection_id::{generate_selection_id, SelectionId};
+use crate::query_planner::ast::minification::Types;
 use crate::query_planner::ast::selection_item::SelectionItem;
 use crate::query_planner::ast::selection_set::SelectionSet;
-use crate::query_planner::state::supergraph_state::SupergraphState;
 
 pub struct Stats {
     state: HashMap<SelectionId, usize>,
@@ -14,7 +14,7 @@ pub struct Stats {
 impl Stats {
     pub fn from_operation(
         selection_set: &SelectionSet,
-        supergraph: &SupergraphState,
+        types: Types,
         root_type_name: &str,
     ) -> Result<Self, MinificationError> {
         let mut stats = Self {
@@ -22,7 +22,7 @@ impl Stats {
             contains_duplicates: false,
         };
 
-        walk_and_collect_stats(&mut stats, supergraph, selection_set, root_type_name)?;
+        walk_and_collect_stats(&mut stats, types, selection_set, root_type_name)?;
         Ok(stats)
     }
 
@@ -48,7 +48,7 @@ impl Stats {
 
 fn walk_and_collect_stats(
     stats: &mut Stats,
-    supergraph: &SupergraphState,
+    types: Types,
     selection_set: &SelectionSet,
     type_name: &str,
 ) -> Result<(), MinificationError> {
@@ -63,7 +63,8 @@ fn walk_and_collect_stats(
         return Ok(());
     }
 
-    let type_def = supergraph
+    let type_def = types
+        .supergraph
         .definitions
         .get(type_name)
         .ok_or_else(|| MinificationError::TypeNotFound(type_name.to_string()))?;
@@ -97,7 +98,7 @@ fn walk_and_collect_stats(
                             SelectionItem::InlineFragment(fragment) => {
                                 walk_and_collect_stats(
                                     stats,
-                                    supergraph,
+                                    types,
                                     &fragment.selections,
                                     &fragment.type_condition,
                                 )?;
@@ -110,23 +111,19 @@ fn walk_and_collect_stats(
                     continue;
                 }
 
-                let child_type_name = type_def
-                    .fields()
-                    .get(&field.name)
-                    .ok_or_else(|| {
+                let child_type_name =
+                    types.field_type(type_name, &field.name).ok_or_else(|| {
                         MinificationError::FieldNotFound(
                             field.name.clone(),
                             type_def.name().to_string(),
                         )
-                    })?
-                    .field_type
-                    .inner_type();
-                walk_and_collect_stats(stats, supergraph, &field.selections, child_type_name)?;
+                    })?;
+                walk_and_collect_stats(stats, types, &field.selections, child_type_name)?;
             }
             SelectionItem::InlineFragment(fragment) => {
                 walk_and_collect_stats(
                     stats,
-                    supergraph,
+                    types,
                     &fragment.selections,
                     &fragment.type_condition,
                 )?;

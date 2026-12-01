@@ -79,6 +79,8 @@ mod max_directives;
 #[cfg(test)]
 mod max_tokens;
 #[cfg(test)]
+mod mutation_stops_on_null;
+#[cfg(test)]
 mod operation_name;
 #[cfg(test)]
 mod override_subgraph_urls;

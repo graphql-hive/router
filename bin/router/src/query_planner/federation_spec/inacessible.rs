@@ -18,15 +18,3 @@ impl FederationDirective for InaccessibleDirective {
         Self
     }
 }
-
-impl Ord for InaccessibleDirective {
-    fn cmp(&self, _other: &Self) -> std::cmp::Ordering {
-        std::cmp::Ordering::Equal
-    }
-}
-
-impl PartialOrd for InaccessibleDirective {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}

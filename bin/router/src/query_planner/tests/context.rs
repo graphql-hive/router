@@ -952,6 +952,56 @@ fn interface_context() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The client selects `prop` too, so its own fetch from `b` returns what the context needs, and
+/// the fetch made only for the context is dropped. The consumer then reads its context from
+/// the client's fetch, and lists that one as its producer: the merges go by that list.
+#[test]
+fn context_producer_dropped_for_the_clients_fetch_is_replaced() -> Result<(), Box<dyn Error>> {
+    use crate::query_planner::{
+        ast::normalization::normalize_operation,
+        graph::{edge::PlannerOverrideContext, Graph},
+        planner::{
+            best::find_best_combination, fetch::fetch_graph::build_fetch_graph_from_query_tree,
+            walker::walk_operation, QueryPlannerOptions,
+        },
+        utils::cancellation::CancellationToken,
+    };
+
+    let schema = parse_schema(&read_supergraph(
+        "fixture/tests/context-remote-producer.supergraph.graphql",
+    ));
+    let state = SupergraphState::new(&schema);
+    let graph = Graph::graph_from_supergraph_state(&state)?;
+    for query in ["{ t { u { id field } } }", "{ t { prop u { id field } } }"] {
+        let operation = normalize_operation(&state, &parse_operation(query), None)?.operation;
+        let overrides = PlannerOverrideContext::default();
+        let token = CancellationToken::new();
+        let paths = walk_operation(&graph, &state, &overrides, &operation, &token, None)?;
+        let tree = find_best_combination(&graph, paths, &token)?;
+        let fetch_graph = build_fetch_graph_from_query_tree(
+            &graph,
+            &state,
+            &overrides,
+            tree,
+            &operation,
+            &QueryPlannerOptions::default(),
+            &token,
+        )?;
+        let ids: Vec<_> = fetch_graph.all_nodes().map(|(_, step)| step.id).collect();
+        let producers: Vec<_> = fetch_graph
+            .all_nodes()
+            .flat_map(|(_, step)| step.context_producers.iter().copied())
+            .collect();
+        assert_eq!(producers.len(), 1, "{query}: one producer");
+        assert!(
+            producers.iter().all(|id| ids.contains(id)),
+            "{query}: producers {producers:?} not all in {ids:?}"
+        );
+    }
+
+    Ok(())
+}
+
 #[test]
 fn remote_context_producer_precedes_consumer() -> Result<(), Box<dyn Error>> {
     let plan = build_query_plan_with_defaults(
@@ -3123,7 +3173,7 @@ fn context_in_requires_selection_is_unsupported() {
     )
     .unwrap_err();
 
-    insta::assert_snapshot!(error, @"@fromContext on a field selected by @requires or another @fromContext selection is not supported");
+    insta::assert_snapshot!(error, @"failed to build fetch graph: @fromContext on a field selected by @requires or another @fromContext selection is not supported");
 }
 
 #[test]
@@ -3143,7 +3193,7 @@ fn context_is_unsatisfiable_without_an_ancestor_or_a_resolvable_selection() {
         .unwrap_err();
 
         insta::allow_duplicates! {
-            insta::assert_snapshot!(error, @"No paths found for selection item: amount");
+            insta::assert_snapshot!(error, @"walker failed to locate path: No paths found for selection item: amount");
         }
     }
 }
@@ -3179,7 +3229,7 @@ fn context_requires_a_locally_resolvable_entity_key() {
         .unwrap_err();
 
         insta::allow_duplicates! {
-            insta::assert_snapshot!(error, @"No paths found for selection item: amount");
+            insta::assert_snapshot!(error, @"walker failed to locate path: No paths found for selection item: amount");
         }
     }
 }
@@ -3571,6 +3621,108 @@ fn same_context_value_under_a_condition_shares_its_variable() -> Result<(), Box<
             }
             fragment a on Transaction {
               amountInUserCurrency(currencyCode: $__context_0)
+            }
+          },
+        },
+      },
+    },
+    "#);
+
+    Ok(())
+}
+
+/// `foo` and `bar` read their context from `customer`, under `accounts @include(if: $a)`, so the
+/// context fields go in `... on Customer @include(if: $a)` of the root fetch. `bar`'s context
+/// reads `identifiers { wid }`, and `wid` needs another fetch into the same `identifiers`: its
+/// path doesn't say it's in that fragment, and merging it in failed to find `customer.identifiers`.
+#[test]
+fn context_fields_under_a_conditional_field_merge_into_their_fragment() -> Result<(), Box<dyn Error>>
+{
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/context-merged-arguments.supergraph.graphql",
+        parse_operation(
+            "query ($a: Boolean!) { customer { accounts @include(if: $a) { foo { id } bar { id } } } }",
+        ),
+    )?;
+    insta::assert_snapshot!(plan.to_string(), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "b") {
+          query ($a:Boolean!) {
+            customer {
+              __typename
+              id
+              ... on Customer @include(if: $a) {
+                __typename
+                identifiers {
+                  __typename
+                  id5
+                  id
+                  id2
+                  id3
+                }
+                mid
+                id
+              }
+            }
+          }
+        },
+        Parallel {
+          Flatten(path: "customer.identifiers") {
+            Fetch(service: "a", if: $a) {
+              {
+                ... on Identifiers {
+                  __typename
+                  id2
+                  id3
+                  id
+                }
+              } =>
+              {
+                ... on Identifiers {
+                  wid
+                }
+              }
+            },
+          },
+          Flatten(path: "customer") {
+            Fetch(service: "c", if: $a) {
+              {
+                ... on Customer {
+                  __typename
+                  id
+                }
+              } =>
+              ($__context_0:ID,$__context_1:ID) {
+                ... on Customer {
+                  __typename
+                  id
+                  accounts {
+                    __typename
+                    id
+                    foo(ctx_id5: $__context_0, ctx_mid: $__context_1) {
+                      id
+                    }
+                  }
+                }
+              }
+            },
+          },
+        },
+        Flatten(path: "customer.accounts") {
+          Fetch(service: "d", if: $a) {
+            {
+              ... on Accounts {
+                __typename
+                id
+              }
+            } =>
+            ($__context_2:ID) {
+              ... on Accounts {
+                bar(ctx_wid: $__context_2) {
+                  id
+                }
+              }
             }
           },
         },

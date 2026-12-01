@@ -23,18 +23,6 @@ impl FederationDirective for AuthenticatedDirective {
     }
 }
 
-impl Ord for AuthenticatedDirective {
-    fn cmp(&self, _other: &Self) -> std::cmp::Ordering {
-        std::cmp::Ordering::Equal
-    }
-}
-
-impl PartialOrd for AuthenticatedDirective {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct RequiresScopesDirective {
     pub scopes: AstValue,
@@ -76,18 +64,6 @@ impl FederationDirective for RequiresScopesDirective {
     }
 }
 
-impl Ord for RequiresScopesDirective {
-    fn cmp(&self, _other: &Self) -> std::cmp::Ordering {
-        std::cmp::Ordering::Equal
-    }
-}
-
-impl PartialOrd for RequiresScopesDirective {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PolicyDirective {
     pub policies: AstValue,
@@ -120,17 +96,5 @@ impl FederationDirective for PolicyDirective {
         }
 
         result
-    }
-}
-
-impl Ord for PolicyDirective {
-    fn cmp(&self, _other: &Self) -> std::cmp::Ordering {
-        std::cmp::Ordering::Equal
-    }
-}
-
-impl PartialOrd for PolicyDirective {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
     }
 }

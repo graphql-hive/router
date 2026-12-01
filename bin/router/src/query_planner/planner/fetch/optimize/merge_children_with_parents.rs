@@ -7,10 +7,9 @@ use crate::query_planner::planner::fetch::{
     error::FetchGraphError,
     fetch_graph::FetchGraph,
     optimize::utils::{perform_fetch_step_merge, MergedSteps},
-    state::MultiTypeFetchStep,
 };
 
-impl FetchGraph<MultiTypeFetchStep> {
+impl FetchGraph {
     #[instrument(level = "trace", skip_all)]
     pub(crate) fn merge_children_with_parents(&mut self) -> Result<(), FetchGraphError> {
         let root_index = self

@@ -14,14 +14,14 @@ use tracing::instrument;
 
 use crate::query_planner::{
     planner::{
-        fetch::{error::FetchGraphError, fetch_graph::FetchGraph, state::MultiTypeFetchStep},
+        fetch::{error::FetchGraphError, fetch_graph::FetchGraph},
         QueryPlannerOptions,
     },
     state::supergraph_state::SupergraphState,
     utils::cancellation::CancellationToken,
 };
 
-impl FetchGraph<MultiTypeFetchStep> {
+impl FetchGraph {
     #[instrument(level = "trace", skip_all)]
     pub fn optimize(
         &mut self,
@@ -61,6 +61,7 @@ impl FetchGraph<MultiTypeFetchStep> {
                 break;
             }
         }
+        self.strip_exhaustive_type_conditions(supergraph_state)?;
         self.fix_conflicting_type_mismatches(supergraph_state)?;
 
         Ok(())

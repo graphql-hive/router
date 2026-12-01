@@ -4,20 +4,64 @@ use crate::query_planner::ast::minification::transform::transform_operation;
 use crate::query_planner::ast::{
     minification::error::MinificationError, operation::OperationDefinition,
 };
-use crate::query_planner::state::supergraph_state::{OperationKind, SupergraphState};
+use crate::query_planner::state::subgraph_state::SubgraphState;
+use crate::query_planner::state::supergraph_state::{OperationKind, SubgraphName, SupergraphState};
 
 pub mod error;
 mod selection_id;
 mod stats;
 mod transform;
 
+/// `subgraph` is the one the operation goes to. A fragment pulled out of it is named after the
+/// type its fields return there, the supergraph's without one.
 pub fn minify_operation(
     operation: OperationDefinition,
     supergraph: &SupergraphState,
+    subgraph: Option<&str>,
 ) -> Result<Document, MinificationError> {
+    let types = Types {
+        supergraph,
+        subgraph: subgraph.and_then(|subgraph| {
+            supergraph
+                .subgraphs_state
+                .get(&SubgraphName(subgraph.to_string()))
+        }),
+    };
     let root_type_name = get_root_type_name(&operation, supergraph)?.to_string();
-    let stats = Stats::from_operation(&operation.selection_set, supergraph, &root_type_name)?;
-    transform_operation(supergraph, stats, &root_type_name, operation)
+    let stats = Stats::from_operation(&operation.selection_set, types, &root_type_name)?;
+    transform_operation(types, stats, &root_type_name, operation)
+}
+
+/// The types an operation reads, as the subgraph it goes to has them.
+#[derive(Clone, Copy)]
+struct Types<'a> {
+    supergraph: &'a SupergraphState,
+    subgraph: Option<&'a SubgraphState>,
+}
+
+impl<'a> Types<'a> {
+    /// The type `field_name` of `type_name` returns in the subgraph. A field the subgraph narrows,
+    /// like `media: [Book]` where the supergraph says `[Media]`, returns `Book` there, and the
+    /// subgraph may not have `Media` at all. The supergraph's type when the subgraph doesn't list
+    /// the field.
+    fn field_type(&self, type_name: &str, field_name: &str) -> Option<&'a str> {
+        let narrowed = self
+            .subgraph
+            .and_then(|subgraph| subgraph.definitions.get(type_name)?.field(field_name))
+            .and_then(|field| field.join_field.as_ref()?.type_in_graph.as_ref());
+        match narrowed {
+            Some(field_type) => Some(field_type.inner_type()),
+            None => Some(
+                self.supergraph
+                    .definitions
+                    .get(type_name)?
+                    .fields()
+                    .get(field_name)?
+                    .field_type
+                    .inner_type(),
+            ),
+        }
+    }
 }
 
 fn get_root_type_name<'a>(
@@ -257,7 +301,7 @@ mod tests {
         "
         );
 
-        let document = minify_operation(operation, &supergraph).expect("Failed to minify");
+        let document = minify_operation(operation, &supergraph, None).expect("Failed to minify");
 
         // After minification
         insta::assert_snapshot!(

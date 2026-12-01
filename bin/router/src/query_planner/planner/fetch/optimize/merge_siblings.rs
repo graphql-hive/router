@@ -8,21 +8,14 @@ use petgraph::{graph::NodeIndex, Direction};
 use rustc_hash::FxHasher;
 use tracing::{instrument, trace};
 
-use crate::query_planner::{
-    ast::merge_path::Segment,
-    planner::fetch::{
-        error::FetchGraphError,
-        fetch_graph::FetchGraph,
-        fetch_step_data::FetchStepData,
-        optimize::utils::{perform_fetch_step_merge, MergedSteps},
-        state::MultiTypeFetchStep,
-    },
-    state::supergraph_state::SubgraphName,
+use crate::query_planner::planner::fetch::{
+    error::FetchGraphError,
+    fetch_graph::FetchGraph,
+    fetch_step_data::FetchStepData,
+    optimize::utils::{hash_response_path, perform_fetch_step_merge, MergedSteps},
 };
 
-type SiblingGroupKey = (SubgraphName, u64);
-
-impl FetchGraph<MultiTypeFetchStep> {
+impl FetchGraph {
     #[instrument(level = "trace", skip_all)]
     pub(crate) fn merge_siblings(&mut self) -> Result<(), FetchGraphError> {
         let root_index = self
@@ -49,7 +42,7 @@ impl FetchGraph<MultiTypeFetchStep> {
                 .map(|(index, _)| index)
                 .collect();
 
-            let mut group_indexes = HashMap::<SiblingGroupKey, usize>::new();
+            let mut group_indexes = HashMap::<u64, usize>::new();
             let mut groups = Vec::<Vec<NodeIndex>>::new();
 
             for sibling_index in siblings {
@@ -60,7 +53,11 @@ impl FetchGraph<MultiTypeFetchStep> {
                 }
 
                 let step = self.get_step_data(sibling_index)?;
-                let group_key = (step.service_name.clone(), response_path_shape_hash(step));
+                // the subgraph, and the path without the fields' arguments
+                let mut hasher = FxHasher::default();
+                step.service_name.hash(&mut hasher);
+                hash_response_path(&step.response_path, false, true, &mut hasher);
+                let group_key = hasher.finish();
                 let group_index = match group_indexes.get(&group_key) {
                     Some(&group_index) => group_index,
                     None => {
@@ -122,46 +119,17 @@ impl FetchGraph<MultiTypeFetchStep> {
     }
 }
 
-fn response_path_shape_hash(step: &FetchStepData<MultiTypeFetchStep>) -> u64 {
-    let mut hasher = FxHasher::default();
-
-    for segment in step.response_path.inner.iter() {
-        match segment {
-            Segment::Field(field_path, _, condition) => {
-                0u8.hash(&mut hasher);
-                field_path.hash(&mut hasher);
-                condition.hash(&mut hasher);
-            }
-            Segment::List => 1u8.hash(&mut hasher),
-            Segment::TypeCondition(types, condition) => {
-                2u8.hash(&mut hasher);
-                for type_name in types.iter() {
-                    type_name.hash(&mut hasher);
-                }
-                condition.hash(&mut hasher);
-            }
-        }
-    }
-
-    hasher.finish()
-}
-
-impl FetchStepData<MultiTypeFetchStep> {
+impl FetchStepData {
     pub(crate) fn can_merge_siblings(
         &self,
         self_index: NodeIndex,
         other_index: NodeIndex,
         other: &Self,
-        fetch_graph: &FetchGraph<MultiTypeFetchStep>,
+        fetch_graph: &FetchGraph,
     ) -> bool {
-        // First, check if the base conditions for merging are met.
-        let can_merge_base = self.can_merge(self_index, other_index, other, fetch_graph);
-
-        if fetch_graph.is_ancestor_or_descendant(self_index, other_index) {
-            // Looks like they depend on each other
-            return false;
-        }
-
-        can_merge_base
+        // the base conditions first, the graph search for one depending on the other only when
+        // they hold
+        self.can_merge(self_index, other_index, other, fetch_graph)
+            && !fetch_graph.is_ancestor_or_descendant(self_index, other_index)
     }
 }

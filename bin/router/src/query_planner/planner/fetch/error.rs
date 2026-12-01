@@ -12,18 +12,12 @@ pub enum FetchGraphError {
     GraphFailure(#[from] GraphError),
     #[error("Missing FetchStep: {0} {1}")]
     MissingStep(usize, String),
-    #[error("Missing parent of FetchStep: {0}")]
-    MissingParent(usize),
     #[error("Expected an index, got None")]
     IndexNone,
     #[error("No step holds the object the entity call [{0}] extends")]
     MissingEntityOwner(usize),
     #[error("Subgraph name: {0}")]
     MissingSubgraphName(Box<str>),
-    #[error("Missing requirement tree for @requires")]
-    MissingRequirement,
-    #[error("Expected a single children of the @requires query tree node")]
-    ManyChildrenOfRequirement,
     #[error("Expected to have one root step, but found: {0}")]
     NonSingleRootStep(usize),
     #[error("Expected different indexes: {0}")]
@@ -32,10 +26,6 @@ pub enum FetchGraphError {
     SatisfiableKeyFailure(#[from] WalkOperationError),
     #[error("Expected a FetchStep with Mutation to have its order defined")]
     MutationStepWithNoOrder,
-    #[error("Expected Fetch Steps not to be empty")]
-    EmptyFetchSteps,
-    #[error("Unexpected case where two user-defined fields are conflicting!")]
-    UnexpectedConflict,
     #[error("Input types are equal but response_path are different!")]
     MismatchedResponsePath,
     #[error("Expected {0}")]

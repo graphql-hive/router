@@ -10,6 +10,10 @@ impl CostDirective {
 }
 
 impl FederationDirective for CostDirective {
+    fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.weight.cmp(&other.weight)
+    }
+
     fn directive_name() -> &'static str {
         Self::NAME
     }
@@ -38,18 +42,6 @@ impl FederationDirective for CostDirective {
     }
 }
 
-impl Ord for CostDirective {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.weight.cmp(&other.weight)
-    }
-}
-
-impl PartialOrd for CostDirective {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 type FieldCoordinateSteps = Vec<String>;
 type DotNotationFieldList = Vec<String>;
 
@@ -70,6 +62,18 @@ impl ListSizeDirective {
 }
 
 impl FederationDirective for ListSizeDirective {
+    fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
+        // Compare all arguments nestedly
+        self.assumed_size
+            .cmp(&other.assumed_size)
+            .then(self.slicing_arguments.cmp(&other.slicing_arguments))
+            .then(self.sized_fields.cmp(&other.sized_fields))
+            .then(
+                self.require_one_slicing_argument
+                    .cmp(&other.require_one_slicing_argument),
+            )
+    }
+
     fn directive_name() -> &'static str {
         Self::NAME
     }
@@ -158,25 +162,5 @@ impl FederationDirective for ListSizeDirective {
             sized_fields,
             require_one_slicing_argument,
         }
-    }
-}
-
-impl Ord for ListSizeDirective {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Compare all arguments nestedly
-        self.assumed_size
-            .cmp(&other.assumed_size)
-            .then(self.slicing_arguments.cmp(&other.slicing_arguments))
-            .then(self.sized_fields.cmp(&other.sized_fields))
-            .then(
-                self.require_one_slicing_argument
-                    .cmp(&other.require_one_slicing_argument),
-            )
-    }
-}
-
-impl PartialOrd for ListSizeDirective {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
     }
 }

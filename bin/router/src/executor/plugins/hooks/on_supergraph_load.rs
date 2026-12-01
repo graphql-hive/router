@@ -223,7 +223,7 @@ impl Supergraph {
     ) -> Result<Self, SupergraphBuildError> {
         let planner = Planner::new_from_supergraph(&document, options.query_planner.clone())?;
         let metadata = Arc::new(SchemaMetadata {
-            entity_keys: Arc::clone(&planner.supergraph.entity_keys),
+            entity_keys: Arc::clone(&planner.supergraph().entity_keys),
             ..planner.consumer_schema.schema_metadata()
         });
 

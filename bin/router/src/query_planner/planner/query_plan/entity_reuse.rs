@@ -38,7 +38,6 @@ use crate::query_planner::{
         fetch::{
             fetch_graph::FetchGraph,
             fetch_step_data::{FetchStepData, FetchStepFlags},
-            state::MultiTypeFetchStep,
         },
         plan_nodes::{
             planning::PlanNode, EntityReuse, FetchId, FetchIdList, FlattenNodePath, PathSegment,
@@ -48,7 +47,7 @@ use crate::query_planner::{
     state::supergraph_state::{OperationKind, SupergraphField, SupergraphState, TypeNode},
 };
 
-type Step = FetchStepData<MultiTypeFetchStep>;
+type Step = FetchStepData;
 
 /// Whether an entity fetch may wait for the same fetch earlier on, see the module docs. It trades
 /// a subgraph call for a wait, which is usually short but not always, so it can be turned off
@@ -59,7 +58,7 @@ const WAIT_FOR_SAME_FETCH: bool = true;
 /// and only types some entity fetch of the plan could copy are kept, so a plan without one
 /// walks nothing. A fetch's dependencies are always in earlier waves.
 pub(super) struct EntityReuseIndex<'a> {
-    fetch_graph: &'a FetchGraph<MultiTypeFetchStep>,
+    fetch_graph: &'a FetchGraph,
     supergraph: &'a SupergraphState,
     positions: HashMap<&'a str, Positions<'a>>,
     /// the subgraph of each step that filled a position, by step index, see [`resolved_by`]
@@ -100,7 +99,7 @@ impl<'a> Wanted<'a> {
             needed,
             representation,
             // `covers` counts `__typename` as there, the executor checks for it before copying
-            needed_keys: key_mask(needed, |field| field.name != "__typename"),
+            needed_keys: key_mask(needed, |field| !field.is_typename()),
             representation_keys: key_mask(representation, |_| true),
         }
     }
@@ -187,7 +186,7 @@ impl KeyMask {
 struct Dependencies(Vec<bool>);
 
 impl Dependencies {
-    fn of(fetch_graph: &FetchGraph<MultiTypeFetchStep>, index: NodeIndex) -> Self {
+    fn of(fetch_graph: &FetchGraph, index: NodeIndex) -> Self {
         let mut dependencies = Self(vec![false; fetch_graph.graph.node_bound()]);
         dependencies.add_parents(fetch_graph, index);
         dependencies
@@ -206,12 +205,12 @@ impl Dependencies {
     }
 
     /// Adds `step` and every step it depends on
-    fn add(&mut self, fetch_graph: &FetchGraph<MultiTypeFetchStep>, step: NodeIndex) {
+    fn add(&mut self, fetch_graph: &FetchGraph, step: NodeIndex) {
         self.0[step.index()] = true;
         self.add_parents(fetch_graph, step);
     }
 
-    fn add_parents(&mut self, fetch_graph: &FetchGraph<MultiTypeFetchStep>, index: NodeIndex) {
+    fn add_parents(&mut self, fetch_graph: &FetchGraph, index: NodeIndex) {
         let mut stack = vec![index];
         while let Some(step) = stack.pop() {
             for edge in fetch_graph.parents_of(step) {
@@ -314,7 +313,7 @@ impl Start {
 
 impl<'a> EntityReuseIndex<'a> {
     pub(super) fn new(
-        fetch_graph: &'a FetchGraph<MultiTypeFetchStep>,
+        fetch_graph: &'a FetchGraph,
         supergraph: &'a SupergraphState,
         enabled: bool,
     ) -> Self {
@@ -785,7 +784,7 @@ pub(super) fn covers(source: &SelectionSet, needed: &SelectionSet) -> bool {
         let SelectionItem::Field(needed_field) = item else {
             return false;
         };
-        if needed_field.name == "__typename" {
+        if needed_field.is_typename() {
             return true;
         }
         source.items.iter().any(|item| {
@@ -809,7 +808,7 @@ fn resolves_every_field(
     subgraph: u16,
 ) -> bool {
     needed.items.iter().all(|item| match item {
-        SelectionItem::Field(field) if field.name == "__typename" => true,
+        SelectionItem::Field(field) if field.is_typename() => true,
         SelectionItem::Field(field) => resolved_by(supergraph, type_name, &field.name, subgraph)
             .is_some_and(|definition| {
                 resolves_every_field(
@@ -851,7 +850,7 @@ fn resolved_by<'s>(
 /// its fields in those fragments. See `walk`.
 fn only_typename_besides_fragments(selections: &SelectionSet) -> bool {
     selections.items.iter().all(|item| match item {
-        SelectionItem::Field(field) => field.name == "__typename" && field.alias.is_none(),
+        SelectionItem::Field(field) => field.is_typename() && field.alias.is_none(),
         _ => true,
     })
 }

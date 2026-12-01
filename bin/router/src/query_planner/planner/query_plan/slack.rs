@@ -25,7 +25,8 @@ use crate::query_planner::{
     ast::selection_set::SelectionSet,
     planner::{
         error::QueryPlanError,
-        fetch::{fetch_graph::FetchGraph, state::MultiTypeFetchStep},
+        fetch::fetch_graph::FetchGraph,
+        plan_nodes::{step_runs_when, RunsWhen},
     },
     state::supergraph_state::OperationKind,
     utils::cancellation::{CancelTick, CancellationError, CancellationToken},
@@ -33,12 +34,10 @@ use crate::query_planner::{
 
 use super::entity_reuse::{covers, key_mask, wanted, KeyMask};
 
-type MultiTypeFetchGraph = FetchGraph<MultiTypeFetchStep>;
-
 /// The wave of every step, by index: the earliest one, or a later one where it joins other calls
 /// to its subgraph.
 pub(super) fn schedule_entity_batches(
-    fetch_graph: &MultiTypeFetchGraph,
+    fetch_graph: &FetchGraph,
     root: NodeIndex,
     entity_reuse: bool,
     cancellation_token: &CancellationToken,
@@ -57,6 +56,8 @@ pub(super) fn schedule_entity_batches(
     Ok(schedule.earliest)
 }
 
+const TICKS_PER_CLOCK_READ: NonZeroU32 = NonZeroU32::new(16).unwrap();
+
 /// Moves calls, one subgraph at a time, to the waves where they share a request with other calls
 /// to their subgraph. The result can make more requests than `baseline`, checking that is up to
 /// the caller.
@@ -66,16 +67,48 @@ fn greedy_batch_schedule(
     entity_reuse: bool,
     cancellation_token: &CancellationToken,
 ) -> Result<Schedule, CancellationError> {
-    let mut reuse = ReuseIndex::new(input, entity_reuse);
-    // ticks once per call looked at and once per candidate compared, so a scan of thousands of
-    // calls still stops soon after the deadline. The clock is read every 16 ticks.
-    let mut tick = cancellation_token.throttle_check(NonZeroU32::new(16).unwrap());
-    let mut schedule = baseline.clone();
-    for steps in input
+    let order = batch_order(input, baseline);
+    greedy_in_order(input, baseline, &order, entity_reuse, cancellation_token)
+}
+
+/// The subgraphs to batch, in the order they're looked at. Subgraphs whose calls have to run
+/// first go first: a call that feeds another subgraph's call has an earlier deadline. Moving it
+/// moves the calls that wait for it, and if those were merged and pinned already, it'd have no
+/// room to move. Only calls that can move count: one stuck in its wave can't join a batch, so it
+/// says nothing about which subgraph to look at first. With the same deadline, the subgraph with
+/// the most calls first.
+fn batch_order<'s>(input: &'s SchedulingInput<'_>, baseline: &Schedule) -> Vec<&'s Vec<NodeIndex>> {
+    let mut subgraphs: Vec<&Vec<NodeIndex>> = input
         .movable_by_subgraph
         .iter()
         .filter(|steps| steps.len() > 1)
-    {
+        .collect();
+    subgraphs.sort_by_key(|steps| {
+        let deadline = steps
+            .iter()
+            .filter(|&&step| baseline.latest(step) > baseline.earliest(step))
+            .map(|&step| baseline.latest(step))
+            .min()
+            .unwrap_or(usize::MAX);
+        (deadline, Reverse(steps.len()))
+    });
+    subgraphs
+}
+
+/// `greedy_batch_schedule`, the subgraphs looked at in `order`.
+fn greedy_in_order(
+    input: &SchedulingInput<'_>,
+    baseline: &Schedule,
+    order: &[&Vec<NodeIndex>],
+    entity_reuse: bool,
+    cancellation_token: &CancellationToken,
+) -> Result<Schedule, CancellationError> {
+    let mut reuse = ReuseIndex::new(input, entity_reuse);
+    // ticks once per call looked at and once per candidate compared, so a scan of thousands of
+    // calls still stops soon after the deadline. The clock is read every 16 ticks.
+    let mut tick = cancellation_token.throttle_check(TICKS_PER_CLOCK_READ);
+    let mut schedule = baseline.clone();
+    for &steps in order {
         let mut candidates = BatchCandidates::new(steps, &reuse, &schedule);
         while let Some(batch_move) = candidates.next_move(&schedule, &mut reuse, &mut tick)? {
             schedule.apply_move(input, &batch_move);
@@ -87,17 +120,25 @@ fn greedy_batch_schedule(
 
 /// The steps of a fetch graph, and the entity calls that can move.
 struct SchedulingInput<'a> {
-    graph: &'a MultiTypeFetchGraph,
+    graph: &'a FetchGraph,
     root: NodeIndex,
     /// every step but the root, parents first
     topological_order: Vec<NodeIndex>,
-    /// the calls that can move, per subgraph, in `topological_order`. The subgraphs with the most
-    /// calls come first, they have the most to share.
+    /// the calls that can move, per subgraph, in `topological_order`. See `greedy_batch_schedule`
+    /// for the order the subgraphs are looked at in.
     movable_by_subgraph: Vec<Vec<NodeIndex>>,
+    /// by step index, when the step runs, one class per different `RunsWhen`, `NEVER` for a
+    /// step that never runs
+    class_of: Vec<usize>,
+    /// per class, the classes whose steps run whenever its steps do, itself included
+    implied: Vec<Vec<usize>>,
 }
 
+/// The class of a step that never runs, see `SchedulingInput::class_of`.
+const NEVER: usize = usize::MAX;
+
 impl<'a> SchedulingInput<'a> {
-    fn new(graph: &'a MultiTypeFetchGraph, root: NodeIndex) -> Result<Self, QueryPlanError> {
+    fn new(graph: &'a FetchGraph, root: NodeIndex) -> Result<Self, QueryPlanError> {
         let topological_order: Vec<NodeIndex> = toposort(&graph.graph, None)
             .map_err(|_| QueryPlanError::Internal("the fetch graph has a cycle".to_string()))?
             .into_iter()
@@ -127,10 +168,34 @@ impl<'a> SchedulingInput<'a> {
             }
         }
         movable_by_subgraph.sort_by_key(|(_, steps)| Reverse(steps.len()));
+        // nearly every plan has one class, the steps that always run, and a few more
+        let mut classes: HashMap<RunsWhen, usize> = HashMap::new();
+        let mut class_of = vec![NEVER; graph.graph.node_bound()];
+        for &index in &topological_order {
+            let runs_when = step_runs_when(&graph.graph[index]);
+            if runs_when != RunsWhen::Never {
+                let next = classes.len();
+                class_of[index.index()] = *classes.entry(runs_when).or_insert(next);
+            }
+        }
+        let mut by_class: Vec<&RunsWhen> = vec![&RunsWhen::Never; classes.len()];
+        for (runs_when, &class) in &classes {
+            by_class[class] = runs_when;
+        }
+        let implied = by_class
+            .iter()
+            .map(|when| {
+                (0..by_class.len())
+                    .filter(|&then| when.implies(by_class[then]))
+                    .collect()
+            })
+            .collect();
         Ok(Self {
             graph,
             root,
             topological_order,
+            class_of,
+            implied,
             movable_by_subgraph: movable_by_subgraph
                 .into_iter()
                 .map(|(_, steps)| steps)
@@ -204,19 +269,39 @@ impl Schedule {
             self.earliest[index.index()] =
                 self.pinned[index.index()].unwrap_or(0).max(after_parents);
         }
-        let last = input
-            .topological_order
+        // A step can go as late as the last wave of the steps that run whenever it does. A wave
+        // only a step under `@include`/`@skip` runs in may not be there, and moving a call into it
+        // would make the plan longer when it isn't: `x` waiting in wave 3 for `y @include(if: $c)`
+        // makes it 3 waves long with `$c` off too.
+        let mut class_last = vec![0; input.implied.len()];
+        for &index in &input.topological_order {
+            if let Some(last) = class_last.get_mut(input.class_of[index.index()]) {
+                *last = (*last).max(self.earliest(index));
+            }
+        }
+        let reach: Vec<usize> = input
+            .implied
             .iter()
-            .map(|&index| self.earliest(index))
-            .max()
-            .unwrap_or(0);
+            .map(|then| {
+                then.iter()
+                    .map(|&class| class_last[class])
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        let last = class_last.iter().copied().max().unwrap_or(0);
         self.latest = vec![last; input.bound()];
         for &index in input.topological_order.iter().rev() {
+            let own = reach
+                .get(input.class_of[index.index()])
+                .map_or(0, |&reach| reach)
+                .max(self.earliest(index));
             let before_children = graph
                 .edges_directed(index, Direction::Outgoing)
                 .map(|edge| self.latest(edge.target()).saturating_sub(1))
                 .min()
-                .unwrap_or(last);
+                .unwrap_or(own)
+                .min(own);
             self.latest[index.index()] = self.pinned[index.index()]
                 .unwrap_or(before_children)
                 .min(before_children);
@@ -532,14 +617,13 @@ mod tests {
             fetch_graph::FetchGraph,
             fetch_step_data::{FetchStepData, FetchStepFlags, FetchStepKind},
             selections::FetchStepSelections,
-            state::SingleTypeFetchStep,
         },
         state::supergraph_state::{OperationKind, SubgraphName},
     };
 
     use super::{
         greedy_batch_schedule, schedule_entity_batches, CancellationError, CancellationToken,
-        MultiTypeFetchGraph, QueryPlanError, Schedule, SchedulingInput,
+        QueryPlanError, Schedule, SchedulingInput,
     };
 
     /// Builds a fetch graph from named entity calls.
@@ -550,8 +634,8 @@ mod tests {
     fn call_graph(
         calls: &str,
         operation_kind: OperationKind,
-    ) -> (MultiTypeFetchGraph, NodeIndex, Vec<Call<'_>>) {
-        let mut graph = FetchGraph::<SingleTypeFetchStep>::new(operation_kind);
+    ) -> (FetchGraph, NodeIndex, Vec<Call<'_>>) {
+        let mut graph = FetchGraph::new(operation_kind);
         let root = add_step(&mut graph, "root", FetchStepKind::Root, &[]);
         let mut calls_in_order = Vec::new();
         let mut steps: HashMap<&str, NodeIndex> = HashMap::new();
@@ -584,7 +668,7 @@ mod tests {
             steps.insert(name, step);
         }
         graph.root_index = Some(root);
-        (graph.to_multi_type(), root, calls_in_order)
+        (graph.end_build(), root, calls_in_order)
     }
 
     struct Call<'a> {
@@ -687,12 +771,18 @@ mod tests {
     }
 
     fn add_step(
-        graph: &mut FetchGraph<SingleTypeFetchStep>,
+        graph: &mut FetchGraph,
         subgraph: &str,
         kind: FetchStepKind,
         fields: &[&str],
     ) -> NodeIndex {
         let mut output = FetchStepSelections::new("T");
+        // a call asks for something, a step that asks for nothing never runs
+        let fields = if fields.is_empty() {
+            &["__typename"][..]
+        } else {
+            fields
+        };
         let asked = SelectionSet {
             items: fields
                 .iter()
@@ -732,11 +822,12 @@ mod tests {
     /// Without moves it's 6 requests: `c` in waves 0 and 1, `a` and `b` in wave 1,
     /// `x` in wave 0, and `d` in wave 2.
     ///
-    /// `c1` could join `c2` in wave 1, one `c` request less. But `a1` and `b1` wait for `c1`, so
-    /// they'd go to wave 2, away from the rest of their batches: an `a` and a `b` request more.
-    /// 7 requests is worse than 6, so the moves are dropped.
+    /// `c1` feeds `a1` and `b1`, so `c` is looked at first. `c1` joins `c2` in wave 1, one `c`
+    /// request less. `a1` and `b1` wait for `c1`, so they go to wave 2, away from the rest of their
+    /// batches. `b` gets its batch back there, `a` can't: `d` waits for `a2`. 6 requests is no
+    /// better than 6, and the moves would only make calls start later, so they're dropped.
     #[test]
-    fn falls_back_when_batch_cost_increases() {
+    fn falls_back_when_batch_cost_doesnt_drop() {
         let calls = "
             c1
             x
@@ -751,14 +842,13 @@ mod tests {
         ";
         let (moved, result) = fallback_schedules(calls);
         insta::assert_snapshot!(moved, @r"
-        requests: 7
+        requests: 6
         x
-        c1 c2   after x
-        a2 a3   after x
-        b2 b3   after x
-        a1      after c1
-        b1      after c1
-        d       after a2
+        c1 c2      after x
+        a2 a3      after x
+        a1         after c1
+        b1 b2 b3   after c1 x
+        d          after a2
         ");
         insta::assert_snapshot!(result, @r"
         requests: 6
@@ -771,11 +861,10 @@ mod tests {
         ");
     }
 
-    /// The same, but `c` has the most calls, so it's looked at before `a` and `b`. And `a2` and
-    /// `b2` have to stay in wave 1, `d1` and `d2` wait for them, so `a1` and `b1` can't get their
-    /// batches back in wave 2 either. The moves still cost 7 requests instead of 6.
+    /// The same, but `a2` and `b2` have to stay in wave 1, `d1` and `d2` wait for them, so `a1`
+    /// and `b1` can't get their batches back in wave 2. The moves cost 7 requests instead of 6.
     #[test]
-    fn falls_back_when_batch_cost_increases_and_its_subgraph_comes_first() {
+    fn falls_back_when_batch_cost_increases() {
         let calls = "
             c1
             x
@@ -846,6 +935,29 @@ mod tests {
         a1 a2 a3   after c1 x
         c2         after x
         d          after a2
+        ");
+    }
+
+    /// `c0` can't move, `d0` and `d1` wait for it in the waves right after it, so it can't join
+    /// a batch and doesn't make `c` go first. `d` goes first: `d2` joins `d0` in wave 1, `c2` waits
+    /// for `d2` so it goes to wave 2, and `c1` follows it there. 4 requests. With `c` first, `c1`
+    /// and `c2` share wave 1 already, then `d2`'s move takes `c2` away from `c1` and saves nothing,
+    /// so the moves would be dropped: 5 requests.
+    #[test]
+    fn a_call_that_cant_move_doesnt_decide_which_subgraph_goes_first() {
+        let calls = "
+            c0
+            d0 after c0
+            d1 after d0
+            d2
+            c1 after c0
+            c2 after d2
+        ";
+        insta::assert_snapshot!(schedule(calls, false), @r"
+        c0
+        d0 d2   after c0
+        d1      after d0
+        c1 c2   after c0 d2
         ");
     }
 

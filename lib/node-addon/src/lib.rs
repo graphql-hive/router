@@ -91,14 +91,14 @@ impl QueryPlanner {
 
         let consumer_schema = planner.consumer_schema.document.to_string();
         let override_labels = planner
-            .supergraph
+            .supergraph()
             .progressive_overrides
             .flags
             .iter()
             .map(|s| s.to_string())
             .collect();
         let override_percentages = planner
-            .supergraph
+            .supergraph()
             .progressive_overrides
             .percentages
             .iter()
@@ -106,11 +106,11 @@ impl QueryPlanner {
             .collect();
 
         let entity_keys = planner
-            .supergraph
+            .supergraph()
             .known_subgraphs
             .values()
             .filter_map(|subgraph| {
-                let keys = planner.supergraph.entity_keys.of_subgraph(subgraph)?;
+                let keys = planner.supergraph().entity_keys.of_subgraph(subgraph)?;
                 let keys = keys
                     .iter()
                     .map(|(type_name, keys)| (type_name.clone(), keys.clone()))
