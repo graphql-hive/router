@@ -36,7 +36,7 @@ fn authorization_benchmark(c: &mut Criterion) {
     let supergraph_state = SupergraphState::new(&parsed_supergraph_sdl);
     let planner = Planner::new_from_supergraph(&parsed_supergraph_sdl, Default::default()).unwrap();
     let metadata = planner.consumer_schema.schema_metadata();
-    let authorization = AuthorizationMetadata::build(&planner.supergraph, &metadata).unwrap();
+    let authorization = AuthorizationMetadata::build(planner.supergraph(), &metadata).unwrap();
 
     fn prepare<'a>(
         supergraph: &SupergraphState,

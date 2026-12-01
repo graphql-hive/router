@@ -88,8 +88,8 @@ impl QueryPlannerOptions {
 
 pub struct Planner {
     // `graph` borrows from the `Arc` below. Keep it first so it is dropped before its owner.
-    pub(crate) graph: Graph<'static>,
-    pub supergraph: Arc<SupergraphState>,
+    graph: Graph<'static>,
+    supergraph: Arc<SupergraphState>,
     pub consumer_schema: Arc<ConsumerSchema>,
     options: QueryPlannerOptions,
 }
@@ -141,6 +141,13 @@ impl Planner {
             supergraph,
             options,
         })
+    }
+
+    /// Read-only on purpose: the graph borrows from it, swapping it would leave the graph
+    /// pointing at a dropped one.
+    #[inline]
+    pub fn supergraph(&self) -> &Arc<SupergraphState> {
+        &self.supergraph
     }
 
     #[inline]

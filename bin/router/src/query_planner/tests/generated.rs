@@ -89,7 +89,7 @@ fn fixtures() -> Vec<PathBuf> {
 /// subgraph doesn't have is an error too.
 pub(super) fn plan(planner: &Planner, operation: &str) -> Result<String, String> {
     let document = parse_operation(operation);
-    let normalized = normalize_operation(&planner.supergraph, &document, None)
+    let normalized = normalize_operation(planner.supergraph(), &document, None)
         .map_err(|err| format!("normalization: {err}"))?;
     let plan = planner
         .plan_from_normalized_operation(
@@ -100,7 +100,7 @@ pub(super) fn plan(planner: &Planner, operation: &str) -> Result<String, String>
         .map_err(|err| format!("planning: {err}"))?;
     let mut lacking = vec![];
     if let Some(node) = plan.node() {
-        types_the_subgraph_lacks(&planner.supergraph, node, &mut lacking);
+        types_the_subgraph_lacks(planner.supergraph(), node, &mut lacking);
     }
     if !lacking.is_empty() {
         return Err(format!(
@@ -286,7 +286,7 @@ fn generated_operations_plan(chunk: usize) {
                 _ => None,
             })
             .collect();
-        let candidates = shapes(&planner.supergraph, &visible, shape_limit * 5);
+        let candidates = shapes(planner.supergraph(), &visible, shape_limit * 5);
         let mut shaped_here = 0;
         for (index, orders) in candidates.iter().enumerate() {
             if shaped_here == shape_limit {

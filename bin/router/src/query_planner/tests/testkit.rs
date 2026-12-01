@@ -75,7 +75,7 @@ pub fn build_query_plan_from_sdl(
 ) -> Result<QueryPlan, Box<dyn Error>> {
     // the router's own way to plan, fragment groups included
     let planner = Planner::new_from_supergraph(&parse_schema(supergraph_sdl), options)?;
-    let document = normalize_operation(&planner.supergraph, &query, None)?;
+    let document = normalize_operation(planner.supergraph(), &query, None)?;
     let plan = planner.plan_from_normalized_operation(
         document.executable_operation(),
         override_context,

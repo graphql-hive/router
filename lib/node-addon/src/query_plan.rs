@@ -56,7 +56,7 @@ pub fn compute_cache_key(
     let parsed_operation = safe_parse_operation(query)?;
 
     let normalized_operation =
-        normalize_operation(&planner.supergraph, &parsed_operation, operation_name)?;
+        normalize_operation(planner.supergraph(), &parsed_operation, operation_name)?;
 
     let request_override_context = RequestOverrideContext {
         active_flags: active_labels,
@@ -64,7 +64,7 @@ pub fn compute_cache_key(
     };
 
     let stable_override_context =
-        StableOverrideContext::new(&planner.supergraph, &request_override_context);
+        StableOverrideContext::new(planner.supergraph(), &request_override_context);
 
     let operation_hash = normalized_operation.operation.hash();
     let cache_key = calculate_cache_key(operation_hash, &stable_override_context);
@@ -83,7 +83,7 @@ pub fn query_plan(
 ) -> core::result::Result<JsQueryPlan, QueryPlanError> {
     let parsed_operation = safe_parse_operation(query)?;
     let normalized_operation =
-        normalize_operation(&planner.supergraph, &parsed_operation, operation_name)?;
+        normalize_operation(planner.supergraph(), &parsed_operation, operation_name)?;
 
     let request_override_context = PlannerOverrideContext::new(
         active_labels,

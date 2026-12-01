@@ -20,3 +20,4 @@ Other public Rust items nothing in the router used are gone or changed:
 - `minify_operation` takes the subgraph the operation goes to, `None` for the supergraph's types only. A fragment it pulls out is named after the type its fields return in that subgraph.
 - `Edge::AbstractMove` and `Edge::Selfie` hold a `&str` borrowed from the supergraph instead of a `String`.
 - `WalkOperationError::NoPathsFound` holds an `Unreachable`, a field with the type it was asked on or a selection as written, instead of a `String`. The message is the same.
+- `Planner::supergraph` is a method, not a public field. The planner's graph borrows from it, so it can't be swapped.

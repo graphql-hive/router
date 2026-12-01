@@ -571,7 +571,7 @@ mod tests {
             "#,
         );
         let normalized = crate::query_planner::ast::normalization::normalize_operation(
-            &planner.supergraph,
+            planner.supergraph(),
             &operation,
             None,
         )
@@ -611,7 +611,7 @@ mod tests {
         },
         "#);
 
-        let plan = plan.into_executable(&planner.supergraph);
+        let plan = plan.into_executable(planner.supergraph());
         let custom_scalar_paths =
             find_fetch_custom_scalar_paths(plan.node(), "test").expect("custom scalar paths");
 

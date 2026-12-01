@@ -192,7 +192,7 @@ fn process_plan(supergraph_path: &str, operation_path: &str) -> QueryPlan {
         QueryPlannerOptions::default(),
     )
     .expect("failed to create planner");
-    let operation = get_operation(operation_path, &planner.supergraph);
+    let operation = get_operation(operation_path, planner.supergraph());
 
     planner
         .plan_from_normalized_operation(

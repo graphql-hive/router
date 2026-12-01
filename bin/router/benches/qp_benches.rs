@@ -75,7 +75,7 @@ fn query_plan_pipeline(c: &mut Criterion) {
         .expect("Unable to read input file");
     let planner = Planner::new_from_supergraph(&parse_schema(&supergraph_sdl), planner_options())
         .expect("failed to create planner");
-    let supergraph_state = &*planner.supergraph;
+    let supergraph_state = &*planner.supergraph();
 
     let parsed_document = get_operation("../../bench/operation.graphql");
     let operation = get_executable_operation(&parsed_document, supergraph_state, Some("TestQuery"));
@@ -165,7 +165,7 @@ fn cache_preparation(c: &mut Criterion) {
         let schema = parse_schema(&std::fs::read_to_string(schema_path).unwrap());
         let planner = Planner::new_from_supergraph(&schema, planner_options()).unwrap();
         let document = get_operation(operation_path);
-        let operation = get_executable_operation(&document, &planner.supergraph, None);
+        let operation = get_executable_operation(&document, planner.supergraph(), None);
         let plan = planner
             .plan_from_normalized_operation(
                 &operation,
@@ -177,7 +177,7 @@ fn cache_preparation(c: &mut Criterion) {
         group.bench_function(name, |b| {
             b.iter_batched(
                 || plan.clone(),
-                |plan| black_box(plan.into_executable(&planner.supergraph)),
+                |plan| black_box(plan.into_executable(planner.supergraph())),
                 criterion::BatchSize::SmallInput,
             )
         });
@@ -196,7 +196,7 @@ fn provides_planning(c: &mut Criterion) {
     let document = parse_operation(
         "{ user { orders { label item { ... on Book { isbn stock } ... on Movie { title } } } } }",
     );
-    let operation = get_executable_operation(&document, &planner.supergraph, None);
+    let operation = get_executable_operation(&document, planner.supergraph(), None);
     bench_query_plan(c, "query_plan_provides_union", &planner, &operation);
 }
 
@@ -211,7 +211,7 @@ fn bench_fixture_plans(c: &mut Criterion, fixtures: &[(&str, &str, &str, Option<
         let fixture_document = get_operation(operation_path);
         let fixture_operation = get_executable_operation(
             &fixture_document,
-            &fixture_planner.supergraph,
+            &fixture_planner.supergraph(),
             operation_name,
         );
 

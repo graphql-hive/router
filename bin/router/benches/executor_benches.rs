@@ -26,7 +26,7 @@ fn project_data_by_operation_test(c: &mut Criterion) {
     let parsed_document = parse_operation(
         &std::fs::read_to_string(operation_path).expect("Unable to read input file"),
     );
-    let normalized_document = normalize_operation(&planner.supergraph, &parsed_document, None)
+    let normalized_document = normalize_operation(planner.supergraph(), &parsed_document, None)
         .expect("Failed to normalize operation");
     let normalized_operation = normalized_document.executable_operation();
     let schema_metadata = &planner.consumer_schema.schema_metadata();
