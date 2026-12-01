@@ -1,5 +1,5 @@
 ---
-hive-router: patch
+hive-router: minor
 node-addon: patch
 ---
 
