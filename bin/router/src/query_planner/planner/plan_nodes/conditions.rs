@@ -74,15 +74,26 @@ impl Display for ConditionGroup {
     }
 }
 
-/// Whether `then` holds whenever `when` does, both `run_if`s: `None` is always. Every group of
-/// `when` has to be covered by one of `then`, a group `then` asks no more of.
-pub fn implies(when: Option<&[ConditionGroup]>, then: Option<&[ConditionGroup]>) -> bool {
-    match (when, then) {
-        (_, None) => true,
-        (None, Some(_)) => false,
-        (Some(when), Some(then)) => when
-            .iter()
-            .all(|group| then.iter().any(|holds| holds.covers(group))),
+/// When a fetch runs, from the `@include`/`@skip` around it and on its fields.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RunsWhen {
+    Never,
+    Always,
+    /// When any of these holds, there's at least one.
+    When(Vec<ConditionGroup>),
+}
+
+impl RunsWhen {
+    /// Whether `then` holds whenever this does. Every group of this has to be covered by one of
+    /// `then`, a group `then` asks no more of.
+    pub fn implies(&self, then: &RunsWhen) -> bool {
+        match (self, then) {
+            (RunsWhen::Never, _) | (_, RunsWhen::Always) => true,
+            (RunsWhen::Always, _) | (_, RunsWhen::Never) => false,
+            (RunsWhen::When(when), RunsWhen::When(then)) => when
+                .iter()
+                .all(|group| then.iter().any(|holds| holds.covers(group))),
+        }
     }
 }
 

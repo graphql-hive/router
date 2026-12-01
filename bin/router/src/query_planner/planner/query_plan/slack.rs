@@ -26,7 +26,7 @@ use crate::query_planner::{
     planner::{
         error::QueryPlanError,
         fetch::fetch_graph::FetchGraph,
-        plan_nodes::{implies, step_run_if, ConditionGroup},
+        plan_nodes::{step_runs_when, RunsWhen},
     },
     state::supergraph_state::OperationKind,
     utils::cancellation::{CancelTick, CancellationError, CancellationToken},
@@ -104,8 +104,8 @@ struct SchedulingInput<'a> {
     /// the calls that can move, per subgraph, in `topological_order`. See `greedy_batch_schedule`
     /// for the order the subgraphs are looked at in.
     movable_by_subgraph: Vec<Vec<NodeIndex>>,
-    /// by step index, the steps' `run_if`s, one class per different one, `NEVER` for a step that
-    /// never runs
+    /// by step index, when the step runs, one class per different `RunsWhen`, `NEVER` for a
+    /// step that never runs
     class_of: Vec<usize>,
     /// per class, the classes whose steps run whenever its steps do, itself included
     implied: Vec<Vec<usize>>,
@@ -146,23 +146,24 @@ impl<'a> SchedulingInput<'a> {
         }
         movable_by_subgraph.sort_by_key(|(_, steps)| Reverse(steps.len()));
         // nearly every plan has one class, the steps that always run, and a few more
-        let mut classes: HashMap<Option<Vec<ConditionGroup>>, usize> = HashMap::new();
+        let mut classes: HashMap<RunsWhen, usize> = HashMap::new();
         let mut class_of = vec![NEVER; graph.graph.node_bound()];
         for &index in &topological_order {
-            if let Some(run_if) = step_run_if(&graph.graph[index]) {
+            let runs_when = step_runs_when(&graph.graph[index]);
+            if runs_when != RunsWhen::Never {
                 let next = classes.len();
-                class_of[index.index()] = *classes.entry(run_if).or_insert(next);
+                class_of[index.index()] = *classes.entry(runs_when).or_insert(next);
             }
         }
-        let mut by_class: Vec<Option<&[ConditionGroup]>> = vec![None; classes.len()];
-        for (run_if, &class) in &classes {
-            by_class[class] = run_if.as_deref();
+        let mut by_class: Vec<&RunsWhen> = vec![&RunsWhen::Never; classes.len()];
+        for (runs_when, &class) in &classes {
+            by_class[class] = runs_when;
         }
         let implied = by_class
             .iter()
-            .map(|&when| {
+            .map(|when| {
                 (0..by_class.len())
-                    .filter(|&then| implies(when, by_class[then]))
+                    .filter(|&then| when.implies(by_class[then]))
                     .collect()
             })
             .collect();

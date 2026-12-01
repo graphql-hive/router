@@ -66,7 +66,7 @@ mod path;
 pub use path::{FlattenNodePath, MergePaths, PathSegment, ResponsePathRef, TypeCondition};
 mod conditions;
 mod typename;
-pub(crate) use conditions::implies;
+pub(crate) use conditions::RunsWhen;
 pub use conditions::{display_run_if, ConditionGroup};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -845,9 +845,8 @@ impl FetchNode<Planning> {
 /// When `step` runs: when the `@include`/`@skip` around it hold and any of its fields is asked
 /// for. The step has the innermost condition, its path has the ones around it, and the fields can
 /// have their own, like `details @include(if: $d)` and `inventory @include(if: $i)`. `gated_by`
-/// has the rest, the ones it counted on a step above for. `None` when it never runs, `Some(None)`
-/// always, like a fetch's `run_if`.
-pub(crate) fn step_run_if(step: &FetchStepData) -> Option<Option<Vec<ConditionGroup>>> {
+/// has the rest, the ones it counted on a step above for.
+pub(crate) fn step_runs_when(step: &FetchStepData) -> RunsWhen {
     let path_conditions = || {
         step.response_path
             .conditions()
@@ -855,25 +854,27 @@ pub(crate) fn step_run_if(step: &FetchStepData) -> Option<Option<Vec<ConditionGr
             .chain(&step.gated_by)
     };
     // conditions that can't all hold, it never runs
-    let around = ConditionGroup::new(
+    let Some(around) = ConditionGroup::new(
         path_conditions()
             .filter_map(Condition::to_include_if)
             .collect(),
         path_conditions()
             .filter_map(Condition::to_skip_if)
             .collect(),
-    )?;
-    let run_if = conditions::run_if(
+    ) else {
+        return RunsWhen::Never;
+    };
+    match conditions::run_if(
         &around,
         step.output
             .iter_selections()
             .map(|(_, selections)| selections),
-    );
-    // no field can ever be asked for, it never runs
-    if run_if.as_ref().is_some_and(Vec::is_empty) {
-        return None;
+    ) {
+        None => RunsWhen::Always,
+        // no field can ever be asked for
+        Some(groups) if groups.is_empty() => RunsWhen::Never,
+        Some(groups) => RunsWhen::When(groups),
     }
-    Some(run_if)
 }
 
 impl PlanNode<Planning> {
@@ -887,10 +888,11 @@ impl PlanNode<Planning> {
         let mut fetch = FetchNode::from_fetch_step(step, supergraph, options, depends_on)?;
 
         if !matches!(fetch.operation_kind, Some(OperationKind::Subscription)) {
-            let Some(run_if) = step_run_if(step) else {
-                return Ok(None);
+            fetch.run_if = match step_runs_when(step) {
+                RunsWhen::Never => return Ok(None),
+                RunsWhen::Always => None,
+                RunsWhen::When(groups) => Some(groups),
             };
-            fetch.run_if = run_if;
         }
 
         Ok(Some(if !step.response_path.is_empty() {
