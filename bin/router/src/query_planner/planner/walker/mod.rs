@@ -524,62 +524,16 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
         }
     };
 
-    let first_at_the_type = match paths.first() {
-        Some(first) => applies_at(first)?.is_some(),
-        None => false,
-    };
-    if types.is_none() && first_at_the_type {
-        // It's the same type and no conditions are applied, we can skip the fragment processing
-        // and go directly to its selections.
-        if condition.is_none()
-            && paths.iter().skip(1).try_fold(true, |all, path| {
-                Ok::<_, WalkOperationError>(all && applies_at(path)?.is_some())
-            })?
-        {
-            return process_selection_set(walk, &fragment.selections, paths, local_only);
-        }
-
-        // Otherwise each path on its own: one at the type stays there, any other takes the type
-        // condition, with the types planned with it.
-        let mut next_paths: Vec<OperationPath<'graph>> = Vec::with_capacity(paths.len());
-        for path in paths {
-            let path_span = span!(
-                Level::TRACE,
-                "explore_path",
-                path = path.pretty_print(graph)
-            );
-            let _enter = path_span.enter();
-
-            let direct_path = if let Some(type_name) = applies_at(path)? {
-                match stay_at(path, type_name)? {
-                    Some(stayed) => Some(stayed),
-                    None => on_held_type(path)?,
-                }
-            } else {
-                walk.search().find_direct_path(
-                    path,
-                    &NavigationTarget::ConcreteType(
-                        &fragment.type_condition,
-                        condition.clone(),
-                        None,
-                    ),
-                )?
-            };
-
-            if let Some(direct_path) = direct_path {
-                trace!("advanced: {}", path.pretty_print(graph));
-                next_paths.push(direct_path);
-            }
-        }
-
-        if next_paths.is_empty() {
-            return Err(WalkOperationError::NoPathsFound(Unreachable::Selection(
-                fragment.type_condition.to_string(),
-            )));
-        }
-
-        // Now process the selections under the fragment using the advanced paths
-        return process_selection_set(walk, &fragment.selections, &next_paths, local_only);
+    // Every path is at the type and there's no condition to keep: nothing to look for, straight
+    // to the fragment's selections. Otherwise every path goes through the same rules below.
+    if types.is_none()
+        && condition.is_none()
+        && !paths.is_empty()
+        && paths.iter().try_fold(true, |all, path| {
+            Ok::<_, WalkOperationError>(all && applies_at(path)?.is_some())
+        })?
+    {
+        return process_selection_set(walk, &fragment.selections, paths, local_only);
     }
 
     trace!(
@@ -695,21 +649,26 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
                 }
             }
             _ => {
-                if holds(&fragment.type_condition) {
-                    // A path the fragment applies at that isn't the first one is kept the way
-                    // the first one would be, so the order of the paths doesn't decide whether
-                    // it's kept.
-                    if let Some(type_name) = applies_at(path)? {
-                        match &condition {
-                            None => next_paths.push(path.clone()),
-                            Some(_) => match stay_at(path, type_name)? {
-                                Some(stayed) => next_paths.push(stayed),
-                                None => next_paths.extend(on_held_type(path)?),
-                            },
-                        }
-                    }
-                    advance(&mut next_paths, path, &fragment.type_condition, None)?;
+                if !holds(&fragment.type_condition) {
+                    continue;
                 }
+                // A path at the type stays there, like one at a planned type above. One that
+                // can't keep the condition there looks for the type like any other path.
+                if let Some(type_name) = applies_at(path)? {
+                    let kept = match &condition {
+                        None => Some(path.clone()),
+                        Some(_) => match stay_at(path, type_name)? {
+                            Some(stayed) => Some(stayed),
+                            None => on_held_type(path)?,
+                        },
+                    };
+                    if let Some(kept) = kept {
+                        next_paths.push(kept);
+                        continue;
+                    }
+                    dropped_at_the_type = true;
+                }
+                advance(&mut next_paths, path, &fragment.type_condition, None)?;
             }
         }
     }
