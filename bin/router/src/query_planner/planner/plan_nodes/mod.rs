@@ -89,6 +89,10 @@ pub struct QueryPlan<S: PlanState = Executable> {
     /// What each fetch of `node` waits for, worked out once with the plan.
     #[serde(skip)]
     schedule: PlanSchedule,
+    /// Each fetch that runs mutation fields, by its position among the plan's fetches, with the
+    /// response keys of the root fields it writes. Empty for any other plan.
+    #[serde(skip)]
+    mutation_fields: Vec<(u32, Box<[String]>)>,
 }
 
 impl QueryPlan<Planning> {
@@ -113,6 +117,7 @@ impl<S: PlanState> QueryPlan<S> {
             kind: QUERY_PLAN_KIND,
             node,
             schedule,
+            mutation_fields: Vec::new(),
         }
     }
 
@@ -137,6 +142,15 @@ impl<S: PlanState> QueryPlan<S> {
     /// [`dependencies::plan_fetches`] lists them.
     pub fn schedule(&self) -> &PlanSchedule {
         &self.schedule
+    }
+
+    /// The response keys of the mutation fields the `index`th fetch runs, the fetches counted
+    /// like in [`Self::schedule`]. `None` for a fetch that runs none.
+    pub fn mutation_fields(&self, index: usize) -> Option<&[String]> {
+        self.mutation_fields
+            .iter()
+            .find(|(fetch, _)| *fetch as usize == index)
+            .map(|(_, keys)| &**keys)
     }
 
     /// For a subscription plan, its subscription fetch and the plan that runs on each event: the

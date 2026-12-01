@@ -1,4 +1,5 @@
 use super::*;
+use crate::query_planner::ast::{document::Document, selection_item::SelectionItem};
 
 impl QueryPlan<Planning> {
     /// Drops the parsed documents the planner used,
@@ -6,11 +7,58 @@ impl QueryPlan<Planning> {
     pub fn into_executable(self, supergraph: &SupergraphState) -> QueryPlan {
         // the nodes keep their shape, so the schedule stays right
         let schedule = self.schedule().clone();
-        QueryPlan::with_schedule(
+        let mutation_fields = self
+            .node
+            .as_ref()
+            .map(|node| {
+                dependencies::plan_fetches(node)
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, fetch)| match fetch {
+                        PlanNode::Fetch(fetch)
+                            if fetch.operation_kind == Some(OperationKind::Mutation) =>
+                        {
+                            Some((index as u32, root_response_keys(&fetch.operation.document)))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut plan = QueryPlan::with_schedule(
             self.node.map(|node| node.into_executable(supergraph)),
             schedule,
-        )
+        );
+        plan.mutation_fields = mutation_fields;
+        plan
     }
+}
+
+/// The response keys of the root fields `document` selects, through its fragments.
+fn root_response_keys(document: &Document) -> Box<[String]> {
+    fn collect(items: &[SelectionItem], document: &Document, out: &mut Vec<String>) {
+        for item in items {
+            match item {
+                SelectionItem::Field(field) => {
+                    let key = field.selection_identifier();
+                    if !out.iter().any(|seen| seen == key) {
+                        out.push(key.to_string());
+                    }
+                }
+                SelectionItem::InlineFragment(fragment) => {
+                    collect(&fragment.selections.items, document, out)
+                }
+                SelectionItem::FragmentSpread(name) => {
+                    if let Some(fragment) = document.fragments.iter().find(|f| f.name == *name) {
+                        collect(&fragment.selection_set.items, document, out)
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(&document.operation.selection_set.items, document, &mut out);
+    out.into()
 }
 
 impl FetchNode<Planning> {

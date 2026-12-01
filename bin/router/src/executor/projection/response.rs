@@ -205,6 +205,46 @@ pub fn project_by_operation(
     Ok(out.buffer)
 }
 
+/// Whether the response's `data` is `null` already because of the root fields in `done`: one of
+/// them is `null`, or missing, and that reaches the root through non-null fields, the way
+/// `project_by_operation` writes it. The other root fields aren't looked at, they haven't run.
+/// A mutation stops there, see `Executor::execute_plan`.
+pub fn done_root_fields_null_data(
+    data: &Value,
+    done: &[&str],
+    operation_type_name: &str,
+    plan: &ProjectionPlan,
+    variable_values: &Option<HashMap<String, sonic_rs::Value>>,
+    schema_metadata: &SchemaMetadata,
+) -> Result<bool, ProjectionError> {
+    let object = data.as_object().map(Vec::as_slice).unwrap_or_default();
+    let mut out = Projector {
+        plan,
+        schema: schema_metadata,
+        variables: variable_values,
+        errors: Vec::new(),
+        buffer: Vec::new(),
+    };
+    let type_name = TypeName::resolved(operation_type_name);
+    for field in plan.root_fields() {
+        if !done.contains(&plan.response_key(field)) {
+            continue;
+        }
+        out.buffer.clear();
+        let decision = out.project_object_fields(
+            object,
+            std::slice::from_ref(field),
+            &type_name,
+            &mut true,
+            &mut [],
+        )?;
+        if decision.should_propagate() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Cuts error paths at the first key the client didn't ask for. A subgraph's path can go into a
 /// field the router fetched for itself, like a `@requires` value under `_internal_qp_alias_0`, and
 /// that key means nothing to the client. The error points at the closest value it asked for then.

@@ -74,7 +74,10 @@ use crate::executor::{
     plugin_context::PluginRequestState,
     plugin_trait::{EarlyHTTPResponse, EndControlFlow, StartControlFlow},
     plugins::hooks,
-    projection::{plan::ProjectionPlan, response::project_by_operation},
+    projection::{
+        plan::ProjectionPlan,
+        response::{done_root_fields_null_data, project_by_operation},
+    },
     response::{
         graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
         merge::{deep_merge, deep_merge_from, EntityMerger},
@@ -518,6 +521,10 @@ async fn execute_query_plan_with_data<'exec>(
         operation_name_factory: &opts.operation_name_factory,
         connection_fingerprint: opts.connection_fingerprint,
         aliased_requests: &aliased_requests,
+        mutation_stop: opts.operation_kind.is_mutation().then(|| MutationStop {
+            projection_plan: &opts.projection_plan,
+            operation_type_name: opts.operation_type_name.as_str(),
+        }),
     };
 
     executor.execute_plan(&mut exec_ctx, opts.query_plan).await;
@@ -715,6 +722,15 @@ pub struct Executor<'exec> {
     pub operation_name_factory: &'exec OperationNameFactory,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
     pub aliased_requests: &'exec AliasedRequests,
+    /// Set for a mutation, see `Executor::stops_mutation`.
+    pub mutation_stop: Option<MutationStop<'exec>>,
+}
+
+/// What a mutation needs to tell whether `data` is `null` already, see
+/// `Executor::stops_mutation`.
+pub struct MutationStop<'exec> {
+    pub projection_plan: &'exec ProjectionPlan,
+    pub operation_type_name: &'exec str,
 }
 
 pub enum ExecutionJob<'exec> {
@@ -910,6 +926,45 @@ fn release(
 }
 
 impl<'exec> Executor<'exec> {
+    /// A mutation runs its fields one after another, and stops once the ones that ran make the
+    /// response's `data` `null`: a `null`, from an error or missing, that reaches the root through
+    /// non-null fields. A GraphQL server running the operation on its own doesn't run the fields
+    /// after that either. Checked before each fetch that runs mutation fields, the ones before it
+    /// are done by then. Only after an error, a subgraph doesn't leave out a non-null field
+    /// without one.
+    fn stops_mutation(
+        &self,
+        ctx: &ExecutionContext<'exec>,
+        plan: &QueryPlan,
+        index: usize,
+        done_fields: &[&str],
+    ) -> bool {
+        let Some(stop) = &self.mutation_stop else {
+            return false;
+        };
+        if ctx.errors.is_empty() || done_fields.is_empty() || plan.mutation_fields(index).is_none()
+        {
+            return false;
+        }
+        // a projection error fails the response later anyway, with a better message
+        let stops = done_root_fields_null_data(
+            &ctx.data,
+            done_fields,
+            stop.operation_type_name,
+            stop.projection_plan,
+            self.variable_values,
+            self.schema_metadata,
+        )
+        .unwrap_or(false);
+        if stops {
+            debug!(
+                target: targets::GRAPHQL_EXECUTION,
+                "a mutation field made `data` null, the fields after it don't run",
+            );
+        }
+        stops
+    }
+
     /// Runs the fetches of the plan, each as soon as the fetches it waits for are done (the
     /// plan's schedule says which). Results are merged as they come in, and every fetch that's
     /// done lets go of the ones waiting for it.
@@ -931,8 +986,17 @@ impl<'exec> Executor<'exec> {
             .filter(|index| waits[*index as usize] == 0)
             .collect();
         let mut running = FuturesUnordered::new();
+        // the mutation fields that ran, and whether one of them stopped the mutation
+        let mut done_fields: Vec<&str> = Vec::new();
+        let mut stopped = false;
         loop {
             while let Some(index) = ready.pop() {
+                if stopped || self.stops_mutation(ctx, plan, index as usize, &done_fields) {
+                    // nothing runs once `data` is `null`, the fetches only let go of each other
+                    stopped = true;
+                    release(schedule, index, &mut waits, &mut ready);
+                    continue;
+                }
                 // `ctx.data` is only borrowed to prepare the jobs, they run without it
                 let mut copies = Vec::new();
                 let jobs = self.prepare_job_future(
@@ -944,6 +1008,12 @@ impl<'exec> Executor<'exec> {
                 // everything has no jobs and lets them go right away
                 entity_reuse::merge_copies(&mut ctx.data, copies, self.schema_metadata);
                 if jobs.is_empty() {
+                    done_fields.extend(
+                        plan.mutation_fields(index as usize)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(String::as_str),
+                    );
                     release(schedule, index, &mut waits, &mut ready);
                     continue;
                 }
@@ -959,6 +1029,12 @@ impl<'exec> Executor<'exec> {
             self.process_job_result(ctx, result);
             jobs_left[index as usize] -= 1;
             if jobs_left[index as usize] == 0 {
+                done_fields.extend(
+                    plan.mutation_fields(index as usize)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(String::as_str),
+                );
                 release(schedule, index, &mut waits, &mut ready);
             }
         }
@@ -2234,6 +2310,7 @@ mod tests {
 
         let executor = Executor {
             aliased_requests: &crate::executor::execution::context::AliasedRequests::default(),
+            mutation_stop: None,
             variable_values: &None,
             schema_metadata: &SchemaMetadata::default(),
             executors: &executors,
@@ -2415,6 +2492,7 @@ mod tests {
         ]);
         let executor = Executor {
             aliased_requests: &crate::executor::execution::context::AliasedRequests::default(),
+            mutation_stop: None,
             variable_values: &None,
             schema_metadata: &SchemaMetadata::default(),
             executors: &SubgraphExecutorMap::from_http_endpoint_map(
