@@ -28,6 +28,8 @@ router.shutdown().await;
 
 The supergraph loads in the background after `build` returns. `Router::is_ready` reports whether it has. Until then, `execute` responds with `503 Service Unavailable`, as the router's HTTP server does. This example serves it at `GET /ready`.
 
+To run an operation against a different supergraph than the configured one, pass it with `ExecutionRequest::supergraph`. Over HTTP a plugin would pick it in `on_http_request`, which doesn't run in-process. With `supergraph.source: plugin`, every operation has to bring one.
+
 ## What `execute` runs
 
 `execute` runs the operation through the router's pipeline: client identification, JWT authentication from the passed headers, plugin hooks from `on_graphql_params` on, the coprocessor `graphql.*` stages, authorization, header propagation, planning, execution, the request timeout and usage reporting.
@@ -36,7 +38,7 @@ It responds the way the router's HTTP server would, in the GraphQL over HTTP for
 
 The HTTP server's own work doesn't run: CORS, CSRF prevention, content negotiation and body limits are the application's job. Neither do `on_http_request` and the coprocessor `router.*` stages.
 
-Not supported yet: subscriptions, subgraphs with `traffic_shaping` `websocket.execute_mode: websocket` and `supergraph.source: plugin` (both rejected by `build`), trace exporters and the Prometheus endpoint. Plugin hooks run on the application's runtime, so a hook that calls `ntex::rt::spawn` panics; background tasks plugins register run on the router's thread and aren't affected. The router doesn't install a tracing subscriber, so its logs go to the application's.
+Not supported yet: subscriptions, subgraphs with `traffic_shaping` `websocket.execute_mode: websocket` (rejected by `build`), trace exporters and the Prometheus endpoint. Plugin hooks run on the application's runtime, so a hook that calls `ntex::rt::spawn` panics; background tasks plugins register run on the router's thread and aren't affected. The router doesn't install a tracing subscriber, so its logs go to the application's.
 
 ## Run it
 
