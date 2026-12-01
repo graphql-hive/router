@@ -1007,13 +1007,9 @@ impl<'exec> Executor<'exec> {
                 // in before anything waiting for this fetch is prepared, a fetch that copied
                 // everything has no jobs and lets them go right away
                 entity_reuse::merge_copies(&mut ctx.data, copies, self.schema_metadata);
+                // a mutation fetch without jobs was turned off by `@include`/`@skip`, its fields
+                // didn't run, so they aren't `done_fields`
                 if jobs.is_empty() {
-                    done_fields.extend(
-                        plan.mutation_fields(index as usize)
-                            .unwrap_or_default()
-                            .iter()
-                            .map(String::as_str),
-                    );
                     release(schedule, index, &mut waits, &mut ready);
                     continue;
                 }

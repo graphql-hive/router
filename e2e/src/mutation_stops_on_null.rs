@@ -21,22 +21,31 @@ mod mutation_stops_on_null_e2e_tests {
             .find(|name| body.contains(name))
             .unwrap_or("lamp");
         let response = match request.path.as_str() {
-            "/a" if body.contains("createMaybe") && id == "taken" => json!({
+            "/a" if body.contains("createMaybe(") && id == "taken" => json!({
                 "data": { "createMaybe": null },
                 "errors": [{ "message": "create failed", "path": ["createMaybe"] }]
             }),
-            "/a" if body.contains("create") && id == "taken" => json!({
+            "/a" if body.contains("create(") && id == "taken" => json!({
                 "data": null,
                 "errors": [{ "message": "create failed", "path": ["create"] }]
             }),
-            "/a" if body.contains("createMaybe") => json!({
-                "data": { "createMaybe": { "__typename": "Product", "id": id } }
-            }),
-            "/a" if body.contains("create") => json!({
-                "data": { "create": { "__typename": "Product", "id": id } }
-            }),
-            "/a" if body.contains("again") => json!({ "data": { "again": 63 } }),
-            "/a" if body.contains("multiply") => json!({ "data": { "double": 42 } }),
+            // one request can hold a few fields, each gets its value
+            "/a" => {
+                let product = json!({ "__typename": "Product", "id": id });
+                let mut data = serde_json::Map::new();
+                if body.contains("createMaybe(") {
+                    data.insert("createMaybe".into(), product.clone());
+                }
+                if body.contains("create(") {
+                    data.insert("create".into(), product);
+                }
+                if body.contains("again") {
+                    data.insert("again".into(), json!(63));
+                } else if body.contains("multiply") {
+                    data.insert("double".into(), json!(42));
+                }
+                json!({ "data": data })
+            }
             "/b" if id == "nobudget" => json!({
                 "data": { "_entities": [{ "__typename": "Product", "isExpensive": null }] },
                 "errors": [{ "message": "no price", "path": ["_entities", 0, "isExpensive"] }]
@@ -84,8 +93,31 @@ mod mutation_stops_on_null_e2e_tests {
 
     impl Setup {
         async fn send(&self, query: &str) -> Value {
-            let response = self.router.send_graphql_request(query, None, None).await;
+            self.send_with(query, json!({})).await
+        }
+
+        async fn send_with(&self, query: &str, variables: Value) -> Value {
+            let variables = sonic_rs::from_str(&variables.to_string()).unwrap();
+            let response = self
+                .router
+                .send_graphql_request(query, Some(variables), None)
+                .await;
             serde_json::from_str(&response.string_body().await).unwrap()
+        }
+
+        /// How many requests to `a` ran `create`, not `createMaybe`.
+        fn created(&self) -> usize {
+            self.subgraphs
+                .get_requests_log("a")
+                .unwrap_or_default()
+                .iter()
+                .filter(|request| {
+                    request.body.as_deref().is_some_and(|body| {
+                        let body = String::from_utf8_lossy(body);
+                        body.contains("create") && !body.contains("createMaybe")
+                    })
+                })
+                .count()
         }
 
         /// How many requests to `a` ran `multiply`.
@@ -159,6 +191,36 @@ mod mutation_stops_on_null_e2e_tests {
             .await;
         assert_eq!(response["data"], Value::Null, "{response}");
         assert_eq!(setup.multiplied(), 1);
+    }
+
+    #[ntex::test]
+    /// With `$a` off, `create` runs after `multiply`, and the request for it before `multiply` is
+    /// never sent. A field in a request that wasn't sent hasn't run, so it doesn't make `data`
+    /// `null`, even after `createMaybe`'s error: `multiply` and `create` both run.
+    async fn field_in_a_request_that_was_not_sent_has_not_run() {
+        let setup = start().await;
+        let response = setup
+            .send_with(
+                r#"mutation($a: Boolean!) {
+                  createMaybe(name: "taken") { id isExpensive }
+                  create(name: "x") @include(if: $a) { id isExpensive }
+                  double: multiply(by: 2)
+                  create(name: "x") { id isExpensive }
+                }"#,
+                json!({ "a": false }),
+            )
+            .await;
+        assert_eq!(
+            response["data"],
+            json!({
+                "createMaybe": null,
+                "double": 42,
+                "create": { "id": "lamp", "isExpensive": true }
+            }),
+            "{response}"
+        );
+        assert_eq!(setup.multiplied(), 1);
+        assert_eq!(setup.created(), 1);
     }
 
     #[ntex::test]
