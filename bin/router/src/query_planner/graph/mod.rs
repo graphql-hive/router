@@ -401,8 +401,10 @@ impl<'graph> Graph<'graph> {
     /// the type the field returns, or to the types it takes in when it's an interface too.
     ///
     /// Without such a move, the tail gets the moves of the narrowed type's own node to its
-    /// types, or the move to that type when it's an object. No selfie without the interface:
-    /// `... on Media` can't go to a subgraph without `Media`.
+    /// types, or the move to that type when it's an object. No selfie on the interface without
+    /// it: `... on Media` can't go to a subgraph without `Media`. When the field returns an
+    /// interface or a union there, the tail gets a selfie on that one instead: every object
+    /// there is one, so `... on Readable @skip(if: $v)` keeps a fragment's condition.
     fn copy_narrowed_edges(
         &mut self,
         state: &'graph SupergraphState,
@@ -471,6 +473,17 @@ impl<'graph> Graph<'graph> {
                 } else {
                     edges.extend(moves);
                 }
+            }
+            let returns_abstract = matches!(
+                state.definitions.get(to),
+                Some(SupergraphDefinition::Interface(_) | SupergraphDefinition::Union(_))
+            );
+            if returns_abstract
+                && !edges
+                    .iter()
+                    .any(|(_, edge)| matches!(edge, Edge::Selfie(_)))
+            {
+                edges.push((tail, Edge::Selfie(to)));
             }
             for (target, edge) in edges {
                 self.push_edge(tail, target, edge);

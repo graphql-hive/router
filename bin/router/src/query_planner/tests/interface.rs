@@ -2507,6 +2507,54 @@ fn conditional_fragment_under_a_narrowed_field_goes_on_the_type_it_holds(
     Ok(())
 }
 
+/// a took `media` over from b, a's `media: [Readable]` holds `Book` and `Magazine`, and a has
+/// no `Media`. `... on Media @include(if: $v)` can't be written in a, but every object there is
+/// a `Readable`, so it goes as `... on Readable @include(if: $v)`.
+#[test]
+fn conditional_fragment_under_a_narrowed_field_goes_on_the_interface_it_returns(
+) -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let plans = plans_under_both_namings(
+        "narrowed-sub-no-outer-two-held",
+        &[
+            "query($v: Boolean!) { media { ... on Media @include(if: $v) { id } } }",
+            "query($v: Boolean!) { media { ... on Media @skip(if: $v) { id ... on Magazine { pages } } } }",
+        ],
+    )?;
+    insta::assert_snapshot!(plans.join("\n"), @r#"
+    query($v: Boolean!) { media { ... on Media @include(if: $v) { id } } }
+    QueryPlan {
+      Fetch(service: "a") {
+        query ($v:Boolean!) {
+          media {
+            ... on Readable @include(if: $v) {
+              id
+            }
+          }
+        }
+      },
+    },
+
+    query($v: Boolean!) { media { ... on Media @skip(if: $v) { id ... on Magazine { pages } } } }
+    QueryPlan {
+      Fetch(service: "a") {
+        query ($v:Boolean!) {
+          media {
+            ... on Readable @skip(if: $v) {
+              __typename
+              id
+              ... on Magazine {
+                pages
+              }
+            }
+          }
+        }
+      },
+    },
+    "#);
+    Ok(())
+}
+
 /// Normalization drops the always-skipped `aOnly` and leaves `... on Book @include(if: $v)`
 /// empty under `media`, a shareable field that returns an interface. An empty fragment has
 /// nothing to resolve, so it doesn't rule out a path that reads `title` on its own.

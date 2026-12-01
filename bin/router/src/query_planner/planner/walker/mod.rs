@@ -488,8 +488,9 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
     // A narrowed field's node in a subgraph without the interface or the union has no selfie to
     // keep `... on Media @skip(if: $v)` on. When the field holds one type there, like `media:
     // [Book]`, the fragment reads the same as `... on Book @skip(if: $v)`, so the condition goes
-    // on the move to that type. A union's node is one member's already. `None` for any other
-    // path.
+    // on the move to that type. When it holds more, like `media: [Readable]` with `Book` and
+    // `Magazine`, it reads as `... on Readable @skip(if: $v)`, kept with the node's selfie on
+    // `Readable`. A union's node is one member's already. `None` for any other path.
     let on_held_type = |path: &OperationPath<'graph>|
      -> Result<Option<OperationPath<'graph>>, WalkOperationError> {
         let Some(condition) = &condition else {
@@ -497,9 +498,15 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
         };
         let held = match graph.node(path.tail())? {
             Node::SubgraphType(t) if t.name == fragment.type_condition => match &t.specialization {
-                Some(SubgraphTypeSpecialization::Narrowed(_)) => match path.held.as_deref() {
+                Some(SubgraphTypeSpecialization::Narrowed(narrowed)) => match path.held.as_deref() {
                     Some([held]) => Some(*held),
-                    _ => None,
+                    _ => {
+                        return walk.search().find_self_referencing_direct_path(
+                            path,
+                            narrowed.to,
+                            condition,
+                        )
+                    }
                 },
                 Some(SubgraphTypeSpecialization::UnionMembers(members)) => {
                     Some(members.object_type_name)
