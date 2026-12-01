@@ -1,4 +1,75 @@
 # @graphql-hive/router-query-planner changelog
+## 0.0.59 (2026-12-01)
+
+### Fixes
+
+#### Faster query planning
+
+Planning large queries is up to three times faster. Fields that several types of an interface or union share are planned once for all of them, an entity call for every type at the same spot is made once, and a search for how to reach a field is reused when it starts from the same place.
+
+Some plans list the same fetches in a different order.
+
+#### Merged entity calls keep the outer `@skip`/`@include`
+
+When two entity calls to the same subgraph merged, the merged call only kept the `@skip`/`@include` conditions both had. In `first { price { price } } first @skip(if: $skip) { price @include(if: $include) { a: price } }` the `$skip` was dropped, so with `$skip: true` the subgraph was still asked for `a`. Each side's own conditions now stay on its fields.
+
+Two calls for the same objects under different outer conditions only share a request when the one that runs less often reads nothing the other doesn't. Otherwise a field fetched only under the outer condition, like one a `@requires` needs, would go out as `null` when that condition is false.
+
+#### Mutation and subscription fields run once, in order
+
+- Each mutation and subscription field runs in one subgraph, the rest of its selection comes through entity calls. A shareable mutation field could run in several subgraphs, and a `@key` on `Mutation` could run it again.
+- A mutation field finishes, entity calls included, before the next one starts.
+- A field selected twice under one response key runs once.
+- A mutation stops once a field makes `data` `null`: a non-null field that fails, or a non-null field under it that does. The fields after it don't run, the same as in a GraphQL server running the whole operation.
+
+#### `@override` is followed when a field returns a root type
+
+A field that returns `Query` lets a query go back to the root in any subgraph, like `admin { scope { version } }`. When that field was moved to another subgraph with `@override`, the plan still asked the old subgraph for it, on its way back to `Query`. Now it asks the subgraph the field was moved to, and for a progressive `@override(label: ...)` the one the request goes to.
+
+#### Query planner fixes
+
+- A field one subgraph narrows, like `media: [Book]` where another has `[Media]`, holds only the types every subgraph the operation can reach returns there. A fragment on another type reads `__typename` only.
+- A fetch only names types its subgraph has. A fragment on an interface or union the subgraph doesn't define goes on the type the field holds there, or on the interface it returns there when it holds several, `@skip`/`@include` included, and a fragment the planner pulls out to share a selection is named after the type in that subgraph.
+- A conditional fragment under a narrowed field keeps its fields, and one that normalization leaves empty no longer fails planning.
+- A field on an interface without a key reaches data in another subgraph through the types that implement it, instead of failing with `NoPathsFound`.
+- Entity calls whose fields only differ in order share one alias, and a provided field the supergraph doesn't mark `external` no longer makes the planner panic.
+- A field that reads `@context` under a field with `@skip`/`@include` no longer fails planning when getting the context takes another fetch.
+- Errors the planner used to turn into a wrong answer or a panic are returned.
+
+#### Query planner items nothing used are gone
+
+The planner never builds a `Defer` node, so `PlanNode::Defer`, `DeferNode`, `DeferPrimary`, `DeferredNode` and `DeferDependency` are gone, from the node addon's types too. The plan's JSON is the same.
+
+Other public Rust items nothing in the router used are gone or changed:
+
+- `PlanNode::as_fetch`, `as_sequence`, `as_parallel`, `as_flatten`, `as_subscription`, `as_defer`, `flatten_sequence`, `flatten_parallel` and `is_fetching_node`. Match on `PlanNode` instead.
+- `QueryTree::merge_trees` and `FetchGraph::bfs`.
+- `Graph::root_query_node`, `root_mutation_node` and `root_subscription_node`. `Graph::query_root`, `mutation_root` and `subscription_root` hold the root nodes.
+- `FederationRules::parse_provides` and `parse_requires`.
+- `planner::fetch::state` with `SingleTypeFetchStep` and `MultiTypeFetchStep`: `FetchGraph`, `FetchStepData` and `FetchStepSelections` have no type parameter now. `FetchGraph::to_multi_type` is `end_build`, and `into_multi_type` on steps and selections is gone.
+- `SubgraphState::entity_type_names`, `SubgraphDefinition::is_entity_type`, `SubgraphField::is_list`, the `join_types` of subgraph object, interface, enum and union types, `SubgraphEnumType::values` with `SubgraphEnumValueType`, and `SubgraphUnionType::types`. `SubgraphDefinitionSource` is a name and a definition.
+- `AuthenticatedDirective`, `RequiresScopesDirective`, `PolicyDirective`, `CostDirective` and `ListSizeDirective` don't implement `Ord` and `PartialOrd`.
+- `QueryPlannerOptions::max_aliases_per_request` returns `usize`, `usize::MAX` when there's no limit.
+- `minify_operation` takes the subgraph the operation goes to, `None` for the supergraph's types only. A fragment it pulls out is named after the type its fields return in that subgraph.
+- `Edge::AbstractMove` and `Edge::Selfie` hold a `&str` borrowed from the supergraph instead of a `String`.
+- `WalkOperationError::NoPathsFound` holds an `Unreachable`, a field with the type it was asked on or a selection as written, instead of a `String`. The message is the same.
+- `Planner::supergraph` is a method, not a public field. The planner's graph borrows from it, so it can't be swapped.
+
+#### Plans with fewer requests
+
+- A fetch made only for what a `@requires` field needs is dropped when another fetch already returns the same data. The `@requires` call still waits for the fetch that returns its key.
+- The trip a key or `@requires` needs to another subgraph counts toward a plan's cost, so the planner prefers a subgraph that already has the fields.
+
+Some plans have one wave and one request fewer.
+
+#### Required fields come from a subgraph that resolves them for that type
+
+An `@interfaceObject` field with `@requires` needs the required fields for each type of the interface. When the interface's subgraph has the field but one of its types marks it `@external` there, the plan still asked that subgraph for it, for objects of that type too, and got nothing back. Now those objects get the field from a subgraph that resolves it for their type, like a query asking for the field on the interface does.
+
+#### Required fields follow `@override` on the interface's types
+
+An `@interfaceObject` field with `@requires` needs the required fields for each type of the interface. When one of those types has the field moved to another subgraph with `@override`, the plan still read it from the interface in the old subgraph for objects of that type. Now it follows the override. A progressive `@override(label: ...)` on a type of an interface was also ignored when a query read the field through the interface, `{ accounts { title } }` or `... on Admin { title }`. Now the field comes from whichever subgraph the request goes to.
+
 ## 0.0.58 (2026-11-26)
 
 ### Fixes
