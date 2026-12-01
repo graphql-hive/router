@@ -66,6 +66,7 @@ mod path;
 pub use path::{FlattenNodePath, MergePaths, PathSegment, ResponsePathRef, TypeCondition};
 mod conditions;
 mod typename;
+pub(crate) use conditions::implies;
 pub use conditions::{display_run_if, ConditionGroup};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -841,6 +842,40 @@ impl FetchNode<Planning> {
     }
 }
 
+/// When `step` runs: when the `@include`/`@skip` around it hold and any of its fields is asked
+/// for. The step has the innermost condition, its path has the ones around it, and the fields can
+/// have their own, like `details @include(if: $d)` and `inventory @include(if: $i)`. `gated_by`
+/// has the rest, the ones it counted on a step above for. `None` when it never runs, `Some(None)`
+/// always, like a fetch's `run_if`.
+pub(crate) fn step_run_if(step: &FetchStepData) -> Option<Option<Vec<ConditionGroup>>> {
+    let path_conditions = || {
+        step.response_path
+            .conditions()
+            .chain(step.condition.as_ref())
+            .chain(&step.gated_by)
+    };
+    // conditions that can't all hold, it never runs
+    let around = ConditionGroup::new(
+        path_conditions()
+            .filter_map(Condition::to_include_if)
+            .collect(),
+        path_conditions()
+            .filter_map(Condition::to_skip_if)
+            .collect(),
+    )?;
+    let run_if = conditions::run_if(
+        &around,
+        step.output
+            .iter_selections()
+            .map(|(_, selections)| selections),
+    );
+    // no field can ever be asked for, it never runs
+    if run_if.as_ref().is_some_and(Vec::is_empty) {
+        return None;
+    }
+    Some(run_if)
+}
+
 impl PlanNode<Planning> {
     /// `depends_on` is the fetches whose data it reads, see [`FetchNode::depends_on`].
     pub fn from_fetch_step(
@@ -851,38 +886,11 @@ impl PlanNode<Planning> {
     ) -> Result<Option<Self>, QueryPlanError> {
         let mut fetch = FetchNode::from_fetch_step(step, supergraph, options, depends_on)?;
 
-        // A fetch runs when the `@include`/`@skip` around it hold and any of its fields is asked
-        // for. The step has the innermost condition, its path has the ones around it, and the
-        // fields can have their own, like `details @include(if: $d)` and `inventory @include(if: $i)`.
-        // `gated_by` has the rest, the ones it counted on a step above for.
         if !matches!(fetch.operation_kind, Some(OperationKind::Subscription)) {
-            let path_conditions = || {
-                step.response_path
-                    .conditions()
-                    .chain(step.condition.as_ref())
-                    .chain(&step.gated_by)
-            };
-            // conditions that can't all hold, it never runs
-            let Some(around) = ConditionGroup::new(
-                path_conditions()
-                    .filter_map(Condition::to_include_if)
-                    .collect(),
-                path_conditions()
-                    .filter_map(Condition::to_skip_if)
-                    .collect(),
-            ) else {
+            let Some(run_if) = step_run_if(step) else {
                 return Ok(None);
             };
-            fetch.run_if = conditions::run_if(
-                &around,
-                step.output
-                    .iter_selections()
-                    .map(|(_, selections)| selections),
-            );
-            // no field can ever be asked for, it never runs
-            if fetch.run_if.as_ref().is_some_and(Vec::is_empty) {
-                return Ok(None);
-            }
+            fetch.run_if = run_if;
         }
 
         Ok(Some(if !step.response_path.is_empty() {

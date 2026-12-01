@@ -23,7 +23,11 @@ use petgraph::{
 
 use crate::query_planner::{
     ast::selection_set::SelectionSet,
-    planner::{error::QueryPlanError, fetch::fetch_graph::FetchGraph},
+    planner::{
+        error::QueryPlanError,
+        fetch::fetch_graph::FetchGraph,
+        plan_nodes::{implies, step_run_if, ConditionGroup},
+    },
     state::supergraph_state::OperationKind,
     utils::cancellation::{CancelTick, CancellationError, CancellationToken},
 };
@@ -97,10 +101,18 @@ struct SchedulingInput<'a> {
     root: NodeIndex,
     /// every step but the root, parents first
     topological_order: Vec<NodeIndex>,
-    /// the calls that can move, per subgraph, in `topological_order`. The subgraphs with the most
-    /// calls come first, they have the most to share.
+    /// the calls that can move, per subgraph, in `topological_order`. See `greedy_batch_schedule`
+    /// for the order the subgraphs are looked at in.
     movable_by_subgraph: Vec<Vec<NodeIndex>>,
+    /// by step index, the steps' `run_if`s, one class per different one, `NEVER` for a step that
+    /// never runs
+    class_of: Vec<usize>,
+    /// per class, the classes whose steps run whenever its steps do, itself included
+    implied: Vec<Vec<usize>>,
 }
+
+/// The class of a step that never runs, see `SchedulingInput::class_of`.
+const NEVER: usize = usize::MAX;
 
 impl<'a> SchedulingInput<'a> {
     fn new(graph: &'a FetchGraph, root: NodeIndex) -> Result<Self, QueryPlanError> {
@@ -133,10 +145,33 @@ impl<'a> SchedulingInput<'a> {
             }
         }
         movable_by_subgraph.sort_by_key(|(_, steps)| Reverse(steps.len()));
+        // nearly every plan has one class, the steps that always run, and a few more
+        let mut classes: HashMap<Option<Vec<ConditionGroup>>, usize> = HashMap::new();
+        let mut class_of = vec![NEVER; graph.graph.node_bound()];
+        for &index in &topological_order {
+            if let Some(run_if) = step_run_if(&graph.graph[index]) {
+                let next = classes.len();
+                class_of[index.index()] = *classes.entry(run_if).or_insert(next);
+            }
+        }
+        let mut by_class: Vec<Option<&[ConditionGroup]>> = vec![None; classes.len()];
+        for (run_if, &class) in &classes {
+            by_class[class] = run_if.as_deref();
+        }
+        let implied = by_class
+            .iter()
+            .map(|&when| {
+                (0..by_class.len())
+                    .filter(|&then| implies(when, by_class[then]))
+                    .collect()
+            })
+            .collect();
         Ok(Self {
             graph,
             root,
             topological_order,
+            class_of,
+            implied,
             movable_by_subgraph: movable_by_subgraph
                 .into_iter()
                 .map(|(_, steps)| steps)
@@ -210,19 +245,39 @@ impl Schedule {
             self.earliest[index.index()] =
                 self.pinned[index.index()].unwrap_or(0).max(after_parents);
         }
-        let last = input
-            .topological_order
+        // A step can go as late as the last wave of the steps that run whenever it does. A wave
+        // only a step under `@include`/`@skip` runs in may not be there, and moving a call into it
+        // would make the plan longer when it isn't: `x` waiting in wave 3 for `y @include(if: $c)`
+        // makes it 3 waves long with `$c` off too.
+        let mut class_last = vec![0; input.implied.len()];
+        for &index in &input.topological_order {
+            if let Some(last) = class_last.get_mut(input.class_of[index.index()]) {
+                *last = (*last).max(self.earliest(index));
+            }
+        }
+        let reach: Vec<usize> = input
+            .implied
             .iter()
-            .map(|&index| self.earliest(index))
-            .max()
-            .unwrap_or(0);
+            .map(|then| {
+                then.iter()
+                    .map(|&class| class_last[class])
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        let last = class_last.iter().copied().max().unwrap_or(0);
         self.latest = vec![last; input.bound()];
         for &index in input.topological_order.iter().rev() {
+            let own = reach
+                .get(input.class_of[index.index()])
+                .map_or(0, |&reach| reach)
+                .max(self.earliest(index));
             let before_children = graph
                 .edges_directed(index, Direction::Outgoing)
                 .map(|edge| self.latest(edge.target()).saturating_sub(1))
                 .min()
-                .unwrap_or(last);
+                .unwrap_or(own)
+                .min(own);
             self.latest[index.index()] = self.pinned[index.index()]
                 .unwrap_or(before_children)
                 .min(before_children);
@@ -698,6 +753,12 @@ mod tests {
         fields: &[&str],
     ) -> NodeIndex {
         let mut output = FetchStepSelections::new("T");
+        // a call asks for something, a step that asks for nothing never runs
+        let fields = if fields.is_empty() {
+            &["__typename"][..]
+        } else {
+            fields
+        };
         let asked = SelectionSet {
             items: fields
                 .iter()

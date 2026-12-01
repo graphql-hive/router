@@ -74,6 +74,18 @@ impl Display for ConditionGroup {
     }
 }
 
+/// Whether `then` holds whenever `when` does, both `run_if`s: `None` is always. Every group of
+/// `when` has to be covered by one of `then`, a group `then` asks no more of.
+pub fn implies(when: Option<&[ConditionGroup]>, then: Option<&[ConditionGroup]>) -> bool {
+    match (when, then) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(when), Some(then)) => when
+            .iter()
+            .all(|group| then.iter().any(|holds| holds.covers(group))),
+    }
+}
+
 /// When any of `groups` holds: `None` when that's always, an empty list for never. Leaves out a
 /// group a smaller one already covers, `$a || ($a && $b)` is `$a`.
 pub fn any_of(mut groups: Vec<ConditionGroup>) -> Option<Vec<ConditionGroup>> {

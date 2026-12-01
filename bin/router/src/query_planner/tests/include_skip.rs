@@ -2939,59 +2939,53 @@ fn merged_entity_call_reads_only_what_both_sides_have() -> Result<(), Box<dyn Er
             }
           },
         },
+        Parallel {
+          Flatten(path: "t.u") {
+            Fetch(service: "b", if: $include) {
+              {
+                ... on U {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on U {
+                  x
+                }
+              }
+            },
+          },
+          Flatten(path: "t.u") {
+            Fetch(service: "c", if: $include && !$skip) {
+              {
+                ... on U {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on U {
+                  w
+                }
+              }
+            },
+          },
+        },
         Flatten(path: "t.u") {
-          Fetch(service: "c", if: $include && !$skip) {
+          Fetch(service: "b", if: $include && !$skip) {
             {
               ... on U {
                 __typename
+                w
                 id
               }
             } =>
             {
               ... on U {
-                w
-              }
-            }
-          },
-        },
-        BatchFetch(service: "b") {
-          {
-            _e0(if: $include && !$skip) {
-              paths: [
-                "t.u"
-              ]
-              {
-                ... on U {
-                  __typename
-                  w
-                  id
-                }
-              }
-            }
-            _e1(if: $include) {
-              paths: [
-                "t.u"
-              ]
-              {
-                ... on U {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on U {
                 y
               }
             }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on U {
-                x
-              }
-            }
-          }
+          },
         },
       },
     },
