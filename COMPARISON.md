@@ -187,6 +187,7 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/requests/batching
 | Dedupe repeated representations | `tests/connect_on_type.rs:670,754,1061` | tested | `e2e/src/connectors.rs` | Deduplication precedes chunking. |
 | Match results by key, not position | `runtime/responses.rs:778-830`; `tests/connect_on_type.rs:171,974` | tested | `e2e/src/connectors.rs` | Extra items are ignored. Omitted items return null without an error. |
 | Composite-key batches | `tests/connect_on_type.rs:899` | tested | `e2e/src/connectors.rs` | The parcel fixture batches on a scalar and a nested key field. |
+| Failed batch requests | One error per request | tested | `e2e/src/connectors.rs` | HTTP failures and non-array mappings null out the chunk and return one error without a GraphQL path. |
 
 ### 3.11 v0.4 features: abstract types and virtual connectors
 
