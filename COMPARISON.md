@@ -129,7 +129,7 @@ Grammar reference: `apollo-federation/src/connectors/json_selection/README.md` (
 
 | Feature | Hive P2 status |
 |---|---|
-| Named fields, aliases, nested subselections, and unaliased path merges | Parsed and evaluated. An aliased subselection rebinds `$` to `@` and maps arrays per element, including when nested inside a literal. |
+| Named fields, aliases, nested subselections, and unaliased path merges | Parsed and evaluated. An aliased subselection rebinds `$` to `@` and maps arrays per element, including when nested inside a literal. Named fields insert directly; overlapping output keys still merge recursively. |
 | Key, variable, `@`, `$`, and `$(...)` paths | Parsed and evaluated; `$` binds at a subselection and `@` tracks the current method input. |
 | Optional `?`, `??`, and `?!` | Available from v0.3. Mixed coalescing operators require separate expression groups. |
 | Literal paths, quoted keys, comments, and literals by version | Parsed and covered by versioned tests. Earlier alias contexts read quoted names as keys; v0.4 allows bare literals. |
@@ -141,13 +141,13 @@ Grammar reference: `apollo-federation/src/connectors/json_selection/README.md` (
 
 Docs: https://www.apollographql.com/docs/graphos/connectors/mapping/variables. Apollo: `apollo-federation/src/connectors/variable.rs:88-130`, `runtime/inputs.rs`.
 
-The evaluator accepts caller-supplied `$args`, `$this`, `$batch`, `$status`, `$response`, `$request`, `$config`, `$context`, and `$env`. It implements local `->as` bindings and `$` / `@` scoping. The AST exposes external variable paths, including nested key dependencies and named environment keys. Runtime variable population and context-specific availability are pending.
+The evaluator accepts caller-supplied `$args`, `$this`, `$batch`, `$status`, `$response`, `$request`, `$config`, `$context`, and `$env`. It implements `$` / `@` scoping and local `->as` bindings, which can shadow an external name for the rest of the path without modifying the caller's variables. The AST exposes external variable paths, including nested key dependencies and named environment keys. Runtime variable population and context-specific availability are pending.
 
 ### 3.8 Mapping methods
 
 Public Apollo methods: `apollo-federation/src/connectors/json_selection/methods.rs:229-326` (`lookup`, `is_public`). Non-public "future" methods: `typeof`, `matchIf`, `has`, `keys`, `values`. Docs: https://www.apollographql.com/docs/graphos/connectors/mapping/methods
 
-All public methods in the inspected Apollo Router are implemented in `mapping/methods.rs` and have table-driven failure coverage that checks returned values and problem counts. As in Apollo's runtime, `match` uses `[pattern, value]` pairs, ignores singleton arms, and records an unmatched input as a problem. `[ @, value ]` is the catch-all.
+All public methods in the inspected Apollo Router are implemented in `mapping/methods.rs` and have table-driven coverage for method names, returned values, and failure counts. As in Apollo's runtime, `match` uses `[pattern, value]` pairs, ignores singleton arms, and records an unmatched input as a problem. `[ @, value ]` is the catch-all.
 
 `mapping/shape.rs` describes known output fields, list elements, scalar types, and concrete `__typename` values on separate branches. An opaque spread cannot erase known sibling fields or establish additional fields. The shape analyzer caps combinations of independent alternatives at 64. This is not a full schema-aware type checker.
 
@@ -225,7 +225,7 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/observability/teleme
 |---|---|---|---|
 | Spans and attributes (`subgraph.name`, `connector.source.name`, `connector.http.method`, `connector.url.template`) | `apollo-router/src/plugins/connectors/tracing.rs`, `services/connector_service.rs:40-55`; `tests/mod.rs:1055` | missing | |
 | Instruments and selectors (mapping problems, status, headers) | docs telemetry; `tests/integration/telemetry/*` | missing | |
-| Mapping problems and warnings collection | `runtime/mapping.rs` | implemented in mapping engine | Input/output paths are captured; telemetry wiring is pending. |
+| Mapping problems and warnings collection | `runtime/mapping.rs` | implemented in mapping engine | Ordinary mapping problems deduplicate by input path and message. Only declared errors and warnings carry output paths. Telemetry wiring is pending. |
 | Query plan labels | yes | partial | See 3.9. |
 
 ## 4. Spec version coverage
