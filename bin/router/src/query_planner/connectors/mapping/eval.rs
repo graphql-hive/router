@@ -131,9 +131,13 @@ impl Eval<'_> {
     }
 
     pub(super) fn prepend_output(&mut self, start: usize, segment: impl Into<Value>) {
-        if start != self.problems.len() {
+        let mut projected = self.problems[start..]
+            .iter_mut()
+            .filter(|problem| matches!(problem.kind, ProblemKind::Error | ProblemKind::Warning))
+            .peekable();
+        if projected.peek().is_some() {
             let segment = segment.into();
-            for problem in &mut self.problems[start..] {
+            for problem in projected {
                 problem.output_path.insert(0, segment.clone());
             }
         }
@@ -285,10 +289,8 @@ impl Eval<'_> {
                     .enumerate()
                     .map(|(i, value)| {
                         let path = InputPath::Index(path, i);
-                        let start = self.problems.len();
-                        let output = self.key(Cow::Borrowed(value), key, &path, false);
-                        self.prepend_output(start, i);
-                        output.map_or(Value::Null, Cow::into_owned)
+                        self.key(Cow::Borrowed(value), key, &path, false)
+                            .map_or(Value::Null, Cow::into_owned)
                     })
                     .collect(),
             )));
