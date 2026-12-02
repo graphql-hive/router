@@ -26,12 +26,7 @@ use crate::query_planner::{
 /// for `@requires`. `None` for a step that can't batch with anything, so it's left out rather than
 /// checked against every sibling.
 fn batch_key(step: &FetchStepData) -> Option<u64> {
-    if !step.is_entity_call()
-        || step
-            .flags
-            .contains(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT)
-        || has_stacked_type_conditions(&step.response_path)
-    {
+    if !step.is_entity_call() || has_stacked_type_conditions(&step.response_path) {
         return None;
     }
     let mut hasher = FxHasher::default();

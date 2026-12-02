@@ -12,6 +12,154 @@ use serde_json::json;
 const CATALOG: &str = include_str!("fixtures/connectors/catalog/supergraph.graphql");
 const LIBRARY: &str = include_str!("fixtures/connectors/library/supergraph.graphql");
 const REPORTS: &str = include_str!("fixtures/connectors/reports/supergraph.graphql");
+const INVENTORY: &str = include_str!("fixtures/connectors/inventory/supergraph.graphql");
+
+#[test]
+fn expands_join_metadata_without_changing_the_consumer_schema() {
+    use crate::query_planner::{connectors::expand::expand, consumer_schema::ConsumerSchema};
+
+    for (name, sdl) in [
+        ("expanded_inventory", INVENTORY),
+        ("expanded_library", LIBRARY),
+    ] {
+        let original = parse_schema(sdl);
+        let planner = Planner::new_from_supergraph(&original, Default::default()).unwrap();
+        let (expanded, synthetic) =
+            expand(&original, planner.connectors.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            planner.consumer_schema.document.to_string(),
+            ConsumerSchema::new_from_supergraph(&original, false)
+                .document
+                .to_string()
+        );
+        assert_eq!(&planner.connectors.as_ref().unwrap().synthetic, &synthetic);
+        insta::assert_snapshot!(name, expanded.to_string());
+    }
+}
+
+#[test]
+fn opaque_spreads_do_not_make_fields_resolvable() {
+    use crate::query_planner::{
+        connectors::expand::expand,
+        state::supergraph_state::{SubgraphName, SupergraphState},
+    };
+
+    let original = parse_schema(INVENTORY);
+    let mut planner = Planner::new_from_supergraph(&original, Default::default()).unwrap();
+    let definitions = planner.connectors.as_mut().unwrap();
+    let graph = definitions.graphs.get_mut("REST").unwrap();
+    graph
+        .connectors
+        .iter_mut()
+        .find(|connector| connector.position.field_name.as_deref() == Some("stock"))
+        .unwrap()
+        .selection = Selection::parse("id ... $args.filter", graph.version).unwrap();
+    let (expanded, _) = expand(&original, definitions).unwrap();
+    let state = SupergraphState::new(&expanded);
+    let stock = &state.definitions["Stock"];
+    let service = &state.subgraphs_state[&SubgraphName("rest_Query_stock_0".into())];
+    assert!(stock.fields()["id"]
+        .join_field
+        .iter()
+        .any(|dir| dir.graph_id.as_ref() == Some(&service.graph_id)));
+    assert!(!stock.fields()["color"]
+        .join_field
+        .iter()
+        .any(|dir| dir.graph_id.as_ref() == Some(&service.graph_id)));
+}
+
+#[test]
+fn plans_connector_requirements_and_progressive_override() {
+    use super::testkit::build_query_plan_from_sdl;
+    use crate::query_planner::{
+        graph::edge::PlannerOverrideContext, utils::parsing::parse_operation,
+    };
+
+    for (name, percentage) in [
+        ("connector_override_active", 0.0),
+        ("connector_override_inactive", 90.0),
+    ] {
+        let plan = build_query_plan_from_sdl(
+            INVENTORY,
+            parse_operation("{ stock(filter: {color: RED}) { color leadTime } }"),
+            PlannerOverrideContext::from_percentage(percentage),
+            Default::default(),
+        )
+        .unwrap();
+        insta::assert_snapshot!(name, plan);
+    }
+}
+
+#[test]
+fn plans_connector_path_local_fields() {
+    use super::testkit::build_query_plan_from_sdl;
+    use crate::query_planner::utils::parsing::parse_operation;
+
+    let plan = build_query_plan_from_sdl(
+        INVENTORY,
+        parse_operation("{ compareStock { early { color } late { id } } }"),
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    insta::assert_snapshot!(plan);
+    assert!(build_query_plan_from_sdl(
+        INVENTORY,
+        parse_operation("{ compareStock { late { color } } }"),
+        Default::default(),
+        Default::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn plans_connector_defer() {
+    use super::testkit::plan_with_defer;
+    use crate::query_planner::{
+        planner::plan_nodes::defer::defer_display_plan, utils::parsing::parse_operation,
+    };
+
+    let options = crate::query_planner::planner::QueryPlannerOptions {
+        defer: true,
+        ..Default::default()
+    };
+    let planner = Planner::new_from_supergraph(&parse_schema(CATALOG), options.clone()).unwrap();
+    let (plan, deferred) = plan_with_defer(
+        CATALOG,
+        parse_operation(
+            "{ plants { name ... @defer(label: \"observations\") { observations { notes } } } }",
+        ),
+        Default::default(),
+        options,
+    )
+    .unwrap();
+    let plan = defer_display_plan(
+        &plan.into_executable(planner.supergraph()),
+        &deferred.unwrap().layout,
+    );
+    insta::assert_snapshot!(plan);
+}
+
+#[test]
+fn plans_connector_fixtures() {
+    use super::testkit::build_query_plan_from_sdl;
+    use crate::query_planner::utils::parsing::parse_operation;
+
+    for (name, sdl, query) in [
+        ("connector_virtual_entity_field", INVENTORY, "{ stock { available } }"),
+        ("connector_graphql_provides_and_requires", INVENTORY, "{ stockById(id: \"one\") { color visible } stock { color } }"),
+        ("connector_multiple_roots_and_aliases", REPORTS, "{ reportTitle first: reportText(id: \"1\") second: reportText(id: \"2\") reportServiceHealth }"),
+        ("connector_list_entity_and_nested_batch", CATALOG, "{ plants { name description observations { notes } } }"),
+        ("connector_mutation_order", CATALOG, "mutation { recordObservation(plant: \"1\", notes: \"new\") { notes } clearHealth }"),
+        ("connector_interface_object", LIBRARY, "{ shelf { id inStock ... on Map { scale } } }"),
+        ("connector_abstract_results", LIBRARY, "{ find(q: \"x\") { ... on Collection { label } ... on Librarian { displayName } } directoryEntries { id ... on PublicEntry { title } ... on StaffEntry { department } } }"),
+        ("connector_virtual_root", LIBRARY, "{ circulationVersion }"),
+        ("connector_namespaces", include_str!("fixtures/connectors/namespaces/supergraph.graphql"), "{ latestAlert forecast(city: \"x\") }"),
+    ] {
+        let plan = build_query_plan_from_sdl(sdl, parse_operation(query), Default::default(), Default::default()).unwrap();
+        insta::assert_snapshot!(name, plan);
+    }
+}
 
 #[test]
 fn decodes_unimported_connect_directives() {
@@ -149,9 +297,13 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
         .connectors
         .iter()
         .any(|c| c.position.field_name.as_deref() == Some("catalogStatus")));
+    assert!(!planner
+        .supergraph()
+        .subgraph_endpoint_map
+        .contains_key("catalog"));
     assert_eq!(
-        planner.supergraph().subgraph_endpoint_map["catalog"],
-        "none"
+        connectors.synthetic["catalog_Query_plant_0"].origin_name,
+        "catalog"
     );
 }
 
