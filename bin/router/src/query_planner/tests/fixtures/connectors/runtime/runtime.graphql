@@ -43,7 +43,8 @@ type Stock {
   title: String
   origin: String
   track: String
-  quantity: Int @connect(source: "warehouse", http: { GET: "/stock/{$this.id}/quantity" }, selection: "$")
+  quantity(unit: String = "pieces"): Int
+    @connect(source: "warehouse", http: { GET: "/stock/{$this.id}/quantity", queryParams: "unit: $args.unit title: $this.title" }, selection: "$")
 }
 
 type Mutation {

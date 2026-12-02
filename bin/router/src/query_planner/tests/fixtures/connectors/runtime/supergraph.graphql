@@ -81,5 +81,5 @@ type Stock
   title: String
   origin: String
   track: String
-  quantity: Int @join__directive(graphs: [WAREHOUSE], name: "connect", args: {source: "warehouse", http: {GET: "/stock/{$this.id}/quantity"}, selection: "$"})
+  quantity(unit: String = "pieces"): Int @join__directive(graphs: [WAREHOUSE], name: "connect", args: {source: "warehouse", http: {GET: "/stock/{$this.id}/quantity", queryParams: "unit: $args.unit title: $this.title"}, selection: "$"})
 }
