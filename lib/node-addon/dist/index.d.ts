@@ -174,14 +174,6 @@ export interface FetchNode {
    * is no limit, so every group goes in one request.
    */
   maxContextGroups?: number;
-  /** Apollo-style connector step label, e.g. `GET /reviews/{$args.id}` */
-  connectorLabel?: string;
-  /** `field` is the GraphQL field name, or `"__entity"` for type-level / `$this` connectors. */
-  connectorLookupKey?: {
-    subgraph: string;
-    parentType: string;
-    field: string;
-  };
 }
 
 /**

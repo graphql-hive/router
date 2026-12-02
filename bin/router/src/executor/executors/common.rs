@@ -7,12 +7,10 @@ use std::{
 use aws_lc_rs::digest;
 
 use crate::executor::response::shaped::ResponseShape;
-use crate::query_planner::connector_plan::{ConnectorFetchKey, ConnectorTransportPlan};
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use http::{HeaderMap, Uri};
-use ntex::http::HeaderMap as NtexHeaderMap;
 use sonic_rs::Value;
 
 use crate::executor::{
@@ -117,14 +115,6 @@ pub struct SubgraphExecutionRequest<'a> {
     pub query_hash: Option<(&'a str, &'a QueryHash)>,
     /// Only a query is sent again after an error, a mutation may have run already.
     pub is_query: bool,
-    /// Precompiled connector transport from the query plan (preferred).
-    pub connector_transport: Option<Arc<ConnectorTransportPlan>>,
-    /// When the plan was deserialized without `Arc` transport, the executor can resolve from [`crate::query_planner::connector_plan::ConnectorPlanBook`].
-    pub connector_lookup_key: Option<ConnectorFetchKey>,
-    /// Original client request headers, exposed only to the connector transport so that
-    /// `@source(http.headers: { from: "X-Tenant" })`–style propagation can read them
-    /// directly without depending on the router’s YAML header rules.
-    pub client_request_headers: Option<&'a NtexHeaderMap>,
 }
 
 /// SHA-256 (hex) of a plan's query, computed on first use.

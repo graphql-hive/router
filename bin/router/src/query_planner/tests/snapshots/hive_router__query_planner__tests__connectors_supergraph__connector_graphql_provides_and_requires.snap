@@ -1,0 +1,23 @@
+---
+source: bin/router/src/query_planner/tests/connectors_supergraph.rs
+expression: plan
+---
+QueryPlan {
+  Parallel {
+    Fetch(service: "rest_Query_stock_0") {
+      {
+        stock {
+          color
+        }
+      }
+    },
+    Fetch(service: "inventory") {
+      {
+        stockById(id: "one") {
+          color
+          visible
+        }
+      }
+    },
+  },
+},

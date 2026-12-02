@@ -1,0 +1,35 @@
+---
+source: bin/router/src/query_planner/tests/connectors_supergraph.rs
+expression: plan
+---
+QueryPlan {
+  Parallel {
+    Fetch(service: "search_Query_directoryEntries_0") {
+      {
+        directoryEntries {
+          __typename
+          id
+          ... on PublicEntry {
+            title
+          }
+          ... on StaffEntry {
+            department
+          }
+        }
+      }
+    },
+    Fetch(service: "search_Query_find_0") {
+      {
+        find(q: "x") {
+          __typename
+          ... on Collection {
+            label
+          }
+          ... on Librarian {
+            displayName
+          }
+        }
+      }
+    },
+  },
+},

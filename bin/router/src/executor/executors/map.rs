@@ -179,6 +179,7 @@ struct SubgraphExecutorConfig {
 }
 
 pub struct SubgraphExecutorMap {
+    pending_connector_services: std::collections::HashSet<String>,
     http_executors_by_subgraph: ExecutorsBySubgraphMap,
     subscription_executors_by_subgraph: ExecutorsBySubgraphMap,
     /// Targets of the WebSocket subscription executors, so queries in `reuse_existing` mode
@@ -229,6 +230,7 @@ impl SubgraphExecutorMap {
         let max_connections_per_host = config.traffic_shaping.max_connections_per_host;
 
         Ok(SubgraphExecutorMap {
+            pending_connector_services: Default::default(),
             http_executors_by_subgraph: Default::default(),
             subscription_executors_by_subgraph: Default::default(),
             websocket_targets_by_subgraph: Default::default(),
@@ -249,8 +251,15 @@ impl SubgraphExecutorMap {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_http_endpoint_map(
         subgraph_endpoint_map: &HashMap<SubgraphName, String>,
+        connectors: Option<
+            &std::collections::BTreeMap<
+                String,
+                crate::query_planner::connectors::expand::SyntheticSubgraph,
+            >,
+        >,
         traffic_shaping: SupergraphTrafficShapingConfig,
         override_subgraph_urls: OverrideSubgraphUrlsConfig,
         subscriptions: SupergraphSubscriptionsConfig,
@@ -282,6 +291,12 @@ impl SubgraphExecutorMap {
             GlobalSubgraphUrlOverride::new(config.override_subgraph_urls.get_all_url())?;
 
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
+            if connectors.is_some_and(|services| services.contains_key(subgraph_name)) {
+                subgraph_executor_map
+                    .pending_connector_services
+                    .insert(subgraph_name.clone());
+                continue;
+            }
             let endpoint_config = config
                 .override_subgraph_urls
                 .get_subgraph_url(subgraph_name);
@@ -678,6 +693,11 @@ impl SubgraphExecutorMap {
         subgraph_name: &str,
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<Arc<str>, SubgraphExecutorError> {
+        if self.pending_connector_services.contains(subgraph_name) {
+            return Err(SubgraphExecutorError::ConnectorExecutionError(
+                "connector execution is not implemented".into(),
+            ));
+        }
         let expression = self
             .expression_endpoints_by_subgraph
             .get(subgraph_name)
