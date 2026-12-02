@@ -1,8 +1,13 @@
 use crate::query_planner::{
-    connectors::{ConnectVersion, ConnectorHttpMethod, HeaderValue},
+    connectors::{
+        mapping::{Selection, StringTemplate, Variables},
+        ConnectVersion, ConnectorHttpMethod, HeaderValue,
+    },
     planner::Planner,
     utils::parsing::parse_schema,
 };
+
+use serde_json::json;
 
 const CATALOG: &str = include_str!("fixtures/connectors/catalog/supergraph.graphql");
 const LIBRARY: &str = include_str!("fixtures/connectors/library/supergraph.graphql");
@@ -23,7 +28,10 @@ fn decodes_unimported_connect_directives() {
         let connector = &graph.connectors[0];
         assert_eq!(connector.position.field_name.as_deref(), Some(field));
         assert_eq!(connector.source.as_deref(), Some(source));
-        assert_eq!(connector.http.as_ref().unwrap().url, url);
+        assert_eq!(
+            connector.http.as_ref().unwrap().url,
+            StringTemplate::parse(url, graph.version).unwrap()
+        );
     }
 }
 
@@ -32,6 +40,8 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
     let planner = Planner::new_from_supergraph(&parse_schema(CATALOG), Default::default()).unwrap();
     let connectors = planner.connectors.as_ref().unwrap();
     let catalog = &connectors.graphs["CATALOG"];
+    let mapping = |value| Selection::parse(value, catalog.version).unwrap();
+    let template = |value| StringTemplate::parse(value, catalog.version).unwrap();
     assert_eq!(catalog.subgraph, "catalog");
     assert_eq!(catalog.version, ConnectVersion::V0_3);
     let storefront = &connectors.graphs["STOREFRONT"];
@@ -40,31 +50,28 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
     assert_eq!(status.version, ConnectVersion::V0_2);
     assert_eq!(
         status.sources["catalog"].http.base_url,
-        "https://status.example.com"
+        StringTemplate::parse("https://status.example.com", status.version).unwrap()
     );
 
     let source = &catalog.sources["catalog"];
     assert_eq!(
         source.http.base_url,
-        "https://catalog.example.com/store?region=eu"
+        template("https://catalog.example.com/store?region=eu")
     );
-    assert_eq!(source.http.path.as_deref(), Some("$config.apiPath"));
+    assert_eq!(source.http.path, Some(mapping("$config.apiPath")));
     assert_eq!(
-        source.http.query_params.as_deref(),
-        Some("locale: $config.locale")
+        source.http.query_params,
+        Some(mapping("locale: $config.locale"))
     );
     assert_eq!(source.http.headers[0].name, "x-client-id");
     assert_eq!(
         source.http.headers[0].value,
         HeaderValue::From("x-shop-id".into())
     );
-    assert_eq!(source.is_success.as_deref(), Some("$status->lt(400)"));
+    assert_eq!(source.is_success, Some(mapping("$status->lt(400)")));
     let errors = source.errors.as_ref().unwrap();
-    assert_eq!(errors.message.as_deref(), Some("$.error.detail"));
-    assert_eq!(
-        errors.extensions.as_deref(),
-        Some("upstreamCode: error.code")
-    );
+    assert_eq!(errors.message, Some(mapping("$.error.detail")));
+    assert_eq!(errors.extensions, Some(mapping("upstreamCode: error.code")));
 
     let find = |ty, field| {
         catalog
@@ -74,19 +81,19 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
             .unwrap()
     };
     let plants = find("Query", Some("plants"));
-    assert_eq!(plants.selection, "$.items { id: sku name: label }");
+    assert_eq!(plants.selection, mapping("$.items { id: sku name: label }"));
     let http = plants.http.as_ref().unwrap();
     assert_eq!(http.method, ConnectorHttpMethod::Get);
-    assert_eq!(http.url, "/plants?order=name");
-    assert_eq!(http.path.as_deref(), Some("$args.path"));
-    assert_eq!(http.query_params.as_deref(), Some("limit: $args.limit"));
+    assert_eq!(http.url, template("/plants?order=name"));
+    assert_eq!(http.path, Some(mapping("$args.path")));
+    assert_eq!(http.query_params, Some(mapping("limit: $args.limit")));
     let entity = find("Query", Some("plant"));
     assert!(entity.entity);
     assert_eq!(entity.id.as_deref(), Some("plantBySku"));
     assert_eq!(entity.source.as_deref(), Some("catalog"));
     assert_eq!(
         entity.http.as_ref().unwrap().headers[0].value,
-        HeaderValue::Value("{$env.CATALOG_TOKEN}".into())
+        HeaderValue::Value(template("{$env.CATALOG_TOKEN}"))
     );
     assert_eq!(
         find("Plant", Some("observations"))
@@ -94,7 +101,7 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
             .as_ref()
             .unwrap()
             .url,
-        "/plants/{$this.id}/observations"
+        template("/plants/{$this.id}/observations")
     );
     let batch = catalog
         .connectors
@@ -104,28 +111,28 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
     assert_eq!(batch.position.field_name, None);
     assert_eq!(batch.batch.as_ref().unwrap().max_size, Some(25));
     assert_eq!(
-        batch.http.as_ref().unwrap().query_params.as_deref(),
-        Some("id: $batch.id")
+        batch.http.as_ref().unwrap().query_params,
+        Some(mapping("id: $batch.id"))
     );
 
     let mutation = find("Mutation", Some("recordObservation"));
-    assert_eq!(mutation.is_success.as_deref(), Some("$status->eq(201)"));
+    assert_eq!(mutation.is_success, Some(mapping("$status->eq(201)")));
     assert_eq!(
-        mutation.errors.as_ref().unwrap().message.as_deref(),
-        Some("$.detail")
+        mutation.errors.as_ref().unwrap().message,
+        Some(mapping("$.detail"))
     );
     let http = mutation.http.as_ref().unwrap();
     assert_eq!(http.method, ConnectorHttpMethod::Post);
     assert_eq!(
-        http.body.as_deref(),
-        Some("sku: $args.plant notes: $args.notes")
+        http.body,
+        Some(mapping("sku: $args.plant notes: $args.notes"))
     );
 
     assert_eq!(
         http.headers[0].value,
-        HeaderValue::Value("application/x-www-form-urlencoded".into())
+        HeaderValue::Value(template("application/x-www-form-urlencoded"))
     );
-    assert_eq!(find("Query", Some("catalogStatus")).selection, "$");
+    assert_eq!(find("Query", Some("catalogStatus")).selection, mapping("$"));
     let clear_health = status
         .connectors
         .iter()
@@ -134,7 +141,10 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
     let http = clear_health.http.as_ref().unwrap();
     assert_eq!(http.method, ConnectorHttpMethod::Delete);
     assert_eq!(http.body, None);
-    assert_eq!(clear_health.selection, "$(true)");
+    assert_eq!(
+        clear_health.selection,
+        Selection::parse("$(true)", status.version).unwrap()
+    );
     assert!(storefront
         .connectors
         .iter()
@@ -157,10 +167,13 @@ fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
         .find(|c| c.position.type_name == "Publication" && c.position.field_name.is_none())
         .unwrap();
     assert_eq!(publication.source.as_deref(), Some("directory"));
-    assert_eq!(publication.selection, "id inStock: available");
+    assert_eq!(
+        publication.selection,
+        Selection::parse("id inStock: available", directory.version).unwrap()
+    );
     assert_eq!(
         publication.http.as_ref().unwrap().url,
-        "/circulation/{$this.id}"
+        StringTemplate::parse("/circulation/{$this.id}", directory.version).unwrap()
     );
     let virtual_connector = directory
         .connectors
@@ -168,14 +181,29 @@ fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
         .find(|c| c.position.field_name.as_deref() == Some("circulationVersion"))
         .unwrap();
     assert!(virtual_connector.http.is_none());
-    assert_eq!(virtual_connector.selection, "$(\"v1\")");
+    assert_eq!(
+        virtual_connector
+            .selection
+            .apply(&json!(null), &Variables::default()),
+        (Some(json!("v1")), vec![])
+    );
     let search = &connectors.graphs["SEARCH"];
-    for (field, url, variants) in [
-        ("find", "/find", ["Collection", "Librarian"]),
+    let collection = json!({"category": "collection", "id": "c", "title": "Plants"});
+    let librarian = json!({"category": "staff", "id": "s", "name": "Ellis"});
+    let public = json!({"category": "public", "id": "p", "title": "Secretary"});
+    let staff = json!({"category": "staff", "id": "t", "department": "Archives"});
+    for (field, url, input, expected) in [
+        (
+            "find",
+            "/find",
+            json!({"matches": [collection, librarian]}),
+            json!([{"__typename": "Collection", "id": "c", "label": "Plants"}, {"__typename": "Librarian", "id": "s", "displayName": "Ellis"}]),
+        ),
         (
             "directoryEntries",
             "/entries",
-            ["PublicEntry", "StaffEntry"],
+            json!([public, staff]),
+            json!([{"__typename": "PublicEntry", "id": "p", "title": "Secretary"}, {"__typename": "StaffEntry", "id": "t", "department": "Archives"}]),
         ),
     ] {
         let connector = search
@@ -183,13 +211,14 @@ fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
             .iter()
             .find(|c| c.position.field_name.as_deref() == Some(field))
             .unwrap();
-        assert_eq!(connector.http.as_ref().unwrap().url, url);
-        assert!(connector.selection.contains("... category->match("));
-        for variant in variants {
-            assert!(connector
-                .selection
-                .contains(&format!("__typename: \"{variant}\"")));
-        }
+        assert_eq!(
+            connector.http.as_ref().unwrap().url,
+            StringTemplate::parse(url, search.version).unwrap()
+        );
+        assert_eq!(
+            connector.selection.apply(&input, &Variables::default()),
+            (Some(expected), vec![])
+        );
     }
     assert!(!connectors.graphs.contains_key("CATALOG"));
 }
@@ -198,12 +227,14 @@ fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
 fn decodes_report_error_scopes_and_header_overrides() {
     let planner = Planner::new_from_supergraph(&parse_schema(REPORTS), Default::default()).unwrap();
     let reports = &planner.connectors.as_ref().unwrap().graphs["REPORTS"];
+    let mapping = |value| Selection::parse(value, reports.version).unwrap();
+    let template = |value| StringTemplate::parse(value, reports.version).unwrap();
     let source = &reports.sources["reports"];
     let source_errors = source.errors.as_ref().unwrap();
-    assert_eq!(source_errors.message.as_deref(), Some("$.problem.title"));
+    assert_eq!(source_errors.message, Some(mapping("$.problem.title")));
     assert_eq!(
-        source_errors.extensions.as_deref(),
-        Some("region: $config.region")
+        source_errors.extensions,
+        Some(mapping("region: $config.region"))
     );
     let find = |field| {
         reports
@@ -218,32 +249,35 @@ fn decodes_report_error_scopes_and_header_overrides() {
     let both = find("reportText");
     assert_eq!(both.source.as_deref(), Some("reports"));
     let field_errors = both.errors.as_ref().unwrap();
-    assert_eq!(field_errors.message.as_deref(), Some("$.problem.detail"));
+    assert_eq!(field_errors.message, Some(mapping("$.problem.detail")));
     assert_eq!(
-        field_errors.extensions.as_deref(),
-        Some("statusCode: $status")
+        field_errors.extensions,
+        Some(mapping("statusCode: $status"))
     );
     let http = both.http.as_ref().unwrap();
-    assert_eq!(http.url, "/reports/{$args.id}/text");
-    assert_eq!(both.selection, "$");
+    assert_eq!(http.url, template("/reports/{$args.id}/text"));
+    assert_eq!(both.selection, mapping("$"));
     assert_eq!(source.http.headers[0].name, "x-region");
     assert_eq!(
         source.http.headers[0].value,
-        HeaderValue::Value("{$config.region}".into())
+        HeaderValue::Value(template("{$config.region}"))
     );
     assert_eq!(source.http.headers[1].name, "x-tenant");
     assert_eq!(
         source.http.headers[1].value,
-        HeaderValue::Value("{$context.tenant}".into())
+        HeaderValue::Value(template("{$context.tenant}"))
     );
     for (name, value) in [
-        ("Accept", HeaderValue::Value("text/plain".into())),
+        ("Accept", HeaderValue::Value(template("text/plain"))),
         ("x-tenant", HeaderValue::From("x-customer".into())),
         (
             "x-correlation",
-            HeaderValue::Value("{$request.headers.'x-correlation-id'->first}".into()),
+            HeaderValue::Value(template("{$request.headers.'x-correlation-id'->first}")),
         ),
-        ("x-api-key", HeaderValue::Value("{$env.REPORTS_KEY}".into())),
+        (
+            "x-api-key",
+            HeaderValue::Value(template("{$env.REPORTS_KEY}")),
+        ),
     ] {
         assert!(http
             .headers
@@ -253,13 +287,13 @@ fn decodes_report_error_scopes_and_header_overrides() {
     let connect_only = find("reportServiceHealth");
     assert!(connect_only.source.is_none());
     assert_eq!(
-        connect_only.errors.as_ref().unwrap().message.as_deref(),
-        Some("$.reason")
+        connect_only.errors.as_ref().unwrap().message,
+        Some(mapping("$.reason"))
     );
-    assert_eq!(connect_only.selection, "$.healthy");
+    assert_eq!(connect_only.selection, mapping("$.healthy"));
     assert_eq!(
         connect_only.http.as_ref().unwrap().headers[0].value,
-        HeaderValue::Value("application/health+json".into())
+        HeaderValue::Value(template("application/health+json"))
     );
 }
 
@@ -285,9 +319,8 @@ fn decodes_every_graph_and_keeps_repeatable_applications() {
         .collect::<Vec<_>>();
     assert_eq!(type_connectors.len(), 2);
     assert!(type_connectors.iter().any(|c| c.batch.is_some()));
-    assert!(type_connectors
-        .iter()
-        .any(|c| c.http.as_ref().unwrap().url == "/observation/{$this.reference}"));
+    assert!(type_connectors.iter().any(|c| c.http.as_ref().unwrap().url
+        == StringTemplate::parse("/observation/{$this.reference}", ConnectVersion::V0_3).unwrap()));
 }
 
 #[test]
@@ -304,6 +337,82 @@ fn decodes_single_header_object() {
     assert_eq!(headers.len(), 1);
     assert_eq!(headers[0].name, "x-client-id");
     assert_eq!(headers[0].value, HeaderValue::From("x-shop-id".into()));
+}
+
+#[test]
+fn invalid_mapping_expressions_fail_load_with_coordinate_and_argument() {
+    for (original, invalid, coordinate, argument) in [
+        (
+            "$.items { id: sku name: label }",
+            "$args.ids[0]",
+            "Query.plants @http (catalog)",
+            "selection",
+        ),
+        (
+            "/plants?order=name",
+            "/plants/{$args.limit",
+            "Query.plants @http (catalog)",
+            "http.GET",
+        ),
+        (
+            "$config.apiPath",
+            "$config.apiPath --- 'v1'",
+            "schema @rest__source (catalog)",
+            "http.path",
+        ),
+        (
+            "limit: $args.limit",
+            "limit: $args.limit | 10",
+            "Query.plants @http (catalog)",
+            "http.queryParams",
+        ),
+        (
+            "sku: $args.plant notes: $args.notes",
+            "sku: $.plant[0]",
+            "Mutation.recordObservation @http (catalog)",
+            "http.body",
+        ),
+        (
+            "{$env.CATALOG_TOKEN}",
+            "{$env.CATALOG_TOKEN->default()}",
+            "Query.plant @http (catalog)",
+            "headers[0].value",
+        ),
+        (
+            "https://catalog.example.com/store?region=eu",
+            "https://catalog.example.com/{$config.site",
+            "schema @rest__source (catalog)",
+            "http.baseURL",
+        ),
+        (
+            "$.error.detail",
+            "$.error.detail > reason",
+            "schema @rest__source (catalog)",
+            "errors.message",
+        ),
+        (
+            "upstreamCode: error.code",
+            "upstreamCode: error.code[0]",
+            "schema @rest__source (catalog)",
+            "errors.extensions",
+        ),
+        (
+            "$status->eq(201)",
+            "$status->eq(201: true)",
+            "Mutation.recordObservation @http (catalog)",
+            "isSuccess",
+        ),
+    ] {
+        let sdl = CATALOG.replace(original, invalid);
+        assert_ne!(sdl, CATALOG, "{argument}");
+        let error = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(coordinate), "{error}");
+        assert!(error.contains(argument), "{error}");
+        assert!(error.contains("byte"), "{error}");
+    }
 }
 
 #[test]
