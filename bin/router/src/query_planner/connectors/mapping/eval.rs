@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use super::{Coalesce, Expr, Head, Member, Method, Selection, Step};
+use super::{Coalesce, Expr, Head, Member, Selection, Step};
 
 /// Values supplied by the caller for named Connector variables, without their `$` prefix.
 pub type Variables = HashMap<String, Value>;
@@ -21,6 +21,7 @@ pub struct Problem {
     pub message: String,
     pub input_path: Vec<Value>,
     pub output_path: Vec<Value>,
+    pub extensions: Option<Value>,
 }
 
 impl Selection {
@@ -83,6 +84,7 @@ impl Eval<'_> {
             message: message.into(),
             input_path: input_path.to_vec(),
             output_path: Vec::new(),
+            extensions: None,
         });
     }
 
@@ -132,11 +134,8 @@ impl Eval<'_> {
                     }) {
                         let successful = self.problems.split_off(before);
                         let earlier = self.problems.split_off(start);
-                        self.problems.extend(
-                            earlier
-                                .into_iter()
-                                .filter(|p| p.kind != ProblemKind::Mapping),
-                        );
+                        self.problems
+                            .extend(earlier.into_iter().filter(|p| p.kind == ProblemKind::Error));
                         self.problems.extend(successful);
                         break;
                     }
@@ -208,7 +207,7 @@ impl Eval<'_> {
                     Step::Optional => {}
                     Step::Method(method, args) => {
                         path.push(Value::from(format!("->{}", method.name())));
-                        value = self.method(*method, args, scope.at(&value, &path))?;
+                        value = self.method(*method, args.as_deref(), scope.at(&value, &path))?;
                     }
                 }
             }
@@ -360,14 +359,5 @@ impl Eval<'_> {
                 *target = source;
             }
         }
-    }
-
-    fn method(&mut self, method: Method, _args: &[Expr], scope: Scope<'_>) -> Option<Value> {
-        self.problem(
-            ProblemKind::Mapping,
-            format!("method ->{} is not implemented", method.name()),
-            scope.input_path,
-        );
-        None
     }
 }
