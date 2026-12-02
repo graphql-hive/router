@@ -1,0 +1,45 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.14")
+  @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect", "@source"])
+  @source(
+    name: "warehouse"
+    http: {
+      baseURL: "http://0.0.0.0:4200/v1?scope=base"
+      path: "[\"catalog\"]"
+      queryParams: "scope: $(\"source\")"
+      headers: [{name: "x-track", value: "default"}, {name: "x-shared", value: "warehouse"}]
+    }
+    isSuccess: "$status->eq(200)"
+    errors: {message: "$.detail", extensions: "info: { region: $(\"west\") }"}
+  )
+
+type Query {
+  stock(id: ID! = "default", labels: [String] = []): [Stock]
+    @connect(source: "warehouse", http: {
+      GET: "/stock/{$args.id}?scope=connector"
+      path: "[ $args.id ]"
+      queryParams: "label: $args.labels"
+      headers: [{name: "x-track", from: "x-client-track"}]
+    }, selection: "id title origin: $response.headers.'x-origin'->first track: $request.headers.'x-client-track'->first")
+  verdict(id: ID!): String
+    @connect(source: "warehouse", http: { GET: "/verdict/{$args.id}" }, selection: "$", isSuccess: "$status->eq(404)", errors: {message: "$.title", extensions: "code: $(\"STOCK_ERROR\") info: { reason: $.detail }"})
+  plain(id: ID!): String
+    @connect(http: { GET: "http://0.0.0.0:4200/plain/{$args.id}" }, selection: "$")
+  local(value: String!): String
+    @connect(selection: "$args.value")
+}
+
+type Stock {
+  id: ID!
+  title: String
+  origin: String
+  track: String
+  quantity: Int @connect(source: "warehouse", http: { GET: "/stock/{$this.id}/quantity" }, selection: "$")
+}
+
+type Mutation {
+  update(id: ID!): String
+    @connect(source: "warehouse", http: { POST: "/update", body: "id: $args.id" }, selection: "$")
+  submit(id: ID!): String
+    @connect(source: "warehouse", http: { POST: "/submit", body: "id: $args.id", headers: [{name: "content-type", value: "application/x-www-form-urlencoded"}] }, selection: "$")
+}

@@ -514,7 +514,7 @@ fn equal(left: &Value, right: &Value) -> bool {
     }
 }
 
-pub(super) fn scalar_string(input: &Value) -> Result<String, &'static str> {
+pub(crate) fn scalar_string(input: &Value) -> Result<String, &'static str> {
     match input {
         Value::Null => Ok(String::new()),
         Value::String(text) => Ok(text.clone()),

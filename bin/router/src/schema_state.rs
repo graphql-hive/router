@@ -228,7 +228,7 @@ impl RouterSupergraphRuntime {
                 .planner
                 .connectors
                 .as_ref()
-                .map(|defs| &defs.synthetic),
+                .map(|defs| (defs, &snapshot.metadata, &snapshot.supergraph_schema)),
             snapshot.options.traffic_shaping.clone(),
             snapshot.options.override_subgraph_urls.clone(),
             snapshot.options.subscriptions.clone(),

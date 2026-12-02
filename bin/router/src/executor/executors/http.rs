@@ -582,7 +582,7 @@ async fn next_chunk(body: &mut hyper::body::Incoming) -> Result<Option<Bytes>, h
 }
 
 /// Awaits `fut`, giving up at `deadline` if there is one.
-async fn until<F: std::future::Future>(
+pub(super) async fn until<F: std::future::Future>(
     deadline: Option<tokio::time::Instant>,
     fut: F,
 ) -> Result<F::Output, tokio::time::error::Elapsed> {
@@ -615,7 +615,7 @@ fn max_idle_per_host(max_connections_per_host: usize) -> usize {
 /// Takes a slot under `max_connections_per_host`, counting the wait toward the timeout: all
 /// pods behind the URL share the slots, so a hung pod mustn't make requests queue forever.
 /// Returns the permit (`None` without a limit) and the time left for the request.
-async fn acquire_slot<'a>(
+pub(super) async fn acquire_slot<'a>(
     semaphore: Option<&'a Semaphore>,
     timeout: Option<Duration>,
     slot_wait_metrics: &SlotWaitMetrics,
