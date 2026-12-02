@@ -364,7 +364,7 @@ async fn connectors_entity_keys_and_field_calls_by_list_item() {
 }
 
 #[ntex::test]
-async fn connectors_batch_chunks_unique_keys_and_reports_omissions() {
+async fn connectors_batch_chunks_unique_keys_and_nulls_omissions() {
     let mut server = mockito::Server::new_async().await;
     let router = fixture(
         CATALOG_FIXTURE,
@@ -430,23 +430,7 @@ async fn connectors_batch_chunks_unique_keys_and_reports_omissions() {
             .collect::<Vec<_>>()),
         "{body}"
     );
-    let errors = body["errors"].as_array().unwrap();
-    assert_eq!(errors.len(), 2, "{body}");
-    for index in [1, 27] {
-        let error = errors
-            .iter()
-            .find(|error| error["path"] == json!(["plants", 0, "visits", index]))
-            .unwrap();
-        assert_eq!(
-            error["message"],
-            "Batch response did not include the requested entity"
-        );
-        assert_eq!(error["extensions"]["code"], "CONNECTOR_FETCH");
-        assert_eq!(
-            error["extensions"]["connector"]["coordinate"],
-            "catalog:Observation[0]"
-        );
-    }
+    assert!(body.get("errors").is_none(), "{body}");
     for mock in [plants, visits, first, second] {
         mock.assert_async().await;
     }
