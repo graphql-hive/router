@@ -2,14 +2,18 @@ mod operation;
 mod request;
 mod response;
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures::{future::join_all, stream::BoxStream};
 use graphql_tools::static_graphql::schema;
-use http::{response::Parts, HeaderMap, Request, Uri};
+use http::{response::Parts, HeaderMap, HeaderName, Request, Uri};
 use http_body_util::Full;
 use serde_json::{json, Map, Value};
 use tokio::{sync::Semaphore, time::Instant};
@@ -21,9 +25,8 @@ use crate::{
         response::{graphql_error::GraphQLError, subgraph_response::SubgraphResponse},
     },
     query_planner::connectors::{
-        expand::SyntheticSubgraph,
         mapping::{Problem, Selection, Variables},
-        Connector, ConnectorDefinitions, HeaderValue, Source,
+        Connector, HeaderValue, Source,
     },
     telemetry::TelemetryContext,
 };
@@ -37,10 +40,13 @@ use super::{
 
 pub(super) struct ConnectorExecutor {
     pub name: String,
-    pub definitions: Arc<ConnectorDefinitions>,
+    pub connector: Arc<Connector>,
+    pub source: Option<Arc<Source>>,
+    pub service: String,
+    pub coordinate: String,
     pub schema: Arc<SchemaMetadata>,
     pub arguments: Vec<schema::InputValue>,
-    pub document: Arc<schema::Document>,
+    pub input_objects: Arc<InputObjects>,
     pub header_variables: HeaderVariables,
     pub client: Arc<HttpClientProvider>,
     pub max_connections: usize,
@@ -58,7 +64,21 @@ enum ConnectorFailure {
     Timeout,
     CircuitOpen,
     Status,
-    Unsupported,
+}
+
+type InputObjects = HashMap<String, Vec<schema::InputValue>>;
+
+pub(super) fn connector_input_objects(document: &schema::Document) -> InputObjects {
+    document
+        .definitions
+        .iter()
+        .filter_map(|definition| match definition {
+            schema::Definition::TypeDefinition(schema::TypeDefinition::InputObject(input)) => {
+                Some((input.name.clone(), input.fields.clone()))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn connector_error(message: &str) -> SubgraphExecutorError {
@@ -86,21 +106,6 @@ impl SubgraphExecutor for ConnectorExecutor {
         let (mutation, selections, _) = operation
             .root()
             .map_err(|_| connector_error("Invalid connector operation"))?;
-        let SyntheticSubgraph {
-            origin_graph,
-            connector_index,
-            ..
-        } = &self.definitions.synthetic[&self.name];
-        let graph = &self.definitions.graphs[origin_graph];
-        let connector = &graph.connectors[*connector_index];
-        let source = connector
-            .source
-            .as_ref()
-            .and_then(|name| graph.sources.get(name));
-        let occurrence = graph.connectors[..*connector_index]
-            .iter()
-            .filter(|other| other.position == connector.position)
-            .count();
         let root_type = (if mutation {
             &self.schema.mutation_type_name
         } else {
@@ -119,7 +124,6 @@ impl SubgraphExecutor for ConnectorExecutor {
             let operation = &operation;
             let incoming = &request.headers;
             let request_var = &request_var;
-            let service = graph.subgraph.as_str();
             async move {
                 let field = group[0];
                 if field.name == "__typename" {
@@ -139,7 +143,7 @@ impl SubgraphExecutor for ConnectorExecutor {
                                 arg.name.clone(),
                                 operation::coerce(
                                     operation,
-                                    &self.document,
+                                    &self.input_objects,
                                     value,
                                     &arg.value_type,
                                     0,
@@ -158,22 +162,7 @@ impl SubgraphExecutor for ConnectorExecutor {
                     ("this".into(), json!({})),
                     ("batch".into(), json!([])),
                 ]);
-                let result = if connector.position.field_name.as_deref() != Some(&field.name) {
-                    Err(Box::new(response::failure(
-                        connector,
-                        source,
-                        service,
-                        occurrence,
-                        key,
-                        ConnectorFailure::Unsupported,
-                        None,
-                    )))
-                } else {
-                    self.invoke(
-                        connector, source, service, occurrence, key, incoming, vars, timeout,
-                    )
-                    .await
-                };
+                let result = self.invoke(key, incoming, vars, timeout).await;
                 let result = result.map(|mapped| {
                     let ty = self
                         .schema
@@ -226,25 +215,20 @@ impl SubgraphExecutor for ConnectorExecutor {
 }
 
 impl ConnectorExecutor {
-    #[allow(clippy::too_many_arguments)]
     async fn invoke(
         &self,
-        connector: &Connector,
-        source: Option<&Source>,
-        service: &str,
-        occurrence: usize,
         key: &str,
         incoming: &HeaderMap,
         mut vars: Variables,
         timeout: Option<Duration>,
     ) -> Result<Value, Box<GraphQLError>> {
+        let connector = &self.connector;
+        let source = self.source.as_deref();
         let Some(http) = connector.http.as_ref() else {
             return Ok(evaluate(&connector.selection, &json!({}), &vars).unwrap_or(Value::Null));
         };
         let failure = |kind, context: Option<(u16, &Value, &Variables)>| {
-            Box::new(response::failure(
-                connector, source, service, occurrence, key, kind, context,
-            ))
+            Box::new(response::failure(self, key, kind, context))
         };
         let request = request::build(source.map(|source| &source.http), http, incoming, &vars)
             .map_err(|err| failure(err, None))?;
@@ -358,6 +342,7 @@ impl ConnectorExecutor {
 pub(super) struct HeaderVariables {
     request: HashSet<String>,
     response: HashSet<String>,
+    incoming: HashSet<HeaderName>,
 }
 
 impl HeaderVariables {
@@ -413,17 +398,42 @@ impl HeaderVariables {
                     .chain(&source.http.query_params)
                     .for_each(&mut record);
             }
-            for header in source
-                .into_iter()
-                .flat_map(|source| &source.http.headers)
-                .chain(&http.headers)
-            {
-                if let HeaderValue::Value(template) = &header.value {
-                    template.expressions().for_each(&mut record);
+            let mut seen = HashSet::new();
+            for header in http.headers.iter().rev().chain(
+                source
+                    .into_iter()
+                    .flat_map(|source| source.http.headers.iter().rev()),
+            ) {
+                if seen.insert(&header.name) {
+                    match &header.value {
+                        HeaderValue::From(name) => {
+                            variables.incoming.insert(name.clone());
+                        }
+                        HeaderValue::Value(template) => {
+                            template.expressions().for_each(&mut record)
+                        }
+                    }
                 }
             }
         }
+        variables.incoming.extend(
+            variables
+                .request
+                .iter()
+                .filter_map(|name| HeaderName::try_from(name.as_str()).ok()),
+        );
         variables
+    }
+
+    pub(super) fn copy_request_headers(&self, from: &ntex::http::HeaderMap, to: &mut HeaderMap) {
+        to.clear();
+        for name in &self.incoming {
+            for value in from.get_all(name) {
+                if let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes()) {
+                    to.append(name, value);
+                }
+            }
+        }
     }
 }
 
