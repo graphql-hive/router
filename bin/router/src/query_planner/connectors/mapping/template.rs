@@ -67,31 +67,15 @@ impl StringTemplate {
                 ));
             }
             let mut braces = 0;
-            let mut quote = None;
-            let mut escaped = false;
-            let mut comment = false;
             let end = source[start..]
-                .char_indices()
-                .find_map(|(i, ch)| {
-                    if comment {
-                        comment = ch != '\n';
-                    } else if let Some(delimiter) = quote {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == delimiter {
-                            quote = None;
-                        }
-                    } else {
-                        match ch {
-                            '#' => comment = true,
-                            '\'' | '"' => quote = Some(ch),
-                            '{' => braces += 1,
-                            '}' if braces == 0 => return Some(start + i),
-                            '}' => braces -= 1,
-                            _ => {}
-                        }
+                .bytes()
+                .enumerate()
+                .find_map(|(i, byte)| {
+                    match byte {
+                        b'{' => braces += 1,
+                        b'}' if braces == 0 => return Some(start + i),
+                        b'}' => braces -= 1,
+                        _ => {}
                     }
                     None
                 })
