@@ -358,18 +358,25 @@ impl ConnectorDefinitions {
             let Some(version) = url.strip_prefix(CONNECT_SPEC) else {
                 continue;
             };
-            let context = |reason: String| ConnectorLoadError {
+            let graphs = directive_graphs(directive).map_err(|reason| ConnectorLoadError {
                 coordinate: "schema @link(connect)".into(),
                 reason,
-            };
-            for graph in directive_graphs(directive).map_err(context)? {
-                if !subgraphs.contains_key(graph) {
-                    return Err(context(format!("unknown graph {graph}")));
+            })?;
+            for graph in graphs {
+                let subgraph = subgraphs.get(graph);
+                let fail = |reason| ConnectorLoadError {
+                    coordinate: format!(
+                        "schema @link(connect) ({})",
+                        subgraph.map_or(graph, String::as_str)
+                    ),
+                    reason,
+                };
+                if subgraph.is_none() {
+                    return Err(fail("unknown graph".into()));
                 }
-                let link = ConnectLink::parse(version, args)
-                    .map_err(|reason| context(format!("{graph}: {reason}")))?;
+                let link = ConnectLink::parse(version, args).map_err(fail)?;
                 if links.insert(graph, link).is_some() {
-                    return Err(context(format!("duplicate connect link for {graph}")));
+                    return Err(fail("duplicate connect link".into()));
                 }
             }
         }
@@ -410,19 +417,20 @@ impl ConnectorDefinitions {
                 {
                     continue;
                 }
-                let context = |graph: &str, reason| ConnectorLoadError {
+                let context = |subgraph: &str, reason| ConnectorLoadError {
                     coordinate: match (type_name, field_name) {
-                        (Some(ty), Some(field)) => format!("{ty}.{field} @{name} ({graph})"),
-                        (Some(ty), None) => format!("{ty} @{name} ({graph})"),
-                        _ => format!("schema @{name} ({graph})"),
+                        (Some(ty), Some(field)) => format!("{ty}.{field} @{name} ({subgraph})"),
+                        (Some(ty), None) => format!("{ty} @{name} ({subgraph})"),
+                        _ => format!("schema @{name} ({subgraph})"),
                     },
                     reason,
                 };
                 for graph in directive_graphs(directive)
                     .map_err(|reason| context("join__directive", reason))?
                 {
-                    let fail = |reason| context(graph, reason);
-                    if !subgraphs.contains_key(graph) {
+                    let subgraph = subgraphs.get(graph);
+                    let fail = |reason| context(subgraph.map_or(graph, String::as_str), reason);
+                    if subgraph.is_none() {
                         return Err(fail("unknown graph".into()));
                     }
                     let Some(link) = links.get(graph) else {
