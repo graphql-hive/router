@@ -184,7 +184,7 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/requests/batching
 | Batching is enabled by using `$batch` (no config needed) | `testdata/batch.graphql:66` | tested | `e2e/src/connectors.rs` | Follows the `$batch` paths collected during expansion. |
 | `$batch` in `queryParams`, a JSON body, or a URL with `->joinNotNull` | `tests/connect_on_type.rs:15,93` | tested for query params and body | `e2e/src/connectors.rs` | URL templates use the same batch variable. |
 | `maxSize` chunking | `tests/connect_on_type.rs:439,517` | tested | `e2e/src/connectors.rs` | Chunks run concurrently. |
-| Dedupe repeated representations | `tests/connect_on_type.rs:670,754,1061` | tested | `e2e/src/connectors.rs` | Deduplication precedes chunking. |
+| Dedupe repeated representations | `tests/connect_on_type.rs:670,754,1061` | tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | Deduplication precedes chunking and also covers representations shared by distinct `_entities` aliases. |
 | Match results by key, not position | `runtime/responses.rs:778-830`; `tests/connect_on_type.rs:171,974` | tested | `e2e/src/connectors.rs` | Extra items are ignored. Omitted items return null without an error. |
 | Composite-key batches | `tests/connect_on_type.rs:899` | tested | `e2e/src/connectors.rs` | The parcel fixture batches on a scalar and a nested key field. |
 | Failed batch requests | One error per request | tested | `e2e/src/connectors.rs` | HTTP failures and non-array mappings null out the chunk and return one error without a GraphQL path. |
@@ -283,7 +283,7 @@ Method availability is not version-gated in Apollo (changelog 2.14/2.15; `respon
 | `tests/mod.rs:1807` `test_sources_in_context` | context entry | none |
 | `tests/mod.rs:1882,2001,2045` | variables, nested input args, undefined args | `connector/operation.rs` tests nested input defaults and explicit nulls |
 | `tests/quickstart.rs` (4 queries) | list root, entity, `$this` list | `connectors_entity_keys_and_field_calls_by_list_item` |
-| `tests/connect_on_type.rs` (12 tests) | batch, maxSize, dedupe, key matching, compound keys, interface object | `connectors_batch_chunks_unique_keys_and_nulls_omissions`, `connectors_batch_matches_nested_composite_keys_without_max_size`, and interface-object coverage |
+| `tests/connect_on_type.rs` (12 tests) | batch, maxSize, dedupe, key matching, compound keys, interface object | `connectors_batch_chunks_unique_keys_and_nulls_omissions`, `connectors_batch_dedupes_nested_composite_keys_across_entity_aliases`, and interface-object coverage |
 | `tests/content_type.rs` (13 tests) | blank, text, charset, other, JSON-like | `connectors_response_formats_and_per_alias_errors` |
 | `tests/error_handling.rs` (9 tests) | source-only, connect-only, both, partial, redaction | `connectors_response_formats_and_per_alias_errors` tests default, source and combined errors; `connectors_map_sourceless_errors_and_non_boolean_success` tests connect-only errors |
 | `tests/url_properties.rs` | `path`/`queryParams` JSONSelection | `connectors_root_aliases_projection_and_header_isolation` |
