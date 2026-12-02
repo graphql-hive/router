@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use serde_json::{Map, Value};
+use serde_json::{map::Entry, Map, Value};
 
 use super::{Coalesce, Expr, Head, Member, Selection, Step};
 
@@ -342,55 +342,62 @@ impl Eval<'_> {
     }
 
     fn object(&mut self, fields: &[Member], scope: Scope<'_>) -> Value {
-        let mut result = Value::Object(Map::new());
+        let mut result = Some(Map::new());
         for member in fields {
             let start = self.problems.len();
             let value = self.expr(&member.value, scope);
-            let value = if let Some(name) = &member.name {
+            if let Some(name) = &member.name {
                 self.prepend_output(start, name.as_str());
-                value.map(|value| Value::Object(Map::from_iter([(name.clone(), value)])))
+                if let (Some(result), Some(value)) = (&mut result, value) {
+                    self.merge_entry(result.entry(name.clone()), value, scope.input_path);
+                }
             } else if member.explicit_spread || matches!(&member.value, Expr::Path(_, _, Some(_))) {
                 match value {
-                    Some(Value::Object(_) | Value::Null) => value,
-                    Some(_) => {
-                        self.problem(
-                            ProblemKind::Mapping,
-                            "spread requires an object or null",
-                            scope.input_path,
-                        );
-                        None
+                    Some(Value::Object(source)) => {
+                        if let Some(result) = &mut result {
+                            for (key, value) in source {
+                                self.merge_entry(result.entry(key), value, scope.input_path);
+                            }
+                        }
                     }
-                    None => {
-                        self.problem(
-                            ProblemKind::Mapping,
-                            "spread produced no value",
-                            scope.input_path,
-                        );
-                        None
-                    }
+                    Some(Value::Null) => result = None,
+                    Some(_) => self.problem(
+                        ProblemKind::Mapping,
+                        "spread requires an object or null",
+                        scope.input_path,
+                    ),
+                    None => self.problem(
+                        ProblemKind::Mapping,
+                        "spread produced no value",
+                        scope.input_path,
+                    ),
                 }
             } else {
-                value
-            };
-            if let Some(value) = value {
-                self.merge(&mut result, value, scope.input_path);
+                // an anonymous expression without a subselection must be the only member.
+                let mut output = result.map_or(Value::Null, Value::Object);
+                if let Some(value) = value {
+                    self.merge(&mut output, value, scope.input_path);
+                }
+                return output;
             }
         }
-        result
+        result.map_or(Value::Null, Value::Object)
+    }
+
+    fn merge_entry(&mut self, entry: Entry<'_>, value: Value, path: &InputPath<'_>) {
+        match entry {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+            Entry::Occupied(mut entry) => self.merge(entry.get_mut(), value, path),
+        }
     }
 
     fn merge(&mut self, target: &mut Value, source: Value, path: &InputPath<'_>) {
         match (target, source) {
             (Value::Object(target), Value::Object(source)) => {
                 for (key, value) in source {
-                    match target.entry(key) {
-                        serde_json::map::Entry::Vacant(entry) => {
-                            entry.insert(value);
-                        }
-                        serde_json::map::Entry::Occupied(mut entry) => {
-                            self.merge(entry.get_mut(), value, path)
-                        }
-                    }
+                    self.merge_entry(target.entry(key), value, path);
                 }
             }
             (Value::Array(target), Value::Array(source)) => {
