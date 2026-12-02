@@ -227,9 +227,6 @@ pub(crate) fn validate_http_origin(uri: &Uri) -> Result<(), &'static str> {
     if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none_or(str::is_empty) {
         return Err("URL requires an HTTP(S) scheme and host");
     }
-    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
-        return Err("URL authority cannot contain userinfo");
-    }
     Ok(())
 }
 
