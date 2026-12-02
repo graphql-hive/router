@@ -160,7 +160,6 @@ enum ApqError {
     Failed,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum HashOnlyResult<'a> {
     Done(SubgraphResponse<'static>),
     Rejected(SubgraphExecutionRequest<'a>, ApqError),
@@ -586,7 +585,7 @@ async fn next_chunk(body: &mut hyper::body::Incoming) -> Result<Option<Bytes>, h
 }
 
 /// Awaits `fut`, giving up at `deadline` if there is one.
-pub(crate) async fn until<F: std::future::Future>(
+async fn until<F: std::future::Future>(
     deadline: Option<tokio::time::Instant>,
     fut: F,
 ) -> Result<F::Output, tokio::time::error::Elapsed> {
