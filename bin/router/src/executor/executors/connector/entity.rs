@@ -3,6 +3,7 @@ use std::{collections::HashMap, time::Duration};
 use futures::future::join_all;
 use graphql_tools::static_graphql::query as gql;
 use http::HeaderMap;
+use indexmap::IndexSet;
 use serde_json::{Map, Value};
 
 use super::{
@@ -37,8 +38,7 @@ impl ConnectorExecutor {
             .map_or("", |field| field.output_type_name.as_str());
         let entity_type = if connector.entity { field_type } else { parent };
         let entity_field = field_name.filter(|_| !connector.entity);
-        let mut calls = Vec::new();
-        let mut dedupe = HashMap::new();
+        let mut calls = IndexSet::new();
         let mut aliases = Vec::new();
         for (alias, group) in groups {
             let Some(Value::Array(representations)) = group[0]
@@ -61,19 +61,13 @@ impl ConnectorExecutor {
                     object: Map::new(),
                     calls: Vec::new(),
                 };
-                let selections = group.iter().map(|field| &field.selection_set);
-                let selected = operation.fields(selections, &self.schema, typename);
-                let mut schedule = |alias, fields, args: Value| {
-                    let index = *dedupe
-                        .entry((representation.clone(), alias, args))
-                        .or_insert_with_key(|(representation, _, args)| {
-                            calls.push((representation.clone(), args.clone()));
-                            calls.len() - 1
-                        });
+                let mut schedule = |alias, fields, args| {
+                    let (index, _) = calls.insert_full((representation.clone(), alias, args));
                     slot.calls.push((alias, fields, index));
                 };
                 if let Some(entity_field) = entity_field {
-                    for (key, fields) in selected {
+                    let selections = group.iter().map(|field| &field.selection_set);
+                    for (key, fields) in operation.fields(selections, &self.schema, typename) {
                         if fields[0].name == entity_field {
                             let args = operation.arguments(
                                 fields[0],
@@ -93,7 +87,7 @@ impl ConnectorExecutor {
             aliases.push((alias, group, slots));
         }
         let results = if self.batch_key.is_empty() {
-            join_all(calls.into_iter().map(|(representation, args)| {
+            join_all(calls.into_iter().map(|(representation, _, args)| {
                 let mut vars = base_vars.clone();
                 if connector.entity {
                     vars.insert("args".into(), representation);
@@ -107,7 +101,7 @@ impl ConnectorExecutor {
         } else {
             let representations: Vec<_> = calls
                 .into_iter()
-                .map(|(representation, _)| representation)
+                .map(|(representation, _, _)| representation)
                 .collect();
             let max_size = connector
                 .batch
