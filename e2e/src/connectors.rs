@@ -159,7 +159,7 @@ async fn connectors_response_formats_and_per_alias_errors() {
     assert_eq!(bad["extensions"]["service"], "warehouse");
     assert_eq!(
         bad["extensions"]["connector"]["coordinate"],
-        "Query.verdict[0]"
+        "warehouse:Query.verdict[0]"
     );
     assert_eq!(
         bad["extensions"]["info"],
