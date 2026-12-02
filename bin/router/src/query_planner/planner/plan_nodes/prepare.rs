@@ -85,9 +85,7 @@ impl FetchNode<Planning> {
             depends_on: (),
             reuse_waits: (),
             entity_reuse: self.entity_reuse,
-            connector_label: self.connector_label,
-            connector_lookup_key: self.connector_lookup_key,
-            connector_transport: self.connector_transport,
+            connector: self.connector,
         }
     }
 }

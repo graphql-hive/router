@@ -124,8 +124,8 @@ mod connectors_supergraph_tests {
     }
 
     fn push_fetch_label(f: &FetchNode, out: &mut Vec<String>) {
-        if let Some(l) = &f.connector_label {
-            out.push(l.clone());
+        if let Some(connector) = &f.connector {
+            out.push(connector.connector_label.clone());
         }
     }
 

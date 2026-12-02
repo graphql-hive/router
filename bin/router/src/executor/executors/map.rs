@@ -625,7 +625,7 @@ impl SubgraphExecutorMap {
                         execution_request.variables.as_ref(),
                         execution_request.headers.clone(),
                         owned_client_headers.as_ref(),
-                        self.client.client(),
+                        &self.client,
                         timeout,
                     )
                     .await?;

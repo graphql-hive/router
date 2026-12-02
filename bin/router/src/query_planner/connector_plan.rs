@@ -19,10 +19,7 @@ use crate::query_planner::{
     federation_spec::directives::JoinDirectiveDirective,
     graph::{node::Node, Graph},
     planner::{
-        fetch::{
-            fetch_step_data::{FetchStepData, FetchStepKind},
-            state::MultiTypeFetchStep,
-        },
+        fetch::fetch_step_data::{FetchStepData, FetchStepKind},
         tree::query_tree_node::QueryTreeNode,
     },
     state::supergraph_state::{SupergraphDefinition, SupergraphState},
@@ -962,9 +959,7 @@ fn headers_imply_form_urlencoded(headers: &[(String, ArgTemplate)]) -> bool {
 }
 
 /// `_entities`-style fetches: one input concrete type (e.g. `Product`) → lookup [`ENTITY_CONNECTOR_FIELD`].
-pub fn entity_connector_field_hint(
-    step: &FetchStepData<MultiTypeFetchStep>,
-) -> Option<(String, String, String)> {
+pub fn entity_connector_field_hint(step: &FetchStepData) -> Option<(String, String, String)> {
     if !step.is_entity_call() {
         return None;
     }
@@ -1178,9 +1173,7 @@ pub fn join_type_entity_key_selection<'a>(
 }
 
 /// For root fetches, returns `(parent_type, field_name)` when the subgraph operation is a single field.
-pub fn root_connector_field_hint(
-    step: &FetchStepData<MultiTypeFetchStep>,
-) -> Option<(String, String)> {
+pub fn root_connector_field_hint(step: &FetchStepData) -> Option<(String, String)> {
     if step.kind != FetchStepKind::Root || step.is_entity_call() {
         return None;
     }
