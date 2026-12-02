@@ -191,6 +191,13 @@ fn plans_connector_path_local_fields() {
         Default::default()
     )
     .is_err());
+    assert!(build_query_plan_from_sdl(
+        INVENTORY,
+        parse_operation("{ stock { visible } }"),
+        Default::default(),
+        Default::default()
+    )
+    .is_err());
 }
 
 #[test]
