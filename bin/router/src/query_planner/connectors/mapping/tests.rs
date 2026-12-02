@@ -241,6 +241,50 @@ fn public_method_examples() {
 }
 
 #[test]
+fn as_can_shadow_an_external_variable_for_the_rest_of_the_path() {
+    let selection = Selection::parse(
+        "local: 1->as($args)->echo($args) derived: $this.product->as($args)->echo($args.sku) original: $args.id",
+        V0_4,
+    )
+    .unwrap();
+    let vars = Variables::from([
+        ("args".into(), json!({"id": 7})),
+        ("this".into(), json!({"product": {"sku": "fern"}})),
+    ]);
+    let (output, problems) = selection.apply(&Value::Null, &vars);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        output,
+        Some(json!({"local": 1, "derived": "fern", "original": 7}))
+    );
+    assert_eq!(
+        selection.output_shape(),
+        OutputShape::Object(
+            [
+                ("local".into(), OutputShape::Integer),
+                ("derived".into(), OutputShape::Unknown),
+                ("original".into(), OutputShape::Unknown),
+            ]
+            .into(),
+        )
+    );
+    assert_eq!(
+        selection.variable_paths(),
+        [
+            VariablePath {
+                variable: "args".into(),
+                path: vec!["id".into()]
+            },
+            VariablePath {
+                variable: "this".into(),
+                path: vec!["product".into(), "sku".into()]
+            },
+        ]
+        .into(),
+    );
+}
+
+#[test]
 fn method_problems_do_not_replace_successful_results() {
     let input = json!({"label": "plant"});
     let (value, problems) = Selection::parse(
@@ -257,7 +301,7 @@ fn method_problems_do_not_replace_successful_results() {
 #[test]
 fn public_method_failures() {
     for (text, expected, count) in [
-        ("1->as($args)", Some(json!(1)), 1),
+        ("1->as(@)", Some(json!(1)), 1),
         ("1->echo()", None, 1),
         ("[1]->map()", None, 1),
         ("'a'->match(['b', 1], [2])", None, 1),
