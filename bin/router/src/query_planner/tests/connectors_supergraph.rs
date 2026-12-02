@@ -1,342 +1,240 @@
-#[cfg(test)]
-mod connectors_supergraph_tests {
-    use crate::query_planner::connector_plan::{
-        ConnectQueryParams, ConnectorBatchSettings, ConnectorFetchKey, ConnectorIsSuccess,
-        ConnectorPlanBook, ENTITY_CONNECTOR_FIELD,
+use crate::query_planner::{
+    connectors::{ConnectVersion, ConnectorHttpMethod, HeaderValue},
+    planner::Planner,
+    utils::parsing::parse_schema,
+};
+
+const CATALOG: &str = include_str!("fixtures/connectors/catalog/supergraph.graphql");
+const LIBRARY: &str = include_str!("fixtures/connectors/library/supergraph.graphql");
+
+#[test]
+fn decodes_composed_connectors_by_graph_and_coordinate() {
+    let planner = Planner::new_from_supergraph(&parse_schema(CATALOG), Default::default()).unwrap();
+    let connectors = planner.connectors.as_ref().unwrap();
+    let catalog = &connectors.graphs["CATALOG"];
+    assert_eq!(catalog.subgraph, "catalog");
+    assert_eq!(catalog.version, ConnectVersion::V0_3);
+    let storefront = &connectors.graphs["STOREFRONT"];
+    assert_eq!(storefront.version, ConnectVersion::V0_2);
+    let status = &connectors.graphs["STATUS"];
+    assert_eq!(status.version, ConnectVersion::V0_2);
+    assert_eq!(
+        status.sources["catalog"].http.base_url,
+        "https://status.example.com"
+    );
+
+    let source = &catalog.sources["catalog"];
+    assert_eq!(
+        source.http.base_url,
+        "https://catalog.example.com/store?region=eu"
+    );
+    assert_eq!(source.http.path.as_deref(), Some("$config.apiPath"));
+    assert_eq!(
+        source.http.query_params.as_deref(),
+        Some("locale: $config.locale")
+    );
+    assert_eq!(source.http.headers[0].name, "x-client-id");
+    assert_eq!(
+        source.http.headers[0].value,
+        HeaderValue::From("x-shop-id".into())
+    );
+    assert_eq!(source.is_success.as_deref(), Some("$status->lt(400)"));
+    let errors = source.errors.as_ref().unwrap();
+    assert_eq!(errors.message.as_deref(), Some("$.error.detail"));
+    assert_eq!(
+        errors.extensions.as_deref(),
+        Some("upstreamCode: error.code")
+    );
+
+    let find = |ty, field| {
+        catalog
+            .connectors
+            .iter()
+            .find(|c| c.position.type_name == ty && c.position.field_name.as_deref() == field)
+            .unwrap()
     };
-    use crate::query_planner::graph::edge::PlannerOverrideContext;
-    use crate::query_planner::planner::plan_nodes::planning::{FetchNode, PlanNode};
-    use crate::query_planner::state::supergraph_state::{SupergraphDefinition, SupergraphState};
-    use crate::query_planner::utils::parsing::{parse_operation, parse_schema};
+    let plants = find("Query", Some("plants"));
+    assert_eq!(plants.selection, "$.items { id: sku name: label }");
+    let http = plants.http.as_ref().unwrap();
+    assert_eq!(http.method, ConnectorHttpMethod::Get);
+    assert_eq!(http.url, "/plants?order=name");
+    assert_eq!(http.path.as_deref(), Some("$args.path"));
+    assert_eq!(http.query_params.as_deref(), Some("limit: $args.limit"));
+    let entity = find("Query", Some("plant"));
+    assert!(entity.entity);
+    assert_eq!(entity.id.as_deref(), Some("plantBySku"));
+    assert_eq!(entity.source.as_deref(), Some("catalog"));
+    assert_eq!(
+        entity.http.as_ref().unwrap().headers[0].value,
+        HeaderValue::Value("{$env.CATALOG_TOKEN}".into())
+    );
+    assert_eq!(
+        find("Plant", Some("observations"))
+            .http
+            .as_ref()
+            .unwrap()
+            .url,
+        "/plants/{$this.id}/observations"
+    );
+    assert_eq!(
+        find("Observation", None).batch.as_ref().unwrap().max_size,
+        Some(25)
+    );
 
-    use super::super::testkit::build_query_plan_with_connector_book;
+    let mutation = find("Mutation", Some("recordObservation"));
+    assert_eq!(mutation.is_success.as_deref(), Some("$status->eq(201)"));
+    assert_eq!(
+        mutation.errors.as_ref().unwrap().message.as_deref(),
+        Some("$.detail")
+    );
+    let http = mutation.http.as_ref().unwrap();
+    assert_eq!(http.method, ConnectorHttpMethod::Post);
+    assert_eq!(
+        http.body.as_deref(),
+        Some("sku: $args.plant notes: $args.notes")
+    );
 
-    #[test]
-    fn parses_join_directive_connect_args() {
-        let sdl = include_str!("fixtures/connectors-post.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        assert!(
-            state
-                .schema_join_directives
-                .iter()
-                .any(|d| d.name == "source"),
-            "expected @join__directive source on schema"
-        );
-        let query = state.definitions.get("Query").expect("Query type");
-        let q = match query {
-            SupergraphDefinition::Object(o) => o,
-            _ => panic!("expected object"),
-        };
-        let post = q.fields.get("post").expect("post field");
-        let connect = post
-            .join_directives
+    assert_eq!(find("Query", Some("catalogStatus")).selection, "$");
+    assert!(storefront
+        .connectors
+        .iter()
+        .any(|c| c.position.field_name.as_deref() == Some("catalogStatus")));
+    assert_eq!(
+        planner.supergraph().subgraph_endpoint_map["catalog"],
+        "none"
+    );
+}
+
+#[test]
+fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
+    let planner = Planner::new_from_supergraph(&parse_schema(LIBRARY), Default::default()).unwrap();
+    let connectors = planner.connectors.as_ref().unwrap();
+    let directory = &connectors.graphs["DIRECTORY"];
+    assert_eq!(directory.version, ConnectVersion::V0_4);
+    assert!(directory
+        .connectors
+        .iter()
+        .any(|c| c.position.type_name == "Publication" && c.position.field_name.is_none()));
+    let virtual_connector = directory
+        .connectors
+        .iter()
+        .find(|c| c.position.field_name.as_deref() == Some("circulationVersion"))
+        .unwrap();
+    assert!(virtual_connector.http.is_none());
+    assert_eq!(virtual_connector.selection, "$(\"v1\")");
+    let search = &connectors.graphs["SEARCH"];
+    assert_eq!(
+        search
+            .connectors
             .iter()
-            .find(|d| d.name == "connect")
-            .expect("connect directive");
-        let args = connect.args.as_ref().expect("args");
+            .filter(|c| c.selection.contains("... category->match("))
+            .count(),
+        2
+    );
+    assert!(!connectors.graphs.contains_key("CATALOG"));
+}
+
+#[test]
+fn decodes_every_graph_and_keeps_repeatable_applications() {
+    assert!(CATALOG.contains(r#"graphs: [STATUS, STOREFRONT], name: "connect""#));
+    let planner = Planner::new_from_supergraph(&parse_schema(CATALOG), Default::default()).unwrap();
+    let connectors = planner.connectors.as_ref().unwrap();
+    for graph in ["CATALOG", "STATUS", "STOREFRONT"] {
         assert_eq!(
-            args.get("selection").and_then(|v| v.as_str()),
-            Some("id title")
-        );
-        let http = args.get("http").and_then(|v| v.as_object()).expect("http");
-        assert!(http.get("GET").and_then(|v| v.as_str()).is_some());
-    }
-
-    #[test]
-    fn parses_connect_post_body_and_mutation_field() {
-        let sdl = include_str!("fixtures/connectors-create-post.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        assert_eq!(state.mutation_type.as_deref(), Some("Mutation"));
-        let mutation = state.definitions.get("Mutation").expect("Mutation type");
-        let m = match mutation {
-            SupergraphDefinition::Object(o) => o,
-            _ => panic!("expected object"),
-        };
-        let create = m.fields.get("createPost").expect("createPost field");
-        let connect = create
-            .join_directives
-            .iter()
-            .find(|d| d.name == "connect")
-            .expect("connect directive");
-        let args = connect.args.as_ref().expect("args");
-        let http = args.get("http").and_then(|v| v.as_object()).expect("http");
-        assert_eq!(http.get("POST").and_then(|v| v.as_str()), Some("/posts"));
-        let body = http
-            .get("body")
-            .and_then(|v| v.as_str())
-            .expect("body string");
-        assert!(body.contains("{$args.title}"));
-        assert!(body.contains("{$args.body}"));
-    }
-
-    #[test]
-    fn ecommerce_supergraph_type_level_connect_on_product_and_price() {
-        let sdl = include_str!("fixtures/ecommerce-listings-products.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        let product = state.definitions.get("Product").expect("Product");
-        let p = match product {
-            SupergraphDefinition::Object(o) => o,
-            _ => panic!("expected object"),
-        };
-        assert!(
-            p.type_join_directives.iter().any(|d| d.name == "connect"),
-            "Product should carry type-level @join__directive(connect)"
-        );
-        let price = state.definitions.get("Price").expect("Price");
-        let pr = match price {
-            SupergraphDefinition::Object(o) => o,
-            _ => panic!("expected object"),
-        };
-        assert!(pr.type_join_directives.iter().any(|d| d.name == "connect"));
-    }
-
-    #[test]
-    fn ecommerce_connector_plan_book_keys() {
-        let sdl = include_str!("fixtures/ecommerce-listings-products.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        let book = ConnectorPlanBook::from_supergraph(&state).expect("connector book");
-        assert!(
-            book.get(&ConnectorFetchKey {
-                subgraph: "products".into(),
-                parent_type: "Query".into(),
-                field: "products".into(),
-            })
-            .is_some(),
-            "Query.products @connect"
-        );
-        for ty in ["Product", "Price"] {
-            assert!(
-                book.get(&ConnectorFetchKey {
-                    subgraph: "products".into(),
-                    parent_type: ty.into(),
-                    field: ENTITY_CONNECTOR_FIELD.into(),
-                })
-                .is_some(),
-                "{ty} $__entity from `$this` path"
-            );
-        }
-    }
-
-    fn push_fetch_label(f: &FetchNode, out: &mut Vec<String>) {
-        if let Some(connector) = &f.connector {
-            out.push(connector.connector_label.clone());
-        }
-    }
-
-    fn collect_connector_labels(node: &PlanNode, out: &mut Vec<String>) {
-        match node {
-            PlanNode::Fetch(f) => push_fetch_label(f, out),
-            PlanNode::Flatten(n) => collect_connector_labels(&n.node, out),
-            PlanNode::Sequence(s) => {
-                for child in &s.nodes {
-                    collect_connector_labels(child, out);
-                }
-            }
-            PlanNode::Parallel(p) => {
-                for child in &p.nodes {
-                    collect_connector_labels(child, out);
-                }
-            }
-            PlanNode::Subscription(s) => push_fetch_label(&s.primary, out),
-            PlanNode::Defer(d) => {
-                if let Some(n) = d.primary.node.as_deref() {
-                    collect_connector_labels(n, out);
-                }
-                for def in &d.deferred {
-                    if let Some(n) = def.node.as_deref() {
-                        collect_connector_labels(n, out);
-                    }
-                }
-            }
-            PlanNode::BatchFetch(_) => {}
-        }
-    }
-
-    #[test]
-    fn ecommerce_products_query_plan_attaches_apollo_style_connector_labels() {
-        let doc = parse_operation(
-            r#"
-            {
-              products {
-                name
-                variants {
-                  id
-                  name
-                }
-              }
-            }
-            "#,
-        );
-        let plan = build_query_plan_with_connector_book(
-            "src/query_planner/tests/fixtures/ecommerce-listings-products.supergraph.graphql",
-            doc,
-            PlannerOverrideContext::default(),
-        )
-        .expect("plan");
-        let mut labels = Vec::new();
-        if let Some(node) = plan.node() {
-            collect_connector_labels(node, &mut labels);
-        }
-        assert!(
-            labels
+            connectors.graphs[graph]
+                .connectors
                 .iter()
-                .any(|l| l.contains("products.ecomm http: GET /products")),
-            "root `Query.products` connector label; got {labels:?}"
-        );
-        assert!(
-            labels
-                .iter()
-                .any(|l| l.contains("products.ecomm http: GET /products/{$this.id}")),
-            "expected type-level `$this` connector on entity fetch after list root; got {labels:?}"
+                .filter(|c| c.position.field_name.as_deref() == Some("catalogStatus"))
+                .count(),
+            1
         );
     }
+    let type_connectors = connectors.graphs["CATALOG"]
+        .connectors
+        .iter()
+        .filter(|c| c.position.type_name == "Observation" && c.position.field_name.is_none())
+        .collect::<Vec<_>>();
+    assert_eq!(type_connectors.len(), 2);
+    assert!(type_connectors.iter().any(|c| c.batch.is_some()));
+    assert!(type_connectors
+        .iter()
+        .any(|c| c.http.as_ref().unwrap().url == "/observation/{$this.reference}"));
+}
 
-    #[test]
-    fn connector_plan_book_query_params_spread_and_source_static() {
-        let sdl = include_str!("fixtures/connectors-query-params.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
-        let plan = book
-            .get(&ConnectorFetchKey {
-                subgraph: "products".into(),
-                parent_type: "Query".into(),
-                field: "searchPosts".into(),
-            })
-            .expect("searchPosts");
-        assert_eq!(
-            plan.connect_query_params,
-            ConnectQueryParams::SpreadFieldArgs
-        );
-        let (_, tenant_tmpl) = plan
-            .source_query_param_templates
-            .iter()
-            .find(|(k, _)| k == "tenant")
-            .expect("tenant from source");
-        let empty = sonic_rs::json!({});
-        assert_eq!(
-            tenant_tmpl.render(&empty, None).expect("render tenant"),
-            "acme"
-        );
-    }
-
-    #[test]
-    fn connector_plan_book_preserves_is_success_expression() {
-        let sdl = include_str!("fixtures/connectors-is-success-404.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
-        let plan = book
-            .get(&ConnectorFetchKey {
-                subgraph: "products".into(),
-                parent_type: "Query".into(),
-                field: "probe404".into(),
-            })
-            .expect("probe404");
-        assert_eq!(
-            plan.is_success,
-            ConnectorIsSuccess::Expression(
-                "$status->match([200, true], [404, true], [@, false])".into()
-            )
-        );
-    }
-
-    #[test]
-    fn connector_plan_book_http_path_segments() {
-        let sdl = include_str!("fixtures/connectors-http-path-segments.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
-        let plan = book
-            .get(&ConnectorFetchKey {
-                subgraph: "products".into(),
-                parent_type: "Query".into(),
-                field: "widgetPost".into(),
-            })
-            .expect("widgetPost");
-        assert_eq!(plan.source_path_segments.len(), 2);
-        assert_eq!(plan.connect_path_segments.len(), 1);
-    }
-
-    #[test]
-    fn connector_plan_book_connect_on_interface_type_field() {
-        let sdl = include_str!("fixtures/connectors-interface-connect.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
+#[test]
+fn malformed_connector_literals_fail_load_with_coordinates() {
+    for (valid, invalid, coordinate, reason) in [
+        (
+            r#"path: "$args.path""#,
+            r#"path: ["v1"]"#,
+            "Query.plants",
+            "string",
+        ),
+        (
+            r#"queryParams: "limit: $args.limit""#,
+            r#"queryParams: {limit: 1}"#,
+            "Query.plants",
+            "string",
+        ),
+        (
+            r#"selection: "$.items { id: sku name: label }""#,
+            r#"selection: PLANTS"#,
+            "Query.plants",
+            "enum",
+        ),
+        (
+            r#"GET: "/plants?order=name""#,
+            r#"GET: "/plants", POST: "/plants""#,
+            "Query.plants",
+            "exactly one HTTP method",
+        ),
+        (
+            r#"name: "x-client-id", from: "x-shop-id""#,
+            r#"name: "x-client-id""#,
+            "schema",
+            "exactly one of from or value",
+        ),
+        ("maxSize: 25", "maxSize: 0", "Observation", "positive"),
+        (
+            "batch: {maxSize: 25}",
+            "batch: [25]",
+            "Observation",
+            "object",
+        ),
+        (
+            "maxSize: 25",
+            "maxSize: 25, maxSize: 50",
+            "Observation",
+            "duplicate object field",
+        ),
+        (
+            r#"graphs: [STATUS, STOREFRONT], name: "connect""#,
+            r#"graphs: [STATUS, MISSING], name: "connect""#,
+            "Query.catalogStatus",
+            "unknown graph",
+        ),
+        (
+            r#"source: "catalog", http: {GET: "/plants/{$this.id}/observations"}"#,
+            r#"source: "unknown", http: {GET: "/plants/{$this.id}/observations"}"#,
+            "Plant.observations",
+            "unknown source",
+        ),
+        (
+            "connect/v0.2",
+            "connect/v0.5",
+            "schema",
+            "unsupported connect version",
+        ),
+    ] {
+        assert!(CATALOG.contains(valid), "missing fixture value {valid}");
+        let document = parse_schema(&CATALOG.replace(valid, invalid));
+        let error = Planner::new_from_supergraph(&document, Default::default())
+            .err()
+            .expect(invalid)
+            .to_string();
         assert!(
-            book.get(&ConnectorFetchKey {
-                subgraph: "products".into(),
-                parent_type: "Searchable".into(),
-                field: "term".into(),
-            })
-            .is_some(),
-            "interface field connect metadata in ConnectorPlanBook"
-        );
-    }
-
-    #[test]
-    fn connector_plan_book_entity_batch_max_size() {
-        let sdl = include_str!("fixtures/connectors-entity-batch.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
-        let plan = book
-            .get(&ConnectorFetchKey {
-                subgraph: "products".into(),
-                parent_type: "Product".into(),
-                field: ENTITY_CONNECTOR_FIELD.into(),
-            })
-            .expect("Product $__entity connector");
-        assert_eq!(
-            plan.connector_batch,
-            Some(ConnectorBatchSettings { max_size: 16 })
-        );
-        assert!(plan.uses_batch_variable());
-    }
-
-    #[test]
-    fn connector_plan_book_source_http_headers_on_transport() {
-        let sdl = include_str!("fixtures/connectors-query-params.supergraph.graphql");
-        let doc = parse_schema(sdl);
-        let state = SupergraphState::new(&doc);
-        let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
-        let plan = book
-            .get(&ConnectorFetchKey {
-                subgraph: "products".into(),
-                parent_type: "Query".into(),
-                field: "searchPosts".into(),
-            })
-            .expect("searchPosts");
-        assert!(
-            plan.source_headers.iter().any(|(n, _)| n == "X-Api-From"),
-            "expected @source http.headers on transport"
-        );
-        assert!(
-            plan.headers.iter().any(|(n, _)| n == "X-Api-From"),
-            "expected @connect http.headers on transport"
-        );
-        assert!(
-            plan.source_headers_propagate
-                .iter()
-                .any(|(out, from)| out == "X-Forwarded-Tenant" && from == "X-Tenant"),
-            "expected @source http.headers `from` propagation entry"
-        );
-        assert!(
-            plan.source_headers_propagate
-                .iter()
-                .any(|(out, from)| out == "X-Trace-Id" && from == "X-Trace-Id"),
-            "expected @source http.headers shorthand to imply same-name forward"
-        );
-        assert!(
-            plan.headers_propagate
-                .iter()
-                .any(|(out, from)| out == "Authorization" && from == "X-User-Auth"),
-            "expected @connect http.headers `from` propagation entry"
+            error.contains(coordinate) && error.contains(reason),
+            "{error}"
         );
     }
 }

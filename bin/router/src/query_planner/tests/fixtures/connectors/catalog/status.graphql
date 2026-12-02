@@ -1,0 +1,20 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.10", import: ["@shareable"])
+  @link(url: "https://specs.apollo.dev/connect/v0.1", import: ["@connect", {name: "@source", as: "@api"}])
+  @api(name: "catalog", http: {baseURL: "https://status.example.com"})
+
+type Query {
+  catalogStatus: String @shareable
+    @connect(http: {GET: "https://catalog.example.com/status"}, selection: "$")
+  health: String
+    @connect(
+      source: "catalog"
+      http: {GET: "/health", headers: [{name: "Accept", value: "text/plain"}]}
+      selection: "$"
+    )
+}
+
+type Mutation {
+  clearHealth: Boolean
+    @connect(source: "catalog", http: {DELETE: "/health"}, selection: "$(true)")
+}
