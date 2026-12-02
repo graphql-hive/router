@@ -22,7 +22,14 @@ fn versioned_grammar() {
         (V0_3, "id, name", false),
         (V0_4, "{ id, label: 'seedling', }", true),
         (V0_4, "{ id, label: 'seedling' height }", false),
-        (V0_4, "...{ id: 123 label: 'seedling' }", true),
+        (V0_4, "...{ id: 123 label: 'seedling' }", false),
+        (V0_4, "...a ?? b", false),
+        (V0_4, "...[1]", false),
+        (V0_4, "...$({ id: 123 label: 'seedling' })", true),
+        (V0_4, "x: { a: 1 }.a", false),
+        (V0_4, "x: { a: 1 }->echo(@)", false),
+        (V0_4, "x: { a: 1 } ?? 2", false),
+        (V0_4, "x: $({ a: 1 }).a", true),
         (V0_4, "[1, 2, 3,]", true),
         (V0_4, "[1 2 3]", false),
         (V0_4, "[1, 2 3]", false),
@@ -70,7 +77,29 @@ fn bounded_parser_nesting() {
 
 #[test]
 fn selection_values() {
+    let nested = json!({"items": [{"name": "a"}], "name": "outer"});
     for (version, text, input, output, problems) in [
+        (
+            V0_4,
+            "$.items->map({ out: { name } outer: name })",
+            nested.clone(),
+            json!([{"out": {"name": "a"}, "outer": "outer"}]),
+            0,
+        ),
+        (
+            V0_4,
+            "$.items->map(@->echo([{ k: { name } }]))",
+            nested.clone(),
+            json!([[{"k": {"name": "a"}}]]),
+            0,
+        ),
+        (
+            V0_4,
+            "$.items->match([@, { out: { name } }])",
+            nested,
+            json!({"out": [{"name": "a"}]}),
+            0,
+        ),
         (
             V0_2,
             "id hidden",
@@ -101,7 +130,7 @@ fn selection_values() {
         ),
         (
             V0_4,
-            "id ...{ packaging: 'box' }",
+            "id ...$({ packaging: 'box' })",
             json!({"id": 2}),
             json!({"id": 2, "packaging": "box"}),
             0,

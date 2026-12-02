@@ -196,13 +196,13 @@ impl<'a> Parser<'a> {
             if name.is_none() {
                 self.offset = start;
             }
-            let value = match (&name, explicit_spread) {
-                (_, true) | (Some(_), _) if self.modern => self.expr(depth)?,
-                (Some(_), _) if self.eat("{") => {
+            let value = match &name {
+                Some(_) if self.eat("{") => {
                     let fields = self.members("}", depth + 1)?;
                     self.expect("}")?;
                     Expr::Fields(fields)
                 }
+                Some(_) if self.modern => self.expr(depth)?,
                 _ => self.path(depth)?,
             };
             let name = name.or_else(|| {
