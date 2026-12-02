@@ -442,25 +442,33 @@ async fn connectors_batch_chunks_unique_keys_and_nulls_omissions() {
 }
 
 #[ntex::test]
-async fn connectors_batch_matches_nested_composite_keys_without_max_size() {
+async fn connectors_batch_dedupes_nested_composite_keys_across_entity_aliases() {
     let mut server = mockito::Server::new_async().await;
     let file = supergraph_temp_file_with_subgraphs(BATCH_FIXTURE, &server.url());
     let router = start_router(&file, "").await;
     let parcels = server.mock("GET", "/parcels")
         .with_body(r#"[{"code":"1","depot":{"region":"east"}},{"code":"1","depot":{"region":"west"}},{"code":"1","depot":{"region":"east"}}]"#)
+        .expect(2)
         .create_async().await;
     let tracking = server.mock("POST", "/tracking")
         .match_body(mockito::Matcher::Json(json!({"keys":[{"code":"1","depot":{"region":"east"}},{"code":"1","depot":{"region":"west"}}]})))
         .with_body(r#"[{"code":"1","depot":{"region":"west"},"location":"truck"},{"code":"1","depot":{"region":"east"},"location":"warehouse"}]"#)
         .create_async().await;
     let body = router
-        .send_graphql_request("{ parcels { location } }", None, None)
+        .send_graphql_request(
+            "{ a: parcels { first: location } b: parcels { second: location } }",
+            None,
+            None,
+        )
         .await
         .json_body()
         .await;
     assert_eq!(
         body,
-        sonic_rs::json!({"data":{"parcels":[{"location":"warehouse"},{"location":"truck"},{"location":"warehouse"}]}})
+        sonic_rs::json!({"data":{
+            "a":[{"first":"warehouse"},{"first":"truck"},{"first":"warehouse"}],
+            "b":[{"second":"warehouse"},{"second":"truck"},{"second":"warehouse"}]
+        }})
     );
     parcels.assert_async().await;
     tracking.assert_async().await;
