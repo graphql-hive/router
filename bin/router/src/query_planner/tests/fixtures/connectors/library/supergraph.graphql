@@ -61,8 +61,10 @@ enum join__Graph {
 type Journal implements Publication
   @join__implements(graph: CATALOG, interface: "Publication")
   @join__type(graph: CATALOG, key: "id")
+  @join__type(graph: CATALOG, key: "code")
 {
   id: ID!
+  code: String!
   issue: Int
   inStock: Boolean @join__field
 }
@@ -91,18 +93,23 @@ enum link__Purpose {
 type Map implements Publication
   @join__implements(graph: CATALOG, interface: "Publication")
   @join__type(graph: CATALOG, key: "id")
+  @join__type(graph: CATALOG, key: "code")
 {
   id: ID!
+  code: String!
   scale: Int
   inStock: Boolean @join__field
 }
 
 interface Publication
   @join__type(graph: CATALOG, key: "id")
+  @join__type(graph: CATALOG, key: "code")
   @join__type(graph: DIRECTORY, key: "id", isInterfaceObject: true)
+  @join__type(graph: DIRECTORY, key: "code", resolvable: false, isInterfaceObject: true)
   @join__directive(graphs: [DIRECTORY], name: "connect", args: {source: "directory", http: {GET: "/circulation/{$this.id}"}, selection: "id inStock: available"})
 {
   id: ID!
+  code: String!
   inStock: Boolean @join__field(graph: DIRECTORY)
 }
 
@@ -120,7 +127,7 @@ type Query
   @join__type(graph: SEARCH)
 {
   shelf: [Publication!]! @join__field(graph: CATALOG)
-  publicationSample: Publication @join__field(graph: DIRECTORY) @join__directive(graphs: [DIRECTORY], name: "connect", args: {selection: "$({id: \"sample\"})"})
+  publicationSample: Publication @join__field(graph: DIRECTORY) @join__directive(graphs: [DIRECTORY], name: "connect", args: {selection: "$({id: \"sample\", code: \"sample-code\"})"})
   circulationVersion: String @join__field(graph: DIRECTORY) @join__directive(graphs: [DIRECTORY], name: "connect", args: {selection: "$(\"v1\")"})
   find(q: String!): [SearchResult!]! @join__field(graph: SEARCH) @join__directive(graphs: [SEARCH], name: "connect", args: {source: "search", http: {GET: "/find", queryParams: "keyword: $args.q"}, selection: "$.matches {\n  ... category->match(\n    [\"collection\", { __typename: \"Collection\", id, label: title }],\n    [\"staff\", { __typename: \"Librarian\", id, displayName: name }]\n  )\n}"})
   directoryEntries: [DirectoryEntry!]! @join__field(graph: SEARCH) @join__directive(graphs: [SEARCH], name: "connect", args: {source: "search", http: {GET: "/entries"}, selection: "id\n... category->match(\n  [\"public\", { __typename: \"PublicEntry\", title }],\n  [\"staff\", { __typename: \"StaffEntry\", department }]\n)"})
