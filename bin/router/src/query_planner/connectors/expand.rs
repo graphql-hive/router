@@ -5,7 +5,7 @@ use graphql_tools::parser::schema::{
 };
 
 use super::{
-    argument,
+    argument, connector_coordinate,
     mapping::{OutputShape, Selection, StringTemplate, VariablePath},
     ConnectVersion, Connector, ConnectorDefinitions, ConnectorGraph, ConnectorLoadError,
     HeaderValue,
@@ -185,17 +185,14 @@ pub fn expand(
         let mut positions = HashMap::new();
         for (index, connector) in graph.connectors.iter().enumerate() {
             let Connector { position, .. } = connector;
-            let fail = |reason| {
-                let ty = &position.type_name;
-                let name = &graph.connect_directive;
-                let subgraph = &graph.subgraph;
-                ConnectorLoadError {
-                    coordinate: match &position.field_name {
-                        Some(field) => format!("{ty}.{field} @{name} ({subgraph})"),
-                        None => format!("{ty} @{name} ({subgraph})"),
-                    },
-                    reason,
-                }
+            let fail = |reason| ConnectorLoadError {
+                coordinate: connector_coordinate(
+                    &position.type_name,
+                    position.field_name.as_deref(),
+                    &graph.connect_directive,
+                    &graph.subgraph,
+                ),
+                reason,
             };
             let occurrence = positions
                 .entry((&position.type_name, &position.field_name))
