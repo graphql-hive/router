@@ -68,8 +68,11 @@ pub(super) fn failure(
     let source_errors = source.and_then(|source| source.errors.as_ref());
     let connect_errors = connector.errors.as_ref();
     let coordinate = match connector.position.field_name.as_deref() {
-        Some(field) => format!("{}.{field}[{occurrence}]", connector.position.type_name),
-        None => format!("{}[{occurrence}]", connector.position.type_name),
+        Some(field) => format!(
+            "{service}:{}.{field}[{occurrence}]",
+            connector.position.type_name
+        ),
+        None => format!("{service}:{}[{occurrence}]", connector.position.type_name),
     };
     let mut error = GraphQLError::from_message_and_code(message, code);
     let mut info = Map::from_iter([("connector".into(), json!({"coordinate": coordinate}))]);
