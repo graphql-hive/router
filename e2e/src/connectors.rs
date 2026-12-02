@@ -29,7 +29,7 @@ async fn connectors_root_aliases_projection_and_header_isolation() {
         "headers:\n  all:\n    request:\n      - propagate:\n          named: x-confidential\n",
     )
     .await;
-    let first = server.mock("GET", "/v1/catalog/stock/a%2Fb%3F%23/a%2Fb%3F%23?scope=base&scope=source&scope=connector&label=a%26b%3Dc")
+    let first = server.mock("GET", "/v1/catalog/stock/a%2Fb%3F%23/a%2Fb%3F%23?scope=base&scope=source&scope=connector&label=a%26b%3Dc&label=")
         .match_header("x-confidential", mockito::Matcher::Missing)
         .match_header("x-track", "trace")
         .match_header("x-shared", "warehouse")
