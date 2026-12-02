@@ -6,9 +6,7 @@ use graphql_tools::parser::schema::{Definition, Directive, TypeDefinition, Value
 use serde::{de::DeserializeOwned, Deserialize};
 
 use super::{
-    federation_spec::join_directive::{
-        graphql_value_to_json, EnumLiterals, JoinDirectiveDirective,
-    },
+    federation_spec::join_directive::JoinDirectiveDirective,
     state::supergraph_state::SupergraphState,
 };
 
@@ -694,8 +692,41 @@ fn decode_args<T: DeserializeOwned>(directive: &Directive<'_, String>) -> Result
     if !matches!(args, Value::Object(_)) {
         return Err("args must be an object".into());
     }
-    serde_json::from_value(graphql_value_to_json(args, EnumLiterals::Reject)?)
-        .map_err(|error| error.to_string())
+    serde_json::from_value(graphql_value_to_json(args)?).map_err(|error| error.to_string())
+}
+
+fn graphql_value_to_json(value: &Literal<'_>) -> Result<serde_json::Value, String> {
+    match value {
+        Value::Variable(v) => Err(format!(
+            "variables are not supported in join__directive values (got ${v})"
+        )),
+        Value::Int(n) => Ok(serde_json::Value::Number(serde_json::Number::from(
+            n.as_i64().ok_or("int overflow")?,
+        ))),
+        Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| "invalid float for JSON".to_string()),
+        Value::String(s) => Ok(serde_json::Value::String(s.clone())),
+        Value::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
+        Value::Null => Ok(serde_json::Value::Null),
+        Value::Enum(_) => Err("expected a string, not an enum literal".into()),
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(graphql_value_to_json(item)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        Value::Object(map) => {
+            let mut obj = serde_json::Map::new();
+            for (k, v) in map {
+                if obj.insert(k.clone(), graphql_value_to_json(v)?).is_some() {
+                    return Err(format!("duplicate object field {k}"));
+                }
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+    }
 }
 
 fn is_name(value: &str) -> bool {
