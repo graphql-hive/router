@@ -247,6 +247,23 @@ fn all_benchmarks(c: &mut Criterion) {
     query_plan_pipeline(c);
     cache_preparation(c);
     provides_planning(c);
+    bench_fixture_plans(
+        c,
+        &[
+            (
+                "many_connectors_rest",
+                "./benches/fixtures/many-connectors/connectors.supergraph.graphql",
+                "./benches/fixtures/many-connectors/operation.graphql",
+                None,
+            ),
+            (
+                "many_connectors_graphql",
+                "./benches/fixtures/many-connectors/graphql.supergraph.graphql",
+                "./benches/fixtures/many-connectors/operation.graphql",
+                None,
+            ),
+        ],
+    );
 }
 
 criterion_group!(benches, all_benchmarks);
