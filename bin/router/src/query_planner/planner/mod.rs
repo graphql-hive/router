@@ -18,8 +18,7 @@ use crate::query_planner::{
         selection_item::SelectionItem,
         selection_set::{InlineFragmentSelection, SelectionSet},
     },
-    connector_plan::ConnectorPlanBook,
-    connectors::{ConnectorDefinitions, ConnectorLoadError},
+    connectors::{expand::expand, ConnectorDefinitions, ConnectorLoadError},
     consumer_schema::ConsumerSchema,
     graph::{edge::PlannerOverrideContext, error::GraphError, Graph},
     planner::{best::find_best_combination, fetch::fetch_graph::FetchGraph},
@@ -103,7 +102,6 @@ pub struct Planner {
     pub consumer_schema: Arc<ConsumerSchema>,
     options: QueryPlannerOptions,
     /// Precompiled connector metadata (Apollo `@connect` / `@join__directive`), if any.
-    pub connector_plan_book: Option<Arc<ConnectorPlanBook>>,
     pub connectors: Option<ConnectorDefinitions>,
 }
 
@@ -130,8 +128,7 @@ impl Planner {
         parsed_supergraph: &schema::Document<'static, String>,
         options: QueryPlannerOptions,
     ) -> Result<Self, PlannerError> {
-        let supergraph_state = SupergraphState::new(parsed_supergraph);
-        Self::new_from_supergraph_state(supergraph_state, parsed_supergraph, options)
+        Self::from_document(parsed_supergraph, None, options)
     }
 
     pub fn new_from_supergraph_state(
@@ -139,11 +136,27 @@ impl Planner {
         parsed_supergraph: &schema::Document<'static, String>,
         options: QueryPlannerOptions,
     ) -> Result<Self, PlannerError> {
-        let connectors = ConnectorDefinitions::from_supergraph(
-            parsed_supergraph,
-            &supergraph_state.known_subgraphs,
-        )?;
-        let supergraph = Arc::new(supergraph_state);
+        Self::from_document(parsed_supergraph, Some(supergraph_state), options)
+    }
+
+    fn from_document(
+        parsed_supergraph: &schema::Document<'static, String>,
+        supergraph_state: Option<SupergraphState>,
+        options: QueryPlannerOptions,
+    ) -> Result<Self, PlannerError> {
+        let mut connectors = ConnectorDefinitions::from_supergraph(parsed_supergraph)?;
+        let supergraph = Arc::new(if let Some(connectors) = connectors.as_mut() {
+            let (expanded, synthetic) = expand(parsed_supergraph, connectors)?;
+            let mut state = SupergraphState::new(&expanded);
+            state.subgraph_origins = synthetic
+                .iter()
+                .map(|(name, service)| (name.clone(), service.origin_name.clone()))
+                .collect();
+            connectors.synthetic = synthetic;
+            state
+        } else {
+            supergraph_state.unwrap_or_else(|| SupergraphState::new(parsed_supergraph))
+        });
         let graph = Graph::graph_from_supergraph_state(&supergraph)?;
 
         // SAFETY: `graph` only borrows immutable data from `supergraph`. The Arc allocation is
@@ -159,7 +172,6 @@ impl Planner {
             consumer_schema: Arc::new(consumer_schema),
             supergraph,
             options,
-            connector_plan_book: None,
             connectors,
         })
     }
@@ -252,7 +264,6 @@ impl Planner {
             &self.supergraph,
             &self.options,
             cancellation_token,
-            self.connector_plan_book.as_deref(),
         )?;
 
         Ok(query_plan)

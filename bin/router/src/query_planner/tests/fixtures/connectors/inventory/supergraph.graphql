@@ -1,0 +1,114 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/connect/v0.4", for: EXECUTION)
+  @join__directive(graphs: [REST], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"]})
+{
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+enum Color
+  @join__type(graph: INVENTORY)
+  @join__type(graph: REST)
+{
+  RED @join__enumValue(graph: INVENTORY) @join__enumValue(graph: REST)
+  GREEN @join__enumValue(graph: INVENTORY) @join__enumValue(graph: REST)
+}
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+scalar join__DirectiveArguments
+
+scalar join__FieldSet
+
+scalar join__FieldValue
+
+enum join__Graph {
+  INVENTORY @join__graph(name: "inventory", url: "http://inventory.example.com/graphql")
+  REST @join__graph(name: "rest", url: "http://rest.example.com/graphql")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+type Query
+  @join__type(graph: INVENTORY)
+  @join__type(graph: REST)
+{
+  stockById(id: ID!): Stock @join__field(graph: INVENTORY, provides: "color")
+  stock(filter: StockFilter): [Stock!]! @join__field(graph: REST) @join__directive(graphs: [REST], name: "connect", args: {http: {GET: "https://stock.example.com", queryParams: "color: $args.filter.color"}, selection: "id color"})
+  compareStock: StockComparison @join__field(graph: REST) @join__directive(graphs: [REST], name: "connect", args: {http: {GET: "https://stock.example.com/comparison"}, selection: "early { id color } late { id }"})
+}
+
+type Stock
+  @join__type(graph: INVENTORY, key: "id", extension: true)
+  @join__type(graph: INVENTORY, key: "warehouse { postcode }", extension: true, resolvable: false)
+  @join__type(graph: INVENTORY, key: "leadTime", extension: true, resolvable: false)
+  @join__type(graph: REST, key: "id")
+{
+  id: ID!
+  warehouse: Warehouse @join__field(graph: INVENTORY) @join__field(graph: REST, external: true)
+  leadTime: Int @join__field(graph: INVENTORY, usedOverridden: true, overrideLabel: "percent(50)") @join__field(graph: REST, requires: "warehouse { postcode }", override: "inventory", overrideLabel: "percent(50)") @join__directive(graphs: [REST], name: "connect", args: {http: {GET: "https://stock.example.com/{$this.id}/{$this.warehouse.postcode}"}, selection: "$.days"})
+  color: Color @join__field(graph: INVENTORY, external: true) @join__field(graph: REST)
+  visible: Boolean @join__field(graph: INVENTORY, requires: "color")
+  available: Boolean @join__field(graph: REST) @join__directive(graphs: [REST], name: "connect", args: {selection: "$(true)"})
+}
+
+type StockComparison
+  @join__type(graph: REST)
+{
+  early: Stock
+  late: Stock
+}
+
+input StockFilter
+  @join__type(graph: REST)
+{
+  color: Color = GREEN
+  warehouse: WarehouseFilter
+}
+
+type Warehouse
+  @join__type(graph: INVENTORY)
+  @join__type(graph: REST)
+{
+  postcode: String! @join__field(graph: INVENTORY) @join__field(graph: REST, external: true)
+}
+
+input WarehouseFilter
+  @join__type(graph: REST)
+{
+  name: String
+}

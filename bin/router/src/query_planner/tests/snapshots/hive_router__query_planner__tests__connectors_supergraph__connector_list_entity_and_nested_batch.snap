@@ -1,0 +1,67 @@
+---
+source: bin/router/src/query_planner/tests/connectors_supergraph.rs
+expression: plan
+---
+QueryPlan {
+  Sequence {
+    Fetch(service: "catalog_Query_plants_0") {
+      {
+        plants {
+          __typename
+          name
+          id
+        }
+      }
+    },
+    Parallel {
+      Flatten(path: "plants.@") {
+        Fetch(service: "catalog_Plant_observations_0") {
+          {
+            ... on Plant {
+              __typename
+              id
+            }
+          } =>
+          {
+            ... on Plant {
+              observations {
+                __typename
+                id
+              }
+            }
+          }
+        },
+      },
+      Flatten(path: "plants.@") {
+        Fetch(service: "catalog_Query_plant_0") {
+          {
+            ... on Plant {
+              __typename
+              id
+            }
+          } =>
+          {
+            ... on Plant {
+              description
+            }
+          }
+        },
+      },
+    },
+    Flatten(path: "plants.@.observations.@") {
+      Fetch(service: "catalog_Observation_0") {
+        {
+          ... on Observation {
+            __typename
+            id
+          }
+        } =>
+        {
+          ... on Observation {
+            notes
+          }
+        }
+      },
+    },
+  },
+},

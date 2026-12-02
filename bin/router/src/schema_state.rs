@@ -222,24 +222,13 @@ impl RouterSupergraphRuntime {
             );
         }
 
-        let endpoints = &snapshot.planner.supergraph().subgraph_endpoint_map;
-        let mut graphql_endpoints;
-        let endpoints = if let Some(connectors) = &snapshot.planner.connectors {
-            // until connectors have their own executor, don't send graphql to their routing urls
-            graphql_endpoints = endpoints.clone();
-            for graph in connectors
-                .graphs
-                .values()
-                .filter(|graph| !graph.connectors.is_empty())
-            {
-                graphql_endpoints.remove(&graph.subgraph);
-            }
-            &graphql_endpoints
-        } else {
-            endpoints
-        };
         let subgraph_executor_map = Arc::new(SubgraphExecutorMap::from_http_endpoint_map(
-            endpoints,
+            &snapshot.planner.supergraph().subgraph_endpoint_map,
+            snapshot
+                .planner
+                .connectors
+                .as_ref()
+                .map(|defs| &defs.synthetic),
             snapshot.options.traffic_shaping.clone(),
             snapshot.options.override_subgraph_urls.clone(),
             snapshot.options.subscriptions.clone(),
