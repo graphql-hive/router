@@ -61,38 +61,58 @@ enum Coalesce {
     Missing,
 }
 
-macro_rules! methods {
-    ($($variant:ident: $name:literal),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        enum Method { $($variant),+ }
-
-        impl Method {
-            fn parse(name: &str) -> Option<Self> {
-                match name {
-                    $($name => Some(Self::$variant),)+
-                    _ => None,
-                }
-            }
-
-            fn name(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $name,)+
-                }
-            }
-        }
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
+#[strum(serialize_all = "camelCase")]
+enum Method {
+    As,
+    Echo,
+    Map,
+    Match,
+    First,
+    Last,
+    Slice,
+    Size,
+    Entries,
+    Get,
+    JoinNotNull,
+    Filter,
+    Find,
+    Eq,
+    Ne,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Not,
+    And,
+    Or,
+    In,
+    Contains,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    ToString,
+    ParseInt,
+    JsonParse,
+    JsonStringify,
+    KeysToCamelCase,
+    KeysToCamelCaseDeep,
+    Split,
+    Trim,
+    TrimStart,
+    TrimEnd,
+    WithError,
+    WithWarning,
 }
 
-methods! {
-    As: "as", Echo: "echo", Map: "map", Match: "match",
-    First: "first", Last: "last", Slice: "slice", Size: "size", Entries: "entries",
-    Get: "get", JoinNotNull: "joinNotNull", Filter: "filter", Find: "find",
-    Eq: "eq", Ne: "ne", Gt: "gt", Gte: "gte", Lt: "lt", Lte: "lte",
-    Not: "not", And: "and", Or: "or", In: "in", Contains: "contains",
-    Add: "add", Sub: "sub", Mul: "mul", Div: "div", Mod: "mod",
-    ToString: "toString", ParseInt: "parseInt", JsonParse: "jsonParse",
-    JsonStringify: "jsonStringify", KeysToCamelCase: "keysToCamelCase",
-    KeysToCamelCaseDeep: "keysToCamelCaseDeep", Split: "split", Trim: "trim",
-    TrimStart: "trimStart", TrimEnd: "trimEnd", WithError: "withError",
-    WithWarning: "withWarning",
+impl Method {
+    fn parse(name: &str) -> Option<Self> {
+        name.parse().ok()
+    }
+
+    fn name(self) -> &'static str {
+        self.into()
+    }
 }
