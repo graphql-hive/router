@@ -181,6 +181,7 @@ impl<'a> Splitter<'a> {
                                 },
                                 skip_if: fragment.skip_if.clone(),
                                 include_if: fragment.include_if.clone(),
+                                defer: fragment.defer.clone(),
                             },
                         )));
                     }
@@ -198,6 +199,7 @@ impl<'a> Splitter<'a> {
                                 selections: SelectionSet { items: rest },
                                 skip_if: fragment.skip_if.clone(),
                                 include_if: fragment.include_if.clone(),
+                                defer: fragment.defer.clone(),
                             },
                         )));
                     }
@@ -320,15 +322,17 @@ impl<'a> Splitter<'a> {
             .iter()
             .enumerate()
             .filter_map(|(index, item)| match item {
+                // a deferred fragment is its own part, it's planned on its own
                 SelectionItem::InlineFragment(fragment)
-                    if self
-                        .graph
-                        .type_groups
-                        .contains_key(fragment.type_condition.as_str())
-                        || self
+                    if fragment.defer.is_none()
+                        && (self
                             .graph
-                            .type_profiles
-                            .contains_key(fragment.type_condition.as_str()) =>
+                            .type_groups
+                            .contains_key(fragment.type_condition.as_str())
+                            || self
+                                .graph
+                                .type_profiles
+                                .contains_key(fragment.type_condition.as_str())) =>
                 {
                     Some((index, fragment))
                 }

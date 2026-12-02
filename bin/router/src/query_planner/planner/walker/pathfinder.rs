@@ -9,6 +9,7 @@ use petgraph::visit::NodeRef;
 use tracing::{instrument, trace};
 
 use crate::query_planner::ast::arguments::ArgumentsMap;
+use crate::query_planner::ast::defer::DeferId;
 use crate::query_planner::ast::merge_path::Condition;
 use crate::query_planner::ast::selection_set::InlineFragmentSelection;
 use crate::query_planner::graph::edge::PlannerOverrideContext;
@@ -248,8 +249,14 @@ pub enum NavigationTarget<'op, 'ids> {
         /// The field's alias and arguments, for every path advanced to it
         attributes: Rc<SelectionAttributes>,
     },
-    /// A type condition, and the types it's planned for with it, see `SelectionAttributes::types`.
-    ConcreteType(&'op str, Option<Condition>, Option<Rc<SelectionAttributes>>),
+    /// A type condition with the fragment's `@skip`/`@include`, the types it's planned for with
+    /// it, see `SelectionAttributes::types`, and the fragment's `@defer`.
+    ConcreteType(
+        &'op str,
+        Option<Condition>,
+        Option<Rc<SelectionAttributes>>,
+        Option<DeferId>,
+    ),
 }
 
 impl<'op, 'ids> NavigationTarget<'op, 'ids> {
@@ -278,8 +285,8 @@ impl<'op, 'ids> NavigationTarget<'op, 'ids> {
                 target_subgraph_ids,
                 attributes: Rc::clone(attributes),
             },
-            NavigationTarget::ConcreteType(type_name, condition, group) => {
-                NavigationTarget::ConcreteType(type_name, condition.clone(), group.clone())
+            NavigationTarget::ConcreteType(type_name, condition, group, defer) => {
+                NavigationTarget::ConcreteType(type_name, condition.clone(), group.clone(), *defer)
             }
         }
     }
@@ -295,7 +302,7 @@ impl<'op> From<&'op NavigationTarget<'op, '_>> for NavigationTargetKey<'op> {
     fn from(target: &'op NavigationTarget<'op, '_>) -> Self {
         match target {
             NavigationTarget::Field { field, .. } => NavigationTargetKey::Field(&field.name),
-            NavigationTarget::ConcreteType(type_name, _, _) => {
+            NavigationTarget::ConcreteType(type_name, ..) => {
                 NavigationTargetKey::ConcreteType(type_name)
             }
         }
@@ -375,7 +382,7 @@ impl<'graph> PathSearch<'graph> {
             RequirementCycleChecker::new(self.supergraph, tail_node.name_str());
 
         // Respect the path's current union scope when targeting a concrete type.
-        if let NavigationTarget::ConcreteType(type_name, _, _) = target {
+        if let NavigationTarget::ConcreteType(type_name, ..) = target {
             if !path.can_resolve_union_member(type_name) {
                 return Ok(Vec::new());
             }
@@ -627,7 +634,7 @@ where
     let path_tail_index = path.tail();
 
     match target {
-        NavigationTarget::ConcreteType(type_name, _, _)
+        NavigationTarget::ConcreteType(type_name, ..)
             if !path.can_resolve_union_member(type_name) =>
         {
             Box::new(std::iter::empty())
@@ -648,7 +655,7 @@ where
                 None => Box::new(edges),
             }
         }
-        NavigationTarget::ConcreteType(type_name, _, _) => Box::new(
+        NavigationTarget::ConcreteType(type_name, ..) => Box::new(
             graph
                 .edges_from(path_tail_index)
                 .filter(move |e| match e.weight() {
@@ -661,13 +668,14 @@ where
 }
 
 impl<'graph> PathSearch<'graph> {
-    /// Keeps the fragment's condition at the type through a selfie edge, see `stay_at` in the
-    /// walker. `None` when there's no selfie for the type.
+    /// Keeps the fragment's condition and `@defer` at the type through a selfie edge, see
+    /// `stay_at` in the walker. `None` when there's no selfie for the type.
     pub(super) fn find_self_referencing_direct_path(
         &mut self,
         path: &OperationPath<'graph>,
         type_name: &'graph str,
-        condition: &Condition,
+        condition: Option<&Condition>,
+        defer: Option<DeferId>,
     ) -> Result<Option<OperationPath<'graph>>, WalkOperationError> {
         let graph = self.graph;
         for edge_ref in graph
@@ -680,7 +688,7 @@ impl<'graph> PathSearch<'graph> {
             if let Some(new_path) = self.try_advance_direct_path(
                 path,
                 &edge_ref,
-                &NavigationTarget::ConcreteType(type_name, Some(condition.clone()), None),
+                &NavigationTarget::ConcreteType(type_name, condition.cloned(), None, defer),
             )? {
                 trace!("Finished finding direct path, found one",);
                 return Ok(Some(new_path));
@@ -689,6 +697,40 @@ impl<'graph> PathSearch<'graph> {
 
         trace!("Finished finding direct path, found none",);
 
+        Ok(None)
+    }
+
+    /// For a path that just entered a deferred fragment, the same path moved back into its
+    /// subgraph through one of the type's own keys. A field that resolves there then gets an
+    /// entity call of its own, in the deferred part, instead of riding along in the parent's
+    /// fetch, where a slow resolver would hold up the parent's part. `None` when the path didn't
+    /// just enter a deferred fragment, already moved into a new call to get there, or the type
+    /// has no usable key.
+    pub(super) fn find_deferred_self_key_path(
+        &mut self,
+        path: &OperationPath<'graph>,
+    ) -> Result<Option<OperationPath<'graph>>, WalkOperationError> {
+        let graph = self.graph;
+        let Some(segment) = path.last_segment.as_ref() else {
+            return Ok(None);
+        };
+        if segment.defer.is_none()
+            || matches!(
+                graph.edge(segment.edge_index)?,
+                Edge::EntityMove { .. } | Edge::InterfaceObjectTypeMove { .. }
+            )
+        {
+            return Ok(None);
+        }
+        let tail = path.tail();
+        let target = NavigationTarget::ConcreteType(graph.node(tail)?.name_str(), None, None, None);
+        for edge_ref in graph.edges_from(tail).filter(|edge| {
+            edge.target() == tail && matches!(edge.weight(), Edge::EntityMove { .. })
+        }) {
+            if let Some(new_path) = self.try_advance_direct_path(path, &edge_ref, &target)? {
+                return Ok(Some(new_path));
+            }
+        }
         Ok(None)
     }
 
@@ -1145,7 +1187,7 @@ impl<'graph> PathSearch<'graph> {
                     path,
                     // @skip/@include can't be used in @requires and @provides,
                     // that's why we pass no condition
-                    &NavigationTarget::ConcreteType(type_name, None, None),
+                    &NavigationTarget::ConcreteType(type_name, None, None, None),
                 )?);
             }
         }
@@ -1158,7 +1200,7 @@ impl<'graph> PathSearch<'graph> {
                 path_from_rc,
                 // @skip/@include can't be used in @requires and @provides,
                 // that's why we pass no condition
-                &NavigationTarget::ConcreteType(type_name, None, None),
+                &NavigationTarget::ConcreteType(type_name, None, None, None),
                 excluded,
                 None,
             )?);

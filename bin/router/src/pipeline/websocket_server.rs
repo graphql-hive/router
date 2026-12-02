@@ -262,12 +262,25 @@ impl Service<ws::WsSink, ws::Frame> for WsConnectionService {
 struct SubscriptionGuard {
     state: WsStateRef,
     id: String,
+    /// Its own registration. A client can `complete` an operation and start another one with
+    /// the same id before this one's task ends, the guard leaves that one's alone. Weak, so the
+    /// channel still closes when the connection drops the registrations.
+    own: mpsc::WeakSender<()>,
 }
 
 impl Drop for SubscriptionGuard {
     fn drop(&mut self) {
-        self.state.borrow_mut().subscriptions.remove(&self.id);
-        trace!(target: targets::WEBSOCKET_SERVER, id = %self.id, "Subscription removed from active subscriptions");
+        let mut state = self.state.borrow_mut();
+        let ours = self.own.upgrade().is_some_and(|own| {
+            state
+                .subscriptions
+                .get(&self.id)
+                .is_some_and(|registered| registered.same_channel(&own))
+        });
+        if ours {
+            state.subscriptions.remove(&self.id);
+            trace!(target: targets::WEBSOCKET_SERVER, id = %self.id, "Subscription removed from active subscriptions");
+        }
     }
 }
 
@@ -602,8 +615,51 @@ async fn handle_text_frame(
                           let _ = sink.send(ServerMessage::next(&id, &response.body)).await;
                           Some(ServerMessage::complete(&id))
                       }
+                      SharedRouterResponse::Parts(response) => {
+                          let _ = sink.send(ServerMessage::next(&id, &response.primary)).await;
+                          // the deferred parts are spawned and can be cancelled like a
+                          // subscription, waiting for them here would hold up every other
+                          // message on the connection, `complete` included
+                          let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
+                          let own = cancel_tx.downgrade();
+                          state
+                              .borrow_mut()
+                              .subscriptions
+                              .insert(id.clone(), cancel_tx);
+                          let guard = SubscriptionGuard {
+                              state: state.clone(),
+                              id: id.clone(),
+                              own: own.clone(),
+                          };
+                          let mut rest = response.take_rest();
+                          let sink = sink.clone();
+                          let id = id.clone();
+                          let request_scope = RequestTaskScope::capture();
+                          rt::spawn(request_scope.scope(async move {
+                              let _guard = guard;
+                              // every part and the final `complete` go out inside `forward`, so
+                              // a client `complete` stops it wherever it is, a send that waits
+                              // included, and nothing more goes out under its id
+                              let forward = async {
+                                  while let Some(part) = rest.next().await {
+                                      let _ = sink.send(ServerMessage::next(&id, &part)).await;
+                                  }
+                                  let _ = sink.send(ServerMessage::complete(&id)).await;
+                              };
+                              tokio::select! {
+                                  biased;
+                                  // dropping `rest` stops the deferred fetches
+                                  _ = cancel_rx.recv() => {
+                                      trace!(target: targets::WEBSOCKET_SERVER, id = %id, "Deferred operation cancelled");
+                                  }
+                                  _ = forward => {}
+                              }
+                          }));
+                          None
+                      }
                       SharedRouterResponse::Stream(response) => {
                           let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
+                          let own = cancel_tx.downgrade();
 
                           state
                               .borrow_mut()
@@ -613,6 +669,7 @@ async fn handle_text_frame(
                           let guard = SubscriptionGuard {
                               state: state.clone(),
                               id: id.clone(),
+                              own: own.clone(),
                           };
 
                           let mut receiver = response
@@ -633,47 +690,43 @@ async fn handle_text_frame(
                           rt::spawn(request_scope.scope(async move {
                               let _guard = guard;
                               let mut client_op_guard = client_op_guard;
-                              let mut cancelled = false;
-
-                              loop {
-                                  tokio::select! {
-                                      maybe_item = receiver.recv() => {
-                                          match maybe_item {
-                                              Ok(SubscriptionEvent::Raw(data)) => {
-                                                  let _ = sink.send(ServerMessage::next(&id_for_loop, &data)).await;
-                                                  metrics.subscriptions.record_client_sent(SubscriptionTransport::WebSocket);
-                                              }
-                                              Ok(SubscriptionEvent::Error(errors)) => {
-                                                  client_op_guard.set_end_reason(SubscriptionEndReason::Error);
-                                                  let _ = sink.send(ServerMessage::error(&id_for_loop, &errors)).await;
-                                                  break;
-                                              }
-                                              Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                                  // NOTE: not warn to avoid log spam when receiver starts
-                                                  // lagging. users should rely on the lagged_messages
-                                                  // metric to detect slow consumers and tune accordingly
-                                                  debug!(target: targets::WEBSOCKET_SERVER, id = %id_for_loop, lagged = n, "Broadcast receiver lagged, dropping message");
-                                                  metrics.subscriptions.record_client_lag(SubscriptionTransport::WebSocket, n);
-                                                  continue;
-                                              }
-                                              Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                                  client_op_guard.set_end_reason(SubscriptionEndReason::Completed);
-                                                  break;
-                                              }
+                              // every event and the final `complete` go out inside `forward`, so
+                              // a client `complete` stops it wherever it is, a send that waits
+                              // included, and nothing more goes out under its id
+                              let forward = async {
+                                  loop {
+                                      match receiver.recv().await {
+                                          Ok(SubscriptionEvent::Raw(data)) => {
+                                              let _ = sink.send(ServerMessage::next(&id_for_loop, &data)).await;
+                                              metrics.subscriptions.record_client_sent(SubscriptionTransport::WebSocket);
+                                          }
+                                          Ok(SubscriptionEvent::Error(errors)) => {
+                                              client_op_guard.set_end_reason(SubscriptionEndReason::Error);
+                                              let _ = sink.send(ServerMessage::error(&id_for_loop, &errors)).await;
+                                              break;
+                                          }
+                                          Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                              // NOTE: not warn to avoid log spam when receiver starts
+                                              // lagging. users should rely on the lagged_messages
+                                              // metric to detect slow consumers and tune accordingly
+                                              debug!(target: targets::WEBSOCKET_SERVER, id = %id_for_loop, lagged = n, "Broadcast receiver lagged, dropping message");
+                                              metrics.subscriptions.record_client_lag(SubscriptionTransport::WebSocket, n);
+                                          }
+                                          Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                              client_op_guard.set_end_reason(SubscriptionEndReason::Completed);
+                                              break;
                                           }
                                       }
-                                      _ = cancel_rx.recv() => {
-                                          cancelled = true;
-                                          break;
-                                      }
                                   }
-                              }
-
-                              if cancelled {
-                                  trace!(target: targets::WEBSOCKET_SERVER, id = %id_for_loop, "Subscription cancelled");
-                              } else {
                                   trace!(target: targets::WEBSOCKET_SERVER, id = %id_for_loop, "Subscription completed");
                                   let _ = sink.send(ServerMessage::complete(&id_for_loop)).await;
+                              };
+                              tokio::select! {
+                                  biased;
+                                  _ = cancel_rx.recv() => {
+                                      trace!(target: targets::WEBSOCKET_SERVER, id = %id_for_loop, "Subscription cancelled");
+                                  }
+                                  _ = forward => {}
                               }
                           }));
 

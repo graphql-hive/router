@@ -15,8 +15,11 @@ impl QueryPlan<Planning> {
                     .iter()
                     .enumerate()
                     .filter_map(|(index, fetch)| match fetch {
+                        // a deferred part never runs a root mutation field, `@defer` can't be on
+                        // one, so only the primary part's fetches count
                         PlanNode::Fetch(fetch)
-                            if fetch.operation_kind == Some(OperationKind::Mutation) =>
+                            if fetch.operation_kind == Some(OperationKind::Mutation)
+                                && fetch.defer.is_none() =>
                         {
                             Some((index as u32, root_response_keys(&fetch.operation.document)))
                         }
@@ -78,6 +81,7 @@ impl FetchNode<Planning> {
             output_rewrites: self.output_rewrites,
             context: self.context,
             run_if: self.run_if,
+            defer: self.defer,
             depends_on: (),
             reuse_waits: (),
             entity_reuse: self.entity_reuse,
@@ -100,6 +104,7 @@ impl PlanNode<Planning> {
                     .into_executable(supergraph, batch.custom_scalar_paths.as_ref()),
                 custom_scalar_paths: batch.custom_scalar_paths,
                 entity_batch: batch.entity_batch,
+                defer: batch.defer,
                 depends_on: (),
                 completes: (),
             })),
@@ -126,6 +131,23 @@ impl PlanNode<Planning> {
                     primary: subscription.primary.into_executable(supergraph),
                 }))
             }
+            Self::Defer(defer) => PlanNode::Defer(Box::new(DeferNode {
+                primary: DeferPrimary {
+                    subselection: defer.primary.subselection,
+                    node: defer.primary.node.map(|node| boxed(*node)),
+                },
+                deferred: defer
+                    .deferred
+                    .into_iter()
+                    .map(|node| DeferredNode {
+                        depends: node.depends,
+                        label: node.label,
+                        query_path: node.query_path,
+                        subselection: node.subselection,
+                        node: node.node.map(|node| boxed(*node)),
+                    })
+                    .collect(),
+            })),
         }
     }
 }

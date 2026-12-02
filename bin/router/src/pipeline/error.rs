@@ -69,6 +69,10 @@ pub enum ClientPipelineError {
     #[strum(serialize = "UNSUPPORTED_CONTENT_TYPE")]
     UnsupportedContentType,
 
+    #[error("None of the response types in the Accept header can be sent")]
+    #[strum(serialize = "NOT_ACCEPTABLE")]
+    NotAcceptable,
+
     #[error("Content-Encoding '{0}' is not supported")]
     #[strum(serialize = "UNSUPPORTED_CONTENT_ENCODING")]
     UnsupportedContentEncoding(String),
@@ -152,6 +156,10 @@ pub enum ClientPipelineError {
     #[error("Subscriptions are not supported over accepted transport(s)")]
     #[strum(serialize = "SUBSCRIPTIONS_TRANSPORT_NOT_SUPPORTED")]
     SubscriptionsTransportNotSupported,
+
+    #[error("The operation uses @defer, but the client doesn't accept an incremental response. Accept multipart/mixed or text/event-stream.")]
+    #[strum(serialize = "DEFER_TRANSPORT_NOT_SUPPORTED")]
+    DeferTransportNotSupported,
 
     #[error(transparent)]
     #[strum(serialize = "READ_BODY_STREAM_ERROR")]
@@ -409,6 +417,7 @@ impl ClientPipelineError {
             (Self::AuthorizationFailed(_), _) => StatusCode::FORBIDDEN,
             (Self::MissingContentTypeHeader, _) => StatusCode::NOT_ACCEPTABLE,
             (Self::UnsupportedContentType, _) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            (Self::NotAcceptable, _) => StatusCode::NOT_ACCEPTABLE,
             (Self::UnsupportedContentEncoding(_), _) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             (Self::RequestHeadersTooLarge, _) => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             (Self::CsrfPreventionFailed, _) => StatusCode::FORBIDDEN,
@@ -416,6 +425,7 @@ impl ClientPipelineError {
             (Self::IntrospectionDisabled, _) => StatusCode::FORBIDDEN,
             (Self::SubscriptionsNotSupported, _) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             (Self::SubscriptionsTransportNotSupported, _) => StatusCode::NOT_ACCEPTABLE,
+            (Self::DeferTransportNotSupported, _) => StatusCode::NOT_ACCEPTABLE,
             (Self::ReadBodyStreamError(err), _) => err.status_code(),
             (Self::TimeoutError, _) => StatusCode::GATEWAY_TIMEOUT,
         }
@@ -583,7 +593,7 @@ pub fn handle_pipeline_error(
         ResponseMode::SingleOnly(content_type) | ResponseMode::Dual(content_type, _) => res
             .header(header::CONTENT_TYPE, content_type.as_ref())
             .body(data),
-        ResponseMode::StreamOnly(StreamContentType::IncrementalDelivery) => res
+        ResponseMode::StreamOnly(StreamContentType::IncrementalDelivery(_)) => res
             .header(
                 header::CONTENT_TYPE,
                 http::HeaderValue::from_static(INCREMENTAL_DELIVERY_CONTENT_TYPE),
@@ -598,7 +608,7 @@ pub fn handle_pipeline_error(
             )
             .streaming(sse::create_stream(
                 Box::pin(stream::once(async move { data })),
-                std::time::Duration::from_secs(10),
+                sse::HEARTBEAT_INTERVAL,
             )),
         ResponseMode::StreamOnly(StreamContentType::ApolloMultipartHTTP) => res
             .header(
@@ -607,7 +617,7 @@ pub fn handle_pipeline_error(
             )
             .streaming(multipart_subscribe::create_apollo_multipart_http_stream(
                 Box::pin(stream::once(async move { data })),
-                std::time::Duration::from_secs(10),
+                sse::HEARTBEAT_INTERVAL,
             )),
         ResponseMode::Laboratory => {
             unreachable!(

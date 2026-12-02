@@ -193,7 +193,7 @@ impl<'graph> Walk<'graph> {
         while let Some((selection_item, paths)) = stack_to_resolve.pop_front() {
             self.cancellation_token.bail_if_cancelled()?;
             let (next_stack_to_resolve, new_paths_per_leaf) =
-                process_selection(self, selection_item, &paths, false)?;
+                process_selection(self, selection_item, &paths, None, false)?;
 
             paths_per_leaf.extend(new_paths_per_leaf);
             for item in next_stack_to_resolve.into_iter().rev() {
@@ -324,6 +324,8 @@ fn process_selection<'graph, 'op: 'graph>(
     walk: &Walk<'graph>,
     selection_item: &'op SelectionItem,
     paths: &[OperationPath<'graph>],
+    // per path, see `process_selection_set`
+    self_key_paths: Option<&[Option<OperationPath<'graph>>]>,
     local_only: bool,
 ) -> Result<
     (
@@ -346,7 +348,8 @@ fn process_selection<'graph, 'op: 'graph>(
         }
         SelectionItem::Field(field) => {
             // Only fragments look at `local_only`, fields can always jump.
-            let (next_selection_items, new_paths_per_leaf) = process_field(walk, field, paths)?;
+            let (next_selection_items, new_paths_per_leaf) =
+                process_field(walk, field, paths, self_key_paths)?;
             paths_per_leaf.extend(new_paths_per_leaf);
             stack_to_resolve.extend(next_selection_items);
         }
@@ -374,9 +377,26 @@ fn process_selection_set<'graph, 'op: 'graph>(
     let mut stack_to_resolve: ResolutionStack = vec![];
     let mut paths_per_leaf: Vec<Vec<OperationPath<'graph>>> = vec![];
 
+    // right inside a deferred fragment, a field of this subgraph goes through the type's own
+    // key, so it gets an entity call of its own. That move is the same for every field here.
+    let self_key_paths = paths
+        .iter()
+        .any(|path| {
+            path.last_segment
+                .as_ref()
+                .is_some_and(|segment| segment.defer.is_some())
+        })
+        .then(|| {
+            paths
+                .iter()
+                .map(|path| walk.search().find_deferred_self_key_path(path))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+
     for item in selection_set.items.iter() {
         let (next_stack_to_resolve, new_paths_per_leaf) =
-            process_selection(walk, item, paths, local_only)?;
+            process_selection(walk, item, paths, self_key_paths.as_deref(), local_only)?;
         paths_per_leaf.extend(new_paths_per_leaf);
         stack_to_resolve.extend(next_stack_to_resolve);
     }
@@ -470,6 +490,7 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
             Ok(planned.then_some(t.name))
         };
     let condition: Option<Condition> = fragment.into();
+    let defer = fragment.defer_id();
     // A path at the type has nothing to look for: without a condition it goes straight to the
     // fragment's selections, with one it keeps the fragment through a selfie edge. Its objects
     // are all of the type, so the other types planned with it aren't there. `None` when there's
@@ -478,12 +499,12 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
     let stay_at = |path: &OperationPath<'graph>,
                    type_name: &'graph str|
      -> Result<Option<OperationPath<'graph>>, WalkOperationError> {
-        match &condition {
-            None => Ok(Some(path.clone())),
-            Some(condition) => walk
-                .search()
-                .find_self_referencing_direct_path(path, type_name, condition),
+        // a `@defer` is kept the same way, the path has to enter the deferred part
+        if condition.is_none() && defer.is_none() {
+            return Ok(Some(path.clone()));
         }
+        walk.search()
+            .find_self_referencing_direct_path(path, type_name, condition.as_ref(), defer)
     };
     // A narrowed field's node in a subgraph without the interface or the union has no selfie to
     // keep `... on Media @skip(if: $v)` on. When the field holds one type there, like `media:
@@ -493,9 +514,9 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
     // `Readable`. A union's node is one member's already. `None` for any other path.
     let on_held_type = |path: &OperationPath<'graph>|
      -> Result<Option<OperationPath<'graph>>, WalkOperationError> {
-        let Some(condition) = &condition else {
+        if condition.is_none() && defer.is_none() {
             return Ok(None);
-        };
+        }
         let held = match graph.node(path.tail())? {
             Node::SubgraphType(t) if t.name == fragment.type_condition => match &t.specialization {
                 Some(SubgraphTypeSpecialization::Narrowed(narrowed)) => match path.held.as_deref() {
@@ -504,7 +525,8 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
                         return walk.search().find_self_referencing_direct_path(
                             path,
                             narrowed.to,
-                            condition,
+                            condition.as_ref(),
+                            defer,
                         )
                     }
                 },
@@ -518,7 +540,7 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
         match held {
             Some(held) => walk.search().find_direct_path(
                 path,
-                &NavigationTarget::ConcreteType(held, Some(condition.clone()), None),
+                &NavigationTarget::ConcreteType(held, condition.clone(), None, defer),
             ),
             None => Ok(None),
         }
@@ -528,6 +550,7 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
     // to the fragment's selections. Otherwise every path goes through the same rules below.
     if types.is_none()
         && condition.is_none()
+        && defer.is_none()
         && !paths.is_empty()
         && paths.iter().try_fold(true, |all, path| {
             Ok::<_, WalkOperationError>(all && applies_at(path)?.is_some())
@@ -549,7 +572,7 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
                    type_name: &'graph str,
                    group: Option<Rc<SelectionAttributes>>|
      -> Result<bool, WalkOperationError> {
-        let target = NavigationTarget::ConcreteType(type_name, fragment.into(), group);
+        let target = NavigationTarget::ConcreteType(type_name, fragment.into(), group, defer);
         let direct_path = walk.search().find_direct_path(path, &target)?;
 
         let found_direct_path = direct_path.is_some();
@@ -655,12 +678,9 @@ fn process_inline_fragment<'graph, 'op: 'graph>(
                 // A path at the type stays there, like one at a planned type above. One that
                 // can't keep the condition there looks for the type like any other path.
                 if let Some(type_name) = applies_at(path)? {
-                    let kept = match &condition {
-                        None => Some(path.clone()),
-                        Some(_) => match stay_at(path, type_name)? {
-                            Some(stayed) => Some(stayed),
-                            None => on_held_type(path)?,
-                        },
+                    let kept = match stay_at(path, type_name)? {
+                        Some(stayed) => Some(stayed),
+                        None => on_held_type(path)?,
                     };
                     if let Some(kept) = kept {
                         next_paths.push(kept);
@@ -860,6 +880,8 @@ fn process_field<'graph, 'op: 'graph>(
     walk: &Walk<'graph>,
     field: &'op FieldSelection,
     paths: &[OperationPath<'graph>],
+    // per path, see `process_selection_set`
+    self_key_paths: Option<&[Option<OperationPath<'graph>>]>,
 ) -> Result<
     (
         ResolutionStack<'graph, 'op>,
@@ -889,7 +911,7 @@ fn process_field<'graph, 'op: 'graph>(
     // built once, so every path into the field shares its alias and arguments
     let direct_target = NavigationTarget::field(field);
 
-    for path in paths {
+    for (index, path) in paths.iter().enumerate() {
         let path_span = span!(
             Level::TRACE,
             "explore_path",
@@ -899,7 +921,10 @@ fn process_field<'graph, 'op: 'graph>(
 
         let mut advanced = false;
 
-        let direct_paths = walk.search().find_direct_paths(path, &direct_target)?;
+        let self_key_path = self_key_paths.and_then(|paths| paths[index].as_ref());
+        let direct_paths = walk
+            .search()
+            .find_direct_paths(self_key_path.unwrap_or(path), &direct_target)?;
         trace!("Direct paths found: {}", direct_paths.len());
 
         // A leaf reached without leaving the subgraph can't be beaten by going elsewhere, unless
@@ -1053,6 +1078,7 @@ fn process_field<'graph, 'op: 'graph>(
                     walk,
                     child_selection,
                     std::slice::from_ref(candidate_path),
+                    None,
                     true,
                 );
 

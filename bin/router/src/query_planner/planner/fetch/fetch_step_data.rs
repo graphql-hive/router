@@ -1,3 +1,4 @@
+use crate::query_planner::ast::defer::DeferId;
 use crate::query_planner::planner::plan_nodes::FetchId;
 use std::{collections::BTreeSet, fmt::Display};
 
@@ -51,6 +52,9 @@ pub struct FetchStepData {
     /// a step of another branch, only the conditions both have stay, the rest go on each side's
     /// own fields.
     pub gated_by: Vec<Condition>,
+    /// The deferred part the step fetches for, `None` for the primary part. Steps of different
+    /// parts never merge.
+    pub defer: Option<DeferId>,
     pub variable_usages: Option<BTreeSet<String>>,
     pub variable_definitions: Option<Vec<VariableDefinition>>,
     pub mutation_field_position: MutationFieldPosition,
@@ -62,7 +66,7 @@ pub struct FetchStepData {
 }
 
 impl FetchStepData {
-    /// A step with no flags, conditions, variables, rewrites or context yet.
+    /// A step with no flags, conditions, deferred part, variables, rewrites or context yet.
     pub(crate) fn new(
         id: FetchId,
         service_name: SubgraphName,
@@ -83,6 +87,7 @@ impl FetchStepData {
             flags: FetchStepFlags::empty(),
             condition: None,
             gated_by: Vec::new(),
+            defer: None,
             variable_usages: None,
             variable_definitions: None,
             mutation_field_position: None,
@@ -325,8 +330,8 @@ impl FetchStepData {
 }
 
 impl FetchStepData {
-    /// Whether an entity call to this subgraph, path and condition could reuse this step. The type
-    /// is checked by the graph, see `FetchGraph::is_entity_call_for`.
+    /// Whether an entity call to this subgraph, path and condition, for this deferred part, could
+    /// reuse this step. The type is checked by the graph, see `FetchGraph::is_entity_call_for`.
     /// It also has to be planned under the same gates: the step counts on the steps above for
     /// them, and when calls under different gates merge, the merge works out where they go.
     pub fn matches_entity_call(
@@ -335,11 +340,13 @@ impl FetchStepData {
         response_path: &MergePath,
         condition: Option<&Condition>,
         gated_by: &[Condition],
+        defer: Option<DeferId>,
     ) -> bool {
         self.service_name == *subgraph_name
             && self.response_path == *response_path
             && self.condition.as_ref() == condition
             && self.gated_by == gated_by
+            && self.defer == defer
     }
 
     /// The types the objects at `response_path` have in our output, so which selection sets what

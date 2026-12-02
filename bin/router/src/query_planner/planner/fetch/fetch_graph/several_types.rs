@@ -253,6 +253,8 @@ pub(super) fn ensure_batched_fetch_step(
             // same rule as a call for one type: planned under the same gates, the merge works
             // out where the gates go when calls under different ones come together
             || step.gated_by != conditions.from_root
+            // and for the same deferred part
+            || step.defer != conditions.defer
             || !same_but_last_types(&step.response_path, response_path)
         {
             continue;

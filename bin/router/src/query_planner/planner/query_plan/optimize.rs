@@ -51,6 +51,7 @@
 //!     e2: _entities (for F4)
 //!
 
+use crate::query_planner::ast::defer::DeferId;
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::{
     collections::BTreeSet,
@@ -326,6 +327,7 @@ impl<'a> BatchFetchBuilder<'a> {
             entity_batch: EntityBatch {
                 aliases: self.batched_aliases,
             },
+            defer: first_candidate.defer,
             depends_on: FetchIdList::new(),
             completes: FetchIdList::new(),
         })
@@ -357,6 +359,7 @@ struct EntityFetch {
     output_rewrites: Option<Vec<FetchRewrite>>,
     context: Option<Box<FetchContext>>,
     run_if: Option<Vec<ConditionGroup>>,
+    defer: Option<DeferId>,
     depends_on: FetchIdList,
     /// the ones in `depends_on` it waits for only to copy, see `FetchNode::reuse_waits`
     reuse_waits: FetchIdList,
@@ -491,6 +494,7 @@ impl EntityFetch {
             output_rewrites,
             context,
             run_if: fetch_node.run_if.clone(),
+            defer: fetch_node.defer,
             depends_on: fetch_node.depends_on.clone(),
             reuse_waits: fetch_node.reuse_waits.clone(),
             shape_key,
@@ -650,9 +654,14 @@ fn shared_entity_reuse(shape_group: &[EntityFetch]) -> Option<std::sync::Arc<Ent
     Some(shared.map_or_else(|| first.clone(), std::sync::Arc::new))
 }
 
+/// A subgraph and a deferred part, `None` for the primary part.
+type SubgraphPart = (String, Option<DeferId>);
+
+/// Entity fetches by subgraph and deferred part: fetches of different parts run at different
+/// times, so they don't share a request.
 fn partition_by_subgraph(
     nodes: &[PlanNode],
-) -> Result<HashMap<String, Vec<EntityFetch>>, QueryPlanError> {
+) -> Result<HashMap<SubgraphPart, Vec<EntityFetch>>, QueryPlanError> {
     // the fetches that could be entity calls, by subgraph, before copying anything out of them:
     // one alone in its subgraph has nothing to batch with
     let mut indexes_by_subgraph: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -667,7 +676,7 @@ fn partition_by_subgraph(
         }
     }
 
-    let mut candidates_by_subgraph: HashMap<String, Vec<EntityFetch>> = HashMap::new();
+    let mut candidates_by_subgraph: HashMap<SubgraphPart, Vec<EntityFetch>> = HashMap::new();
     for indexes in indexes_by_subgraph.into_values() {
         if indexes.len() < 2 {
             continue;
@@ -675,7 +684,7 @@ fn partition_by_subgraph(
         for index in indexes {
             if let Some(candidate) = EntityFetch::from_node(index, &nodes[index])? {
                 candidates_by_subgraph
-                    .entry(candidate.service_name.clone())
+                    .entry((candidate.service_name.clone(), candidate.defer))
                     .or_default()
                     .push(candidate);
             }
@@ -2887,6 +2896,7 @@ mod tests {
             output_rewrites: None,
             context: None,
             run_if: None,
+            defer: None,
             depends_on: FetchIdList::new(),
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,
@@ -2971,6 +2981,7 @@ mod tests {
             output_rewrites: None,
             context: None,
             run_if: None,
+            defer: None,
             depends_on: FetchIdList::new(),
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,

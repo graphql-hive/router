@@ -331,7 +331,9 @@ pub(crate) async fn execute_operation<'exec>(
         )
     });
 
+    // no dedupe for `@defer`, clients with different `Accept` headers want different bytes
     let fingerprint = if request_dedupe_enabled
+        && normalize_payload.defer_plans.is_none()
         && matches!(
             normalize_payload.operation_for_plan.operation_kind,
             // same deduplication applies for queries and subscriptions
@@ -359,6 +361,16 @@ pub(crate) async fn execute_operation<'exec>(
         None
     };
 
+    // the deferred parts of an HTTP response stop where the request timeout does, they go out
+    // after the handler is done. A websocket operation has no request timeout
+    let deadline = matches!(transport, Transport::Http { .. }).then(|| {
+        started_at
+            + shared_state
+                .router_config
+                .traffic_shaping
+                .router
+                .request_timeout
+    });
     let exec = |guard| {
         execute_planned_request(
             method,
@@ -377,6 +389,7 @@ pub(crate) async fn execute_operation<'exec>(
             guard,
             response_header_sink.clone(),
             connection_fingerprint,
+            deadline,
         )
     };
 
@@ -406,29 +419,26 @@ pub(crate) async fn execute_operation<'exec>(
         exec(None).await?
     };
 
-    if let Some(hive_usage_agent) = &supergraph.runtime.hive_usage_agent {
-        usage_reporting::collect_usage_report(
-            supergraph.snapshot.supergraph_schema.clone(),
-            started_at.elapsed(),
-            client_name,
-            client_version,
-            normalize_payload.operation_for_plan.name.as_deref(),
-            normalize_payload.operation_for_plan.operation_kind.as_ref(),
-            &parser_payload.minified_document,
-            hive_usage_agent,
-            shared_response.error_count(),
-            usage_request_details,
-            resolved_document_id,
-            usage_variables,
-        )
-        .await;
-    }
-
-    debug!(target: targets::GRAPHQL_EXECUTION, error_count = shared_response.error_count(), "graphql request completed");
-
-    summary::record(|s| {
-        s.set_error_count(shared_response.error_count() as u32);
-    });
+    // usage, the log line and the summary, right away or after the last `@defer` part
+    let usage =
+        supergraph
+            .runtime
+            .hive_usage_agent
+            .is_some()
+            .then(|| usage_reporting::CompletionUsage {
+                runtime: supergraph.runtime.clone(),
+                schema: supergraph.snapshot.supergraph_schema.clone(),
+                started_at,
+                client_name: client_name.map(str::to_string),
+                client_version: client_version.map(str::to_string),
+                operation_name: normalize_payload.operation_for_plan.name.clone(),
+                operation_kind: normalize_payload.operation_for_plan.operation_kind.clone(),
+                document: parser_payload.minified_document.clone(),
+                request_details: usage_request_details,
+                persisted_document_id: resolved_document_id.map(str::to_string),
+                variables: usage_variables,
+            });
+    let shared_response = usage_reporting::report_on_completion(usage, shared_response).await;
 
     Ok(OperationOutcome::Executed {
         response: shared_response,
