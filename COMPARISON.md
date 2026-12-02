@@ -2,11 +2,11 @@
 
 This compares Hive Router with Apollo Router's Apollo Connectors implementation, its tests, and the official docs.
 
-**P3 status:** Router load expands Rover-composed connectors into one planning subgraph per application. The API schema is unchanged. Synthetic fetches return `CONNECTOR_EXECUTION_ERROR` without sending network requests. HTTP execution is still pending. Section 6 assesses the historical groundwork.
+**P4 status:** Router load expands Rover-composed connectors into one planning subgraph per application. The API schema is unchanged. Root queries, mutations, and virtual connectors execute. Entity fetches still fail explicitly with `CONNECTOR_EXECUTION_ERROR`. Section 6 assesses the historical groundwork.
 
 ## 0. Scope, sources and method
 
-- Hive Router: branch `apollo-connectors`, original groundwork baseline `25c0d3e7` ("fix clippy lints"). Current status reflects P1 through P3.
+- Hive Router: branch `apollo-connectors`, original groundwork baseline `25c0d3e7` ("fix clippy lints"). Current status reflects P1 through P4.
 - Apollo Router: local checkout `/Users/enisdenjo/Develop/src/github.com/apollographql/router`, branch `dev-v3.x`, commit `5c5276e3`. Paths below without a prefix like `bin/` or `e2e/` refer to that repo (for example `apollo-federation/src/connectors/...`). The Apollo code is Elastic License 2.0 (`LICENSE`, `apollo-federation/Cargo.toml:9`), so any Hive implementation has to stay clean-room. This document describes behavior and copies no code.
 - Docs: `https://www.apollographql.com/docs/graphos/connectors/...` (markdown index at `https://www.apollographql.com/docs/graphos/connectors/llms.txt`). Fetched during this analysis.
 - Method: The original comparison was by inspection. Hive statuses marked tested refer to the checked-in fixtures and tests added in the implementation phases.
@@ -21,9 +21,9 @@ Status legend for the Hive column:
 ## 1. Summary of current status
 
 - **Connector declarations load from Rover output.** The `catalog`, `inventory`, `library`, `namespaces`, `nodes`, and `reports` fixtures include source SDL, pinned Rover configs, and generated supergraphs under `bin/router/src/query_planner/tests/fixtures/connectors/`. Loader tests cover typed arguments, compiled mappings, and diagnostics for invalid expressions.
-- **Connectors do not execute yet, including simple root-field GETs.** The 18 groundwork e2e tests were removed. Connector e2e tests cover startup with `none` routing URLs and fail-closed execution even when a synthetic subgraph has a GraphQL URL override.
+- **Root connectors execute through the shared HTTP client.** Queries fan out by alias; mutation aliases execute serially. Connector traffic ignores GraphQL subgraph URL overrides and request header rules. A Rover-composed runtime fixture tests these behaviors against a mock HTTP server.
 - **The mapping engine is unit-tested.** It exposes evaluation, diagnostics, template rendering, output shapes, and variable paths. It does not read HTTP or environment data itself.
-- **Next steps:** a connector executor for root fields and entities, then router integration and cross-feature coverage.
+- **Next steps:** entities and batching, then router integration and cross-feature coverage.
 
 ## 2. Architecture comparison
 
@@ -31,10 +31,10 @@ Status legend for the Hive column:
 |---|---|---|
 | Supergraph input | Apollo-composed supergraph with per-graph links and connector applications in `@join__directive` | Typed declarations parsed at load from per-graph links and GraphQL literal args (`query_planner/connectors.rs`). |
 | Planning model | **Expansion**: each `@connect` becomes a synthetic subgraph (for example `connectors_Query_users_0`) with derived `@key`s (from `$this`, `$batch`, `entity: true`) and requirements, so the normal planner produces one fetch per connector, entity fetches and dependency ordering (`apollo-federation/src/connectors/expand/mod.rs:105-117`). A newer non-expanding path exists for the incremental planner (`build_connectors_without_expansion`, `expand/mod.rs:49-99`). | Synthetic subgraph expansion is implemented at load (`query_planner/connectors/expand.rs`). The planner builds ordinary fetches keyed by synthetic subgraph name, without the old fetch-attached transport. The dev CLI's planner diagnostics also use expanded state. |
-| Request kinds | `RootField` (one per root field and alias), `Entity` (one per representation), `EntityField` (field connector on a type, one per representation and alias), `BatchEntity` (`apollo-federation/src/connectors/runtime/key.rs`, `apollo-router/src/plugins/connectors/make_requests.rs:122-300`) | No connector requests yet. Root fields are P4; entities and batching are P5. |
+| Request kinds | `RootField` (one per root field and alias), `Entity` (one per representation), `EntityField` (field connector on a type, one per representation and alias), `BatchEntity` (`apollo-federation/src/connectors/runtime/key.rs`, `apollo-router/src/plugins/connectors/make_requests.rs:122-300`) | Root fields execute, including multiple aliases. Entities and batching are P5. |
 | Mapping language | `JSONSelection`, version-aware parser and `apply_to` evaluator (`apollo-federation/src/connectors/json_selection/`, grammar in its `README.md`) | Compiled JSONSelection, evaluation, diagnostics, and static analysis in `query_planner/connectors/mapping/`. |
-| URL and header templates | `StringTemplate` with JSONSelection expressions in `{}`, encoded URI rendering (`apollo-federation/src/connectors/string_template.rs`) | Compiled `StringTemplate`; URI and header render modes. HTTP integration pending. |
-| Execution hook | Dedicated connector service pipeline (`apollo-router/src/services/connector_service.rs`, `services/connector/request_service.rs`) with telemetry, limits, coprocessor stage and debug | The inactive fetch-attached executor was removed. A connector executor is pending. |
+| URL and header templates | `StringTemplate` with JSONSelection expressions in `{}`, encoded URI rendering (`apollo-federation/src/connectors/string_template.rs`) | Compiled `StringTemplate` with separate URI and header render modes for root HTTP requests. |
+| Execution hook | Dedicated connector service pipeline (`apollo-router/src/services/connector_service.rs`, `services/connector/request_service.rs`) with telemetry, limits, coprocessor stage and debug | `executor/executors/connector.rs` implements `SubgraphExecutor` for synthetic subgraphs. Connector-specific plugin hooks are pending. |
 
 ## 3. Feature matrix
 
@@ -47,12 +47,12 @@ Status legend for the Hive column:
 | Renamed imports and namespaces | `ConnectLink` resolves local directive names | parsed at load | `query_planner/connectors.rs` | Loader tests cover explicit renames, object imports without `as`, and unimported `@connect` under its default and aliased namespaces. |
 | `@source(name, http{baseURL, headers, path, queryParams}, errors, isSuccess)` | `spec/source.rs`, `spec/type_and_directive_specifications.rs` | parsed at load | `query_planner/connectors.rs` | Source expressions and templates compile for their graph's Connect version. |
 | `@connect(source, id, http, batch, errors, selection, entity, isSuccess)` | `spec/connect.rs` | parsed at load | `query_planner/connectors.rs` | Typed HTTP method and headers; all mappings compile for the declared Connect version. |
-| `@connect` on `Query`/`Mutation` fields | yes | parsed at load | `connectors_supergraph.rs` | Execution pending. |
+| `@connect` on `Query`/`Mutation` fields | yes | tested | `e2e/src/connectors.rs` | Queries and serial mutations. |
 | `@connect` on object types (v0.2+) | yes (`Entity` key) | planner tested | `connectors_supergraph.rs` | Entity execution is P5. |
 | `@connect` on fields of object types (`$this`) | yes (`EntityField`, implicit requirements) | planner tested | `connectors_supergraph.rs` | `$this` paths in the selection and HTTP request mappings contribute to derived keys. Response error and success mappings do not. |
 | `@connect` on `@interfaceObject` | `tests/connect_on_type.rs:339` (`connect_on_interface_object`) | planner tested | `connectors_supergraph.rs` | The composed `library` fixture covers a type resolver and a root connector output that retains both declared keys as non-resolvable. |
 | Multiple `@connect` on one type or field (repeatable, multiple keys) | yes | parsed at load | `connectors_supergraph.rs` | Repeatable type connectors are preserved rather than overwritten. |
-| Virtual connectors (`http` omitted, v0.4) | mapping-only execution | parsed at load | `connectors_supergraph.rs` | Execution pending. |
+| Virtual connectors (`http` omitted, v0.4) | mapping-only execution | tested | `e2e/src/connectors.rs` | Applies the selection to an empty object without HTTP. |
 | Fail fast at load on invalid or unsupported connectors | composition validation plus router-side parse | partial | `query_planner/connectors.rs`, `query_planner/connectors/expand.rs` | Load and expansion errors report the coordinate, local directive name, and subgraph. Full semantic validation against the schema and request/response context is not implemented. |
 | Connector subgraph URL `none` | supported | tested at load | `e2e/src/connectors.rs` | Router starts with a composed supergraph using `none`; it does not register the connector graphs as GraphQL endpoints. |
 
@@ -62,19 +62,19 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/requests/url
 
 | Feature | Apollo Router | Hive status | Hive refs | Notes |
 |---|---|---|---|---|
-| Methods GET/POST/PUT/PATCH/DELETE | `models/http_json_transport.rs:53-66` | parsed at load | `connectors.rs` | HTTP execution is P4. |
-| Absolute URL without `@source` | yes; `tests/mod.rs:1562` `test_no_source` | compiled at load | `connectors.rs` | The URL template compiles; URL assembly is P4. |
-| Absolute `@connect` URL together with `source` | rejected by validation (`validation/test_data/uri_templates/absolute_connect_url_with_source.graphql`) | missing | | URL validation is P4. |
-| Template expressions `{...}` with JSONSelection | `string_template.rs`; `testdata/variables.graphql:71` | implemented in mapping engine | `mapping/template.rs` | Templates compile at load. Brace counting determines hole boundaries, including when an expression ends with a comment. HTTP use pending. |
-| Percent-encoding of expression output | `string_template.rs` (`USER_INPUT`) | implemented in mapping engine | `mapping/template.rs` | Preserves RFC 3986 unreserved characters and does not double-encode constants. URL assembly and validation are P4. |
+| Methods GET/POST/PUT/PATCH/DELETE | `models/http_json_transport.rs:53-66` | implemented | `connector/request.rs` | GET and POST covered end to end. |
+| Absolute URL without `@source` | yes; `tests/mod.rs:1562` `test_no_source` | tested | `e2e/src/connectors.rs` | The fixture has a sourceless GET. |
+| Absolute `@connect` URL together with `source` | rejected by validation (`validation/test_data/uri_templates/absolute_connect_url_with_source.graphql`) | rejected before sending | `connector/request.rs` | Hive also requires a literal HTTP(S) origin. |
+| Template expressions `{...}` with JSONSelection | `string_template.rs`; `testdata/variables.graphql:71` | implemented in mapping engine | `mapping/template.rs` | Templates compile at load and render during request construction. |
+| Percent-encoding of expression output | `string_template.rs` (`USER_INPUT`) | implemented in mapping engine | `mapping/template.rs` | Preserves RFC 3986 unreserved characters and does not double-encode constants. Runtime paths and queries use the same component encoding. |
 | Null or missing values render as empty string | yes (changelog 2024-12-09) | implemented in mapping engine | `mapping/template.rs` | Missing-path problems are retained. |
 | Arrays or objects in templates are errors | `string_template.rs` | implemented in mapping engine | `mapping/template.rs` | Use explicit `joinNotNull` for a list of scalars. |
-| baseURL with path and query, `/`, `?`, `&` dedup | `models/http_json_transport.rs:127-228` | missing | | URL assembly is P4. |
-| baseURL templating (`{$config...}`) | `source_template.interpolate_uri` (`models/http_json_transport.rs`) | compiled at load | `connectors.rs` | Runtime source configuration and URL assembly are pending. |
-| `http.path` (JSONSelection to array of scalars) on `@source` and `@connect` | `extend_path_from_expression` (`models/http_json_transport.rs:231-254`); `tests/url_properties.rs` | compiled at load | `connectors.rs` | Compiled as a Selection for the graph's Connect version. URL assembly is P4. |
-| `http.queryParams` (JSONSelection to object; arrays repeat; nulls omitted) on `@source` and `@connect` | `extend_query_from_expression` (`models/http_json_transport.rs:256-289`) | compiled at load | `connectors.rs` | Compiled as a Selection for the graph's Connect version. URL assembly is P4. |
-| Query param ordering: baseURL, source queryParams, connect URL query, connect queryParams; never deduped or sorted | `models/http_json_transport.rs:190-219`; docs "Query parameters in @source" | missing | | URL assembly is P4. |
-| Pagination via args | generic | compiled at load | `connectors.rs` | Request evaluation is P4. |
+| baseURL with path and query, `/`, `?`, `&` dedup | `models/http_json_transport.rs:127-228` | tested | `connector/request.rs`, `e2e/src/connectors.rs` | Preserves literal URL fragments and rejects dot-only path segments. |
+| baseURL templating (`{$config...}`) | `source_template.interpolate_uri` (`models/http_json_transport.rs`) | compiled at load | `connectors.rs` | URL templates evaluate at runtime. Setting `$config` is P6. |
+| `http.path` (JSONSelection to array of scalars) on `@source` and `@connect` | `extend_path_from_expression` (`models/http_json_transport.rs:231-254`); `tests/url_properties.rs` | tested | `connector/request.rs` | Evaluates both path selections in URL assembly order. |
+| `http.queryParams` (JSONSelection to object; arrays repeat; nulls omitted) on `@source` and `@connect` | `extend_query_from_expression` (`models/http_json_transport.rs:256-289`) | tested | `connector/request.rs` | Repeats array parameters in order and omits nulls. |
+| Query param ordering: baseURL, source queryParams, connect URL query, connect queryParams; never deduped or sorted | `models/http_json_transport.rs:190-219`; docs "Query parameters in @source" | tested | `e2e/src/connectors.rs` | The fixture uses the same key in multiple URL components. |
+| Pagination via args | generic | implemented | `connector/request.rs` | Request mappings can use root arguments. |
 
 ### 3.3 Requests: headers
 
@@ -82,14 +82,14 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/requests/headers and
 
 | Feature | Apollo Router | Hive status | Hive refs | Notes |
 |---|---|---|---|---|
-| `{name, value}` static value | `runtime/http_json_transport.rs:185-245` | compiled at load | `connectors.rs` | Header application is P4. |
-| `value` with expressions (`Bearer {$config.token}`, `{$args.x->...}`, `{$this.x}`, `{$context.x}`) | `StringTemplate::interpolate`; `tests/mod.rs` | compiled at load | `mapping/template.rs` | Header render mode returns plain text; HTTP validation and application are pending. |
-| `{name, from}` propagation, multi-value | `get_all(from)` (`runtime/http_json_transport.rs:205-214`) | parsed at load | `connectors.rs` | Header propagation is P4. |
+| `{name, value}` static value | `runtime/http_json_transport.rs:185-245` | tested | `e2e/src/connectors.rs` | Both source and connector headers. |
+| `value` with expressions (`Bearer {$config.token}`, `{$args.x->...}`, `{$this.x}`, `{$context.x}`) | `StringTemplate::interpolate`; `tests/mod.rs` | implemented | `connector/request.rs` | Rendered values must be valid HTTP headers. |
+| `{name, from}` propagation, multi-value | `get_all(from)` (`runtime/http_json_transport.rs:205-214`) | tested | `connector/request.rs`, `e2e/src/connectors.rs` | Copies original request header values. |
 | `{name}` shorthand (no `from`/`value`) | rejected (`models/headers.rs` requires exactly one of from/value) | rejected at load | `connectors.rs` | Hive also requires exactly one of `from` or `value`. |
-| `@source` headers merged, `@connect` wins by name, even when the connect header is `from` and the client header is missing | `HttpJsonTransport::from_directive` (`models/http_json_transport.rs:68-76`); docs "Overriding headers" | missing | | Header merging is P4. |
-| Reserved headers rejected (Connection, TE, Content-Length, ...) and `from` not allowed for Content-Type/Accept/Host | `models/headers.rs:114-119, 249-263` | missing | none | |
+| `@source` headers merged, `@connect` wins by name, even when the connect header is `from` and the client header is missing | `HttpJsonTransport::from_directive` (`models/http_json_transport.rs:68-76`); docs "Overriding headers" | implemented | `connector/request.rs` | Replaces by HTTP header name before copying values. |
+| Reserved headers rejected (Connection, TE, Content-Length, ...) and `from` not allowed for Content-Type/Accept/Host | `models/headers.rs:114-119, 249-263` | rejected at load | `query_planner/connectors.rs` | |
 | Router YAML header rules for connectors (`headers.connector.all/sources.<subgraph>.<source>`), router config wins over SDL | docs overriding-headers; `tests/mod.rs:674, 768, 850, 937` | missing | | Connector-specific header config is P6. |
-| Default headers | Content-Type `application/json` only when there is a body (`runtime/http_json_transport.rs:231-243`) | missing | | Request headers are P4. |
+| Default headers | Content-Type `application/json` only when there is a body (`runtime/http_json_transport.rs:231-243`) | tested | `e2e/src/connectors.rs` | GET without a body and JSON POST. |
 
 ### 3.4 Requests: body
 
@@ -97,10 +97,10 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/requests/body
 
 | Feature | Apollo Router | Hive status | Hive refs | Notes |
 |---|---|---|---|---|
-| `http.body` is a JSONSelection evaluated with the request variables, serialized as JSON | `runtime/http_json_transport.rs:101-125`; `tests/mod.rs:1162` `test_mutation` | compiled at load | `connectors.rs` | Compiled as a Selection for the graph's Connect version. Request body evaluation and serialization are P4. |
-| Form URL encoding with Content-Type `application/x-www-form-urlencoded` | `runtime/form_encoding.rs` (brackets percent-encoded, null becomes `key=`) | missing | | Body encoding is P4. |
-| Content-Length on POST/PUT/PATCH | yes | pending | | HTTP execution is P4. |
-| Empty body handling | `tests/mod.rs:1213` `test_mutation_empty_body` | pending | | Request building is P4. |
+| `http.body` is a JSONSelection evaluated with the request variables, serialized as JSON | `runtime/http_json_transport.rs:101-125`; `tests/mod.rs:1162` `test_mutation` | tested | `e2e/src/connectors.rs` | JSON and form mutations. |
+| Form URL encoding with Content-Type `application/x-www-form-urlencoded` | `runtime/form_encoding.rs` (brackets percent-encoded, null becomes `key=`) | tested | `connector/request.rs`, `e2e/src/connectors.rs` | Form POST plus nested form and null unit coverage. |
+| Content-Length on POST/PUT/PATCH | yes | implemented | `connector/request.rs` | Uses the encoded byte length. |
+| Empty body handling | `tests/mod.rs:1213` `test_mutation_empty_body` | implemented | `connector/request.rs` | Missing mapping output sends no body. |
 
 ### 3.5 Responses, `isSuccess` and errors
 
@@ -108,18 +108,18 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/responses and https:
 
 | Feature | Apollo Router | Hive status | Hive refs | Notes |
 |---|---|---|---|---|
-| Content types: empty body is `null`; JSON / `+json` / missing content type is JSON; `text/plain` is a string (charset-decoded); anything else is `null` | `runtime/responses.rs:44-99`; `tests/content_type.rs` (13 tests) | missing | | Response decoding is P4. |
-| Selection applied with `$args`, `$this`, `$config`, `$context`, `$status`, `$request`, `$response`, `$env` | `runtime/responses.rs:103-131`, `runtime/inputs.rs` | compiled at load | `connectors.rs`, `mapping/eval.rs` | The evaluator accepts caller-provided variables; runtime population is pending. |
-| Operation-aware output: aliases, fragments, `@skip`/`@include`, `__typename` injection | `GraphQLDataMapper` (`runtime/responses.rs:254-361`); `tests/mod.rs:1260` `test_selection_set`; changelog 2.15 alias fix | missing | | Response projection is P4. |
-| `isSuccess` (JSONSelection on `@source` and `@connect`, connect wins) | `runtime/responses.rs:363-397`, `validation/test_data/is_success/*` | compiled at load | `connectors.rs` | Compiled as a Selection for the graph's Connect version. Response evaluation and precedence are P4. |
-| `errors.message` / `errors.extensions` (connect message wins; extensions source then connect, deep-merged; `code` override) | `map_error` (`runtime/responses.rs:584-676`); `tests/error_handling.rs` (9 tests) | compiled at load | `connectors.rs` | Compiled as Selections for the graph's Connect version. Evaluation and error merging are P4. |
-| Default error: message `Request failed`, `code: CONNECTOR_FETCH`, `http.status`, `service`, `connector.coordinate`, `path` | `runtime/responses.rs:595-613`, `runtime/errors.rs:37-58` | missing | | Error shaping is P4. |
+| Content types: empty body is `null`; JSON / `+json` / missing content type is JSON; `text/plain` is a string (charset-decoded); anything else is `null` | `runtime/responses.rs:44-99`; `tests/content_type.rs` (13 tests) | tested | `connector/response.rs`, `e2e/src/connectors.rs` | Invalid JSON and invalid text encoding produce `CONNECTOR_RESPONSE_INVALID`. |
+| Selection applied with `$args`, `$this`, `$config`, `$context`, `$status`, `$request`, `$response`, `$env` | `runtime/responses.rs:103-131`, `runtime/inputs.rs` | compiled at load | `connectors.rs`, `mapping/eval.rs` | Root HTTP execution supplies `$args`, `$status`, `$request.headers` and `$response.headers`. Virtual connectors have no `$status` or `$response`. See section 3.7 for unset variables. |
+| Operation-aware output: aliases, fragments, `@skip`/`@include`, `__typename` injection | `GraphQLDataMapper` (`runtime/responses.rs:254-361`); `tests/mod.rs:1260` `test_selection_set`; changelog 2.15 alias fix | tested | `connector/operation.rs`, `e2e/src/connectors.rs` | The router's existing client projection handles nullability. |
+| `isSuccess` (JSONSelection on `@source` and `@connect`, connect wins) | `runtime/responses.rs:363-397`, `validation/test_data/is_success/*` | compiled at load | `connectors.rs` | Compiled as a Selection for the graph's Connect version. The connector selection overrides its source; non-booleans count as failure. |
+| `errors.message` / `errors.extensions` (connect message wins; extensions source then connect, deep-merged; `code` override) | `map_error` (`runtime/responses.rs:584-676`); `tests/error_handling.rs` (9 tests) | compiled at load | `connectors.rs` | Compiled as Selections for the graph's Connect version. Root errors use connector message precedence and deep-merge source then connector extensions. |
+| Default error: message `Request failed`, `code: CONNECTOR_FETCH`, `http.status`, `service`, `connector.coordinate`, `path` | `runtime/responses.rs:595-613`, `runtime/errors.rs:37-58` | tested | `e2e/src/connectors.rs` | Root alias paths and original subgraph service. |
 | Per-item errors (entity index paths, other items succeed) | `MappedResponse::add_to_data` (`runtime/responses.rs:749-776`) | missing | | Entity execution is P5. |
-| Transport failures (connection refused, timeout) as GraphQL errors with codes `HTTP_CLIENT_ERROR`, `GATEWAY_TIMEOUT`, `REQUEST_LIMIT_EXCEEDED`, ... | `runtime/errors.rs:146-199`; `tests/mod.rs:548` `basic_connection_errors` | missing | | Transport error mapping starts in P4. |
+| Transport failures (connection refused, timeout) as GraphQL errors with codes `HTTP_CLIENT_ERROR`, `GATEWAY_TIMEOUT`, `REQUEST_LIMIT_EXCEEDED`, ... | `runtime/errors.rs:146-199`; `tests/mod.rs:548` `basic_connection_errors` | partial | `e2e/src/connectors.rs` | Connection failures and deadlines are tested. Per-operation request limits are P6. |
 | Declared errors `->withError` / `->withWarning`, surfaced under `extensions.connectorErrors` | `runtime/responses.rs`, `apollo-router/src/plugins/connectors/declared_errors.rs` | implemented in mapping engine | `mapping/methods.rs` | Evaluation collects diagnostics separately; response exposure is pending. |
 | v0.5 response shape check (`CONNECTORS_RESPONSE_SHAPE`) | `runtime/responses.rs:133-226` | missing | | Preview. |
-| `include_subgraph_errors` style redaction | `tests/error_handling.rs:493,551`, `tests/mod.rs:1595,1648` | pending | | Connector error redaction needs runtime coverage. |
-| Response size limit (`CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED`) | `apollo-router/src/plugins/connectors/handle_responses.rs:139-160`; `tests/integration/response_size_limits.rs:154,225` | missing | | |
+| `include_subgraph_errors` style redaction | `tests/error_handling.rs:493,551`, `tests/mod.rs:1595,1648` | pending | | Transport errors omit the upstream URL. Connector-specific error visibility configuration is pending. |
+| Response size limit (`CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED`) | `apollo-router/src/plugins/connectors/handle_responses.rs:139-160`; `tests/integration/response_size_limits.rs:154,225` | tested | `e2e/src/connectors.rs` | Connector bodies are bounded at 16 MiB. GraphQL subgraphs have no body cap; their 16 MiB constant only caps up-front allocation. |
 
 ### 3.6 Mapping language grammar (JSONSelection)
 
@@ -139,7 +139,7 @@ Grammar reference: `apollo-federation/src/connectors/json_selection/README.md` (
 
 Docs: https://www.apollographql.com/docs/graphos/connectors/mapping/variables. Apollo: `apollo-federation/src/connectors/variable.rs:88-130`, `runtime/inputs.rs`.
 
-The evaluator accepts caller-supplied `$args`, `$this`, `$batch`, `$status`, `$response`, `$request`, `$config`, `$context`, and `$env`. It implements `$` / `@` scoping and local `->as` bindings, which can shadow an external name for the rest of the path without modifying the caller's variables. The AST exposes external variable paths, including nested key dependencies and named environment keys. Runtime variable population and context-specific availability are pending.
+The evaluator accepts caller-supplied `$args`, `$this`, `$batch`, `$status`, `$response`, `$request`, `$config`, `$context`, and `$env`. It implements `$` / `@` scoping and local `->as` bindings, which can shadow an external name for the rest of the path without modifying the caller's variables. The AST exposes external variable paths, including nested key dependencies and named environment keys. Root execution supplies `$args`, `$request.headers`, and, after an HTTP response, `$status` and `$response.headers`. Until router integration, `$config`, `$context`, and `$env` are empty objects rather than reading router or process state. `$this` and `$batch` have no root inputs (empty object and array, respectively).
 
 ### 3.8 Mapping methods
 
@@ -155,7 +155,7 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/entities, `.../entit
 
 | Feature | Apollo Router | Hive status | Hive refs | Notes |
 |---|---|---|---|---|
-| One request per root field and per alias, including several connector root fields in one operation | `make_requests.rs:122-200` | missing | | Root execution is P4. |
+| One request per root field and per alias, including several connector root fields in one operation | `make_requests.rs:122-200` | tested | `e2e/src/connectors.rs` | Query aliases fan out; mutation aliases run in operation order. |
 | Type-level `@connect` with `$this` used for `_entities` | `make_requests.rs:201-285`; `tests/connect_on_type.rs:252` | planner tested | `connectors_supergraph.rs` | Entity execution is P5. |
 | `_entities` requests in parallel, null for failed items | Apollo `tests/mod.rs:261` asserts parallel `/users/1` and `/users/2` | missing | | Entity execution is P5. |
 | `entity: true` root connectors as entity resolvers (`$args` filled from representations) | `make_requests.rs:203-285`; `tests/mod.rs:261`, quickstart tests | planner tested | `connectors_supergraph.rs` | Entity execution is P5. |
@@ -191,9 +191,9 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/mapping/abstract-typ
 
 | Feature | Apollo Router | Hive status | Hive refs | Notes |
 |---|---|---|---|---|
-| Interface or union return with `... disc->match([v, {__typename:"T", ...}])` | v0.4 GA | mapping and planner tested | `connectors_supergraph.rs`, `mapping/shape.rs` | `library` covers concrete branches and interface objects. `nodes` covers interface-only selections and derived keys on interface implementers. Execution remains pending. |
+| Interface or union return with `... disc->match([v, {__typename:"T", ...}])` | v0.4 GA | mapping and planner tested | `connectors_supergraph.rs`, `mapping/shape.rs` | `library` covers concrete branches and interface objects. `nodes` covers interface-only selections and derived keys on interface implementers. Root execution can use mapped concrete type names; abstract runtime coverage is pending. |
 | `__typename` from upstream JSON for abstract types on v0.2/v0.3 | rejected by validation (`validation/test_data/disallowed_abstract_types.graphql`; `validation/schema.rs:71-81`) | missing | | The loader does not validate selection output against the schema. |
-| Virtual connectors | v0.4 | parsed at load | see 3.1 | Execution pending. |
+| Virtual connectors | v0.4 | tested | see 3.1 | Mapping-only execution. |
 | Top-level literal expressions | v0.4 | mapping tested | `mapping/parser.rs` | Object literals, arrays, primitives, and literal paths. |
 
 ### 3.12 Router configuration and integrations
@@ -231,10 +231,10 @@ Apollo compatibility matrix (https://www.apollographql.com/docs/graphos/connecto
 
 | Version | Min Router / build pipeline / federation | Main additions (changelog https://www.apollographql.com/docs/graphos/connectors/reference/changelog) | Hive status |
 |---|---|---|---|
-| v0.1 | 2.0 / 2.10 / 2.10 | `@connect` on fields, `@source`, `http` with methods, `body`, `headers`, `selection`, `entity: true`, `$args`/`$this`/`$config`/`$context`/`$status`, `->echo`/`->map`/`->match`/`->first`/... Upgraded to v0.2 during composition (`spec/mod.rs:91-139`). | Declarations and legacy grammar compile; there is no connector executor yet. |
+| v0.1 | 2.0 / 2.10 / 2.10 | `@connect` on fields, `@source`, `http` with methods, `body`, `headers`, `selection`, `entity: true`, `$args`/`$this`/`$config`/`$context`/`$status`, `->echo`/`->map`/`->match`/`->first`/... Upgraded to v0.2 during composition (`spec/mod.rs:91-139`). | Declarations and legacy grammar compile; root execution uses the common connector executor. |
 | v0.2 | 2.3 / 2.11 / 2.11 | `@connect` on types, `$batch` plus `batch.maxSize`, `@connect(id)`, `errors{message,extensions}`, `http.path`/`http.queryParams`, `$request.headers`/`$response.headers`, non-JSON responses, `->joinNotNull` | Type directives, request mappings, and errors compile; entity execution is pending. |
-| v0.3 | 2.8 / 2.12 / 2.12 | `$env`, array/logic/math/coercion methods, `??`/`?!`, `isSuccess` | Coalescing and methods evaluate in isolation. `isSuccess` compiles. |
-| v0.4 (GA since Router 2.15 / composition 2.14.1) | 2.15.0 / 2.14.1 / 2.14.1 | abstract types, virtual connectors, unified JSON-superset grammar (version-dependent literal semantics), method type-checking, `@interfaceObject` | Versioned literal semantics, abstract match branches, and virtual mappings are tested in isolation. |
+| v0.3 | 2.8 / 2.12 / 2.12 | `$env`, array/logic/math/coercion methods, `??`/`?!`, `isSuccess` | Root execution evaluates `isSuccess`. `$env` reads are pending. |
+| v0.4 (GA since Router 2.15 / composition 2.14.1) | 2.15.0 / 2.14.1 / 2.14.1 | abstract types, virtual connectors, unified JSON-superset grammar (version-dependent literal semantics), method type-checking, `@interfaceObject` | Virtual root execution is tested end to end. Abstract match branches and versioned literal semantics are tested in isolation. |
 | v0.5 (preview, `preview_connect_v0_5`, Router 3.0 / fed 3.0) | | Response shape check (`runtime/responses.rs:133-226`). The docs list no other published features. | missing |
 
 Method availability is not version-gated in Apollo (changelog 2.14/2.15; `responses.rs:545-551`). Hive selects the mapping grammar per graph for v0.1 through v0.4.
@@ -248,10 +248,10 @@ Method availability is not version-gated in Apollo (changelog 2.14/2.15; `respon
 | JSONSelection parser | `json_selection/parser.rs` (69 tests, many rstest cases per version), `lit_expr.rs` (15) | Versioned grammar and load errors in `mapping/tests.rs` and `connectors_supergraph.rs` |
 | JSONSelection apply | `apply_to.rs` (154), methods `methods/public/*.rs` (about 579), `selection_set.rs` (6), 66 json_selection snapshots | Mapping tests for values, all public methods, caller variables, and diagnostics |
 | Templates / URL / headers | `string_template.rs` (23), `models/http_json_transport.rs` (21), `runtime/http_json_transport.rs` (7), `header.rs` (15), `runtime/form_encoding.rs` (1) | Template compile and render tests, including encoded URL values and scalar-only interpolation |
-| Response handling | `runtime/responses.rs` (18), `handle_responses.rs` (big snapshot) | none in isolation |
+| Response handling | `runtime/responses.rs` (18), `handle_responses.rs` (big snapshot) | Content type and decoded values tested in `connector/response.rs`. |
 | Composition validation | 67 test schemas, 152 snapshots (`validation/test_data`, `validation/snapshots`) | Hive does not compose; load validates declaration and mapping syntax. |
 | Expansion | 66 expansion snapshots (`expand/tests`) | Expanded SDL and query plan snapshots in `query_planner/tests/connectors_supergraph.rs`. |
-| Router runtime | `apollo-router/src/plugins/connectors/tests/*` (141 test attributes), integration tests (traffic shaping, size limits, coprocessor, telemetry, connectors), 5 enterprise samples | `e2e/src/connectors.rs` checks startup and that connector fetches fail without sending GraphQL. |
+| Router runtime | `apollo-router/src/plugins/connectors/tests/*` (141 test attributes), integration tests (traffic shaping, size limits, coprocessor, telemetry, connectors), 5 enterprise samples | `e2e/src/connectors.rs` covers root calls, aliases, request and response formats, errors, header isolation, and explicit rejection of entity fetches. |
 
 ### 5.2 Scenario mapping (Apollo runtime tests to Hive)
 
@@ -262,40 +262,40 @@ Method availability is not version-gated in Apollo (changelog 2.14/2.15; `respon
 | `tests/mod.rs:261` `test_root_field_plus_entity` | root list plus parallel entity requests | none |
 | `tests/mod.rs:341` `test_root_field_plus_entity_plus_requires` | `$this` requirements, `@requires` | none |
 | `tests/mod.rs:385` `test_entity_references` | entity references from other connectors | none |
-| `tests/mod.rs:436` `basic_errors` | non-2xx errors with paths and codes | none |
-| `tests/mod.rs:548` `basic_connection_errors` | transport errors | none |
+| `tests/mod.rs:436` `basic_errors` | non-2xx errors with paths and codes | `connectors_response_formats_and_per_alias_errors` |
+| `tests/mod.rs:548` `basic_connection_errors` | transport errors | `connectors_redact_transport_failures`, `connectors_map_timeouts_to_the_root_alias` |
 | `tests/mod.rs:588` `test_headers` | from/value/config/context headers, multi-value | none at runtime |
 | `tests/mod.rs:674,768,850,937` | YAML header rules versus SDL headers | none |
 | `tests/mod.rs:1001` `test_args_and_this_in_header` | `$args`/`$this` in headers | none at runtime |
 | `tests/mod.rs:1055,1126` | tracing span, operation counter | none |
-| `tests/mod.rs:1162,1213` `test_mutation`, `test_mutation_empty_body` | JSONSelection body, empty body | none at runtime |
-| `tests/mod.rs:1260` `test_selection_set` | aliases, fragments, `@skip`, `__typename` | none |
+| `tests/mod.rs:1162,1213` `test_mutation`, `test_mutation_empty_body` | JSONSelection body, empty body | `connectors_mutations_execute_in_document_order` covers JSON and form bodies |
+| `tests/mod.rs:1260` `test_selection_set` | aliases, fragments, `@skip`, `__typename` | `connectors_root_aliases_projection_and_header_isolation` |
 | `tests/mod.rs:1346` `test_nullability` | null handling, missing fields | none |
-| `tests/mod.rs:1383,1427` | default argument values and overrides | none |
-| `tests/mod.rs:1471` `test_form_encoding` | form body | none |
-| `tests/mod.rs:1562` `test_no_source` | absolute URL | none |
+| `tests/mod.rs:1383,1427` | default argument values and overrides | `connectors_root_aliases_projection_and_header_isolation` |
+| `tests/mod.rs:1471` `test_form_encoding` | form body | `connectors_mutations_execute_in_document_order` |
+| `tests/mod.rs:1562` `test_no_source` | absolute URL | `connectors_response_formats_and_per_alias_errors` |
 | `tests/mod.rs:1595,1648` | error redaction | none |
 | `tests/mod.rs:1691` `test_interface_object` | `@interfaceObject` | none |
 | `tests/mod.rs:1807` `test_sources_in_context` | context entry | none |
 | `tests/mod.rs:1882,2001,2045` | variables, nested input args, undefined args | none at runtime |
 | `tests/quickstart.rs` (4 queries) | list root with `author: { id: userId }`, entity, `$this` list | none at runtime |
 | `tests/connect_on_type.rs` (12 tests) | batch, maxSize, dedupe, key matching, compound keys, interface object | none at runtime |
-| `tests/content_type.rs` (13 tests) | blank, text, charset, other, JSON-like | none |
-| `tests/error_handling.rs` (9 tests) | source-only, connect-only, both, partial, redaction | none at runtime |
-| `tests/url_properties.rs` | `path`/`queryParams` JSONSelection | none at runtime |
+| `tests/content_type.rs` (13 tests) | blank, text, charset, other, JSON-like | `connectors_response_formats_and_per_alias_errors` |
+| `tests/error_handling.rs` (9 tests) | source-only, connect-only, both, partial, redaction | `connectors_response_formats_and_per_alias_errors` tests default, source, and combined errors |
+| `tests/url_properties.rs` | `path`/`queryParams` JSONSelection | `connectors_root_aliases_projection_and_header_isolation` |
 | `tests/variables.rs` | `$env`, `$config` YAML types | none |
 | `tests/progressive_override.rs` | override to connectors | none |
 | `tests/public_plugin.rs` | plugin wraps connector request service | none |
 | `tests/query_plan.rs` | plan snapshots, `[BATCH]` label | none |
 | `apollo-router/tests/integration/traffic_shaping.rs:88,315` | connector timeout and rate limit | none |
-| `apollo-router/tests/integration/response_size_limits.rs:154,225` | size limits | none |
+| `apollo-router/tests/integration/response_size_limits.rs:154,225` | size limits | `connectors_abort_oversized_bodies_without_discarding_other_aliases` |
 | `apollo-router/tests/integration/coprocessor.rs:1712,1828` | connector coprocessor stage | none |
 | `apollo-router/tests/integration/telemetry/metrics.rs:989-1104`, `apollo_otel_metrics.rs:793,881` | declared errors, histograms | none |
 | `apollo-router/tests/samples/enterprise/connectors*` (5) | defer, debugging, demand control, PQs | none |
 | (no Apollo equivalent) | v0.4 interface and union doc examples | mapping tested in `connectors_supergraph.rs` |
-| (no Apollo equivalent) | `isSuccess` with a 404 literal | none at runtime |
+| (no Apollo equivalent) | `isSuccess` accepting HTTP 404 | `connectors_response_formats_and_per_alias_errors` |
 
-P1 replaced these groundwork tests with composed declaration-decoding tests and a router startup test. Runtime scenario tests will return with the new executor.
+P1 replaced the groundwork tests with composed declaration-decoding tests and a router startup test. P4 adds composed runtime coverage for root fields.
 
 ### 5.3 Planner benchmark
 
