@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use graphql_tools::parser::schema::{Definition, Directive, Document, TypeDefinition, Value};
 use serde::{de::DeserializeOwned, Deserialize};
 
-use super::federation_spec::join_directive::{graphql_value_to_json, JoinDirectiveDirective};
+use super::federation_spec::join_directive::{
+    graphql_value_to_json, EnumLiterals, JoinDirectiveDirective,
+};
 
 const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
 
@@ -539,7 +541,8 @@ fn decode_args<T: DeserializeOwned>(directive: &Directive<'_, String>) -> Result
     if !matches!(args, Value::Object(_)) {
         return Err("args must be an object".into());
     }
-    serde_json::from_value(graphql_value_to_json(args, false)?).map_err(|error| error.to_string())
+    serde_json::from_value(graphql_value_to_json(args, EnumLiterals::Reject)?)
+        .map_err(|error| error.to_string())
 }
 
 fn is_name(value: &str) -> bool {
