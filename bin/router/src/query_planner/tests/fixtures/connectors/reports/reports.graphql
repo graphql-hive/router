@@ -1,0 +1,43 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.12")
+  @link(url: "https://specs.apollo.dev/connect/v0.3", import: ["@connect", "@source"])
+  @source(
+    name: "reports"
+    http: {
+      baseURL: "https://reports.example.com"
+      headers: [
+        {name: "x-region", value: "{$config.region}"}
+        {name: "x-tenant", value: "{$context.tenant}"}
+      ]
+    }
+    errors: {message: "$.problem.title", extensions: "region: $config.region"}
+  )
+
+type Query {
+  reportTitle: String
+    @connect(source: "reports", http: {GET: "/title"}, selection: "$.title")
+  reportText(id: ID!): String
+    @connect(
+      source: "reports"
+      http: {
+        GET: "/reports/{$args.id}/text"
+        headers: [
+          {name: "Accept", value: "text/plain"}
+          {name: "x-tenant", from: "x-customer"}
+          {name: "x-correlation", value: "{$request.headers.'x-correlation-id'->first}"}
+          {name: "x-api-key", value: "{$env.REPORTS_KEY}"}
+        ]
+      }
+      selection: "$"
+      errors: {message: "$.problem.detail", extensions: "statusCode: $status"}
+    )
+  reportServiceHealth: Boolean
+    @connect(
+      http: {
+        GET: "https://reports-status.example.com/health"
+        headers: {name: "Accept", value: "application/health+json"}
+      }
+      selection: "$.healthy"
+      errors: {message: "$.reason"}
+    )
+}
