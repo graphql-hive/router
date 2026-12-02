@@ -185,14 +185,17 @@ pub fn expand(
         let mut positions = HashMap::new();
         for (index, connector) in graph.connectors.iter().enumerate() {
             let Connector { position, .. } = connector;
-            let fail = |reason| ConnectorLoadError {
-                coordinate: format!(
-                    "{}.{} ({})",
-                    position.type_name,
-                    position.field_name.as_deref().unwrap_or("@connect"),
-                    graph.subgraph
-                ),
-                reason,
+            let fail = |reason| {
+                let ty = &position.type_name;
+                let name = &graph.connect_directive;
+                let subgraph = &graph.subgraph;
+                ConnectorLoadError {
+                    coordinate: match &position.field_name {
+                        Some(field) => format!("{ty}.{field} @{name} ({subgraph})"),
+                        None => format!("{ty} @{name} ({subgraph})"),
+                    },
+                    reason,
+                }
             };
             let occurrence = positions
                 .entry((&position.type_name, &position.field_name))
