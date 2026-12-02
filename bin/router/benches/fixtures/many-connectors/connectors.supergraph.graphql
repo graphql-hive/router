@@ -1,0 +1,108 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/connect/v0.4", for: EXECUTION)
+  @join__directive(graphs: [METRICS], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"]})
+{
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+scalar join__DirectiveArguments
+
+scalar join__FieldSet
+
+scalar join__FieldValue
+
+enum join__Graph {
+  METRICS @join__graph(name: "metrics", url: "http://metrics.example.com/graphql")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+type Query
+  @join__type(graph: METRICS)
+{
+  measurement0: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/0"}, selection: "$.value"})
+  measurement1: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/1"}, selection: "$.value"})
+  measurement2: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/2"}, selection: "$.value"})
+  measurement3: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/3"}, selection: "$.value"})
+  measurement4: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/4"}, selection: "$.value"})
+  measurement5: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/5"}, selection: "$.value"})
+  measurement6: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/6"}, selection: "$.value"})
+  measurement7: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/7"}, selection: "$.value"})
+  measurement8: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/8"}, selection: "$.value"})
+  measurement9: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/9"}, selection: "$.value"})
+  measurement10: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/10"}, selection: "$.value"})
+  measurement11: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/11"}, selection: "$.value"})
+  measurement12: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/12"}, selection: "$.value"})
+  measurement13: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/13"}, selection: "$.value"})
+  measurement14: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/14"}, selection: "$.value"})
+  measurement15: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/15"}, selection: "$.value"})
+  measurement16: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/16"}, selection: "$.value"})
+  measurement17: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/17"}, selection: "$.value"})
+  measurement18: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/18"}, selection: "$.value"})
+  measurement19: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/19"}, selection: "$.value"})
+  measurement20: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/20"}, selection: "$.value"})
+  measurement21: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/21"}, selection: "$.value"})
+  measurement22: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/22"}, selection: "$.value"})
+  measurement23: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/23"}, selection: "$.value"})
+  measurement24: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/24"}, selection: "$.value"})
+  measurement25: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/25"}, selection: "$.value"})
+  measurement26: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/26"}, selection: "$.value"})
+  measurement27: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/27"}, selection: "$.value"})
+  measurement28: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/28"}, selection: "$.value"})
+  measurement29: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/29"}, selection: "$.value"})
+  measurement30: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/30"}, selection: "$.value"})
+  measurement31: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/31"}, selection: "$.value"})
+  measurement32: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/32"}, selection: "$.value"})
+  measurement33: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/33"}, selection: "$.value"})
+  measurement34: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/34"}, selection: "$.value"})
+  measurement35: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/35"}, selection: "$.value"})
+  measurement36: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/36"}, selection: "$.value"})
+  measurement37: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/37"}, selection: "$.value"})
+  measurement38: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/38"}, selection: "$.value"})
+  measurement39: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/39"}, selection: "$.value"})
+  measurement40: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/40"}, selection: "$.value"})
+  measurement41: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/41"}, selection: "$.value"})
+  measurement42: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/42"}, selection: "$.value"})
+  measurement43: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/43"}, selection: "$.value"})
+  measurement44: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/44"}, selection: "$.value"})
+  measurement45: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/45"}, selection: "$.value"})
+  measurement46: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/46"}, selection: "$.value"})
+  measurement47: Int @join__directive(graphs: [METRICS], name: "connect", args: {http: {GET: "https://metrics.example.com/47"}, selection: "$.value"})
+}
