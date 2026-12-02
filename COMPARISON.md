@@ -53,7 +53,7 @@ Status legend for the Hive column:
 | `@connect` on `@interfaceObject` | `tests/connect_on_type.rs:339` (`connect_on_interface_object`) | parsed at load | `connectors_supergraph.rs` | Tested with the composed `library` fixture. |
 | Multiple `@connect` on one type or field (repeatable, multiple keys) | yes | parsed at load | `connectors_supergraph.rs` | Repeatable type connectors are preserved rather than overwritten. |
 | Virtual connectors (`http` omitted, v0.4) | mapping-only execution | parsed at load | `connectors_supergraph.rs` | Execution pending. |
-| Fail fast at load on invalid or unsupported connectors | composition validation plus router-side parse | partial | `query_planner/connectors.rs` | Malformed arguments and expression syntax fail load with the coordinate and subgraph name. Semantic validation against schema and request/response context is not part of this parser. |
+| Fail fast at load on invalid or unsupported connectors | composition validation plus router-side parse | partial | `query_planner/connectors.rs`, `query_planner/connectors/expand.rs` | Load and expansion errors report the coordinate, local directive name, and subgraph. Full semantic validation against the schema and request/response context is not implemented. |
 | Connector subgraph URL `none` | supported | tested at load | `e2e/src/connectors.rs` | Router starts with a composed supergraph using `none`; it does not register the connector graphs as GraphQL endpoints. |
 
 ### 3.2 Requests: URL
