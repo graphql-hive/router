@@ -392,6 +392,10 @@ impl EntityFetch {
         let PlanNode::Fetch(fetch_node) = flatten_node.node.as_ref() else {
             return Ok(None);
         };
+        // an aliased graphql batch has no connector transport
+        if fetch_node.connector.is_some() {
+            return Ok(None);
+        }
 
         let Some(entities_field) = fetch_node
             .operation
@@ -2847,6 +2851,37 @@ mod tests {
         SupergraphState::new(&schema)
     }
 
+    #[test]
+    fn connector_entity_fetch_is_not_a_graphql_batch_candidate() {
+        use crate::query_planner::{
+            connector_plan::ConnectorFetchKey, planner::plan_nodes::ConnectorFetch,
+        };
+        let mut node = flatten_entity_fetch_node(
+            1,
+            "products",
+            "products",
+            "{ ... on Product { __typename id } }",
+            "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Product { name } } }",
+        );
+        assert!(EntityFetch::from_node(0, &node).unwrap().is_some());
+        let PlanNode::Flatten(flatten) = &mut node else {
+            unreachable!()
+        };
+        let PlanNode::Fetch(fetch) = flatten.node.as_mut() else {
+            unreachable!()
+        };
+        fetch.connector = Some(Box::new(ConnectorFetch {
+            connector_label: "GET /products/{$this.id}".into(),
+            connector_lookup_key: ConnectorFetchKey {
+                subgraph: "products".into(),
+                parent_type: "Product".into(),
+                field: "__entity".into(),
+            },
+            connector_transport: None,
+        }));
+        assert!(EntityFetch::from_node(0, &node).unwrap().is_none());
+    }
+
     fn flatten_entity_fetch_node(
         id: u32,
         service_name: &str,
@@ -2900,9 +2935,7 @@ mod tests {
             depends_on: FetchIdList::new(),
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,
-            connector_label: None,
-            connector_lookup_key: None,
-            connector_transport: None,
+            connector: None,
         };
 
         let path = FlattenNodePath::from(&MergePath::new(vec![
@@ -2988,9 +3021,7 @@ mod tests {
             depends_on: FetchIdList::new(),
             reuse_waits: FetchIdList::new(),
             entity_reuse: None,
-            connector_label: None,
-            connector_lookup_key: None,
-            connector_transport: None,
+            connector: None,
         }
     }
 

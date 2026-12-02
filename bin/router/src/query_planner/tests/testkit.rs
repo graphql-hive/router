@@ -84,7 +84,12 @@ pub fn build_query_plan_with_connector_book(
     query: query_ast::Document<'static, String>,
     override_context: PlannerOverrideContext,
 ) -> Result<QueryPlan, Box<dyn Error>> {
-    build_query_plan(fixture_path, query, override_context, QueryPlannerOptions::default())
+    build_query_plan(
+        fixture_path,
+        query,
+        override_context,
+        QueryPlannerOptions::default(),
+    )
 }
 
 /// The plan of an operation with `@defer` as it's shown when exposed, with `Defer` nodes.

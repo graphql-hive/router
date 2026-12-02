@@ -395,7 +395,7 @@ impl SupergraphState {
             return Vec::new();
         };
         let mut dirs = Self::extract_directives::<JoinDirectiveDirective>(&schema_def.directives);
-        dirs.sort();
+        dirs.sort_by(FederationDirective::sort_order);
         dirs
     }
 

@@ -583,7 +583,7 @@ async fn next_chunk(body: &mut hyper::body::Incoming) -> Result<Option<Bytes>, h
 }
 
 /// Awaits `fut`, giving up at `deadline` if there is one.
-async fn until<F: std::future::Future>(
+pub(crate) async fn until<F: std::future::Future>(
     deadline: Option<tokio::time::Instant>,
     fut: F,
 ) -> Result<F::Output, tokio::time::error::Elapsed> {
@@ -2024,6 +2024,9 @@ mod tests {
                     connection_fingerprint: None,
                     query_hash: None,
                     is_query: false,
+                    connector_transport: None,
+                    connector_lookup_key: None,
+                    client_request_headers: None,
                 };
                 build_request_body(&execution_request).expect("request body should serialize")
             })

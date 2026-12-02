@@ -19,7 +19,7 @@ use sonic_rs::{json, JsonContainerTrait, JsonValueTrait, Value as SonicValue};
 use super::json_selection;
 
 use crate::executor::executors::error::SubgraphExecutorError;
-use crate::executor::executors::http::HttpClient;
+use crate::executor::executors::http::{until, HttpClientProvider};
 use crate::executor::response::subgraph_response::SubgraphResponse;
 
 enum ConnectorHttpOutcome {
@@ -35,7 +35,7 @@ pub async fn execute_connector_transport(
     variables: Option<&HashMap<&str, &sonic_rs::Value>>,
     headers: HeaderMap,
     client_headers: Option<&HeaderMap>,
-    http_client: &HttpClient,
+    http_client: &HttpClientProvider,
     timeout: Option<Duration>,
 ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
     let _ = subgraph_name;
@@ -186,7 +186,7 @@ async fn connector_execute_http_once(
     this_json: Option<&SonicValue>,
     mut req_headers: HeaderMap,
     client_headers: Option<&HeaderMap>,
-    http_client: &HttpClient,
+    http_client: &HttpClientProvider,
     timeout: Option<Duration>,
     batch: Option<&SonicValue>,
 ) -> Result<ConnectorHttpOutcome, SubgraphExecutorError> {
@@ -1199,7 +1199,7 @@ fn parse_upstream_body(bytes: &[u8], content_type: Option<&str>) -> Result<Sonic
 }
 
 async fn perform_http(
-    http_client: &HttpClient,
+    http_client: &HttpClientProvider,
     method: http::Method,
     url: &str,
     headers: HeaderMap,
@@ -1218,30 +1218,21 @@ async fn perform_http(
 
     *req.headers_mut() = headers;
 
-    let fut = async {
-        let res = http_client.request(req).await?;
-        let (parts, incoming) = res.into_parts();
-        let content_type = parts
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let body = read_body(incoming).await?;
-        Ok::<_, SubgraphExecutorError>(HttpBodyResult {
-            status: parts.status,
-            body,
-            content_type,
-            headers: parts.headers,
-        })
-    };
-
-    if let Some(t) = timeout {
-        tokio::time::timeout(t, fut)
-            .await
-            .map_err(SubgraphExecutorError::from)?
-    } else {
-        fut.await
-    }
+    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let res = http_client.request(req, timeout).await??;
+    let (parts, incoming) = res.into_parts();
+    let content_type = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let body = until(deadline, read_body(incoming)).await??;
+    Ok(HttpBodyResult {
+        status: parts.status,
+        body,
+        content_type,
+        headers: parts.headers,
+    })
 }
 
 async fn read_body(incoming: Incoming) -> Result<Vec<u8>, SubgraphExecutorError> {
