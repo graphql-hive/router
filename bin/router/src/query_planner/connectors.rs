@@ -293,15 +293,13 @@ impl ConnectLink {
                 let (name, alias) = match import {
                     Value::String(name) => (name, name),
                     Value::Object(import) => {
-                        match (argument(import, "name"), argument(import, "as")) {
-                            (Some(Value::String(name)), Some(Value::String(alias))) => {
-                                (name, alias)
-                            }
-                            _ => {
-                                return Err(
-                                    "link import must have string 'name' and 'as' fields".into()
-                                )
-                            }
+                        let Some(Value::String(name)) = argument(import, "name") else {
+                            return Err("link import 'name' must be a string".into());
+                        };
+                        match argument(import, "as") {
+                            Some(Value::String(alias)) => (name, alias),
+                            None | Some(Value::Null) => (name, name),
+                            _ => return Err("link import 'as' must be a string".into()),
                         }
                     }
                     _ => return Err("link import must be a string or an object".into()),
@@ -321,7 +319,7 @@ impl ConnectLink {
             }
         }
         let source = source.unwrap_or_else(|| format!("{namespace}__source"));
-        let connect = connect.unwrap_or_else(|| format!("{namespace}__connect"));
+        let connect = connect.unwrap_or_else(|| namespace.to_owned());
         if source == connect {
             return Err("source and connect must have distinct directive names".into());
         }
