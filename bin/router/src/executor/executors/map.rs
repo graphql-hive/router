@@ -34,7 +34,7 @@ use crate::executor::{
     },
     executors::{
         common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
-        connector::{ConnectorExecutor, HeaderVariables},
+        connector::{connector_input_objects, ConnectorExecutor, HeaderVariables},
         error::SubgraphExecutorError,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
@@ -188,7 +188,7 @@ struct SubgraphExecutorConfig {
 }
 
 pub struct SubgraphExecutorMap {
-    connectors: HashMap<String, SubgraphExecutorBoxedArc>,
+    connectors: HashMap<String, ConnectorExecutor>,
     http_executors_by_subgraph: ExecutorsBySubgraphMap,
     subscription_executors_by_subgraph: ExecutorsBySubgraphMap,
     /// Targets of the WebSocket subscription executors, so queries in `reuse_existing` mode
@@ -298,16 +298,21 @@ impl SubgraphExecutorMap {
         let mut global_url_override =
             GlobalSubgraphUrlOverride::new(config.override_subgraph_urls.get_all_url())?;
 
-        let connector_client = connectors
+        let connector_runtime = connectors
             .filter(|(definitions, _, _)| !definitions.synthetic.is_empty())
-            .map(|_| {
+            .map(|(_, _, document)| {
                 HttpClientProvider::new(
                     &config.traffic_shaping,
                     None,
                     config.traffic_shaping.all.pool_idle_timeout,
                     false,
                 )
-                .map(Arc::new)
+                .map(|client| {
+                    (
+                        Arc::new(client),
+                        Arc::new(connector_input_objects(document)),
+                    )
+                })
             })
             .transpose()?;
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
@@ -320,6 +325,9 @@ impl SubgraphExecutorMap {
                         .source
                         .as_ref()
                         .and_then(|name| graph.sources.get(name));
+                    let (client, input_objects) = connector_runtime
+                        .as_ref()
+                        .expect("synthetic subgraphs have a connector runtime");
                     let arguments = document
                         .definitions
                         .iter()
@@ -347,22 +355,24 @@ impl SubgraphExecutorMap {
                         subgraph_name.clone(),
                         ConnectorExecutor {
                             name: subgraph_name.clone(),
-                            definitions: definitions.clone(),
+                            connector: connector.clone(),
+                            source: source.cloned(),
+                            service: synthetic.origin_name.clone(),
+                            coordinate: synthetic.coordinate.clone(),
                             schema: schema.clone(),
                             arguments,
-                            document: document.clone(),
-                            header_variables: HeaderVariables::new(connector, source),
-                            client: connector_client
-                                .as_ref()
-                                .expect("synthetic subgraphs have a connector client")
-                                .clone(),
+                            input_objects: input_objects.clone(),
+                            header_variables: HeaderVariables::new(
+                                connector,
+                                source.map(Arc::as_ref),
+                            ),
+                            client: client.clone(),
                             max_connections: subgraph_executor_map.max_connections_per_host,
                             slots: subgraph_executor_map.semaphores_by_origin.clone(),
                             telemetry: subgraph_executor_map.telemetry_context.clone(),
                             circuit_breaker,
                             endpoint: Uri::default(),
-                        }
-                        .to_boxed_arc(),
+                        },
                     );
                     continue;
                 }
@@ -453,15 +463,9 @@ impl SubgraphExecutorMap {
         }
 
         if let Some(executor) = self.connectors.get(subgraph_name) {
-            execution_request.headers.clear();
-            for (name, value) in client_request.headers.iter() {
-                if let (Ok(name), Ok(value)) = (
-                    http::HeaderName::try_from(name.as_str()),
-                    http::HeaderValue::from_bytes(value.as_bytes()),
-                ) {
-                    execution_request.headers.append(name, value);
-                }
-            }
+            executor
+                .header_variables
+                .copy_request_headers(&client_request.headers, &mut execution_request.headers);
             let timeout = resolve_timeout(&self.global_timeout, client_request, None)?;
             summary::record(|s| s.record_subgraph(subgraph_name));
             let started = Instant::now();

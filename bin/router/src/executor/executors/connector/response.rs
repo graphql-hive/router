@@ -3,10 +3,10 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     executor::response::graphql_error::{GraphQLError, GraphQLErrorPath},
-    query_planner::connectors::{mapping::Variables, Connector, Source},
+    query_planner::connectors::mapping::Variables,
 };
 
-use super::{evaluate, ConnectorFailure};
+use super::{evaluate, ConnectorExecutor, ConnectorFailure};
 
 pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, ConnectorFailure> {
     if body.is_empty() {
@@ -38,19 +38,12 @@ pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, Connecto
 }
 
 pub(super) fn failure(
-    connector: &Connector,
-    source: Option<&Source>,
-    service: &str,
-    occurrence: usize,
+    executor: &ConnectorExecutor,
     key: &str,
     failure: ConnectorFailure,
     response: Option<(u16, &Value, &Variables)>,
 ) -> GraphQLError {
     let (message, code) = match failure {
-        ConnectorFailure::Unsupported => (
-            "Connector entity execution is not implemented",
-            "CONNECTOR_EXECUTION_ERROR",
-        ),
         ConnectorFailure::Request => ("Failed to build connector request", "CONNECTOR_FETCH"),
         ConnectorFailure::Response => (
             "The server returned data in an unexpected format.",
@@ -61,17 +54,16 @@ pub(super) fn failure(
         ConnectorFailure::CircuitOpen => ("Circuit breaker open", "REQUEST_CIRCUIT_BREAKER_OPEN"),
         ConnectorFailure::Status => ("Request failed", "CONNECTOR_FETCH"),
     };
-    let source_errors = source.and_then(|source| source.errors.as_ref());
-    let connect_errors = connector.errors.as_ref();
-    let coordinate = match connector.position.field_name.as_deref() {
-        Some(field) => format!(
-            "{service}:{}.{field}[{occurrence}]",
-            connector.position.type_name
-        ),
-        None => format!("{service}:{}[{occurrence}]", connector.position.type_name),
-    };
+    let source_errors = executor
+        .source
+        .as_ref()
+        .and_then(|source| source.errors.as_ref());
+    let connect_errors = executor.connector.errors.as_ref();
     let mut error = GraphQLError::from_message_and_code(message, code);
-    let mut info = Map::from_iter([("connector".into(), json!({"coordinate": coordinate}))]);
+    let mut info = Map::from_iter([(
+        "connector".into(),
+        json!({"coordinate": executor.coordinate}),
+    )]);
     if let Some((status, data, vars)) = response {
         info.insert("http".into(), json!({"status": status}));
         if matches!(failure, ConnectorFailure::Status) {
@@ -102,7 +94,7 @@ pub(super) fn failure(
     }
     info.shift_remove("service");
     info.shift_remove("affectedPath");
-    error.extensions.service_name = Some(service.to_owned());
+    error.extensions.service_name = Some(executor.service.clone());
     error.extensions.extensions = info
         .into_iter()
         .map(|(name, value)| (name, sonic_rs::to_value(&value).expect("JSON value")))

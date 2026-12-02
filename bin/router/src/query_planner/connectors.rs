@@ -1,8 +1,9 @@
 //! Connector declarations preserved by composition in `@join__directive`.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use graphql_tools::parser::schema::{Definition, Directive, TypeDefinition, Value};
+use http::HeaderName;
 use serde::{de::DeserializeOwned, Deserialize};
 
 use super::{
@@ -40,8 +41,8 @@ pub struct ConnectorGraph {
     pub version: ConnectVersion,
     connect_directive: String,
     source_directive: String,
-    pub sources: HashMap<String, Source>,
-    pub connectors: Vec<Connector>,
+    pub sources: HashMap<String, Arc<Source>>,
+    pub connectors: Vec<Arc<Connector>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -109,14 +110,14 @@ pub enum ConnectorHttpMethod {
     Delete,
 }
 
-impl ConnectorHttpMethod {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Get => "GET",
-            Self::Post => "POST",
-            Self::Put => "PUT",
-            Self::Patch => "PATCH",
-            Self::Delete => "DELETE",
+impl From<ConnectorHttpMethod> for http::Method {
+    fn from(method: ConnectorHttpMethod) -> Self {
+        match method {
+            ConnectorHttpMethod::Get => Self::GET,
+            ConnectorHttpMethod::Post => Self::POST,
+            ConnectorHttpMethod::Put => Self::PUT,
+            ConnectorHttpMethod::Patch => Self::PATCH,
+            ConnectorHttpMethod::Delete => Self::DELETE,
         }
     }
 }
@@ -192,13 +193,13 @@ impl<S, T> TryFrom<ConnectHttpArguments<S, T>> for ConnectHttp<S, T> {
     bound(deserialize = "T: DeserializeOwned")
 )]
 pub struct Header<T = StringTemplate> {
-    pub name: String,
+    pub name: HeaderName,
     pub value: HeaderValue<T>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum HeaderValue<T = StringTemplate> {
-    From(String),
+    From(HeaderName),
     Value(T),
 }
 
@@ -214,8 +215,7 @@ impl<T> TryFrom<HeaderArguments<T>> for Header<T> {
     type Error = &'static str;
 
     fn try_from(args: HeaderArguments<T>) -> Result<Self, Self::Error> {
-        let name =
-            http::HeaderName::try_from(args.name.as_str()).map_err(|_| "invalid header name")?;
+        let name = HeaderName::try_from(args.name).map_err(|_| "invalid header name")?;
         if matches!(
             name.as_str(),
             "connection"
@@ -237,17 +237,14 @@ impl<T> TryFrom<HeaderArguments<T>> for Header<T> {
                 if matches!(name.as_str(), "content-type" | "accept" | "host") {
                     return Err("header does not support from");
                 }
-                http::HeaderName::try_from(from.as_str())
-                    .map_err(|_| "invalid from header name")?;
-                HeaderValue::From(from)
+                HeaderValue::From(
+                    HeaderName::try_from(from).map_err(|_| "invalid from header name")?,
+                )
             }
             (None, Some(value)) => HeaderValue::Value(value),
             _ => return Err("header requires exactly one of from or value"),
         };
-        Ok(Self {
-            name: args.name,
-            value,
-        })
+        Ok(Self { name, value })
     }
 }
 
@@ -342,7 +339,7 @@ impl Source<String, String> {
 
 impl ConnectHttp<String, String> {
     fn compile(self, version: ConnectVersion, has_source: bool) -> Result<ConnectHttp, String> {
-        let argument = format!("http.{}", self.method.as_str());
+        let argument = format!("http.{}", http::Method::from(self.method));
         let url = parse_template(version, &argument, &self.url)?;
         url.validate_url(if has_source {
             UrlKind::SourcedConnect
@@ -623,7 +620,11 @@ impl ConnectorDefinitions {
                             decode_args(directive).map_err(fail)?;
                         let source = source.compile(link.version).map_err(fail)?;
                         let name = source.name.clone();
-                        if entry.sources.insert(name.clone(), source).is_some() {
+                        if entry
+                            .sources
+                            .insert(name.clone(), Arc::new(source))
+                            .is_some()
+                        {
                             return Err(fail(format!("duplicate source {name}")));
                         }
                     } else if name == &link.connect {
@@ -650,7 +651,7 @@ impl ConnectorDefinitions {
                             return Err(fail("batch.maxSize must be positive".into()));
                         }
                         let has_source = args.source.is_some();
-                        entry.connectors.push(Connector {
+                        entry.connectors.push(Arc::new(Connector {
                             position: ConnectorPosition {
                                 type_name: type_name.to_owned(),
                                 field_name: field_name.map(str::to_owned),
@@ -673,7 +674,7 @@ impl ConnectorDefinitions {
                                 args.is_success,
                             )
                             .map_err(fail)?,
-                        });
+                        }));
                     }
                 }
             }

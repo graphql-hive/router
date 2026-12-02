@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use bytes::Bytes;
-use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
+use http::{header, HeaderMap, HeaderValue, Method, Request, Uri};
 use http_body_util::Full;
 use percent_encoding::utf8_percent_encode;
 use serde_json::{json, Value};
@@ -33,17 +33,14 @@ pub(super) fn build(
         .rev()
         .chain(source.into_iter().flat_map(|s| s.headers.iter().rev()))
     {
-        let name =
-            HeaderName::try_from(part.name.as_str()).map_err(|_| ConnectorFailure::Request)?;
-        if !seen.insert(name.clone()) {
+        let name = &part.name;
+        if !seen.insert(name) {
             continue;
         }
         match &part.value {
             ConnectorHeader::From(from) => {
-                let from =
-                    HeaderName::try_from(from.as_str()).map_err(|_| ConnectorFailure::Request)?;
                 for value in incoming.get_all(from) {
-                    headers.append(&name, value.clone());
+                    headers.append(name, value.clone());
                 }
             }
             ConnectorHeader::Value(value) => {
@@ -67,8 +64,7 @@ pub(super) fn build(
     } else {
         Vec::new()
     };
-    let method =
-        Method::from_bytes(connect.method.as_str().as_bytes()).expect("known connector method");
+    let method = Method::from(connect.method);
     if matches!(method, Method::POST | Method::PUT | Method::PATCH) || !body.is_empty() {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
     }
@@ -236,6 +232,7 @@ fn form(value: &Value) -> Result<String, ConnectorFailure> {
 mod tests {
     use super::*;
     use crate::query_planner::connectors::{ConnectVersion, ConnectorHttpMethod};
+    use http::HeaderName;
 
     #[test]
     fn url_values_cannot_change_path_or_query_boundaries() {
@@ -273,7 +270,7 @@ mod tests {
             path: None,
             query_params: None,
             headers: vec![Header {
-                name: "X-Track".into(),
+                name: HeaderName::from_static("x-track"),
                 value: ConnectorHeader::Value(StringTemplate::parse("{$args}", version).unwrap()),
             }],
         };
@@ -284,8 +281,8 @@ mod tests {
             query_params: None,
             body: None,
             headers: vec![Header {
-                name: "x-track".into(),
-                value: ConnectorHeader::From("x-client-track".into()),
+                name: HeaderName::from_static("x-track"),
+                value: ConnectorHeader::From(HeaderName::from_static("x-client-track")),
             }],
         };
         let mut incoming = HeaderMap::new();
@@ -378,7 +375,7 @@ mod tests {
             query_params: None,
             body: Some(Selection::parse("$args.missing", version).unwrap()),
             headers: vec![Header {
-                name: "x-label".into(),
+                name: HeaderName::from_static("x-label"),
                 value: ConnectorHeader::Value(
                     StringTemplate::parse("{$args.label}", version).unwrap(),
                 ),
