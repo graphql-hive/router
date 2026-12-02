@@ -3,8 +3,7 @@ use http::{header, HeaderMap};
 use serde_json::{json, Map, Value};
 
 use crate::{
-    executor::response::graphql_error::{GraphQLError, GraphQLErrorPath},
-    query_planner::connectors::mapping::Variables,
+    executor::response::graphql_error::GraphQLError, query_planner::connectors::mapping::Variables,
 };
 
 use super::{evaluate, ConnectorExecutor, ConnectorFailure};
@@ -53,7 +52,6 @@ pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, String> 
 
 pub(super) fn failure(
     executor: &ConnectorExecutor,
-    key: &str,
     failure: ConnectorFailure,
     response: Option<(u16, &Value, &Variables)>,
 ) -> GraphQLError {
@@ -113,9 +111,6 @@ pub(super) fn failure(
         .into_iter()
         .map(|(name, value)| (name, sonic_rs::to_value(&value).expect("JSON value")))
         .collect();
-    let mut path = GraphQLErrorPath::with_capacity(1);
-    path.push_field(key);
-    error.path = Some(path);
     error
 }
 

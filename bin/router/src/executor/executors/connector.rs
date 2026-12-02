@@ -1,3 +1,4 @@
+mod entity;
 mod operation;
 mod request;
 mod response;
@@ -26,7 +27,10 @@ use crate::{
     executor::{
         introspection::schema::SchemaMetadata,
         plugin_context::PluginRequestState,
-        response::{graphql_error::GraphQLError, subgraph_response::SubgraphResponse},
+        response::{
+            graphql_error::{GraphQLError, GraphQLErrorPath},
+            subgraph_response::SubgraphResponse,
+        },
     },
     query_planner::connectors::{
         expand::SyntheticSubgraph,
@@ -126,55 +130,42 @@ impl SubgraphExecutor for ConnectorExecutor {
         .as_deref()
         .ok_or_else(|| connector_error("Missing connector root type"))?;
         let fields = operation.fields([selections], &self.schema, root_type);
-        if fields.iter().any(|(_, group)| group[0].name == "_entities") {
-            return Err(connector_error(
-                "Connector entity execution is not implemented",
-            ));
-        }
-        let request_var = header_variable(&request.headers, &self.header_variables.request);
+        let vars = Variables::from([
+            (
+                "request".into(),
+                header_variable(&request.headers, &self.header_variables.request),
+            ),
+            // apollo treats these namespaces as empty when no values are supplied.
+            ("config".into(), json!({})),
+            ("context".into(), json!({})),
+            ("env".into(), json!({})),
+            ("args".into(), json!({})),
+            ("this".into(), json!({})),
+            ("batch".into(), json!([])),
+        ]);
+        let (entities, fields): (Vec<_>, Vec<_>) = fields
+            .into_iter()
+            .partition(|(_, group)| group[0].name == "_entities");
+        let (mut data, mut errors) = if entities.is_empty() {
+            (Map::new(), Vec::new())
+        } else {
+            self.entities(&operation, entities, &request.headers, &vars, timeout)
+                .await?
+        };
         let mut calls = fields.into_iter().map(|(key, group)| {
             let operation = &operation;
             let incoming = &request.headers;
-            let request_var = &request_var;
+            let mut vars = vars.clone();
             async move {
                 let field = group[0];
                 if field.name == "__typename" {
                     return (key, Ok(Value::from(root_type)));
                 }
-                let args = || {
-                    self.arguments
-                        .iter()
-                        .filter_map(|arg| {
-                            let value = field
-                                .arguments
-                                .iter()
-                                .find(|(name, _)| *name == arg.name)
-                                .and_then(|(_, value)| operation.value(value))
-                                .or_else(|| operation.value(arg.default_value.as_ref()?))?;
-                            Some((
-                                arg.name.clone(),
-                                operation::coerce(
-                                    operation,
-                                    &self.input_objects,
-                                    value,
-                                    &arg.value_type,
-                                    0,
-                                ),
-                            ))
-                        })
-                        .collect::<Map<_, _>>()
-                };
-                let vars = Variables::from([
-                    ("args".into(), Value::Object(args())),
-                    ("request".into(), request_var.clone()),
-                    // apollo treats these namespaces as empty when no values are supplied.
-                    ("config".into(), json!({})),
-                    ("context".into(), json!({})),
-                    ("env".into(), json!({})),
-                    ("this".into(), json!({})),
-                    ("batch".into(), json!([])),
-                ]);
-                let result = self.invoke(key, incoming, vars, timeout).await;
+                vars.insert(
+                    "args".into(),
+                    operation.arguments(field, &self.arguments, &self.input_objects),
+                );
+                let result = self.invoke(incoming, vars, timeout).await;
                 let result = result.map(|mapped| {
                     let ty = self
                         .schema
@@ -195,12 +186,13 @@ impl SubgraphExecutor for ConnectorExecutor {
         } else {
             join_all(calls).await
         };
-        let mut data = Map::new();
-        let mut errors = Vec::new();
         for (key, result) in results {
             let value = match result {
                 Ok(value) => value,
-                Err(err) => {
+                Err(mut err) => {
+                    let mut path = GraphQLErrorPath::with_capacity(1);
+                    path.push_field(key);
+                    err.path = Some(path);
                     errors.push(*err);
                     Value::Null
                 }
@@ -305,7 +297,6 @@ impl ConnectorExecutor {
 
     async fn invoke(
         &self,
-        key: &str,
         incoming: &HeaderMap,
         mut vars: Variables,
         timeout: Option<Duration>,
@@ -316,7 +307,7 @@ impl ConnectorExecutor {
             return Ok(evaluate(&connector.selection, &json!({}), &vars).unwrap_or(Value::Null));
         };
         let failure = |kind, context: Option<(u16, &Value, &Variables)>| {
-            Box::new(response::failure(self, key, kind, context))
+            Box::new(response::failure(self, kind, context))
         };
         let request = request::build(
             source.map(|source| &source.http),
