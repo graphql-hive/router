@@ -19,6 +19,16 @@ async fn runtime(upstream: &str, config: &str) -> TestRouter<Started> {
     start_router(&file, config).await
 }
 
+async fn fixture(path: &str, replacements: &[(&str, &str)], config: &str) -> TestRouter<Started> {
+    let mut schema = std::fs::read_to_string(path).unwrap();
+    for (from, to) in replacements {
+        schema = schema.replace(from, to);
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), schema).unwrap();
+    start_router(file.path(), config).await
+}
+
 async fn start_router(path: &std::path::Path, config: &str) -> TestRouter<Started> {
     TestRouter::builder()
         .inline_config(format!(
@@ -289,15 +299,12 @@ async fn connectors_map_sourceless_errors_and_non_boolean_success() {
 #[ntex::test]
 async fn connectors_entity_keys_and_field_calls_by_list_item() {
     let mut server = mockito::Server::new_async().await;
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(
-        file.path(),
-        std::fs::read_to_string(CATALOG_FIXTURE)
-            .unwrap()
-            .replace("https://catalog.example.com", &server.url()),
+    let router = fixture(
+        CATALOG_FIXTURE,
+        &[("https://catalog.example.com", &server.url())],
+        "",
     )
-    .unwrap();
-    let router = start_router(file.path(), "").await;
+    .await;
     let plants = server.mock("GET", "/store/plants?region=eu&order=name&limit=10")
         .with_body(r#"{"items":[{"sku":"rose","label":"Rose"},{"sku":"iris","label":"Iris"},{"sku":"iris","label":"Iris"}]}"#)
         .create_async().await;
@@ -359,15 +366,12 @@ async fn connectors_entity_keys_and_field_calls_by_list_item() {
 #[ntex::test]
 async fn connectors_batch_chunks_unique_keys_and_reports_omissions() {
     let mut server = mockito::Server::new_async().await;
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(
-        file.path(),
-        std::fs::read_to_string(CATALOG_FIXTURE)
-            .unwrap()
-            .replace("https://catalog.example.com", &server.url()),
+    let router = fixture(
+        CATALOG_FIXTURE,
+        &[("https://catalog.example.com", &server.url())],
+        "",
     )
-    .unwrap();
-    let router = start_router(file.path(), "").await;
+    .await;
     let plants = server
         .mock("GET", "/store/plants?region=eu&order=name&limit=10")
         .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
@@ -478,6 +482,156 @@ async fn connectors_batch_matches_nested_composite_keys_without_max_size() {
 }
 
 #[ntex::test]
+async fn connectors_resolve_v04_abstract_entities_through_batch_fetch_aliases() {
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../bin/router/src/query_planner/tests/fixtures/connectors/nodes/supergraph.graphql"
+    );
+    let mut server = mockito::Server::new_async().await;
+    let url = server.url();
+    let router = fixture(
+        FIXTURE,
+        &[
+            ("https://nodes.example.com", &url),
+            ("http://reading.example.com", &url),
+        ],
+        "",
+    )
+    .await;
+    let reading = server.mock("POST", "/")
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"data":{"recent":[{"__typename":"Book","id":"book"}],"screenings":[{"__typename":"Film","id":"film"},{"__typename":"Film","id":"missing"}]}}"#)
+        .create_async().await;
+    let book = server
+        .mock("GET", "/book")
+        .with_body(r#"{"id":"book","kind":"book","title":"Atlas"}"#)
+        .create_async()
+        .await;
+    let film = server
+        .mock("GET", "/film")
+        .with_body(r#"{"id":"film","kind":"film","director":"River"}"#)
+        .create_async()
+        .await;
+    let missing = server
+        .mock("GET", "/missing")
+        .with_status(404)
+        .with_body("{}")
+        .create_async()
+        .await;
+    let body = router.send_graphql_request("{ recent { kind: __typename headline: title } screenings { kind: __typename filmmaker: director } }", None, None).await.json_body().await;
+    let body: Value = serde_json::from_str(&body.to_string()).unwrap();
+    assert_eq!(
+        body["data"],
+        json!({"recent":[{"kind":"Book","headline":"Atlas"}],"screenings":[{"kind":"Film","filmmaker":"River"},{"kind":"Film","filmmaker":null}]}),
+        "{body}"
+    );
+    assert_eq!(body["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(body["errors"][0]["path"], json!(["screenings", 1]));
+    assert_eq!(
+        body["errors"][0]["extensions"]["connector"]["coordinate"],
+        "nodes:Query.node[0]"
+    );
+    for mock in [reading, book, film, missing] {
+        mock.assert_async().await;
+    }
+}
+
+#[ntex::test]
+async fn connectors_resolve_interface_objects_without_losing_concrete_types() {
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../bin/router/src/query_planner/tests/fixtures/connectors/library/supergraph.graphql"
+    );
+    let mut server = mockito::Server::new_async().await;
+    let url = server.url();
+    let router = fixture(
+        FIXTURE,
+        &[
+            ("https://library.example.com", &url),
+            ("http://catalog.example.com", &url),
+        ],
+        "",
+    )
+    .await;
+    let catalog = server.mock("POST", "/graphql")
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"data":{"shelf":[{"__typename":"Map","id":"map","scale":1000},{"__typename":"Journal","id":"journal","issue":23}]}}"#)
+        .create_async().await;
+    let map = server
+        .mock("GET", "/circulation/map")
+        .with_body(r#"{"id":"map","available":true}"#)
+        .create_async()
+        .await;
+    let journal = server
+        .mock("GET", "/circulation/journal")
+        .with_body(r#"{"id":"journal","available":false}"#)
+        .create_async()
+        .await;
+    let sample = server
+        .mock("GET", "/circulation/sample")
+        .with_body(r#"{"id":"sample","available":true}"#)
+        .create_async()
+        .await;
+    let body = router.send_graphql_request("{ shelf { __typename available: inStock ... on Map { scale } ... on Journal { issue } } publicationSample { id inStock } }", None, None).await.json_body().await;
+    assert_eq!(
+        body,
+        sonic_rs::json!({"data":{"shelf":[{"__typename":"Map","available":true,"scale":1000},{"__typename":"Journal","available":false,"issue":23}],"publicationSample":{"id":"sample","inStock":true}}})
+    );
+    for mock in [catalog, map, journal, sample] {
+        mock.assert_async().await;
+    }
+}
+
+#[ntex::test]
+async fn connectors_defer_entity_hops_on_the_same_root_list() {
+    let mut server = mockito::Server::new_async().await;
+    let router = fixture(
+        CATALOG_FIXTURE,
+        &[("https://catalog.example.com", &server.url())],
+        "defer:\n  enabled: true\n",
+    )
+    .await;
+    let plants = server
+        .mock("GET", "/store/plants?region=eu&order=name&limit=10")
+        .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
+        .create_async()
+        .await;
+    let visits = server
+        .mock("GET", "/store/plants/rose/observations?region=eu")
+        .with_body(r#"[{"id":"one"},{"id":"two"}]"#)
+        .create_async()
+        .await;
+    let detail = server
+        .mock("GET", "/store/observations?region=eu&id=one&id=two")
+        .with_body(r#"[{"id":"two","notes":"second"},{"id":"one","notes":"first"}]"#)
+        .create_async()
+        .await;
+    let deferred = crate::defer::send_deferred(
+        &router,
+        r#"{ plants { name ... @defer(label: "visits") { observations { notes } } } }"#,
+        None,
+    )
+    .await;
+    assert_eq!(
+        deferred.parts[0]["data"],
+        json!({"plants":[{"name":"Rose"}]})
+    );
+    assert_eq!(
+        deferred.parts[0]["pending"][0]["path"],
+        json!(["plants", 0])
+    );
+    assert_eq!(deferred.parts[0]["pending"][0]["label"], "visits");
+    assert_eq!(deferred.parts.last().unwrap()["hasNext"], false);
+    assert_eq!(
+        deferred.merged,
+        json!({"data":{"plants":[{"name":"Rose","observations":[{"notes":"first"},{"notes":"second"}]}]}})
+    );
+    for mock in [plants, visits, detail] {
+        mock.assert_async().await;
+    }
+}
+
+#[ntex::test]
 async fn connectors_supergraph_loads_with_none_routing_urls() {
     let path = CATALOG_FIXTURE;
     let router = TestRouter::builder()
@@ -509,27 +663,46 @@ async fn connectors_never_send_graphql_to_the_routing_url() {
             "GET",
             "/v1/catalog/stock/default/default?scope=base&scope=source&scope=connector",
         )
-        .with_body(r#"[{"id":"3"}]"#)
+        .with_body(r#"[{"id":"3","title":"Iris"}]"#)
         .create_async()
         .await;
     let quantity = server
         .mock(
             "GET",
-            "/v1/catalog/stock/3/quantity?scope=base&scope=source",
+            "/v1/catalog/stock/3/quantity?scope=base&scope=source&unit=pieces&title=Iris",
         )
         .with_body("12")
         .create_async()
         .await;
+    let unavailable = server
+        .mock(
+            "GET",
+            "/v1/catalog/stock/3/quantity?scope=base&scope=source&unit=box&title=Iris",
+        )
+        .with_status(503)
+        .with_body(r#"{"detail":"Boxes unavailable"}"#)
+        .create_async()
+        .await;
     let response = router
-        .send_graphql_request("{ stock { id quantity } }", None, None)
+        .send_graphql_request(
+            r#"{ items: stock { id quantity boxes: quantity(unit: "box") } }"#,
+            None,
+            None,
+        )
         .await;
     assert!(response.status().is_success());
+    let body: Value = serde_json::from_str(&response.json_body().await.to_string()).unwrap();
     assert_eq!(
-        response.json_body().await,
-        sonic_rs::json!({"data":{"stock":[{"id":"3","quantity":12}]}})
+        body["data"],
+        json!({"items":[{"id":"3","quantity":12,"boxes":null}]}),
+        "{body}"
     );
+    assert_eq!(body["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(body["errors"][0]["path"], json!(["items", 0, "boxes"]));
+    assert_eq!(body["errors"][0]["message"], "Boxes unavailable");
     root.assert_async().await;
     quantity.assert_async().await;
+    unavailable.assert_async().await;
     assert!(subgraphs
         .get_requests_log("connector")
         .unwrap_or_default()
