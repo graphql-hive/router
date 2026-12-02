@@ -116,6 +116,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Other
 
 - *(deps)* update release-plz/action action to v0.5.113 ([#389](https://github.com/graphql-hive/router/pull/389))
+## 0.3.24 (2026-12-02)
+
+### Fixes
+
+#### Update `jsonwebtoken` to 12
+
+The JWT plugin uses `jsonwebtoken` 12, which brings these behaviors:
+
+- Tokens with unknown `crit` header extensions are rejected.
+- `sub`, `iss` and `aud` claims are type checked more strictly.
+
+Projects that embed the router and use `jsonwebtoken` themselves should use version 12 too, to avoid ending up with two copies of it and its crypto dependencies.
+
 ## 0.3.23 (2026-12-02)
 
 ### Features
