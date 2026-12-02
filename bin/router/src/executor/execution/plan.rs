@@ -2720,16 +2720,19 @@ impl<'exec> Executor<'exec> {
             let mut headers_map = HeaderMap::new();
             let subgraph_name_factory = || Some(opts.subgraph_name.to_string());
             let affected_path_factory = || opts.affected_path.map(|p| p.to_string());
-            modify_subgraph_request_headers(
-                self.headers_plan,
-                opts.subgraph_name,
-                self.client_request,
-                &mut headers_map,
-            )
-            .with_plan_context(LazyPlanContext {
-                subgraph_name: subgraph_name_factory,
-                affected_path: affected_path_factory,
-            })?;
+            let connector = self.executors.is_connector(opts.subgraph_name);
+            if !connector {
+                modify_subgraph_request_headers(
+                    self.headers_plan,
+                    opts.subgraph_name,
+                    self.client_request,
+                    &mut headers_map,
+                )
+                .with_plan_context(LazyPlanContext {
+                    subgraph_name: subgraph_name_factory,
+                    affected_path: affected_path_factory,
+                })?;
+            }
             let variable_refs = select_fetch_variables(self.variable_values, opts.variable_usages);
 
             let mut subgraph_request = SubgraphExecutionRequest {
@@ -2759,11 +2762,13 @@ impl<'exec> Executor<'exec> {
                 client_document_hash: &client_document_hash_str,
             });
 
-            if let Some(jwt_forwarding_plan) = &self.jwt_forwarding_plan {
-                subgraph_request.add_request_extensions_field(
-                    jwt_forwarding_plan.extension_field_name.clone(),
-                    jwt_forwarding_plan.extension_field_value.clone(),
-                );
+            if !connector {
+                if let Some(jwt_forwarding_plan) = &self.jwt_forwarding_plan {
+                    subgraph_request.add_request_extensions_field(
+                        jwt_forwarding_plan.extension_field_name.clone(),
+                        jwt_forwarding_plan.extension_field_value.clone(),
+                    );
+                }
             }
 
             let mut response = self

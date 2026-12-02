@@ -120,13 +120,14 @@ fn expands_join_metadata_without_changing_the_consumer_schema() {
 #[test]
 fn opaque_spreads_do_not_make_fields_resolvable() {
     use crate::query_planner::{
-        connectors::expand::expand,
+        connectors::{expand::expand, ConnectorDefinitions},
         state::supergraph_state::{SubgraphName, SupergraphState},
     };
 
     let original = parse_schema(INVENTORY);
-    let mut planner = Planner::new_from_supergraph(&original, Default::default()).unwrap();
-    let definitions = planner.connectors.as_mut().unwrap();
+    let mut definitions = ConnectorDefinitions::from_supergraph(&original)
+        .unwrap()
+        .unwrap();
     let graph = definitions.graphs.get_mut("REST").unwrap();
     graph
         .connectors
@@ -134,7 +135,7 @@ fn opaque_spreads_do_not_make_fields_resolvable() {
         .find(|connector| connector.position.field_name.as_deref() == Some("stock"))
         .unwrap()
         .selection = Selection::parse("id ... $args.filter", graph.version).unwrap();
-    let (expanded, _) = expand(&original, definitions).unwrap();
+    let (expanded, _) = expand(&original, &definitions).unwrap();
     let state = SupergraphState::new(&expanded);
     let stock = &state.definitions["Stock"];
     let service = &state.subgraphs_state[&SubgraphName("rest_Query_stock_0".into())];
