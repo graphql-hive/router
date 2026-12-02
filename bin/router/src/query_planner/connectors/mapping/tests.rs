@@ -8,6 +8,10 @@ fn versioned_grammar() {
         (V0_1, "id name", true),
         (V0_2, "$.items { id label: 'product-name' }", true),
         (V0_2, "$(false)", true),
+        (V0_2, "$(name)", false),
+        (V0_3, "$(name)", true),
+        (V0_3, "$({name})", false),
+        (V0_3, "out: { name }", true),
         (V0_2, "name?", false),
         (V0_2, "$(name ?? 'unknown')", false),
         (V0_2, "{ id name }", false),
@@ -19,8 +23,10 @@ fn versioned_grammar() {
         (V0_4, "{ id, label: 'seedling', }", true),
         (V0_4, "{ id, label: 'seedling' height }", false),
         (V0_4, "...{ id: 123 label: 'seedling' }", true),
-        (V0_4, "[1 2 3]", true),
+        (V0_4, "[1, 2, 3,]", true),
+        (V0_4, "[1 2 3]", false),
         (V0_4, "[1, 2 3]", false),
+        (V0_4, "out: 1name", false),
         (V0_4, "{\"seedling\": 0.000001}", true),
         (
             V0_4,
@@ -284,6 +290,70 @@ fn selection_shapes_keep_abstract_branches_separate() {
         fields["Book"]["author"],
         Object([("name".into(), Unknown)].into())
     );
+}
+
+#[test]
+fn consumed_variables_are_reported_even_if_their_values_are_discarded() {
+    let selection = Selection::parse("const: $this.id->echo('constant') other: $args.input->as($x, @.sku)->echo(@.name) direct: $args.input", V0_4).unwrap();
+    let paths = selection.variable_paths();
+    for expected in [
+        VariablePath {
+            variable: "this".into(),
+            path: vec!["id".into()],
+        },
+        VariablePath {
+            variable: "args".into(),
+            path: vec!["input".into(), "sku".into()],
+        },
+        VariablePath {
+            variable: "args".into(),
+            path: vec!["input".into(), "name".into()],
+        },
+        VariablePath {
+            variable: "args".into(),
+            path: vec!["input".into()],
+        },
+    ] {
+        assert!(
+            paths.contains(&expected),
+            "missing {expected:?} from {paths:?}"
+        );
+    }
+}
+
+#[test]
+fn caller_supplies_all_external_namespaces() {
+    let variables = Variables::from([
+        ("args".into(), json!({"id": 42})),
+        ("this".into(), json!({"user": {"id": "u"}})),
+        ("batch".into(), json!([{"id": "a"}, {"id": "b"}])),
+        ("status".into(), json!(200)),
+        (
+            "request".into(),
+            json!({"headers": {"x-client": ["mobile"]}}),
+        ),
+        (
+            "response".into(),
+            json!({"headers": {"x-rate-limit": ["50"]}}),
+        ),
+        ("env".into(), json!({"REGION": "EU"})),
+        ("context".into(), json!({"account": "sample"})),
+        ("config".into(), json!({"enabled": true})),
+    ]);
+    let selection = Selection::parse("product: $args.id user: $this.user.id ids: $batch.id ok: $status->eq(200) client: $request.headers.'x-client'->first rateLimit: $response.headers.'x-rate-limit'->first->parseInt region: $env.REGION account: $context.account enabled: $config.enabled", V0_3).unwrap();
+    let (output, problems) = selection.apply(&json!(null), &variables);
+    assert_eq!(
+        output,
+        Some(
+            json!({"product": 42, "user": "u", "ids": ["a", "b"], "ok": true, "client": "mobile", "rateLimit": 50, "region": "EU", "account": "sample", "enabled": true})
+        )
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    let missing = Selection::parse("$env.NOT_PROVIDED", V0_3)
+        .unwrap()
+        .apply(&json!(null), &variables);
+    assert_eq!(missing.0, None);
+    assert_eq!(missing.1.len(), 1);
 }
 
 #[test]
