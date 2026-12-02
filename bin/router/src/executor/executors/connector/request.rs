@@ -1,0 +1,326 @@
+use std::collections::HashSet;
+
+use bytes::Bytes;
+use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
+use http_body_util::Full;
+use percent_encoding::{percent_decode_str, utf8_percent_encode};
+use serde_json::{json, Value};
+
+use crate::query_planner::connectors::{
+    mapping::{scalar_string, Selection, StringTemplate, TemplateMode, Variables, URL_COMPONENT},
+    ConnectHttp, HeaderValue as ConnectorHeader, SourceHttp,
+};
+
+use super::{evaluate, ConnectorFailure};
+
+const FORM: &str = "application/x-www-form-urlencoded";
+
+pub(super) fn build(
+    source: Option<&SourceHttp>,
+    connect: &ConnectHttp,
+    incoming: &HeaderMap,
+    vars: &Variables,
+) -> Result<Request<Full<Bytes>>, ConnectorFailure> {
+    let uri = uri(source, connect, vars)?;
+    let mut headers = HeaderMap::new();
+    let mut seen = HashSet::new();
+    for part in connect
+        .headers
+        .iter()
+        .rev()
+        .chain(source.into_iter().flat_map(|s| s.headers.iter().rev()))
+    {
+        let name =
+            HeaderName::try_from(part.name.as_str()).map_err(|_| ConnectorFailure::Request)?;
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        match &part.value {
+            ConnectorHeader::From(from) => {
+                let from =
+                    HeaderName::try_from(from.as_str()).map_err(|_| ConnectorFailure::Request)?;
+                for value in incoming.get_all(from) {
+                    headers.append(&name, value.clone());
+                }
+            }
+            ConnectorHeader::Value(value) => {
+                let text = render(value, vars, TemplateMode::Header)?;
+                headers.insert(
+                    name,
+                    HeaderValue::try_from(text).map_err(|_| ConnectorFailure::Request)?,
+                );
+            }
+        }
+    }
+    let body = if let Some(value) = connect
+        .body
+        .as_ref()
+        .and_then(|sel| evaluate(sel, &json!({}), vars))
+    {
+        let content_type = headers
+            .entry(header::CONTENT_TYPE)
+            .or_insert(HeaderValue::from_static("application/json"));
+        if content_type == FORM {
+            form(&value)?.into_bytes()
+        } else {
+            serde_json::to_vec(&value).map_err(|_| ConnectorFailure::Request)?
+        }
+    } else {
+        Vec::new()
+    };
+    let method =
+        Method::from_bytes(connect.method.as_str().as_bytes()).expect("known connector method");
+    if matches!(method, Method::POST | Method::PUT | Method::PATCH) || !body.is_empty() {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+    }
+    let mut request = Request::new(Full::new(Bytes::from(body)));
+    *request.uri_mut() = uri;
+    *request.method_mut() = method;
+    *request.headers_mut() = headers;
+    Ok(request)
+}
+
+fn render(
+    template: &StringTemplate,
+    vars: &Variables,
+    mode: TemplateMode,
+) -> Result<String, ConnectorFailure> {
+    let (value, problems) = template
+        .render(vars, mode)
+        .map_err(|_| ConnectorFailure::Request)?;
+    super::record_problems(&problems);
+    Ok(value)
+}
+
+fn uri(
+    source: Option<&SourceHttp>,
+    connect: &ConnectHttp,
+    vars: &Variables,
+) -> Result<Uri, ConnectorFailure> {
+    let origin = source.map_or(&connect.url, |s| &s.base_url);
+    if !origin.has_static_url_origin() {
+        return Err(ConnectorFailure::Request);
+    }
+    let connect_url = render(&connect.url, vars, TemplateMode::Url)?;
+    let connect_url = connect_url.split('#').next().unwrap_or_default();
+    let base = if let Some(source) = source {
+        let base = render(&source.base_url, vars, TemplateMode::Url)?;
+        base.split('#')
+            .next()
+            .unwrap_or_default()
+            .parse::<Uri>()
+            .map_err(|_| ConnectorFailure::Request)?
+    } else {
+        connect_url
+            .parse::<Uri>()
+            .map_err(|_| ConnectorFailure::Request)?
+    };
+    if !matches!(base.scheme_str(), Some("http" | "https"))
+        || base.authority().is_none_or(|a| a.as_str().contains('@'))
+    {
+        return Err(ConnectorFailure::Request);
+    }
+    let mut path = base.path().to_owned();
+    let mut query = base.query().unwrap_or_default().to_owned();
+    if let Some(source) = source {
+        let (connect_path, connect_query) =
+            connect_url.split_once('?').unwrap_or((connect_url, ""));
+        if connect_path
+            .split('/')
+            .next()
+            .is_some_and(|p| p.contains(':'))
+        {
+            return Err(ConnectorFailure::Request);
+        }
+        path_segments(&mut path, source.path.as_ref(), vars)?;
+        if !matches!(connect_path, "" | "/") {
+            if path.ends_with('/') {
+                path.push_str(connect_path.trim_start_matches('/'));
+            } else {
+                if !connect_path.starts_with('/') {
+                    path.push('/');
+                }
+                path.push_str(connect_path);
+            }
+        }
+        query_params(&mut query, source.query_params.as_ref(), vars)?;
+        if !connect_query.is_empty() {
+            query_separator(&mut query);
+            query.push_str(connect_query);
+        }
+    }
+    path_segments(&mut path, connect.path.as_ref(), vars)?;
+    query_params(&mut query, connect.query_params.as_ref(), vars)?;
+    // encoding dot segments doesn't stop every server from treating them as navigation.
+    if path
+        .split('/')
+        .any(|p| matches!(&*percent_decode_str(p).collect::<Vec<_>>(), b"." | b".."))
+    {
+        return Err(ConnectorFailure::Request);
+    }
+    if !query.is_empty() {
+        path.push('?');
+        path.push_str(&query);
+    }
+    let mut parts = base.into_parts();
+    parts.path_and_query = Some(path.parse().map_err(|_| ConnectorFailure::Request)?);
+    Uri::from_parts(parts).map_err(|_| ConnectorFailure::Request)
+}
+
+fn path_segments(
+    path: &mut String,
+    sel: Option<&Selection>,
+    vars: &Variables,
+) -> Result<(), ConnectorFailure> {
+    if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars)) {
+        for segment in value.as_array().ok_or(ConnectorFailure::Request)? {
+            if !path.ends_with('/') {
+                path.push('/');
+            }
+            let text = scalar_string(segment).map_err(|_| ConnectorFailure::Request)?;
+            path.extend(utf8_percent_encode(&text, URL_COMPONENT));
+        }
+    }
+    Ok(())
+}
+
+fn query_separator(query: &mut String) {
+    if !query.is_empty() && !query.ends_with('&') {
+        query.push('&');
+    }
+}
+
+fn query_params(
+    query: &mut String,
+    sel: Option<&Selection>,
+    vars: &Variables,
+) -> Result<(), ConnectorFailure> {
+    if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars)) {
+        for (key, value) in value.as_object().ok_or(ConnectorFailure::Request)? {
+            let values = value
+                .as_array()
+                .map_or(std::slice::from_ref(value), Vec::as_slice);
+            for value in values.iter().filter(|v| !v.is_null()) {
+                query_separator(query);
+                query.extend(utf8_percent_encode(key, URL_COMPONENT));
+                query.push('=');
+                let text = scalar_string(value).map_err(|_| ConnectorFailure::Request)?;
+                query.extend(utf8_percent_encode(&text, URL_COMPONENT));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn form(value: &Value) -> Result<String, ConnectorFailure> {
+    fn append(writer: &mut url::form_urlencoded::Serializer<'_, String>, key: &str, value: &Value) {
+        match value {
+            Value::Object(object) => {
+                for (child, value) in object {
+                    if key.is_empty() {
+                        append(writer, child, value);
+                    } else {
+                        append(writer, &format!("{key}[{child}]"), value);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for (index, value) in items.iter().enumerate() {
+                    append(writer, &format!("{key}[{index}]"), value);
+                }
+            }
+            value => {
+                writer.append_pair(key, &scalar_string(value).expect("form value is scalar"));
+            }
+        }
+    }
+    let mut writer = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in value.as_object().ok_or(ConnectorFailure::Request)? {
+        append(&mut writer, key, value);
+    }
+    Ok(writer.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query_planner::connectors::{ConnectVersion, ConnectorHttpMethod};
+
+    #[test]
+    fn url_values_cannot_change_path_or_query_boundaries() {
+        let connect = ConnectHttp {
+            method: ConnectorHttpMethod::Get,
+            url: StringTemplate::parse(
+                "http://example.test/lookup/{$args.id}?raw={$args.id}",
+                ConnectVersion::V0_4,
+            )
+            .unwrap(),
+            path: Some(Selection::parse("[$args.id]", ConnectVersion::V0_4).unwrap()),
+            query_params: Some(
+                Selection::parse("repeat: [$args.id, null, $args.id]", ConnectVersion::V0_4)
+                    .unwrap(),
+            ),
+            body: None,
+            headers: Vec::new(),
+        };
+        let vars = |id| Variables::from([("args".into(), json!({"id": id}))]);
+        let uri = uri(None, &connect, &vars("x/y?a=b&c=d#e")).unwrap();
+        assert_eq!(
+            uri.path(),
+            "/lookup/x%2Fy%3Fa%3Db%26c%3Dd%23e/x%2Fy%3Fa%3Db%26c%3Dd%23e"
+        );
+        assert_eq!(uri.query(), Some("raw=x%2Fy%3Fa%3Db%26c%3Dd%23e&repeat=x%2Fy%3Fa%3Db%26c%3Dd%23e&repeat=x%2Fy%3Fa%3Db%26c%3Dd%23e"));
+        assert!(super::uri(None, &connect, &vars("..")).is_err());
+    }
+
+    #[test]
+    fn overriding_headers_are_selected_before_evaluating_templates() {
+        use crate::query_planner::connectors::Header;
+        let version = ConnectVersion::V0_4;
+        let source = SourceHttp {
+            base_url: StringTemplate::parse("https://example.test", version).unwrap(),
+            path: None,
+            query_params: None,
+            headers: vec![Header {
+                name: "X-Track".into(),
+                value: ConnectorHeader::Value(StringTemplate::parse("{$args}", version).unwrap()),
+            }],
+        };
+        let connect = ConnectHttp {
+            method: ConnectorHttpMethod::Get,
+            url: StringTemplate::parse("/lookup", version).unwrap(),
+            path: None,
+            query_params: None,
+            body: None,
+            headers: vec![Header {
+                name: "x-track".into(),
+                value: ConnectorHeader::From("x-client-track".into()),
+            }],
+        };
+        let mut incoming = HeaderMap::new();
+        let vars = Variables::from([("args".into(), json!({}))]);
+        assert!(build(Some(&source), &connect, &incoming, &vars)
+            .unwrap()
+            .headers()
+            .is_empty());
+        incoming.append("x-client-track", HeaderValue::from_static("one"));
+        incoming.append("x-client-track", HeaderValue::from_static("two"));
+        let request = build(Some(&source), &connect, &incoming, &vars).unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get_all("x-track")
+                .iter()
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+    }
+
+    #[test]
+    fn form_preserves_nested_keys_and_null() {
+        assert_eq!(
+            form(&json!({"data": [{"name": "blue sky"}, null]})).unwrap(),
+            "data%5B0%5D%5Bname%5D=blue+sky&data%5B1%5D="
+        );
+    }
+}
