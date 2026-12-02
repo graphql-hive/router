@@ -244,6 +244,7 @@ fn plans_connector_fixtures() {
         ("connector_list_entity_and_nested_batch", CATALOG, "{ plants { name description observations { notes } } }"),
         ("connector_mutation_order", CATALOG, "mutation { recordObservation(plant: \"1\", notes: \"new\") { notes } clearHealth }"),
         ("connector_interface_object", LIBRARY, "{ shelf { id inStock ... on Map { scale } } }"),
+        ("connector_abstract_entity_aliases", NODES, "{ recent { kind: __typename headline: title } screenings { kind: __typename filmmaker: director } }"),
         ("connector_abstract_results", LIBRARY, "{ find(q: \"x\") { ... on Collection { label } ... on Librarian { displayName } } directoryEntries { id ... on PublicEntry { title } ... on StaffEntry { department } } }"),
         ("connector_virtual_root", LIBRARY, "{ circulationVersion }"),
         ("connector_namespaces", include_str!("fixtures/connectors/namespaces/supergraph.graphql"), "{ latestAlert forecast(city: \"x\") }"),

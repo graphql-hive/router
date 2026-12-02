@@ -35,9 +35,10 @@ type Book implements Node
 type Film implements Node
   @join__implements(graph: NODES, interface: "Node")
   @join__type(graph: NODES, key: "id")
+  @join__type(graph: READING, key: "id", resolvable: false)
 {
   id: ID!
-  director: String
+  director: String @join__field(graph: NODES)
 }
 
 input join__ContextArgument {
@@ -85,4 +86,5 @@ type Query
   node(id: ID!): Node @join__field(graph: NODES) @join__directive(graphs: [NODES], name: "connect", args: {http: {GET: "https://nodes.example.com/{$args.id}"}, selection: "id\n... kind->match(\n  [\"book\", {__typename: \"Book\", title}], \n  [\"film\", {__typename: \"Film\", director}]\n)", entity: true})
   nodes: [Node] @join__field(graph: NODES) @join__directive(graphs: [NODES], name: "connect", args: {http: {GET: "https://nodes.example.com"}, selection: "id"})
   recent: [Book] @join__field(graph: READING)
+  screenings: [Film] @join__field(graph: READING)
 }
