@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use graphql_tools::{parser::parse_query, static_graphql::query as gql};
+use graphql_tools::{
+    parser::parse_query,
+    static_graphql::{query as gql, schema::InputValue},
+};
 use serde_json::{Map, Value};
 
 use crate::executor::{
@@ -24,6 +27,14 @@ impl Operation {
             for (&name, value) in values {
                 let value = serde_json::to_value(value).map_err(|_| ConnectorFailure::Request)?;
                 variables.insert(name.to_owned(), value);
+            }
+        }
+        if let Some(values) = &request.raw_variable_values {
+            for (name, value) in values {
+                variables.insert(
+                    (*name).to_owned(),
+                    serde_json::from_slice(value).map_err(|_| ConnectorFailure::Request)?,
+                );
             }
         }
         let mut operation = Self {
@@ -171,6 +182,31 @@ impl Operation {
         fields
     }
 
+    pub(super) fn arguments(
+        &self,
+        field: &gql::Field,
+        definitions: &[InputValue],
+        input_objects: &InputObjects,
+    ) -> Value {
+        Value::Object(
+            definitions
+                .iter()
+                .filter_map(|arg| {
+                    let value = field
+                        .arguments
+                        .iter()
+                        .find(|(name, _)| *name == arg.name)
+                        .and_then(|(_, value)| self.value(value))
+                        .or_else(|| self.value(arg.default_value.as_ref()?))?;
+                    Some((
+                        arg.name.clone(),
+                        coerce(self, input_objects, value, &arg.value_type, 0),
+                    ))
+                })
+                .collect(),
+        )
+    }
+
     pub(super) fn project(
         &self,
         data: &Value,
@@ -191,55 +227,67 @@ impl Operation {
                     .map(|item| self.project(item, fields, schema, declared_type))
                     .collect(),
             ),
-            Value::Object(object) => {
-                let runtime_type = if schema.is_object_type(declared_type) {
-                    Some(declared_type)
-                } else {
-                    object
-                        .get("__typename")
-                        .and_then(Value::as_str)
-                        .filter(|ty| {
-                            schema.is_object_type(ty)
-                                && schema
-                                    .possible_types
-                                    .entity_satisfies_type_condition(ty, declared_type)
-                        })
-                };
-                let active_type = runtime_type.unwrap_or(declared_type);
-                let field_types = schema.get_type_fields(active_type);
-                Value::Object(
-                    self.fields(
-                        fields.iter().map(|field| &field.selection_set),
-                        schema,
-                        active_type,
-                    )
-                    .into_iter()
-                    .map(|(key, fields)| {
-                        let name = &fields[0].name;
-                        let value = if name == "__typename" {
-                            runtime_type.map_or(Value::Null, Value::from)
-                        } else {
-                            let child_type = field_types
-                                .and_then(|types| types.get(name))
-                                .map_or("", |info| &info.output_type_name);
-                            self.project(
-                                object.get(name).unwrap_or(&Value::Null),
-                                &fields,
-                                schema,
-                                child_type,
-                            )
-                        };
-                        (key.to_owned(), value)
-                    })
-                    .collect(),
-                )
-            }
+            Value::Object(object) => self.project_object(
+                object,
+                fields.iter().map(|field| &field.selection_set),
+                schema,
+                declared_type,
+                None,
+            ),
             _ => Value::Null,
         }
     }
+
+    pub(super) fn project_object<'a>(
+        &'a self,
+        object: &Map<String, Value>,
+        selections: impl IntoIterator<Item = &'a gql::SelectionSet>,
+        schema: &SchemaMetadata,
+        declared_type: &str,
+        representation_type: Option<&str>,
+    ) -> Value {
+        let runtime_type = if schema.is_object_type(declared_type) {
+            Some(declared_type)
+        } else {
+            object
+                .get("__typename")
+                .and_then(Value::as_str)
+                .filter(|ty| {
+                    schema.is_object_type(ty)
+                        && schema
+                            .possible_types
+                            .entity_satisfies_type_condition(ty, declared_type)
+                })
+                .or(representation_type)
+        };
+        let active_type = runtime_type.unwrap_or(declared_type);
+        let field_types = schema.get_type_fields(active_type);
+        Value::Object(
+            self.fields(selections, schema, active_type)
+                .into_iter()
+                .map(|(key, fields)| {
+                    let name = &fields[0].name;
+                    let value = if name == "__typename" {
+                        runtime_type.map_or(Value::Null, Value::from)
+                    } else {
+                        let child_type = field_types
+                            .and_then(|types| types.get(name))
+                            .map_or("", |info| &info.output_type_name);
+                        self.project(
+                            object.get(name).unwrap_or(&Value::Null),
+                            &fields,
+                            schema,
+                            child_type,
+                        )
+                    };
+                    (key.to_owned(), value)
+                })
+                .collect(),
+        )
+    }
 }
 
-pub(super) fn coerce(
+fn coerce(
     operation: &Operation,
     input_objects: &InputObjects,
     value: Value,
