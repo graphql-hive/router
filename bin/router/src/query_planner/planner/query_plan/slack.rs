@@ -25,7 +25,7 @@ use crate::query_planner::{
     ast::{defer::DeferId, selection_set::SelectionSet},
     planner::{
         error::QueryPlanError,
-        fetch::fetch_graph::FetchGraph,
+        fetch::{fetch_graph::FetchGraph, fetch_step_data::FetchStepFlags},
         plan_nodes::{step_runs_when, RunsWhen},
     },
     state::supergraph_state::OperationKind,
@@ -150,6 +150,9 @@ impl<'a> SchedulingInput<'a> {
             let step = &graph.graph[index];
             graph.operation_kind == OperationKind::Query
                 && step.is_entity_call()
+                && !step
+                    .flags
+                    .contains(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT)
                 && step.context_producers.is_empty()
                 && step.context_rewrites.is_none()
         };
