@@ -14,6 +14,11 @@ const CATALOG_FIXTURE: &str = concat!(
     "/../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql"
 );
 
+const BATCH_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../bin/router/src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql"
+);
+
 async fn runtime(upstream: &str, config: &str) -> TestRouter<Started> {
     let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, upstream);
     start_router(&file, config).await
@@ -438,12 +443,8 @@ async fn connectors_batch_chunks_unique_keys_and_nulls_omissions() {
 
 #[ntex::test]
 async fn connectors_batch_matches_nested_composite_keys_without_max_size() {
-    const FIXTURE: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../bin/router/src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql"
-    );
     let mut server = mockito::Server::new_async().await;
-    let file = supergraph_temp_file_with_subgraphs(FIXTURE, &server.url());
+    let file = supergraph_temp_file_with_subgraphs(BATCH_FIXTURE, &server.url());
     let router = start_router(&file, "").await;
     let parcels = server.mock("GET", "/parcels")
         .with_body(r#"[{"code":"1","depot":{"region":"east"}},{"code":"1","depot":{"region":"west"}},{"code":"1","depot":{"region":"east"}}]"#)
@@ -461,6 +462,57 @@ async fn connectors_batch_matches_nested_composite_keys_without_max_size() {
         body,
         sonic_rs::json!({"data":{"parcels":[{"location":"warehouse"},{"location":"truck"},{"location":"warehouse"}]}})
     );
+    parcels.assert_async().await;
+    tracking.assert_async().await;
+}
+
+#[ntex::test]
+async fn connectors_batch_reports_one_error_for_http_failure() {
+    assert_connector_batch_failure(500, "{}", "CONNECTOR_FETCH").await;
+}
+
+#[ntex::test]
+async fn connectors_batch_reports_one_error_for_non_array_mapping() {
+    assert_connector_batch_failure(
+        200,
+        r#"{"code":"1","depot":{"region":"east"},"location":"truck"}"#,
+        "CONNECTOR_RESPONSE_INVALID",
+    )
+    .await;
+}
+
+async fn assert_connector_batch_failure(status: usize, upstream_body: &str, code: &str) {
+    let mut server = mockito::Server::new_async().await;
+    let file = supergraph_temp_file_with_subgraphs(BATCH_FIXTURE, &server.url());
+    let router = start_router(&file, "").await;
+    let parcels = server
+        .mock("GET", "/parcels")
+        .with_body(
+            r#"[{"code":"1","depot":{"region":"east"}},{"code":"2","depot":{"region":"west"}}]"#,
+        )
+        .create_async()
+        .await;
+    let tracking = server
+        .mock("POST", "/tracking")
+        .with_status(status)
+        .with_body(upstream_body)
+        .create_async()
+        .await;
+    let body = router
+        .send_graphql_request("{ parcels { location } }", None, None)
+        .await
+        .json_body()
+        .await;
+    let body: Value = serde_json::from_str(&body.to_string()).unwrap();
+    assert_eq!(
+        body["data"],
+        json!({"parcels":[{"location":null},{"location":null}]})
+    );
+    let errors = body["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{body}");
+    assert!(errors[0].get("path").is_none(), "{body}");
+    assert_eq!(errors[0]["extensions"]["code"], code);
+    assert_eq!(errors[0]["extensions"]["affectedPath"], "parcels.@");
     parcels.assert_async().await;
     tracking.assert_async().await;
 }
