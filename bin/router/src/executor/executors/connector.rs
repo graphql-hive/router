@@ -5,7 +5,7 @@ mod response;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -14,12 +14,15 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use futures::{future::join_all, stream::BoxStream};
 use graphql_tools::static_graphql::schema;
-use http::{response::Parts, HeaderMap, HeaderName, Request, Uri};
+use http::{
+    header, response::Parts, HeaderMap, HeaderName, HeaderValue as HttpHeaderValue, Request, Uri,
+};
 use http_body_util::Full;
 use serde_json::{json, Map, Value};
 use tokio::{sync::Semaphore, time::Instant};
 
 use crate::{
+    config::traffic_shaping::AcceptEncodingConfig,
     executor::{
         introspection::schema::SchemaMetadata,
         plugin_context::PluginRequestState,
@@ -35,7 +38,10 @@ use crate::{
 use super::{
     common::{SubgraphExecutionRequest, SubgraphExecutor},
     error::SubgraphExecutorError,
-    http::{acquire_slot, endpoint_host_port, read_body, until, HttpClientProvider},
+    http::{
+        accept_encoding_header, acquire_slot, decode_content_encoding, endpoint_host_port,
+        read_body, until, HttpClientProvider,
+    },
     map::{http_origin, SubgraphCircuitBreaker},
 };
 
@@ -66,6 +72,9 @@ enum ConnectorFailure {
     CircuitOpen,
     Status,
 }
+
+static DEFAULT_ACCEPT_ENCODING: LazyLock<Option<HttpHeaderValue>> =
+    LazyLock::new(|| accept_encoding_header(&AcceptEncodingConfig::default()));
 
 type InputObjects = HashMap<String, Vec<schema::InputValue>>;
 
@@ -277,12 +286,12 @@ impl ConnectorExecutor {
     }
 
     fn log_failure(&self, failure: ConnectorFailure, reason: &dyn Debug) {
-        tracing::debug!(target: targets::HTTP_CLIENT, coordinate = %self.coordinate, ?failure, ?reason, "connector request failed");
+        tracing::error!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, coordinate = %self.coordinate, ?failure, ?reason, "connector request failed");
     }
 
     async fn send(
         &self,
-        request: Request<Full<Bytes>>,
+        mut request: Request<Full<Bytes>>,
         timeout: Option<Duration>,
     ) -> Result<(Parts, Bytes), (ConnectorFailure, Option<u16>)> {
         let fail = |kind, status, reason: &dyn Debug| {
@@ -315,6 +324,12 @@ impl ConnectorExecutor {
             ));
         }
         let send = async {
+            if let Some(value) = DEFAULT_ACCEPT_ENCODING.as_ref() {
+                request
+                    .headers_mut()
+                    .entry(header::ACCEPT_ENCODING)
+                    .or_insert_with(|| value.clone());
+            }
             let response = self
                 .client
                 .request(request, remaining())
@@ -326,6 +341,8 @@ impl ConnectorExecutor {
             let bytes = until(deadline, read_body(body))
                 .await
                 .map_err(|err| fail(ConnectorFailure::Timeout, status, &err))?
+                .map_err(|err| fail(ConnectorFailure::Response, status, &err))?;
+            let bytes = decode_content_encoding(&parts.headers, bytes)
                 .map_err(|err| fail(ConnectorFailure::Response, status, &err))?;
             Ok((parts, bytes))
         };
@@ -350,7 +367,11 @@ impl ConnectorExecutor {
                 })
                 .await;
             match status {
-                Err(recloser::Error::Rejected) => Err((ConnectorFailure::CircuitOpen, None)),
+                Err(recloser::Error::Rejected) => Err(fail(
+                    ConnectorFailure::CircuitOpen,
+                    None,
+                    &"circuit breaker rejected",
+                )),
                 _ => result.expect("breaker ran the request"),
             }
         } else {
