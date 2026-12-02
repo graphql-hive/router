@@ -656,6 +656,75 @@ fn invalid_mapping_expressions_fail_load_with_coordinate_and_argument() {
 }
 
 #[test]
+fn validates_connector_urls_at_load() {
+    let base = "https://catalog.example.com/store?region=eu";
+    let sdl = |before: &str, after: &str| {
+        assert!(CATALOG.contains(before));
+        parse_schema(&CATALOG.replace(before, after))
+    };
+    for base_url in [
+        "{$env.BASE_URL}",
+        "https://{$env.host}:{$config.port}/store",
+        "https://catalog.example.com/@store?user=@warehouse",
+    ] {
+        Planner::new_from_supergraph(&sdl(base, base_url), Default::default()).unwrap();
+    }
+    for (before, after, coordinate, reason) in [
+        (
+            base,
+            "https://{$args.host}/store",
+            "schema @rest__source (catalog)",
+            "$config and $env",
+        ),
+        (
+            base,
+            "ftp://catalog.example.com",
+            "schema @rest__source (catalog)",
+            "HTTP(S)",
+        ),
+        (
+            base,
+            "https://user@catalog.example.com",
+            "schema @rest__source (catalog)",
+            "userinfo",
+        ),
+        (
+            base,
+            "https://catalog.example.com/%2E./store",
+            "schema @rest__source (catalog)",
+            "dot segments",
+        ),
+        (
+            "/plants?order=name",
+            "https://other.example.com/plants",
+            "Query.plants @http (catalog)",
+            "relative",
+        ),
+        (
+            "/plants?order=name",
+            "/plants/../observations",
+            "Query.plants @http (catalog)",
+            "dot segments",
+        ),
+        (
+            "https://catalog.example.com/status",
+            "https://{$env.host}/status",
+            "Query.catalogStatus @http (catalog)",
+            "static",
+        ),
+    ] {
+        let error = Planner::new_from_supergraph(&sdl(before, after), Default::default())
+            .err()
+            .expect(after)
+            .to_string();
+        assert!(
+            error.contains(coordinate) && error.contains(reason),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn malformed_connector_literals_fail_load_with_coordinates() {
     for (valid, invalid, coordinate, reason) in [
         (
@@ -735,6 +804,30 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
             r#"name: "x-client-id""#,
             "schema",
             "exactly one of from or value",
+        ),
+        (
+            r#"name: "x-client-id", from: "x-shop-id""#,
+            r#"name: "CoNnEcTiOn", value: "close""#,
+            "schema @rest__source (catalog)",
+            "reserved",
+        ),
+        (
+            r#"name: "x-client-id", from: "x-shop-id""#,
+            r#"name: "content-type", from: "x-shop-id""#,
+            "schema @rest__source (catalog)",
+            "does not support from",
+        ),
+        (
+            r#"name: "x-client-id", from: "x-shop-id""#,
+            r#"name: "accept", from: "x-shop-id""#,
+            "schema @rest__source (catalog)",
+            "does not support from",
+        ),
+        (
+            r#"name: "x-client-id", from: "x-shop-id""#,
+            r#"name: "host", from: "x-shop-id""#,
+            "schema @rest__source (catalog)",
+            "does not support from",
         ),
         ("maxSize: 25", "maxSize: 0", "Observation", "positive"),
         (
