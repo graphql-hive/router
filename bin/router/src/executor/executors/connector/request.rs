@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use anyhow::{bail, Context, Error, Result};
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, Request, Uri};
 use http_body_util::Full;
@@ -14,7 +15,7 @@ use crate::query_planner::connectors::{
     ConnectHttp, HeaderValue as ConnectorHeader, SourceHttp,
 };
 
-use super::{evaluate, ConnectorFailure};
+use super::evaluate;
 
 const FORM: &str = "application/x-www-form-urlencoded";
 
@@ -23,7 +24,7 @@ pub(super) fn build(
     connect: &ConnectHttp,
     incoming: &HeaderMap,
     vars: &Variables,
-) -> Result<Request<Full<Bytes>>, ConnectorFailure> {
+) -> Result<Request<Full<Bytes>>> {
     let uri = uri(source, connect, vars)?;
     let mut headers = HeaderMap::new();
     let mut seen = HashSet::new();
@@ -44,11 +45,10 @@ pub(super) fn build(
                 }
             }
             ConnectorHeader::Value(value) => {
-                let text = render(value, vars, TemplateMode::Header)?;
-                headers.insert(
-                    name,
-                    HeaderValue::try_from(text).map_err(|_| ConnectorFailure::Request)?,
-                );
+                let value = render(value, vars, TemplateMode::Header)
+                    .and_then(|text| Ok(HeaderValue::try_from(text)?))
+                    .with_context(|| format!("invalid connector header {name}"))?;
+                headers.insert(name, value);
             }
         }
     }
@@ -58,7 +58,7 @@ pub(super) fn build(
             .or_insert(HeaderValue::from_static("application/json"));
         match evaluate(selection, &json!({}), vars) {
             Some(value) if content_type == FORM => form(&value)?.into_bytes(),
-            Some(value) => serde_json::to_vec(&value).map_err(|_| ConnectorFailure::Request)?,
+            Some(value) => serde_json::to_vec(&value).context("encoding JSON request body")?,
             None => Vec::new(),
         }
     } else {
@@ -75,41 +75,33 @@ pub(super) fn build(
     Ok(request)
 }
 
-fn render(
-    template: &StringTemplate,
-    vars: &Variables,
-    mode: TemplateMode,
-) -> Result<String, ConnectorFailure> {
-    let (value, problems) = template
-        .render(vars, mode)
-        .map_err(|_| ConnectorFailure::Request)?;
+fn render(template: &StringTemplate, vars: &Variables, mode: TemplateMode) -> Result<String> {
+    let (value, problems) = template.render(vars, mode)?;
     super::record_problems(&problems);
     Ok(value)
 }
 
-fn uri(
-    source: Option<&SourceHttp>,
-    connect: &ConnectHttp,
-    vars: &Variables,
-) -> Result<Uri, ConnectorFailure> {
-    let connect_url = render(&connect.url, vars, TemplateMode::Url)?;
+fn uri(source: Option<&SourceHttp>, connect: &ConnectHttp, vars: &Variables) -> Result<Uri> {
+    let connect_url =
+        render(&connect.url, vars, TemplateMode::Url).context("rendering connect URL")?;
     let connect_url = connect_url.split('#').next().unwrap_or_default();
     let base = if let Some(source) = source {
-        let base = render(&source.base_url, vars, TemplateMode::Url)?;
+        let base = render(&source.base_url, vars, TemplateMode::Url)
+            .context("rendering source base URL")?;
         let uri = base
             .split('#')
             .next()
             .unwrap_or_default()
             .parse::<Uri>()
-            .map_err(|_| ConnectorFailure::Request)?;
+            .context("invalid rendered source base URL")?;
         if !source.base_url.has_static_url_origin() {
-            validate_http_origin(&uri).map_err(|_| ConnectorFailure::Request)?;
+            validate_http_origin(&uri).map_err(Error::msg)?;
         }
         uri
     } else {
         connect_url
             .parse::<Uri>()
-            .map_err(|_| ConnectorFailure::Request)?
+            .context("invalid rendered connect URL")?
     };
     let mut path = base.path().to_owned();
     let mut query = base.query().unwrap_or_default().to_owned();
@@ -140,28 +132,27 @@ fn uri(
         || source.is_some_and(|s| s.base_url.has_expressions() || s.path.is_some()))
         && has_dot_segments(&path)
     {
-        return Err(ConnectorFailure::Request);
+        bail!("URL path cannot contain dot segments");
     }
     if !query.is_empty() {
         path.push('?');
         path.push_str(&query);
     }
     let mut parts = base.into_parts();
-    parts.path_and_query = Some(path.parse().map_err(|_| ConnectorFailure::Request)?);
-    Uri::from_parts(parts).map_err(|_| ConnectorFailure::Request)
+    parts.path_and_query = Some(
+        path.parse()
+            .context("invalid assembled URL path or query")?,
+    );
+    Uri::from_parts(parts).context("invalid assembled URL")
 }
 
-fn path_segments(
-    path: &mut String,
-    sel: Option<&Selection>,
-    vars: &Variables,
-) -> Result<(), ConnectorFailure> {
+fn path_segments(path: &mut String, sel: Option<&Selection>, vars: &Variables) -> Result<()> {
     if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars)) {
-        for segment in value.as_array().ok_or(ConnectorFailure::Request)? {
+        for segment in value.as_array().context("http.path must return an array")? {
             if !path.ends_with('/') {
                 path.push('/');
             }
-            let text = scalar_string(segment).map_err(|_| ConnectorFailure::Request)?;
+            let text = scalar_string(segment).map_err(Error::msg)?;
             path.extend(utf8_percent_encode(&text, URL_COMPONENT));
         }
     }
@@ -174,13 +165,12 @@ fn query_separator(query: &mut String) {
     }
 }
 
-fn query_params(
-    query: &mut String,
-    sel: Option<&Selection>,
-    vars: &Variables,
-) -> Result<(), ConnectorFailure> {
+fn query_params(query: &mut String, sel: Option<&Selection>, vars: &Variables) -> Result<()> {
     if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars)) {
-        for (key, value) in value.as_object().ok_or(ConnectorFailure::Request)? {
+        for (key, value) in value
+            .as_object()
+            .context("http.queryParams must return an object")?
+        {
             if value.is_null() {
                 continue;
             }
@@ -191,7 +181,7 @@ fn query_params(
                 query_separator(query);
                 query.extend(utf8_percent_encode(key, URL_COMPONENT));
                 query.push('=');
-                let text = scalar_string(value).map_err(|_| ConnectorFailure::Request)?;
+                let text = scalar_string(value).map_err(Error::msg)?;
                 query.extend(utf8_percent_encode(&text, URL_COMPONENT));
             }
         }
@@ -199,7 +189,7 @@ fn query_params(
     Ok(())
 }
 
-fn form(value: &Value) -> Result<String, ConnectorFailure> {
+fn form(value: &Value) -> Result<String> {
     fn append(writer: &mut url::form_urlencoded::Serializer<'_, String>, key: &str, value: &Value) {
         match value {
             Value::Object(object) => {
@@ -222,7 +212,7 @@ fn form(value: &Value) -> Result<String, ConnectorFailure> {
         }
     }
     let mut writer = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in value.as_object().ok_or(ConnectorFailure::Request)? {
+    for (key, value) in value.as_object().context("form body must be an object")? {
         append(&mut writer, key, value);
     }
     Ok(writer.finish())
@@ -245,8 +235,11 @@ mod tests {
             .unwrap(),
             path: Some(Selection::parse("[$args.id]", ConnectVersion::V0_4).unwrap()),
             query_params: Some(
-                Selection::parse("repeat: [$args.id, null, $args.id]", ConnectVersion::V0_4)
-                    .unwrap(),
+                Selection::parse(
+                    "repeat: [$args.id, null, $args.id] omit: null",
+                    ConnectVersion::V0_4,
+                )
+                .unwrap(),
             ),
             body: None,
             headers: Vec::new(),
@@ -397,7 +390,10 @@ mod tests {
             );
         }
         let vars = Variables::from([("args".into(), json!({"label": "ok\r\nx-injected: yes"}))]);
-        assert!(build(None, &connect, &HeaderMap::new(), &vars).is_err());
+        let error = build(None, &connect, &HeaderMap::new(), &vars).unwrap_err();
+        let details = format!("{error:?}");
+        assert!(details.contains("x-label"), "{details}");
+        assert!(!details.contains("x-injected"), "{details}");
     }
 
     #[test]

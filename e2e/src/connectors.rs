@@ -175,6 +175,62 @@ async fn connectors_response_formats_and_per_alias_errors() {
 }
 
 #[ntex::test]
+async fn connectors_map_sourceless_errors_and_non_boolean_success() {
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(&server.url(), "").await;
+    let denied = server
+        .mock("GET", "/inspection/denied")
+        .with_status(403)
+        .with_body(r#"{"accepted": false, "detail": "Inspection denied"}"#)
+        .create_async()
+        .await;
+    let ambiguous = server
+        .mock("GET", "/inspection/ambiguous")
+        .with_status(200)
+        .with_body(r#"{"accepted": "yes", "answer": "not a boolean", "detail": "Invalid verdict"}"#)
+        .create_async()
+        .await;
+    let response = router
+        .send_graphql_request(
+            r#"{
+        denied: inspection(id: "denied")
+        ambiguous: inspection(id: "ambiguous")
+        unsetVariables
+    }"#,
+            None,
+            None,
+        )
+        .await
+        .json_body()
+        .await;
+    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(
+        response["data"],
+        json!({"denied":null,"ambiguous":null,"unsetVariables":"[{},{},{}]"})
+    );
+    let errors = response["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{response}");
+    for (alias, message, status) in [
+        ("denied", "Inspection denied", 403),
+        ("ambiguous", "Invalid verdict", 200),
+    ] {
+        let error = errors
+            .iter()
+            .find(|error| error["path"] == json!([alias]))
+            .unwrap();
+        assert_eq!(error["message"], message);
+        assert_eq!(error["extensions"]["code"], "INSPECTION_FAILED");
+        assert_eq!(error["extensions"]["http"]["status"], status);
+        assert_eq!(
+            error["extensions"]["connector"]["coordinate"],
+            "warehouse:Query.inspection[0]"
+        );
+    }
+    denied.assert_async().await;
+    ambiguous.assert_async().await;
+}
+
+#[ntex::test]
 async fn connectors_supergraph_loads_with_none_routing_urls() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
