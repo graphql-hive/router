@@ -86,6 +86,7 @@ impl ConnectorExecutor {
             }
             aliases.push((alias, group, slots));
         }
+        let mut errors = Vec::new();
         let results = if self.batch_key.is_empty() {
             join_all(calls.into_iter().map(|(representation, _, args)| {
                 let mut vars = base_vars.clone();
@@ -108,44 +109,51 @@ impl ConnectorExecutor {
                 .as_ref()
                 .and_then(|batch| batch.max_size)
                 .map_or(usize::MAX, |size| size as usize);
-            join_all(representations.chunks(max_size).map(|chunk| async move {
+            let chunks = representations.chunks(max_size);
+            let responses = join_all(chunks.clone().map(|chunk| async move {
                 let mut vars = base_vars.clone();
                 vars.insert("batch".into(), Value::Array(chunk.to_vec()));
-                let items = match self.invoke(incoming, vars, timeout).await {
-                    Ok(Value::Array(items)) => items,
-                    Ok(_) => {
+                match self.invoke(incoming, vars, timeout).await? {
+                    Value::Array(items) => Ok(items),
+                    _ => {
                         self.log_failure(
                             ConnectorFailure::Response,
                             &"batch selection did not return an array",
                         );
-                        let error =
-                            Box::new(response::failure(self, ConnectorFailure::Response, None));
-                        return vec![Err(error); chunk.len()];
+                        Err(Box::new(response::failure(
+                            self,
+                            ConnectorFailure::Response,
+                            None,
+                        )))
                     }
-                    Err(error) => return vec![Err(error); chunk.len()],
+                }
+            }))
+            .await;
+            let mut results = Vec::with_capacity(representations.len());
+            for (chunk, response) in chunks.zip(responses) {
+                let items = match response {
+                    Ok(items) => items,
+                    Err(error) => {
+                        errors.push(*error);
+                        results.resize(results.len() + chunk.len(), Ok(Value::Null));
+                        continue;
+                    }
                 };
                 let by_key: HashMap<_, _> = items
                     .iter()
                     .filter_map(|item| Some((batch_key(item, &self.batch_key)?, item)))
                     .collect();
-                chunk
-                    .iter()
-                    .map(|representation| {
-                        let mapped = batch_key(representation, &self.batch_key)
-                            .and_then(|key| by_key.get(&key).copied())
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        Ok(mapped)
-                    })
-                    .collect()
-            }))
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+                results.extend(chunk.iter().map(|representation| {
+                    let mapped = batch_key(representation, &self.batch_key)
+                        .and_then(|key| by_key.get(&key).copied())
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    Ok(mapped)
+                }));
+            }
+            results
         };
         let mut data = Map::new();
-        let mut errors = Vec::new();
         for (alias, group, slots) in aliases {
             let mut entities = Vec::with_capacity(slots.len());
             for (index, slot) in slots.into_iter().enumerate() {
