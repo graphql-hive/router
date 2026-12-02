@@ -719,6 +719,10 @@ type Query
                 supergraph:
                     source: file
                     path: {supergraph_path}
+                error_masking:
+                    subgraphs:
+                        products:
+                            enabled: false
                 "#,
             ))
             .build()
@@ -804,6 +808,10 @@ type Query
                 supergraph:
                     source: file
                     path: {supergraph_path}
+                error_masking:
+                    subgraphs:
+                        products:
+                            enabled: false
                 "#,
             ))
             .build()
