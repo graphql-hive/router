@@ -233,8 +233,9 @@ fn object_shape(
 fn merge_shape(left: OutputShape, right: OutputShape) -> OutputShape {
     match (left, right) {
         (Null, _) | (_, Null) => Null,
+        (left, Missing) | (Missing, left) | (left, Unknown) | (Unknown, left) => left,
         (OneOf(a), OneOf(b)) if a.len().saturating_mul(b.len()) > 64 => {
-            // shortcut: drop coverage when independent spreads have too many combinations.
+            // shortcut: drop coverage above 64 combinations, preserve common fields if real mappings hit the cap.
             Unknown
         }
         (OneOf(items), right) => OutputShape::alternatives(
@@ -258,7 +259,6 @@ fn merge_shape(left: OutputShape, right: OutputShape) -> OutputShape {
             Object(a)
         }
         (Array(a), Array(b)) => Array(Box::new(merge_shape(*a, *b))),
-        (left, Missing) | (Missing, left) => left,
         (_, right) => right,
     }
 }
