@@ -4,16 +4,19 @@ type Query {
   shelf: [Publication!]!
 }
 
-interface Publication @key(fields: "id") {
+interface Publication @key(fields: "id") @key(fields: "code") {
   id: ID!
+  code: String!
 }
 
-type Map implements Publication @key(fields: "id") {
+type Map implements Publication @key(fields: "id") @key(fields: "code") {
   id: ID!
+  code: String!
   scale: Int
 }
 
-type Journal implements Publication @key(fields: "id") {
+type Journal implements Publication @key(fields: "id") @key(fields: "code") {
   id: ID!
+  code: String!
   issue: Int
 }
