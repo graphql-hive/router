@@ -1,0 +1,74 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.12", import: ["@shareable"])
+  @link(url: "https://specs.apollo.dev/connect/v0.3", as: "rest", import: [{name: "@connect", as: "@http"}])
+  @rest__source(
+    name: "catalog"
+    http: {
+      baseURL: "https://catalog.example.com/store?region=eu"
+      path: "$config.apiPath"
+      queryParams: "locale: $config.locale"
+      headers: [{name: "x-client-id", from: "x-shop-id"}]
+    }
+    errors: {message: "$.error.detail", extensions: "upstreamCode: error.code"}
+    isSuccess: "$status->lt(400)"
+  )
+
+type Query {
+  plants(limit: Int = 10, path: [String!]! = []): [Plant]
+    @http(
+      source: "catalog"
+      http: {GET: "/plants?order=name", path: "$args.path", queryParams: "limit: $args.limit"}
+      selection: "$.items { id: sku name: label }"
+    )
+  plant(id: ID!): Plant
+    @http(
+      id: "plantBySku"
+      source: "catalog"
+      http: {GET: "/plants/{$args.id}", headers: [{name: "x-token", value: "{$env.CATALOG_TOKEN}"}]}
+      selection: """id: sku name: label description origin: $response.headers."x-origin"->first"""
+      entity: true
+    )
+  catalogStatus: String @shareable
+    @http(http: {GET: "https://catalog.example.com/status"}, selection: "$")
+}
+
+type Plant {
+  id: ID!
+  name: String
+  description: String
+  origin: String
+  observations: [Observation]
+    @http(source: "catalog", http: {GET: "/plants/{$this.id}/observations"}, selection: "id")
+}
+
+type Observation
+  @http(
+    source: "catalog"
+    http: {GET: "/observations", queryParams: "id: $batch.id"}
+    selection: "id reference notes"
+    batch: {maxSize: 25}
+  )
+  @http(
+    source: "catalog"
+    http: {GET: "/observation/{$this.reference}"}
+    selection: "id reference notes"
+  ) {
+  id: ID!
+  reference: ID!
+  notes: String
+}
+
+type Mutation {
+  recordObservation(plant: ID!, notes: String!): Observation
+    @http(
+      source: "catalog"
+      http: {
+        POST: "/observations"
+        body: "sku: $args.plant notes: $args.notes"
+        headers: [{name: "Content-Type", value: "application/x-www-form-urlencoded"}]
+      }
+      selection: "id notes"
+      errors: {message: "$.detail"}
+      isSuccess: "$status->eq(201)"
+    )
+}

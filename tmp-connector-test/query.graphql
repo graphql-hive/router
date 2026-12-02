@@ -1,6 +1,0 @@
-query Q {
-  post(id: "1") {
-    id
-    title
-  }
-}

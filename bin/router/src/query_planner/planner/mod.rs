@@ -19,6 +19,7 @@ use crate::query_planner::{
         selection_set::{InlineFragmentSelection, SelectionSet},
     },
     connector_plan::ConnectorPlanBook,
+    connectors::{ConnectorDefinitions, ConnectorLoadError},
     consumer_schema::ConsumerSchema,
     graph::{edge::PlannerOverrideContext, error::GraphError, Graph},
     planner::{best::find_best_combination, fetch::fetch_graph::FetchGraph},
@@ -103,10 +104,13 @@ pub struct Planner {
     options: QueryPlannerOptions,
     /// Precompiled connector metadata (Apollo `@connect` / `@join__directive`), if any.
     pub connector_plan_book: Option<Arc<ConnectorPlanBook>>,
+    pub connectors: Option<ConnectorDefinitions>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum PlannerError {
+    #[error(transparent)]
+    ConnectorLoadError(#[from] ConnectorLoadError),
     #[error("failed to initalize relations graph: {0}")]
     GraphInitError(#[from] GraphError),
     #[error("failed to locate operation to execute")]
@@ -135,6 +139,10 @@ impl Planner {
         parsed_supergraph: &schema::Document<'static, String>,
         options: QueryPlannerOptions,
     ) -> Result<Self, PlannerError> {
+        let connectors = ConnectorDefinitions::from_supergraph(
+            parsed_supergraph,
+            &supergraph_state.known_subgraphs,
+        )?;
         let supergraph = Arc::new(supergraph_state);
         let graph = Graph::graph_from_supergraph_state(&supergraph)?;
 
@@ -145,14 +153,14 @@ impl Planner {
             unsafe { std::mem::transmute::<Graph<'_>, Graph<'static>>(graph) };
 
         let consumer_schema = ConsumerSchema::new_from_supergraph(parsed_supergraph, options.defer);
-        let connector_plan_book = ConnectorPlanBook::from_supergraph(&supergraph);
 
         Ok(Planner {
             graph,
             consumer_schema: Arc::new(consumer_schema),
             supergraph,
             options,
-            connector_plan_book,
+            connector_plan_book: None,
+            connectors,
         })
     }
 
