@@ -2834,6 +2834,7 @@ dependencies = [
  "graphql-differential",
  "graphql-tools",
  "headers-accept",
+ "heck 0.5.0",
  "hive-console-sdk",
  "http",
  "http-body-util",

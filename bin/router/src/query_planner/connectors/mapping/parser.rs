@@ -433,9 +433,9 @@ impl<'a> Parser<'a> {
                 let method = Method::parse(method)
                     .ok_or_else(|| self.error(format!("unknown method '{method}'")))?;
                 let args = if self.eat("(") {
-                    self.list(")", false, depth + 1)?
+                    Some(self.list(")", false, depth + 1)?)
                 } else {
-                    Vec::new()
+                    None
                 };
                 Step::Method(method, args)
             } else {
