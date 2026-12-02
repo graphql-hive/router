@@ -1,6 +1,7 @@
 //! The JSONSelection language used by connector declarations.
 
 mod eval;
+mod methods;
 mod parser;
 #[cfg(test)]
 mod tests;
@@ -47,7 +48,7 @@ enum Head {
 enum Step {
     Key(String),
     Optional,
-    Method(Method, Vec<Expr>),
+    Method(Method, Option<Vec<Expr>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
