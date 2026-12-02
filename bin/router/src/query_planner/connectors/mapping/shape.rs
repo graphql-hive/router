@@ -45,6 +45,18 @@ impl Selection {
         let mut reads = Reads::default();
         let result = reads.expr(&self.0, &None, &None);
         reads.record(result);
+        for observed in reads.observed.into_iter().rev() {
+            let read_more = reads
+                .paths
+                .range(observed.clone()..)
+                .next()
+                .is_some_and(|path| {
+                    path.variable == observed.variable && path.path.starts_with(&observed.path)
+                });
+            if !read_more {
+                reads.paths.insert(observed);
+            }
+        }
         reads.paths
     }
 }
@@ -350,6 +362,7 @@ fn camel_shape(shape: OutputShape, deep: bool) -> OutputShape {
 #[derive(Default)]
 struct Reads {
     paths: BTreeSet<VariablePath>,
+    observed: BTreeSet<VariablePath>,
     locals: Vec<(String, Option<VariablePath>)>,
 }
 
@@ -429,9 +442,7 @@ impl Reads {
                     }
                 }
                 if let Some(fields) = fields {
-                    if fields.is_empty() {
-                        self.record(path.take());
-                    }
+                    self.observed.extend(path.clone());
                     for field in fields {
                         let dependency = self.expr(&field.value, &path, &path);
                         self.record(dependency);
@@ -459,6 +470,7 @@ impl Reads {
                 let assignment = tail
                     .first()
                     .map_or_else(|| path.clone(), |expr| self.expr(expr, &path, dollar));
+                self.observed.extend(assignment.clone());
                 self.locals.push((name.clone(), assignment));
                 path
             }
@@ -466,7 +478,10 @@ impl Reads {
                 path.path.push(key.clone());
                 path
             }),
-            (Echo | Map, [arg, ..]) => self.expr(arg, &path, dollar),
+            (Echo | Map, [arg, ..]) => {
+                self.observed.extend(path.clone());
+                self.expr(arg, &path, dollar)
+            }
             (Filter | Find, [arg, ..]) => {
                 let predicate = self.expr(arg, &path, dollar);
                 self.record(predicate);

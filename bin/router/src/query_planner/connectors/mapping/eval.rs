@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use super::{Coalesce, Expr, Head, Member, Selection, Step};
 
 /// Values supplied by the caller for named Connector variables, without their `$` prefix.
+/// Evaluation never accesses the environment or request data directly.
 pub type Variables = HashMap<String, Value>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,6 +112,7 @@ impl Eval<'_> {
                     .collect(),
             )),
             Expr::Fields(fields) => Some(self.selection(fields, scope)),
+            // object literals share selection syntax but don't rebind $ or auto-map the input.
             Expr::Object(fields) => Some(self.object(fields, scope)),
             Expr::LegacyObject(fields) => Some(Value::Object(
                 fields
