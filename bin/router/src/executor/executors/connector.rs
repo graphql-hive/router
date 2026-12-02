@@ -10,7 +10,7 @@ use dashmap::DashMap;
 use futures::{future::join_all, stream::BoxStream};
 use graphql_tools::static_graphql::schema;
 use http::{response::Parts, HeaderMap, Request, Uri};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::Full;
 use serde_json::{json, Map, Value};
 use tokio::{sync::Semaphore, time::Instant};
 
@@ -31,11 +31,9 @@ use crate::{
 use super::{
     common::{SubgraphExecutionRequest, SubgraphExecutor},
     error::SubgraphExecutorError,
-    http::{acquire_slot, endpoint_host_port, until, HttpClientProvider},
+    http::{acquire_slot, endpoint_host_port, read_body, until, HttpClientProvider},
     map::{http_origin, SubgraphCircuitBreaker},
 };
-
-const MAX_CONNECTOR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct ConnectorExecutor {
     pub name: String,
@@ -58,7 +56,6 @@ enum ConnectorFailure {
     Response,
     Transport,
     Timeout,
-    Limit,
     CircuitOpen,
     Status,
     Unsupported,
@@ -117,7 +114,6 @@ impl SubgraphExecutor for ConnectorExecutor {
                 "Connector entity execution is not implemented",
             ));
         }
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let request_var = header_variable(&request.headers, &self.header_variables.request);
         let mut calls = fields.into_iter().map(|(key, group)| {
             let operation = &operation;
@@ -174,7 +170,7 @@ impl SubgraphExecutor for ConnectorExecutor {
                     )))
                 } else {
                     self.invoke(
-                        connector, source, service, occurrence, key, incoming, vars, deadline,
+                        connector, source, service, occurrence, key, incoming, vars, timeout,
                     )
                     .await
                 };
@@ -240,7 +236,7 @@ impl ConnectorExecutor {
         key: &str,
         incoming: &HeaderMap,
         mut vars: Variables,
-        deadline: Option<Instant>,
+        timeout: Option<Duration>,
     ) -> Result<Value, Box<GraphQLError>> {
         let Some(http) = connector.http.as_ref() else {
             return Ok(evaluate(&connector.selection, &json!({}), &vars).unwrap_or(Value::Null));
@@ -252,12 +248,9 @@ impl ConnectorExecutor {
         };
         let request = request::build(source.map(|source| &source.http), http, incoming, &vars)
             .map_err(|err| failure(err, None))?;
-        let (parts, body) = self
-            .send(request, deadline)
-            .await
-            .map_err(|(err, status)| {
-                failure(err, status.map(|status| (status, &Value::Null, &vars)))
-            })?;
+        let (parts, body) = self.send(request, timeout).await.map_err(|(err, status)| {
+            failure(err, status.map(|status| (status, &Value::Null, &vars)))
+        })?;
         let status = parts.status.as_u16();
         vars.insert("status".into(), Value::from(status));
         vars.insert(
@@ -293,8 +286,9 @@ impl ConnectorExecutor {
     async fn send(
         &self,
         request: Request<Full<Bytes>>,
-        deadline: Option<Instant>,
+        timeout: Option<Duration>,
     ) -> Result<(Parts, Bytes), (ConnectorFailure, Option<u16>)> {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let slot = (self.max_connections > 0).then(|| {
             self.slots
                 .entry(http_origin(request.uri()))
@@ -324,19 +318,10 @@ impl ConnectorExecutor {
                 .map_err(|_| (ConnectorFailure::Transport, None))?;
             let (parts, body) = response.into_parts();
             let status = Some(parts.status.as_u16());
-            let body = Limited::new(body, MAX_CONNECTOR_RESPONSE_BYTES);
-            let bytes = until(deadline, body.collect())
+            let bytes = until(deadline, read_body(body))
                 .await
                 .map_err(|_| (ConnectorFailure::Timeout, status))?
-                .map_err(|err| {
-                    let failure = if err.is::<LengthLimitError>() {
-                        ConnectorFailure::Limit
-                    } else {
-                        ConnectorFailure::Response
-                    };
-                    (failure, status)
-                })?
-                .to_bytes();
+                .map_err(|_| (ConnectorFailure::Response, status))?;
             Ok((parts, bytes))
         };
         if let Some(breaker) = &self.circuit_breaker {

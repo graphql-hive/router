@@ -231,19 +231,27 @@ async fn connectors_never_send_graphql_to_the_routing_url() {
 
 #[ntex::test]
 async fn connectors_mutations_execute_in_document_order() {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     let mut server = mockito::Server::new_async().await;
-    let router = runtime(&server.url(), "").await;
+    let router = runtime(
+        &server.url(),
+        "traffic_shaping:\n  all:\n    request_timeout: 500ms\n",
+    )
+    .await;
     let order = Arc::new(Mutex::new(Vec::new()));
-    for (path, content_type, body, id) in [
-        ("update", "application/json", r#"{"id":"one"}"#, "one"),
-        ("update", "application/json", r#"{"id":"two"}"#, "two"),
+    for (path, content_type, body, id, delay) in [
+        ("update", "application/json", r#"{"id":"one"}"#, "one", 350),
+        ("update", "application/json", r#"{"id":"two"}"#, "two", 250),
         (
             "submit",
             "application/x-www-form-urlencoded",
             "id=three+%26",
             "three",
+            0,
         ),
     ] {
         let order = order.clone();
@@ -254,9 +262,10 @@ async fn connectors_mutations_execute_in_document_order() {
             )
             .match_header("content-type", content_type)
             .match_body(body)
-            .with_body_from_request(move |_| {
+            .with_chunked_body(move |writer| {
+                std::thread::sleep(Duration::from_millis(delay));
                 order.lock().unwrap().push(id);
-                format!("\"{id}\"").into_bytes()
+                write!(writer, "\"{id}\"")
             })
             .create_async()
             .await;
@@ -280,12 +289,14 @@ async fn connectors_mutations_execute_in_document_order() {
 }
 
 #[ntex::test]
-async fn connectors_abort_oversized_bodies_without_discarding_other_aliases() {
+async fn connectors_read_large_bodies_without_a_default_cap() {
     let mut server = mockito::Server::new_async().await;
     let router = runtime(&server.url(), "").await;
+    let mut large = br#""large""#.to_vec();
+    large.resize(16 * 1024 * 1024 + 1, b' ');
     server
         .mock("GET", "/plain/huge")
-        .with_body(vec![b'x'; 16 * 1024 * 1024 + 1])
+        .with_body(large)
         .create_async()
         .await;
     server
@@ -302,13 +313,103 @@ async fn connectors_abort_oversized_bodies_without_discarding_other_aliases() {
         .await
         .json_body()
         .await;
-    let value: Value = serde_json::from_str(&response.to_string()).unwrap();
-    assert_eq!(value["data"], json!({"big":null,"small":"ok"}));
-    assert_eq!(value["errors"][0]["path"], json!(["big"]));
     assert_eq!(
-        value["errors"][0]["extensions"]["code"],
-        "CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED"
+        response,
+        sonic_rs::json!({"data":{"big":"large","small":"ok"}})
     );
+}
+
+#[ntex::test]
+async fn connectors_run_query_aliases_concurrently_over_http1() {
+    use std::time::Duration;
+
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(
+        &server.url(),
+        "traffic_shaping:\n  all:\n    allow_only_http2: true\n",
+    )
+    .await;
+    let host = server.host_with_port();
+    for path in ["/plain/left", "/plain/right"] {
+        server
+            .mock("GET", path)
+            .match_header("host", host.as_str())
+            .with_chunked_body(|writer| {
+                std::thread::sleep(Duration::from_millis(350));
+                writer.write_all(br#""ok""#)
+            })
+            .create_async()
+            .await;
+    }
+    let response = tokio::time::timeout(Duration::from_millis(600), async {
+        router
+            .send_graphql_request(
+                r#"{ a: plain(id: "left") b: plain(id: "right") }"#,
+                None,
+                None,
+            )
+            .await
+            .json_body()
+            .await
+    })
+    .await
+    .expect("query aliases did not finish concurrently");
+    assert_eq!(response, sonic_rs::json!({"data":{"a":"ok","b":"ok"}}));
+}
+
+#[ntex::test]
+async fn connectors_do_not_inherit_insecure_subgraph_tls() {
+    let (upstream, _) = crate::testkit::generate_tls_subgraph().await;
+    let router = runtime(
+        &upstream.url(),
+        "traffic_shaping:\n  all:\n    tls:\n      insecure_skip_ca_verification: true\n",
+    )
+    .await;
+    let response = router
+        .send_graphql_request(r#"{ plain(id: "tls") }"#, None, None)
+        .await
+        .json_body()
+        .await;
+    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(
+        response["errors"][0]["extensions"]["code"], "HTTP_CLIENT_ERROR",
+        "{response}"
+    );
+}
+
+#[ntex::test]
+async fn connectors_map_an_open_circuit_breaker_to_the_root_alias() {
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(&server.url(), "traffic_shaping:\n  all:\n    circuit_breaker:\n      enabled: true\n      volume_threshold: 3\n      error_threshold: 50%\n      reset_timeout: 30s\n").await;
+    let unavailable = server
+        .mock("GET", "/plain/unavailable")
+        .with_status(503)
+        .with_body("null")
+        .expect(4)
+        .create_async()
+        .await;
+    let query = r#"{ lookup: plain(id: "unavailable") local(value: "ok") }"#;
+    for expected in [
+        "CONNECTOR_FETCH",
+        "CONNECTOR_FETCH",
+        "CONNECTOR_FETCH",
+        "CONNECTOR_FETCH",
+        "REQUEST_CIRCUIT_BREAKER_OPEN",
+    ] {
+        let response = router
+            .send_graphql_request(query, None, None)
+            .await
+            .json_body()
+            .await;
+        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        assert_eq!(response["data"], json!({"lookup":null,"local":"ok"}));
+        assert_eq!(response["errors"][0]["path"], json!(["lookup"]));
+        assert_eq!(
+            response["errors"][0]["extensions"]["code"], expected,
+            "{response}"
+        );
+    }
+    unavailable.assert_async().await;
 }
 
 #[ntex::test]
