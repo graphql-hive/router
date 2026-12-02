@@ -252,14 +252,20 @@ fn all_benchmarks(c: &mut Criterion) {
         &[
             (
                 "many_connectors_rest",
-                "./benches/fixtures/many-connectors/connectors.supergraph.graphql",
-                "./benches/fixtures/many-connectors/operation.graphql",
+                "./fixture/many-connectors/connectors.supergraph.graphql",
+                "./fixture/many-connectors/operation.graphql",
                 None,
             ),
             (
                 "many_connectors_graphql",
-                "./benches/fixtures/many-connectors/graphql.supergraph.graphql",
-                "./benches/fixtures/many-connectors/operation.graphql",
+                "./fixture/many-connectors/graphql.supergraph.graphql",
+                "./fixture/many-connectors/operation.graphql",
+                None,
+            ),
+            (
+                "many_connectors_entities",
+                "./fixture/many-connectors/entities.supergraph.graphql",
+                "./fixture/many-connectors/entities-operation.graphql",
                 None,
             ),
         ],
