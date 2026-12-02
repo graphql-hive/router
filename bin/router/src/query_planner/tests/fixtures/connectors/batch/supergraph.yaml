@@ -1,0 +1,6 @@
+federation_version: =2.12.1
+subgraphs:
+  parcels:
+    routing_url: none
+    schema:
+      file: batch.graphql

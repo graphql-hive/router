@@ -73,6 +73,7 @@ pub struct SyntheticSubgraph {
     pub connector_index: usize,
     pub coordinate: String,
     pub key: Option<String>,
+    pub batch_key: Vec<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -233,6 +234,7 @@ pub fn expand(
                     connector_index: index,
                     coordinate,
                     key: None,
+                    batch_key: Vec::new(),
                 },
                 entries: BTreeSet::new(),
                 types: BTreeMap::new(),
@@ -510,6 +512,13 @@ impl Service {
         };
         if let Some(entry) = entry {
             let paths = input_paths(graph, connector);
+            if connector.position.field_name.is_none() {
+                self.metadata.batch_key = paths
+                    .iter()
+                    .filter(|path| path.variable == "batch")
+                    .map(|path| path.path.clone())
+                    .collect();
+            }
             let mut fields = FieldSet::default();
             let mut required = paths
                 .into_iter()
