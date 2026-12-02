@@ -10,6 +10,7 @@ use super::federation_spec::join_directive::{
 };
 
 pub mod mapping;
+use mapping::{Selection, StringTemplate};
 
 const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
 
@@ -48,34 +49,36 @@ pub struct Connector {
     pub position: ConnectorPosition,
     pub id: Option<String>,
     pub source: Option<String>,
-    pub selection: String,
+    pub selection: Selection,
     pub entity: bool,
     pub http: Option<ConnectHttp>,
     pub batch: Option<Batch>,
     pub errors: Option<Errors>,
-    pub is_success: Option<String>,
+    pub is_success: Option<Selection>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Source {
+#[serde(bound(deserialize = "S: DeserializeOwned, T: DeserializeOwned"))]
+pub struct Source<S = Selection, T = StringTemplate> {
     pub name: String,
     #[serde(deserialize_with = "deserialize_object")]
-    pub http: SourceHttp,
+    pub http: SourceHttp<S, T>,
     #[serde(default, deserialize_with = "deserialize_optional_object")]
-    pub errors: Option<Errors>,
-    pub is_success: Option<String>,
+    pub errors: Option<Errors<S>>,
+    pub is_success: Option<S>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SourceHttp {
+#[serde(bound(deserialize = "S: DeserializeOwned, T: DeserializeOwned"))]
+pub struct SourceHttp<S = Selection, T = StringTemplate> {
     #[serde(rename = "baseURL")]
-    pub base_url: String,
-    pub path: Option<String>,
-    pub query_params: Option<String>,
+    pub base_url: T,
+    pub path: Option<S>,
+    pub query_params: Option<S>,
     #[serde(default, deserialize_with = "deserialize_headers")]
-    pub headers: Vec<Header>,
+    pub headers: Vec<Header<T>>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, Deserialize, PartialEq, Eq)]
@@ -101,40 +104,44 @@ impl ConnectorHttpMethod {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(try_from = "ConnectHttpArguments")]
-pub struct ConnectHttp {
+#[serde(
+    try_from = "ConnectHttpArguments<S, T>",
+    bound(deserialize = "S: DeserializeOwned, T: DeserializeOwned")
+)]
+pub struct ConnectHttp<S = Selection, T = StringTemplate> {
     pub method: ConnectorHttpMethod,
-    pub url: String,
-    pub path: Option<String>,
-    pub query_params: Option<String>,
-    pub body: Option<String>,
-    pub headers: Vec<Header>,
+    pub url: T,
+    pub path: Option<S>,
+    pub query_params: Option<S>,
+    pub body: Option<S>,
+    pub headers: Vec<Header<T>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ConnectHttpArguments {
+#[serde(bound(deserialize = "S: DeserializeOwned, T: DeserializeOwned"))]
+struct ConnectHttpArguments<S, T> {
     #[serde(rename = "GET")]
-    get: Option<String>,
+    get: Option<T>,
     #[serde(rename = "POST")]
-    post: Option<String>,
+    post: Option<T>,
     #[serde(rename = "PUT")]
-    put: Option<String>,
+    put: Option<T>,
     #[serde(rename = "PATCH")]
-    patch: Option<String>,
+    patch: Option<T>,
     #[serde(rename = "DELETE")]
-    delete: Option<String>,
-    path: Option<String>,
-    query_params: Option<String>,
-    body: Option<String>,
+    delete: Option<T>,
+    path: Option<S>,
+    query_params: Option<S>,
+    body: Option<S>,
     #[serde(default, deserialize_with = "deserialize_headers")]
-    headers: Vec<Header>,
+    headers: Vec<Header<T>>,
 }
 
-impl TryFrom<ConnectHttpArguments> for ConnectHttp {
+impl<S, T> TryFrom<ConnectHttpArguments<S, T>> for ConnectHttp<S, T> {
     type Error = &'static str;
 
-    fn try_from(args: ConnectHttpArguments) -> Result<Self, Self::Error> {
+    fn try_from(args: ConnectHttpArguments<S, T>) -> Result<Self, Self::Error> {
         use ConnectorHttpMethod::*;
         let mut methods = [
             (Get, args.get),
@@ -162,30 +169,33 @@ impl TryFrom<ConnectHttpArguments> for ConnectHttp {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(try_from = "HeaderArguments")]
-pub struct Header {
+#[serde(
+    try_from = "HeaderArguments<T>",
+    bound(deserialize = "T: DeserializeOwned")
+)]
+pub struct Header<T = StringTemplate> {
     pub name: String,
-    pub value: HeaderValue,
+    pub value: HeaderValue<T>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum HeaderValue {
+pub enum HeaderValue<T = StringTemplate> {
     From(String),
-    Value(String),
+    Value(T),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HeaderArguments {
+struct HeaderArguments<T> {
     name: String,
     from: Option<String>,
-    value: Option<String>,
+    value: Option<T>,
 }
 
-impl TryFrom<HeaderArguments> for Header {
+impl<T> TryFrom<HeaderArguments<T>> for Header<T> {
     type Error = &'static str;
 
-    fn try_from(args: HeaderArguments) -> Result<Self, Self::Error> {
+    fn try_from(args: HeaderArguments<T>) -> Result<Self, Self::Error> {
         let value = match (args.from, args.value) {
             (Some(from), None) => HeaderValue::From(from),
             (None, Some(value)) => HeaderValue::Value(value),
@@ -198,9 +208,9 @@ impl TryFrom<HeaderArguments> for Header {
     }
 }
 
-fn deserialize_headers<'de, D: serde::Deserializer<'de>>(
+fn deserialize_headers<'de, T: DeserializeOwned, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Vec<Header>, D::Error> {
+) -> Result<Vec<Header<T>>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     if value.is_null() {
         return Ok(Vec::new());
@@ -242,9 +252,9 @@ pub struct Batch {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Errors {
-    pub message: Option<String>,
-    pub extensions: Option<String>,
+pub struct Errors<S = Selection> {
+    pub message: Option<S>,
+    pub extensions: Option<S>,
 }
 
 #[derive(Deserialize)]
@@ -255,12 +265,118 @@ struct ConnectArguments {
     selection: String,
     entity: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_optional_object")]
-    http: Option<ConnectHttp>,
+    http: Option<ConnectHttp<String, String>>,
     #[serde(default, deserialize_with = "deserialize_optional_object")]
     batch: Option<Batch>,
     #[serde(default, deserialize_with = "deserialize_optional_object")]
-    errors: Option<Errors>,
+    errors: Option<Errors<String>>,
     is_success: Option<String>,
+}
+
+impl Source<String, String> {
+    fn compile(self, version: ConnectVersion) -> Result<Source, String> {
+        Ok(Source {
+            name: self.name,
+            http: SourceHttp {
+                base_url: parse_template(version, "http.baseURL", &self.http.base_url)?,
+                path: parse_optional_selection(version, "http.path", self.http.path)?,
+                query_params: parse_optional_selection(
+                    version,
+                    "http.queryParams",
+                    self.http.query_params,
+                )?,
+                headers: compile_headers(version, self.http.headers)?,
+            },
+            errors: compile_errors(version, self.errors)?,
+            is_success: parse_optional_selection(version, "isSuccess", self.is_success)?,
+        })
+    }
+}
+
+impl ConnectHttp<String, String> {
+    fn compile(self, version: ConnectVersion) -> Result<ConnectHttp, String> {
+        Ok(ConnectHttp {
+            method: self.method,
+            url: parse_template(
+                version,
+                &format!("http.{}", self.method.as_str()),
+                &self.url,
+            )?,
+            path: parse_optional_selection(version, "http.path", self.path)?,
+            query_params: parse_optional_selection(version, "http.queryParams", self.query_params)?,
+            body: parse_optional_selection(version, "http.body", self.body)?,
+            headers: compile_headers(version, self.headers)?,
+        })
+    }
+}
+
+fn compile_errors(
+    version: ConnectVersion,
+    errors: Option<Errors<String>>,
+) -> Result<Option<Errors>, String> {
+    errors
+        .map(|errors| {
+            Ok(Errors {
+                message: parse_optional_selection(version, "errors.message", errors.message)?,
+                extensions: parse_optional_selection(
+                    version,
+                    "errors.extensions",
+                    errors.extensions,
+                )?,
+            })
+        })
+        .transpose()
+}
+
+fn compile_headers(
+    version: ConnectVersion,
+    headers: Vec<Header<String>>,
+) -> Result<Vec<Header>, String> {
+    headers
+        .into_iter()
+        .enumerate()
+        .map(|(index, header)| {
+            let value = match header.value {
+                HeaderValue::From(name) => HeaderValue::From(name),
+                HeaderValue::Value(value) => HeaderValue::Value(parse_template(
+                    version,
+                    &format!("http.headers[{index}].value"),
+                    &value,
+                )?),
+            };
+            Ok(Header {
+                name: header.name,
+                value,
+            })
+        })
+        .collect()
+}
+
+fn parse_selection(
+    version: ConnectVersion,
+    argument: &str,
+    value: &str,
+) -> Result<Selection, String> {
+    Selection::parse(value, version).map_err(|error| format!("{argument}: {error}"))
+}
+
+fn parse_optional_selection(
+    version: ConnectVersion,
+    argument: &str,
+    value: Option<String>,
+) -> Result<Option<Selection>, String> {
+    value
+        .as_deref()
+        .map(|value| parse_selection(version, argument, value))
+        .transpose()
+}
+
+fn parse_template(
+    version: ConnectVersion,
+    argument: &str,
+    value: &str,
+) -> Result<StringTemplate, String> {
+    StringTemplate::parse(value, version).map_err(|error| format!("{argument}: {error}"))
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -446,7 +562,9 @@ impl ConnectorDefinitions {
                         if type_name.is_some() {
                             return Err(fail("source must be declared on the schema".into()));
                         }
-                        let source: Source = decode_args(directive).map_err(fail)?;
+                        let source: Source<String, String> =
+                            decode_args(directive).map_err(fail)?;
+                        let source = source.compile(link.version).map_err(fail)?;
                         let name = source.name.clone();
                         if entry.sources.insert(name.clone(), source).is_some() {
                             return Err(fail(format!("duplicate source {name}")));
@@ -481,12 +599,22 @@ impl ConnectorDefinitions {
                             },
                             id: args.id,
                             source: args.source,
-                            selection: args.selection,
+                            selection: parse_selection(link.version, "selection", &args.selection)
+                                .map_err(fail)?,
                             entity: args.entity.unwrap_or_default(),
-                            http: args.http,
+                            http: args
+                                .http
+                                .map(|http| http.compile(link.version))
+                                .transpose()
+                                .map_err(fail)?,
                             batch: args.batch,
-                            errors: args.errors,
-                            is_success: args.is_success,
+                            errors: compile_errors(link.version, args.errors).map_err(fail)?,
+                            is_success: parse_optional_selection(
+                                link.version,
+                                "isSuccess",
+                                args.is_success,
+                            )
+                            .map_err(fail)?,
                         });
                     }
                 }
