@@ -1,0 +1,492 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use super::{methods::EXTERNAL_VARIABLES, Coalesce, Expr, Head, Member, Method, Selection, Step};
+
+/// The statically known part of the JSON result. `Unknown` never implies additional
+/// object fields. An unknown input collection is typed against the schema during expansion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputShape {
+    Unknown,
+    Missing,
+    Null,
+    Boolean,
+    Integer,
+    Number,
+    Text,
+    StringLiteral(String),
+    Array(Box<Self>),
+    Object(BTreeMap<String, Self>),
+    OneOf(Vec<Self>),
+}
+
+/// The properties read from a named Connector variable, without its `$` prefix.
+/// An empty path reads the whole variable; dynamic reads stop at the known prefix.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VariablePath {
+    pub variable: String,
+    pub path: Vec<String>,
+}
+
+impl Selection {
+    /// Analyzes selected output fields, list methods, and distinct `->match` branches.
+    pub fn output_shape(&self) -> OutputShape {
+        shape(
+            &self.0,
+            &OutputShape::Unknown,
+            &OutputShape::Unknown,
+            &mut Vec::new(),
+        )
+    }
+
+    /// Collects the paths that this selection may read from its external variables.
+    pub fn variable_paths(&self) -> BTreeSet<VariablePath> {
+        let mut reads = Reads::default();
+        let result = reads.expr(&self.0, &None, &None);
+        reads.record(result);
+        reads.paths
+    }
+}
+
+use OutputShape::*;
+
+impl OutputShape {
+    fn alternatives(shapes: impl IntoIterator<Item = Self>) -> Self {
+        let mut alternatives = Vec::new();
+        for shape in shapes {
+            match shape {
+                OneOf(items) => {
+                    for shape in items {
+                        if !alternatives.contains(&shape) {
+                            alternatives.push(shape);
+                        }
+                    }
+                }
+                shape if !alternatives.contains(&shape) => alternatives.push(shape),
+                _ => {}
+            }
+        }
+        match alternatives.len() {
+            0 => Missing,
+            1 => alternatives.pop().unwrap(),
+            _ => OneOf(alternatives),
+        }
+    }
+
+    fn key(&self, key: &str) -> Self {
+        match self {
+            Object(fields) => fields.get(key).cloned().unwrap_or(Missing),
+            Array(item) => Array(Box::new(item.key(key))),
+            OneOf(shapes) => Self::alternatives(shapes.iter().map(|shape| shape.key(key))),
+            Unknown => Unknown,
+            _ => Missing,
+        }
+    }
+
+    fn item(&self) -> &Self {
+        if let Array(item) = self {
+            item
+        } else {
+            self
+        }
+    }
+}
+
+fn shape(
+    expr: &Expr,
+    at: &OutputShape,
+    dollar: &OutputShape,
+    locals: &mut Vec<(String, OutputShape)>,
+) -> OutputShape {
+    match expr {
+        Expr::Literal(value) => match value {
+            Value::Null => Null,
+            Value::Bool(_) => Boolean,
+            Value::Number(number) if number.is_f64() => Number,
+            Value::Number(_) => Integer,
+            Value::String(text) => StringLiteral(text.clone()),
+            _ => unreachable!("compound literals are parsed into expressions"),
+        },
+        Expr::Array(items) => Array(Box::new(OutputShape::alternatives(
+            items.iter().map(|item| shape(item, at, dollar, locals)),
+        ))),
+        Expr::Fields(fields) => selection_shape(fields, at, locals),
+        Expr::Object(fields) | Expr::LegacyObject(fields) => {
+            object_shape(fields, at, dollar, locals)
+        }
+        Expr::Coalesce(op, items) => {
+            let mut result = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let found = shape(item, at, dollar, locals);
+                let final_operand = index + 1 == items.len();
+                match found {
+                    Missing if !final_operand => continue,
+                    Null if !final_operand && *op == Coalesce::Null => continue,
+                    Unknown | OneOf(_) => result.push(found),
+                    shape => {
+                        result.push(shape);
+                        break;
+                    }
+                }
+            }
+            OutputShape::alternatives(result)
+        }
+        Expr::Path(head, steps, fields) => {
+            let start = locals.len();
+            let mut result = match head {
+                Head::At => at.clone(),
+                Head::Dollar => dollar.clone(),
+                Head::Key(key) => dollar.key(key),
+                Head::Variable(name) => locals
+                    .iter()
+                    .rev()
+                    .find(|(var, _)| var == name)
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or(Unknown),
+                Head::Literal(expr) | Head::Expression(expr) => shape(expr, at, dollar, locals),
+            };
+            for step in steps {
+                result = match step {
+                    Step::Key(key) => result.key(key),
+                    Step::Optional if result == Null => Missing,
+                    Step::Optional => result,
+                    Step::Method(Method::As, args) => {
+                        if let Some(Expr::Path(Head::Variable(name), steps, None)) =
+                            args.as_deref().and_then(|args| args.first())
+                        {
+                            if steps.is_empty() && !EXTERNAL_VARIABLES.contains(&name.as_str()) {
+                                let assigned =
+                                    args.as_deref().and_then(|args| args.get(1)).map_or_else(
+                                        || result.clone(),
+                                        |expr| shape(expr, &result, dollar, locals),
+                                    );
+                                locals.push((name.clone(), assigned));
+                            }
+                        }
+                        result
+                    }
+                    Step::Method(method, args) => method_shape(
+                        *method,
+                        args.as_deref().unwrap_or_default(),
+                        result,
+                        dollar,
+                        locals,
+                    ),
+                };
+            }
+            if let Some(fields) = fields {
+                result = selection_shape(fields, &result, locals);
+            }
+            locals.truncate(start);
+            result
+        }
+    }
+}
+
+fn selection_shape(
+    fields: &[Member],
+    at: &OutputShape,
+    locals: &mut Vec<(String, OutputShape)>,
+) -> OutputShape {
+    match at {
+        Array(item) => Array(Box::new(selection_shape(fields, item, locals))),
+        OneOf(shapes) => {
+            OutputShape::alternatives(shapes.iter().map(|at| selection_shape(fields, at, locals)))
+        }
+        Missing => Missing,
+        _ => object_shape(fields, at, at, locals),
+    }
+}
+
+fn object_shape(
+    fields: &[Member],
+    at: &OutputShape,
+    dollar: &OutputShape,
+    locals: &mut Vec<(String, OutputShape)>,
+) -> OutputShape {
+    let mut result = Object(BTreeMap::new());
+    for member in fields {
+        let value = shape(&member.value, at, dollar, locals);
+        let fragment = match &member.name {
+            Some(key) if value != Missing => Object(BTreeMap::from([(key.clone(), value)])),
+            Some(_) => continue,
+            None => value,
+        };
+        result = merge_shape(result, fragment);
+    }
+    result
+}
+
+fn merge_shape(left: OutputShape, right: OutputShape) -> OutputShape {
+    match (left, right) {
+        (Null, _) | (_, Null) => Null,
+        (OneOf(a), OneOf(b)) if a.len().saturating_mul(b.len()) > 64 => {
+            // shortcut: drop coverage when independent spreads have too many combinations.
+            Unknown
+        }
+        (OneOf(items), right) => OutputShape::alternatives(
+            items
+                .into_iter()
+                .map(|item| merge_shape(item, right.clone())),
+        ),
+        (left, OneOf(items)) => OutputShape::alternatives(
+            items
+                .into_iter()
+                .map(|item| merge_shape(left.clone(), item)),
+        ),
+        (Object(mut a), Object(b)) => {
+            for (key, value) in b {
+                let value = match a.remove(&key) {
+                    Some(existing) => merge_shape(existing, value),
+                    None => value,
+                };
+                a.insert(key, value);
+            }
+            Object(a)
+        }
+        (Array(a), Array(b)) => Array(Box::new(merge_shape(*a, *b))),
+        (left, Missing) | (Missing, left) => left,
+        (_, right) => right,
+    }
+}
+
+fn method_shape(
+    method: Method,
+    args: &[Expr],
+    at: OutputShape,
+    dollar: &OutputShape,
+    locals: &mut Vec<(String, OutputShape)>,
+) -> OutputShape {
+    use Method::*;
+    match method {
+        Echo => args
+            .first()
+            .map_or(Missing, |expr| shape(expr, &at, dollar, locals)),
+        Match => OutputShape::alternatives(args.iter().filter_map(|pair| {
+            let Expr::Array(pair) = pair else {
+                return None;
+            };
+            let [_, value] = pair.as_slice() else {
+                return None;
+            };
+            Some(shape(value, &at, dollar, locals))
+        })),
+        Map => args.first().map_or(Missing, |expr| {
+            Array(Box::new(shape(expr, at.item(), dollar, locals)))
+        }),
+        Filter => Array(Box::new(at.item().clone())),
+        Find | First | Last => match at {
+            Array(inner) => *inner,
+            StringLiteral(value) if method != Find => {
+                let ch = if method == First {
+                    value.chars().next()
+                } else {
+                    value.chars().next_back()
+                };
+                ch.map_or(Missing, |ch| StringLiteral(ch.to_string()))
+            }
+            other => other,
+        },
+        Get => match (&at, args.first()) {
+            (Object(fields), Some(Expr::Literal(Value::String(key)))) => {
+                fields.get(key).cloned().unwrap_or(Missing)
+            }
+            (Array(item), _) => *item.clone(),
+            (Text | StringLiteral(_), _) => Text,
+            _ => Unknown,
+        },
+        Slice if matches!(at, StringLiteral(_)) => Text,
+        Slice | WithError | WithWarning => at,
+        As => unreachable!("handled by the path evaluator"),
+        Size | ParseInt => Integer,
+        Entries => Array(Box::new(Object(BTreeMap::from([
+            ("key".into(), Text),
+            ("value".into(), Unknown),
+        ])))),
+        Eq | Ne | Gt | Gte | Lt | Lte | Not | And | Or | In | Contains => Boolean,
+        Add | Sub | Mul | Mod
+            if at == Integer
+                && args
+                    .iter()
+                    .all(|arg| shape(arg, &at, dollar, locals) == Integer) =>
+        {
+            Integer
+        }
+        Add | Sub | Mul | Div | Mod => Number,
+        ToString | JsonStringify | Trim | TrimStart | TrimEnd | JoinNotNull => Text,
+        Split => Array(Box::new(Text)),
+        KeysToCamelCase | KeysToCamelCaseDeep => camel_shape(at, method == KeysToCamelCaseDeep),
+        JsonParse => Unknown,
+    }
+}
+
+fn camel_shape(shape: OutputShape, deep: bool) -> OutputShape {
+    use heck::ToLowerCamelCase;
+    match shape {
+        Object(fields) => Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key.to_lower_camel_case(),
+                        if deep {
+                            camel_shape(value, deep)
+                        } else {
+                            value
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        Array(item) if deep => Array(Box::new(camel_shape(*item, deep))),
+        OneOf(shapes) => {
+            OutputShape::alternatives(shapes.into_iter().map(|shape| camel_shape(shape, deep)))
+        }
+        other => other,
+    }
+}
+
+#[derive(Default)]
+struct Reads {
+    paths: BTreeSet<VariablePath>,
+    locals: Vec<(String, Option<VariablePath>)>,
+}
+
+impl Reads {
+    fn record(&mut self, path: Option<VariablePath>) {
+        self.paths.extend(path);
+    }
+
+    fn expr(
+        &mut self,
+        expr: &Expr,
+        at: &Option<VariablePath>,
+        dollar: &Option<VariablePath>,
+    ) -> Option<VariablePath> {
+        match expr {
+            Expr::Literal(_) => None,
+            Expr::Coalesce(_, items) | Expr::Array(items) => {
+                for item in items {
+                    let path = self.expr(item, at, dollar);
+                    self.record(path);
+                }
+                None
+            }
+            Expr::Fields(fields) | Expr::Object(fields) | Expr::LegacyObject(fields) => {
+                let anchor = if matches!(expr, Expr::Fields(_)) {
+                    at
+                } else {
+                    dollar
+                };
+                for field in fields {
+                    let path = self.expr(&field.value, at, anchor);
+                    self.record(path);
+                }
+                None
+            }
+            Expr::Path(head, steps, fields) => {
+                let mut path = match head {
+                    Head::At => at.clone(),
+                    Head::Dollar => dollar.clone(),
+                    Head::Variable(name) => self
+                        .locals
+                        .iter()
+                        .rev()
+                        .find(|(var, _)| var == name)
+                        .map(|(_, path)| path.clone())
+                        .unwrap_or_else(|| {
+                            EXTERNAL_VARIABLES
+                                .contains(&name.as_str())
+                                .then(|| VariablePath {
+                                    variable: name.clone(),
+                                    path: Vec::new(),
+                                })
+                        }),
+                    Head::Key(key) => dollar.clone().map(|mut path| {
+                        path.path.push(key.clone());
+                        path
+                    }),
+                    Head::Expression(expr) | Head::Literal(expr) => self.expr(expr, at, dollar),
+                };
+                let start = self.locals.len();
+                for step in steps {
+                    match step {
+                        Step::Key(key) => {
+                            if let Some(path) = &mut path {
+                                path.path.push(key.clone());
+                            }
+                        }
+                        Step::Optional => {}
+                        Step::Method(method, args) => {
+                            path = self.method(
+                                *method,
+                                args.as_deref().unwrap_or_default(),
+                                path,
+                                dollar,
+                            );
+                        }
+                    }
+                }
+                if let Some(fields) = fields {
+                    if fields.is_empty() {
+                        self.record(path.take());
+                    }
+                    for field in fields {
+                        let dependency = self.expr(&field.value, &path, &path);
+                        self.record(dependency);
+                    }
+                    path = None;
+                }
+                self.locals.truncate(start);
+                path
+            }
+        }
+    }
+
+    fn method(
+        &mut self,
+        method: Method,
+        args: &[Expr],
+        path: Option<VariablePath>,
+        dollar: &Option<VariablePath>,
+    ) -> Option<VariablePath> {
+        use Method::*;
+        match (method, args) {
+            (As, [Expr::Path(Head::Variable(name), steps, None), tail @ ..])
+                if steps.is_empty() && !EXTERNAL_VARIABLES.contains(&name.as_str()) =>
+            {
+                let assignment = tail
+                    .first()
+                    .map_or_else(|| path.clone(), |expr| self.expr(expr, &path, dollar));
+                self.locals.push((name.clone(), assignment));
+                path
+            }
+            (Get, [Expr::Literal(Value::String(key)), ..]) => path.map(|mut path| {
+                path.path.push(key.clone());
+                path
+            }),
+            (Echo | Map, [arg, ..]) => self.expr(arg, &path, dollar),
+            (Filter | Find, [arg, ..]) => {
+                let predicate = self.expr(arg, &path, dollar);
+                self.record(predicate);
+                path
+            }
+            (First | Last | As | WithError | WithWarning | Slice, _) => {
+                for arg in args {
+                    let dependence = self.expr(arg, &path, dollar);
+                    self.record(dependence);
+                }
+                path
+            }
+            _ => {
+                for arg in args {
+                    let dependence = self.expr(arg, &path, dollar);
+                    self.record(dependence);
+                }
+                self.record(path);
+                None
+            }
+        }
+    }
+}
