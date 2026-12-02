@@ -223,6 +223,19 @@ impl<'a> Parser<'a> {
                 explicit_spread,
                 value,
             });
+            if self
+                .source
+                .as_bytes()
+                .get(self.offset - 1)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                && self
+                    .rest()
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return Err(self.error("selection items cannot split an identifier or number"));
+            }
             if self.modern && self.separator(end, &mut comma_mode)? {
                 break;
             }
@@ -242,20 +255,15 @@ impl<'a> Parser<'a> {
         Ok(self.end(end))
     }
 
-    fn list(
-        &mut self,
-        end: &str,
-        allow_spaces: bool,
-        depth: usize,
-    ) -> Result<Vec<Expr>, ParseError> {
+    fn list(&mut self, end: &str, depth: usize) -> Result<Vec<Expr>, ParseError> {
         self.depth(depth)?;
         let mut items = Vec::new();
-        let mut comma_mode = (!allow_spaces).then_some(true);
         while !self.end(end) {
             items.push(self.expr(depth)?);
-            if self.separator(end, &mut comma_mode)? {
+            if self.end(end) {
                 break;
             }
+            self.expect(",")?;
         }
         self.expect(end)?;
         Ok(items)
@@ -294,11 +302,8 @@ impl<'a> Parser<'a> {
                 let mut members = Vec::new();
                 while !self.end("}") {
                     let key = self.key()?;
-                    let value = if self.eat(":") {
-                        self.expr(depth + 1)?
-                    } else {
-                        Expr::Path(Head::Key(key.clone()), Vec::new(), None)
-                    };
+                    self.expect(":")?;
+                    let value = self.expr(depth + 1)?;
                     members.push(Member {
                         name: Some(key),
                         explicit_spread: false,
@@ -314,7 +319,8 @@ impl<'a> Parser<'a> {
             self.expect("}")?;
             expr
         } else if self.eat("[") {
-            Expr::Array(self.list("]", self.modern, depth + 1)?)
+            // unlike selection sets, apollo's array parser still requires commas in v0.4.
+            Expr::Array(self.list("]", depth + 1)?)
         } else if matches!(self.rest().as_bytes().first(), Some(b'\'' | b'"')) {
             Expr::Literal(Value::String(self.key()?))
         } else if matches!(
@@ -329,7 +335,11 @@ impl<'a> Parser<'a> {
                 Some("null") => Expr::Literal(Value::Null),
                 _ => {
                     self.offset = start;
-                    return self.path(depth);
+                    let path = self.path(depth)?;
+                    if self.early && path.single_key().is_some() {
+                        return Err(self.error("a single-key expression must start with $."));
+                    }
+                    return Ok(path);
                 }
             }
         };
@@ -341,7 +351,11 @@ impl<'a> Parser<'a> {
             )
         {
             self.offset = start;
-            return self.path(depth);
+            let path = self.path(depth)?;
+            if self.early && path.single_key().is_some() {
+                return Err(self.error("a single-key expression must start with $."));
+            }
+            return Ok(path);
         }
         self.offset = after_literal;
         let steps = self.steps(depth)?;
@@ -433,7 +447,7 @@ impl<'a> Parser<'a> {
                 let method = Method::parse(method)
                     .ok_or_else(|| self.error(format!("unknown method '{method}'")))?;
                 let args = if self.eat("(") {
-                    Some(self.list(")", false, depth + 1)?)
+                    Some(self.list(")", depth + 1)?)
                 } else {
                     None
                 };
