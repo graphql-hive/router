@@ -866,7 +866,7 @@ fn rewrite_directives<'a>(
             return true;
         }
         let name = string_arg(dir, "name").unwrap_or_default().to_owned();
-        let connect_link = name == "link" && matches!(argument(&dir.arguments, "args"), Some(Value::Object(args)) if matches!(argument(args, "url"), Some(Value::String(url)) if url.starts_with(super::CONNECT_SPEC)));
+        let connect_link = name == "link" && is_connect_link(dir);
         let Some((_, graphs)) = dir.arguments.iter_mut().find(|(name, _)| name == "graphs") else {
             return true;
         };
@@ -887,12 +887,23 @@ fn rewrite_directives<'a>(
             if connect_link || name == origin.connect_directive || name == origin.source_directive {
                 continue;
             }
-            updated.extend(services.iter().filter(|service| &service.metadata.origin_graph == graph).filter_map(|service| target(service).map(|id| Value::Enum(id.into()))));
+            let replacements = services
+                .iter()
+                .filter(|service| &service.metadata.origin_graph == graph)
+                .filter_map(|service| target(service).map(|id| Value::Enum(id.into())));
+            updated.extend(replacements);
         }
         let retain = !updated.is_empty();
         *graphs = Value::List(updated);
         retain
     });
+}
+
+fn is_connect_link(dir: &Dir) -> bool {
+    let Some(Value::Object(args)) = argument(&dir.arguments, "args") else {
+        return false;
+    };
+    matches!(argument(args, "url"), Some(Value::String(url)) if url.starts_with(super::CONNECT_SPEC))
 }
 
 fn output_items<'a>(shape: &'a OutputShape, items: &mut Vec<&'a OutputShape>) {
