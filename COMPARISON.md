@@ -54,7 +54,7 @@ Status legend for the Hive column:
 | `@connect` on `@interfaceObject` | `tests/connect_on_type.rs:339` (`connect_on_interface_object`) | parsed at load | `connectors_supergraph.rs` | Tested with the composed `library` fixture. |
 | Multiple `@connect` on one type or field (repeatable, multiple keys) | yes | parsed at load | `connectors_supergraph.rs` | Repeatable type connectors are preserved rather than overwritten. |
 | Virtual connectors (`http` omitted, v0.4) | mapping-only execution | parsed at load | `connectors_supergraph.rs` | Execution pending. |
-| Fail fast at load on invalid or unsupported connectors | composition validation plus router-side parse | partial | `query_planner/connectors.rs` | Malformed declaration literals, unknown sources, and unsupported spec versions get coordinate diagnostics. Mapping validation is pending. |
+| Fail fast at load on invalid or unsupported connectors | composition validation plus router-side parse | partial | `query_planner/connectors.rs` | Malformed declaration literals, unknown sources, and unsupported spec versions get coordinate diagnostics with the subgraph name when known. Mapping validation is pending. |
 | Connector subgraph URL `none` | supported | tested at load | `e2e/src/connectors.rs` | Router starts with a composed supergraph using `none`; it does not register the connector graphs as GraphQL endpoints. |
 
 ### 3.2 Requests: URL
@@ -327,7 +327,7 @@ P1 replaced these groundwork tests with composed declaration-decoding tests and 
 What it gets right:
 
 - No Apollo crate is used or vendored. The grammar is hand-written (true, and needed given ELv2).
-- The e2e inventory lists the 18 tests that exist in `e2e/src/connectors.rs`. The "22 unit tests" count for `json_selection.rs` is correct.
+- The e2e inventory described the 18 groundwork tests in `e2e/src/connectors.rs` before they were removed in P1. The "22 unit tests" count for `json_selection.rs` is correct.
 - The default error `code: CONNECTOR_FETCH` plus `extensions.http.status` matches Apollo's `map_error` (`runtime/responses.rs:612`).
 - `@connect` headers override `@source` headers by name.
 - Null values in URL templates render as empty strings.
@@ -350,7 +350,7 @@ What is wrong, overclaimed or outdated:
 13. **Grammar block.** Presents `|`, `---`, `>`, `[n]`, the colon `match` form and `default` as part of "the Apollo grammar". They are Hive inventions that Apollo composition would reject. Missing: `??`/`?!`, `$config`/`$context`/`$env`/`$request`, `->as`, version-dependent semantics, top-level array semantics, `$` versus `@` scoping.
 14. **"Preview features (abstract types) - connect/v0.4".** Outdated. v0.4 is GA (Router 2.15, composition 2.14.1). The `preview-features#abstract-type-support` anchors no longer exist; the content moved to `/connectors/mapping/abstract-types`. v0.5 is the current preview.
 15. **"Interface return type + `__typename` dispatch (single concrete): Full".** The fixture uses `connect/v0.2` with an interface return, which Apollo composition rejects for versions before v0.4.
-16. **Planner tests list `isSuccess` status-list support.** That test (`connector_plan_book_is_success_status_list`) appears to fail (section 5.2).
+16. **Planner tests list `isSuccess` status-list support.** P1 removed that groundwork test (`connector_plan_book_is_success_status_list`).
 17. **No mention of** the connect spec version being ignored, runtime selection parsing, BatchFetch merging, multi-root-field fetches, aliases, request limits, `$config`, `override_url`, telemetry or debug extensions.
 
 Recommendation: replace the document with a short pointer to this file (or a trimmed matrix derived from it), and keep it honest by tying every "covered" entry to an e2e test that uses an Apollo-composed supergraph.
@@ -395,10 +395,10 @@ Medium:
 
 Low / housekeeping:
 
-28. The planner test `connector_plan_book_is_success_status_list` appears to fail (section 5.2).
-29. `tmp-connector-test/` is a scratch folder committed on the branch.
+28. **Resolved in P1:** Removed the groundwork planner test `connector_plan_book_is_success_status_list`.
+29. **Resolved in P1:** Removed the `tmp-connector-test/` scratch folder.
 30. `lib/node-addon` adds public fields (`connectorLabel`, `connectorLookupKey`) to the plan JSON. The plan JSON keeps `serviceName` as the subgraph name, where Apollo uses the label, so plan output differs for tooling that compares plans.
-31. Fixtures mix versions (supergraph-level `connect/v0.3` alongside per-subgraph `v0.2` `link` directives, `e2e/src/connectors.rs:21-24`) and use hand-made SDL instead of `rover supergraph compose` output.
+31. **Resolved in P1:** Replaced hand-written fixtures with Rover-composed supergraphs. The loader reads the connect spec version from each subgraph's link.
 
 ## 8. What is left to do
 
@@ -408,8 +408,8 @@ Milestones are ordered. Inside each milestone, items are roughly in priority ord
 
 1. **Pick the compatibility target**: Apollo-composed supergraphs for connect v0.1 to v0.4 (v0.5 later). Decide to drop the Hive-only dialect (string-template body, list `path`, object `queryParams`, `{name}` headers, `|`/`---`/`>`/`[n]`/`_`/colon match, extra methods), or gate it behind an explicit opt-in. Recommendation: drop it, since nothing composes to it.
 2. **Pick the planning model.** Option A (recommended): a clean-room *expansion* step at supergraph load. Every connector becomes a synthetic subgraph with derived keys (`$this`, `$batch`, `entity: true`), requirements for `$this` non-key fields, and a field set limited to what its selection produces. Hive's existing planner then produces correct fetches, entity hops and ordering, and `BatchFetch` stays safe because every synthetic subgraph is distinct. Option B: keep transport-on-fetch-node and teach the planner about connector boundaries (one fetch per connector or alias, entity hops, requirements). Option B touches many planner paths and keeps the heuristics.
-3. **Regenerate all fixtures** with `rover supergraph compose` from subgraph SDL (`tmp-connector-test/supergraph.yaml` already sketches this) and check the source SDL into the repo. Add real-world fixtures that mirror Apollo's runtime testdata scenarios (quickstart, steelthread, batch, url-properties, errors, nullability, selection, mutation, content-type, interface-object, variables). Write them from the public docs, not by copying the ELv2 files.
-4. Fix or remove the failing planner test, and remove `tmp-connector-test/`.
+3. **Compose fixtures with Rover.** The source SDL, pinned Rover configs, and generated supergraphs for the P1 scenarios are checked in under `bin/router/src/query_planner/tests/fixtures/connectors/`. The scenarios were written from the public docs.
+4. Removed the old fixture format, its planner test, and the scratch composition folder.
 
 ### M1. Mapping language core (depends on M0.1)
 

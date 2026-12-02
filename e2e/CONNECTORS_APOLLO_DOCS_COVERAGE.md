@@ -1,5 +1,7 @@
 # Apollo GraphOS Connectors — doc coverage vs this repo
 
+> Historical coverage only: P1 removed the groundwork tests listed below. P7 will rewrite this matrix using tests backed by composed supergraphs.
+
 This matrix maps [Apollo Connectors](https://www.apollographql.com/docs/graphos/connectors) documentation areas to **Hive Router** implementation status.  
 Legend: **Full** = implemented and covered by automated tests where noted.
 
