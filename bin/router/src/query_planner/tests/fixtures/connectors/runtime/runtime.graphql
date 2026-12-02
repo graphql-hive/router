@@ -27,6 +27,15 @@ type Query {
     @connect(http: { GET: "http://0.0.0.0:4200/plain/{$args.id}" }, selection: "$")
   local(value: String!): String
     @connect(selection: "$args.value")
+  inspection(id: ID!): String
+    @connect(
+      http: { GET: "http://0.0.0.0:4200/inspection/{$args.id}" }
+      selection: "$.answer"
+      isSuccess: "$.accepted"
+      errors: { message: "$.detail", extensions: "code: $(\"INSPECTION_FAILED\")" }
+    )
+  unsetVariables: String
+    @connect(selection: "[$config, $context, $env]->jsonStringify")
 }
 
 type Stock {
