@@ -50,6 +50,18 @@ pub struct ConnectorPosition {
     pub field_name: Option<String>,
 }
 
+fn connector_coordinate(
+    type_name: &str,
+    field_name: Option<&str>,
+    directive: &str,
+    subgraph: &str,
+) -> String {
+    match field_name {
+        Some(field) => format!("{type_name}.{field} @{directive} ({subgraph})"),
+        None => format!("{type_name} @{directive} ({subgraph})"),
+    }
+}
+
 #[derive(Debug)]
 pub struct Connector {
     pub position: ConnectorPosition,
@@ -549,10 +561,9 @@ impl ConnectorDefinitions {
                     continue;
                 }
                 let context = |subgraph: &str, reason| ConnectorLoadError {
-                    coordinate: match (type_name, field_name) {
-                        (Some(ty), Some(field)) => format!("{ty}.{field} @{name} ({subgraph})"),
-                        (Some(ty), None) => format!("{ty} @{name} ({subgraph})"),
-                        _ => format!("schema @{name} ({subgraph})"),
+                    coordinate: match type_name {
+                        Some(ty) => connector_coordinate(ty, field_name, name, subgraph),
+                        None => format!("schema @{name} ({subgraph})"),
                     },
                     reason,
                 };
