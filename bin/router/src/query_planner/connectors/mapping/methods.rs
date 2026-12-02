@@ -1,9 +1,10 @@
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use heck::ToLowerCamelCase;
 use serde_json::{json, Map, Number, Value};
 
-use super::eval::{Eval, Scope};
+use super::eval::{Eval, InputPath, Scope};
 use super::{Expr, Head, Method, ProblemKind};
 
 pub(super) const EXTERNAL_VARIABLES: &[&str] = &[
@@ -71,7 +72,7 @@ impl Eval<'_> {
                         None => Some(data.clone()),
                     };
                     if let Some(value) = value {
-                        self.locals.push((name.clone(), value));
+                        self.locals.push((name.clone(), Rc::new(value)));
                     }
                 } else {
                     fail(
@@ -95,7 +96,7 @@ impl Eval<'_> {
                 {
                     let path;
                     let input = if array.is_some() {
-                        path = [scope.input_path, &[Value::from(i)]].concat();
+                        path = InputPath::Index(scope.input_path, i);
                         scope.at(item, &path)
                     } else {
                         scope
@@ -476,7 +477,7 @@ impl Eval<'_> {
         }
     }
 
-    fn camel_case_keys(&mut self, input: &Value, deep: bool, path: &[Value]) -> Value {
+    fn camel_case_keys(&mut self, input: &Value, deep: bool, path: &InputPath<'_>) -> Value {
         match input {
             Value::Object(fields) => {
                 let mut result = Map::new();

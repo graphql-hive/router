@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
@@ -40,12 +42,49 @@ impl Selection {
     }
 }
 
+pub(super) enum InputPath<'a> {
+    Root,
+    Variable(&'a str),
+    Key(&'a Self, &'a str),
+    Index(&'a Self, usize),
+    Steps(&'a Self, &'a [Step]),
+}
+
+impl InputPath<'_> {
+    fn append(&self, path: &mut Vec<Value>) {
+        match self {
+            Self::Root => {}
+            Self::Variable(name) => path.push(Value::from(format!("${name}"))),
+            Self::Key(parent, key) => {
+                parent.append(path);
+                path.push(Value::from(*key));
+            }
+            Self::Index(parent, i) => {
+                parent.append(path);
+                path.push(Value::from(*i));
+            }
+            Self::Steps(parent, steps) => {
+                parent.append(path);
+                for step in *steps {
+                    match step {
+                        Step::Key(key) => path.push(Value::from(key.as_str())),
+                        Step::Method(method, _) => {
+                            path.push(Value::from(format!("->{}", method.name())))
+                        }
+                        Step::Optional => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Scope<'a> {
     pub(super) at: &'a Value,
-    pub(super) input_path: &'a [Value],
+    pub(super) input_path: &'a InputPath<'a>,
     dollar: &'a Value,
-    dollar_path: &'a [Value],
+    dollar_path: &'a InputPath<'a>,
 }
 
 impl<'a> Scope<'a> {
@@ -53,12 +92,12 @@ impl<'a> Scope<'a> {
         Self {
             at: input,
             dollar: input,
-            input_path: &[],
-            dollar_path: &[],
+            input_path: &InputPath::Root,
+            dollar_path: &InputPath::Root,
         }
     }
 
-    pub(super) fn at(self, at: &'a Value, input_path: &'a [Value]) -> Self {
+    pub(super) fn at(self, at: &'a Value, input_path: &'a InputPath<'a>) -> Self {
         Self {
             at,
             input_path,
@@ -69,7 +108,7 @@ impl<'a> Scope<'a> {
 
 pub(super) struct Eval<'a> {
     variables: &'a Variables,
-    pub(super) locals: Vec<(String, Value)>,
+    pub(super) locals: Vec<(String, Rc<Value>)>,
     pub(super) problems: Vec<Problem>,
 }
 
@@ -78,21 +117,25 @@ impl Eval<'_> {
         &mut self,
         kind: ProblemKind,
         message: impl Into<String>,
-        input_path: &[Value],
+        input_path: &InputPath<'_>,
     ) {
+        let mut path = Vec::new();
+        input_path.append(&mut path);
         self.problems.push(Problem {
             kind,
             message: message.into(),
-            input_path: input_path.to_vec(),
+            input_path: path,
             output_path: Vec::new(),
             extensions: None,
         });
     }
 
     pub(super) fn prepend_output(&mut self, start: usize, segment: impl Into<Value>) {
-        let segment = segment.into();
-        for problem in &mut self.problems[start..] {
-            problem.output_path.insert(0, segment.clone());
+        if start != self.problems.len() {
+            let segment = segment.into();
+            for problem in &mut self.problems[start..] {
+                problem.output_path.insert(0, segment.clone());
+            }
         }
     }
 
@@ -155,103 +198,112 @@ impl Eval<'_> {
         fields: Option<&[Member]>,
         scope: Scope<'_>,
     ) -> Option<Value> {
-        let mut path = scope.input_path.to_vec();
-        let mut value = match head {
-            Head::Dollar => {
-                path = scope.dollar_path.to_vec();
-                scope.dollar.clone()
-            }
-            Head::At => scope.at.clone(),
+        let local;
+        let head_path;
+        let (mut value, base) = match head {
+            Head::Dollar => (Cow::Borrowed(scope.dollar), scope.dollar_path),
+            Head::At => (Cow::Borrowed(scope.at), scope.input_path),
             Head::Key(key) => {
-                path = scope.dollar_path.to_vec();
-                self.key(
-                    scope.dollar,
+                let value = self.key(
+                    Cow::Borrowed(scope.dollar),
                     key,
-                    &mut path,
+                    scope.dollar_path,
                     matches!(steps.first(), Some(Step::Optional)),
-                )?
+                )?;
+                head_path = InputPath::Key(scope.dollar_path, key);
+                (value, &head_path)
             }
             Head::Variable(name) => {
-                let value = self
+                local = self
                     .locals
                     .iter()
                     .rev()
                     .find(|(var, _)| var == name)
-                    .map(|(_, value)| value)
-                    .or_else(|| self.variables.get(name));
-                if let Some(value) = value {
-                    path = vec![Value::from(format!("${name}"))];
-                    value.clone()
-                } else {
+                    .map(|(_, value)| Rc::clone(value));
+                let variables = self.variables;
+                let Some(value) = local.as_deref().or_else(|| variables.get(name)) else {
                     self.problem(
                         ProblemKind::Mapping,
                         format!("variable ${name} not found"),
-                        &path,
+                        scope.input_path,
                     );
                     return None;
-                }
+                };
+                head_path = InputPath::Variable(name);
+                (Cow::Borrowed(value), &head_path)
             }
-            Head::Expression(expr) | Head::Literal(expr) => self.expr(expr, scope)?,
+            Head::Expression(expr) | Head::Literal(expr) => {
+                (Cow::Owned(self.expr(expr, scope)?), scope.input_path)
+            }
         };
         let locals_start = self.locals.len();
         let result = (|| {
             for (index, step) in steps.iter().enumerate() {
                 match step {
                     Step::Key(key) => {
+                        let path = InputPath::Steps(base, &steps[..index]);
                         value = self.key(
-                            &value,
+                            value,
                             key,
-                            &mut path,
+                            &path,
                             matches!(steps.get(index + 1), Some(Step::Optional)),
                         )?;
                     }
                     Step::Optional if value.is_null() => return None,
                     Step::Optional => {}
                     Step::Method(method, args) => {
-                        path.push(Value::from(format!("->{}", method.name())));
-                        value = self.method(*method, args.as_deref(), scope.at(&value, &path))?;
+                        let path = InputPath::Steps(base, &steps[..=index]);
+                        value = Cow::Owned(self.method(
+                            *method,
+                            args.as_deref(),
+                            scope.at(&value, &path),
+                        )?);
                     }
                 }
             }
             if let Some(fields) = fields {
-                value = self.selection(fields, scope.at(&value, &path));
+                let path = InputPath::Steps(base, steps);
+                return Some(self.selection(fields, scope.at(&value, &path)));
             }
-            Some(value)
+            Some(value.into_owned())
         })();
         self.locals.truncate(locals_start);
         result
     }
 
-    fn key(
+    fn key<'value>(
         &mut self,
-        input: &Value,
+        input: Cow<'value, Value>,
         key: &str,
-        path: &mut Vec<Value>,
+        path: &InputPath<'_>,
         optional: bool,
-    ) -> Option<Value> {
-        let result = match input {
-            Value::Array(values) => Some(Value::Array(
+    ) -> Option<Cow<'value, Value>> {
+        if let Value::Array(values) = input.as_ref() {
+            return Some(Cow::Owned(Value::Array(
                 values
                     .iter()
                     .enumerate()
                     .map(|(i, value)| {
-                        path.push(Value::from(i));
+                        let path = InputPath::Index(path, i);
                         let start = self.problems.len();
-                        let output = self.key(value, key, path, false).unwrap_or(Value::Null);
+                        let output = self.key(Cow::Borrowed(value), key, &path, false);
                         self.prepend_output(start, i);
-                        path.truncate(path.len() - 2);
-                        output
+                        output.map_or(Value::Null, Cow::into_owned)
                     })
                     .collect(),
-            )),
-            _ => input.get(key).cloned(),
+            )));
+        }
+        let report_missing = !optional || !input.is_object();
+        let result = match input {
+            Cow::Borrowed(input) => input.get(key).map(Cow::Borrowed),
+            Cow::Owned(Value::Object(mut fields)) => fields.swap_remove(key).map(Cow::Owned),
+            Cow::Owned(_) => None,
         };
-        path.push(Value::from(key));
-        if result.is_none() && (!optional || !input.is_object()) {
+        if result.is_none() && report_missing {
             self.problem(
                 ProblemKind::Mapping,
                 format!("property '{key}' not found"),
-                path,
+                &InputPath::Key(path, key),
             );
         }
         result
@@ -264,7 +316,7 @@ impl Eval<'_> {
                     .iter()
                     .enumerate()
                     .map(|(i, value)| {
-                        let path = [scope.input_path, &[Value::from(i)]].concat();
+                        let path = InputPath::Index(scope.input_path, i);
                         let start = self.problems.len();
                         let output = self.selection(fields, scope.at(value, &path));
                         self.prepend_output(start, i);
@@ -325,7 +377,7 @@ impl Eval<'_> {
         result
     }
 
-    fn merge(&mut self, target: &mut Value, source: Value, path: &[Value]) {
+    fn merge(&mut self, target: &mut Value, source: Value, path: &InputPath<'_>) {
         match (target, source) {
             (Value::Object(target), Value::Object(source)) => {
                 for (key, value) in source {

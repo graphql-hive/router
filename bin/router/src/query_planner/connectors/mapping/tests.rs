@@ -441,15 +441,44 @@ fn input_dependencies_follow_selections_and_local_bindings() {
 
 #[test]
 fn projected_problem_paths() {
-    let (_, problems) = Selection::parse("titles: $.books.title", V0_4)
-        .unwrap()
-        .apply(
-            &json!({"books": [{"title": "Intro"}, {}]}),
-            &Variables::default(),
-        );
-    assert_eq!(
-        problems[0].input_path,
-        vec![json!("books"), json!(1), json!("title")]
-    );
-    assert_eq!(problems[0].output_path, vec![json!("titles"), json!(1)]);
+    let input = json!({"books": [{"title": "Intro"}, {}]});
+    let vars = Variables::from([("args".into(), input.clone())]);
+    for (text, expected, input_path, output_path) in [
+        (
+            "titles: $.books.title",
+            Some(json!({"titles": ["Intro", null]})),
+            vec![json!("books"), json!(1), json!("title")],
+            vec![json!("titles"), json!(1)],
+        ),
+        (
+            "$args.books->echo(@).title",
+            Some(json!(["Intro", null])),
+            vec![
+                json!("$args"),
+                json!("books"),
+                json!("->echo"),
+                json!(1),
+                json!("title"),
+            ],
+            vec![json!(1)],
+        ),
+        (
+            "$.books->first { title missing: $.details?.name extra: @.extra }",
+            Some(json!({"title": "Intro"})),
+            vec![json!("books"), json!("->first"), json!("extra")],
+            vec![json!("extra")],
+        ),
+        (
+            "$.books->first->echo($.missing)",
+            None,
+            vec![json!("missing")],
+            vec![],
+        ),
+    ] {
+        let (value, problems) = Selection::parse(text, V0_4).unwrap().apply(&input, &vars);
+        assert_eq!(value, expected, "{text}");
+        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+        assert_eq!(problems[0].input_path, input_path, "{text}");
+        assert_eq!(problems[0].output_path, output_path, "{text}");
+    }
 }
