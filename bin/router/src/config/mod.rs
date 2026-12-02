@@ -15,6 +15,7 @@ pub mod jwt_auth;
 pub mod laboratory;
 pub mod limits;
 pub mod log;
+pub mod mcp;
 pub mod override_labels;
 pub mod override_subgraph_urls;
 pub mod persisted_documents;
@@ -194,6 +195,10 @@ pub struct HiveRouterConfig {
 
     #[serde(default)]
     pub cache: cache::CacheConfig,
+
+    /// Model Context Protocol (MCP) server for AI agents.
+    #[serde(default)]
+    pub mcp: mcp::McpConfig,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -268,6 +273,10 @@ impl HiveRouterConfig {
             + u64::from(self.http.shutdown_timeout.subsec_nanos() > 0);
 
         Seconds(u16::try_from(secs).unwrap_or(u16::MAX))
+    }
+
+    pub fn mcp_path(&self) -> Option<&str> {
+        self.mcp.enabled.then_some(self.mcp.path.as_str())
     }
 
     pub fn graphql_path(&self) -> &str {

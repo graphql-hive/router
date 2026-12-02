@@ -11,6 +11,7 @@ pub mod error;
 pub mod executor;
 mod http_utils;
 mod jwt;
+pub mod mcp;
 pub mod pipeline;
 pub mod plugins;
 pub mod query_planner;
@@ -703,7 +704,8 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
     };
 
     // after callback config check because there we decide if callback_path should be set
-    let paths = RouterPaths::new(graphql_path.clone(), websocket_path, callback_path);
+    let paths = RouterPaths::new(graphql_path.clone(), websocket_path, callback_path)
+        .with_mcp(router_config.mcp_path().map(str::to_string));
     paths.detect_conflicts(&prometheus)?;
 
     let graphql_path = graphql_path.to_string();
@@ -920,6 +922,7 @@ pub struct RouterPaths {
     pub graphql: String,
     websocket: Option<String>,
     callback: Option<String>,
+    mcp: Option<String>,
     pub health: String,
     pub readiness: String,
 }
@@ -930,9 +933,16 @@ impl RouterPaths {
             graphql,
             websocket,
             callback,
+            mcp: None,
             health: "/health".to_string(),
             readiness: "/readiness".to_string(),
         }
+    }
+
+    /// Serves the MCP endpoint at `path` when it's set.
+    pub fn with_mcp(mut self, path: Option<String>) -> Self {
+        self.mcp = path;
+        self
     }
 
     pub fn detect_conflicts(
@@ -955,6 +965,10 @@ impl RouterPaths {
 
         if let Some(cb) = self.callback.as_deref() {
             paths.push(("callback", cb));
+        }
+
+        if let Some(mcp) = self.mcp.as_deref() {
+            paths.push(("mcp", mcp));
         }
 
         if let Some(prom) = prometheus {
@@ -1006,6 +1020,20 @@ pub fn configure_ntex_app(
                 }))
                 .route(web::get().to_with_state(ws_index)),
         );
+    }
+
+    // before the graphql route, which may be `/` and would swallow it
+    if let Some(mcp_path) = &paths.mcp {
+        let well_known = mcp::PROTECTED_RESOURCE_PATH;
+        cfg.route(mcp_path.as_str(), web::to_with_state(mcp::mcp_handler))
+            .route(
+                &format!("{well_known}{mcp_path}"),
+                web::get().to_with_state(mcp::protected_resource_handler),
+            )
+            .route(
+                well_known,
+                web::get().to_with_state(mcp::protected_resource_handler),
+            );
     }
 
     cfg.route(

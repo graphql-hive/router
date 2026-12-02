@@ -483,6 +483,8 @@ pub struct RouterSharedState {
     pub active_subscriptions: ActiveSubscriptions,
     /// The storage manager for the router.
     pub storage_manager: Arc<StorageManager>,
+    /// The MCP server, when `mcp.enabled` is on.
+    pub mcp: Option<crate::mcp::McpRuntime>,
     laboratory_html: OnceLock<Bytes>,
 }
 
@@ -543,6 +545,7 @@ impl RouterSharedState {
             long_lived_client_count: Arc::new(AtomicUsize::new(0)),
             active_subscriptions,
             storage_manager,
+            mcp: crate::mcp::McpRuntime::new(&router_config.mcp),
             laboratory_html: OnceLock::new(),
         })
     }

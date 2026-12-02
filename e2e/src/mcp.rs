@@ -1,0 +1,374 @@
+#[cfg(test)]
+mod mcp_e2e_tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use jsonwebtoken::{encode, EncodingKey};
+    use sonic_rs::{json, JsonContainerTrait, JsonValueTrait, Value};
+
+    use crate::testkit::{some_header_map, ClientResponseExt, TestRouter, TestSubgraphs};
+
+    fn fixtures(dir: &str) -> String {
+        format!("{}/fixtures/{dir}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn rpc(method: &str, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+    }
+
+    fn call(name: &str, arguments: Value) -> Value {
+        rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+    }
+
+    fn token(sub: &str) -> String {
+        let exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        encode(
+            &jsonwebtoken::Header {
+                alg: jsonwebtoken::Algorithm::RS512,
+                kid: Some("test_id".to_string()),
+                ..Default::default()
+            },
+            &json!({ "sub": sub, "iat": 1516239022, "exp": exp }),
+            &EncodingKey::from_rsa_pem(include_bytes!("../jwks.rsa512.pem")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn tool_names(list: &Value) -> Vec<String> {
+        list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[ntex::test]
+    async fn lists_and_calls_operation_tools() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                r#"
+                mcp:
+                  enabled: true
+                  instructions: Use get_user for people.
+                  operations:
+                    - directory: {}
+                "#,
+                fixtures("mcp")
+            ))
+            .build()
+            .start()
+            .await;
+
+        let init = router
+            .send_post_request(
+                "/mcp",
+                rpc("initialize", json!({ "protocolVersion": "2025-11-25" })),
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(init["result"]["instructions"], "Use get_user for people.");
+
+        let list = router
+            .send_post_request("/mcp", rpc("tools/list", json!({})), None)
+            .await
+            .json_body()
+            .await;
+        assert_eq!(tool_names(&list), vec!["get_user", "list_users"]);
+
+        let get_user = &list["result"]["tools"][0];
+        assert_eq!(get_user["description"], "Look up one user by id.");
+        assert_eq!(get_user["title"], "GetUser");
+        assert_eq!(
+            get_user["annotations"],
+            json!({ "readOnlyHint": true, "openWorldHint": false })
+        );
+        assert_eq!(get_user["inputSchema"]["required"], json!(["id"]));
+        assert_eq!(
+            get_user["inputSchema"]["properties"]["id"]["description"],
+            "The user's id."
+        );
+        assert_eq!(get_user["outputSchema"]["type"], "object");
+        // list_users narrows to a list, MCP output schemas must be objects
+        assert!(list["result"]["tools"][1].get("outputSchema").is_none());
+
+        let res = router
+            .send_post_request("/mcp", call("get_user", json!({ "id": "1" })), None)
+            .await
+            .json_body()
+            .await;
+        let result = &res["result"];
+        assert_eq!(result["isError"], false, "{res}");
+        assert_eq!(result["structuredContent"]["user"]["id"], "1");
+        let text: Value =
+            sonic_rs::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text["user"]["id"], "1");
+
+        // the fragment goes along with the operation, `output_path` picks the list
+        let res = router
+            .send_post_request("/mcp", call("list_users", json!({})), None)
+            .await
+            .json_body()
+            .await;
+        let text: Value =
+            sonic_rs::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(text.as_array().unwrap().len() > 1, "{res}");
+        assert!(text[0].get("username").is_some(), "{res}");
+
+        let res = router
+            .send_post_request("/mcp", call("nope", json!({})), None)
+            .await
+            .json_body()
+            .await;
+        assert_eq!(res["error"]["code"], -32602);
+
+        // notifications get no body
+        let res = router
+            .send_post_request(
+                "/mcp",
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                None,
+            )
+            .await;
+        assert_eq!(res.status().as_u16(), 202);
+    }
+
+    #[ntex::test]
+    async fn explore_tools() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                mcp:
+                  enabled: true
+                  explore:
+                    enabled: true
+                    execute: queries
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let list = router
+            .send_post_request("/mcp", rpc("tools/list", json!({})), None)
+            .await
+            .json_body()
+            .await;
+        assert_eq!(
+            tool_names(&list),
+            vec!["search", "introspect", "validate", "execute"]
+        );
+
+        let text = |res: &Value| {
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let res = router
+            .send_post_request("/mcp", call("search", json!({ "terms": "user" })), None)
+            .await
+            .json_body()
+            .await;
+        assert!(text(&res).contains("type User"), "{res}");
+
+        let res = router
+            .send_post_request(
+                "/mcp",
+                call("introspect", json!({ "type": "User", "depth": 0 })),
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        assert!(text(&res).starts_with("type User"), "{res}");
+
+        // a guessed field gets the real type back as a hint
+        let res = router
+            .send_post_request(
+                "/mcp",
+                call("execute", json!({ "query": "{ me { nme } }" })),
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        assert_eq!(res["result"]["isError"], true);
+        assert!(text(&res).contains("Types mentioned above"), "{res}");
+        assert!(text(&res).contains("username"), "{res}");
+
+        let res = router
+            .send_post_request(
+                "/mcp",
+                call("execute", json!({ "query": "{ me { id } }" })),
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+
+        let res = router
+            .send_post_request(
+                "/mcp",
+                call(
+                    "execute",
+                    json!({ "query": "mutation { reentryTest { __typename } }" }),
+                ),
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        assert_eq!(res["result"]["isError"], true);
+        assert!(text(&res).contains("mutations aren't allowed"), "{res}");
+    }
+
+    #[ntex::test]
+    async fn jwt_challenge_discovery_and_inject() {
+        let jwks = format!("{}/jwks.rsa512.json", env!("CARGO_MANIFEST_DIR"));
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                r#"
+                jwt:
+                  enabled: true
+                  require_authentication: true
+                  jwks_providers:
+                    - source: file
+                      path: {jwks}
+                mcp:
+                  enabled: true
+                  operations:
+                    - directory: {ops}
+                  auth:
+                    resource: https://api.example.com/mcp
+                    authorization_servers: [https://auth.example.com]
+                    scopes_supported: [graph:read]
+                "#,
+                jwks = jwks,
+                ops = fixtures("mcp-jwt"),
+            ))
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_post_request("/mcp", rpc("tools/list", json!({})), None)
+            .await;
+        assert_eq!(res.status().as_u16(), 401);
+        assert_eq!(
+            res.headers()
+                .get("www-authenticate")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            r#"Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp""#
+        );
+
+        let metadata = router
+            .serv()
+            .get("/.well-known/oauth-protected-resource/mcp")
+            .send()
+            .await
+            .unwrap()
+            .json_body()
+            .await;
+        assert_eq!(metadata["resource"], "https://api.example.com/mcp");
+        assert_eq!(
+            metadata["authorization_servers"],
+            json!(["https://auth.example.com"])
+        );
+        assert_eq!(metadata["scopes_supported"], json!(["graph:read"]));
+
+        let headers = || {
+            some_header_map! {
+                http::header::AUTHORIZATION => format!("Bearer {}", token("2"))
+            }
+        };
+        let list = router
+            .send_post_request("/mcp", rpc("tools/list", json!({})), headers())
+            .await
+            .json_body()
+            .await;
+        // `$id` is injected, so the agent sees no inputs
+        let me = &list["result"]["tools"][0];
+        assert_eq!(me["name"], "me");
+        assert!(me["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .is_empty());
+
+        // even when the agent tries, the id comes from the token
+        let res = router
+            .send_post_request("/mcp", call("me", json!({ "id": "1" })), headers())
+            .await
+            .json_body()
+            .await;
+        assert_eq!(res["result"]["structuredContent"]["id"], "2", "{res}");
+    }
+
+    #[ntex::test]
+    async fn picks_up_operation_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "hive-router-mcp-e2e-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.graphql"), "query A { me { id } }").unwrap();
+
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                r#"
+                mcp:
+                  enabled: true
+                  poll_interval: 100ms
+                  operations:
+                    - directory: {}
+                "#,
+                dir.display()
+            ))
+            .build()
+            .start()
+            .await;
+
+        let list = || async {
+            tool_names(
+                &router
+                    .send_post_request("/mcp", rpc("tools/list", json!({})), None)
+                    .await
+                    .json_body()
+                    .await,
+            )
+        };
+        assert_eq!(list().await, vec!["a"]);
+
+        // a broken operation is skipped, the good one stays
+        std::fs::write(dir.join("b.graphql"), "query B { me { nope } }").unwrap();
+        std::fs::write(dir.join("c.graphql"), "query C { users { id } }").unwrap();
+        ntex::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(list().await, vec!["a", "c"]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
