@@ -227,6 +227,33 @@ fn method_problems_do_not_replace_successful_results() {
 }
 
 #[test]
+fn templates_render_only_scalar_holes_and_escape_dynamic_urls() {
+    let vars = Variables::from([(
+        "args".into(),
+        json!({"slug": "a/b?x=é%20", "parts": ["A", "B"], "empty": null}),
+    )]);
+    let template = StringTemplate::parse("/v1/{$args.slug}\n?q={$args.parts->joinNotNull(',')}&fixed=%2F&nil={$args.empty}&missing={$args.missing}", V0_4).unwrap();
+    let (url, problems) = template.render(&vars, TemplateMode::Url).unwrap();
+    assert_eq!(
+        url,
+        "/v1/a%2Fb%3Fx%3D%C3%A9%2520?q=A%2CB&fixed=%2F&nil=&missing="
+    );
+    assert_eq!(problems.len(), 1);
+    let (value, _) =
+        StringTemplate::parse("Bearer {$args.slug}\t/\n{$({ value: '}' }).value}", V0_4)
+            .unwrap()
+            .render(&vars, TemplateMode::Header)
+            .unwrap();
+    assert_eq!(value, "Bearer a/b?x=é%20/}");
+    assert!(StringTemplate::parse("{$args.parts}", V0_4)
+        .unwrap()
+        .render(&vars, TemplateMode::Header)
+        .is_err());
+    assert!(StringTemplate::parse("{$args.parts", V0_4).is_err());
+    assert!(StringTemplate::parse("x{$args.parts | 0}", V0_4).is_err());
+}
+
+#[test]
 fn projected_problem_paths() {
     let (_, problems) = Selection::parse("titles: $.books.title", V0_4)
         .unwrap()
