@@ -1,0 +1,3 @@
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.14", import: ["@key"])
+type Query { recent: [Book] }
+type Book @key(fields: "id", resolvable: false) { id: ID! }

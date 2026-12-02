@@ -13,6 +13,54 @@ const CATALOG: &str = include_str!("fixtures/connectors/catalog/supergraph.graph
 const LIBRARY: &str = include_str!("fixtures/connectors/library/supergraph.graphql");
 const REPORTS: &str = include_str!("fixtures/connectors/reports/supergraph.graphql");
 const INVENTORY: &str = include_str!("fixtures/connectors/inventory/supergraph.graphql");
+const NODES: &str = include_str!("fixtures/connectors/nodes/supergraph.graphql");
+
+#[test]
+fn plans_interface_entities_and_interface_only_results() {
+    use super::testkit::build_query_plan_from_sdl;
+    use crate::query_planner::utils::parsing::parse_operation;
+
+    let plan = build_query_plan_from_sdl(
+        NODES,
+        parse_operation("{ recent { title } nodes { id ... on Film { director } } }"),
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    insta::assert_snapshot!(plan);
+}
+
+#[test]
+fn response_mappings_do_not_contribute_to_entity_keys() {
+    use crate::query_planner::connectors::{expand::expand, ConnectorDefinitions, Errors};
+
+    let original = parse_schema(CATALOG);
+    let mut definitions = ConnectorDefinitions::from_supergraph(&original)
+        .unwrap()
+        .unwrap();
+    let catalog = definitions.graphs.get_mut("CATALOG").unwrap();
+    let version = catalog.version;
+    let errors = || Errors {
+        message: Some(Selection::parse("$this.description", version).unwrap()),
+        extensions: Some(Selection::parse("extra: $this.name", version).unwrap()),
+    };
+    let is_success = || Some(Selection::parse("$this.name", version).unwrap());
+    let source = catalog.sources.get_mut("catalog").unwrap();
+    source.errors = Some(errors());
+    source.is_success = is_success();
+    let connector = catalog
+        .connectors
+        .iter_mut()
+        .find(|connector| connector.position.field_name.as_deref() == Some("observations"))
+        .unwrap();
+    connector.errors = Some(errors());
+    connector.is_success = is_success();
+    let (_, synthetic) = expand(&original, &definitions).unwrap();
+    assert_eq!(
+        synthetic["catalog_Plant_observations_0"].key.as_deref(),
+        Some("id")
+    );
+}
 
 #[test]
 fn expands_join_metadata_without_changing_the_consumer_schema() {
