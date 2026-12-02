@@ -1126,7 +1126,6 @@ pub struct SupergraphObjectType {
     pub fields: HashMap<String, SupergraphField>,
     pub join_type: Vec<JoinTypeDirective>,
     pub join_implements: Vec<JoinImplementsDirective>,
-    /// `@join__directive` on the object/interface (e.g. Apollo `@connect` on a type).
     pub root_type: Option<OperationKind>,
     pub used_in_subgraphs: HashSet<String>,
     pub requires_scopes: Vec<RequiresScopesDirective>,
