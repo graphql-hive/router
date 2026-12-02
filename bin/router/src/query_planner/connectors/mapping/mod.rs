@@ -3,6 +3,7 @@
 mod eval;
 mod methods;
 mod parser;
+mod template;
 #[cfg(test)]
 mod tests;
 
@@ -11,6 +12,7 @@ use serde_json::Value;
 use super::ConnectVersion;
 pub use eval::{Problem, ProblemKind, Variables};
 pub use parser::ParseError;
+pub use template::{RenderError, StringTemplate, TemplateMode};
 
 /// A connector mapping parsed for its declared Connect specification version.
 #[derive(Clone, Debug, PartialEq, Eq)]
