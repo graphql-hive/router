@@ -53,8 +53,9 @@ enum join__Graph {
   CONNECTOR_4 @join__graph(name: "search_Query_directoryEntries_0", url: "none")
 }
 
-type Journal implements Publication @join__implements(graph: CATALOG, interface: "Publication") @join__type(graph: CATALOG, key: "id") {
+type Journal implements Publication @join__implements(graph: CATALOG, interface: "Publication") @join__type(graph: CATALOG, key: "id") @join__type(graph: CATALOG, key: "code") {
   id: ID!
+  code: String!
   issue: Int
   inStock: Boolean @join__field
 }
@@ -71,14 +72,16 @@ enum link__Purpose {
   "`EXECUTION` features provide metadata necessary for operation execution." EXECUTION
 }
 
-type Map implements Publication @join__implements(graph: CATALOG, interface: "Publication") @join__type(graph: CATALOG, key: "id") {
+type Map implements Publication @join__implements(graph: CATALOG, interface: "Publication") @join__type(graph: CATALOG, key: "id") @join__type(graph: CATALOG, key: "code") {
   id: ID!
+  code: String!
   scale: Int
   inStock: Boolean @join__field
 }
 
-interface Publication @join__type(graph: CATALOG, key: "id") @join__type(graph: CONNECTOR_0, isInterfaceObject: true, key: "id") @join__type(graph: CONNECTOR_1, isInterfaceObject: true, resolvable: false, key: "id") {
+interface Publication @join__type(graph: CATALOG, key: "id") @join__type(graph: CATALOG, key: "code") @join__type(graph: CONNECTOR_0, isInterfaceObject: true, key: "id") @join__type(graph: CONNECTOR_1, isInterfaceObject: true, resolvable: false, key: "id") @join__type(graph: CONNECTOR_1, isInterfaceObject: true, resolvable: false, key: "code") {
   id: ID! @join__field(graph: CATALOG) @join__field(graph: CONNECTOR_0) @join__field(graph: CONNECTOR_1)
+  code: String! @join__field(graph: CATALOG) @join__field(graph: CONNECTOR_1)
   inStock: Boolean @join__field(graph: CONNECTOR_0)
 }
 
