@@ -1,4 +1,3 @@
-use anyhow::{ensure, Result};
 use encoding_rs::{Encoding, UTF_8};
 use http::{header, HeaderMap};
 use serde_json::{json, Map, Value};
@@ -16,7 +15,7 @@ enum ContentKind {
     Opaque,
 }
 
-pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value> {
+pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, String> {
     if body.is_empty() {
         return Ok(Value::Null);
     }
@@ -43,10 +42,12 @@ pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value> {
         ContentKind::Opaque => Ok(Value::Null),
         ContentKind::Text(encoding) => {
             let (text, _, invalid) = encoding.decode(body);
-            ensure!(!invalid, "invalid {} text response", encoding.name());
+            if invalid {
+                return Err(format!("invalid {} text response", encoding.name()));
+            }
             Ok(Value::String(text.into_owned()))
         }
-        ContentKind::Json => Ok(serde_json::from_slice(body)?),
+        ContentKind::Json => serde_json::from_slice(body).map_err(|err| err.to_string()),
     }
 }
 
