@@ -1,8 +1,6 @@
-pub mod connectors;
 pub mod coprocessor;
 pub mod execution;
 pub mod execution_context;
-pub use connectors::execute_connector_transport;
 pub mod executors;
 pub mod extensions;
 pub mod headers;
