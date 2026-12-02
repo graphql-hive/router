@@ -544,19 +544,21 @@ impl Service {
                 }
                 fields.insert(&["__typename".into()]);
             }
-            let mut entries = BTreeSet::from([entry.to_owned()]);
+            self.add_key_fields(types, entry, &fields)?;
+            let mut implementers = BTreeSet::new();
             if let Some(def @ Ty::Interface(_)) = types.get(entry) {
                 let origin = self.metadata.origin_graph.as_str();
                 if !join_directives(originals_for(def), "join__type", origin)
                     .any(|dir| bool_arg(dir, "isInterfaceObject"))
                 {
-                    entries.extend(interface_implementers(types, def, origin).map(str::to_owned));
+                    implementers.extend(interface_implementers(types, def, origin));
                 }
             }
-            for entry in &entries {
-                self.add_key_fields(types, entry, &fields)?;
+            for implementer in implementers {
+                self.add_key_fields(types, implementer, &fields)?;
+                self.entries.insert(implementer.into());
             }
-            self.entries = entries;
+            self.entries.insert(entry.into());
             self.metadata.key = Some(fields.render());
         }
         Ok(())
