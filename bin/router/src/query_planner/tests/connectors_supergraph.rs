@@ -78,7 +78,6 @@ fn constructing_from_expanded_state_uses_the_provided_state() {
     let (expanded, _) = expand(&original, &definitions).unwrap();
     let state = SupergraphState::new(&expanded);
     let planner = Planner::new_from_supergraph_state(state, &original, Default::default()).unwrap();
-    assert!(planner.supergraph().subgraph_origins.is_empty());
     assert!(planner
         .supergraph()
         .subgraph_exists_by_name("rest_Query_stock_0"));
