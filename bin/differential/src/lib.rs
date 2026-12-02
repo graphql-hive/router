@@ -177,6 +177,7 @@ impl<'a> QueryGenerator<'a> {
         let mut query_vars = Vec::new();
         for def in self.variable_defs.values() {
             query_vars.push(VariableDefinition {
+                description: None,
                 position: Pos::default(),
                 name: def.name.clone(),
                 var_type: q::Type::NonNullType(Box::new(q::Type::NamedType("Boolean".to_string()))),
@@ -186,6 +187,7 @@ impl<'a> QueryGenerator<'a> {
         if defer {
             for name in self.defer_variables.keys() {
                 query_vars.push(VariableDefinition {
+                    description: None,
                     position: Pos::default(),
                     name: name.clone(),
                     var_type: q::Type::NamedType("Boolean".to_string()),
@@ -196,6 +198,7 @@ impl<'a> QueryGenerator<'a> {
 
         let mut defs = vec![q::Definition::Operation(OperationDefinition::Query(
             q::Query {
+                description: None,
                 position: Pos::default(),
                 name: Some(operation_name.to_string()),
                 variable_definitions: query_vars,
@@ -496,6 +499,7 @@ impl<'a> QueryGenerator<'a> {
 
         self.record_type_condition_feature(&type_condition);
         self.fragments.push(FragmentDefinition {
+            description: None,
             position: Pos::default(),
             name: name.clone(),
             type_condition: q::TypeCondition::On(type_condition),

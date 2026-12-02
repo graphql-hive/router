@@ -811,6 +811,8 @@ impl<'s, T: Text<'s> + Clone> OperationTransformer<'s, T> for SortSelectionsTran
         let selections = self.transform_selection_set(&fragment.selection_set);
 
         Transformed::Replace(FragmentDefinition {
+            // descriptions don't change what the operation does, so they stay out of the hash
+            description: None,
             selection_set: SelectionSet {
                 items: selections.replace_or_else(|| fragment.selection_set.items.clone()),
                 span: fragment.selection_set.span,
