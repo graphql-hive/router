@@ -1,16 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
-use graphql_tools::{
-    parser::parse_query,
-    static_graphql::{query as gql, schema},
-};
+use graphql_tools::{parser::parse_query, static_graphql::query as gql};
 use serde_json::{Map, Value};
 
 use crate::executor::{
     executors::common::SubgraphExecutionRequest, introspection::schema::SchemaMetadata,
 };
 
-use super::ConnectorFailure;
+use super::{ConnectorFailure, InputObjects};
 
 pub(super) struct Operation {
     document: gql::Document,
@@ -71,7 +68,7 @@ impl Operation {
                 &mutation.selection_set,
                 &mutation.variable_definitions,
             )),
-            gql::OperationDefinition::Subscription(_) => Err(ConnectorFailure::Unsupported),
+            gql::OperationDefinition::Subscription(_) => Err(ConnectorFailure::Request),
         }
     }
 
@@ -244,7 +241,7 @@ impl Operation {
 
 pub(super) fn coerce(
     operation: &Operation,
-    document: &schema::Document,
+    input_objects: &InputObjects,
     value: Value,
     ty: &gql::Type,
     depth: usize,
@@ -253,7 +250,7 @@ pub(super) fn coerce(
     if depth >= 128 {
         return value;
     }
-    let coerce_child = |value, ty| coerce(operation, document, value, ty, depth + 1);
+    let coerce_child = |value, ty| coerce(operation, input_objects, value, ty, depth + 1);
     match (ty, value) {
         (gql::Type::NonNullType(ty), value) => coerce_child(value, ty),
         (_, Value::Null) => Value::Null,
@@ -268,17 +265,8 @@ pub(super) fn coerce(
             Value::String(number.to_string())
         }
         (gql::Type::NamedType(ty), Value::Object(mut object)) => {
-            if let Some(input) = document
-                .definitions
-                .iter()
-                .find_map(|definition| match definition {
-                    schema::Definition::TypeDefinition(schema::TypeDefinition::InputObject(
-                        input,
-                    )) if &input.name == ty => Some(input),
-                    _ => None,
-                })
-            {
-                for field in &input.fields {
+            if let Some(fields) = input_objects.get(ty) {
+                for field in fields {
                     if let Some(value) = object
                         .shift_remove(&field.name)
                         .or_else(|| operation.value(field.default_value.as_ref()?))
@@ -290,5 +278,151 @@ pub(super) fn coerce(
             Value::Object(object)
         }
         (_, value) => value,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::connector_input_objects, *};
+    use crate::{
+        executor::introspection::schema::SchemaWithMetadata,
+        query_planner::{
+            connectors::{
+                mapping::{Selection, Variables},
+                ConnectVersion,
+            },
+            consumer_schema::ConsumerSchema,
+            utils::parsing::parse_schema,
+        },
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn skips_root_fields_and_nested_fragments() {
+        let schema = ConsumerSchema::from(Arc::new(parse_schema(
+            "type Query { result: Result } type Result { child: Child } type Child { name: String detail: String }",
+        ))).schema_metadata();
+        let operation = Operation {
+            document: parse_query::<String>(
+                r#"
+                query ($hide: Boolean!) {
+                    omitted: result @skip(if: $hide) { child { name } }
+                    result { child { label: name ...Details @skip(if: $hide) kind: __typename } }
+                }
+                fragment Details on Child { detail }
+            "#,
+            )
+            .unwrap()
+            .into_static(),
+            variables: Map::from_iter([("hide".into(), Value::Bool(true))]),
+        };
+        let (_, root, _) = operation.root().unwrap();
+        let fields = operation.fields([root], &schema, "Query");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].0, "result");
+        assert_eq!(
+            operation.project(
+                &json!({"child": {"name": "seed", "detail": "hidden"}}),
+                &fields[0].1,
+                &schema,
+                "Result",
+            ),
+            json!({"child": {"label": "seed", "kind": "Child"}})
+        );
+    }
+
+    #[test]
+    fn projects_interface_and_union_members_using_the_mapped_typename() {
+        let schema = ConsumerSchema::from(Arc::new(parse_schema(
+            r#"
+            type Query { entries: [Entry] results: [SearchResult] }
+            interface Entry { id: ID }
+            type Book implements Entry { id: ID title: String }
+            type Note implements Entry { id: ID text: String }
+            union SearchResult = Book | Note
+        "#,
+        )))
+        .schema_metadata();
+        let operation = Operation {
+            document: parse_query::<String>(
+                r#"{
+                entries { id kind: __typename ... on Book { name: title } }
+                results { ... on Note { kind: __typename content: text } ...BookResult }
+            }
+            fragment BookResult on Book { title }
+            "#,
+            )
+            .unwrap()
+            .into_static(),
+            variables: Map::new(),
+        };
+        let selection = Selection::parse(
+            r#"
+            id ... kind->match(
+                ["book", {__typename: "Book", title}],
+                ["note", {__typename: "Note", text}]
+            )
+        "#,
+            ConnectVersion::V0_4,
+        )
+        .unwrap();
+        let (mapped, problems) = selection.apply(
+            &json!([
+                {"kind": "book", "id": "1", "title": "Seed catalog"},
+                {"kind": "note", "id": "2", "text": "Water today"}
+            ]),
+            &Variables::new(),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let mapped = mapped.unwrap();
+        let (_, root, _) = operation.root().unwrap();
+        let fields = operation.fields([root], &schema, "Query");
+        assert_eq!(
+            operation.project(&mapped, &fields[0].1, &schema, "Entry"),
+            json!([
+                {"id": "1", "kind": "Book", "name": "Seed catalog"}, {"id": "2", "kind": "Note"}
+            ])
+        );
+        assert_eq!(
+            operation.project(&mapped, &fields[1].1, &schema, "SearchResult"),
+            json!([
+                {"title": "Seed catalog"}, {"kind": "Note", "content": "Water today"}
+            ])
+        );
+    }
+
+    #[test]
+    fn coerces_input_object_defaults_recursively_but_preserves_explicit_null() {
+        let operation = Operation {
+            document: parse_query::<String>("{ search(filter: { name: null }) }")
+                .unwrap()
+                .into_static(),
+            variables: Map::new(),
+        };
+        let schema = parse_schema(
+            r#"
+            type Query { search(filter: Filter): String }
+            input Filter { items: [Item!]! = {}, name: String = "default" }
+            input Item { id: ID = 6, tags: [String!]! = "initial" }
+        "#,
+        );
+        let (_, root, _) = operation.root().unwrap();
+        let gql::Selection::Field(field) = &root.items[0] else {
+            unreachable!()
+        };
+        let value = operation.value(&field.arguments[0].1).unwrap();
+        assert_eq!(
+            coerce(
+                &operation,
+                &connector_input_objects(&schema),
+                value,
+                &gql::Type::NamedType("Filter".into()),
+                0
+            ),
+            json!({
+                "items": [{"id": "6", "tags": ["initial"]}], "name": null,
+            })
+        );
     }
 }

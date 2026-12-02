@@ -7,7 +7,9 @@ use crate::query_planner::{
     utils::parsing::parse_schema,
 };
 
+use http::HeaderName;
 use serde_json::json;
+use std::sync::Arc;
 
 mod expansion;
 
@@ -47,7 +49,7 @@ fn response_mappings_do_not_contribute_to_entity_keys() {
         extensions: Some(Selection::parse("extra: $this.name", version).unwrap()),
     };
     let is_success = || Some(Selection::parse("$this.name", version).unwrap());
-    let source = catalog.sources.get_mut("catalog").unwrap();
+    let source = Arc::get_mut(catalog.sources.get_mut("catalog").unwrap()).unwrap();
     source.errors = Some(errors());
     source.is_success = is_success();
     let connector = catalog
@@ -55,6 +57,7 @@ fn response_mappings_do_not_contribute_to_entity_keys() {
         .iter_mut()
         .find(|connector| connector.position.field_name.as_deref() == Some("observations"))
         .unwrap();
+    let connector = Arc::get_mut(connector).unwrap();
     connector.errors = Some(errors());
     connector.is_success = is_success();
     let (_, synthetic) = expand(&original, &definitions).unwrap();
@@ -129,12 +132,13 @@ fn opaque_spreads_do_not_make_fields_resolvable() {
         .unwrap()
         .unwrap();
     let graph = definitions.graphs.get_mut("REST").unwrap();
-    graph
+    let stock = graph
         .connectors
         .iter_mut()
         .find(|connector| connector.position.field_name.as_deref() == Some("stock"))
-        .unwrap()
-        .selection = Selection::parse("id ... $args.filter", graph.version).unwrap();
+        .unwrap();
+    Arc::get_mut(stock).unwrap().selection =
+        Selection::parse("id ... $args.filter", graph.version).unwrap();
     let (expanded, _) = expand(&original, &definitions).unwrap();
     let state = SupergraphState::new(&expanded);
     let stock = &state.definitions["Stock"];
@@ -302,7 +306,7 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
     assert_eq!(source.http.headers[0].name, "x-client-id");
     assert_eq!(
         source.http.headers[0].value,
-        HeaderValue::From("x-shop-id".into())
+        HeaderValue::From(HeaderName::from_static("x-shop-id"))
     );
     assert_eq!(source.is_success, Some(mapping("$status->lt(400)")));
     let errors = source.errors.as_ref().unwrap();
@@ -508,8 +512,11 @@ fn decodes_report_error_scopes_and_header_overrides() {
         HeaderValue::Value(template("{$context.tenant}"))
     );
     for (name, value) in [
-        ("Accept", HeaderValue::Value(template("text/plain"))),
-        ("x-tenant", HeaderValue::From("x-customer".into())),
+        ("accept", HeaderValue::Value(template("text/plain"))),
+        (
+            "x-tenant",
+            HeaderValue::From(HeaderName::from_static("x-customer")),
+        ),
         (
             "x-correlation",
             HeaderValue::Value(template("{$request.headers.'x-correlation-id'->first}")),
@@ -576,7 +583,10 @@ fn decodes_single_header_object() {
         .headers;
     assert_eq!(headers.len(), 1);
     assert_eq!(headers[0].name, "x-client-id");
-    assert_eq!(headers[0].value, HeaderValue::From("x-shop-id".into()));
+    assert_eq!(
+        headers[0].value,
+        HeaderValue::From(HeaderName::from_static("x-shop-id"))
+    );
 }
 
 #[test]

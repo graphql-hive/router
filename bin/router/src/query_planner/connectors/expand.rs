@@ -71,6 +71,7 @@ pub struct SyntheticSubgraph {
     pub origin_graph: String,
     pub origin_name: String,
     pub connector_index: usize,
+    pub coordinate: String,
     pub key: Option<String>,
 }
 
@@ -184,7 +185,7 @@ pub fn expand(
         removed.insert(origin.as_str(), graph);
         let mut positions = HashMap::new();
         for (index, connector) in graph.connectors.iter().enumerate() {
-            let Connector { position, .. } = connector;
+            let position = &connector.position;
             let fail = |reason| ConnectorLoadError {
                 coordinate: connector_coordinate(
                     &position.type_name,
@@ -197,11 +198,18 @@ pub fn expand(
             let occurrence = positions
                 .entry((&position.type_name, &position.field_name))
                 .or_insert(0);
-            let coordinate = match &position.field_name {
-                Some(field) => format!("{}_{}_{}", graph.subgraph, position.type_name, field),
-                None => format!("{}_{}", graph.subgraph, position.type_name),
+            let subgraph = &graph.subgraph;
+            let ty = &position.type_name;
+            let (name, coordinate) = match &position.field_name {
+                Some(field) => (
+                    format!("{subgraph}_{ty}_{field}_{occurrence}"),
+                    format!("{subgraph}:{ty}.{field}[{occurrence}]"),
+                ),
+                None => (
+                    format!("{subgraph}_{ty}_{occurrence}"),
+                    format!("{subgraph}:{ty}[{occurrence}]"),
+                ),
             };
-            let name = format!("{coordinate}_{occurrence}");
             *occurrence += 1;
             if !names.insert(name.clone()) {
                 return Err(fail(format!(
@@ -223,6 +231,7 @@ pub fn expand(
                     origin_graph: origin.clone(),
                     origin_name: graph.subgraph.clone(),
                     connector_index: index,
+                    coordinate,
                     key: None,
                 },
                 entries: BTreeSet::new(),
@@ -778,9 +787,7 @@ fn input_paths(graph: &ConnectorGraph, connector: &Connector) -> BTreeSet<Variab
                 .iter()
                 .filter(|header| {
                     !connector.http.as_ref().is_some_and(|http| {
-                        http.headers
-                            .iter()
-                            .any(|other| other.name.eq_ignore_ascii_case(&header.name))
+                        http.headers.iter().any(|other| other.name == header.name)
                     })
                 })
                 .filter_map(|header| match &header.value {
