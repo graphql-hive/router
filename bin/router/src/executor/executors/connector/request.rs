@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use anyhow::{bail, Context, Error, Result};
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, Request, Uri};
@@ -12,7 +10,7 @@ use crate::query_planner::connectors::{
         has_dot_segments, scalar_string, validate_http_origin, Selection, StringTemplate,
         TemplateMode, Variables, URL_COMPONENT,
     },
-    ConnectHttp, HeaderValue as ConnectorHeader, SourceHttp,
+    ConnectHttp, Header, HeaderValue as ConnectorHeader, SourceHttp,
 };
 
 use super::evaluate;
@@ -22,22 +20,14 @@ const FORM: &str = "application/x-www-form-urlencoded";
 pub(super) fn build(
     source: Option<&SourceHttp>,
     connect: &ConnectHttp,
+    effective_headers: &[Header],
     incoming: &HeaderMap,
     vars: &Variables,
 ) -> Result<Request<Full<Bytes>>> {
     let uri = uri(source, connect, vars)?;
     let mut headers = HeaderMap::new();
-    let mut seen = HashSet::new();
-    for part in connect
-        .headers
-        .iter()
-        .rev()
-        .chain(source.into_iter().flat_map(|s| s.headers.iter().rev()))
-    {
+    for part in effective_headers {
         let name = &part.name;
-        if !seen.insert(name) {
-            continue;
-        }
         match &part.value {
             ConnectorHeader::From(from) => {
                 for value in incoming.get_all(from) {
@@ -256,7 +246,7 @@ mod tests {
 
     #[test]
     fn overriding_headers_are_selected_before_evaluating_templates() {
-        use crate::query_planner::connectors::Header;
+        use crate::query_planner::connectors::{Connector, ConnectorPosition};
         let version = ConnectVersion::V0_4;
         let source = SourceHttp {
             base_url: StringTemplate::parse("https://example.test", version).unwrap(),
@@ -278,15 +268,34 @@ mod tests {
                 value: ConnectorHeader::From(HeaderName::from_static("x-client-track")),
             }],
         };
+        let connector = Connector {
+            position: ConnectorPosition {
+                type_name: "Query".into(),
+                field_name: Some("item".into()),
+            },
+            id: None,
+            source: Some("api".into()),
+            selection: Selection::parse("$", version).unwrap(),
+            entity: false,
+            http: Some(connect),
+            batch: None,
+            errors: None,
+            is_success: None,
+        };
+        let headers: Vec<_> = connector
+            .effective_headers(Some(&source))
+            .cloned()
+            .collect();
+        let connect = connector.http.as_ref().unwrap();
         let mut incoming = HeaderMap::new();
         let vars = Variables::from([("args".into(), json!({}))]);
-        assert!(build(Some(&source), &connect, &incoming, &vars)
+        assert!(build(Some(&source), connect, &headers, &incoming, &vars)
             .unwrap()
             .headers()
             .is_empty());
         incoming.append("x-client-track", HeaderValue::from_static("one"));
         incoming.append("x-client-track", HeaderValue::from_static("two"));
-        let request = build(Some(&source), &connect, &incoming, &vars).unwrap();
+        let request = build(Some(&source), connect, &headers, &incoming, &vars).unwrap();
         assert_eq!(
             request
                 .headers()
@@ -359,7 +368,6 @@ mod tests {
 
     #[test]
     fn request_methods_missing_body_mapping_and_invalid_header_values() {
-        use crate::query_planner::connectors::Header;
         let version = ConnectVersion::V0_4;
         let mut connect = ConnectHttp {
             method: ConnectorHttpMethod::Put,
@@ -381,7 +389,8 @@ mod tests {
         ] {
             connect.method = method;
             let vars = Variables::from([("args".into(), json!({"label": "valid"}))]);
-            let request = build(None, &connect, &HeaderMap::new(), &vars).unwrap();
+            let request =
+                build(None, &connect, &connect.headers, &HeaderMap::new(), &vars).unwrap();
             assert_eq!(request.method(), wire);
             assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
             assert_eq!(
@@ -390,7 +399,7 @@ mod tests {
             );
         }
         let vars = Variables::from([("args".into(), json!({"label": "ok\r\nx-injected: yes"}))]);
-        let error = build(None, &connect, &HeaderMap::new(), &vars).unwrap_err();
+        let error = build(None, &connect, &connect.headers, &HeaderMap::new(), &vars).unwrap_err();
         let details = format!("{error:?}");
         assert!(details.contains("x-label"), "{details}");
         assert!(!details.contains("x-injected"), "{details}");
