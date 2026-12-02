@@ -1,0 +1,9 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.11")
+  @link(url: "https://specs.apollo.dev/connect/v0.2", as: "rest")
+  @rest__source(name: "alerts", http: {baseURL: "https://alerts.example.com"})
+
+type Query {
+  latestAlert: String
+    @rest(source: "alerts", http: {GET: "/latest"}, selection: "$.headline")
+}
