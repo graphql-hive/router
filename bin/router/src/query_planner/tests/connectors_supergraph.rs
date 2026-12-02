@@ -18,6 +18,7 @@ const LIBRARY: &str = include_str!("fixtures/connectors/library/supergraph.graph
 const REPORTS: &str = include_str!("fixtures/connectors/reports/supergraph.graphql");
 const INVENTORY: &str = include_str!("fixtures/connectors/inventory/supergraph.graphql");
 const NODES: &str = include_str!("fixtures/connectors/nodes/supergraph.graphql");
+const BATCH: &str = include_str!("fixtures/connectors/batch/supergraph.graphql");
 
 #[test]
 fn plans_interface_entities_and_interface_only_results() {
@@ -233,6 +234,13 @@ fn plans_connector_defer() {
 }
 
 #[test]
+fn derives_nested_composite_batch_key() {
+    let planner = Planner::new_from_supergraph(&parse_schema(BATCH), Default::default()).unwrap();
+    let connector = &planner.connectors.as_ref().unwrap().synthetic["parcels_Parcel_0"];
+    assert_eq!(connector.batch_key, [vec!["code"], vec!["depot", "region"]]);
+}
+
+#[test]
 fn plans_connector_fixtures() {
     use super::testkit::build_query_plan_from_sdl;
     use crate::query_planner::utils::parsing::parse_operation;
@@ -242,6 +250,7 @@ fn plans_connector_fixtures() {
         ("connector_graphql_provides_and_requires", INVENTORY, "{ stockById(id: \"one\") { color visible } stock { color } }"),
         ("connector_multiple_roots_and_aliases", REPORTS, "{ reportTitle first: reportText(id: \"1\") second: reportText(id: \"2\") reportServiceHealth }"),
         ("connector_list_entity_and_nested_batch", CATALOG, "{ plants { name description observations { notes } } }"),
+        ("connector_nested_composite_batch", BATCH, "{ a: parcels { first: location } b: parcels { second: location } }"),
         ("connector_mutation_order", CATALOG, "mutation { recordObservation(plant: \"1\", notes: \"new\") { notes } clearHealth }"),
         ("connector_interface_object", LIBRARY, "{ shelf { id inStock ... on Map { scale } } }"),
         ("connector_abstract_entity_aliases", NODES, "{ recent { kind: __typename headline: title } screenings { kind: __typename filmmaker: director } }"),
