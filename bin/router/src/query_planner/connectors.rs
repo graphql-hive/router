@@ -9,6 +9,8 @@ use super::federation_spec::join_directive::{
     graphql_value_to_json, EnumLiterals, JoinDirectiveDirective,
 };
 
+pub mod mapping;
+
 const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
 
 type Literal<'a> = Value<'a, String>;
