@@ -3,13 +3,14 @@ extend schema
   @link(url: "https://specs.apollo.dev/connect/v0.4", as: "rest", import: ["@connect"])
   @rest__source(name: "directory", http: {baseURL: "https://library.example.com"})
 
-type Publication @key(fields: "id") @interfaceObject
+type Publication @key(fields: "id") @key(fields: "code", resolvable: false) @interfaceObject
   @connect(source: "directory", http: {GET: "/circulation/{$this.id}"}, selection: "id inStock: available") {
   id: ID!
+  code: String!
   inStock: Boolean
 }
 
 type Query {
-  publicationSample: Publication @connect(selection: "$({id: \"sample\"})")
+  publicationSample: Publication @connect(selection: "$({id: \"sample\", code: \"sample-code\"})")
   circulationVersion: String @connect(selection: "$(\"v1\")")
 }

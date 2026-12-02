@@ -327,23 +327,27 @@ pub fn expand(
                         dir.arguments
                             .push(("extension".into(), Value::Boolean(true)));
                     }
-                    if service.entries.contains(name) {
-                        if let Some(key) = &service.metadata.key {
-                            dir.arguments
-                                .push(("key".into(), Value::String(key.clone())));
-                        }
-                    } else if is_interface_object {
+                    if is_interface_object && !service.entries.contains(name) {
                         dir.arguments
                             .push(("resolvable".into(), Value::Boolean(false)));
-                        if let Some(key) =
-                            join_directives(originals_for(original), "join__type", origin)
-                                .find_map(|dir| string_arg(dir, "key"))
+                        for key in join_directives(originals_for(original), "join__type", origin)
+                            .filter_map(|dir| string_arg(dir, "key"))
                         {
-                            dir.arguments
+                            let mut keyed = dir.clone();
+                            keyed
+                                .arguments
                                 .push(("key".into(), Value::String(key.into())));
+                            directives.push(keyed);
                         }
+                    } else {
+                        if service.entries.contains(name) {
+                            if let Some(key) = &service.metadata.key {
+                                dir.arguments
+                                    .push(("key".into(), Value::String(key.clone())));
+                            }
+                        }
+                        directives.push(dir);
                     }
-                    directives.push(dir);
                     for dir in join_directives(originals_for(original), "join__implements", origin)
                     {
                         if string_arg(dir, "interface")
