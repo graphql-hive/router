@@ -120,6 +120,7 @@ type Query
   @join__type(graph: SEARCH)
 {
   shelf: [Publication!]! @join__field(graph: CATALOG)
+  publicationSample: Publication @join__field(graph: DIRECTORY) @join__directive(graphs: [DIRECTORY], name: "connect", args: {selection: "$({id: \"sample\"})"})
   circulationVersion: String @join__field(graph: DIRECTORY) @join__directive(graphs: [DIRECTORY], name: "connect", args: {selection: "$(\"v1\")"})
   find(q: String!): [SearchResult!]! @join__field(graph: SEARCH) @join__directive(graphs: [SEARCH], name: "connect", args: {source: "search", http: {GET: "/find", queryParams: "keyword: $args.q"}, selection: "$.matches {\n  ... category->match(\n    [\"collection\", { __typename: \"Collection\", id, label: title }],\n    [\"staff\", { __typename: \"Librarian\", id, displayName: name }]\n  )\n}"})
   directoryEntries: [DirectoryEntry!]! @join__field(graph: SEARCH) @join__directive(graphs: [SEARCH], name: "connect", args: {source: "search", http: {GET: "/entries"}, selection: "id\n... category->match(\n  [\"public\", { __typename: \"PublicEntry\", title }],\n  [\"staff\", { __typename: \"StaffEntry\", department }]\n)"})
