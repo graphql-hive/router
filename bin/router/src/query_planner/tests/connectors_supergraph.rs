@@ -9,6 +9,8 @@ use crate::query_planner::{
 
 use serde_json::json;
 
+mod expansion;
+
 const CATALOG: &str = include_str!("fixtures/connectors/catalog/supergraph.graphql");
 const LIBRARY: &str = include_str!("fixtures/connectors/library/supergraph.graphql");
 const REPORTS: &str = include_str!("fixtures/connectors/reports/supergraph.graphql");
@@ -87,21 +89,32 @@ fn expands_join_metadata_without_changing_the_consumer_schema() {
     use crate::query_planner::{connectors::expand::expand, consumer_schema::ConsumerSchema};
 
     for (name, sdl) in [
-        ("expanded_inventory", INVENTORY),
-        ("expanded_library", LIBRARY),
+        (Some("expanded_catalog"), CATALOG),
+        (Some("expanded_inventory"), INVENTORY),
+        (Some("expanded_library"), LIBRARY),
+        (Some("expanded_reports"), REPORTS),
+        (None, NODES),
+        (
+            None,
+            include_str!("fixtures/connectors/namespaces/supergraph.graphql"),
+        ),
     ] {
         let original = parse_schema(sdl);
         let planner = Planner::new_from_supergraph(&original, Default::default()).unwrap();
         let (expanded, synthetic) =
             expand(&original, planner.connectors.as_ref().unwrap()).unwrap();
         assert_eq!(
-            planner.consumer_schema.document.to_string(),
+            ConsumerSchema::new_from_supergraph(&expanded, false)
+                .document
+                .to_string(),
             ConsumerSchema::new_from_supergraph(&original, false)
                 .document
                 .to_string()
         );
         assert_eq!(&planner.connectors.as_ref().unwrap().synthetic, &synthetic);
-        insta::assert_snapshot!(name, expanded.to_string());
+        if let Some(name) = name {
+            insta::assert_snapshot!(name, expanded.to_string());
+        }
     }
 }
 

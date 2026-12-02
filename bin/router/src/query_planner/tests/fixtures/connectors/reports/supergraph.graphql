@@ -1,6 +1,7 @@
 schema
   @link(url: "https://specs.apollo.dev/link/v1.0")
   @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/cacheTag/v0.1", for: EXECUTION)
   @link(url: "https://specs.apollo.dev/connect/v0.3", for: EXECUTION)
   @join__directive(graphs: [REPORTS], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.3", import: ["@connect", "@source"]})
   @join__directive(graphs: [REPORTS], name: "source", args: {name: "reports", http: {baseURL: "https://reports.example.com", headers: [{name: "x-region", value: "{$config.region}"}, {name: "x-tenant", value: "{$context.tenant}"}]}, errors: {message: "$.problem.title", extensions: "region: $config.region"}})
@@ -58,7 +59,7 @@ enum link__Purpose {
 type Query
   @join__type(graph: REPORTS)
 {
-  reportTitle: String @join__directive(graphs: [REPORTS], name: "connect", args: {source: "reports", http: {GET: "/title"}, selection: "$.title"})
+  reportTitle: String @join__directive(graphs: [REPORTS], name: "federation__cacheTag", args: {format: "daily-report"}) @join__directive(graphs: [REPORTS], name: "connect", args: {source: "reports", http: {GET: "/title"}, selection: "$.title"})
   reportText(id: ID!): String @join__directive(graphs: [REPORTS], name: "connect", args: {source: "reports", http: {GET: "/reports/{$args.id}/text", headers: [{name: "Accept", value: "text/plain"}, {name: "x-tenant", from: "x-customer"}, {name: "x-correlation", value: "{$request.headers.'x-correlation-id'->first}"}, {name: "x-api-key", value: "{$env.REPORTS_KEY}"}]}, selection: "$", errors: {message: "$.problem.detail", extensions: "statusCode: $status"}})
   reportServiceHealth: Boolean @join__directive(graphs: [REPORTS], name: "connect", args: {http: {GET: "https://reports-status.example.com/health", headers: {name: "Accept", value: "application/health+json"}}, selection: "$.healthy", errors: {message: "$.reason"}})
 }
