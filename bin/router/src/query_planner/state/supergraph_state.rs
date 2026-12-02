@@ -199,8 +199,6 @@ pub struct SupergraphState {
     pub known_subgraphs: HashMap<String, String>,
     /// Subgraph names, sorted. A subgraph's index is its position here.
     pub subgraph_names: Vec<String>,
-    /// Original service names used in schema metadata before subgraph expansion.
-    pub subgraph_origins: HashMap<String, String>,
     /// A set of all known scalars in this schema, including built-ins
     pub known_scalars: HashSet<String>,
     /// A map from subgraph name to a subgraph state
@@ -269,7 +267,6 @@ impl SupergraphState {
             contexts,
             known_subgraphs,
             subgraph_names,
-            subgraph_origins: HashMap::new(),
             subgraph_endpoint_map,
             known_scalars,
             subgraphs_state: HashMap::new(),
@@ -404,7 +401,6 @@ impl SupergraphState {
 
     pub fn subgraph_exists_by_name(&self, name: &str) -> bool {
         self.subgraph_endpoint_map.contains_key(name)
-            || self.subgraph_origins.values().any(|origin| origin == name)
     }
 
     pub fn is_scalar_type(&self, type_name: &str) -> bool {
