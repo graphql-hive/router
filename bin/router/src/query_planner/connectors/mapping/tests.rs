@@ -274,12 +274,15 @@ fn templates_render_only_scalar_holes_and_escape_dynamic_urls() {
         "/v1/a%2Fb%3Fx%3D%C3%A9%2520?q=A%2CB&fixed=%2F&nil=&missing="
     );
     assert_eq!(problems.len(), 1);
-    let (value, _) =
-        StringTemplate::parse("Bearer {$args.slug}\t/\n{$({ value: '}' }).value}", V0_4)
-            .unwrap()
-            .render(&vars, TemplateMode::Header)
-            .unwrap();
-    assert_eq!(value, "Bearer a/b?x=é%20/}");
+    let (value, _) = StringTemplate::parse(
+        "Bearer {$args.slug # note}\t/\n{$({ value: 'ok' }).value}",
+        V0_4,
+    )
+    .unwrap()
+    .render(&vars, TemplateMode::Header)
+    .unwrap();
+    assert_eq!(value, "Bearer a/b?x=é%20/ok");
+    assert!(StringTemplate::parse("{$({ value: '}' }).value}", V0_4).is_err());
     assert!(StringTemplate::parse("{$args.parts}", V0_4)
         .unwrap()
         .render(&vars, TemplateMode::Header)

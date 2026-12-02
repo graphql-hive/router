@@ -67,7 +67,7 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/requests/url
 | Methods GET/POST/PUT/PATCH/DELETE | `models/http_json_transport.rs:53-66` | covered | `connector_plan.rs:883-909`; e2e GET/POST/PUT/PATCH/DELETE tests | |
 | Absolute URL without `@source` | yes; `tests/mod.rs:1562` `test_no_source` | partial | `runtime.rs:1055-1066` | No e2e test. |
 | Absolute `@connect` URL together with `source` | rejected by validation (`validation/test_data/uri_templates/absolute_connect_url_with_source.graphql`) | divergent | `runtime.rs:1062,1069`, `append_url_path_segment` | Hive lets the absolute URL replace the base URL. |
-| Template expressions `{...}` with JSONSelection | `string_template.rs`; `testdata/variables.graphql:71` | implemented in mapping engine | `mapping/template.rs` | Templates compile at load. HTTP use pending. |
+| Template expressions `{...}` with JSONSelection | `string_template.rs`; `testdata/variables.graphql:71` | implemented in mapping engine | `mapping/template.rs` | Templates compile at load. Brace counting determines hole boundaries, including when an expression ends with a comment. HTTP use pending. |
 | Percent-encoding of expression output | `string_template.rs` (`USER_INPUT`) | implemented in mapping engine | `mapping/template.rs` | Preserves RFC 3986 unreserved characters and does not double-encode constants. URL assembly and validation are P4. |
 | Null or missing values render as empty string | yes (changelog 2024-12-09) | implemented in mapping engine | `mapping/template.rs` | Missing-path problems are retained. |
 | Arrays or objects in templates are errors | `string_template.rs` | implemented in mapping engine | `mapping/template.rs` | Use explicit `joinNotNull` for a list of scalars. |
