@@ -1,3 +1,5 @@
+use anyhow::{ensure, Result};
+use encoding_rs::{Encoding, UTF_8};
 use http::{header, HeaderMap};
 use serde_json::{json, Map, Value};
 
@@ -8,32 +10,43 @@ use crate::{
 
 use super::{evaluate, ConnectorExecutor, ConnectorFailure};
 
-pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, ConnectorFailure> {
+enum ContentKind {
+    Json,
+    Text(&'static Encoding),
+    Opaque,
+}
+
+pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value> {
     if body.is_empty() {
         return Ok(Value::Null);
     }
     let media = headers
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok()?.parse::<mime::Mime>().ok());
-    if media
-        .as_ref()
-        .is_none_or(|m| m.subtype() == mime::JSON || m.suffix() == Some(mime::JSON))
-    {
-        serde_json::from_slice(body).map_err(|_| ConnectorFailure::Response)
-    } else if let Some(media) =
-        media.filter(|m| m.type_() == mime::TEXT && m.subtype() == mime::PLAIN)
-    {
-        let encoding = media
-            .get_param(mime::CHARSET)
-            .and_then(|charset| encoding_rs::Encoding::for_label(charset.as_str().as_bytes()))
-            .unwrap_or(encoding_rs::UTF_8);
-        let (text, _, invalid) = encoding.decode(body);
-        if invalid {
-            return Err(ConnectorFailure::Response);
+        .and_then(|value| value.to_str().ok()?.parse::<mime::Mime>().ok());
+    let kind = match media {
+        Some(media)
+            if media.type_() == mime::TEXT
+                && media.subtype() == mime::PLAIN
+                && media.suffix() != Some(mime::JSON) =>
+        {
+            let encoding = media
+                .get_param(mime::CHARSET)
+                .and_then(|label| Encoding::for_label(label.as_str().as_bytes()));
+            ContentKind::Text(encoding.unwrap_or(UTF_8))
         }
-        Ok(Value::String(text.into_owned()))
-    } else {
-        Ok(Value::Null)
+        Some(media) if media.subtype() != mime::JSON && media.suffix() != Some(mime::JSON) => {
+            ContentKind::Opaque
+        }
+        _ => ContentKind::Json,
+    };
+    match kind {
+        ContentKind::Opaque => Ok(Value::Null),
+        ContentKind::Text(encoding) => {
+            let (text, _, invalid) = encoding.decode(body);
+            ensure!(!invalid, "invalid {} text response", encoding.name());
+            Ok(Value::String(text.into_owned()))
+        }
+        ContentKind::Json => Ok(serde_json::from_slice(body)?),
     }
 }
 
@@ -141,6 +154,14 @@ mod tests {
             HeaderValue::from_static("text/plain; charset=iso-8859-1"),
         );
         assert_eq!(decode(&headers, b"\xa3").unwrap(), json!("£"));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=unrecognized"),
+        );
+        assert_eq!(decode(&headers, "café".as_bytes()).unwrap(), json!("café"));
+        assert!(decode(&headers, b"\xff").is_err());
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("not a type"));
+        assert_eq!(decode(&headers, b"true").unwrap(), json!(true));
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
         assert_eq!(decode(&headers, b"opaque").unwrap(), Value::Null);
     }
