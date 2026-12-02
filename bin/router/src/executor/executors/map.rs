@@ -34,7 +34,7 @@ use crate::executor::{
     },
     executors::{
         common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
-        connector::{connector_input_objects, ConnectorExecutor, HeaderVariables},
+        connector::{connector_input_objects, ConnectorExecutor},
         error::SubgraphExecutorError,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
@@ -318,62 +318,25 @@ impl SubgraphExecutorMap {
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
             if let Some((definitions, schema, document)) = connectors {
                 if let Some(synthetic) = definitions.synthetic.get(subgraph_name) {
-                    use graphql_tools::static_graphql::schema::{Definition, TypeDefinition};
-                    let graph = &definitions.graphs[&synthetic.origin_graph];
-                    let connector = &graph.connectors[synthetic.connector_index];
-                    let source = connector
-                        .source
-                        .as_ref()
-                        .and_then(|name| graph.sources.get(name));
                     let (client, input_objects) = connector_runtime
                         .as_ref()
                         .expect("synthetic subgraphs have a connector runtime");
-                    let arguments = document
-                        .definitions
-                        .iter()
-                        .find_map(|def| {
-                            if let Definition::TypeDefinition(TypeDefinition::Object(object)) = def
-                            {
-                                if object.name == connector.position.type_name {
-                                    let name = connector.position.field_name.as_ref()?;
-                                    return object
-                                        .fields
-                                        .iter()
-                                        .find(|field| field.name == *name)
-                                        .map(|field| field.arguments.clone());
-                                }
-                            }
-                            None
-                        })
-                        .unwrap_or_default();
-                    subgraph_executor_map.register_circuit_breaker(subgraph_name)?;
-                    let circuit_breaker = subgraph_executor_map
-                        .circuit_breakers_by_subgraph
-                        .remove(subgraph_name)
-                        .map(|(_, breaker)| breaker);
-                    subgraph_executor_map.connectors.insert(
+                    let connector = ConnectorExecutor::new(
                         subgraph_name.clone(),
-                        ConnectorExecutor {
-                            name: subgraph_name.clone(),
-                            connector: connector.clone(),
-                            source: source.cloned(),
-                            service: synthetic.origin_name.clone(),
-                            coordinate: synthetic.coordinate.clone(),
-                            schema: schema.clone(),
-                            arguments,
-                            input_objects: input_objects.clone(),
-                            header_variables: HeaderVariables::new(
-                                connector,
-                                source.map(Arc::as_ref),
-                            ),
-                            client: client.clone(),
-                            max_connections: subgraph_executor_map.max_connections_per_host,
-                            slots: subgraph_executor_map.semaphores_by_origin.clone(),
-                            telemetry: subgraph_executor_map.telemetry_context.clone(),
-                            circuit_breaker,
-                            endpoint: Uri::default(),
-                        },
+                        synthetic,
+                        &definitions.graphs[&synthetic.origin_graph],
+                        schema.clone(),
+                        document,
+                        client.clone(),
+                        input_objects.clone(),
+                        subgraph_executor_map.max_connections_per_host,
+                        subgraph_executor_map.semaphores_by_origin.clone(),
+                        subgraph_executor_map.telemetry_context.clone(),
+                        subgraph_executor_map.build_circuit_breaker(subgraph_name)?,
                     );
+                    subgraph_executor_map
+                        .connectors
+                        .insert(subgraph_name.clone(), connector);
                     continue;
                 }
             }
@@ -463,9 +426,7 @@ impl SubgraphExecutorMap {
         }
 
         if let Some(executor) = self.connectors.get(subgraph_name) {
-            executor
-                .header_variables
-                .copy_request_headers(&client_request.headers, &mut execution_request.headers);
+            executor.copy_request_headers(&client_request.headers, &mut execution_request.headers);
             let timeout = resolve_timeout(&self.global_timeout, client_request, None)?;
             summary::record(|s| s.record_subgraph(subgraph_name));
             let started = Instant::now();
@@ -1199,7 +1160,17 @@ impl SubgraphExecutorMap {
         {
             return Ok(());
         }
+        if let Some(breaker) = self.build_circuit_breaker(subgraph_name)? {
+            self.circuit_breakers_by_subgraph
+                .insert(subgraph_name.to_string(), breaker);
+        }
+        Ok(())
+    }
 
+    fn build_circuit_breaker(
+        &self,
+        subgraph_name: &str,
+    ) -> Result<Option<SubgraphCircuitBreaker>, SubgraphExecutorError> {
         let global_circuit_breaker_cfg = self.config.traffic_shaping.all.circuit_breaker.as_ref();
         let subgraph_circuit_breaker_cfg = self
             .config
@@ -1261,21 +1232,17 @@ impl SubgraphExecutorMap {
                 .map(|codes| Arc::new(codes.clone()))
                 .unwrap_or_else(|| DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES.clone());
 
-            self.circuit_breakers_by_subgraph.insert(
-                subgraph_name.to_string(),
-                SubgraphCircuitBreaker {
-                    recloser,
-                    error_status_codes,
-                },
-            );
-
             self.telemetry_context
                 .metrics
                 .circuit_breaker
                 .register_subgraph(subgraph_name);
+            return Ok(Some(SubgraphCircuitBreaker {
+                recloser,
+                error_status_codes,
+            }));
         }
 
-        Ok(())
+        Ok(None)
     }
 }
 
