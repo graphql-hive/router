@@ -167,7 +167,7 @@ fn shape(
                         if let Some(Expr::Path(Head::Variable(name), steps, None)) =
                             args.as_deref().and_then(|args| args.first())
                         {
-                            if steps.is_empty() && !EXTERNAL_VARIABLES.contains(&name.as_str()) {
+                            if steps.is_empty() {
                                 let assigned =
                                     args.as_deref().and_then(|args| args.get(1)).map_or_else(
                                         || result.clone(),
@@ -465,7 +465,7 @@ impl Reads {
         use Method::*;
         match (method, args) {
             (As, [Expr::Path(Head::Variable(name), steps, None), tail @ ..])
-                if steps.is_empty() && !EXTERNAL_VARIABLES.contains(&name.as_str()) =>
+                if steps.is_empty() =>
             {
                 let assignment = tail
                     .first()
