@@ -1,0 +1,68 @@
+---
+source: bin/router/src/query_planner/tests/connectors_supergraph.rs
+expression: plan
+---
+QueryPlan {
+  Sequence {
+    Parallel {
+      Fetch(service: "nodes_Query_nodes_0") {
+        {
+          nodes {
+            __typename
+            id
+            ... on Film {
+              __typename
+              id
+            }
+          }
+        }
+      },
+      Fetch(service: "reading") {
+        {
+          recent {
+            __typename
+            id
+          }
+        }
+      },
+    },
+    BatchFetch(service: "nodes_Query_node_0") {
+      {
+        _e0 {
+          paths: [
+            "nodes.@|[Film]"
+          ]
+          {
+            ... on Film {
+              __typename
+              id
+            }
+          }
+        }
+        _e1 {
+          paths: [
+            "recent.@"
+          ]
+          {
+            ... on Book {
+              __typename
+              id
+            }
+          }
+        }
+      }
+      {
+        _e0: _entities(representations: $__batch_reps_0) {
+          ... on Film {
+            director
+          }
+        }
+        _e1: _entities(representations: $__batch_reps_1) {
+          ... on Book {
+            title
+          }
+        }
+      }
+    },
+  },
+},

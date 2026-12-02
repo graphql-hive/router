@@ -84,7 +84,7 @@ struct Service {
     id: String,
     name: String,
     metadata: SyntheticSubgraph,
-    entry: Option<String>,
+    entries: BTreeSet<String>,
     types: BTreeMap<String, Placement>,
     members: BTreeMap<String, BTreeSet<String>>,
     provides: BTreeMap<(String, String), String>,
@@ -225,7 +225,7 @@ pub fn expand(
                     connector_index: index,
                     key: None,
                 },
-                entry: None,
+                entries: BTreeSet::new(),
                 types: BTreeMap::new(),
                 members: BTreeMap::new(),
                 provides: BTreeMap::new(),
@@ -324,7 +324,7 @@ pub fn expand(
                         dir.arguments
                             .push(("extension".into(), Value::Boolean(true)));
                     }
-                    if service.entry.as_ref() == Some(name) {
+                    if service.entries.contains(name) {
                         if let Some(key) = &service.metadata.key {
                             dir.arguments
                                 .push(("key".into(), Value::String(key.clone())));
@@ -544,8 +544,19 @@ impl Service {
                 }
                 fields.insert(&["__typename".into()]);
             }
-            self.add_key_fields(types, entry, &fields)?;
-            self.entry = Some(entry.into());
+            let mut entries = BTreeSet::from([entry.to_owned()]);
+            if let Some(def @ Ty::Interface(_)) = types.get(entry) {
+                let origin = self.metadata.origin_graph.as_str();
+                if !join_directives(originals_for(def), "join__type", origin)
+                    .any(|dir| bool_arg(dir, "isInterfaceObject"))
+                {
+                    entries.extend(interface_implementers(types, def, origin).map(str::to_owned));
+                }
+            }
+            for entry in &entries {
+                self.add_key_fields(types, entry, &fields)?;
+            }
+            self.entries = entries;
             self.metadata.key = Some(fields.render());
         }
         Ok(())
@@ -575,23 +586,42 @@ impl Service {
             &self.metadata.origin_graph,
         )
         .any(|dir| bool_arg(dir, "isInterfaceObject"));
-        let mut by_member = BTreeMap::<&str, Vec<&OutputShape>>::new();
+        let mut by_member = BTreeMap::<&str, Vec<OutputShape>>::new();
         if matches!(def, Ty::Interface(_) | Ty::Union(_)) && !is_interface_object {
-            for item in &items {
+            let origin = self.metadata.origin_graph.as_str();
+            for &item in &items {
                 let OutputShape::Object(fields) = item else {
-                    return Err(format!(
-                        "cannot determine the concrete output type of {name}"
-                    ));
+                    continue;
                 };
-                let Some(OutputShape::StringLiteral(member)) = fields.get("__typename") else {
-                    return Err(format!("{name} output needs a statically known __typename"));
-                };
-                if !abstract_member(types, def, member, &self.metadata.origin_graph) {
-                    return Err(format!(
-                        "{member} is not a member of {name} in the connector subgraph"
-                    ));
+                match fields.get("__typename") {
+                    Some(OutputShape::StringLiteral(member)) => {
+                        if !abstract_member(types, def, member, origin) {
+                            return Err(format!(
+                                "{member} is not a member of {name} in the connector subgraph"
+                            ));
+                        }
+                        by_member.entry(member).or_default().push(item.clone());
+                    }
+                    Some(_) => {
+                        return Err(format!("{name} output needs a statically known __typename"));
+                    }
+                    None if matches!(def, Ty::Interface(_)) => {
+                        let stub = OutputShape::Object(
+                            output_fields(def)
+                                .iter()
+                                .filter_map(|field| {
+                                    fields
+                                        .get(&field.name)
+                                        .map(|shape| (field.name.clone(), shape.clone()))
+                                })
+                                .collect(),
+                        );
+                        for member in interface_implementers(types, def, origin) {
+                            by_member.entry(member).or_default().push(stub.clone());
+                        }
+                    }
+                    None => {}
                 }
-                by_member.entry(member).or_default().push(item);
             }
         }
         let mut fields = BTreeMap::<&str, Vec<OutputShape>>::new();
@@ -646,11 +676,7 @@ impl Service {
                 .entry(name.into())
                 .or_default()
                 .insert(member.into());
-            let children = self.add_output(
-                types,
-                member,
-                &OutputShape::OneOf(shapes.into_iter().cloned().collect()),
-            )?;
+            let children = self.add_output(types, member, &OutputShape::OneOf(shapes))?;
             coverage.members.insert(member.into(), children);
         }
         if !is_interface_object {
@@ -716,11 +742,6 @@ fn input_paths(graph: &ConnectorGraph, connector: &Connector) -> BTreeSet<Variab
         }
     };
     let mut mappings = vec![&connector.selection];
-    mappings.extend(&connector.is_success);
-    if let Some(errors) = &connector.errors {
-        mappings.extend(&errors.message);
-        mappings.extend(&errors.extensions);
-    }
     let mut templates = Vec::new();
     if let Some(http) = &connector.http {
         mappings.extend(&http.path);
@@ -743,11 +764,6 @@ fn input_paths(graph: &ConnectorGraph, connector: &Connector) -> BTreeSet<Variab
     {
         mappings.extend(&source.http.path);
         mappings.extend(&source.http.query_params);
-        mappings.extend(&source.is_success);
-        if let Some(errors) = &source.errors {
-            mappings.extend(&errors.message);
-            mappings.extend(&errors.extensions);
-        }
         templates.push(&source.http.base_url);
         templates.extend(
             source
@@ -890,6 +906,17 @@ fn output_items<'a>(shape: &'a OutputShape, items: &mut Vec<&'a OutputShape>) {
         OutputShape::Null | OutputShape::Missing => {}
         other => items.push(other),
     }
+}
+
+fn interface_implementers<'a, 'b>(
+    types: &'b Types<'a>,
+    interface: &'b Ty,
+    graph: &'b str,
+) -> impl Iterator<Item = &'a str> + 'b {
+    types.iter().filter_map(move |(&name, ty)| {
+        (matches!(ty, Ty::Object(_)) && abstract_member(types, interface, name, graph))
+            .then_some(name)
+    })
 }
 
 fn abstract_member(types: &Types<'_>, ty: &Ty, member: &str, graph: &str) -> bool {
