@@ -8,6 +8,25 @@ const CATALOG: &str = include_str!("fixtures/connectors/catalog/supergraph.graph
 const LIBRARY: &str = include_str!("fixtures/connectors/library/supergraph.graphql");
 
 #[test]
+fn decodes_unimported_connect_directives() {
+    let sdl = include_str!("fixtures/connectors/namespaces/supergraph.graphql");
+    let planner = Planner::new_from_supergraph(&parse_schema(sdl), Default::default()).unwrap();
+    let definitions = planner.connectors.as_ref().unwrap();
+    for (graph, source, field, url) in [
+        ("WEATHER", "weather", "forecast", "/forecast/{$args.city}"),
+        ("ALERTS", "alerts", "latestAlert", "/latest"),
+    ] {
+        let graph = &definitions.graphs[graph];
+        assert_eq!(graph.sources[source].name, source);
+        assert_eq!(graph.connectors.len(), 1);
+        let connector = &graph.connectors[0];
+        assert_eq!(connector.position.field_name.as_deref(), Some(field));
+        assert_eq!(connector.source.as_deref(), Some(source));
+        assert_eq!(connector.http.as_ref().unwrap().url, url);
+    }
+}
+
+#[test]
 fn decodes_composed_connectors_by_graph_and_coordinate() {
     let planner = Planner::new_from_supergraph(&parse_schema(CATALOG), Default::default()).unwrap();
     let connectors = planner.connectors.as_ref().unwrap();

@@ -1,0 +1,9 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.11")
+  @link(url: "https://specs.apollo.dev/connect/v0.2", import: [{name: "@source"}])
+  @source(name: "weather", http: {baseURL: "https://weather.example.com"})
+
+type Query {
+  forecast(city: String!): String
+    @connect(source: "weather", http: {GET: "/forecast/{$args.city}"}, selection: "$.summary")
+}
