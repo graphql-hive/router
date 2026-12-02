@@ -2037,7 +2037,8 @@ impl<'a> Builder<'a> {
             created_from_requires,
         );
         let mut output_step = parent_fetch_step_index;
-        let mut output_path = fetch_path.clone();
+        let split_fetch_path = MergePath::default();
+        let mut output_path = fetch_path;
         if let Some(book) = &self.connector_book {
             let service = &self
                 .fetch_graph
@@ -2092,7 +2093,7 @@ impl<'a> Builder<'a> {
                             response_path,
                             fetch_path,
                         )?;
-                        output_path = MergePath::default();
+                        output_path = &split_fetch_path;
                     }
                 }
             }
@@ -2106,7 +2107,7 @@ impl<'a> Builder<'a> {
         self.fetch_graph.add_output(
             output_step,
             response_path,
-            &output_path,
+            output_path,
             SelectionSet {
                 items: vec![SelectionItem::Field(FieldSelection {
                     name: field_move.name.to_string(),
@@ -2140,7 +2141,7 @@ impl<'a> Builder<'a> {
             field_move.list_depth,
         );
         let child_fetch_path = path_into_field(
-            &output_path,
+            output_path,
             Segment::Field(segment_field, segment_args_hash, segment_condition),
             field_move.list_depth,
         );
