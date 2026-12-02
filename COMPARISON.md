@@ -129,11 +129,11 @@ Grammar reference: `apollo-federation/src/connectors/json_selection/README.md` (
 
 | Feature | Hive P2 status |
 |---|---|
-| Named fields, aliases, nested subselections, and unaliased path merges | Parsed and evaluated, including per-element named selections on arrays. |
+| Named fields, aliases, nested subselections, and unaliased path merges | Parsed and evaluated. An aliased subselection rebinds `$` to `@` and maps arrays per element, including when nested inside a literal. |
 | Key, variable, `@`, `$`, and `$(...)` paths | Parsed and evaluated; `$` binds at a subselection and `@` tracks the current method input. |
 | Optional `?`, `??`, and `?!` | Available from v0.3. Mixed coalescing operators require separate expression groups. |
 | Literal paths, quoted keys, comments, and literals by version | Parsed and covered by versioned tests. Earlier alias contexts read quoted names as keys; v0.4 allows bare literals. |
-| v0.4 object shorthand, spreads, and separators | Object selections accept all commas or no commas. Arrays still require commas in Apollo's runtime parser. Hive accepts the published literal-spread forms, including `...{ id: 1 }`. |
+| v0.4 object shorthand, spreads, and separators | Object selections accept all commas or no commas. Arrays still require commas in Apollo's runtime parser. Spreads take paths, including expression paths such as `...$({ id: 1 })`, as in Apollo's runtime parser. |
 | Old Hive-only operators and methods | Removed. |
 | Load-time compilation | `connectors.rs` stores ASTs, and syntax errors include an argument name and byte offset. |
 
@@ -397,8 +397,8 @@ The mapping engine compiles expressions and templates at load, and provides stan
 
 1. Re-implement the JSONSelection parser from the published grammar (README EBNF and docs), version-aware (v0.2 and lower, v0.3, v0.4/v0.5). Parse once at supergraph load and fail fast on errors. Cover:
    - LitExpr everywhere, ExprPath, LitPath, `??`/`?!`.
-   - Comma rules, LitObject equal to SubSelection.
-   - Spreads of any LitExpr.
+   - Comma rules, object literals, and aliased subselections.
+   - Path spreads, including grouped expressions via `$(...)`.
    - Quoted keys, `?`, comments.
 2. Fix the evaluation semantics:
    - Top-level arrays are mapped per element.
