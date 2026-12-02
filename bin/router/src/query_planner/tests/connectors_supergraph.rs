@@ -676,9 +676,19 @@ fn validates_connector_urls_at_load() {
         "{$env.BASE_URL}",
         "https://{$env.host}:{$config.port}/store",
         "https://catalog.example.com/@store?user=@warehouse",
+        "https://user@catalog.example.com",
+        "https://user@{$env.host}/store",
     ] {
         Planner::new_from_supergraph(&sdl(base, base_url), Default::default()).unwrap();
     }
+    Planner::new_from_supergraph(
+        &sdl(
+            "https://catalog.example.com/status",
+            "https://user@catalog.example.com/status",
+        ),
+        Default::default(),
+    )
+    .unwrap();
     for (before, after, coordinate, reason) in [
         (
             base,
@@ -691,12 +701,6 @@ fn validates_connector_urls_at_load() {
             "ftp://catalog.example.com",
             "schema @rest__source (catalog)",
             "HTTP(S)",
-        ),
-        (
-            base,
-            "https://user@catalog.example.com",
-            "schema @rest__source (catalog)",
-            "userinfo",
         ),
         (
             base,
