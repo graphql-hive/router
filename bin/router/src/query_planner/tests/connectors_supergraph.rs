@@ -6,6 +6,7 @@ use crate::query_planner::{
 
 const CATALOG: &str = include_str!("fixtures/connectors/catalog/supergraph.graphql");
 const LIBRARY: &str = include_str!("fixtures/connectors/library/supergraph.graphql");
+const REPORTS: &str = include_str!("fixtures/connectors/reports/supergraph.graphql");
 
 #[test]
 fn decodes_unimported_connect_directives() {
@@ -95,9 +96,16 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
             .url,
         "/plants/{$this.id}/observations"
     );
+    let batch = catalog
+        .connectors
+        .iter()
+        .find(|c| c.position.type_name == "Observation" && c.batch.is_some())
+        .unwrap();
+    assert_eq!(batch.position.field_name, None);
+    assert_eq!(batch.batch.as_ref().unwrap().max_size, Some(25));
     assert_eq!(
-        find("Observation", None).batch.as_ref().unwrap().max_size,
-        Some(25)
+        batch.http.as_ref().unwrap().query_params.as_deref(),
+        Some("id: $batch.id")
     );
 
     let mutation = find("Mutation", Some("recordObservation"));
@@ -113,7 +121,20 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
         Some("sku: $args.plant notes: $args.notes")
     );
 
+    assert_eq!(
+        http.headers[0].value,
+        HeaderValue::Value("application/x-www-form-urlencoded".into())
+    );
     assert_eq!(find("Query", Some("catalogStatus")).selection, "$");
+    let clear_health = status
+        .connectors
+        .iter()
+        .find(|c| c.position.field_name.as_deref() == Some("clearHealth"))
+        .unwrap();
+    let http = clear_health.http.as_ref().unwrap();
+    assert_eq!(http.method, ConnectorHttpMethod::Delete);
+    assert_eq!(http.body, None);
+    assert_eq!(clear_health.selection, "$(true)");
     assert!(storefront
         .connectors
         .iter()
@@ -130,10 +151,17 @@ fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
     let connectors = planner.connectors.as_ref().unwrap();
     let directory = &connectors.graphs["DIRECTORY"];
     assert_eq!(directory.version, ConnectVersion::V0_4);
-    assert!(directory
+    let publication = directory
         .connectors
         .iter()
-        .any(|c| c.position.type_name == "Publication" && c.position.field_name.is_none()));
+        .find(|c| c.position.type_name == "Publication" && c.position.field_name.is_none())
+        .unwrap();
+    assert_eq!(publication.source.as_deref(), Some("directory"));
+    assert_eq!(publication.selection, "id inStock: available");
+    assert_eq!(
+        publication.http.as_ref().unwrap().url,
+        "/circulation/{$this.id}"
+    );
     let virtual_connector = directory
         .connectors
         .iter()
@@ -142,15 +170,97 @@ fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
     assert!(virtual_connector.http.is_none());
     assert_eq!(virtual_connector.selection, "$(\"v1\")");
     let search = &connectors.graphs["SEARCH"];
-    assert_eq!(
-        search
+    for (field, url, variants) in [
+        ("find", "/find", ["Collection", "Librarian"]),
+        (
+            "directoryEntries",
+            "/entries",
+            ["PublicEntry", "StaffEntry"],
+        ),
+    ] {
+        let connector = search
             .connectors
             .iter()
-            .filter(|c| c.selection.contains("... category->match("))
-            .count(),
-        2
-    );
+            .find(|c| c.position.field_name.as_deref() == Some(field))
+            .unwrap();
+        assert_eq!(connector.http.as_ref().unwrap().url, url);
+        assert!(connector.selection.contains("... category->match("));
+        for variant in variants {
+            assert!(connector
+                .selection
+                .contains(&format!("__typename: \"{variant}\"")));
+        }
+    }
     assert!(!connectors.graphs.contains_key("CATALOG"));
+}
+
+#[test]
+fn decodes_report_error_scopes_and_header_overrides() {
+    let planner = Planner::new_from_supergraph(&parse_schema(REPORTS), Default::default()).unwrap();
+    let reports = &planner.connectors.as_ref().unwrap().graphs["REPORTS"];
+    let source = &reports.sources["reports"];
+    let source_errors = source.errors.as_ref().unwrap();
+    assert_eq!(source_errors.message.as_deref(), Some("$.problem.title"));
+    assert_eq!(
+        source_errors.extensions.as_deref(),
+        Some("region: $config.region")
+    );
+    let find = |field| {
+        reports
+            .connectors
+            .iter()
+            .find(|c| c.position.field_name.as_deref() == Some(field))
+            .unwrap()
+    };
+    let source_only = find("reportTitle");
+    assert_eq!(source_only.source.as_deref(), Some("reports"));
+    assert!(source_only.errors.is_none());
+    let both = find("reportText");
+    assert_eq!(both.source.as_deref(), Some("reports"));
+    let field_errors = both.errors.as_ref().unwrap();
+    assert_eq!(field_errors.message.as_deref(), Some("$.problem.detail"));
+    assert_eq!(
+        field_errors.extensions.as_deref(),
+        Some("statusCode: $status")
+    );
+    let http = both.http.as_ref().unwrap();
+    assert_eq!(http.url, "/reports/{$args.id}/text");
+    assert_eq!(both.selection, "$");
+    assert_eq!(source.http.headers[0].name, "x-region");
+    assert_eq!(
+        source.http.headers[0].value,
+        HeaderValue::Value("{$config.region}".into())
+    );
+    assert_eq!(source.http.headers[1].name, "x-tenant");
+    assert_eq!(
+        source.http.headers[1].value,
+        HeaderValue::Value("{$context.tenant}".into())
+    );
+    for (name, value) in [
+        ("Accept", HeaderValue::Value("text/plain".into())),
+        ("x-tenant", HeaderValue::From("x-customer".into())),
+        (
+            "x-correlation",
+            HeaderValue::Value("{$request.headers.'x-correlation-id'->first}".into()),
+        ),
+        ("x-api-key", HeaderValue::Value("{$env.REPORTS_KEY}".into())),
+    ] {
+        assert!(http
+            .headers
+            .iter()
+            .any(|header| header.name == name && header.value == value));
+    }
+    let connect_only = find("reportServiceHealth");
+    assert!(connect_only.source.is_none());
+    assert_eq!(
+        connect_only.errors.as_ref().unwrap().message.as_deref(),
+        Some("$.reason")
+    );
+    assert_eq!(connect_only.selection, "$.healthy");
+    assert_eq!(
+        connect_only.http.as_ref().unwrap().headers[0].value,
+        HeaderValue::Value("application/health+json".into())
+    );
 }
 
 #[test]
