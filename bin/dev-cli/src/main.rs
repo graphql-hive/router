@@ -5,6 +5,10 @@ use hive_router::executor::introspection::schema::SchemaWithMetadata;
 use hive_router::executor::projection::plan::ProjectionPlan;
 use hive_router::query_planner::ast::normalization::normalize_operation;
 use hive_router::query_planner::ast::operation::OperationDefinition;
+use hive_router::query_planner::connectors::{
+    expand::{expand, SupergraphDocument},
+    ConnectorDefinitions,
+};
 use hive_router::query_planner::consumer_schema::ConsumerSchema;
 use hive_router::query_planner::graph::Graph;
 use hive_router::query_planner::graph::PlannerOverrideContext;
@@ -51,7 +55,7 @@ fn main() {
             let supergraph_sdl =
                 std::fs::read_to_string(&args[2]).expect("Unable to read input file");
             let parsed_schema = parse_schema(&supergraph_sdl);
-            let supergraph = SupergraphState::new(&parsed_schema);
+            let supergraph = prepare_supergraph_state(&parsed_schema);
             let graph =
                 Graph::graph_from_supergraph_state(&supergraph).expect("failed to create graph");
             println!("{}", graph);
@@ -126,7 +130,7 @@ fn main() {
             let supergraph_sdl =
                 std::fs::read_to_string(&args[2]).expect("Unable to read input file");
             let parsed_schema = parse_schema(&supergraph_sdl);
-            let supergraph = SupergraphState::new(&parsed_schema);
+            let supergraph = prepare_supergraph_state(&parsed_schema);
             let document_text =
                 std::fs::read_to_string(&args[3]).expect("Unable to read input file");
             let parsed_document = parse_operation(&document_text);
@@ -139,7 +143,7 @@ fn main() {
             let supergraph_sdl =
                 std::fs::read_to_string(&args[2]).expect("Unable to read input file");
             let parsed_schema = parse_schema(&supergraph_sdl);
-            let supergraph = SupergraphState::new(&parsed_schema);
+            let supergraph = prepare_supergraph_state(&parsed_schema);
             let document_text =
                 std::fs::read_to_string(&args[3]).expect("Unable to read input file");
             let parsed_document = parse_operation(&document_text);
@@ -240,6 +244,16 @@ fn get_operation(operation_path: &str, supergraph: &SupergraphState) -> Operatio
     operation.clone()
 }
 
+fn prepare_supergraph_state(parsed_schema: &SupergraphDocument) -> SupergraphState {
+    let Some(connectors) =
+        ConnectorDefinitions::from_supergraph(parsed_schema).expect("failed to load connectors")
+    else {
+        return SupergraphState::new(parsed_schema);
+    };
+    let (expanded, _) = expand(parsed_schema, &connectors).expect("failed to expand connectors");
+    SupergraphState::new(&expanded)
+}
+
 fn load_graph_operation(
     supergraph_path: &str,
     operation_path: &str,
@@ -251,7 +265,7 @@ fn load_graph_operation(
     let supergraph_sdl =
         std::fs::read_to_string(supergraph_path).expect("Unable to read input file");
     let parsed_schema = parse_schema(&supergraph_sdl);
-    let supergraph = Box::leak(Box::new(SupergraphState::new(&parsed_schema)));
+    let supergraph = Box::leak(Box::new(prepare_supergraph_state(&parsed_schema)));
     let graph = Graph::graph_from_supergraph_state(supergraph).expect("failed to create graph");
     let operation = get_operation(operation_path, supergraph);
 
