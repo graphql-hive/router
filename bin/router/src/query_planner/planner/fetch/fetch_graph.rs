@@ -1,8 +1,4 @@
 use crate::query_planner::ast::arguments::ArgumentsMap;
-use crate::query_planner::connector_plan::{
-    join_type_entity_key_selection, list_field_and_element_type_for_connector_split,
-    should_split_field_to_connector_entity_fetch, ConnectorPlanBook,
-};
 use crate::query_planner::ast::defer::DeferId;
 use crate::query_planner::ast::merge_path::{Condition, FieldPathSegment, MergePath, Segment};
 use crate::query_planner::ast::operation::{OperationDefinition, VariableDefinition};
@@ -12,6 +8,10 @@ use crate::query_planner::ast::selection_set::{
 };
 use crate::query_planner::ast::type_aware_selection::TypeAwareSelection;
 use crate::query_planner::ast::value::Value;
+use crate::query_planner::connector_plan::{
+    join_type_entity_key_selection, list_field_and_element_type_for_connector_split,
+    should_split_field_to_connector_entity_fetch, ConnectorPlanBook,
+};
 use crate::query_planner::graph::edge::{
     Edge, EdgeReference, FieldMove, InterfaceObjectTypeMove, PlannerOverrideContext, ReentryMove,
 };
@@ -2039,16 +2039,31 @@ impl<'a> Builder<'a> {
         let mut output_step = parent_fetch_step_index;
         let mut output_path = fetch_path.clone();
         if let Some(book) = &self.connector_book {
-            let service = &self.fetch_graph.get_step_data(parent_fetch_step_index)?.service_name;
+            let service = &self
+                .fetch_graph
+                .get_step_data(parent_fetch_step_index)?
+                .service_name;
             if should_split_field_to_connector_entity_fetch(
-                self.graph, query_node, self.supergraph, Some(book), fetch_path, service, field_move.name,
+                self.graph,
+                query_node,
+                self.supergraph,
+                Some(book),
+                fetch_path,
+                service,
+                field_move.name,
             ) {
-                if let Some((_, element_type)) =
-                    list_field_and_element_type_for_connector_split(self.graph, query_node, fetch_path)
-                {
-                    if let Some(key) = join_type_entity_key_selection(self.supergraph, &service.0, &element_type) {
+                if let Some((_, element_type)) = list_field_and_element_type_for_connector_split(
+                    self.graph, query_node, fetch_path,
+                ) {
+                    if let Some(key) =
+                        join_type_entity_key_selection(self.supergraph, &service.0, &element_type)
+                    {
                         let service = service.clone();
-                        self.fetch_graph.add_output_typename(parent_fetch_step_index, response_path, fetch_path)?;
+                        self.fetch_graph.add_output_typename(
+                            parent_fetch_step_index,
+                            response_path,
+                            fetch_path,
+                        )?;
                         output_step = ensure_fetch_step_for_subgraph(
                             &mut self.fetch_graph,
                             EntityCall {
@@ -2063,10 +2078,19 @@ impl<'a> Builder<'a> {
                             },
                             false,
                         )?;
-                        self.fetch_graph.get_step_data_mut(output_step)?.flags.insert(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT);
-                        self.fetch_graph.connect(parent_fetch_step_index, output_step);
+                        self.fetch_graph
+                            .get_step_data_mut(output_step)?
+                            .flags
+                            .insert(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT);
+                        self.fetch_graph
+                            .connect(parent_fetch_step_index, output_step);
                         self.process_requirements_for_fetch_steps(
-                            query_node, parent_fetch_step_index, Some(output_step), conditions, response_path, fetch_path,
+                            query_node,
+                            parent_fetch_step_index,
+                            Some(output_step),
+                            conditions,
+                            response_path,
+                            fetch_path,
                         )?;
                         output_path = MergePath::default();
                     }
