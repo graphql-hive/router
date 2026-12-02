@@ -2,11 +2,11 @@
 
 This compares Hive Router with Apollo Router's Apollo Connectors implementation, its tests, and the official docs.
 
-**P4 status:** Router load expands Rover-composed connectors into one planning subgraph per application. The API schema is unchanged. Root queries, mutations, and virtual connectors execute. Entity fetches still fail explicitly with `CONNECTOR_EXECUTION_ERROR`. Section 6 assesses the historical groundwork.
+**P5 status:** Router load expands Rover-composed connectors into one planning subgraph per application without changing the API schema. Root and entity fetches, including `$batch`, share the same connector request and response pipeline. Section 6 assesses the historical groundwork.
 
 ## 0. Scope, sources and method
 
-- Hive Router: branch `apollo-connectors`, original groundwork baseline `25c0d3e7` ("fix clippy lints"). Current status reflects P1 through P4.
+- Hive Router: branch `apollo-connectors`, original groundwork baseline `25c0d3e7` ("fix clippy lints"). Current status reflects P1 through P5.
 - Apollo Router: local checkout `/Users/enisdenjo/Develop/src/github.com/apollographql/router`, branch `dev-v3.x`, commit `5c5276e3`. Paths below without a prefix like `bin/` or `e2e/` refer to that repo (for example `apollo-federation/src/connectors/...`). The Apollo code is Elastic License 2.0 (`LICENSE`, `apollo-federation/Cargo.toml:9`), so any Hive implementation has to stay clean-room. This document describes behavior and copies no code.
 - Docs: `https://www.apollographql.com/docs/graphos/connectors/...` (markdown index at `https://www.apollographql.com/docs/graphos/connectors/llms.txt`). Fetched during this analysis.
 - Method: The original comparison was by inspection. Hive statuses marked tested refer to the checked-in fixtures and tests added in the implementation phases.
@@ -20,10 +20,11 @@ Status legend for the Hive column:
 
 ## 1. Summary of current status
 
-- **Connector declarations load from Rover output.** The `catalog`, `inventory`, `library`, `namespaces`, `nodes`, and `reports` fixtures include source SDL, pinned Rover configs, and generated supergraphs under `bin/router/src/query_planner/tests/fixtures/connectors/`. Loader tests cover typed arguments, compiled mappings, and diagnostics for invalid expressions.
+- **Connector declarations load from Rover output.** The fixtures, including `catalog`, `library`, `nodes`, and `batch`, include source SDL, pinned Rover configs, and generated supergraphs under `bin/router/src/query_planner/tests/fixtures/connectors/`. Loader tests cover typed arguments, compiled mappings, and diagnostics for invalid expressions.
 - **Root connectors use a separate client built with the router's HTTP stack.** Queries fan out by alias; mutation aliases execute serially. Connector traffic ignores GraphQL subgraph TLS settings, HTTP/2-only policy, URL overrides and request header rules. A Rover-composed runtime fixture tests isolation and alias scheduling.
 - **The mapping engine is unit-tested.** It exposes evaluation, diagnostics, template rendering, output shapes, and variable paths. It does not read HTTP or environment data itself.
-- **Next steps:** entities and batching, then router integration and cross-feature coverage.
+- **Entity connectors execute through normal federation fetches.** The connector executor deduplicates representations, issues per-item or batched REST requests, and returns alias-keyed entity arrays and item errors for the existing router merge.
+- **Next steps:** router integration and cross-feature coverage.
 
 ## 2. Architecture comparison
 
@@ -31,7 +32,7 @@ Status legend for the Hive column:
 |---|---|---|
 | Supergraph input | Apollo-composed supergraph with per-graph links and connector applications in `@join__directive` | Typed declarations parsed at load from per-graph links and GraphQL literal args (`query_planner/connectors.rs`). |
 | Planning model | **Expansion**: each `@connect` becomes a synthetic subgraph (for example `connectors_Query_users_0`) with derived `@key`s (from `$this`, `$batch`, `entity: true`) and requirements, so the normal planner produces one fetch per connector, entity fetches and dependency ordering (`apollo-federation/src/connectors/expand/mod.rs:105-117`). A newer non-expanding path exists for the incremental planner (`build_connectors_without_expansion`, `expand/mod.rs:49-99`). | Synthetic subgraph expansion is implemented at load (`query_planner/connectors/expand.rs`). The planner builds ordinary fetches keyed by synthetic subgraph name, without the old fetch-attached transport. The dev CLI's planner diagnostics also use expanded state. |
-| Request kinds | `RootField` (one per root field and alias), `Entity` (one per representation), `EntityField` (field connector on a type, one per representation and alias), `BatchEntity` (`apollo-federation/src/connectors/runtime/key.rs`, `apollo-router/src/plugins/connectors/make_requests.rs:122-300`) | Root fields execute, including multiple aliases. Entities and batching are P5. |
+| Request kinds | `RootField` (one per root field and alias), `Entity` (one per representation), `EntityField` (field connector on a type, one per representation and alias), `BatchEntity` (`apollo-federation/src/connectors/runtime/key.rs`, `apollo-router/src/plugins/connectors/make_requests.rs:122-300`) | Root fields, entities, entity fields and batches execute. Both root aliases and aliased `_entities` fetches are supported. |
 | Mapping language | `JSONSelection`, version-aware parser and `apply_to` evaluator (`apollo-federation/src/connectors/json_selection/`, grammar in its `README.md`) | Compiled JSONSelection, evaluation, diagnostics, and static analysis in `query_planner/connectors/mapping/`. |
 | URL and header templates | `StringTemplate` with JSONSelection expressions in `{}`, encoded URI rendering (`apollo-federation/src/connectors/string_template.rs`) | Compiled `StringTemplate` with separate URI and header render modes for root HTTP requests. |
 | Execution hook | Dedicated connector service pipeline (`apollo-router/src/services/connector_service.rs`, `services/connector/request_service.rs`) with telemetry, limits, coprocessor stage and debug | `executor/executors/connector.rs` implements `SubgraphExecutor` for synthetic subgraphs. Connector-specific plugin hooks are pending. |
@@ -48,9 +49,9 @@ Status legend for the Hive column:
 | `@source(name, http{baseURL, headers, path, queryParams}, errors, isSuccess)` | `spec/source.rs`, `spec/type_and_directive_specifications.rs` | parsed at load | `query_planner/connectors.rs` | Source expressions and templates compile for their graph's Connect version. |
 | `@connect(source, id, http, batch, errors, selection, entity, isSuccess)` | `spec/connect.rs` | parsed at load | `query_planner/connectors.rs` | Typed HTTP method and headers; all mappings compile for the declared Connect version. |
 | `@connect` on `Query`/`Mutation` fields | yes | tested | `e2e/src/connectors.rs` | Queries and serial mutations. |
-| `@connect` on object types (v0.2+) | yes (`Entity` key) | planner tested | `connectors_supergraph.rs` | Entity execution is P5. |
-| `@connect` on fields of object types (`$this`) | yes (`EntityField`, implicit requirements) | planner tested | `connectors_supergraph.rs` | `$this` paths in the selection and HTTP request mappings contribute to derived keys. Response error and success mappings do not. |
-| `@connect` on `@interfaceObject` | `tests/connect_on_type.rs:339` (`connect_on_interface_object`) | planner tested | `connectors_supergraph.rs` | The composed `library` fixture covers a type resolver and a root connector output that retains both declared keys as non-resolvable. |
+| `@connect` on object types (v0.2+) | yes (`Entity` key) | tested | `e2e/src/connectors.rs` | Type-level connectors use `$this` or `$batch`. |
+| `@connect` on fields of object types (`$this`) | yes (`EntityField`, implicit requirements) | tested | `e2e/src/connectors.rs` | `$this` paths in the selection and HTTP request mappings contribute to derived keys. Response error and success mappings do not. |
+| `@connect` on `@interfaceObject` | `tests/connect_on_type.rs:339` (`connect_on_interface_object`) | tested | `e2e/src/connectors.rs` | The composed `library` fixture covers a type resolver and a root connector output that retains both declared keys as non-resolvable. |
 | Multiple `@connect` on one type or field (repeatable, multiple keys) | yes | parsed at load | `connectors_supergraph.rs` | Repeatable type connectors are preserved rather than overwritten. |
 | Virtual connectors (`http` omitted, v0.4) | mapping-only execution | tested | `e2e/src/connectors.rs` | Applies the selection to an empty object without HTTP. |
 | Fail fast at load on invalid or unsupported connectors | composition validation plus router-side parse | partial | `query_planner/connectors.rs`, `query_planner/connectors/expand.rs` | Load and expansion errors report the coordinate, local directive name, and subgraph. Full semantic validation against the schema and request/response context is not implemented. |
@@ -111,12 +112,12 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/responses and https:
 |---|---|---|---|---|
 | Content types: empty response body is `null`; JSON / `+json` / missing content type is JSON; `text/plain` is a string (charset-decoded); anything else is `null` | `runtime/responses.rs:44-99`; `tests/content_type.rs`; `tests/mod.rs:1213` (empty mutation response) | tested | `connector/response.rs`, `e2e/src/connectors.rs` | Invalid JSON and invalid text encoding produce `CONNECTOR_RESPONSE_INVALID`. |
 | Compressed responses | Connector HTTP client negotiates and decompresses responses | tested | `executors/http.rs`, `e2e/src/connectors.rs` | Shares Content-Encoding handling with GraphQL subgraphs. Invalid gzip returns `CONNECTOR_RESPONSE_INVALID`. |
-| Selection applied with `$args`, `$this`, `$config`, `$context`, `$status`, `$request`, `$response`, `$env` | `runtime/responses.rs:103-131`, `runtime/inputs.rs` | root runtime tested | `e2e/src/connectors.rs` | Root HTTP execution supplies `$args`, `$status`, `$request.headers` and `$response.headers`. Virtual connectors have no `$status` or `$response`. See section 3.7 for unset variables. |
+| Selection applied with `$args`, `$this`, `$config`, `$context`, `$status`, `$request`, `$response`, `$env` | `runtime/responses.rs:103-131`, `runtime/inputs.rs` | root runtime tested | `e2e/src/connectors.rs` | HTTP execution supplies `$status`, `$request.headers` and `$response.headers`. The invocation supplies `$args`, `$this`, or `$batch` as appropriate. Virtual connectors have no `$status` or `$response`. See section 3.7 for unset variables. |
 | Operation-aware output: aliases, fragments, `@skip`/`@include`, `__typename` injection | `GraphQLDataMapper` (`runtime/responses.rs:254-361`); `tests/mod.rs:1260` `test_selection_set`; changelog 2.15 alias fix | tested | `connector/operation.rs`, `e2e/src/connectors.rs` | The router's existing client projection handles nullability. |
 | `isSuccess` (JSONSelection on `@source` and `@connect`, connect wins) | `runtime/responses.rs:363-397`, `validation/test_data/is_success/*` | tested | `e2e/src/connectors.rs` | The connector selection overrides its source; non-booleans count as failure. |
 | `errors.message` / `errors.extensions` (connect message wins; extensions source then connect, deep-merged; `code` override) | `map_error` (`runtime/responses.rs:584-676`); `tests/error_handling.rs` (9 tests) | tested | `e2e/src/connectors.rs` | Root errors use connector message precedence and deep-merge source then connector extensions. |
 | Default error: message `Request failed`, `code: CONNECTOR_FETCH`, `http.status`, `service`, `connector.coordinate`, `path` | `runtime/responses.rs:595-613`, `runtime/errors.rs:37-58` | tested | `e2e/src/connectors.rs` | Root alias paths, original subgraph service, and a subgraph-prefixed coordinate. |
-| Per-item errors (entity index paths, other items succeed) | `MappedResponse::add_to_data` (`runtime/responses.rs:749-776`) | missing | | Entity execution is P5. |
+| Per-item errors (entity index paths, other items succeed) | `MappedResponse::add_to_data` (`runtime/responses.rs:749-776`) | tested | `e2e/src/connectors.rs` | Errors on entity field connectors include the field alias. The router remaps all entity errors to client paths. |
 | Transport failures (connection refused, timeout) as GraphQL errors with codes `HTTP_CLIENT_ERROR`, `GATEWAY_TIMEOUT`, `REQUEST_LIMIT_EXCEEDED`, ... | `runtime/errors.rs:146-199`; `tests/mod.rs:548` `basic_connection_errors` | partial | `e2e/src/connectors.rs` | Connection failures, per-call deadlines and open circuits are tested. Request, response, transport, timeout and open-circuit failures log at error level with the original subgraph and connector coordinate. Mapped HTTP status failures are not logged. Per-operation request limits are P6. |
 | Declared errors `->withError` / `->withWarning`, surfaced under `extensions.connectorErrors` | `runtime/responses.rs`, `apollo-router/src/plugins/connectors/declared_errors.rs` | implemented in mapping engine | `mapping/methods.rs` | Evaluation collects diagnostics separately; response exposure is pending. |
 | v0.5 response shape check (`CONNECTORS_RESPONSE_SHAPE`) | `runtime/responses.rs:133-226` | missing | | Preview. |
@@ -158,17 +159,17 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/entities, `.../entit
 | Feature | Apollo Router | Hive status | Hive refs | Notes |
 |---|---|---|---|---|
 | One request per root field and per alias, including several connector root fields in one operation | `make_requests.rs:122-200` | tested | `e2e/src/connectors.rs` | Query aliases fan out; mutation aliases run in operation order. |
-| Type-level `@connect` with `$this` used for `_entities` | `make_requests.rs:201-285`; `tests/connect_on_type.rs:252` | planner tested | `connectors_supergraph.rs` | Entity execution is P5. |
-| `_entities` requests in parallel, null for failed items | Apollo `tests/mod.rs:261` asserts parallel `/users/1` and `/users/2` | missing | | Entity execution is P5. |
-| `entity: true` root connectors as entity resolvers (`$args` filled from representations) | `make_requests.rs:203-285`; `tests/mod.rs:261`, quickstart tests | planner tested | `connectors_supergraph.rs` | Entity execution is P5. |
-| Field-level connector on a type (`Product.reviews @connect(GET /products/{$this.id}/reviews)`) | `EntityField` (`make_requests.rs:286-300`); docs variables `$this` | planner tested | `connectors_supergraph.rs` | Entity execution is P5. |
+| Type-level `@connect` with `$this` used for `_entities` | `make_requests.rs:201-285`; `tests/connect_on_type.rs:252` | tested | `e2e/src/connectors.rs` | The library interface-object resolver is a type-level connector. |
+| `_entities` requests in parallel, null for failed items | Apollo `tests/mod.rs:261` asserts parallel `/users/1` and `/users/2` | implemented | `connector/entity.rs` | Requests run concurrently. Successful siblings and paths for failed items are covered end to end. |
+| `entity: true` root connectors as entity resolvers (`$args` filled from representations) | `make_requests.rs:203-285`; `tests/mod.rs:261`, quickstart tests | tested | `e2e/src/connectors.rs` | Covers concrete and abstract entity return types. |
+| Field-level connector on a type (`Product.reviews @connect(GET /products/{$this.id}/reviews)`) | `EntityField` (`make_requests.rs:286-300`); docs variables `$this` | tested | `e2e/src/connectors.rs` | Covers list output and per-alias arguments, defaults and errors. |
 | Implicit keys from `$this` / `$batch` / `entity: true` (no `@key` needed) | `validation/test_data/keys_and_entities/valid/basic_implicit_key*.graphql`; docs troubleshooting "valid @key directives" | planner tested | `connectors_supergraph.rs` | Keys use static variable paths, or `__typename` for v0.4 implicit entity connectors without key inputs. |
 | Composite and multiple keys | `tests/connect_on_type.rs:899`, `validation/.../composite_key_*` | planner tested | `connectors_supergraph.rs` | Nested key fields and repeatable connector applications are represented separately. |
-| `$this` requirements on non-key fields (like `@requires`), `@requires` combined with connectors | `testdata/steelthread.graphql:89`; `tests/mod.rs:298-341` | planner tested | `connectors_supergraph.rs` | Connector-only requirements are folded into the synthetic entry key. GraphQL requirements are unchanged; see the keyless-root case in section 7. |
-| Nested connector fields in the same subgraph | handled by expansion | planner tested | `connectors_supergraph.rs` | A normal entity hop connects two synthetic subgraphs. |
+| `$this` requirements on non-key fields (like `@requires`), `@requires` combined with connectors | `testdata/steelthread.graphql:89`; `tests/mod.rs:298-341` | `$this` tested; GraphQL `@requires` planner tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | Connector-only requirements are folded into the synthetic key. See the keyless-root case in section 7. |
+| Nested connector fields in the same subgraph | handled by expansion | tested | `e2e/src/connectors.rs` | The catalog list root and nested observation fields chain through ordinary entity hops. |
 | Planner-level fetch labels `subgraph.source http: GET /path`, `[BATCH]` prefix | `apollo-router/src/plugins/connectors/tests/query_plan.rs:88,116` | not exposed | | Plans show synthetic service names, not transport labels. |
-| Entity fetches to the same subgraph merged into `BatchFetch` | n/a (one synthetic subgraph per connector) | planner supported | | Different connector applications never share a fetch. P5 must handle aliases when a single service is batched. |
-| `@defer` with connectors | `tests/samples/enterprise/connectors-defer` | planner tested | `connectors_supergraph.rs` | Runtime remains pending. |
+| Entity fetches to the same subgraph merged into `BatchFetch` | n/a (one synthetic subgraph per connector) | tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | A single synthetic service can receive multiple `_entities` aliases. |
+| `@defer` with connectors | `tests/samples/enterprise/connectors-defer` | tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | A deferred fragment uses both a field connector and a batch entity hop without repeating the root list request. |
 | Progressive `@override` to connectors | `tests/progressive_override.rs` | planner tested | `connectors_supergraph.rs` | Both sides of the gate are tested. Rover 2.14.1 rejects overrides from a connector-enabled subgraph. |
 | Demand control (`@cost`, `@listSize`) | `tests/samples/enterprise/connectors-demand-control` | unverified | | |
 | Persisted queries | `tests/samples/enterprise/connectors-pqs` | unverified | | |
@@ -180,12 +181,12 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/requests/batching
 
 | Feature | Apollo Router | Hive status | Hive refs | Notes |
 |---|---|---|---|---|
-| Batching is enabled by using `$batch` (no config needed) | `testdata/batch.graphql:66` | missing | | The mapping AST exposes `$batch` paths. Batch execution is P5. |
-| `$batch.id` in `queryParams` (repeated), in body (`ids: $batch.id`), in URL with `->joinNotNull` | `tests/connect_on_type.rs:15,93` | compiled at load | `connectors.rs` | Batch request building is P5. |
-| `maxSize` chunking | `tests/connect_on_type.rs:439,517` | parsed at load | `connectors.rs` | `batch.maxSize` is parsed. Chunking is P5. |
-| Dedupe repeated representations | `tests/connect_on_type.rs:670,754,1061` | missing | | |
-| Match results by key value, not position; unmatched become null; extra items ignored | `runtime/responses.rs:778-830`; `tests/connect_on_type.rs:171,974` | missing | | Batch result alignment is P5. |
-| Composite-key batches | `tests/connect_on_type.rs:899` | missing | | |
+| Batching is enabled by using `$batch` (no config needed) | `testdata/batch.graphql:66` | tested | `e2e/src/connectors.rs` | Follows the `$batch` paths collected during expansion. |
+| `$batch` in `queryParams`, a JSON body, or a URL with `->joinNotNull` | `tests/connect_on_type.rs:15,93` | tested for query params and body | `e2e/src/connectors.rs` | URL templates use the same batch variable. |
+| `maxSize` chunking | `tests/connect_on_type.rs:439,517` | tested | `e2e/src/connectors.rs` | Chunks run concurrently. |
+| Dedupe repeated representations | `tests/connect_on_type.rs:670,754,1061` | tested | `e2e/src/connectors.rs` | Deduplication precedes chunking. |
+| Match results by key, not position | `runtime/responses.rs:778-830`; `tests/connect_on_type.rs:171,974` | tested | `e2e/src/connectors.rs` | Extra items are ignored. For omitted items Hive returns null plus `CONNECTOR_FETCH` as specified for P5; the inspected Apollo version returns null without an error. |
+| Composite-key batches | `tests/connect_on_type.rs:899` | tested | `e2e/src/connectors.rs` | The parcel fixture batches on a scalar and a nested key field. |
 
 ### 3.11 v0.4 features: abstract types and virtual connectors
 
@@ -234,9 +235,9 @@ Apollo compatibility matrix (https://www.apollographql.com/docs/graphos/connecto
 | Version | Min Router / build pipeline / federation | Main additions (changelog https://www.apollographql.com/docs/graphos/connectors/reference/changelog) | Hive status |
 |---|---|---|---|
 | v0.1 | 2.0 / 2.10 / 2.10 | `@connect` on fields, `@source`, `http` with methods, `body`, `headers`, `selection`, `entity: true`, `$args`/`$this`/`$config`/`$context`/`$status`, `->echo`/`->map`/`->match`/`->first`/... Upgraded to v0.2 during composition (`spec/mod.rs:91-139`). | Declarations and legacy grammar compile; root execution uses the common connector executor. |
-| v0.2 | 2.3 / 2.11 / 2.11 | `@connect` on types, `$batch` plus `batch.maxSize`, `@connect(id)`, `errors{message,extensions}`, `http.path`/`http.queryParams`, `$request.headers`/`$response.headers`, non-JSON responses, `->joinNotNull` | Type directives, request mappings, and errors compile; entity execution is pending. |
+| v0.2 | 2.3 / 2.11 / 2.11 | `@connect` on types, `$batch` plus `batch.maxSize`, `@connect(id)`, `errors{message,extensions}`, `http.path`/`http.queryParams`, `$request.headers`/`$response.headers`, non-JSON responses, `->joinNotNull` | Type directives, entity and batch requests, and errors execute. |
 | v0.3 | 2.8 / 2.12 / 2.12 | `$env`, array/logic/math/coercion methods, `??`/`?!`, `isSuccess` | Root execution evaluates `isSuccess`. `$env` reads are pending. |
-| v0.4 (GA since Router 2.15 / composition 2.14.1) | 2.15.0 / 2.14.1 / 2.14.1 | abstract types, virtual connectors, unified JSON-superset grammar (version-dependent literal semantics), method type-checking, `@interfaceObject` | Virtual root execution is tested end to end. Abstract match branches and versioned literal semantics are tested in isolation. |
+| v0.4 (GA since Router 2.15 / composition 2.14.1) | 2.15.0 / 2.14.1 / 2.14.1 | abstract types, virtual connectors, unified JSON-superset grammar (version-dependent literal semantics), method type-checking, `@interfaceObject` | Virtual root execution, abstract `entity: true` fetches, and interface-object entity resolution are tested end to end. Versioned literal semantics are tested in isolation. |
 | v0.5 (preview, `preview_connect_v0_5`, Router 3.0 / fed 3.0) | | Response shape check (`runtime/responses.rs:133-226`). The docs list no other published features. | missing |
 
 Method availability is not version-gated in Apollo (changelog 2.14/2.15; `responses.rs:545-551`). Hive selects the mapping grammar per graph for v0.1 through v0.4.
@@ -253,7 +254,7 @@ Method availability is not version-gated in Apollo (changelog 2.14/2.15; `respon
 | Response handling | `runtime/responses.rs` (18), `handle_responses.rs` (big snapshot) | Content type and decoded values tested in `connector/response.rs`. |
 | Composition validation | 67 test schemas, 152 snapshots (`validation/test_data`, `validation/snapshots`) | Hive does not compose; load validates declaration and mapping syntax. |
 | Expansion | 66 expansion snapshots (`expand/tests`) | Expanded SDL and query plan snapshots in `query_planner/tests/connectors_supergraph.rs`. |
-| Router runtime | `apollo-router/src/plugins/connectors/tests/*` (141 test attributes), integration tests (traffic shaping, size limits, coprocessor, telemetry, connectors), 5 enterprise samples | `e2e/src/connectors.rs` covers root calls, aliases, request and response formats, errors, header isolation, and explicit rejection of entity fetches. |
+| Router runtime | `apollo-router/src/plugins/connectors/tests/*` (141 test attributes), integration tests (traffic shaping, size limits, coprocessor, telemetry, connectors), 5 enterprise samples | `e2e/src/connectors.rs` covers root calls, aliases, request and response formats, header isolation, entity hops, batch correlation, partial failures, and defer. |
 
 ### 5.2 Scenario mapping (Apollo runtime tests to Hive)
 
@@ -261,8 +262,8 @@ Method availability is not version-gated in Apollo (changelog 2.14/2.15; `respon
 |---|---|---|
 | `tests/mod.rs:63` `value_from_config` | `$config` in URL and headers | none |
 | `tests/mod.rs:106,171` `max_requests`, `source_max_requests` | request limits | none |
-| `tests/mod.rs:261` `test_root_field_plus_entity` | root list plus parallel entity requests | none |
-| `tests/mod.rs:341` `test_root_field_plus_entity_plus_requires` | `$this` requirements, `@requires` | none |
+| `tests/mod.rs:261` `test_root_field_plus_entity` | root list plus parallel entity requests | `connectors_entity_keys_and_field_calls_by_list_item` covers root and entity requests, dedupe, and partial failures |
+| `tests/mod.rs:341` `test_root_field_plus_entity_plus_requires` | `$this` requirements, `@requires` | `connectors_never_send_graphql_to_the_routing_url` covers a non-key `$this` requirement and per-alias arguments and errors |
 | `tests/mod.rs:385` `test_entity_references` | entity references from other connectors | none |
 | `tests/mod.rs:436` `basic_errors` | non-2xx errors with paths and codes | `connectors_response_formats_and_per_alias_errors` |
 | `tests/mod.rs:548` `basic_connection_errors` | transport errors | `connectors_redact_transport_failures`, `connectors_map_timeouts_to_the_root_alias` |
@@ -277,11 +278,11 @@ Method availability is not version-gated in Apollo (changelog 2.14/2.15; `respon
 | `tests/mod.rs:1471` `test_form_encoding` | form body | `connectors_mutations_execute_in_document_order` |
 | `tests/mod.rs:1562` `test_no_source` | absolute URL | `connectors_response_formats_and_per_alias_errors` |
 | `tests/mod.rs:1595,1648` | error redaction | none |
-| `tests/mod.rs:1691` `test_interface_object` | `@interfaceObject` | none |
+| `tests/mod.rs:1691` `test_interface_object` | `@interfaceObject` | `connectors_resolve_interface_objects_without_losing_concrete_types` |
 | `tests/mod.rs:1807` `test_sources_in_context` | context entry | none |
 | `tests/mod.rs:1882,2001,2045` | variables, nested input args, undefined args | `connector/operation.rs` tests nested input defaults and explicit nulls |
-| `tests/quickstart.rs` (4 queries) | list root with `author: { id: userId }`, entity, `$this` list | none at runtime |
-| `tests/connect_on_type.rs` (12 tests) | batch, maxSize, dedupe, key matching, compound keys, interface object | none at runtime |
+| `tests/quickstart.rs` (4 queries) | list root, entity, `$this` list | `connectors_entity_keys_and_field_calls_by_list_item` |
+| `tests/connect_on_type.rs` (12 tests) | batch, maxSize, dedupe, key matching, compound keys, interface object | `connectors_batch_chunks_unique_keys_and_reports_omissions`, `connectors_batch_matches_nested_composite_keys_without_max_size`, and interface-object coverage |
 | `tests/content_type.rs` (13 tests) | blank, text, charset, other, JSON-like | `connectors_response_formats_and_per_alias_errors` |
 | `tests/error_handling.rs` (9 tests) | source-only, connect-only, both, partial, redaction | `connectors_response_formats_and_per_alias_errors` tests default, source and combined errors; `connectors_map_sourceless_errors_and_non_boolean_success` tests connect-only errors |
 | `tests/url_properties.rs` | `path`/`queryParams` JSONSelection | `connectors_root_aliases_projection_and_header_isolation` |
@@ -293,11 +294,11 @@ Method availability is not version-gated in Apollo (changelog 2.14/2.15; `respon
 | `apollo-router/tests/integration/response_size_limits.rs:154,225` | size limits | Configurable limits are P6; `connectors_read_large_bodies_without_a_default_cap` tests the default. |
 | `apollo-router/tests/integration/coprocessor.rs:1712,1828` | connector coprocessor stage | none |
 | `apollo-router/tests/integration/telemetry/metrics.rs:989-1104`, `apollo_otel_metrics.rs:793,881` | declared errors, histograms | none |
-| `apollo-router/tests/samples/enterprise/connectors*` (5) | defer, debugging, demand control, PQs | none |
+| `apollo-router/tests/samples/enterprise/connectors*` (5) | defer, debugging, demand control, PQs | `connectors_defer_entity_hops_on_the_same_root_list` covers defer |
 | (no Apollo equivalent) | v0.4 interface and union projection with mapped `__typename` | `connector/operation.rs` |
 | (no Apollo equivalent) | `isSuccess` accepting HTTP 404 | `connectors_response_formats_and_per_alias_errors` |
 
-P1 replaced the groundwork tests with composed declaration-decoding tests and a router startup test. P4 adds composed runtime coverage for root fields.
+P1 replaced the groundwork tests with composed declaration-decoding tests and a router startup test. P4 added root execution coverage. P5 tests connector entity hops against composed fixtures and snapshots a plan with aliased `_entities`.
 
 ### 5.3 Planner benchmark
 
@@ -344,7 +345,7 @@ Recommendation: replace the document with a short pointer to this file (or a tri
 - **`@requires` from a keyless connector root (out of scope):** Composition 2.14.1 accepts the connector `inventory` fixture but rejects its plain GraphQL equivalent with `SATISFIABILITY_ERROR` (cannot satisfy `@require` conditions on `Stock.visible`). Neither Hive nor Apollo Router 2.15.0 can plan `{ stock { visible } }` on Hive's expanded supergraph. Apollo 2.15.0 could plan it with its own expansion only because it copied declared keys onto keyless outputs as resolvable, advertising an entity entry the root connector cannot execute. Apollo removed that behavior in 2.19.0 (#9853); the v0.1-v0.3 expander now copies only interface-object keys as non-resolvable. Hive matches current Apollo expansion and tests that planning this query fails.
 - **Request building:** Use encoded URL interpolation and serialize mapped JSON values instead of inserting text into JSON. Keep query ordering, multi-value header propagation, and reserved header checks covered as the HTTP path is wired up.
 - **Response handling:** Avoid leaking full URLs in default errors. Populate mapping variables from the HTTP exchange, and test alias projection, `isSuccess` and error merging. Configurable response size limits are P6.
-- **Entity execution:** Preserve representation order and per-item errors. Batch results must be correlated by full key, not by position, without requiring `batch.maxSize` to enable batching.
+- **Entity execution:** Aliased `_entities` fetches are tested with abstract entities. Connector plan and telemetry labels, including Apollo's `[BATCH]` plan prefix, are not exposed.
 - **Integration:** Keep GraphQL subgraph header rules from leaking to REST APIs. Connect the executor to plugin end callbacks and accounting.
 
 ## 8. What is left to do
