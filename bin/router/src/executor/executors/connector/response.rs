@@ -65,6 +65,10 @@ pub(super) fn failure(
         ConnectorFailure::Timeout => ("Gateway timeout", "GATEWAY_TIMEOUT"),
         ConnectorFailure::CircuitOpen => ("Circuit breaker open", "REQUEST_CIRCUIT_BREAKER_OPEN"),
         ConnectorFailure::Status => ("Request failed", "CONNECTOR_FETCH"),
+        ConnectorFailure::BatchMissing => (
+            "Batch response did not include the requested entity",
+            "CONNECTOR_FETCH",
+        ),
     };
     let source_errors = executor
         .source
