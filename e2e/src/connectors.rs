@@ -1,6 +1,6 @@
 use crate::testkit::{
-    some_header_map, supergraph_temp_file_with_subgraphs, ClientResponseExt, Started, TestRouter,
-    TestSubgraphs,
+    some_header_map, stdout::CaptureStdoutExt, supergraph_temp_file_with_subgraphs,
+    ClientResponseExt, Started, TestRouter, TestSubgraphs,
 };
 use serde_json::{json, Value};
 
@@ -73,6 +73,53 @@ async fn connectors_root_aliases_projection_and_header_isolation() {
     );
     first.assert_async().await;
     default_arg.assert_async().await;
+}
+
+#[ntex::test]
+async fn connectors_negotiate_and_decode_compressed_responses() {
+    use std::io::Write;
+
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(&server.url(), "").await;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(br#""compressed""#).unwrap();
+    let compressed = server
+        .mock("GET", "/plain/gzip")
+        .match_header("accept-encoding", "gzip, deflate, br, zstd")
+        .with_header("content-encoding", "gzip")
+        .with_body(encoder.finish().unwrap())
+        .create_async()
+        .await;
+    let invalid = server
+        .mock("GET", "/plain/invalid-gzip")
+        .with_header("content-encoding", "gzip")
+        .with_body(r#""uncompressed""#)
+        .create_async()
+        .await;
+    let response = router
+        .send_graphql_request(
+            r#"{ decoded: plain(id: "gzip") invalid: plain(id: "invalid-gzip") }"#,
+            None,
+            None,
+        )
+        .await
+        .json_body()
+        .await;
+    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(
+        response["data"],
+        json!({"decoded":"compressed", "invalid":null})
+    );
+    let errors = response["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["path"], json!(["invalid"]));
+    assert_eq!(
+        errors[0]["extensions"]["code"],
+        "CONNECTOR_RESPONSE_INVALID"
+    );
+    assert_eq!(errors[0]["extensions"]["http"]["status"], 200);
+    compressed.assert_async().await;
+    invalid.assert_async().await;
 }
 
 #[ntex::test]
@@ -436,7 +483,7 @@ async fn connectors_do_not_inherit_insecure_subgraph_tls() {
 #[ntex::test]
 async fn connectors_map_an_open_circuit_breaker_to_the_root_alias() {
     let mut server = mockito::Server::new_async().await;
-    let router = runtime(&server.url(), "traffic_shaping:\n  all:\n    circuit_breaker:\n      enabled: true\n      volume_threshold: 3\n      error_threshold: 50%\n      reset_timeout: 30s\n").await;
+    let router = runtime(&server.url(), "log:\n  format: json\ntraffic_shaping:\n  all:\n    circuit_breaker:\n      enabled: true\n      volume_threshold: 3\n      error_threshold: 50%\n      reset_timeout: 30s\n").await;
     let unavailable = server
         .mock("GET", "/plain/unavailable")
         .with_status(503)
@@ -452,11 +499,27 @@ async fn connectors_map_an_open_circuit_breaker_to_the_root_alias() {
         "CONNECTOR_FETCH",
         "REQUEST_CIRCUIT_BREAKER_OPEN",
     ] {
-        let response = router
-            .send_graphql_request(query, None, None)
-            .await
-            .json_body()
-            .await;
+        let (logs, response) = async {
+            router
+                .send_graphql_request(query, None, None)
+                .await
+                .json_body()
+                .await
+        }
+        .capture_stdout_json_and_result()
+        .await;
+        let failure = logs.by_message("connector request failed");
+        if expected == "REQUEST_CIRCUIT_BREAKER_OPEN" {
+            let failure = failure.expect("open connector circuit should log at the default level");
+            assert_eq!(failure["subgraph"], "warehouse");
+            assert_eq!(failure["coordinate"], "warehouse:Query.plain[0]");
+            assert_eq!(failure["failure"], "CircuitOpen");
+        } else {
+            assert!(
+                failure.is_none(),
+                "mapped status errors should not be logged"
+            );
+        }
         let response: Value = serde_json::from_str(&response.to_string()).unwrap();
         assert_eq!(response["data"], json!({"lookup":null,"local":"ok"}));
         assert_eq!(response["errors"][0]["path"], json!(["lookup"]));
