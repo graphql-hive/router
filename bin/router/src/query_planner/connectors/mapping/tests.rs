@@ -254,6 +254,65 @@ fn templates_render_only_scalar_holes_and_escape_dynamic_urls() {
 }
 
 #[test]
+fn selection_shapes_keep_abstract_branches_separate() {
+    use OutputShape::*;
+    let selection = Selection::parse(
+        "$.items->map(@ { id ... medium->match(['audio', {__typename: 'Recording' minutes}], ['paper', {__typename: 'Book' author { name }}], [@, null]) })",
+        V0_4,
+    ).unwrap();
+    let Array(item) = selection.output_shape() else {
+        panic!("expected an array shape");
+    };
+    let OneOf(variants) = *item else {
+        panic!("expected separate abstract branches: {item:?}");
+    };
+    let mut fields = std::collections::BTreeMap::new();
+    for variant in variants {
+        if let Object(object) = variant {
+            let StringLiteral(name) = &object["__typename"] else {
+                panic!("typename must be statically known");
+            };
+            assert!(object.contains_key("id"));
+            fields.insert(name.clone(), object);
+        } else {
+            assert_eq!(variant, Null);
+        }
+    }
+    assert!(fields["Recording"].contains_key("minutes"));
+    assert!(!fields["Recording"].contains_key("author"));
+    assert_eq!(
+        fields["Book"]["author"],
+        Object([("name".into(), Unknown)].into())
+    );
+}
+
+#[test]
+fn input_dependencies_follow_selections_and_local_bindings() {
+    let selection = Selection::parse(
+        "id: $this.product?.id product: $this.product { sku region: location.region } params: $batch->map(@.name) alt: $args.input->as($key)->echo($key.'offer-id') configured: $env.TOKEN",
+        V0_4,
+    ).unwrap();
+    let paths = selection.variable_paths();
+    assert_eq!(
+        paths
+            .iter()
+            .map(|p| (
+                p.variable.as_str(),
+                p.path.iter().map(String::as_str).collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("args", vec!["input", "offer-id"]),
+            ("batch", vec!["name"]),
+            ("env", vec!["TOKEN"]),
+            ("this", vec!["product", "id"]),
+            ("this", vec!["product", "location", "region"]),
+            ("this", vec!["product", "sku"]),
+        ]
+    );
+}
+
+#[test]
 fn projected_problem_paths() {
     let (_, problems) = Selection::parse("titles: $.books.title", V0_4)
         .unwrap()
