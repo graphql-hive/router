@@ -2,13 +2,17 @@
 
 use std::collections::HashMap;
 
-use graphql_tools::parser::schema::{Definition, Directive, Document, TypeDefinition, Value};
+use graphql_tools::parser::schema::{Definition, Directive, TypeDefinition, Value};
 use serde::{de::DeserializeOwned, Deserialize};
 
-use super::federation_spec::join_directive::{
-    graphql_value_to_json, EnumLiterals, JoinDirectiveDirective,
+use super::{
+    federation_spec::join_directive::{
+        graphql_value_to_json, EnumLiterals, JoinDirectiveDirective,
+    },
+    state::supergraph_state::SupergraphState,
 };
 
+pub mod expand;
 pub mod mapping;
 use mapping::{Selection, StringTemplate};
 
@@ -28,12 +32,16 @@ pub enum ConnectVersion {
 pub struct ConnectorDefinitions {
     /// Connector declarations keyed by the value of `join__Graph`, not the original subgraph name.
     pub graphs: HashMap<String, ConnectorGraph>,
+    /// Synthetic service name to its original declaration and derived key.
+    pub synthetic: std::collections::BTreeMap<String, expand::SyntheticSubgraph>,
 }
 
 #[derive(Debug)]
 pub struct ConnectorGraph {
     pub subgraph: String,
     pub version: ConnectVersion,
+    connect_directive: String,
+    source_directive: String,
     pub sources: HashMap<String, Source>,
     pub connectors: Vec<Connector>,
 }
@@ -453,14 +461,14 @@ impl ConnectLink {
 
 impl ConnectorDefinitions {
     pub fn from_supergraph(
-        document: &Document<'_, String>,
-        subgraphs: &ahash::HashMap<String, String>,
+        document: &expand::SupergraphDocument,
     ) -> Result<Option<Self>, ConnectorLoadError> {
         let schema_directives = document.definitions.iter().filter_map(|def| match def {
             Definition::SchemaDefinition(schema) => Some(schema.directives.as_slice()),
             _ => None,
         });
         let mut links = HashMap::new();
+        let mut subgraphs = None;
         for directive in schema_directives.clone().flatten() {
             if directive.name != JoinDirectiveDirective::NAME
                 || !matches!(argument(&directive.arguments, "name"), Some(Value::String(name)) if name == "link")
@@ -480,6 +488,9 @@ impl ConnectorDefinitions {
                 coordinate: "schema @link(connect)".into(),
                 reason,
             })?;
+            let subgraphs = subgraphs.get_or_insert_with(|| {
+                SupergraphState::extract_subgraph_names_and_endpoints(document).0
+            });
             for graph in graphs {
                 let subgraph = subgraphs.get(graph);
                 let fail = |reason| ConnectorLoadError {
@@ -501,7 +512,9 @@ impl ConnectorDefinitions {
         if links.is_empty() {
             return Ok(None);
         }
+        let subgraphs = subgraphs.expect("connect links reference known subgraphs");
         let mut definitions = Self {
+            synthetic: Default::default(),
             graphs: links
                 .iter()
                 .map(|(&graph, link)| {
@@ -510,6 +523,8 @@ impl ConnectorDefinitions {
                         ConnectorGraph {
                             subgraph: subgraphs[graph].clone(),
                             version: link.version,
+                            connect_directive: link.connect.clone(),
+                            source_directive: link.source.clone(),
                             sources: HashMap::new(),
                             connectors: Vec::new(),
                         },

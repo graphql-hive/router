@@ -8,10 +8,6 @@ use crate::query_planner::ast::selection_set::{
 };
 use crate::query_planner::ast::type_aware_selection::TypeAwareSelection;
 use crate::query_planner::ast::value::Value;
-use crate::query_planner::connector_plan::{
-    join_type_entity_key_selection, list_field_and_element_type_for_connector_split,
-    should_split_field_to_connector_entity_fetch, ConnectorPlanBook,
-};
 use crate::query_planner::graph::edge::{
     Edge, EdgeReference, FieldMove, InterfaceObjectTypeMove, PlannerOverrideContext, ReentryMove,
 };
@@ -2036,78 +2032,16 @@ impl<'a> Builder<'a> {
             field_move.name,
             created_from_requires,
         );
-        let mut output_step = parent_fetch_step_index;
-        let split_fetch_path = MergePath::default();
-        let mut output_path = fetch_path;
-        if let Some(book) = &self.connector_book {
-            let service = &self
-                .fetch_graph
-                .get_step_data(parent_fetch_step_index)?
-                .service_name;
-            if should_split_field_to_connector_entity_fetch(
-                self.graph,
-                query_node,
-                self.supergraph,
-                Some(book),
-                fetch_path,
-                service,
-                field_move.name,
-            ) {
-                if let Some((_, element_type)) = list_field_and_element_type_for_connector_split(
-                    self.graph, query_node, fetch_path,
-                ) {
-                    if let Some(key) =
-                        join_type_entity_key_selection(self.supergraph, &service.0, &element_type)
-                    {
-                        let service = service.clone();
-                        self.fetch_graph.add_output_typename(
-                            parent_fetch_step_index,
-                            response_path,
-                            fetch_path,
-                        )?;
-                        output_step = ensure_fetch_step_for_subgraph(
-                            &mut self.fetch_graph,
-                            EntityCall {
-                                parent: parent_fetch_step_index,
-                                subgraph_name: &service,
-                                input_type_name: &element_type,
-                                output_type_name: &element_type,
-                                response_path,
-                                key: &key,
-                                conditions,
-                                created_from_requires,
-                            },
-                            false,
-                        )?;
-                        self.fetch_graph
-                            .get_step_data_mut(output_step)?
-                            .flags
-                            .insert(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT);
-                        self.fetch_graph
-                            .connect(parent_fetch_step_index, output_step);
-                        self.process_requirements_for_fetch_steps(
-                            query_node,
-                            parent_fetch_step_index,
-                            Some(output_step),
-                            conditions,
-                            response_path,
-                            fetch_path,
-                        )?;
-                        output_path = &split_fetch_path;
-                    }
-                }
-            }
-        }
         trace!(
             "adding output field '{}' to fetch step [{}]",
             field_move.name,
-            output_step.index()
+            parent_fetch_step_index.index()
         );
 
         self.fetch_graph.add_output(
-            output_step,
+            parent_fetch_step_index,
             response_path,
-            output_path,
+            fetch_path,
             SelectionSet {
                 items: vec![SelectionItem::Field(FieldSelection {
                     name: field_move.name.to_string(),
@@ -2141,14 +2075,14 @@ impl<'a> Builder<'a> {
             field_move.list_depth,
         );
         let child_fetch_path = path_into_field(
-            output_path,
+            fetch_path,
             Segment::Field(segment_field, segment_args_hash, segment_condition),
             field_move.list_depth,
         );
 
         self.process_children_for_fetch_steps(
             query_node,
-            output_step,
+            parent_fetch_step_index,
             &child_response_path,
             &child_fetch_path,
             requiring_fetch_step_index,
@@ -3361,7 +3295,6 @@ struct Builder<'a> {
     graph: &'a Graph<'a>,
     supergraph: &'a SupergraphState,
     override_context: &'a PlannerOverrideContext,
-    connector_book: Option<std::sync::Arc<ConnectorPlanBook>>,
     fetch_graph: FetchGraph,
 }
 
@@ -3399,7 +3332,6 @@ pub fn build_fetch_graph_from_query_tree(
         graph,
         supergraph,
         override_context,
-        connector_book: None,
         fetch_graph,
     };
     builder.process_query_node(

@@ -162,13 +162,6 @@ impl FetchStepData {
             return false;
         }
 
-        if other
-            .flags
-            .contains(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT)
-        {
-            return false;
-        }
-
         // if the `other` FetchStep has a single parent and it's `this` FetchStep
         if fetch_graph.parents_of(other_index).count() != 1 {
             return false;

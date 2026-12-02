@@ -14,8 +14,8 @@ use std::vec;
 use crate::query_planner::ast::operation::{ContextAliasTemplate, SubgraphFetchOperation};
 use crate::query_planner::planner::plan_nodes::dependencies::{plan_fetches, PlanSchedule};
 use crate::query_planner::planner::plan_nodes::{
-    BatchFetchNode, ConditionGroup, ConnectorFetch, CustomScalarPaths, FetchContext, FetchNode,
-    FlattenNode, ResponsePathRef,
+    BatchFetchNode, ConditionGroup, CustomScalarPaths, FetchContext, FetchNode, FlattenNode,
+    ResponsePathRef,
 };
 use crate::query_planner::{
     ast::operation::OperationDefinition,
@@ -352,15 +352,6 @@ pub async fn execute_query_plan<'exec>(
                 fetch_node.operation.query_hash(),
             )),
             is_query: false,
-            connector_transport: fetch_node
-                .connector
-                .as_ref()
-                .and_then(|c| c.connector_transport.clone()),
-            connector_lookup_key: fetch_node
-                .connector
-                .as_ref()
-                .map(|c| c.connector_lookup_key.clone()),
-            client_request_headers: Some(&opts.client_request.headers),
         };
 
         // TODO: otel instrumentation and stuff
@@ -1540,7 +1531,6 @@ struct PrepareExecutionJobOpts<'exec> {
     raw_variable_values: Option<Vec<(&'exec str, Vec<u8>)>>,
     // and the path to the representations in the original response for error handling and normalization
     affected_path: Option<ResponsePathRef<'exec>>,
-    connector: Option<&'exec ConnectorFetch>,
 }
 
 type JobResult<'exec> = Result<ExecutionJob<'exec>, PlanExecutionError>;
@@ -1816,7 +1806,6 @@ impl<'exec> Executor<'exec> {
             custom_scalar_paths: fetch_node.custom_scalar_paths.as_ref(),
             raw_variable_values: None,
             affected_path: Some(flatten_node.path.as_ref()),
-            connector: fetch_node.connector.as_deref(),
         })
         .boxed()
     }
@@ -2035,7 +2024,6 @@ impl<'exec> Executor<'exec> {
                     custom_scalar_paths: fetch_node.custom_scalar_paths.as_ref(),
                     raw_variable_values: None,
                     affected_path: None,
-                    connector: fetch_node.connector.as_deref(),
                 })
                 .boxed()],
             PlanNode::BatchFetch(batch_fetch_node) => {
@@ -2080,7 +2068,6 @@ impl<'exec> Executor<'exec> {
                             custom_scalar_paths,
                             raw_variable_values: Some(variables),
                             affected_path: None,
-                            connector: None,
                         })
                         .map_ok(move |fetch_job| {
                             let mut response = fetch_job.response();
@@ -2164,7 +2151,6 @@ impl<'exec> Executor<'exec> {
                             custom_scalar_paths,
                             raw_variable_values: Some(variables),
                             affected_path: Some(flatten_node.path.as_ref()),
-                            connector: fetch_node.connector.as_deref(),
                         })
                         .map_ok(move |fetch_job| {
                             let mut response = fetch_job.response();
@@ -2760,9 +2746,6 @@ impl<'exec> Executor<'exec> {
                 connection_fingerprint: self.connection_fingerprint,
                 query_hash: Some((&opts.operation.document_str, opts.operation.query_hash())),
                 is_query: matches!(opts.operation_kind, Some(OperationKind::Query)),
-                connector_transport: opts.connector.and_then(|c| c.connector_transport.clone()),
-                connector_lookup_key: opts.connector.map(|c| c.connector_lookup_key.clone()),
-                client_request_headers: Some(&self.client_request.headers),
             };
 
             let client_document_hash_str = opts.operation.hash.to_string();
@@ -3042,6 +3025,7 @@ mod tests {
 
         let executors = SubgraphExecutorMap::from_http_endpoint_map(
             &subgraph_endpoint_map,
+            None,
             Default::default(),
             Default::default(),
             Default::default(),
@@ -3243,6 +3227,7 @@ mod tests {
             schema_metadata: &SchemaMetadata::default(),
             executors: &SubgraphExecutorMap::from_http_endpoint_map(
                 &subgraph_endpoint_map,
+                None,
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -3343,7 +3328,6 @@ mod tests {
                         variable_usages: None,
                         operation_kind: None,
                         entity_reuse: None,
-                        connector: None,
                     })),
                     PlanNode::Fetch(Box::new(FetchNode {
                         id: FetchId(2),
@@ -3365,7 +3349,6 @@ mod tests {
                         variable_usages: None,
                         operation_kind: None,
                         entity_reuse: None,
-                        connector: None,
                     })),
                 ],
             })),

@@ -1058,6 +1058,10 @@ impl<'graph> Graph<'graph> {
 
             for (graph_id, is_interface_object) in subgraphs {
                 let subgraph_name = build_context.resolve_graph_id(state, graph_id)?.0.clone();
+                let origin = state
+                    .subgraph_origins
+                    .get(&subgraph_name)
+                    .unwrap_or(&subgraph_name);
                 let has_resolvable_typename = matches!(
                     definition,
                     SupergraphDefinition::Object(_)
@@ -1099,7 +1103,7 @@ impl<'graph> Graph<'graph> {
                     let taken_over = field_definition
                         .join_field
                         .iter()
-                        .find(|jf| jf.override_value.as_ref() == Some(&subgraph_name))
+                        .find(|jf| jf.override_value.as_ref() == Some(origin))
                         .map(|jf| jf.override_label.clone());
 
                     let is_external = maybe_join_field.is_some_and(|join_field| {

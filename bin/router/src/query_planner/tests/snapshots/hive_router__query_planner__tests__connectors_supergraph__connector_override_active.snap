@@ -1,0 +1,52 @@
+---
+source: bin/router/src/query_planner/tests/connectors_supergraph.rs
+expression: plan
+---
+QueryPlan {
+  Sequence {
+    Fetch(service: "rest_Query_stock_0") {
+      {
+        stock(filter: {color: RED}) {
+          __typename
+          color
+          id
+        }
+      }
+    },
+    Flatten(path: "stock.@") {
+      Fetch(service: "inventory") {
+        {
+          ... on Stock {
+            __typename
+            id
+          }
+        } =>
+        {
+          ... on Stock {
+            warehouse {
+              postcode
+            }
+          }
+        }
+      },
+    },
+    Flatten(path: "stock.@") {
+      Fetch(service: "rest_Stock_leadTime_0") {
+        {
+          ... on Stock {
+            __typename
+            id
+            warehouse {
+              postcode
+            }
+          }
+        } =>
+        {
+          ... on Stock {
+            leadTime
+          }
+        }
+      },
+    },
+  },
+},
