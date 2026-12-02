@@ -56,7 +56,7 @@ impl RouterPlugin for DedupePartitionPlugin {
         let config = payload.config()?;
         payload.initialize_plugin(Self {
             cookie_name: config.cookie_name,
-            decoding_key: DecodingKey::from_secret(config.secret.as_bytes()),
+            decoding_key: DecodingKey::from_secret(config.secret.as_bytes())?,
             validation: Validation::default(),
         })
     }
