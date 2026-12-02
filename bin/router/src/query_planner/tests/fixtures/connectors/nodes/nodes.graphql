@@ -1,0 +1,22 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.14", import: ["@key"])
+  @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"])
+
+interface Node @key(fields: "id") { id: ID! }
+type Book implements Node @key(fields: "id") { id: ID! title: String }
+type Film implements Node @key(fields: "id") { id: ID! director: String }
+
+type Query {
+  node(id: ID!): Node @connect(
+    http: {GET: "https://nodes.example.com/{$args.id}"}
+    selection: """
+      id
+      ... kind->match(
+        ["book", {__typename: "Book", title}], 
+        ["film", {__typename: "Film", director}]
+      )
+    """
+    entity: true
+  )
+  nodes: [Node] @connect(http: {GET: "https://nodes.example.com"}, selection: "id")
+}
