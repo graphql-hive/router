@@ -1,4 +1,3 @@
-use anyhow::{bail, Context, Error, Result};
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, Request, Uri};
 use http_body_util::Full;
@@ -7,8 +6,8 @@ use serde_json::{json, Value};
 
 use crate::query_planner::connectors::{
     mapping::{
-        has_dot_segments, scalar_string, validate_http_origin, Selection, StringTemplate,
-        TemplateMode, Variables, URL_COMPONENT,
+        has_dot_segments, scalar_string, validate_http_origin, RenderError, Selection,
+        StringTemplate, TemplateMode, Variables, URL_COMPONENT,
     },
     ConnectHttp, Header, HeaderValue as ConnectorHeader, SourceHttp,
 };
@@ -23,7 +22,7 @@ pub(super) fn build(
     effective_headers: &[Header],
     incoming: &HeaderMap,
     vars: &Variables,
-) -> Result<Request<Full<Bytes>>> {
+) -> Result<Request<Full<Bytes>>, String> {
     let uri = uri(source, connect, vars)?;
     let mut headers = HeaderMap::new();
     for part in effective_headers {
@@ -35,9 +34,10 @@ pub(super) fn build(
                 }
             }
             ConnectorHeader::Value(value) => {
-                let value = render(value, vars, TemplateMode::Header)
-                    .and_then(|text| Ok(HeaderValue::try_from(text)?))
-                    .with_context(|| format!("invalid connector header {name}"))?;
+                let text = render(value, vars, TemplateMode::Header)
+                    .map_err(|err| format!("rendering connector header {name}: {err}"))?;
+                let value = HeaderValue::try_from(text)
+                    .map_err(|err| format!("invalid connector header {name}: {err}"))?;
                 headers.insert(name, value);
             }
         }
@@ -48,7 +48,8 @@ pub(super) fn build(
             .or_insert(HeaderValue::from_static("application/json"));
         match evaluate(selection, &json!({}), vars) {
             Some(value) if content_type == FORM => form(&value)?.into_bytes(),
-            Some(value) => serde_json::to_vec(&value).context("encoding JSON request body")?,
+            Some(value) => serde_json::to_vec(&value)
+                .map_err(|err| format!("encoding JSON request body: {err}"))?,
             None => Vec::new(),
         }
     } else {
@@ -65,33 +66,41 @@ pub(super) fn build(
     Ok(request)
 }
 
-fn render(template: &StringTemplate, vars: &Variables, mode: TemplateMode) -> Result<String> {
+fn render(
+    template: &StringTemplate,
+    vars: &Variables,
+    mode: TemplateMode,
+) -> Result<String, RenderError> {
     let (value, problems) = template.render(vars, mode)?;
     super::record_problems(&problems);
     Ok(value)
 }
 
-fn uri(source: Option<&SourceHttp>, connect: &ConnectHttp, vars: &Variables) -> Result<Uri> {
-    let connect_url =
-        render(&connect.url, vars, TemplateMode::Url).context("rendering connect URL")?;
+fn uri(
+    source: Option<&SourceHttp>,
+    connect: &ConnectHttp,
+    vars: &Variables,
+) -> Result<Uri, String> {
+    let connect_url = render(&connect.url, vars, TemplateMode::Url)
+        .map_err(|err| format!("rendering connect URL: {err}"))?;
     let connect_url = connect_url.split('#').next().unwrap_or_default();
     let base = if let Some(source) = source {
         let base = render(&source.base_url, vars, TemplateMode::Url)
-            .context("rendering source base URL")?;
+            .map_err(|err| format!("rendering source base URL: {err}"))?;
         let uri = base
             .split('#')
             .next()
             .unwrap_or_default()
             .parse::<Uri>()
-            .context("invalid rendered source base URL")?;
+            .map_err(|err| format!("invalid rendered source base URL: {err}"))?;
         if !source.base_url.has_static_url_origin() {
-            validate_http_origin(&uri).map_err(Error::msg)?;
+            validate_http_origin(&uri)?;
         }
         uri
     } else {
         connect_url
             .parse::<Uri>()
-            .context("invalid rendered connect URL")?
+            .map_err(|err| format!("invalid rendered connect URL: {err}"))?
     };
     let mut path = base.path().to_owned();
     let mut query = base.query().unwrap_or_default().to_owned();
@@ -122,7 +131,7 @@ fn uri(source: Option<&SourceHttp>, connect: &ConnectHttp, vars: &Variables) -> 
         || source.is_some_and(|s| s.base_url.has_expressions() || s.path.is_some()))
         && has_dot_segments(&path)
     {
-        bail!("URL path cannot contain dot segments");
+        return Err("URL path cannot contain dot segments".into());
     }
     if !query.is_empty() {
         path.push('?');
@@ -131,18 +140,22 @@ fn uri(source: Option<&SourceHttp>, connect: &ConnectHttp, vars: &Variables) -> 
     let mut parts = base.into_parts();
     parts.path_and_query = Some(
         path.parse()
-            .context("invalid assembled URL path or query")?,
+            .map_err(|err| format!("invalid assembled URL path or query: {err}"))?,
     );
-    Uri::from_parts(parts).context("invalid assembled URL")
+    Uri::from_parts(parts).map_err(|err| format!("invalid assembled URL: {err}"))
 }
 
-fn path_segments(path: &mut String, sel: Option<&Selection>, vars: &Variables) -> Result<()> {
+fn path_segments(
+    path: &mut String,
+    sel: Option<&Selection>,
+    vars: &Variables,
+) -> Result<(), &'static str> {
     if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars)) {
-        for segment in value.as_array().context("http.path must return an array")? {
+        for segment in value.as_array().ok_or("http.path must return an array")? {
             if !path.ends_with('/') {
                 path.push('/');
             }
-            let text = scalar_string(segment).map_err(Error::msg)?;
+            let text = scalar_string(segment)?;
             path.extend(utf8_percent_encode(&text, URL_COMPONENT));
         }
     }
@@ -155,11 +168,15 @@ fn query_separator(query: &mut String) {
     }
 }
 
-fn query_params(query: &mut String, sel: Option<&Selection>, vars: &Variables) -> Result<()> {
+fn query_params(
+    query: &mut String,
+    sel: Option<&Selection>,
+    vars: &Variables,
+) -> Result<(), &'static str> {
     if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars)) {
         for (key, value) in value
             .as_object()
-            .context("http.queryParams must return an object")?
+            .ok_or("http.queryParams must return an object")?
         {
             if value.is_null() {
                 continue;
@@ -171,7 +188,7 @@ fn query_params(query: &mut String, sel: Option<&Selection>, vars: &Variables) -
                 query_separator(query);
                 query.extend(utf8_percent_encode(key, URL_COMPONENT));
                 query.push('=');
-                let text = scalar_string(value).map_err(Error::msg)?;
+                let text = scalar_string(value)?;
                 query.extend(utf8_percent_encode(&text, URL_COMPONENT));
             }
         }
@@ -179,7 +196,7 @@ fn query_params(query: &mut String, sel: Option<&Selection>, vars: &Variables) -
     Ok(())
 }
 
-fn form(value: &Value) -> Result<String> {
+fn form(value: &Value) -> Result<String, &'static str> {
     fn append(writer: &mut url::form_urlencoded::Serializer<'_, String>, key: &str, value: &Value) {
         match value {
             Value::Object(object) => {
@@ -202,7 +219,7 @@ fn form(value: &Value) -> Result<String> {
         }
     }
     let mut writer = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in value.as_object().context("form body must be an object")? {
+    for (key, value) in value.as_object().ok_or("form body must be an object")? {
         append(&mut writer, key, value);
     }
     Ok(writer.finish())
