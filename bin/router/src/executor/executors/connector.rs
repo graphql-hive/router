@@ -78,7 +78,6 @@ enum ConnectorFailure {
     Timeout,
     CircuitOpen,
     Status,
-    BatchMissing,
 }
 
 static DEFAULT_ACCEPT_ENCODING: LazyLock<Option<HttpHeaderValue>> =
