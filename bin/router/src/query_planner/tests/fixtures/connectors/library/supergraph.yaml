@@ -1,0 +1,14 @@
+federation_version: =2.14.1
+subgraphs:
+  catalog:
+    routing_url: http://catalog.example.com/graphql
+    schema:
+      file: catalog.graphql
+  directory:
+    routing_url: none
+    schema:
+      file: directory.graphql
+  search:
+    routing_url: none
+    schema:
+      file: search.graphql

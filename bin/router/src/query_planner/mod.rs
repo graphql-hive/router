@@ -3,6 +3,7 @@
 
 pub mod ast;
 pub mod connector_plan;
+pub mod connectors;
 pub mod consumer_schema;
 pub mod federation_spec;
 pub mod graph;

@@ -1,6 +1,0 @@
-federation_version: 2
-subgraphs:
-  products:
-    routing_url: http://localhost:4000
-    schema:
-      file: ./products.graphql

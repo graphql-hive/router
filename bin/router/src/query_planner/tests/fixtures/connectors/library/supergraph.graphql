@@ -1,0 +1,140 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/connect/v0.4", for: EXECUTION)
+  @join__directive(graphs: [DIRECTORY], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.4", as: "rest", import: ["@connect"]})
+  @join__directive(graphs: [SEARCH], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect", "@source"]})
+  @join__directive(graphs: [DIRECTORY], name: "rest__source", args: {name: "directory", http: {baseURL: "https://library.example.com"}})
+  @join__directive(graphs: [SEARCH], name: "source", args: {name: "search", http: {baseURL: "https://search.example.com"}})
+{
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+type Collection
+  @join__type(graph: SEARCH)
+{
+  id: ID!
+  label: String!
+}
+
+interface DirectoryEntry
+  @join__type(graph: SEARCH)
+{
+  id: ID!
+}
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+scalar join__DirectiveArguments
+
+scalar join__FieldSet
+
+scalar join__FieldValue
+
+enum join__Graph {
+  CATALOG @join__graph(name: "catalog", url: "http://catalog.example.com/graphql")
+  DIRECTORY @join__graph(name: "directory", url: "none")
+  SEARCH @join__graph(name: "search", url: "none")
+}
+
+type Journal implements Publication
+  @join__implements(graph: CATALOG, interface: "Publication")
+  @join__type(graph: CATALOG, key: "id")
+{
+  id: ID!
+  issue: Int
+  inStock: Boolean @join__field
+}
+
+type Librarian
+  @join__type(graph: SEARCH)
+{
+  id: ID!
+  displayName: String!
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+type Map implements Publication
+  @join__implements(graph: CATALOG, interface: "Publication")
+  @join__type(graph: CATALOG, key: "id")
+{
+  id: ID!
+  scale: Int
+  inStock: Boolean @join__field
+}
+
+interface Publication
+  @join__type(graph: CATALOG, key: "id")
+  @join__type(graph: DIRECTORY, key: "id", isInterfaceObject: true)
+  @join__directive(graphs: [DIRECTORY], name: "connect", args: {source: "directory", http: {GET: "/circulation/{$this.id}"}, selection: "id inStock: available"})
+{
+  id: ID!
+  inStock: Boolean @join__field(graph: DIRECTORY)
+}
+
+type PublicEntry implements DirectoryEntry
+  @join__implements(graph: SEARCH, interface: "DirectoryEntry")
+  @join__type(graph: SEARCH)
+{
+  id: ID!
+  title: String!
+}
+
+type Query
+  @join__type(graph: CATALOG)
+  @join__type(graph: DIRECTORY)
+  @join__type(graph: SEARCH)
+{
+  shelf: [Publication!]! @join__field(graph: CATALOG)
+  circulationVersion: String @join__field(graph: DIRECTORY) @join__directive(graphs: [DIRECTORY], name: "connect", args: {selection: "$(\"v1\")"})
+  find(q: String!): [SearchResult!]! @join__field(graph: SEARCH) @join__directive(graphs: [SEARCH], name: "connect", args: {source: "search", http: {GET: "/find", queryParams: "keyword: $args.q"}, selection: "$.matches {\n  ... category->match(\n    [\"collection\", { __typename: \"Collection\", id, label: title }],\n    [\"staff\", { __typename: \"Librarian\", id, displayName: name }]\n  )\n}"})
+  directoryEntries: [DirectoryEntry!]! @join__field(graph: SEARCH) @join__directive(graphs: [SEARCH], name: "connect", args: {source: "search", http: {GET: "/entries"}, selection: "id\n... category->match(\n  [\"public\", { __typename: \"PublicEntry\", title }],\n  [\"staff\", { __typename: \"StaffEntry\", department }]\n)"})
+}
+
+union SearchResult
+  @join__type(graph: SEARCH)
+  @join__unionMember(graph: SEARCH, member: "Collection")
+  @join__unionMember(graph: SEARCH, member: "Librarian")
+ = Collection | Librarian
+
+type StaffEntry implements DirectoryEntry
+  @join__implements(graph: SEARCH, interface: "DirectoryEntry")
+  @join__type(graph: SEARCH)
+{
+  id: ID!
+  department: String!
+}
