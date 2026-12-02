@@ -1,5 +1,6 @@
 //! The JSONSelection language used by connector declarations.
 
+mod eval;
 mod parser;
 #[cfg(test)]
 mod tests;
@@ -7,6 +8,7 @@ mod tests;
 use serde_json::Value;
 
 use super::ConnectVersion;
+pub use eval::{Problem, ProblemKind, Variables};
 pub use parser::ParseError;
 
 /// A connector mapping parsed for its declared Connect specification version.
@@ -17,6 +19,7 @@ pub struct Selection(Expr);
 enum Expr {
     Literal(Value),
     Array(Vec<Expr>),
+    Fields(Vec<Member>),
     Object(Vec<Member>),
     LegacyObject(Vec<Member>),
     Path(Head, Vec<Step>, Option<Vec<Member>>),
@@ -63,6 +66,12 @@ macro_rules! methods {
                 match name {
                     $($name => Some(Self::$variant),)+
                     _ => None,
+                }
+            }
+
+            fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
                 }
             }
         }
