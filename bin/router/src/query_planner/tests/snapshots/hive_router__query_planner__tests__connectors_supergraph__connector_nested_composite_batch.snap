@@ -1,0 +1,69 @@
+---
+source: bin/router/src/query_planner/tests/connectors_supergraph.rs
+expression: plan
+---
+QueryPlan {
+  Sequence {
+    Fetch(service: "parcels_Query_parcels_0") {
+      {
+        a: parcels {
+          ...a
+        }
+        b: parcels {
+          ...a
+        }
+      }
+      fragment a on Parcel {
+        __typename
+        code
+        depot {
+          region
+        }
+      }
+    },
+    BatchFetch(service: "parcels_Parcel_0") {
+      {
+        _e0 {
+          paths: [
+            "b.@"
+          ]
+          {
+            ... on Parcel {
+              __typename
+              code
+              depot {
+                region
+              }
+            }
+          }
+        }
+        _e1 {
+          paths: [
+            "a.@"
+          ]
+          {
+            ... on Parcel {
+              __typename
+              code
+              depot {
+                region
+              }
+            }
+          }
+        }
+      }
+      {
+        _e0: _entities(representations: $__batch_reps_0) {
+          ... on Parcel {
+            second: location
+          }
+        }
+        _e1: _entities(representations: $__batch_reps_1) {
+          ... on Parcel {
+            first: location
+          }
+        }
+      }
+    },
+  },
+},
