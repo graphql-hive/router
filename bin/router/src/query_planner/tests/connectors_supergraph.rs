@@ -181,8 +181,72 @@ fn decodes_every_graph_and_keeps_repeatable_applications() {
 }
 
 #[test]
+fn decodes_single_header_object() {
+    let sdl = CATALOG.replace(
+        r#"headers: [{name: "x-client-id", from: "x-shop-id"}]"#,
+        r#"headers: {name: "x-client-id", from: "x-shop-id"}"#,
+    );
+    assert_ne!(sdl, CATALOG);
+    let planner = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default()).unwrap();
+    let headers = &planner.connectors.as_ref().unwrap().graphs["CATALOG"].sources["catalog"]
+        .http
+        .headers;
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].name, "x-client-id");
+    assert_eq!(headers[0].value, HeaderValue::From("x-shop-id".into()));
+}
+
+#[test]
 fn malformed_connector_literals_fail_load_with_coordinates() {
     for (valid, invalid, coordinate, reason) in [
+        (
+            r#"as: "rest", import:"#,
+            r#"as: "not-a-namespace", import:"#,
+            "schema @link(connect)",
+            "must be a namespace name",
+        ),
+        (
+            r#"{name: "@connect", as: "@http"}"#,
+            r#"{name: "@connect", as: "http"}"#,
+            "schema @link(connect)",
+            "directive import must start with @",
+        ),
+        (
+            r#"import: ["@connect"]"#,
+            r#"import: ["@connect", "@connect"]"#,
+            "schema @link(connect)",
+            "duplicate import of @connect",
+        ),
+        (
+            r#"import: ["@connect"]"#,
+            r#"import: ["@connect", {name: "@source", as: "@connect"}]"#,
+            "schema @link(connect)",
+            "source and connect must have distinct directive names",
+        ),
+        (
+            "type Observation\n",
+            "type Observation @join__directive(graphs: [CATALOG], name: \"rest__source\")\n",
+            "Observation @rest__source",
+            "source must be declared on the schema",
+        ),
+        (
+            "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
+            "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION) @join__directive(graphs: [CATALOG], name: \"http\")",
+            "schema @http",
+            "connect must be declared on a type or field",
+        ),
+        (
+            "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
+            "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION) @join__directive(graphs: [CATALOG], name: \"rest__source\", args: {name: \"catalog\", http: {baseURL: \"https://duplicate.example.com\"}})",
+            "schema @rest__source",
+            "duplicate source catalog",
+        ),
+        (
+            r#"http: {GET: "/observation/{$this.reference}"}, "#,
+            "",
+            "Observation @http",
+            "http is required before connect v0.4",
+        ),
         (
             r#"path: "$args.path""#,
             r#"path: ["v1"]"#,
