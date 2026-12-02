@@ -41,14 +41,18 @@ impl Selection {
                 return Ok(Self(member.value.clone()));
             }
         }
-        Ok(Self(Expr::Object(fields)))
+        Ok(Self(Expr::Fields(fields)))
     }
 }
 
 impl Expr {
     fn single_key(&self) -> Option<&str> {
         match self {
-            Self::Path(Head::Key(key), steps, _) if steps.is_empty() => Some(key),
+            Self::Path(Head::Key(key), steps, _)
+                if steps.iter().all(|step| matches!(step, Step::Optional)) =>
+            {
+                Some(key)
+            }
             _ => None,
         }
     }
@@ -197,7 +201,7 @@ impl<'a> Parser<'a> {
                 (Some(_), _) if self.eat("{") => {
                     let fields = self.members("}", depth + 1)?;
                     self.expect("}")?;
-                    Expr::Object(fields)
+                    Expr::Fields(fields)
                 }
                 _ => self.path(depth)?,
             };
