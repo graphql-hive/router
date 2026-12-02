@@ -58,9 +58,7 @@ impl Eval<'_> {
             As => {
                 let binding = match args.first() {
                     Some(Expr::Path(Head::Variable(name), steps, None))
-                        if steps.is_empty()
-                            && args.len() <= 2
-                            && !EXTERNAL_VARIABLES.contains(&name.as_str()) =>
+                        if steps.is_empty() && args.len() <= 2 =>
                     {
                         Some(name)
                     }
