@@ -1,0 +1,19 @@
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.14", import: ["@key"])
+
+type Query {
+  shelf: [Publication!]!
+}
+
+interface Publication @key(fields: "id") {
+  id: ID!
+}
+
+type Map implements Publication @key(fields: "id") {
+  id: ID!
+  scale: Int
+}
+
+type Journal implements Publication @key(fields: "id") {
+  id: ID!
+  issue: Int
+}

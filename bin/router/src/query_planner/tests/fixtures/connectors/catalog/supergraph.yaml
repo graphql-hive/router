@@ -1,0 +1,14 @@
+federation_version: =2.12.1
+subgraphs:
+  catalog:
+    routing_url: none
+    schema:
+      file: catalog.graphql
+  storefront:
+    routing_url: none
+    schema:
+      file: storefront.graphql
+  status:
+    routing_url: none
+    schema:
+      file: status.graphql
