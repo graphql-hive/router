@@ -70,6 +70,8 @@ type Query
   verdict(id: ID!): String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {source: "warehouse", http: {GET: "/verdict/{$args.id}"}, selection: "$", isSuccess: "$status->eq(404)", errors: {message: "$.title", extensions: "code: $(\"STOCK_ERROR\") info: { reason: $.detail }"}})
   plain(id: ID!): String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {http: {GET: "http://0.0.0.0:4200/plain/{$args.id}"}, selection: "$"})
   local(value: String!): String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {selection: "$args.value"})
+  inspection(id: ID!): String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {http: {GET: "http://0.0.0.0:4200/inspection/{$args.id}"}, selection: "$.answer", isSuccess: "$.accepted", errors: {message: "$.detail", extensions: "code: $(\"INSPECTION_FAILED\")"}})
+  unsetVariables: String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {selection: "[$config, $context, $env]->jsonStringify"})
 }
 
 type Stock

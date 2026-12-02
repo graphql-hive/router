@@ -4,6 +4,7 @@ mod response;
 
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Debug,
     sync::Arc,
     time::Duration,
 };
@@ -28,7 +29,7 @@ use crate::{
         mapping::{Problem, Selection, Variables},
         Connector, HeaderValue, Source,
     },
-    telemetry::TelemetryContext,
+    telemetry::{logging::targets, TelemetryContext},
 };
 
 use super::{
@@ -231,7 +232,10 @@ impl ConnectorExecutor {
             Box::new(response::failure(self, key, kind, context))
         };
         let request = request::build(source.map(|source| &source.http), http, incoming, &vars)
-            .map_err(|err| failure(err, None))?;
+            .map_err(|err| {
+                self.log_failure(ConnectorFailure::Request, &err);
+                failure(ConnectorFailure::Request, None)
+            })?;
         let (parts, body) = self.send(request, timeout).await.map_err(|(err, status)| {
             failure(err, status.map(|status| (status, &Value::Null, &vars)))
         })?;
@@ -241,8 +245,13 @@ impl ConnectorExecutor {
             "response".into(),
             header_variable(&parts.headers, &self.header_variables.response),
         );
-        let data = response::decode(&parts.headers, &body)
-            .map_err(|err| failure(err, Some((status, &Value::Null, &vars))))?;
+        let data = response::decode(&parts.headers, &body).map_err(|err| {
+            self.log_failure(ConnectorFailure::Response, &err);
+            failure(
+                ConnectorFailure::Response,
+                Some((status, &Value::Null, &vars)),
+            )
+        })?;
         let success = connector
             .is_success
             .as_ref()
@@ -252,7 +261,7 @@ impl ConnectorExecutor {
             |selection| match evaluate(selection, &data, &vars) {
                 Some(Value::Bool(success)) => success,
                 _ => {
-                    tracing::debug!("connector isSuccess did not evaluate to a boolean");
+                    tracing::debug!(coordinate = %self.coordinate, "connector isSuccess did not evaluate to a boolean");
                     false
                 }
             },
@@ -267,11 +276,19 @@ impl ConnectorExecutor {
         }
     }
 
+    fn log_failure(&self, failure: ConnectorFailure, reason: &dyn Debug) {
+        tracing::debug!(target: targets::HTTP_CLIENT, coordinate = %self.coordinate, ?failure, ?reason, "connector request failed");
+    }
+
     async fn send(
         &self,
         request: Request<Full<Bytes>>,
         timeout: Option<Duration>,
     ) -> Result<(Parts, Bytes), (ConnectorFailure, Option<u16>)> {
+        let fail = |kind, status, reason: &dyn Debug| {
+            self.log_failure(kind, reason);
+            (kind, status)
+        };
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let slot = (self.max_connections > 0).then(|| {
             self.slots
@@ -289,23 +306,27 @@ impl ConnectorExecutor {
             .slot_wait(&self.name, host, port);
         let (_permit, _) = acquire_slot(slot.as_deref(), remaining(), &wait)
             .await
-            .map_err(|_| (ConnectorFailure::Timeout, None))?;
+            .map_err(|err| fail(ConnectorFailure::Timeout, None, &err))?;
         if remaining().is_some_and(|time| time.is_zero()) {
-            return Err((ConnectorFailure::Timeout, None));
+            return Err(fail(
+                ConnectorFailure::Timeout,
+                None,
+                &"deadline elapsed before send",
+            ));
         }
         let send = async {
             let response = self
                 .client
                 .request(request, remaining())
                 .await
-                .map_err(|_| (ConnectorFailure::Timeout, None))?
-                .map_err(|_| (ConnectorFailure::Transport, None))?;
+                .map_err(|err| fail(ConnectorFailure::Timeout, None, &err))?
+                .map_err(|err| fail(ConnectorFailure::Transport, None, &err))?;
             let (parts, body) = response.into_parts();
             let status = Some(parts.status.as_u16());
             let bytes = until(deadline, read_body(body))
                 .await
-                .map_err(|_| (ConnectorFailure::Timeout, status))?
-                .map_err(|_| (ConnectorFailure::Response, status))?;
+                .map_err(|err| fail(ConnectorFailure::Timeout, status, &err))?
+                .map_err(|err| fail(ConnectorFailure::Response, status, &err))?;
             Ok((parts, bytes))
         };
         if let Some(breaker) = &self.circuit_breaker {
