@@ -56,7 +56,7 @@ enum link__Purpose {
 }
 
 type Query @join__type(graph: INVENTORY) @join__type(graph: CONNECTOR_0) @join__type(graph: CONNECTOR_1) {
-  stockById(id: ID!): Stock @join__field(graph: INVENTORY, provides: "color")
+  stockById(id: ID!, filter: StockFilter): Stock @join__field(graph: INVENTORY, provides: "color")
   stock(filter: StockFilter): [Stock!]! @join__field(graph: CONNECTOR_0)
   compareStock: StockComparison @join__field(graph: CONNECTOR_1, provides: "early { color }")
 }
@@ -75,15 +75,15 @@ type StockComparison @join__type(graph: CONNECTOR_1) {
   late: Stock @join__field(graph: CONNECTOR_1)
 }
 
-input StockFilter @join__type(graph: CONNECTOR_0) {
-  color: Color = GREEN @join__field(graph: CONNECTOR_0)
-  warehouse: WarehouseFilter @join__field(graph: CONNECTOR_0)
+input StockFilter @join__type(graph: INVENTORY) @join__type(graph: CONNECTOR_0) {
+  color: Color! = GREEN @join__field(graph: INVENTORY, type: "Color!") @join__field(graph: CONNECTOR_0, type: "Color")
+  warehouse: WarehouseFilter @join__field(graph: INVENTORY) @join__field(graph: CONNECTOR_0)
 }
 
 type Warehouse @join__type(graph: INVENTORY) @join__type(graph: CONNECTOR_2) {
   postcode: String! @join__field(graph: INVENTORY) @join__field(graph: CONNECTOR_2, external: true)
 }
 
-input WarehouseFilter @join__type(graph: CONNECTOR_0) {
-  name: String @join__field(graph: CONNECTOR_0)
+input WarehouseFilter @join__type(graph: INVENTORY) @join__type(graph: CONNECTOR_0) {
+  name: String @join__field(graph: INVENTORY) @join__field(graph: CONNECTOR_0)
 }
