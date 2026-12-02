@@ -149,7 +149,7 @@ Public Apollo methods: `apollo-federation/src/connectors/json_selection/methods.
 
 All public methods in the inspected Apollo Router are implemented in `mapping/methods.rs` and covered by a table of examples. As in Apollo's runtime, `match` uses `[pattern, value]` pairs, ignores singleton arms, and records an unmatched input as a problem. `[ @, value ]` is the catch-all.
 
-`mapping/shape.rs` describes known output fields, list elements, scalar types, and concrete `__typename` values on separate branches. Opaque results stay unknown. This is not a full schema-aware type checker.
+`mapping/shape.rs` describes known output fields, list elements, scalar types, and concrete `__typename` values on separate branches. An opaque spread cannot erase known sibling fields or establish additional fields. The shape analyzer caps combinations of independent alternatives at 64. This is not a full schema-aware type checker.
 
 ### 3.9 Entities and planning
 

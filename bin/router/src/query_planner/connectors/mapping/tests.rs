@@ -289,6 +289,31 @@ fn templates_render_only_scalar_holes_and_escape_dynamic_urls() {
 }
 
 #[test]
+fn selection_shapes_keep_known_fields_and_alternatives() {
+    use OutputShape::*;
+    let id = Object([("id".into(), Unknown)].into());
+    for (text, expected) in [
+        ("id ...$.inner", id.clone()),
+        ("...$.inner id", id.clone()),
+        ("id ...inner?", id.clone()),
+        ("$.a { id ...$.b }", id.clone()),
+        ("id gone: $(null)?", id),
+        (
+            "null ?? { fallback: true }",
+            Object([("fallback".into(), Boolean)].into()),
+        ),
+        ("@ ?? 1", OneOf(vec![Unknown, Integer])),
+        ("[@, null]", Array(Box::new(OneOf(vec![Unknown, Null])))),
+    ] {
+        assert_eq!(
+            Selection::parse(text, V0_4).unwrap().output_shape(),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn selection_shapes_keep_abstract_branches_separate() {
     use OutputShape::*;
     let selection = Selection::parse(
