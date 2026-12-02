@@ -252,12 +252,68 @@ fn method_problems_do_not_replace_successful_results() {
     assert_eq!(problems[0].extensions, Some(json!({"code": "MISSING"})));
     assert_eq!(problems[1].kind, ProblemKind::Warning);
     assert_eq!(problems[1].message, r#"{"fallback":"plant"}"#);
-    for text in ["'a'->match(['b', 1], [2])", "'a'->first()", "1->mod(0)"] {
+}
+
+#[test]
+fn public_method_failures() {
+    for (text, expected, count) in [
+        ("1->as($args)", Some(json!(1)), 1),
+        ("1->echo()", None, 1),
+        ("[1]->map()", None, 1),
+        ("'a'->match(['b', 1], [2])", None, 1),
+        ("'a'->first()", None, 1),
+        ("1->last", Some(json!(1)), 1),
+        ("'é'->slice(0, 1)", None, 1),
+        ("true->size", None, 1),
+        ("[1]->entries", None, 1),
+        ("[1]->get(5)", None, 1),
+        ("[1]->joinNotNull(0)", None, 1),
+        ("[1, 2]->filter(@)", None, 2),
+        ("[1, 2]->find(@)", None, 1),
+        ("1->eq()", None, 1),
+        ("1->ne()", None, 1),
+        ("1->gt('1')", None, 1),
+        ("1->gte('1')", None, 1),
+        ("1->lt('1')", None, 1),
+        ("1->lte('1')", None, 1),
+        ("1->not", None, 1),
+        ("true->and(1)", Some(json!(true)), 1),
+        ("false->or", None, 1),
+        ("1->in(1)", None, 1),
+        ("1->contains(1)", None, 1),
+        ("9223372036854775807->add(1)", None, 1),
+        ("1->sub('1')", None, 1),
+        ("'1'->mul(2)", None, 1),
+        ("1->div(0)", None, 1),
+        ("1->mod(0)", None, 1),
+        ("[1]->toString", None, 1),
+        ("'12'->parseInt(1)", None, 1),
+        ("'12'->parseInt(10, 16)", None, 1),
+        ("'a'->jsonParse", None, 1),
+        ("1->jsonStringify(true)", None, 1),
+        (
+            "{ water_temp: 1 WATER_TEMP: 2 }->keysToCamelCase",
+            Some(json!({"waterTemp": 2})),
+            1,
+        ),
+        ("[{}]->keysToCamelCaseDeep", None, 1),
+        ("'abc'->split(',', 1, 2)", None, 1),
+        ("1->trim", None, 1),
+        ("1->trimStart", None, 1),
+        ("1->trimEnd", None, 1),
+        ("1->withError({message: 0})", Some(json!(1)), 1),
+        (
+            "1->withError({message: 'bad' extensions: []})",
+            Some(json!(1)),
+            1,
+        ),
+        ("1->withWarning()", None, 1),
+    ] {
         let (value, problems) = Selection::parse(text, V0_4)
             .unwrap()
-            .apply(&input, &Variables::default());
-        assert_eq!(value, None, "{text}");
-        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+            .apply(&Value::Null, &Variables::default());
+        assert_eq!(value, expected, "{text}");
+        assert_eq!(problems.len(), count, "{text}: {problems:?}");
     }
 }
 

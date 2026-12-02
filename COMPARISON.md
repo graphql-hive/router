@@ -147,7 +147,7 @@ The evaluator accepts caller-supplied `$args`, `$this`, `$batch`, `$status`, `$r
 
 Public Apollo methods: `apollo-federation/src/connectors/json_selection/methods.rs:229-326` (`lookup`, `is_public`). Non-public "future" methods: `typeof`, `matchIf`, `has`, `keys`, `values`. Docs: https://www.apollographql.com/docs/graphos/connectors/mapping/methods
 
-All public methods in the inspected Apollo Router are implemented in `mapping/methods.rs` and covered by a table of examples. As in Apollo's runtime, `match` uses `[pattern, value]` pairs, ignores singleton arms, and records an unmatched input as a problem. `[ @, value ]` is the catch-all.
+All public methods in the inspected Apollo Router are implemented in `mapping/methods.rs` and have table-driven failure coverage that checks returned values and problem counts. As in Apollo's runtime, `match` uses `[pattern, value]` pairs, ignores singleton arms, and records an unmatched input as a problem. `[ @, value ]` is the catch-all.
 
 `mapping/shape.rs` describes known output fields, list elements, scalar types, and concrete `__typename` values on separate branches. An opaque spread cannot erase known sibling fields or establish additional fields. The shape analyzer caps combinations of independent alternatives at 64. This is not a full schema-aware type checker.
 
