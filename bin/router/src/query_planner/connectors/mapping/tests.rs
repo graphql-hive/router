@@ -197,6 +197,57 @@ fn selection_values() {
 }
 
 #[test]
+fn public_method_names() {
+    use Method::*;
+    for (method, name) in [
+        (As, "as"),
+        (Echo, "echo"),
+        (Map, "map"),
+        (Match, "match"),
+        (First, "first"),
+        (Last, "last"),
+        (Slice, "slice"),
+        (Size, "size"),
+        (Entries, "entries"),
+        (Get, "get"),
+        (JoinNotNull, "joinNotNull"),
+        (Filter, "filter"),
+        (Find, "find"),
+        (Eq, "eq"),
+        (Ne, "ne"),
+        (Gt, "gt"),
+        (Gte, "gte"),
+        (Lt, "lt"),
+        (Lte, "lte"),
+        (Not, "not"),
+        (And, "and"),
+        (Or, "or"),
+        (In, "in"),
+        (Contains, "contains"),
+        (Add, "add"),
+        (Sub, "sub"),
+        (Mul, "mul"),
+        (Div, "div"),
+        (Mod, "mod"),
+        (ToString, "toString"),
+        (ParseInt, "parseInt"),
+        (JsonParse, "jsonParse"),
+        (JsonStringify, "jsonStringify"),
+        (KeysToCamelCase, "keysToCamelCase"),
+        (KeysToCamelCaseDeep, "keysToCamelCaseDeep"),
+        (Split, "split"),
+        (Trim, "trim"),
+        (TrimStart, "trimStart"),
+        (TrimEnd, "trimEnd"),
+        (WithError, "withError"),
+        (WithWarning, "withWarning"),
+    ] {
+        assert_eq!(Method::parse(name), Some(method), "{name}");
+        assert_eq!(method.name(), name);
+    }
+}
+
+#[test]
 fn public_method_examples() {
     let input = json!({"markup": "<a>", "count": 2, "items": [{"name": "one", "ok": false}, {"name": "two", "ok": true}]});
     let vars = Variables::from([("args".into(), json!({"unit": "m"}))]);
