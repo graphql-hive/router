@@ -58,10 +58,6 @@ pub(super) fn failure(
         ),
         ConnectorFailure::Transport => ("HTTP client error", "HTTP_CLIENT_ERROR"),
         ConnectorFailure::Timeout => ("Gateway timeout", "GATEWAY_TIMEOUT"),
-        ConnectorFailure::Limit => (
-            "Connector response size limit exceeded",
-            "CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED",
-        ),
         ConnectorFailure::CircuitOpen => ("Circuit breaker open", "REQUEST_CIRCUIT_BREAKER_OPEN"),
         ConnectorFailure::Status => ("Request failed", "CONNECTOR_FETCH"),
     };

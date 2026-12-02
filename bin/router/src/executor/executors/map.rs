@@ -298,6 +298,18 @@ impl SubgraphExecutorMap {
         let mut global_url_override =
             GlobalSubgraphUrlOverride::new(config.override_subgraph_urls.get_all_url())?;
 
+        let connector_client = connectors
+            .filter(|(definitions, _, _)| !definitions.synthetic.is_empty())
+            .map(|_| {
+                HttpClientProvider::new(
+                    &config.traffic_shaping,
+                    None,
+                    config.traffic_shaping.all.pool_idle_timeout,
+                    false,
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
             if let Some((definitions, schema, document)) = connectors {
                 if let Some(synthetic) = definitions.synthetic.get(subgraph_name) {
@@ -340,7 +352,10 @@ impl SubgraphExecutorMap {
                             arguments,
                             document: document.clone(),
                             header_variables: HeaderVariables::new(connector, source),
-                            client: subgraph_executor_map.client.clone(),
+                            client: connector_client
+                                .as_ref()
+                                .expect("synthetic subgraphs have a connector client")
+                                .clone(),
                             max_connections: subgraph_executor_map.max_connections_per_host,
                             slots: subgraph_executor_map.semaphores_by_origin.clone(),
                             telemetry: subgraph_executor_map.telemetry_context.clone(),

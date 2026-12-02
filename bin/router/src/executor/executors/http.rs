@@ -548,7 +548,7 @@ const MAX_BODY_PREALLOCATION: usize = 16 * 1024 * 1024;
 /// Reads the whole response body into one buffer. A body that arrives in one chunk is copied
 /// out of hyper's read buffer. Otherwise every chunk is copied in and dropped right away, so hyper can reuse its read
 /// buffer, instead of keeping all the chunks alive until the end and copying them then.
-async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, hyper::Error> {
+pub(super) async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, hyper::Error> {
     let Some(first) = next_chunk(&mut body).await? else {
         return Ok(Bytes::new());
     };
