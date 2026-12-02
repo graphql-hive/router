@@ -12,8 +12,10 @@ use serde_json::Value;
 
 use super::ConnectVersion;
 pub use eval::{Problem, ProblemKind, Variables};
+pub(crate) use methods::scalar_string;
 pub use parser::ParseError;
 pub use shape::{OutputShape, VariablePath};
+pub(crate) use template::URL_COMPONENT;
 pub use template::{RenderError, StringTemplate, TemplateMode};
 
 /// A connector mapping parsed for its declared Connect specification version.

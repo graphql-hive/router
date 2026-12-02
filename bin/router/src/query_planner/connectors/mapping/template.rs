@@ -3,12 +3,12 @@ use serde_json::Value;
 
 use super::{methods::scalar_string, ConnectVersion, ParseError, Problem, Selection, Variables};
 
-const INTERPOLATED: &AsciiSet = &NON_ALPHANUMERIC
+pub(crate) const URL_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
-const CONSTANT: &AsciiSet = &INTERPOLATED
+const CONSTANT: &AsciiSet = &URL_COMPONENT
     .remove(b':')
     .remove(b'/')
     .remove(b'?')
@@ -107,6 +107,17 @@ impl StringTemplate {
         })
     }
 
+    pub(crate) fn has_static_url_origin(&self) -> bool {
+        let Some(Part::Text(prefix)) = self.0.first() else {
+            return false;
+        };
+        let Some((scheme, rest)) = prefix.split_once("://") else {
+            return false;
+        };
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && (self.0.len() == 1 || rest.contains(['/', '?', '#']))
+    }
+
     /// Renders the template using only the supplied variables. Null and missing values become
     /// empty strings. The caller must validate the assembled URL or header before using it.
     pub fn render(
@@ -129,7 +140,7 @@ impl StringTemplate {
                             reason,
                         },
                     )?;
-                    (&rendered, INTERPOLATED)
+                    (&rendered, URL_COMPONENT)
                 }
             };
             if mode == TemplateMode::Url {

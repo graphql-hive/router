@@ -214,8 +214,33 @@ impl<T> TryFrom<HeaderArguments<T>> for Header<T> {
     type Error = &'static str;
 
     fn try_from(args: HeaderArguments<T>) -> Result<Self, Self::Error> {
+        let name =
+            http::HeaderName::try_from(args.name.as_str()).map_err(|_| "invalid header name")?;
+        if matches!(
+            name.as_str(),
+            "connection"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "content-encoding"
+                | "accept-encoding"
+                | "keep-alive"
+        ) {
+            return Err("header is reserved for the HTTP transport");
+        }
         let value = match (args.from, args.value) {
-            (Some(from), None) => HeaderValue::From(from),
+            (Some(from), None) => {
+                if matches!(name.as_str(), "content-type" | "accept" | "host") {
+                    return Err("header does not support from");
+                }
+                http::HeaderName::try_from(from.as_str())
+                    .map_err(|_| "invalid from header name")?;
+                HeaderValue::From(from)
+            }
             (None, Some(value)) => HeaderValue::Value(value),
             _ => return Err("header requires exactly one of from or value"),
         };
