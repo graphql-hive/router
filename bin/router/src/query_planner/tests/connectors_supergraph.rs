@@ -13,7 +13,7 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn parses_join_directive_connect_args() {
-        let sdl = include_str!("../../../fixture/tests/connectors-post.supergraph.graphql");
+        let sdl = include_str!("fixtures/connectors-post.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         assert!(
@@ -45,7 +45,7 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn parses_connect_post_body_and_mutation_field() {
-        let sdl = include_str!("../../../fixture/tests/connectors-create-post.supergraph.graphql");
+        let sdl = include_str!("fixtures/connectors-create-post.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         assert_eq!(state.mutation_type.as_deref(), Some("Mutation"));
@@ -73,8 +73,7 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn ecommerce_supergraph_type_level_connect_on_product_and_price() {
-        let sdl =
-            include_str!("../../../fixture/tests/ecommerce-listings-products.supergraph.graphql");
+        let sdl = include_str!("fixtures/ecommerce-listings-products.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let product = state.definitions.get("Product").expect("Product");
@@ -96,8 +95,7 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn ecommerce_connector_plan_book_keys() {
-        let sdl =
-            include_str!("../../../fixture/tests/ecommerce-listings-products.supergraph.graphql");
+        let sdl = include_str!("fixtures/ecommerce-listings-products.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("connector book");
@@ -174,7 +172,7 @@ mod connectors_supergraph_tests {
             "#,
         );
         let plan = build_query_plan_with_connector_book(
-            "fixture/tests/ecommerce-listings-products.supergraph.graphql",
+            "src/query_planner/tests/fixtures/ecommerce-listings-products.supergraph.graphql",
             doc,
             PlannerOverrideContext::default(),
         )
@@ -199,7 +197,7 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn connector_plan_book_query_params_spread_and_source_static() {
-        let sdl = include_str!("../../../fixture/tests/connectors-query-params.supergraph.graphql");
+        let sdl = include_str!("fixtures/connectors-query-params.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
@@ -227,9 +225,8 @@ mod connectors_supergraph_tests {
     }
 
     #[test]
-    fn connector_plan_book_is_success_status_list() {
-        let sdl =
-            include_str!("../../../fixture/tests/connectors-is-success-404.supergraph.graphql");
+    fn connector_plan_book_preserves_is_success_expression() {
+        let sdl = include_str!("fixtures/connectors-is-success-404.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
@@ -242,14 +239,15 @@ mod connectors_supergraph_tests {
             .expect("probe404");
         assert_eq!(
             plan.is_success,
-            ConnectorIsSuccess::StatusCodes(vec![200, 404])
+            ConnectorIsSuccess::Expression(
+                "$status->match([200, true], [404, true], [@, false])".into()
+            )
         );
     }
 
     #[test]
     fn connector_plan_book_http_path_segments() {
-        let sdl =
-            include_str!("../../../fixture/tests/connectors-http-path-segments.supergraph.graphql");
+        let sdl = include_str!("fixtures/connectors-http-path-segments.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
@@ -266,8 +264,7 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn connector_plan_book_connect_on_interface_type_field() {
-        let sdl =
-            include_str!("../../../fixture/tests/connectors-interface-connect.supergraph.graphql");
+        let sdl = include_str!("fixtures/connectors-interface-connect.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
@@ -284,7 +281,7 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn connector_plan_book_entity_batch_max_size() {
-        let sdl = include_str!("../../../fixture/tests/connectors-entity-batch.supergraph.graphql");
+        let sdl = include_str!("fixtures/connectors-entity-batch.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
@@ -304,7 +301,7 @@ mod connectors_supergraph_tests {
 
     #[test]
     fn connector_plan_book_source_http_headers_on_transport() {
-        let sdl = include_str!("../../../fixture/tests/connectors-query-params.supergraph.graphql");
+        let sdl = include_str!("fixtures/connectors-query-params.supergraph.graphql");
         let doc = parse_schema(sdl);
         let state = SupergraphState::new(&doc);
         let book = ConnectorPlanBook::from_supergraph(&state).expect("book");
