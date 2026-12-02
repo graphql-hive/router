@@ -9,12 +9,21 @@ const RUNTIME_FIXTURE: &str = concat!(
     "/../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql"
 );
 
+const CATALOG_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql"
+);
+
 async fn runtime(upstream: &str, config: &str) -> TestRouter<Started> {
     let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, upstream);
+    start_router(&file, config).await
+}
+
+async fn start_router(path: &std::path::Path, config: &str) -> TestRouter<Started> {
     TestRouter::builder()
         .inline_config(format!(
             "supergraph:\n  source: file\n  path: {}\nerror_masking:\n  all:\n    enabled: false\n{config}",
-            file.display()
+            path.display()
         ))
         .build()
         .start()
@@ -278,11 +287,78 @@ async fn connectors_map_sourceless_errors_and_non_boolean_success() {
 }
 
 #[ntex::test]
-async fn connectors_supergraph_loads_with_none_routing_urls() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql"
+async fn connectors_entity_keys_and_field_calls_by_list_item() {
+    let mut server = mockito::Server::new_async().await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        file.path(),
+        std::fs::read_to_string(CATALOG_FIXTURE)
+            .unwrap()
+            .replace("https://catalog.example.com", &server.url()),
+    )
+    .unwrap();
+    let router = start_router(file.path(), "").await;
+    let plants = server.mock("GET", "/store/plants?region=eu&order=name&limit=10")
+        .with_body(r#"{"items":[{"sku":"rose","label":"Rose"},{"sku":"iris","label":"Iris"},{"sku":"iris","label":"Iris"}]}"#)
+        .create_async().await;
+    let rose = server
+        .mock("GET", "/store/plants/rose?region=eu")
+        .with_body(r#"{"sku":"rose","description":"Thorns"}"#)
+        .create_async()
+        .await;
+    let iris = server
+        .mock("GET", "/store/plants/iris?region=eu")
+        .with_status(404)
+        .with_body(r#"{"error":{"detail":"No description"}}"#)
+        .create_async()
+        .await;
+    let rose_observations = server
+        .mock("GET", "/store/plants/rose/observations?region=eu")
+        .with_body(r#"[{"id":"o1"},{"id":"o2"}]"#)
+        .create_async()
+        .await;
+    let iris_observations = server
+        .mock("GET", "/store/plants/iris/observations?region=eu")
+        .with_body("[]")
+        .create_async()
+        .await;
+    let body = router
+        .send_graphql_request(
+            "{ garden: plants { id details: description visits: observations { id } } }",
+            None,
+            None,
+        )
+        .await
+        .json_body()
+        .await;
+    let body: Value = serde_json::from_str(&body.to_string()).unwrap();
+    assert_eq!(
+        body["data"],
+        json!({"garden":[
+            {"id":"rose","details":"Thorns","visits":[{"id":"o1"},{"id":"o2"}]},
+            {"id":"iris","details":null,"visits":[]},
+            {"id":"iris","details":null,"visits":[]}
+        ]}),
+        "{body}"
     );
+    let errors = body["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{body}");
+    for (error, index) in errors.iter().zip([1, 2]) {
+        assert_eq!(error["path"], json!(["garden", index]));
+        assert_eq!(error["message"], "No description");
+        assert_eq!(
+            error["extensions"]["connector"]["coordinate"],
+            "catalog:Query.plant[0]"
+        );
+    }
+    for mock in [plants, rose, iris, rose_observations, iris_observations] {
+        mock.assert_async().await;
+    }
+}
+
+#[ntex::test]
+async fn connectors_supergraph_loads_with_none_routing_urls() {
+    let path = CATALOG_FIXTURE;
     let router = TestRouter::builder()
         .inline_config(format!("supergraph:\n  source: file\n  path: {path}\n"))
         .build()
@@ -315,17 +391,24 @@ async fn connectors_never_send_graphql_to_the_routing_url() {
         .with_body(r#"[{"id":"3"}]"#)
         .create_async()
         .await;
+    let quantity = server
+        .mock(
+            "GET",
+            "/v1/catalog/stock/3/quantity?scope=base&scope=source",
+        )
+        .with_body("12")
+        .create_async()
+        .await;
     let response = router
         .send_graphql_request("{ stock { id quantity } }", None, None)
         .await;
     assert!(response.status().is_success());
-    let body = response.json_body().await;
-    assert!(
-        body.to_string()
-            .contains("Connector entity execution is not implemented"),
-        "{body}"
+    assert_eq!(
+        response.json_body().await,
+        sonic_rs::json!({"data":{"stock":[{"id":"3","quantity":12}]}})
     );
     root.assert_async().await;
+    quantity.assert_async().await;
     assert!(subgraphs
         .get_requests_log("connector")
         .unwrap_or_default()
