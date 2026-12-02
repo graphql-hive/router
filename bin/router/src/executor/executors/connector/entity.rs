@@ -131,16 +131,11 @@ impl ConnectorExecutor {
                 chunk
                     .iter()
                     .map(|representation| {
-                        batch_key(representation, &self.batch_key)
+                        let mapped = batch_key(representation, &self.batch_key)
                             .and_then(|key| by_key.get(&key).copied())
                             .cloned()
-                            .ok_or_else(|| {
-                                Box::new(response::failure(
-                                    self,
-                                    ConnectorFailure::BatchMissing,
-                                    None,
-                                ))
-                            })
+                            .unwrap_or(Value::Null);
+                        Ok(mapped)
                     })
                     .collect()
             }))
