@@ -3399,7 +3399,7 @@ pub fn build_fetch_graph_from_query_tree(
         graph,
         supergraph,
         override_context,
-        connector_book: ConnectorPlanBook::from_supergraph(supergraph),
+        connector_book: None,
         fetch_graph,
     };
     builder.process_query_node(

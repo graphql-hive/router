@@ -16,6 +16,7 @@ impl JoinDirectiveDirective {
 
 pub(crate) fn graphql_value_to_json(
     value: &Value<'_, String>,
+    allow_enums: bool,
 ) -> Result<serde_json::Value, String> {
     match value {
         Value::Variable(v) => Err(format!(
@@ -30,18 +31,25 @@ pub(crate) fn graphql_value_to_json(
         Value::String(s) => Ok(serde_json::Value::String(s.clone())),
         Value::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
         Value::Null => Ok(serde_json::Value::Null),
-        Value::Enum(e) => Ok(serde_json::Value::String(e.clone())),
+        Value::Enum(e) if allow_enums => Ok(serde_json::Value::String(e.clone())),
+        Value::Enum(_) => Err("expected a string, not an enum literal".into()),
         Value::List(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(graphql_value_to_json(item)?);
+                out.push(graphql_value_to_json(item, allow_enums)?);
             }
             Ok(serde_json::Value::Array(out))
         }
         Value::Object(map) => {
             let mut obj = serde_json::Map::new();
             for (k, v) in map {
-                obj.insert(k.clone(), graphql_value_to_json(v)?);
+                if obj
+                    .insert(k.clone(), graphql_value_to_json(v, allow_enums)?)
+                    .is_some()
+                    && !allow_enums
+                {
+                    return Err(format!("duplicate object field {k}"));
+                }
             }
             Ok(serde_json::Value::Object(obj))
         }
@@ -88,7 +96,7 @@ impl FederationDirective for JoinDirectiveDirective {
                     result.name = name.clone();
                 }
                 ("args", v) => {
-                    result.args = match graphql_value_to_json(v) {
+                    result.args = match graphql_value_to_json(v, true) {
                         Ok(j) => Some(j),
                         Err(e) => {
                             tracing::warn!("failed to parse join__directive args as JSON: {e}");
