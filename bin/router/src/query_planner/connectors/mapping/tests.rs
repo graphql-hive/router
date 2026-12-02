@@ -135,7 +135,21 @@ fn selection_values() {
             json!({"id": 2, "packaging": "box"}),
             0,
         ),
-        (V0_4, "id ...$(null)", json!({"id": 2}), json!(null), 0),
+        (
+            V0_4,
+            "item: { id } ...$({ item: { count: 1 } }) item: { name }",
+            json!({"id": 2, "name": "fern"}),
+            json!({"item": {"id": 2, "count": 1, "name": "fern"}}),
+            0,
+        ),
+        (
+            V0_4,
+            "id ...$(null) unknown",
+            json!({"id": 2}),
+            json!(null),
+            1,
+        ),
+        (V0_4, "{ $.id }", json!({"id": 2}), json!(2), 1),
         (V0_4, "id age?", json!({"id": 2}), json!({"id": 2}), 0),
         (
             V0_4,
