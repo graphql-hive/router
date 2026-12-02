@@ -128,24 +128,8 @@ impl Planner {
         parsed_supergraph: &schema::Document<'static, String>,
         options: QueryPlannerOptions,
     ) -> Result<Self, PlannerError> {
-        Self::from_document(parsed_supergraph, None, options)
-    }
-
-    pub fn new_from_supergraph_state(
-        supergraph_state: SupergraphState,
-        parsed_supergraph: &schema::Document<'static, String>,
-        options: QueryPlannerOptions,
-    ) -> Result<Self, PlannerError> {
-        Self::from_document(parsed_supergraph, Some(supergraph_state), options)
-    }
-
-    fn from_document(
-        parsed_supergraph: &schema::Document<'static, String>,
-        supergraph_state: Option<SupergraphState>,
-        options: QueryPlannerOptions,
-    ) -> Result<Self, PlannerError> {
         let mut connectors = ConnectorDefinitions::from_supergraph(parsed_supergraph)?;
-        let supergraph = Arc::new(if let Some(connectors) = connectors.as_mut() {
+        let state = if let Some(connectors) = connectors.as_mut() {
             let (expanded, synthetic) = expand(parsed_supergraph, connectors)?;
             let mut state = SupergraphState::new(&expanded);
             state.subgraph_origins = synthetic
@@ -155,8 +139,21 @@ impl Planner {
             connectors.synthetic = synthetic;
             state
         } else {
-            supergraph_state.unwrap_or_else(|| SupergraphState::new(parsed_supergraph))
-        });
+            SupergraphState::new(parsed_supergraph)
+        };
+        let mut planner = Self::new_from_supergraph_state(state, parsed_supergraph, options)?;
+        planner.connectors = connectors;
+        Ok(planner)
+    }
+
+    /// Builds the planner from prepared state, using the document only for the consumer schema.
+    /// Use [`Self::new_from_supergraph`] to expand connectors and load their execution metadata.
+    pub fn new_from_supergraph_state(
+        supergraph_state: SupergraphState,
+        parsed_supergraph: &schema::Document<'static, String>,
+        options: QueryPlannerOptions,
+    ) -> Result<Self, PlannerError> {
+        let supergraph = Arc::new(supergraph_state);
         let graph = Graph::graph_from_supergraph_state(&supergraph)?;
 
         // SAFETY: `graph` only borrows immutable data from `supergraph`. The Arc allocation is
@@ -172,7 +169,7 @@ impl Planner {
             consumer_schema: Arc::new(consumer_schema),
             supergraph,
             options,
-            connectors,
+            connectors: None,
         })
     }
 
