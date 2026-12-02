@@ -83,10 +83,14 @@ impl Operation {
         }
     }
 
+    pub(super) fn variable(&self, name: &str) -> Option<&Value> {
+        self.variables.get(name)
+    }
+
     pub(super) fn value(&self, value: &gql::Value) -> Option<Value> {
         use gql::Value as G;
         Some(match value {
-            G::Variable(name) => return self.variables.get(name).cloned(),
+            G::Variable(name) => return self.variable(name).cloned(),
             G::Null => Value::Null,
             G::Boolean(value) => Value::Bool(*value),
             G::Int(value) => Value::from(value.as_i64()?),
