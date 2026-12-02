@@ -1,4 +1,178 @@
-use crate::testkit::{ClientResponseExt, TestRouter, TestSubgraphs};
+use crate::testkit::{
+    some_header_map, supergraph_temp_file_with_subgraphs, ClientResponseExt, Started, TestRouter,
+    TestSubgraphs,
+};
+use serde_json::{json, Value};
+
+const RUNTIME_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql"
+);
+
+async fn runtime(upstream: &str, config: &str) -> TestRouter<Started> {
+    let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, upstream);
+    TestRouter::builder()
+        .inline_config(format!(
+            "supergraph:\n  source: file\n  path: {}\nerror_masking:\n  all:\n    enabled: false\n{config}",
+            file.display()
+        ))
+        .build()
+        .start()
+        .await
+}
+
+#[ntex::test]
+async fn connectors_root_aliases_projection_and_header_isolation() {
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(
+        &server.url(),
+        "headers:\n  all:\n    request:\n      - propagate:\n          named: x-confidential\n",
+    )
+    .await;
+    let first = server.mock("GET", "/v1/catalog/stock/a%2Fb%3F%23/a%2Fb%3F%23?scope=base&scope=source&scope=connector&label=a%26b%3Dc")
+        .match_header("x-confidential", mockito::Matcher::Missing)
+        .match_header("x-track", "trace")
+        .match_header("x-shared", "warehouse")
+        .match_header("content-type", mockito::Matcher::Missing)
+        .with_header("x-origin", "bin-1")
+        .with_body(r#"[{"id":"1","title":"Rose"},{"id":"2","title":"Tulip"}]"#)
+        .create_async().await;
+    let default_arg = server
+        .mock(
+            "GET",
+            "/v1/catalog/stock/default/default?scope=base&scope=source&scope=connector",
+        )
+        .with_body(r#"[{"id":"3","title":"Iris"}]"#)
+        .create_async()
+        .await;
+    let response = router
+        .send_graphql_request(
+            r#"
+        query Pick($show: Boolean!) {
+          one: stock(id: "a/b?#", labels: ["a&b=c", null]) { ...Names origin track kind: __typename }
+          two: stock { id ... on Stock { title @include(if: $show) } }
+          local(value: "done")
+        }
+        fragment Names on Stock { name: title }
+    "#,
+            Some(sonic_rs::json!({"show": false})),
+            some_header_map! {
+                http::header::HeaderName::from_static("x-client-track") => "trace",
+                http::header::HeaderName::from_static("x-confidential") => "private"
+            },
+        )
+        .await
+        .json_body()
+        .await;
+    assert_eq!(
+        response,
+        sonic_rs::json!({"data": {
+            "one": [{"name":"Rose","origin":"bin-1","track":"trace","kind":"Stock"},{"name":"Tulip","origin":"bin-1","track":"trace","kind":"Stock"}],
+            "two": [{"id":"3"}], "local":"done"
+        }})
+    );
+    first.assert_async().await;
+    default_arg.assert_async().await;
+}
+
+#[ntex::test]
+async fn connectors_response_formats_and_per_alias_errors() {
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(&server.url(), "").await;
+    for (path, status, content_type, body) in [
+        ("/plain/empty", 204, "application/json", &b""[..]),
+        (
+            "/plain/text",
+            200,
+            "text/plain; charset=windows-1252",
+            &b"caf\xe9"[..],
+        ),
+        ("/plain/unknown", 200, "application/xml", &b"<message/>"[..]),
+        ("/plain/default", 500, "application/json", &b"{}"[..]),
+        ("/plain/invalid", 200, "application/json", &b"invalid"[..]),
+        (
+            "/v1/catalog/stock/default/default?scope=base&scope=source&scope=connector",
+            201,
+            "application/json",
+            &br#"{"detail":"Warehouse unavailable"}"#[..],
+        ),
+        (
+            "/v1/catalog/verdict/ok?scope=base&scope=source",
+            404,
+            "application/result+json",
+            &br#""accepted""#[..],
+        ),
+        (
+            "/v1/catalog/verdict/bad?scope=base&scope=source",
+            422,
+            "application/json",
+            &br#"{"title":"Invalid stock","detail":"not found"}"#[..],
+        ),
+    ] {
+        server
+            .mock("GET", path)
+            .with_status(status)
+            .with_header("content-type", content_type)
+            .with_body(body)
+            .create_async()
+            .await;
+    }
+    let response = router
+        .send_graphql_request(
+            r#"{
+        empty: plain(id: "empty") text: plain(id: "text") unknown: plain(id: "unknown")
+        failure: plain(id: "default") ok: verdict(id: "ok") bad: verdict(id: "bad")
+        source: stock { id } invalid: plain(id: "invalid")
+    }"#,
+            None,
+            None,
+        )
+        .await
+        .json_body()
+        .await;
+    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(
+        response["data"],
+        json!({"empty":null,"text":"café","unknown":null,"failure":null,"ok":"accepted","bad":null,"source":null,"invalid":null})
+    );
+    let errors = response["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 4, "{response}");
+    let source = errors
+        .iter()
+        .find(|err| err["path"] == json!(["source"]))
+        .unwrap();
+    assert_eq!(source["message"], "Warehouse unavailable");
+    assert_eq!(source["extensions"]["info"], json!({"region":"west"}));
+    assert_eq!(source["extensions"]["http"]["status"], 201);
+    let invalid = errors
+        .iter()
+        .find(|err| err["path"] == json!(["invalid"]))
+        .unwrap();
+    assert_eq!(invalid["extensions"]["code"], "CONNECTOR_RESPONSE_INVALID");
+    let bad = errors
+        .iter()
+        .find(|err| err["path"] == json!(["bad"]))
+        .unwrap();
+    assert_eq!(bad["message"], "Invalid stock");
+    assert_eq!(bad["extensions"]["code"], "STOCK_ERROR");
+    assert_eq!(bad["extensions"]["http"]["status"], 422);
+    assert_eq!(bad["extensions"]["service"], "warehouse");
+    assert_eq!(
+        bad["extensions"]["connector"]["coordinate"],
+        "Query.verdict[0]"
+    );
+    assert_eq!(
+        bad["extensions"]["info"],
+        json!({"region":"west","reason":"not found"})
+    );
+    let failure = errors
+        .iter()
+        .find(|err| err["path"] == json!(["failure"]))
+        .unwrap();
+    assert_eq!(failure["message"], "Request failed");
+    assert_eq!(failure["extensions"]["code"], "CONNECTOR_FETCH");
+    assert!(!response.to_string().contains(&server.url()));
+}
 
 #[ntex::test]
 async fn connectors_supergraph_loads_with_none_routing_urls() {
@@ -24,31 +198,168 @@ async fn connectors_supergraph_loads_with_none_routing_urls() {
 
 #[ntex::test]
 async fn connectors_never_send_graphql_to_the_routing_url() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../bin/router/src/query_planner/tests/fixtures/connectors/inventory/supergraph.graphql"
-    );
+    let mut server = mockito::Server::new_async().await;
     let subgraphs = TestSubgraphs::builder().build().start().await;
-    let router = TestRouter::builder()
-        .inline_config(format!(
-            "supergraph:\n  source: file\n  path: {path}\noverride_subgraph_urls:\n  subgraphs:\n    rest_Query_stock_0:\n      url: \"{}/connector\"\n",
-            subgraphs.url()
-        ))
-        .build()
-        .start()
+    let router = runtime(&server.url(), &format!(
+        "override_subgraph_urls:\n  subgraphs:\n    warehouse_Query_stock_0:\n      url: \"{}/connector\"\n",
+        subgraphs.url()
+    )).await;
+    let root = server
+        .mock(
+            "GET",
+            "/v1/catalog/stock/default/default?scope=base&scope=source&scope=connector",
+        )
+        .with_body(r#"[{"id":"3"}]"#)
+        .create_async()
         .await;
-
     let response = router
-        .send_graphql_request("{ stock { color } }", None, None)
+        .send_graphql_request("{ stock { id quantity } }", None, None)
         .await;
     assert!(response.status().is_success());
     let body = response.json_body().await;
     assert!(
-        body.to_string().contains("CONNECTOR_EXECUTION_ERROR"),
+        body.to_string()
+            .contains("Connector entity execution is not implemented"),
         "{body}"
     );
+    root.assert_async().await;
     assert!(subgraphs
         .get_requests_log("connector")
         .unwrap_or_default()
         .is_empty());
+}
+
+#[ntex::test]
+async fn connectors_mutations_execute_in_document_order() {
+    use std::sync::{Arc, Mutex};
+
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(&server.url(), "").await;
+    let order = Arc::new(Mutex::new(Vec::new()));
+    for (path, content_type, body, id) in [
+        ("update", "application/json", r#"{"id":"one"}"#, "one"),
+        ("update", "application/json", r#"{"id":"two"}"#, "two"),
+        (
+            "submit",
+            "application/x-www-form-urlencoded",
+            "id=three+%26",
+            "three",
+        ),
+    ] {
+        let order = order.clone();
+        server
+            .mock(
+                "POST",
+                format!("/v1/catalog/{path}?scope=base&scope=source").as_str(),
+            )
+            .match_header("content-type", content_type)
+            .match_body(body)
+            .with_body_from_request(move |_| {
+                order.lock().unwrap().push(id);
+                format!("\"{id}\"").into_bytes()
+            })
+            .create_async()
+            .await;
+    }
+    let response = router
+        .send_graphql_request(
+            r#"mutation {
+        a: update(id: "one") b: update(id: "two") c: submit(id: "three &")
+    }"#,
+            None,
+            None,
+        )
+        .await
+        .json_body()
+        .await;
+    assert_eq!(
+        response,
+        sonic_rs::json!({"data":{"a":"one","b":"two","c":"three"}})
+    );
+    assert_eq!(*order.lock().unwrap(), ["one", "two", "three"]);
+}
+
+#[ntex::test]
+async fn connectors_abort_oversized_bodies_without_discarding_other_aliases() {
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(&server.url(), "").await;
+    server
+        .mock("GET", "/plain/huge")
+        .with_body(vec![b'x'; 16 * 1024 * 1024 + 1])
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/plain/small")
+        .with_body(r#""ok""#)
+        .create_async()
+        .await;
+    let response = router
+        .send_graphql_request(
+            r#"{ big: plain(id: "huge") small: plain(id: "small") }"#,
+            None,
+            None,
+        )
+        .await
+        .json_body()
+        .await;
+    let value: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(value["data"], json!({"big":null,"small":"ok"}));
+    assert_eq!(value["errors"][0]["path"], json!(["big"]));
+    assert_eq!(
+        value["errors"][0]["extensions"]["code"],
+        "CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED"
+    );
+}
+
+#[ntex::test]
+async fn connectors_map_timeouts_to_the_root_alias() {
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(
+        &server.url(),
+        "traffic_shaping:\n  all:\n    request_timeout: 100ms\n",
+    )
+    .await;
+    let url = server.url();
+    let slow = server
+        .mock("GET", "/plain/secret")
+        .with_body_from_request(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            b"null".to_vec()
+        })
+        .create_async()
+        .await;
+    let query = r#"{ value: plain(id: "secret") local(value: "ok") }"#;
+    let response = router
+        .send_graphql_request(query, None, None)
+        .await
+        .json_body()
+        .await;
+    let value: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(value["data"], json!({"value":null,"local":"ok"}));
+    assert_eq!(value["errors"][0]["path"], json!(["value"]));
+    assert_eq!(value["errors"][0]["extensions"]["code"], "GATEWAY_TIMEOUT");
+    assert!(!response.to_string().contains(&url));
+    slow.assert_async().await;
+}
+
+#[ntex::test]
+async fn connectors_redact_transport_failures() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = runtime(&url, "").await;
+    drop(listener);
+    let response = router
+        .send_graphql_request(r#"{ lookup: plain(id: "private-value") }"#, None, None)
+        .await
+        .json_body()
+        .await;
+    let value: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(value["data"], json!({"lookup":null}));
+    assert_eq!(value["errors"][0]["path"], json!(["lookup"]));
+    assert_eq!(
+        value["errors"][0]["extensions"]["code"],
+        "HTTP_CLIENT_ERROR"
+    );
+    assert!(!response.to_string().contains(&url));
+    assert!(!response.to_string().contains("private-value"));
 }

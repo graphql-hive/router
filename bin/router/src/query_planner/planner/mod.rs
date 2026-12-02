@@ -102,7 +102,7 @@ pub struct Planner {
     pub consumer_schema: Arc<ConsumerSchema>,
     options: QueryPlannerOptions,
     /// Precompiled connector metadata (Apollo `@connect` / `@join__directive`), if any.
-    pub connectors: Option<ConnectorDefinitions>,
+    pub connectors: Option<Arc<ConnectorDefinitions>>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -137,7 +137,7 @@ impl Planner {
             SupergraphState::new(parsed_supergraph)
         };
         let mut planner = Self::new_from_supergraph_state(state, parsed_supergraph, options)?;
-        planner.connectors = connectors;
+        planner.connectors = connectors.map(Arc::new);
         Ok(planner)
     }
 

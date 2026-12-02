@@ -34,6 +34,7 @@ use crate::executor::{
     },
     executors::{
         common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
+        connector::{ConnectorExecutor, HeaderVariables},
         error::SubgraphExecutorError,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
@@ -100,13 +101,21 @@ impl GlobalSubgraphUrlOverride {
 }
 
 #[derive(Clone)]
-struct SubgraphCircuitBreaker {
-    recloser: AsyncRecloser,
+pub(super) struct SubgraphCircuitBreaker {
+    pub recloser: AsyncRecloser,
     /// HTTP status code matchers that should be counted as failures by the
     /// circuit breaker. A response counts as a failure if its status code
     /// matches any entry. Wrapped in `Arc` so the value is cheap to clone
     /// out of the `DashMap`.
-    error_status_codes: Arc<Vec<StatusCodeMatcher>>,
+    pub error_status_codes: Arc<Vec<StatusCodeMatcher>>,
+}
+
+pub(super) fn http_origin(endpoint: &Uri) -> String {
+    let (host, port) = endpoint_host_port(endpoint);
+    format!(
+        "{}://{host}:{port}",
+        endpoint.scheme_str().unwrap_or("http")
+    )
 }
 type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
 
@@ -179,7 +188,7 @@ struct SubgraphExecutorConfig {
 }
 
 pub struct SubgraphExecutorMap {
-    pending_connector_services: std::collections::HashSet<String>,
+    connectors: HashMap<String, SubgraphExecutorBoxedArc>,
     http_executors_by_subgraph: ExecutorsBySubgraphMap,
     subscription_executors_by_subgraph: ExecutorsBySubgraphMap,
     /// Targets of the WebSocket subscription executors, so queries in `reuse_existing` mode
@@ -197,7 +206,7 @@ pub struct SubgraphExecutorMap {
     global_timeout: DurationOrProgram,
     config: Arc<SubgraphExecutorConfig>,
     client: Arc<HttpClientProvider>,
-    semaphores_by_origin: DashMap<String, Arc<Semaphore>>,
+    semaphores_by_origin: Arc<DashMap<String, Arc<Semaphore>>>,
     /// `0` means no limit, so no semaphore is created.
     max_connections_per_host: usize,
     in_flight_requests: InflightRequestsMap,
@@ -230,7 +239,7 @@ impl SubgraphExecutorMap {
         let max_connections_per_host = config.traffic_shaping.max_connections_per_host;
 
         Ok(SubgraphExecutorMap {
-            pending_connector_services: Default::default(),
+            connectors: Default::default(),
             http_executors_by_subgraph: Default::default(),
             subscription_executors_by_subgraph: Default::default(),
             websocket_targets_by_subgraph: Default::default(),
@@ -254,12 +263,11 @@ impl SubgraphExecutorMap {
     #[allow(clippy::too_many_arguments)]
     pub fn from_http_endpoint_map(
         subgraph_endpoint_map: &HashMap<SubgraphName, String>,
-        connectors: Option<
-            &std::collections::BTreeMap<
-                String,
-                crate::query_planner::connectors::expand::SyntheticSubgraph,
-            >,
-        >,
+        connectors: Option<(
+            &Arc<crate::query_planner::connectors::ConnectorDefinitions>,
+            &Arc<crate::executor::introspection::schema::SchemaMetadata>,
+            &Arc<graphql_tools::static_graphql::schema::Document>,
+        )>,
         traffic_shaping: SupergraphTrafficShapingConfig,
         override_subgraph_urls: OverrideSubgraphUrlsConfig,
         subscriptions: SupergraphSubscriptionsConfig,
@@ -291,11 +299,58 @@ impl SubgraphExecutorMap {
             GlobalSubgraphUrlOverride::new(config.override_subgraph_urls.get_all_url())?;
 
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
-            if connectors.is_some_and(|services| services.contains_key(subgraph_name)) {
-                subgraph_executor_map
-                    .pending_connector_services
-                    .insert(subgraph_name.clone());
-                continue;
+            if let Some((definitions, schema, document)) = connectors {
+                if let Some(synthetic) = definitions.synthetic.get(subgraph_name) {
+                    use graphql_tools::static_graphql::schema::{Definition, TypeDefinition};
+                    let graph = &definitions.graphs[&synthetic.origin_graph];
+                    let connector = &graph.connectors[synthetic.connector_index];
+                    let source = connector
+                        .source
+                        .as_ref()
+                        .and_then(|name| graph.sources.get(name));
+                    let arguments = document
+                        .definitions
+                        .iter()
+                        .find_map(|def| {
+                            if let Definition::TypeDefinition(TypeDefinition::Object(object)) = def
+                            {
+                                if object.name == connector.position.type_name {
+                                    let name = connector.position.field_name.as_ref()?;
+                                    return object
+                                        .fields
+                                        .iter()
+                                        .find(|field| field.name == *name)
+                                        .map(|field| field.arguments.clone());
+                                }
+                            }
+                            None
+                        })
+                        .unwrap_or_default();
+                    subgraph_executor_map.register_circuit_breaker(subgraph_name)?;
+                    let circuit_breaker = subgraph_executor_map
+                        .circuit_breakers_by_subgraph
+                        .remove(subgraph_name)
+                        .map(|(_, breaker)| breaker);
+                    subgraph_executor_map.connectors.insert(
+                        subgraph_name.clone(),
+                        ConnectorExecutor {
+                            name: subgraph_name.clone(),
+                            definitions: definitions.clone(),
+                            schema: schema.clone(),
+                            arguments,
+                            document: document.clone(),
+                            header_variables: HeaderVariables::new(connector, source),
+                            client: subgraph_executor_map.client.clone(),
+                            max_connections: subgraph_executor_map.max_connections_per_host,
+                            slots: subgraph_executor_map.semaphores_by_origin.clone(),
+                            telemetry: subgraph_executor_map.telemetry_context.clone(),
+                            circuit_breaker,
+                            endpoint: Uri::default(),
+                        }
+                        .to_boxed_arc(),
+                    );
+                    continue;
+                }
             }
             let endpoint_config = config
                 .override_subgraph_urls
@@ -324,6 +379,10 @@ impl SubgraphExecutorMap {
         subgraph_executor_map.all_endpoint_expression = global_url_override;
 
         Ok(subgraph_executor_map)
+    }
+
+    pub fn is_connector(&self, service: &str) -> bool {
+        self.connectors.contains_key(service)
     }
 
     pub fn entity_reuse_enabled(&self) -> bool {
@@ -376,6 +435,26 @@ impl SubgraphExecutorMap {
                     }
                 }
             }
+        }
+
+        if let Some(executor) = self.connectors.get(subgraph_name) {
+            execution_request.headers.clear();
+            for (name, value) in client_request.headers.iter() {
+                if let (Ok(name), Ok(value)) = (
+                    http::HeaderName::try_from(name.as_str()),
+                    http::HeaderValue::from_bytes(value.as_bytes()),
+                ) {
+                    execution_request.headers.append(name, value);
+                }
+            }
+            let timeout = resolve_timeout(&self.global_timeout, client_request, None)?;
+            summary::record(|s| s.record_subgraph(subgraph_name));
+            let started = Instant::now();
+            let result = executor
+                .execute(execution_request, Some(timeout), None)
+                .await;
+            summary::record(|s| s.record_subgraph_call_duration(subgraph_name, started.elapsed()));
+            return result;
         }
 
         // resolve once because both the normal http executor and any websocket pool lookup must
@@ -693,9 +772,9 @@ impl SubgraphExecutorMap {
         subgraph_name: &str,
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<Arc<str>, SubgraphExecutorError> {
-        if self.pending_connector_services.contains(subgraph_name) {
+        if self.is_connector(subgraph_name) {
             return Err(SubgraphExecutorError::ConnectorExecutionError(
-                "connector execution is not implemented".into(),
+                "Connector subscriptions are not supported".into(),
             ));
         }
         let expression = self
@@ -871,11 +950,7 @@ impl SubgraphExecutorMap {
             SubgraphExecutorError::EndpointParseFailure(endpoint_str.to_string(), e)
         })?;
 
-        let (host, port) = endpoint_host_port(&endpoint_uri);
-        let origin = format!(
-            "{}://{host}:{port}",
-            endpoint_uri.scheme_str().unwrap_or("http"),
-        );
+        let origin = http_origin(&endpoint_uri);
 
         let semaphore = (self.max_connections_per_host > 0).then(|| {
             self.semaphores_by_origin
