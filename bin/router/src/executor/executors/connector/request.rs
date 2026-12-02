@@ -3,11 +3,14 @@ use std::collections::HashSet;
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
 use http_body_util::Full;
-use percent_encoding::{percent_decode_str, utf8_percent_encode};
+use percent_encoding::utf8_percent_encode;
 use serde_json::{json, Value};
 
 use crate::query_planner::connectors::{
-    mapping::{scalar_string, Selection, StringTemplate, TemplateMode, Variables, URL_COMPONENT},
+    mapping::{
+        has_dot_segments, scalar_string, validate_http_origin, Selection, StringTemplate,
+        TemplateMode, Variables, URL_COMPONENT,
+    },
     ConnectHttp, HeaderValue as ConnectorHeader, SourceHttp,
 };
 
@@ -52,18 +55,14 @@ pub(super) fn build(
             }
         }
     }
-    let body = if let Some(value) = connect
-        .body
-        .as_ref()
-        .and_then(|sel| evaluate(sel, &json!({}), vars))
-    {
+    let body = if let Some(selection) = &connect.body {
         let content_type = headers
             .entry(header::CONTENT_TYPE)
             .or_insert(HeaderValue::from_static("application/json"));
-        if content_type == FORM {
-            form(&value)?.into_bytes()
-        } else {
-            serde_json::to_vec(&value).map_err(|_| ConnectorFailure::Request)?
+        match evaluate(selection, &json!({}), vars) {
+            Some(value) if content_type == FORM => form(&value)?.into_bytes(),
+            Some(value) => serde_json::to_vec(&value).map_err(|_| ConnectorFailure::Request)?,
+            None => Vec::new(),
         }
     } else {
         Vec::new()
@@ -97,41 +96,30 @@ fn uri(
     connect: &ConnectHttp,
     vars: &Variables,
 ) -> Result<Uri, ConnectorFailure> {
-    let origin = source.map_or(&connect.url, |s| &s.base_url);
-    if !origin.has_static_url_origin() {
-        return Err(ConnectorFailure::Request);
-    }
     let connect_url = render(&connect.url, vars, TemplateMode::Url)?;
     let connect_url = connect_url.split('#').next().unwrap_or_default();
     let base = if let Some(source) = source {
         let base = render(&source.base_url, vars, TemplateMode::Url)?;
-        base.split('#')
+        let uri = base
+            .split('#')
             .next()
             .unwrap_or_default()
             .parse::<Uri>()
-            .map_err(|_| ConnectorFailure::Request)?
+            .map_err(|_| ConnectorFailure::Request)?;
+        if !source.base_url.has_static_url_origin() {
+            validate_http_origin(&uri).map_err(|_| ConnectorFailure::Request)?;
+        }
+        uri
     } else {
         connect_url
             .parse::<Uri>()
             .map_err(|_| ConnectorFailure::Request)?
     };
-    if !matches!(base.scheme_str(), Some("http" | "https"))
-        || base.authority().is_none_or(|a| a.as_str().contains('@'))
-    {
-        return Err(ConnectorFailure::Request);
-    }
     let mut path = base.path().to_owned();
     let mut query = base.query().unwrap_or_default().to_owned();
     if let Some(source) = source {
         let (connect_path, connect_query) =
             connect_url.split_once('?').unwrap_or((connect_url, ""));
-        if connect_path
-            .split('/')
-            .next()
-            .is_some_and(|p| p.contains(':'))
-        {
-            return Err(ConnectorFailure::Request);
-        }
         path_segments(&mut path, source.path.as_ref(), vars)?;
         if !matches!(connect_path, "" | "/") {
             if path.ends_with('/') {
@@ -151,10 +139,10 @@ fn uri(
     }
     path_segments(&mut path, connect.path.as_ref(), vars)?;
     query_params(&mut query, connect.query_params.as_ref(), vars)?;
-    // encoding dot segments doesn't stop every server from treating them as navigation.
-    if path
-        .split('/')
-        .any(|p| matches!(&*percent_decode_str(p).collect::<Vec<_>>(), b"." | b".."))
+    if (connect.url.has_expressions()
+        || connect.path.is_some()
+        || source.is_some_and(|s| s.base_url.has_expressions() || s.path.is_some()))
+        && has_dot_segments(&path)
     {
         return Err(ConnectorFailure::Request);
     }
@@ -197,10 +185,13 @@ fn query_params(
 ) -> Result<(), ConnectorFailure> {
     if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars)) {
         for (key, value) in value.as_object().ok_or(ConnectorFailure::Request)? {
+            if value.is_null() {
+                continue;
+            }
             let values = value
                 .as_array()
                 .map_or(std::slice::from_ref(value), Vec::as_slice);
-            for value in values.iter().filter(|v| !v.is_null()) {
+            for value in values {
                 query_separator(query);
                 query.extend(utf8_percent_encode(key, URL_COMPONENT));
                 query.push('=');
@@ -269,7 +260,7 @@ mod tests {
             uri.path(),
             "/lookup/x%2Fy%3Fa%3Db%26c%3Dd%23e/x%2Fy%3Fa%3Db%26c%3Dd%23e"
         );
-        assert_eq!(uri.query(), Some("raw=x%2Fy%3Fa%3Db%26c%3Dd%23e&repeat=x%2Fy%3Fa%3Db%26c%3Dd%23e&repeat=x%2Fy%3Fa%3Db%26c%3Dd%23e"));
+        assert_eq!(uri.query(), Some("raw=x%2Fy%3Fa%3Db%26c%3Dd%23e&repeat=x%2Fy%3Fa%3Db%26c%3Dd%23e&repeat=&repeat=x%2Fy%3Fa%3Db%26c%3Dd%23e"));
         assert!(super::uri(None, &connect, &vars("..")).is_err());
     }
 
@@ -314,6 +305,102 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["one", "two"]
         );
+    }
+
+    #[test]
+    fn joins_slashes_and_discards_fragments() {
+        let parse = |url| StringTemplate::parse(url, ConnectVersion::V0_4).unwrap();
+        for base in [
+            "https://example.test/items?first=1#base",
+            "https://example.test/items/?first=1#base",
+        ] {
+            let source = SourceHttp {
+                base_url: parse(base),
+                path: None,
+                query_params: None,
+                headers: Vec::new(),
+            };
+            for path in ["entry?second=2#ignored", "/entry?second=2#ignored"] {
+                let connect = ConnectHttp {
+                    method: ConnectorHttpMethod::Get,
+                    url: parse(path),
+                    path: None,
+                    query_params: None,
+                    body: None,
+                    headers: Vec::new(),
+                };
+                let uri = uri(Some(&source), &connect, &Variables::new()).unwrap();
+                assert_eq!(
+                    uri.to_string(),
+                    "https://example.test/items/entry?first=1&second=2"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unset_source_origin_fails_at_request_time() {
+        use crate::query_planner::connectors::mapping::UrlKind;
+        let parse = |url| StringTemplate::parse(url, ConnectVersion::V0_4).unwrap();
+        let connect = ConnectHttp {
+            method: ConnectorHttpMethod::Get,
+            url: parse("/entry"),
+            path: None,
+            query_params: None,
+            body: None,
+            headers: Vec::new(),
+        };
+        let vars = Variables::from([("env".into(), json!({})), ("config".into(), json!({}))]);
+        for template in [
+            "{$env.BASE_URL}",
+            "https://{$env.host}:{$config.port}/items",
+        ] {
+            let base_url = parse(template);
+            base_url.validate_url(UrlKind::Source).unwrap();
+            let source = SourceHttp {
+                base_url,
+                path: None,
+                query_params: None,
+                headers: Vec::new(),
+            };
+            assert!(uri(Some(&source), &connect, &vars).is_err());
+        }
+    }
+
+    #[test]
+    fn request_methods_missing_body_mapping_and_invalid_header_values() {
+        use crate::query_planner::connectors::Header;
+        let version = ConnectVersion::V0_4;
+        let mut connect = ConnectHttp {
+            method: ConnectorHttpMethod::Put,
+            url: StringTemplate::parse("https://example.test", version).unwrap(),
+            path: None,
+            query_params: None,
+            body: Some(Selection::parse("$args.missing", version).unwrap()),
+            headers: vec![Header {
+                name: "x-label".into(),
+                value: ConnectorHeader::Value(
+                    StringTemplate::parse("{$args.label}", version).unwrap(),
+                ),
+            }],
+        };
+        for (method, wire) in [
+            (ConnectorHttpMethod::Put, Method::PUT),
+            (ConnectorHttpMethod::Patch, Method::PATCH),
+            (ConnectorHttpMethod::Delete, Method::DELETE),
+        ] {
+            connect.method = method;
+            let vars = Variables::from([("args".into(), json!({"label": "valid"}))]);
+            let request = build(None, &connect, &HeaderMap::new(), &vars).unwrap();
+            assert_eq!(request.method(), wire);
+            assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
+            assert_eq!(
+                request.headers().get(header::CONTENT_LENGTH),
+                (wire != Method::DELETE).then_some(&HeaderValue::from_static("0"))
+            );
+        }
+        let vars = Variables::from([("args".into(), json!({"label": "ok\r\nx-injected: yes"}))]);
+        assert!(build(None, &connect, &HeaderMap::new(), &vars).is_err());
     }
 
     #[test]

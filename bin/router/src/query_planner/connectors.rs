@@ -12,7 +12,7 @@ use super::{
 
 pub mod expand;
 pub mod mapping;
-use mapping::{Selection, StringTemplate};
+use mapping::{Selection, StringTemplate, UrlKind};
 
 const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
 
@@ -318,10 +318,14 @@ struct ConnectArguments {
 
 impl Source<String, String> {
     fn compile(self, version: ConnectVersion) -> Result<Source, String> {
+        let base_url = parse_template(version, "http.baseURL", &self.http.base_url)?;
+        base_url
+            .validate_url(UrlKind::Source)
+            .map_err(|reason| format!("http.baseURL: {reason}"))?;
         Ok(Source {
             name: self.name,
             http: SourceHttp {
-                base_url: parse_template(version, "http.baseURL", &self.http.base_url)?,
+                base_url,
                 path: parse_optional_selection(version, "http.path", self.http.path)?,
                 query_params: parse_optional_selection(
                     version,
@@ -337,14 +341,18 @@ impl Source<String, String> {
 }
 
 impl ConnectHttp<String, String> {
-    fn compile(self, version: ConnectVersion) -> Result<ConnectHttp, String> {
+    fn compile(self, version: ConnectVersion, has_source: bool) -> Result<ConnectHttp, String> {
+        let argument = format!("http.{}", self.method.as_str());
+        let url = parse_template(version, &argument, &self.url)?;
+        url.validate_url(if has_source {
+            UrlKind::SourcedConnect
+        } else {
+            UrlKind::SourcelessConnect
+        })
+        .map_err(|reason| format!("{argument}: {reason}"))?;
         Ok(ConnectHttp {
             method: self.method,
-            url: parse_template(
-                version,
-                &format!("http.{}", self.method.as_str()),
-                &self.url,
-            )?,
+            url,
             path: parse_optional_selection(version, "http.path", self.path)?,
             query_params: parse_optional_selection(version, "http.queryParams", self.query_params)?,
             body: parse_optional_selection(version, "http.body", self.body)?,
@@ -641,6 +649,7 @@ impl ConnectorDefinitions {
                         {
                             return Err(fail("batch.maxSize must be positive".into()));
                         }
+                        let has_source = args.source.is_some();
                         entry.connectors.push(Connector {
                             position: ConnectorPosition {
                                 type_name: type_name.to_owned(),
@@ -653,7 +662,7 @@ impl ConnectorDefinitions {
                             entity: args.entity.unwrap_or_default(),
                             http: args
                                 .http
-                                .map(|http| http.compile(link.version))
+                                .map(|http| http.compile(link.version, has_source))
                                 .transpose()
                                 .map_err(fail)?,
                             batch: args.batch,
