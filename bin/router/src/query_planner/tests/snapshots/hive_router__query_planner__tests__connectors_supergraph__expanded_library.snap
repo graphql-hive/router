@@ -22,13 +22,13 @@ directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on
 
 directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
 
-type Collection @join__type(graph: CONNECTOR_2) {
-  id: ID! @join__field(graph: CONNECTOR_2)
-  label: String! @join__field(graph: CONNECTOR_2)
+type Collection @join__type(graph: CONNECTOR_3) {
+  id: ID! @join__field(graph: CONNECTOR_3)
+  label: String! @join__field(graph: CONNECTOR_3)
 }
 
-interface DirectoryEntry @join__type(graph: CONNECTOR_3) {
-  id: ID! @join__field(graph: CONNECTOR_3)
+interface DirectoryEntry @join__type(graph: CONNECTOR_4) {
+  id: ID! @join__field(graph: CONNECTOR_4)
 }
 
 input join__ContextArgument {
@@ -47,9 +47,10 @@ scalar join__FieldValue
 enum join__Graph {
   CATALOG @join__graph(name: "catalog", url: "http://catalog.example.com/graphql")
   CONNECTOR_0 @join__graph(name: "directory_Publication_0", url: "none")
-  CONNECTOR_1 @join__graph(name: "directory_Query_circulationVersion_0", url: "none")
-  CONNECTOR_2 @join__graph(name: "search_Query_find_0", url: "none")
-  CONNECTOR_3 @join__graph(name: "search_Query_directoryEntries_0", url: "none")
+  CONNECTOR_1 @join__graph(name: "directory_Query_publicationSample_0", url: "none")
+  CONNECTOR_2 @join__graph(name: "directory_Query_circulationVersion_0", url: "none")
+  CONNECTOR_3 @join__graph(name: "search_Query_find_0", url: "none")
+  CONNECTOR_4 @join__graph(name: "search_Query_directoryEntries_0", url: "none")
 }
 
 type Journal implements Publication @join__implements(graph: CATALOG, interface: "Publication") @join__type(graph: CATALOG, key: "id") {
@@ -58,9 +59,9 @@ type Journal implements Publication @join__implements(graph: CATALOG, interface:
   inStock: Boolean @join__field
 }
 
-type Librarian @join__type(graph: CONNECTOR_2) {
-  id: ID! @join__field(graph: CONNECTOR_2)
-  displayName: String! @join__field(graph: CONNECTOR_2)
+type Librarian @join__type(graph: CONNECTOR_3) {
+  id: ID! @join__field(graph: CONNECTOR_3)
+  displayName: String! @join__field(graph: CONNECTOR_3)
 }
 
 scalar link__Import
@@ -76,26 +77,27 @@ type Map implements Publication @join__implements(graph: CATALOG, interface: "Pu
   inStock: Boolean @join__field
 }
 
-interface Publication @join__type(graph: CATALOG, key: "id") @join__type(graph: CONNECTOR_0, isInterfaceObject: true, key: "id") {
-  id: ID! @join__field(graph: CATALOG) @join__field(graph: CONNECTOR_0)
+interface Publication @join__type(graph: CATALOG, key: "id") @join__type(graph: CONNECTOR_0, isInterfaceObject: true, key: "id") @join__type(graph: CONNECTOR_1, isInterfaceObject: true, resolvable: false, key: "id") {
+  id: ID! @join__field(graph: CATALOG) @join__field(graph: CONNECTOR_0) @join__field(graph: CONNECTOR_1)
   inStock: Boolean @join__field(graph: CONNECTOR_0)
 }
 
-type PublicEntry implements DirectoryEntry @join__type(graph: CONNECTOR_3) @join__implements(graph: CONNECTOR_3, interface: "DirectoryEntry") {
-  id: ID! @join__field(graph: CONNECTOR_3)
-  title: String! @join__field(graph: CONNECTOR_3)
+type PublicEntry implements DirectoryEntry @join__type(graph: CONNECTOR_4) @join__implements(graph: CONNECTOR_4, interface: "DirectoryEntry") {
+  id: ID! @join__field(graph: CONNECTOR_4)
+  title: String! @join__field(graph: CONNECTOR_4)
 }
 
-type Query @join__type(graph: CATALOG) @join__type(graph: CONNECTOR_1) @join__type(graph: CONNECTOR_2) @join__type(graph: CONNECTOR_3) {
+type Query @join__type(graph: CATALOG) @join__type(graph: CONNECTOR_1) @join__type(graph: CONNECTOR_2) @join__type(graph: CONNECTOR_3) @join__type(graph: CONNECTOR_4) {
   shelf: [Publication!]! @join__field(graph: CATALOG)
-  circulationVersion: String @join__field(graph: CONNECTOR_1)
-  find(q: String!): [SearchResult!]! @join__field(graph: CONNECTOR_2)
-  directoryEntries: [DirectoryEntry!]! @join__field(graph: CONNECTOR_3)
+  publicationSample: Publication @join__field(graph: CONNECTOR_1)
+  circulationVersion: String @join__field(graph: CONNECTOR_2)
+  find(q: String!): [SearchResult!]! @join__field(graph: CONNECTOR_3)
+  directoryEntries: [DirectoryEntry!]! @join__field(graph: CONNECTOR_4)
 }
 
-union SearchResult @join__type(graph: CONNECTOR_2) @join__unionMember(graph: CONNECTOR_2, member: "Collection") @join__unionMember(graph: CONNECTOR_2, member: "Librarian") = Collection | Librarian
+union SearchResult @join__type(graph: CONNECTOR_3) @join__unionMember(graph: CONNECTOR_3, member: "Collection") @join__unionMember(graph: CONNECTOR_3, member: "Librarian") = Collection | Librarian
 
-type StaffEntry implements DirectoryEntry @join__type(graph: CONNECTOR_3) @join__implements(graph: CONNECTOR_3, interface: "DirectoryEntry") {
-  id: ID! @join__field(graph: CONNECTOR_3)
-  department: String! @join__field(graph: CONNECTOR_3)
+type StaffEntry implements DirectoryEntry @join__type(graph: CONNECTOR_4) @join__implements(graph: CONNECTOR_4, interface: "DirectoryEntry") {
+  id: ID! @join__field(graph: CONNECTOR_4)
+  department: String! @join__field(graph: CONNECTOR_4)
 }

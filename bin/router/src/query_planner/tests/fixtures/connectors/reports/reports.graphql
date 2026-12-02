@@ -1,5 +1,5 @@
 extend schema
-  @link(url: "https://specs.apollo.dev/federation/v2.12")
+  @link(url: "https://specs.apollo.dev/federation/v2.12", import: ["@cacheTag"])
   @link(url: "https://specs.apollo.dev/connect/v0.3", import: ["@connect", "@source"])
   @source(
     name: "reports"
@@ -14,7 +14,7 @@ extend schema
   )
 
 type Query {
-  reportTitle: String
+  reportTitle: String @cacheTag(format: "daily-report")
     @connect(source: "reports", http: {GET: "/title"}, selection: "$.title")
   reportText(id: ID!): String
     @connect(

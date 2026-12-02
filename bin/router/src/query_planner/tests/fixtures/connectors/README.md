@@ -3,7 +3,7 @@
 Regenerate from the repository root with Rover. Each config pins the composition version and uses the subgraph SDL next to it. Tests consume the checked-in supergraphs and do not need Rover.
 
 ```sh
-for scenario in catalog inventory library namespaces reports; do
+for scenario in catalog inventory library namespaces nodes reports; do
   dir=bin/router/src/query_planner/tests/fixtures/connectors/$scenario
   rover supergraph compose --config "$dir/supergraph.yaml" --elv2-license accept > "$dir/supergraph.graphql"
 done
@@ -13,6 +13,7 @@ done
 - `inventory`: a GraphQL subgraph and a connector subgraph with a progressive override, nested requirements, type extensions, input objects and enums, and path-local field coverage. The connector graph has a GraphQL routing URL for the fail-closed executor test.
 - `library`: a GraphQL subgraph owns an entity interface, another subgraph extends it using `@interfaceObject`, and a third maps REST responses to a union and an interface. Also includes a mapping-only connector. Uses connect v0.4.
 - `namespaces`: an unimported `@connect` under its default name and under an `as` alias. The default-name graph imports `@source` using an object with no `as`.
-- `reports`: source-only, connector-only, and combined error mappings. Includes overlapping source and connector headers with both `from` and `value`, `$config`, `$context`, `$request` and `$env`, and endpoints for text and `+json` responses.
+- `nodes`: an `entity: true` interface lookup reachable from a GraphQL subgraph, and an interface list connector whose mapping only produces common fields.
+- `reports`: source-only, connector-only, and combined error mappings. Includes overlapping source and connector headers with both `from` and `value`, `$config`, `$context`, `$request` and `$env`, endpoints for text and `+json` responses, and a non-connector cache tag.
 
 Scenarios are authored from Apollo's public documentation for [entities](https://www.apollographql.com/docs/graphos/connectors/entities), [batching](https://www.apollographql.com/docs/graphos/connectors/requests/batching), [URLs](https://www.apollographql.com/docs/graphos/connectors/requests/url), [bodies](https://www.apollographql.com/docs/graphos/connectors/requests/body), [headers](https://www.apollographql.com/docs/graphos/connectors/requests/headers), [responses](https://www.apollographql.com/docs/graphos/connectors/responses), [errors](https://www.apollographql.com/docs/graphos/connectors/responses/error-handling), [variables](https://www.apollographql.com/docs/graphos/connectors/mapping/variables), and [abstract types](https://www.apollographql.com/docs/graphos/connectors/mapping/abstract-types).

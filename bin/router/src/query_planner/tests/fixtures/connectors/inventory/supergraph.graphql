@@ -67,7 +67,7 @@ type Query
   @join__type(graph: INVENTORY)
   @join__type(graph: REST)
 {
-  stockById(id: ID!): Stock @join__field(graph: INVENTORY, provides: "color")
+  stockById(id: ID!, filter: StockFilter): Stock @join__field(graph: INVENTORY, provides: "color")
   stock(filter: StockFilter): [Stock!]! @join__field(graph: REST) @join__directive(graphs: [REST], name: "connect", args: {http: {GET: "https://stock.example.com", queryParams: "color: $args.filter.color"}, selection: "id color"})
   compareStock: StockComparison @join__field(graph: REST) @join__directive(graphs: [REST], name: "connect", args: {http: {GET: "https://stock.example.com/comparison"}, selection: "early { id color } late { id }"})
 }
@@ -94,9 +94,10 @@ type StockComparison
 }
 
 input StockFilter
+  @join__type(graph: INVENTORY)
   @join__type(graph: REST)
 {
-  color: Color = GREEN
+  color: Color! = GREEN @join__field(graph: INVENTORY, type: "Color!") @join__field(graph: REST, type: "Color")
   warehouse: WarehouseFilter
 }
 
@@ -108,6 +109,7 @@ type Warehouse
 }
 
 input WarehouseFilter
+  @join__type(graph: INVENTORY)
   @join__type(graph: REST)
 {
   name: String
