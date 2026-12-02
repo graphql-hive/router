@@ -1,0 +1,24 @@
+---
+source: bin/router/src/query_planner/tests/connectors_supergraph.rs
+expression: plan
+---
+QueryPlan {
+  Parallel {
+    Fetch(service: "reports_Query_reportServiceHealth_0") {
+      {
+        reportServiceHealth
+      }
+    },
+    Fetch(service: "reports_Query_reportText_0") {
+      {
+        first: reportText(id: "1")
+        second: reportText(id: "2")
+      }
+    },
+    Fetch(service: "reports_Query_reportTitle_0") {
+      {
+        reportTitle
+      }
+    },
+  },
+},

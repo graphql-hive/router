@@ -1887,9 +1887,6 @@ mod tests {
             connection_fingerprint: None,
             query_hash: None,
             is_query: false,
-            connector_transport: None,
-            connector_lookup_key: None,
-            client_request_headers: None,
         };
 
         let body = build_request_body(&execution_request).expect("request body should serialize");
@@ -1924,9 +1921,6 @@ mod tests {
             connection_fingerprint: None,
             query_hash: None,
             is_query: false,
-            connector_transport: None,
-            connector_lookup_key: None,
-            client_request_headers: None,
         };
         let hash = query_hash(&execution_request);
 
@@ -2034,9 +2028,6 @@ mod tests {
                     connection_fingerprint: None,
                     query_hash: None,
                     is_query: false,
-                    connector_transport: None,
-                    connector_lookup_key: None,
-                    client_request_headers: None,
                 };
                 build_request_body(&execution_request).expect("request body should serialize")
             })

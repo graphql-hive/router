@@ -1,0 +1,34 @@
+---
+source: bin/router/src/query_planner/tests/connectors_supergraph.rs
+expression: plan
+---
+QueryPlan {
+  Sequence {
+    Fetch(service: "catalog") {
+      {
+        shelf {
+          __typename
+          id
+          ... on Map {
+            scale
+          }
+        }
+      }
+    },
+    Flatten(path: "shelf.@") {
+      Fetch(service: "directory_Publication_0") {
+        {
+          ... on Publication {
+            __typename
+            id
+          }
+        } =>
+        {
+          ... on Publication {
+            inStock
+          }
+        }
+      },
+    },
+  },
+},

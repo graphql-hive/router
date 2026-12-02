@@ -394,14 +394,7 @@ impl FetchStepData {
     /// fetch for the same deferred part, so neither waits for the other's fields, and their
     /// `@fromContext` values don't clash.
     pub(crate) fn can_share_a_request(&self, other: &Self) -> bool {
-        self.defer == other.defer
-            && self
-                .flags
-                .contains(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT)
-                == other
-                    .flags
-                    .contains(FetchStepFlags::CONNECTOR_LIST_ENTITY_SPLIT)
-            && self.can_merge_context(other)
+        self.defer == other.defer && self.can_merge_context(other)
     }
 
     pub(crate) fn can_merge_context(&self, other: &Self) -> bool {
