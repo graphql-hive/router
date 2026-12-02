@@ -131,13 +131,8 @@ impl Planner {
         let mut connectors = ConnectorDefinitions::from_supergraph(parsed_supergraph)?;
         let state = if let Some(connectors) = connectors.as_mut() {
             let (expanded, synthetic) = expand(parsed_supergraph, connectors)?;
-            let mut state = SupergraphState::new(&expanded);
-            state.subgraph_origins = synthetic
-                .iter()
-                .map(|(name, service)| (name.clone(), service.origin_name.clone()))
-                .collect();
             connectors.synthetic = synthetic;
-            state
+            SupergraphState::new(&expanded)
         } else {
             SupergraphState::new(parsed_supergraph)
         };
