@@ -2863,7 +2863,7 @@ mod tests {
             "{ ... on Product { __typename id } }",
             "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Product { name } } }",
         );
-        assert!(EntityFetch::from_node(0, &node).unwrap().is_some());
+        assert!(super::EntityFetch::from_node(0, &node).unwrap().is_some());
         let PlanNode::Flatten(flatten) = &mut node else {
             unreachable!()
         };
@@ -2879,7 +2879,7 @@ mod tests {
             },
             connector_transport: None,
         }));
-        assert!(EntityFetch::from_node(0, &node).unwrap().is_none());
+        assert!(super::EntityFetch::from_node(0, &node).unwrap().is_none());
     }
 
     fn flatten_entity_fetch_node(

@@ -1318,7 +1318,8 @@ mod stored_size_tests {
             // `run_if` is an `Option<Vec<_>>`, `entity_reuse` an `Option<Arc<_>>`. Executable nodes
             // keep no dependency ids, the plan's schedule has them by position. `defer` is an
             // `Option<DeferId>`
-            // +16 B for the operation's cached APQ hash and +8 B for boxed connector metadata
+            // +16 B for the operation's cached APQ hash
+            // +8 B for boxed connector metadata
             ("FetchNode", size_of::<FetchNode>(), 304),
             ("BatchFetchNode", size_of::<BatchFetchNode>(), 192),
             (
