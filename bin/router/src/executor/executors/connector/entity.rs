@@ -5,7 +5,10 @@ use graphql_tools::static_graphql::query as gql;
 use http::HeaderMap;
 use serde_json::{Map, Value};
 
-use super::{connector_error, operation::Operation, ConnectorExecutor, GraphQLErrorPath};
+use super::{
+    connector_error, operation::Operation, response, ConnectorExecutor, ConnectorFailure,
+    GraphQLErrorPath,
+};
 use crate::{
     executor::{executors::error::SubgraphExecutorError, response::graphql_error::GraphQLError},
     query_planner::connectors::mapping::Variables,
@@ -64,14 +67,7 @@ impl ConnectorExecutor {
                     let index = *dedupe
                         .entry((representation.clone(), alias, args))
                         .or_insert_with_key(|(representation, _, args)| {
-                            let mut vars = base_vars.clone();
-                            if connector.entity {
-                                vars.insert("args".into(), representation.clone());
-                            } else {
-                                vars.insert("this".into(), representation.clone());
-                                vars.insert("args".into(), args.clone());
-                            }
-                            calls.push(self.invoke(incoming, vars, timeout));
+                            calls.push((representation.clone(), args.clone()));
                             calls.len() - 1
                         });
                     slot.calls.push((alias, fields, index));
@@ -96,7 +92,69 @@ impl ConnectorExecutor {
             }
             aliases.push((alias, group, slots));
         }
-        let results = join_all(calls).await;
+        let results = if self.batch_key.is_empty() {
+            join_all(calls.into_iter().map(|(representation, args)| {
+                let mut vars = base_vars.clone();
+                if connector.entity {
+                    vars.insert("args".into(), representation);
+                } else {
+                    vars.insert("this".into(), representation);
+                    vars.insert("args".into(), args);
+                }
+                self.invoke(incoming, vars, timeout)
+            }))
+            .await
+        } else {
+            let representations: Vec<_> = calls
+                .into_iter()
+                .map(|(representation, _)| representation)
+                .collect();
+            let max_size = connector
+                .batch
+                .as_ref()
+                .and_then(|batch| batch.max_size)
+                .map_or(usize::MAX, |size| size as usize);
+            join_all(representations.chunks(max_size).map(|chunk| async move {
+                let mut vars = base_vars.clone();
+                vars.insert("batch".into(), Value::Array(chunk.to_vec()));
+                let items = match self.invoke(incoming, vars, timeout).await {
+                    Ok(Value::Array(items)) => items,
+                    Ok(_) => {
+                        self.log_failure(
+                            ConnectorFailure::Response,
+                            &"batch selection did not return an array",
+                        );
+                        let error =
+                            Box::new(response::failure(self, ConnectorFailure::Response, None));
+                        return vec![Err(error); chunk.len()];
+                    }
+                    Err(error) => return vec![Err(error); chunk.len()],
+                };
+                let by_key: HashMap<_, _> = items
+                    .iter()
+                    .filter_map(|item| Some((batch_key(item, &self.batch_key)?, item)))
+                    .collect();
+                chunk
+                    .iter()
+                    .map(|representation| {
+                        batch_key(representation, &self.batch_key)
+                            .and_then(|key| by_key.get(&key).copied())
+                            .cloned()
+                            .ok_or_else(|| {
+                                Box::new(response::failure(
+                                    self,
+                                    ConnectorFailure::BatchMissing,
+                                    None,
+                                ))
+                            })
+                    })
+                    .collect()
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+        };
         let mut data = Map::new();
         let mut errors = Vec::new();
         for (alias, group, slots) in aliases {
@@ -150,4 +208,11 @@ impl ConnectorExecutor {
         }
         Ok((data, errors))
     }
+}
+
+fn batch_key<'a>(value: &'a Value, paths: &[Vec<String>]) -> Option<Vec<&'a Value>> {
+    paths
+        .iter()
+        .map(|path| path.iter().try_fold(value, |value, field| value.get(field)))
+        .collect()
 }
