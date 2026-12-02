@@ -312,55 +312,55 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
         (
             r#"as: "rest", import:"#,
             r#"as: "not-a-namespace", import:"#,
-            "schema @link(connect)",
+            "schema @link(connect) (catalog)",
             "must be a namespace name",
         ),
         (
             r#"{name: "@connect", as: "@http"}"#,
             r#"{name: "@connect", as: "http"}"#,
-            "schema @link(connect)",
+            "schema @link(connect) (catalog)",
             "directive import must start with @",
         ),
         (
             r#"import: ["@connect"]"#,
             r#"import: ["@connect", "@connect"]"#,
-            "schema @link(connect)",
+            "schema @link(connect) (storefront)",
             "duplicate import of @connect",
         ),
         (
             r#"import: ["@connect"]"#,
             r#"import: ["@connect", {name: "@source", as: "@connect"}]"#,
-            "schema @link(connect)",
+            "schema @link(connect) (storefront)",
             "source and connect must have distinct directive names",
         ),
         (
             "type Observation\n",
             "type Observation @join__directive(graphs: [CATALOG], name: \"rest__source\")\n",
-            "Observation @rest__source",
+            "Observation @rest__source (catalog)",
             "source must be declared on the schema",
         ),
         (
             "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
             "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION) @join__directive(graphs: [CATALOG], name: \"http\")",
-            "schema @http",
+            "schema @http (catalog)",
             "connect must be declared on a type or field",
         ),
         (
             "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
             "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION) @join__directive(graphs: [CATALOG], name: \"rest__source\", args: {name: \"catalog\", http: {baseURL: \"https://duplicate.example.com\"}})",
-            "schema @rest__source",
+            "schema @rest__source (catalog)",
             "duplicate source catalog",
         ),
         (
             r#"http: {GET: "/observation/{$this.reference}"}, "#,
             "",
-            "Observation @http",
+            "Observation @http (catalog)",
             "http is required before connect v0.4",
         ),
         (
             r#"path: "$args.path""#,
             r#"path: ["v1"]"#,
-            "Query.plants",
+            "Query.plants @http (catalog)",
             "string",
         ),
         (
@@ -403,7 +403,7 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
         (
             r#"graphs: [STATUS, STOREFRONT], name: "connect""#,
             r#"graphs: [STATUS, MISSING], name: "connect""#,
-            "Query.catalogStatus",
+            "Query.catalogStatus @connect (MISSING)",
             "unknown graph",
         ),
         (
@@ -413,9 +413,15 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
             "unknown source",
         ),
         (
+            r#"graphs: [STATUS], name: "link""#,
+            r#"graphs: [MISSING], name: "link""#,
+            "schema @link(connect) (MISSING)",
+            "unknown graph",
+        ),
+        (
             "connect/v0.2",
             "connect/v0.5",
-            "schema",
+            "schema @link(connect) (status)",
             "unsupported connect version",
         ),
     ] {
