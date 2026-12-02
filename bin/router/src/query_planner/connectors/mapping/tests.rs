@@ -148,6 +148,85 @@ fn selection_values() {
 }
 
 #[test]
+fn public_method_examples() {
+    let input = json!({"markup": "<a>", "count": 2, "items": [{"name": "one", "ok": false}, {"name": "two", "ok": true}]});
+    let vars = Variables::from([("args".into(), json!({"unit": "m"}))]);
+    for (text, expected) in [
+        (
+            "$.items->map({value: @.name count: $.count unit: $args.unit})",
+            json!([{"value": "one", "count": 2, "unit": "m"}, {"value": "two", "count": 2, "unit": "m"}]),
+        ),
+        ("$.count->map(@)", json!([2])),
+        ("$.items->filter(@.ok).name", json!(["two"])),
+        ("$.items->find(@.ok).name", json!("two")),
+        (
+            "$.count->as($saved)->echo('replaced')->echo($saved)",
+            json!(2),
+        ),
+        ("$.count->match([1, 'one'], [@, 'other'])", json!("other")),
+        ("'Éclair'->first", json!("É")),
+        ("'bread'->last", json!("d")),
+        ("[1, 2, 3]->slice(1, 2)", json!([2])),
+        ("[1, 2, 3]->get(-1)", json!(3)),
+        ("{ a: 2 b: 3 }->entries.key", json!(["a", "b"])),
+        ("'é'->size", json!(2)),
+        ("[1, null, 'm']->joinNotNull('-')", json!("1-m")),
+        ("true->and(true, false, @.notRead)", json!(false)),
+        ("false->or(false, true, @.notRead)", json!(true)),
+        ("true->not", json!(false)),
+        ("{ x: 2 }->eq({x: 2})", json!(true)),
+        ("2->ne('2')", json!(true)),
+        ("2->in([1, 2.0])", json!(true)),
+        ("[1, 2, 3]->contains(2)", json!(true)),
+        (
+            "2->gte(2)->and($(3)->gt(2), $(3)->lte(3), $(2)->lt(3))",
+            json!(true),
+        ),
+        (
+            "2->mul(2, 3)->add(3, 5)->sub(1, 2)->mod(5)->div(2)",
+            json!(1.0),
+        ),
+        ("'f'->parseInt(16)->toString", json!("15")),
+        ("'  a,é,b  '->trim->split(',', 2)", json!(["a", "é"])),
+        ("'  a  '->trimStart", json!("a  ")),
+        ("'  a  '->trimEnd", json!("  a")),
+        (
+            r#"'{"sea_level":[{"AIR_TEMP":2}]}'->jsonParse->keysToCamelCaseDeep"#,
+            json!({"seaLevel": [{"airTemp": 2}]}),
+        ),
+        (
+            "{ WATER_TEMP: 2 }->keysToCamelCase->jsonStringify",
+            json!(r#"{"waterTemp":2}"#),
+        ),
+    ] {
+        let (actual, problems) = Selection::parse(text, V0_4).unwrap().apply(&input, &vars);
+        assert!(problems.is_empty(), "{text}: {problems:?}");
+        assert_eq!(actual, Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn method_problems_do_not_replace_successful_results() {
+    let input = json!({"label": "plant"});
+    let (value, problems) = Selection::parse(
+        "out: $(null->withError({message: 'not available' extensions: {code: 'MISSING'}}) ?? label->withWarning({fallback: @}))",
+        V0_4,
+    ).unwrap().apply(&input, &Variables::default());
+    assert_eq!(value, Some(json!({"out": "plant"})));
+    assert_eq!(problems[0].kind, ProblemKind::Error);
+    assert_eq!(problems[0].extensions, Some(json!({"code": "MISSING"})));
+    assert_eq!(problems[1].kind, ProblemKind::Warning);
+    assert_eq!(problems[1].message, r#"{"fallback":"plant"}"#);
+    for text in ["'a'->match(['b', 1], [2])", "'a'->first()", "1->mod(0)"] {
+        let (value, problems) = Selection::parse(text, V0_4)
+            .unwrap()
+            .apply(&input, &Variables::default());
+        assert_eq!(value, None, "{text}");
+        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+    }
+}
+
+#[test]
 fn projected_problem_paths() {
     let (_, problems) = Selection::parse("titles: $.books.title", V0_4)
         .unwrap()
