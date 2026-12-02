@@ -58,6 +58,7 @@ pub(super) struct ConnectorExecutor {
     coordinate: String,
     schema: Arc<SchemaMetadata>,
     arguments: Vec<schema::InputValue>,
+    batch_key: Vec<Vec<String>>,
     input_objects: Arc<InputObjects>,
     headers: Vec<Header>,
     header_variables: HeaderVariables,
@@ -77,6 +78,7 @@ enum ConnectorFailure {
     Timeout,
     CircuitOpen,
     Status,
+    BatchMissing,
 }
 
 static DEFAULT_ACCEPT_ENCODING: LazyLock<Option<HttpHeaderValue>> =
@@ -272,6 +274,7 @@ impl ConnectorExecutor {
             coordinate: synthetic.coordinate.clone(),
             schema,
             arguments,
+            batch_key: synthetic.batch_key.clone(),
             input_objects,
             headers,
             header_variables,

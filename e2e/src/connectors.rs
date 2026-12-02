@@ -357,6 +357,127 @@ async fn connectors_entity_keys_and_field_calls_by_list_item() {
 }
 
 #[ntex::test]
+async fn connectors_batch_chunks_unique_keys_and_reports_omissions() {
+    let mut server = mockito::Server::new_async().await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        file.path(),
+        std::fs::read_to_string(CATALOG_FIXTURE)
+            .unwrap()
+            .replace("https://catalog.example.com", &server.url()),
+    )
+    .unwrap();
+    let router = start_router(file.path(), "").await;
+    let plants = server
+        .mock("GET", "/store/plants?region=eu&order=name&limit=10")
+        .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
+        .create_async()
+        .await;
+    let ids = (1..=26).chain([1, 2, 26]).collect::<Vec<_>>();
+    let visits = server
+        .mock("GET", "/store/plants/rose/observations?region=eu")
+        .with_body(
+            json!(ids
+                .iter()
+                .map(|id| json!({"id": id.to_string()}))
+                .collect::<Vec<_>>())
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let first_query = (1..=25).map(|id| format!("&id={id}")).collect::<String>();
+    let first = server
+        .mock(
+            "GET",
+            format!("/store/observations?region=eu{first_query}").as_str(),
+        )
+        .with_body(
+            json!((1..=25)
+                .rev()
+                .filter(|&id| id != 2)
+                .map(|id| json!({"id": id.to_string(), "notes": format!("note {id}")}))
+                .collect::<Vec<_>>())
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let second = server
+        .mock("GET", "/store/observations?region=eu&id=26")
+        .with_body(r#"[{"id":"unrequested","notes":"ignore"},{"id":"26","notes":"note 26"}]"#)
+        .create_async()
+        .await;
+    let body = router
+        .send_graphql_request(
+            "{ plants { visits: observations { id note: notes } } }",
+            None,
+            None,
+        )
+        .await
+        .json_body()
+        .await;
+    let body: Value = serde_json::from_str(&body.to_string()).unwrap();
+    assert_eq!(
+        body["data"]["plants"][0]["visits"],
+        json!(ids
+            .iter()
+            .map(|id| json!({
+                "id": id.to_string(), "note": (*id != 2).then(|| format!("note {id}")),
+            }))
+            .collect::<Vec<_>>()),
+        "{body}"
+    );
+    let errors = body["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{body}");
+    for index in [1, 27] {
+        let error = errors
+            .iter()
+            .find(|error| error["path"] == json!(["plants", 0, "visits", index]))
+            .unwrap();
+        assert_eq!(
+            error["message"],
+            "Batch response did not include the requested entity"
+        );
+        assert_eq!(error["extensions"]["code"], "CONNECTOR_FETCH");
+        assert_eq!(
+            error["extensions"]["connector"]["coordinate"],
+            "catalog:Observation[0]"
+        );
+    }
+    for mock in [plants, visits, first, second] {
+        mock.assert_async().await;
+    }
+}
+
+#[ntex::test]
+async fn connectors_batch_matches_nested_composite_keys_without_max_size() {
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../bin/router/src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql"
+    );
+    let mut server = mockito::Server::new_async().await;
+    let file = supergraph_temp_file_with_subgraphs(FIXTURE, &server.url());
+    let router = start_router(&file, "").await;
+    let parcels = server.mock("GET", "/parcels")
+        .with_body(r#"[{"code":"1","depot":{"region":"east"}},{"code":"1","depot":{"region":"west"}},{"code":"1","depot":{"region":"east"}}]"#)
+        .create_async().await;
+    let tracking = server.mock("POST", "/tracking")
+        .match_body(mockito::Matcher::Json(json!({"keys":[{"code":"1","depot":{"region":"east"}},{"code":"1","depot":{"region":"west"}}]})))
+        .with_body(r#"[{"code":"1","depot":{"region":"west"},"location":"truck"},{"code":"1","depot":{"region":"east"},"location":"warehouse"}]"#)
+        .create_async().await;
+    let body = router
+        .send_graphql_request("{ parcels { location } }", None, None)
+        .await
+        .json_body()
+        .await;
+    assert_eq!(
+        body,
+        sonic_rs::json!({"data":{"parcels":[{"location":"warehouse"},{"location":"truck"},{"location":"warehouse"}]}})
+    );
+    parcels.assert_async().await;
+    tracking.assert_async().await;
+}
+
+#[ntex::test]
 async fn connectors_supergraph_loads_with_none_routing_urls() {
     let path = CATALOG_FIXTURE;
     let router = TestRouter::builder()
