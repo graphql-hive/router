@@ -164,7 +164,7 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/entities, `.../entit
 | `entity: true` root connectors as entity resolvers (`$args` filled from representations) | `make_requests.rs:203-285`; `tests/mod.rs:261`, quickstart tests | tested | `e2e/src/connectors.rs` | Covers concrete and abstract entity return types. |
 | Field-level connector on a type (`Product.reviews @connect(GET /products/{$this.id}/reviews)`) | `EntityField` (`make_requests.rs:286-300`); docs variables `$this` | tested | `e2e/src/connectors.rs` | Covers list output and per-alias arguments, defaults and errors. |
 | Implicit keys from `$this` / `$batch` / `entity: true` (no `@key` needed) | `validation/test_data/keys_and_entities/valid/basic_implicit_key*.graphql`; docs troubleshooting "valid @key directives" | planner tested | `connectors_supergraph.rs` | Keys use static variable paths, or `__typename` for v0.4 implicit entity connectors without key inputs. |
-| Composite and multiple keys | `tests/connect_on_type.rs:899`, `validation/.../composite_key_*` | planner tested | `connectors_supergraph.rs` | Nested key fields and repeatable connector applications are represented separately. |
+| Composite and multiple keys | `tests/connect_on_type.rs:899`, `validation/.../composite_key_*` | tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | Nested composite keys are matched end to end. Repeatable connector applications are covered by planner tests. |
 | `$this` requirements on non-key fields (like `@requires`), `@requires` combined with connectors | `testdata/steelthread.graphql:89`; `tests/mod.rs:298-341` | `$this` tested; GraphQL `@requires` planner tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | Connector-only requirements are folded into the synthetic key. See the keyless-root case in section 7. |
 | Nested connector fields in the same subgraph | handled by expansion | tested | `e2e/src/connectors.rs` | The catalog list root and nested observation fields chain through ordinary entity hops. |
 | Planner-level fetch labels `subgraph.source http: GET /path`, `[BATCH]` prefix | `apollo-router/src/plugins/connectors/tests/query_plan.rs:88,116` | not exposed | | Plans show synthetic service names, not transport labels. |
@@ -185,7 +185,7 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/requests/batching
 | `$batch` in `queryParams`, a JSON body, or a URL with `->joinNotNull` | `tests/connect_on_type.rs:15,93` | tested for query params and body | `e2e/src/connectors.rs` | URL templates use the same batch variable. |
 | `maxSize` chunking | `tests/connect_on_type.rs:439,517` | tested | `e2e/src/connectors.rs` | Chunks run concurrently. |
 | Dedupe repeated representations | `tests/connect_on_type.rs:670,754,1061` | tested | `e2e/src/connectors.rs` | Deduplication precedes chunking. |
-| Match results by key, not position | `runtime/responses.rs:778-830`; `tests/connect_on_type.rs:171,974` | tested | `e2e/src/connectors.rs` | Extra items are ignored. For omitted items Hive returns null plus `CONNECTOR_FETCH` as specified for P5; the inspected Apollo version returns null without an error. |
+| Match results by key, not position | `runtime/responses.rs:778-830`; `tests/connect_on_type.rs:171,974` | tested | `e2e/src/connectors.rs` | Extra items are ignored. Omitted items return null without an error. |
 | Composite-key batches | `tests/connect_on_type.rs:899` | tested | `e2e/src/connectors.rs` | The parcel fixture batches on a scalar and a nested key field. |
 
 ### 3.11 v0.4 features: abstract types and virtual connectors
@@ -282,7 +282,7 @@ Method availability is not version-gated in Apollo (changelog 2.14/2.15; `respon
 | `tests/mod.rs:1807` `test_sources_in_context` | context entry | none |
 | `tests/mod.rs:1882,2001,2045` | variables, nested input args, undefined args | `connector/operation.rs` tests nested input defaults and explicit nulls |
 | `tests/quickstart.rs` (4 queries) | list root, entity, `$this` list | `connectors_entity_keys_and_field_calls_by_list_item` |
-| `tests/connect_on_type.rs` (12 tests) | batch, maxSize, dedupe, key matching, compound keys, interface object | `connectors_batch_chunks_unique_keys_and_reports_omissions`, `connectors_batch_matches_nested_composite_keys_without_max_size`, and interface-object coverage |
+| `tests/connect_on_type.rs` (12 tests) | batch, maxSize, dedupe, key matching, compound keys, interface object | `connectors_batch_chunks_unique_keys_and_nulls_omissions`, `connectors_batch_matches_nested_composite_keys_without_max_size`, and interface-object coverage |
 | `tests/content_type.rs` (13 tests) | blank, text, charset, other, JSON-like | `connectors_response_formats_and_per_alias_errors` |
 | `tests/error_handling.rs` (9 tests) | source-only, connect-only, both, partial, redaction | `connectors_response_formats_and_per_alias_errors` tests default, source and combined errors; `connectors_map_sourceless_errors_and_non_boolean_success` tests connect-only errors |
 | `tests/url_properties.rs` | `path`/`queryParams` JSONSelection | `connectors_root_aliases_projection_and_header_isolation` |
