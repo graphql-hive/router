@@ -29,8 +29,9 @@ use crate::{
         response::{graphql_error::GraphQLError, subgraph_response::SubgraphResponse},
     },
     query_planner::connectors::{
+        expand::SyntheticSubgraph,
         mapping::{Problem, Selection, Variables},
-        Connector, HeaderValue, Source,
+        Connector, ConnectorGraph, Header, HeaderValue, Source,
     },
     telemetry::{logging::targets, TelemetryContext},
 };
@@ -46,21 +47,22 @@ use super::{
 };
 
 pub(super) struct ConnectorExecutor {
-    pub name: String,
-    pub connector: Arc<Connector>,
-    pub source: Option<Arc<Source>>,
-    pub service: String,
-    pub coordinate: String,
-    pub schema: Arc<SchemaMetadata>,
-    pub arguments: Vec<schema::InputValue>,
-    pub input_objects: Arc<InputObjects>,
-    pub header_variables: HeaderVariables,
-    pub client: Arc<HttpClientProvider>,
-    pub max_connections: usize,
-    pub slots: Arc<DashMap<String, Arc<Semaphore>>>,
-    pub telemetry: Arc<TelemetryContext>,
-    pub circuit_breaker: Option<SubgraphCircuitBreaker>,
-    pub endpoint: Uri,
+    name: String,
+    connector: Arc<Connector>,
+    source: Option<Arc<Source>>,
+    service: String,
+    coordinate: String,
+    schema: Arc<SchemaMetadata>,
+    arguments: Vec<schema::InputValue>,
+    input_objects: Arc<InputObjects>,
+    headers: Vec<Header>,
+    header_variables: HeaderVariables,
+    client: Arc<HttpClientProvider>,
+    max_connections: usize,
+    slots: Arc<DashMap<String, Arc<Semaphore>>>,
+    telemetry: Arc<TelemetryContext>,
+    circuit_breaker: Option<SubgraphCircuitBreaker>,
+    endpoint: Uri,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -225,6 +227,82 @@ impl SubgraphExecutor for ConnectorExecutor {
 }
 
 impl ConnectorExecutor {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        name: String,
+        synthetic: &SyntheticSubgraph,
+        graph: &ConnectorGraph,
+        schema: Arc<SchemaMetadata>,
+        document: &schema::Document,
+        client: Arc<HttpClientProvider>,
+        input_objects: Arc<InputObjects>,
+        max_connections: usize,
+        slots: Arc<DashMap<String, Arc<Semaphore>>>,
+        telemetry: Arc<TelemetryContext>,
+        circuit_breaker: Option<SubgraphCircuitBreaker>,
+    ) -> Self {
+        let connector = graph.connectors[synthetic.connector_index].clone();
+        let source = connector
+            .source
+            .as_ref()
+            .and_then(|name| graph.sources.get(name))
+            .cloned();
+        let arguments = connector
+            .position
+            .field_name
+            .as_ref()
+            .and_then(|name| {
+                document
+                    .definitions
+                    .iter()
+                    .find_map(|definition| match definition {
+                        schema::Definition::TypeDefinition(schema::TypeDefinition::Object(
+                            object,
+                        )) if object.name == connector.position.type_name => object
+                            .fields
+                            .iter()
+                            .find(|field| field.name == *name)
+                            .map(|field| field.arguments.clone()),
+                        _ => None,
+                    })
+            })
+            .unwrap_or_default();
+        let headers: Vec<_> = connector
+            .effective_headers(source.as_deref().map(|source| &source.http))
+            .cloned()
+            .collect();
+        let header_variables = HeaderVariables::new(&connector, source.as_deref(), &headers);
+        Self {
+            name,
+            connector,
+            source,
+            service: synthetic.origin_name.clone(),
+            coordinate: synthetic.coordinate.clone(),
+            schema,
+            arguments,
+            input_objects,
+            headers,
+            header_variables,
+            client,
+            max_connections,
+            slots,
+            telemetry,
+            circuit_breaker,
+            endpoint: Uri::default(),
+        }
+    }
+
+    pub(super) fn copy_request_headers(&self, from: &ntex::http::HeaderMap, to: &mut HeaderMap) {
+        to.clear();
+        for name in &self.header_variables.incoming {
+            for value in from.get_all(name) {
+                if let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes()) {
+                    to.append(name, value);
+                }
+            }
+        }
+    }
+
     async fn invoke(
         &self,
         key: &str,
@@ -240,11 +318,17 @@ impl ConnectorExecutor {
         let failure = |kind, context: Option<(u16, &Value, &Variables)>| {
             Box::new(response::failure(self, key, kind, context))
         };
-        let request = request::build(source.map(|source| &source.http), http, incoming, &vars)
-            .map_err(|err| {
-                self.log_failure(ConnectorFailure::Request, &err);
-                failure(ConnectorFailure::Request, None)
-            })?;
+        let request = request::build(
+            source.map(|source| &source.http),
+            http,
+            &self.headers,
+            incoming,
+            &vars,
+        )
+        .map_err(|err| {
+            self.log_failure(ConnectorFailure::Request, &err);
+            failure(ConnectorFailure::Request, None)
+        })?;
         let (parts, body) = self.send(request, timeout).await.map_err(|(err, status)| {
             failure(err, status.map(|status| (status, &Value::Null, &vars)))
         })?;
@@ -381,14 +465,14 @@ impl ConnectorExecutor {
 }
 
 #[derive(Default)]
-pub(super) struct HeaderVariables {
+struct HeaderVariables {
     request: HashSet<String>,
     response: HashSet<String>,
     incoming: HashSet<HeaderName>,
 }
 
 impl HeaderVariables {
-    pub(super) fn new(connector: &Connector, source: Option<&Source>) -> Self {
+    fn new(connector: &Connector, source: Option<&Source>, headers: &[Header]) -> Self {
         let mut variables = Self::default();
         let mut record = |selection: &Selection| {
             for reference in selection.variable_paths() {
@@ -440,22 +524,13 @@ impl HeaderVariables {
                     .chain(&source.http.query_params)
                     .for_each(&mut record);
             }
-            let mut seen = HashSet::new();
-            for header in http.headers.iter().rev().chain(
-                source
-                    .into_iter()
-                    .flat_map(|source| source.http.headers.iter().rev()),
-            ) {
-                if seen.insert(&header.name) {
-                    match &header.value {
-                        HeaderValue::From(name) => {
-                            variables.incoming.insert(name.clone());
-                        }
-                        HeaderValue::Value(template) => {
-                            template.expressions().for_each(&mut record)
-                        }
-                    }
+        }
+        for header in headers {
+            match &header.value {
+                HeaderValue::From(name) => {
+                    variables.incoming.insert(name.clone());
                 }
+                HeaderValue::Value(template) => template.expressions().for_each(&mut record),
             }
         }
         variables.incoming.extend(
@@ -465,17 +540,6 @@ impl HeaderVariables {
                 .filter_map(|name| HeaderName::try_from(name.as_str()).ok()),
         );
         variables
-    }
-
-    pub(super) fn copy_request_headers(&self, from: &ntex::http::HeaderMap, to: &mut HeaderMap) {
-        to.clear();
-        for name in &self.incoming {
-            for value in from.get_all(name) {
-                if let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes()) {
-                    to.append(name, value);
-                }
-            }
-        }
     }
 }
 

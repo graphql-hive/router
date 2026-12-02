@@ -763,39 +763,23 @@ fn input_paths(graph: &ConnectorGraph, connector: &Connector) -> BTreeSet<Variab
         mappings.extend(&http.query_params);
         mappings.extend(&http.body);
         templates.push(&http.url);
-        templates.extend(
-            http.headers
-                .iter()
-                .filter_map(|header| match &header.value {
-                    HeaderValue::Value(template) => Some(template),
-                    _ => None,
-                }),
-        );
     }
-    if let Some(source) = connector
+    let source = connector
         .source
         .as_ref()
         .and_then(|name| graph.sources.get(name))
-    {
-        mappings.extend(&source.http.path);
-        mappings.extend(&source.http.query_params);
-        templates.push(&source.http.base_url);
-        templates.extend(
-            source
-                .http
-                .headers
-                .iter()
-                .filter(|header| {
-                    !connector.http.as_ref().is_some_and(|http| {
-                        http.headers.iter().any(|other| other.name == header.name)
-                    })
-                })
-                .filter_map(|header| match &header.value {
-                    HeaderValue::Value(template) => Some(template),
-                    _ => None,
-                }),
-        );
+        .map(|source| &source.http);
+    if let Some(source) = source {
+        mappings.extend(&source.path);
+        mappings.extend(&source.query_params);
+        templates.push(&source.base_url);
     }
+    templates.extend(connector.effective_headers(source).filter_map(
+        |header| match &header.value {
+            HeaderValue::Value(template) => Some(template),
+            HeaderValue::From(_) => None,
+        },
+    ));
     add(mappings, templates);
     paths
 }

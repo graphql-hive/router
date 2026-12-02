@@ -1,6 +1,9 @@
 //! Connector declarations preserved by composition in `@join__directive`.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use graphql_tools::parser::schema::{Definition, Directive, TypeDefinition, Value};
 use http::HeaderName;
@@ -74,6 +77,25 @@ pub struct Connector {
     pub batch: Option<Batch>,
     pub errors: Option<Errors>,
     pub is_success: Option<Selection>,
+}
+
+impl Connector {
+    pub(crate) fn effective_headers<'a>(
+        &'a self,
+        source: Option<&'a SourceHttp>,
+    ) -> impl Iterator<Item = &'a Header> {
+        let mut seen = HashSet::new();
+        self.http
+            .iter()
+            .flat_map(move |http| {
+                http.headers.iter().rev().chain(
+                    source
+                        .into_iter()
+                        .flat_map(|source| source.headers.iter().rev()),
+                )
+            })
+            .filter(move |header| seen.insert(&header.name))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,7 +209,7 @@ impl<S, T> TryFrom<ConnectHttpArguments<S, T>> for ConnectHttp<S, T> {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(
     try_from = "HeaderArguments<T>",
     bound(deserialize = "T: DeserializeOwned")
@@ -197,7 +219,7 @@ pub struct Header<T = StringTemplate> {
     pub value: HeaderValue<T>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeaderValue<T = StringTemplate> {
     From(HeaderName),
     Value(T),
