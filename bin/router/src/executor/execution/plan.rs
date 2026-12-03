@@ -2726,12 +2726,16 @@ impl<'exec> Executor<'exec> {
         opts: PrepareExecutionJobOpts<'exec>,
     ) -> Result<ExecutionJob<'exec>, PlanExecutionError> {
         let connector_span = self.executors.connector_operation_span(opts.subgraph_name);
-        let subgraph_operation_span = connector_span.is_none().then(|| {
-            GraphQLSubgraphOperationSpan::new(opts.subgraph_name, &opts.operation.document_str)
-        });
-        let span = connector_span
-            .clone()
-            .unwrap_or_else(|| (**subgraph_operation_span.as_ref().unwrap()).clone());
+        let (span, subgraph_operation_span) = match &connector_span {
+            Some(span) => (span.clone(), None),
+            None => {
+                let span = GraphQLSubgraphOperationSpan::new(
+                    opts.subgraph_name,
+                    &opts.operation.document_str,
+                );
+                (span.span.clone(), Some(span))
+            }
+        };
 
         async {
             // TODO: We could optimize header map creation by caching them per service name
