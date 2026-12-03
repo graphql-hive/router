@@ -77,13 +77,26 @@ fn handle_selection_set(
     parent_type_def: &SupergraphDefinition,
     selection_set: &mut SelectionSet<'static, String>,
 ) -> Result<(), NormalizationError> {
+    handle_selection_set_after(state, subgraph_name, parent_type_def, selection_set, 0)
+}
+
+/// `handle_selection_set`, where the fields among the first `done` items are flattened already.
+fn handle_selection_set_after(
+    state: &SupergraphState,
+    subgraph_name: Option<&str>,
+    parent_type_def: &SupergraphDefinition,
+    selection_set: &mut SelectionSet<'static, String>,
+    done: usize,
+) -> Result<(), NormalizationError> {
     let old_items = std::mem::take(&mut selection_set.items);
     let mut new_items: Vec<Selection<'static, String>> = Vec::new();
 
-    for selection in old_items {
+    for (index, selection) in old_items.into_iter().enumerate() {
         match selection {
             Selection::Field(mut field) => {
-                process_field(state, subgraph_name, parent_type_def, &mut field)?;
+                if index >= done {
+                    process_field(state, subgraph_name, parent_type_def, &mut field)?;
+                }
                 new_items.push(Selection::Field(field));
             }
             Selection::InlineFragment(current_fragment) => {
@@ -334,6 +347,13 @@ fn expand_abstract_fragment(
         .collect();
     intersecting_types.sort_unstable();
 
+    let fields_done = flatten_fields_once(
+        state,
+        subgraph_name,
+        &intersecting_types,
+        &mut fragment.selection_set,
+    )?;
+
     let last = intersecting_types.len().saturating_sub(1);
     for (index, obj_type_name) in intersecting_types.into_iter().enumerate() {
         let obj_type_def = state.definitions.get(obj_type_name).ok_or_else(|| {
@@ -373,6 +393,11 @@ fn expand_abstract_fragment(
             }
         }
 
+        let done = if fields_done {
+            inherited_fields.len()
+        } else {
+            0
+        };
         if specific_sub_fragments
             .iter()
             .any(|f| !f.directives.is_empty())
@@ -388,11 +413,12 @@ fn expand_abstract_fragment(
                 },
                 position: fragment.position,
             };
-            handle_selection_set(
+            handle_selection_set_after(
                 state,
                 subgraph_name,
                 obj_type_def,
                 &mut inherited_fragment.selection_set,
+                done,
             )?;
             // Recursive normalization can eliminate every inherited selection, so
             // avoid emitting an empty inline fragment like `... on Account {}`.
@@ -490,11 +516,12 @@ fn expand_abstract_fragment(
                 .extend(sub_fragment.selection_set.items);
         }
 
-        handle_selection_set(
+        handle_selection_set_after(
             state,
             subgraph_name,
             obj_type_def,
             &mut new_fragment.selection_set,
+            done,
         )?;
         // Recursive normalization can eliminate every child selection, so avoid
         // emitting an empty inline fragment like `... on Account {}`.
@@ -503,6 +530,56 @@ fn expand_abstract_fragment(
         }
     }
     Ok(new_items)
+}
+
+/// Flattens what's below the fields of `selection_set` once, before they're copied into
+/// every object type, when each of `object_types` gives them the same type, so the copies
+/// would come out the same. `false` when one doesn't, then every copy does it on its own.
+fn flatten_fields_once(
+    state: &SupergraphState,
+    subgraph_name: Option<&str>,
+    object_types: &[&str],
+    selection_set: &mut SelectionSet<'static, String>,
+) -> Result<bool, NormalizationError> {
+    let Some((first, others)) = object_types.split_first() else {
+        return Ok(false);
+    };
+    let Some(first_def) = state.definitions.get(*first) else {
+        return Ok(false);
+    };
+    let inner_type = |type_def: &SupergraphDefinition, name: &str| {
+        type_def
+            .fields()
+            .get(name)
+            .map(|field_def| field_def.field_type.inner_type().to_string())
+    };
+    for selection in &selection_set.items {
+        let Selection::Field(field) = selection else {
+            continue;
+        };
+        if field.name.starts_with("__") || field.selection_set.items.is_empty() {
+            continue;
+        }
+        let Some(first_inner) = inner_type(first_def, &field.name) else {
+            return Ok(false);
+        };
+        let same_everywhere = others.iter().all(|other| {
+            state
+                .definitions
+                .get(*other)
+                .and_then(|other_def| inner_type(other_def, &field.name))
+                .is_some_and(|inner| inner == first_inner)
+        });
+        if !same_everywhere {
+            return Ok(false);
+        }
+    }
+    for selection in &mut selection_set.items {
+        if let Selection::Field(field) = selection {
+            process_field(state, subgraph_name, first_def, field)?;
+        }
+    }
+    Ok(true)
 }
 
 fn fragment_applies_to_object(
