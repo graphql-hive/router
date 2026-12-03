@@ -4,7 +4,7 @@ Use a supergraph composed with Apollo composition (for example, Rover) with Conn
 
 ## Configure a source
 
-Use the original subgraph name and the `@source` name as a single, case-sensitive key. `catalog.rest` below is a single YAML key, not a nested map. These settings do not apply to a connector with no named source.
+Use the original subgraph name and the `@source` name as a single, case-sensitive key. `catalog.rest` below is a single YAML key, not a nested map. Entries under `sources` apply only to named sources. Sourceless HTTP connectors still use the global connector request budget, response size limit, and request header rules. Virtual connectors do not use any of those global HTTP settings.
 
 ```yaml
 connectors:
@@ -44,11 +44,13 @@ headers:
 - `override_url` replaces the scheme, authority, path, and query from `@source.http.baseURL`. The other source and connector URL components still apply. Use a literal HTTP(S) URL without userinfo, a fragment, or `.` and `..` path segments.
 - `"$config"` is a JSON object. It supports Hive's `{ from_env: NAME, default: value }` placeholders. An unset variable with no default removes the field; a resolved environment value stays a string, or a list of strings when the default is a list. The mapping receives only its own source's config.
 - A request budget counts one transport admission, including one per batch chunk. Aliases, entity hops and deferred fetches share the budget. An open circuit or timeout after admission still counts. Zero denies all HTTP calls in that bucket. Unset inherits the global source budget; if neither is set, there is no cap. A sourceless HTTP connector has its own bucket. Mapping-only connectors do not spend a budget.
-- `http_max_response_size` is opt-in and caps both the encoded HTTP body and decoded bytes. A source inherits the connector-wide limit when it has no override. This limit is separate from the router's inbound request size limit.
+- `http_max_response_size` is opt-in and caps both the encoded HTTP body and decoded bytes. Zero permits only an empty body. A source inherits the connector-wide limit when it has no override. This limit is separate from the router's inbound request size limit. Rejection by this cap does not count as an upstream failure for the circuit breaker.
 - `request_timeout` accepts a duration or `{ expression: '<VRL>' }`. `.default` is the evaluated `traffic_shaping.all.request_timeout` in milliseconds. The deadline covers slot wait, connection, and reading and decoding the response. The router's outer request timeout still applies.
 - `tls` uses Hive's client certificate configuration. Custom roots replace the default native roots. To add mTLS, set `tls.client_auth.cert_file` and `tls.client_auth.key_file`. Client authentication requires a static HTTPS source origin or HTTPS `override_url`. Certificate paths are relative to the router's config file. `insecure_skip_ca_verification` is for development only.
 
 When migrating from Apollo Router, use Hive `request_timeout` (not `timeout`) and put TLS in `traffic_shaping.connector.sources` rather than a top-level `tls.connector` section. The GraphQL subgraph URL, TLS, compression, and header configuration do not apply to REST requests. Connectors negotiate response compression automatically. The router warns about source keys not declared in the selected supergraph and explicit GraphQL-only settings targeting connectors. It does not add config file, environment, or certificate watchers. A supergraph reload builds and validates new settings before publishing the replacement; work in flight keeps the configuration it started with.
+
+Per-subgraph demand control `default_list_size` and `subgraphs_budget` entries for a connector-only original name warn: they do not target connector fetches. If the same name also has a GraphQL executor, those entries still apply to its GraphQL fetches. Error masking continues to use the original subgraph name.
 
 ## Headers and request context
 

@@ -171,7 +171,7 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/entities, `.../entit
 | Entity fetches to the same subgraph merged into `BatchFetch` | n/a (one synthetic subgraph per connector) | tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | A single synthetic service can receive multiple `_entities` aliases. |
 | `@defer` with connectors | `tests/samples/enterprise/connectors-defer` | tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | A deferred fragment uses both a field connector and a batch entity hop without repeating the root list request. |
 | Progressive `@override` to connectors | `tests/progressive_override.rs` | planner tested | `connectors_supergraph.rs` | Both sides of the gate are tested. Rover 2.14.1 rejects overrides from a connector-enabled subgraph. |
-| Demand control (`@cost`, `@listSize`) | `tests/samples/enterprise/connectors-demand-control` | unverified | | |
+| Demand control (`@cost`, `@listSize`) | `tests/samples/enterprise/connectors-demand-control` | connector semantics deferred to P7 | `schema_state.rs` | Per-subgraph settings for connector-only original names warn. For mixed names, they still apply to GraphQL fetches. |
 | Persisted queries | `tests/samples/enterprise/connectors-pqs` | unverified | | |
 | Subscriptions are rejected | `validation/test_data/subscriptions_with_connectors.graphql` | missing (no check) | | Composition should already block this. |
 
@@ -206,9 +206,9 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/deployment/configura
 
 | Feature | Apollo Router | Hive status | Notes |
 |---|---|---|---|
-| `connectors.sources.<subgraph>.<source>.override_url` | `configuration.rs:66-111` | tested | Replaces the named source base URL. |
+| `connectors.sources["subgraph.source"].override_url` | `configuration.rs:66-111` | tested | Replaces the named source base URL. |
 | `connectors.sources.*.$config` | `configuration.rs:75-79` | tested | Typed JSON with Hive `from_env` expansion. |
-| `max_requests_per_operation_per_source`, per-source `max_requests_per_operation`, env `APOLLO_CONNECTORS_MAX_REQUESTS_PER_OPERATION` | `request_limit.rs`; `tests/mod.rs:106,171` | tested | Both YAML limits are supported, without a separate Apollo environment variable. |
+| `max_requests_per_operation_per_source`, per-source `max_requests_per_operation`, env `APOLLO_CONNECTORS_MAX_REQUESTS_PER_OPERATION` | `request_limit.rs`; `tests/mod.rs:106,171` | tested | Both YAML limits are supported, without a separate Apollo environment variable. Sourceless HTTP uses the global connector budget, response cap, and request header rules; virtual connectors do not. |
 | `expose_sources_in_context` (`apollo_connectors::sources_in_query_plan`) | `plugin.rs:31, 180-205`; `tests/mod.rs:1807` | missing | |
 | `debug_extensions` and `Apollo-Connectors-Debugging` header (`extensions.apolloConnectorsDebugging`) | `plugin.rs:27-29, 83-160`, `runtime/debug.rs`; sample `connectors-debugging` | missing | |
 | Traffic shaping per source (timeout, rate limit, HTTP/2) under `traffic_shaping.connector.*` | `tests/integration/traffic_shaping.rs:88,315` | timeout tested | Hive uses `request_timeout` with optional VRL. Rate limiting and HTTP/2 policy knobs are not in scope. |
@@ -237,7 +237,7 @@ Apollo compatibility matrix (https://www.apollographql.com/docs/graphos/connecto
 |---|---|---|---|
 | v0.1 | 2.0 / 2.10 / 2.10 | `@connect` on fields, `@source`, `http` with methods, `body`, `headers`, `selection`, `entity: true`, `$args`/`$this`/`$config`/`$context`/`$status`, `->echo`/`->map`/`->match`/`->first`/... Upgraded to v0.2 during composition (`spec/mod.rs:91-139`). | Declarations and legacy grammar compile; root execution uses the common connector executor. |
 | v0.2 | 2.3 / 2.11 / 2.11 | `@connect` on types, `$batch` plus `batch.maxSize`, `@connect(id)`, `errors{message,extensions}`, `http.path`/`http.queryParams`, `$request.headers`/`$response.headers`, non-JSON responses, `->joinNotNull` | Type directives, entity and batch requests, and errors execute. |
-| v0.3 | 2.8 / 2.12 / 2.12 | `$env`, array/logic/math/coercion methods, `??`/`?!`, `isSuccess` | Root execution evaluates `isSuccess`. `$env` reads are pending. |
+| v0.3 | 2.8 / 2.12 / 2.12 | `$env`, array/logic/math/coercion methods, `??`/`?!`, `isSuccess` | Root execution evaluates `isSuccess`. `$env` exposes statically referenced UTF-8 values per runtime generation. |
 | v0.4 (GA since Router 2.15 / composition 2.14.1) | 2.15.0 / 2.14.1 / 2.14.1 | abstract types, virtual connectors, unified JSON-superset grammar (version-dependent literal semantics), method type-checking, `@interfaceObject` | Virtual root execution, abstract `entity: true` fetches, and interface-object entity resolution are tested end to end. Versioned literal semantics are tested in isolation. |
 | v0.5 (preview, `preview_connect_v0_5`, Router 3.0 / fed 3.0) | | Response shape check (`runtime/responses.rs:133-226`). The docs list no other published features. | missing |
 
