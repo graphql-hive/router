@@ -11,10 +11,17 @@ use crate::query_planner::ast::normalization::{
 
 #[inline]
 pub fn inline_fragment_spreads(ctx: &mut NormalizationContext) -> Result<(), NormalizationError> {
+    // the definitions are dropped right after this pass, so take them out instead of
+    // copying them, and only expand the operations: expanding the definitions too is work
+    // nobody reads
     let mut fragment_map: HashMap<String, FragmentDefinition<'static, String>> = HashMap::new();
-    for definition in &ctx.document.definitions {
-        if let Definition::Fragment(frag_def) = definition {
-            fragment_map.insert(frag_def.name.clone(), frag_def.clone());
+    let definitions = std::mem::take(&mut ctx.document.definitions);
+    for definition in definitions {
+        match definition {
+            Definition::Fragment(frag_def) => {
+                fragment_map.insert(frag_def.name.clone(), frag_def);
+            }
+            operation => ctx.document.definitions.push(operation),
         }
     }
 
@@ -23,50 +30,16 @@ pub fn inline_fragment_spreads(ctx: &mut NormalizationContext) -> Result<(), Nor
         // the active inline/wrap path, so any cyclic expansion - regardless of shape - is
         // caught before it recurses forever.
         let mut active_fragments = Vec::new();
-        match definition {
-            Definition::Operation(op_def) => match op_def {
-                OperationDefinition::SelectionSet(selection_set) => {
-                    handle_selection_set(
-                        selection_set,
-                        &fragment_map,
-                        None,
-                        &mut active_fragments,
-                    )?;
-                }
-                OperationDefinition::Query(Query { selection_set, .. }) => {
-                    handle_selection_set(
-                        selection_set,
-                        &fragment_map,
-                        None,
-                        &mut active_fragments,
-                    )?;
-                }
-                OperationDefinition::Mutation(Mutation { selection_set, .. }) => {
-                    handle_selection_set(
-                        selection_set,
-                        &fragment_map,
-                        None,
-                        &mut active_fragments,
-                    )?;
-                }
-                OperationDefinition::Subscription(Subscription { selection_set, .. }) => {
-                    handle_selection_set(
-                        selection_set,
-                        &fragment_map,
-                        None,
-                        &mut active_fragments,
-                    )?;
-                }
-            },
-            Definition::Fragment(frag_def) => {
-                handle_selection_set(
-                    &mut frag_def.selection_set,
-                    &fragment_map,
-                    Some(&frag_def.type_condition),
-                    &mut active_fragments,
-                )?;
-            }
-        }
+        let Definition::Operation(op_def) = definition else {
+            continue;
+        };
+        let selection_set = match op_def {
+            OperationDefinition::SelectionSet(selection_set) => selection_set,
+            OperationDefinition::Query(Query { selection_set, .. }) => selection_set,
+            OperationDefinition::Mutation(Mutation { selection_set, .. }) => selection_set,
+            OperationDefinition::Subscription(Subscription { selection_set, .. }) => selection_set,
+        };
+        handle_selection_set(selection_set, &fragment_map, None, &mut active_fragments)?;
     }
 
     Ok(())
