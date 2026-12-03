@@ -203,6 +203,7 @@ impl Capture<HttpClientRequestState<'_>> {
             error_type,
             transport_duration,
             Some(graphql_response_status),
+            true,
         );
     }
 
@@ -212,6 +213,7 @@ impl Capture<HttpClientRequestState<'_>> {
             Some(error_type),
             transport_duration,
             Some(values::GraphQLResponseStatus::Error),
+            true,
         );
     }
 
@@ -234,7 +236,7 @@ impl Capture<HttpClientRequestState<'_>> {
         duration: Duration,
         error: Option<&'static str>,
     ) {
-        self.record(size, error, duration, None);
+        self.record(size, error, duration, None, error.is_none());
     }
 
     fn record(
@@ -243,6 +245,7 @@ impl Capture<HttpClientRequestState<'_>> {
         error_type: Option<&str>,
         transport_duration: Duration,
         graphql_response_status: Option<values::GraphQLResponseStatus>,
+        record_http_status_as_error: bool,
     ) {
         let Some(state) = self.as_mut() else {
             return;
@@ -268,7 +271,7 @@ impl Capture<HttpClientRequestState<'_>> {
                 status_code as i64,
             ));
 
-            if status_code >= 400 && (error_type.is_none() || graphql_response_status.is_some()) {
+            if status_code >= 400 && record_http_status_as_error {
                 attributes.push(KeyValue::new(labels::ERROR_TYPE, status_code as i64));
             }
         }
