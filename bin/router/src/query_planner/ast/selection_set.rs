@@ -830,6 +830,84 @@ fn find_selection_set_by_segments_mut<'a>(
         .find_map(|selections| find_selection_set_by_segments_mut(selections, rest))
 }
 
+/// One step of a path into a selection set: the item it went into, and how many items there
+/// were then.
+pub type TrailStep = (u32, u32);
+
+/// `find_selection_set_by_path_mut`, writing down the item it went into at each field or
+/// fragment of `path`. `trail` is left empty when a step had more than one item to pick from:
+/// then the first one that has the rest of the path wins, and only a full search knows which.
+pub fn find_selection_set_by_path_mut_with_trail<'a>(
+    root_selection_set: &'a mut SelectionSet,
+    path: &MergePath,
+    trail: &mut Vec<TrailStep>,
+) -> Option<&'a mut SelectionSet> {
+    trail.clear();
+    let mut current = root_selection_set;
+    for (depth, segment) in path.inner.iter().enumerate() {
+        if matches!(segment, Segment::List) {
+            continue;
+        }
+        let mut matching = current
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| segment_selects(segment, item));
+        let (Some((index, _)), None) = (matching.next(), matching.next()) else {
+            trail.clear();
+            return find_selection_set_by_segments_mut(current, &path.inner[depth..]);
+        };
+        trail.push((index as u32, current.items.len() as u32));
+        current = item_selections_mut(&mut current.items[index])?;
+    }
+    Some(current)
+}
+
+/// Whether `trail`, from `find_selection_set_by_path_mut_with_trail` for `path`, still leads
+/// where it did: every step's item still there and still the one the path takes.
+pub fn trail_holds(
+    root_selection_set: &SelectionSet,
+    path: &MergePath,
+    trail: &[TrailStep],
+) -> bool {
+    let mut current = root_selection_set;
+    let mut steps = trail.iter();
+    for segment in path.inner.iter() {
+        if matches!(segment, Segment::List) {
+            continue;
+        }
+        let Some(&(index, len)) = steps.next() else {
+            return false;
+        };
+        if current.items.len() != len as usize {
+            return false;
+        }
+        let Some(item) = current.items.get(index as usize) else {
+            return false;
+        };
+        if !segment_selects(segment, item) {
+            return false;
+        }
+        let Some(selections) = item_selections(item) else {
+            return false;
+        };
+        current = selections;
+    }
+    steps.next().is_none()
+}
+
+/// The selection set `trail` leads to. Check it with `trail_holds` first.
+pub fn follow_trail_mut<'a>(
+    root_selection_set: &'a mut SelectionSet,
+    trail: &[TrailStep],
+) -> Option<&'a mut SelectionSet> {
+    let mut current = root_selection_set;
+    for &(index, _) in trail {
+        current = item_selections_mut(current.items.get_mut(index as usize)?)?;
+    }
+    Some(current)
+}
+
 /// `path` in `selection_set`, going into a fragment under `condition` where the path doesn't
 /// say so. A step that only runs under `@include(if: $a)`, merged into one that has the object
 /// in `... on Customer @include(if: $a)`, goes in that fragment, as that's where the object is

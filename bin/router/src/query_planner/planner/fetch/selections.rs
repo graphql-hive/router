@@ -9,10 +9,10 @@ use crate::query_planner::ast::{
     selection_item::SelectionItem,
     selection_set::{
         find_selection_set_by_path, find_selection_set_by_path_mut,
-        find_selection_sets_by_path_mut, merge_mutation_root, merge_selection_set,
-        merge_selection_set_owned, path_through_condition, response_keys_conflict,
-        selection_items_are_subset_of, FieldSelection, InlineFragmentSelection,
-        ResponseKeyConflict, SelectionSet,
+        find_selection_set_by_path_mut_with_trail, find_selection_sets_by_path_mut,
+        follow_trail_mut, merge_mutation_root, merge_selection_set, merge_selection_set_owned,
+        path_through_condition, response_keys_conflict, selection_items_are_subset_of, trail_holds,
+        FieldSelection, InlineFragmentSelection, ResponseKeyConflict, SelectionSet, TrailStep,
     },
 };
 
@@ -26,9 +26,19 @@ pub enum FetchStepSelectionsError {
     ResponseKeyConflict(#[from] ResponseKeyConflict),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FetchStepSelections {
     selections: BTreeMap<String, SelectionSet>,
+    /// Where the last `add_at_path` went. The walker adds a field at a time, mostly next to the
+    /// one before, and finding the place from the root again each time adds up on big steps.
+    last_path: Option<Box<LastPath>>,
+}
+
+#[derive(Debug, Clone)]
+struct LastPath {
+    definition_name: String,
+    path: MergePath,
+    trail: Vec<TrailStep>,
 }
 
 /// Where the objects of `type_name` are, when a step's selections move to `fetch_path` of
@@ -279,22 +289,64 @@ impl FetchStepSelections {
             definition_name.is_some() || self.selections.len() == 1,
             "the step takes several types"
         );
-        let current = match definition_name {
-            Some(definition_name) => self.selections.get_mut(definition_name),
-            None => self.selections.values_mut().next(),
+        let (key, current) = match definition_name {
+            Some(definition_name) => self
+                .selections
+                .get_mut(definition_name)
+                .map(|value| (definition_name, value)),
+            None => self
+                .selections
+                .iter_mut()
+                .next()
+                .map(|(key, value)| (key.as_str(), value)),
         }
         .ok_or_else(|| {
             FetchStepSelectionsError::UnexpectedMissingDefinition(
                 definition_name.unwrap_or_default().to_string(),
             )
         })?;
-        add_at_each_path(
-            current,
-            fetch_path,
-            selection_set,
-            as_first,
-            definition_name.unwrap_or_default(),
-        )
+        let several_types = fetch_path.inner.iter().any(
+            |segment| matches!(segment, Segment::TypeCondition(type_names, _) if type_names.len() > 1),
+        );
+        if several_types {
+            return add_at_each_path(
+                current,
+                fetch_path,
+                selection_set,
+                as_first,
+                definition_name.unwrap_or_default(),
+            );
+        }
+        let last = self.last_path.take().filter(|last| {
+            last.definition_name == key
+                && (Rc::ptr_eq(&last.path.inner, &fetch_path.inner) || last.path == *fetch_path)
+                && trail_holds(current, fetch_path, &last.trail)
+        });
+        let (at_path, last) = match last {
+            Some(last) => (follow_trail_mut(current, &last.trail), Some(last)),
+            None => {
+                let mut trail = Vec::new();
+                let at_path =
+                    find_selection_set_by_path_mut_with_trail(current, fetch_path, &mut trail);
+                let last = (!trail.is_empty() || fetch_path.inner.is_empty()).then(|| {
+                    Box::new(LastPath {
+                        definition_name: key.to_string(),
+                        path: fetch_path.clone(),
+                        trail,
+                    })
+                });
+                (at_path, last)
+            }
+        };
+        let at_path = at_path.ok_or_else(|| {
+            FetchStepSelectionsError::MissingPathInSelection(
+                fetch_path.to_string(),
+                definition_name.unwrap_or_default().to_string(),
+            )
+        })?;
+        merge_selection_set_owned(at_path, selection_set, as_first)?;
+        self.last_path = last;
+        Ok(())
     }
 }
 
@@ -560,6 +612,7 @@ impl FetchStepSelections {
     pub fn take(&mut self) -> Self {
         Self {
             selections: std::mem::take(&mut self.selections),
+            last_path: self.last_path.take(),
         }
     }
 
@@ -659,13 +712,14 @@ impl FetchStepSelections {
         let mut map = BTreeMap::new();
         map.insert(definition_name.to_string(), SelectionSet::default());
 
-        Self { selections: map }
+        Self {
+            selections: map,
+            last_path: None,
+        }
     }
 
     pub fn new_empty() -> Self {
-        Self {
-            selections: Default::default(),
-        }
+        Self::default()
     }
 }
 
@@ -706,7 +760,10 @@ mod tests {
                 .push(SelectionItem::InlineFragment(inline_fragment));
         }
 
-        FetchStepSelections { selections: map }
+        FetchStepSelections {
+            selections: map,
+            last_path: None,
+        }
     }
 
     struct PrettySelectionSet(SelectionSet);
