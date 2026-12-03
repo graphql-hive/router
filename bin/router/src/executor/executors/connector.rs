@@ -764,12 +764,18 @@ impl ConnectorExecutor {
                 .recloser
                 .call(async {
                     let fetched = send.await;
-                    let failed = match &fetched {
-                        Ok((parts, _)) => breaker
+                    let is_failure_status = |status| {
+                        breaker
                             .error_status_codes
                             .iter()
-                            .any(|code| code.matches(parts.status)),
-                        Err((kind, _)) => !matches!(kind, ConnectorFailure::ResponseSizeLimit),
+                            .any(|code| code.matches(status))
+                    };
+                    let failed = match &fetched {
+                        Ok((parts, _)) => is_failure_status(parts.status),
+                        Err((ConnectorFailure::ResponseSizeLimit, status)) => status
+                            .and_then(|status| http::StatusCode::from_u16(status).ok())
+                            .is_some_and(is_failure_status),
+                        Err(_) => true,
                     };
                     result = Some(fetched);
                     if failed {

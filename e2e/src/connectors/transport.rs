@@ -81,7 +81,7 @@ traffic_shaping:
     .await;
     let oversized = upstream
         .mock("GET", "/plain/oversized")
-        .with_status(503)
+        .with_status(200)
         .with_body("x")
         .expect(5)
         .create_async()
@@ -123,15 +123,60 @@ traffic_shaping:
         .lines()
         .find(|line| {
             line.starts_with("http_client_request_duration_seconds_count{")
-                && line.contains("http_response_status_code=\"503\"")
+                && line.contains("http_response_status_code=\"200\"")
         })
-        .expect("request count for capped 503 responses");
+        .expect("request count for capped 200 responses");
     assert!(
         rejected.contains("error_type=\"response_size_limit\""),
         "{rejected}"
     );
     assert!(!rejected.contains("graphql_response_status"), "{rejected}");
     assert!(rejected.ends_with(" 5"), "{rejected}");
+}
+
+#[ntex::test]
+async fn connectors_count_oversized_responses_with_configured_failure_status() {
+    let mut upstream = mockito::Server::new_async().await;
+    let router = runtime(
+        &upstream.url(),
+        r#"
+limits:
+  connector:
+    all: { http_max_response_size: 0B }
+traffic_shaping:
+  all:
+    circuit_breaker:
+      enabled: true
+      volume_threshold: 3
+      error_threshold: 50%
+      reset_timeout: 30s
+      error_status_codes: ["50x"]
+"#,
+    )
+    .await;
+    let oversized = upstream
+        .mock("GET", "/plain/oversized")
+        .with_status(503)
+        .with_body("x")
+        .expect(4)
+        .create_async()
+        .await;
+    for expected in ["CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED"; 4]
+        .into_iter()
+        .chain(["REQUEST_CIRCUIT_BREAKER_OPEN"])
+    {
+        let response = router
+            .send_graphql_request(r#"{ plain(id:"oversized") }"#, None, None)
+            .await
+            .json_body()
+            .await;
+        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        assert_eq!(
+            response["errors"][0]["extensions"]["code"], expected,
+            "{response}"
+        );
+    }
+    oversized.assert_async().await;
 }
 
 #[ntex::test]
