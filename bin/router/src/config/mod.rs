@@ -1,5 +1,6 @@
 pub mod authorization;
 pub mod cache;
+pub mod connectors;
 pub mod coprocessor;
 pub mod cors;
 pub mod csrf;
@@ -96,6 +97,10 @@ pub struct HiveRouterConfig {
     /// Configuration for the traffic-shaping of the executor. Use these configurations to control how requests are being executed to subgraphs.
     #[serde(default)]
     pub traffic_shaping: TrafficShapingConfig,
+
+    /// Configuration for Apollo Connectors.
+    #[serde(default)]
+    pub connectors: connectors::ConnectorsConfig,
 
     /// Configuration for the headers.
     #[serde(default)]
@@ -372,6 +377,86 @@ pub fn parse_yaml_config(config_raw: String) -> Result<HiveRouterConfig, RouterC
     cfg.from_env_warnings = from_env_warnings;
 
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod connector_config_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn connector_settings_keep_dotted_keys_and_json_values() {
+        let config = parse_yaml_config(
+            r#"
+connectors:
+  max_requests_per_operation_per_source: 10
+  sources:
+    Store.rest:
+      override_url: https://store.example/api?version=2
+      "$config":
+        Auth.Token: { from_env: HOME }
+        flags: [true, 3, null, { Mode: preview }]
+    'warehouse.rest':
+      max_requests_per_operation: 0
+limits:
+  connector:
+    all: { http_max_response_size: 1MiB }
+    sources:
+      Store.rest: { http_max_response_size: 512B }
+traffic_shaping:
+  connector:
+    sources:
+      Store.rest: { request_timeout: 200ms }
+headers:
+  connector:
+    sources:
+      Store.rest:
+        request: [{ insert: { name: x-router, value: hive } }]
+"#
+            .into(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::Object(
+                config.connectors.sources.0["Store.rest"]
+                    .mapping_config
+                    .clone()
+            ),
+            json!({"Auth.Token": std::env::var("HOME").unwrap(), "flags": [true, 3, null, {"Mode": "preview"}]})
+        );
+        assert_eq!(
+            config.connectors.sources.0["warehouse.rest"].max_requests_per_operation,
+            Some(0)
+        );
+        assert!(config.limits.connector.sources.0.contains_key("Store.rest"));
+        assert!(config
+            .traffic_shaping
+            .connector
+            .sources
+            .0
+            .contains_key("Store.rest"));
+        assert_eq!(
+            config.headers.connector.sources.0["Store.rest"]
+                .request
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn connector_settings_reject_invalid_shapes() {
+        for yaml in [
+            "connectors: { sources: { store: {} } }",
+            "connectors: { sources: { 'store.rest': { '$config': [] } } }",
+            "connectors: { sources: { 'store.rest': { max_requests_per_operation: -1 } } }",
+            "connectors: { sources: { 'store.rest': { override_url: 'https://example.test/%2e%2e/key' } } }",
+            "headers: { connector: { all: { response: [] } } }",
+            "traffic_shaping: { connector: { all: { request_timeout: 1s } } }",
+            "limits: { connector: { all: { max_request_body_size: 2MiB } } }",
+        ] {
+            assert!(parse_yaml_config(yaml.into()).is_err(), "{yaml}");
+        }
+    }
 }
 
 #[cfg(test)]
