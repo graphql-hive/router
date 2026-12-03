@@ -142,7 +142,7 @@ fn process_field<'a>(
 }
 
 #[inline]
-fn flatten_field_selection_set<'a>(
+pub(super) fn flatten_field_selection_set<'a>(
     selection_set: &mut SelectionSet<'a, String>,
     object_type_name: &str,
 ) {

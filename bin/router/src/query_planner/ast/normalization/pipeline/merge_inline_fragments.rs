@@ -29,6 +29,7 @@ pub fn merge_inline_fragments(ctx: &mut NormalizationContext) -> Result<(), Norm
                         root_def,
                         Merge::Anywhere,
                         false,
+                        true,
                     )?;
                 }
                 OperationDefinition::Query(Query { selection_set, .. }) => {
@@ -44,6 +45,7 @@ pub fn merge_inline_fragments(ctx: &mut NormalizationContext) -> Result<(), Norm
                         root_def,
                         Merge::Anywhere,
                         false,
+                        true,
                     )?;
                 }
                 OperationDefinition::Mutation(Mutation { selection_set, .. }) => {
@@ -67,6 +69,7 @@ pub fn merge_inline_fragments(ctx: &mut NormalizationContext) -> Result<(), Norm
                         root_def,
                         Merge::IntoPrevious,
                         false,
+                        true,
                     )?;
                 }
                 OperationDefinition::Subscription(Subscription { selection_set, .. }) => {
@@ -88,6 +91,7 @@ pub fn merge_inline_fragments(ctx: &mut NormalizationContext) -> Result<(), Norm
                         root_def,
                         Merge::Anywhere,
                         false,
+                        true,
                     )?;
                 }
             },
@@ -102,7 +106,7 @@ pub fn merge_inline_fragments(ctx: &mut NormalizationContext) -> Result<(), Norm
 
 /// Which earlier item an inline fragment can merge into, when it's equal to it.
 #[derive(Clone, Copy)]
-enum Merge {
+pub(super) enum Merge {
     /// Any of them, the first one.
     Anywhere,
     /// Only the one right before, for the root of a mutation: its fields run in order, and
@@ -115,13 +119,15 @@ enum Merge {
 /// Merges equal inline fragments of `selection_set`, see `Merge`. With `below_done`, each item's
 /// own selections are merged already: two merged fragments put one after the other, where only
 /// the items themselves can still repeat a fragment.
+/// With `into_fields` false, what's below the fields is merged already.
 #[inline]
-fn handle_selection_set<'a>(
+pub(super) fn handle_selection_set<'a>(
     state: &SupergraphState,
     selection_set: &mut SelectionSet<'a, String>,
     parent_type_def: &SupergraphDefinition,
     merge: Merge,
     below_done: bool,
+    into_fields: bool,
 ) -> Result<(), NormalizationError> {
     let old_items = std::mem::take(&mut selection_set.items);
     let mut new_items: Vec<Selection<'a, String>> = Vec::new();
@@ -136,7 +142,7 @@ fn handle_selection_set<'a>(
                     continue;
                 }
 
-                if !below_done && !field.selection_set.items.is_empty() {
+                if into_fields && !below_done && !field.selection_set.items.is_empty() {
                     let field_type_name = parent_type_def
                         .fields()
                         .get(&field.name)
@@ -159,6 +165,7 @@ fn handle_selection_set<'a>(
                         field_type_def,
                         Merge::Anywhere,
                         false,
+                        true,
                     )?;
                 }
                 new_items.push(Selection::Field(field));
@@ -182,6 +189,7 @@ fn handle_selection_set<'a>(
                         child_parent_type,
                         merge,
                         false,
+                        into_fields,
                     )?;
                     flatten_redundant_nested_inline_fragments(&mut current_fragment);
                 }
@@ -226,7 +234,14 @@ fn handle_selection_set<'a>(
     for (index, parent_type) in merged {
         if let Selection::InlineFragment(fragment) = &mut new_items[index] {
             // what was merged in is merged already inside, only where it meets isn't
-            handle_selection_set(state, &mut fragment.selection_set, parent_type, merge, true)?;
+            handle_selection_set(
+                state,
+                &mut fragment.selection_set,
+                parent_type,
+                merge,
+                true,
+                into_fields,
+            )?;
         }
     }
     selection_set.items = new_items;

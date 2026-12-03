@@ -4,6 +4,7 @@ use graphql_tools::parser::query::{
     SelectionSet, Subscription, TypeCondition,
 };
 
+use super::fused::Fused;
 use crate::query_planner::{
     ast::normalization::{
         context::NormalizationContext, error::NormalizationError, utils::extract_type_condition,
@@ -61,6 +62,7 @@ pub fn flatten_fragments(ctx: &mut NormalizationContext) -> Result<(), Normaliza
             handle_selection_set(
                 ctx.supergraph,
                 ctx.subgraph_name,
+                &mut None,
                 root_type_def,
                 selection_set,
             )?;
@@ -71,19 +73,28 @@ pub fn flatten_fragments(ctx: &mut NormalizationContext) -> Result<(), Normaliza
 }
 
 #[inline]
-fn handle_selection_set(
+pub(super) fn handle_selection_set(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
+    fused: &mut Option<&mut Fused<'_>>,
     parent_type_def: &SupergraphDefinition,
     selection_set: &mut SelectionSet<'static, String>,
 ) -> Result<(), NormalizationError> {
-    handle_selection_set_after(state, subgraph_name, parent_type_def, selection_set, 0)
+    handle_selection_set_after(
+        state,
+        subgraph_name,
+        fused,
+        parent_type_def,
+        selection_set,
+        0,
+    )
 }
 
 /// `handle_selection_set`, where the fields among the first `done` items are flattened already.
 fn handle_selection_set_after(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
+    fused: &mut Option<&mut Fused<'_>>,
     parent_type_def: &SupergraphDefinition,
     selection_set: &mut SelectionSet<'static, String>,
     done: usize,
@@ -95,7 +106,7 @@ fn handle_selection_set_after(
         match selection {
             Selection::Field(mut field) => {
                 if index >= done {
-                    process_field(state, subgraph_name, parent_type_def, &mut field)?;
+                    process_field(state, subgraph_name, fused, parent_type_def, &mut field)?;
                 }
                 new_items.push(Selection::Field(field));
             }
@@ -103,6 +114,7 @@ fn handle_selection_set_after(
                 let processed_fragments = process_inline_fragment(
                     state,
                     subgraph_name,
+                    fused,
                     parent_type_def,
                     current_fragment,
                 )?;
@@ -122,6 +134,7 @@ fn handle_selection_set_after(
 fn process_field(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
+    fused: &mut Option<&mut Fused<'_>>,
     parent_type_def: &SupergraphDefinition,
     field: &mut Field<'static, String>,
 ) -> Result<(), NormalizationError> {
@@ -143,9 +156,13 @@ fn process_field(
         }
     })?;
 
+    if let Some(fused) = fused {
+        return fused.field_children(field, inner_type_def);
+    }
     handle_selection_set(
         state,
         subgraph_name,
+        fused,
         inner_type_def,
         &mut field.selection_set,
     )
@@ -155,6 +172,7 @@ fn process_field(
 fn process_inline_fragment(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
+    fused: &mut Option<&mut Fused<'_>>,
     parent_type_def: &SupergraphDefinition,
     mut fragment: InlineFragment<'static, String>,
 ) -> Result<Vec<Selection<'static, String>>, NormalizationError> {
@@ -171,6 +189,7 @@ fn process_inline_fragment(
             handle_selection_set(
                 state,
                 subgraph_name,
+                fused,
                 parent_type_def,
                 &mut fragment.selection_set,
             )?;
@@ -179,6 +198,7 @@ fn process_inline_fragment(
             handle_selection_set(
                 state,
                 subgraph_name,
+                fused,
                 parent_type_def,
                 &mut fragment.selection_set,
             )?;
@@ -194,6 +214,7 @@ fn process_inline_fragment(
                     return expand_abstract_fragment(
                         state,
                         subgraph_name,
+                        fused,
                         parent_type_def,
                         fragment,
                     );
@@ -208,7 +229,7 @@ fn process_inline_fragment(
         }
     } else {
         // The fragment has a different type condition from its parent, so we must expand it.
-        expand_fragment_with_type_condition(state, subgraph_name, parent_type_def, fragment)
+        expand_fragment_with_type_condition(state, subgraph_name, fused, parent_type_def, fragment)
     }
 }
 
@@ -253,6 +274,7 @@ fn with_conditions_pushed_down(
 fn expand_fragment_with_type_condition(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
+    fused: &mut Option<&mut Fused<'_>>,
     parent_type_def: &SupergraphDefinition,
     mut fragment: InlineFragment<'static, String>,
 ) -> Result<Vec<Selection<'static, String>>, NormalizationError> {
@@ -270,7 +292,7 @@ fn expand_fragment_with_type_condition(
 
     match type_condition_def {
         SupergraphDefinition::Interface(_) | SupergraphDefinition::Union(_) => {
-            expand_abstract_fragment(state, subgraph_name, parent_type_def, fragment)
+            expand_abstract_fragment(state, subgraph_name, fused, parent_type_def, fragment)
         }
         SupergraphDefinition::Object(_) => {
             // This fragment is on a concrete object type. It's only valid if the parent
@@ -285,6 +307,7 @@ fn expand_fragment_with_type_condition(
             handle_selection_set(
                 state,
                 subgraph_name,
+                fused,
                 type_condition_def,
                 &mut fragment.selection_set,
             )?;
@@ -303,6 +326,7 @@ fn expand_fragment_with_type_condition(
 fn expand_abstract_fragment(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
+    fused: &mut Option<&mut Fused<'_>>,
     parent_type_def: &SupergraphDefinition,
     mut fragment: InlineFragment<'static, String>,
 ) -> Result<Vec<Selection<'static, String>>, NormalizationError> {
@@ -350,6 +374,7 @@ fn expand_abstract_fragment(
     let fields_done = flatten_fields_once(
         state,
         subgraph_name,
+        fused,
         &intersecting_types,
         &mut fragment.selection_set,
     )?;
@@ -416,6 +441,7 @@ fn expand_abstract_fragment(
             handle_selection_set_after(
                 state,
                 subgraph_name,
+                fused,
                 obj_type_def,
                 &mut inherited_fragment.selection_set,
                 done,
@@ -469,6 +495,7 @@ fn expand_abstract_fragment(
                 handle_selection_set(
                     state,
                     subgraph_name,
+                    fused,
                     obj_type_def,
                     &mut specific_fragment.selection_set,
                 )?;
@@ -519,6 +546,7 @@ fn expand_abstract_fragment(
         handle_selection_set_after(
             state,
             subgraph_name,
+            fused,
             obj_type_def,
             &mut new_fragment.selection_set,
             done,
@@ -538,6 +566,7 @@ fn expand_abstract_fragment(
 fn flatten_fields_once(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
+    fused: &mut Option<&mut Fused<'_>>,
     object_types: &[&str],
     selection_set: &mut SelectionSet<'static, String>,
 ) -> Result<bool, NormalizationError> {
@@ -576,7 +605,7 @@ fn flatten_fields_once(
     }
     for selection in &mut selection_set.items {
         if let Selection::Field(field) = selection {
-            process_field(state, subgraph_name, first_def, field)?;
+            process_field(state, subgraph_name, fused, first_def, field)?;
         }
     }
     Ok(true)

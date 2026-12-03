@@ -12,13 +12,9 @@ use crate::query_planner::ast::document::NormalizedDocument;
 use crate::query_planner::ast::normalization::context::{NormalizationContext, RootTypes};
 use crate::query_planner::ast::normalization::pipeline::drop_skipped_fields;
 use crate::query_planner::ast::normalization::pipeline::drop_unused_operations;
-use crate::query_planner::ast::normalization::pipeline::flatten_fragments;
-use crate::query_planner::ast::normalization::pipeline::flatten_matching_object_fragments;
 use crate::query_planner::ast::normalization::pipeline::inline_fragment_spreads;
-use crate::query_planner::ast::normalization::pipeline::merge_fields;
-use crate::query_planner::ast::normalization::pipeline::merge_inline_fragments;
 use crate::query_planner::ast::normalization::pipeline::normalize_fields;
-use crate::query_planner::ast::normalization::pipeline::type_expand;
+use crate::query_planner::ast::normalization::pipeline::normalize_selections;
 use crate::query_planner::ast::normalization::pipeline::{
     drop_duplicated_fields, drop_fragment_definitions,
 };
@@ -47,11 +43,7 @@ pub fn normalize_operation_mut(
     normalize_fields(&mut ctx)?;
     inline_fragment_spreads(&mut ctx)?;
     drop_fragment_definitions(&mut ctx)?;
-    flatten_fragments(&mut ctx)?;
-    type_expand(&mut ctx)?;
-    merge_inline_fragments(&mut ctx)?;
-    flatten_matching_object_fragments(&mut ctx)?;
-    merge_fields(&mut ctx)?;
+    normalize_selections(&mut ctx)?;
     drop_duplicated_fields(&mut ctx)?;
 
     Ok(())

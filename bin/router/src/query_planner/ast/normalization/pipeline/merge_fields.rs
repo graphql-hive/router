@@ -66,14 +66,16 @@ fn handle_selection_set<'a>(
 
 /// Whether the selections are merged already, everywhere below them.
 #[derive(Clone, Copy, PartialEq)]
-enum Done {
+pub(super) enum Done {
     No,
+    /// What's below the fields is, the fragments aren't.
+    Fields,
     /// Each item's own selections are, but the items themselves may repeat a field: two
     /// merged selection sets put one after the other.
     BelowItems,
 }
 
-fn merge<'a>(
+pub(super) fn merge<'a>(
     selection_set: &mut SelectionSet<'a, String>,
     done: Done,
 ) -> Result<(), NormalizationError> {
@@ -109,8 +111,8 @@ fn merge<'a>(
                 }
             }
             Selection::InlineFragment(mut inline_fragment) => {
-                if done == Done::No {
-                    merge(&mut inline_fragment.selection_set, Done::No)?;
+                if done != Done::BelowItems {
+                    merge(&mut inline_fragment.selection_set, done)?;
                 }
                 new_items.push(Selection::InlineFragment(inline_fragment));
             }

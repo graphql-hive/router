@@ -72,18 +72,21 @@ pub fn type_expand(ctx: &mut NormalizationContext) -> Result<(), NormalizationEr
             }
         })?;
 
-        handle_selection_set(supergraph, subgraph_name, root, selection_set)?;
+        handle_selection_set(supergraph, subgraph_name, root, selection_set, true)?;
     }
 
     Ok(())
 }
 
+/// With `into_fields` false, what's below the fields is expanded already, only this level and
+/// its fragments are left.
 #[inline]
-fn handle_selection_set(
+pub(super) fn handle_selection_set(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
     type_def: &SupergraphDefinition,
     selection_set: &mut SelectionSet<String>,
+    into_fields: bool,
 ) -> Result<(), NormalizationError> {
     let old_items = std::mem::take(&mut selection_set.items);
     let mut new_items = Vec::with_capacity(old_items.len());
@@ -147,12 +150,16 @@ fn handle_selection_set(
                             possible_object_types,
                             field,
                             &mut new_items,
+                            match into_fields {
+                                true => None,
+                                false => Some(field_def.field_type.inner_type()),
+                            },
                         )?;
                         continue;
                     }
                 }
 
-                if !field.selection_set.items.is_empty() {
+                if into_fields && !field.selection_set.items.is_empty() {
                     let inner_type_name = field_def.field_type.inner_type();
                     let inner_type_def =
                         state.definitions.get(inner_type_name).ok_or_else(|| {
@@ -165,6 +172,7 @@ fn handle_selection_set(
                         subgraph_name,
                         inner_type_def,
                         &mut field.selection_set,
+                        into_fields,
                     )?;
                 }
                 new_items.push(Selection::Field(field));
@@ -178,10 +186,17 @@ fn handle_selection_set(
                             subgraph_name,
                             type_def,
                             &mut frag.selection_set,
+                            into_fields,
                         )?;
                     }
                 } else {
-                    handle_selection_set(state, subgraph_name, type_def, &mut frag.selection_set)?;
+                    handle_selection_set(
+                        state,
+                        subgraph_name,
+                        type_def,
+                        &mut frag.selection_set,
+                        into_fields,
+                    )?;
                 }
                 new_items.push(Selection::InlineFragment(frag));
             }
@@ -301,12 +316,15 @@ fn should_expand_to_objects(
 }
 
 /// The field as one inline fragment per object type, its selections normalized for that type.
+/// `done_for` is the type its selections are done for already, when they are: then only an
+/// object that gives the field another type has its copy looked at, and only on its own level.
 fn expand_to_objects<'a>(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
     possible_object_types: &[&SupergraphObjectType],
     field: Field<'a, String>,
     new_items: &mut Vec<Selection<'a, String>>,
+    done_for: Option<&str>,
 ) -> Result<(), NormalizationError> {
     // a copy for each type, the last one takes the field itself
     let copies = std::iter::repeat_n(field, possible_object_types.len());
@@ -320,12 +338,15 @@ fn expand_to_objects<'a>(
                         type_name: inner_type_name.to_string(),
                     }
                 })?;
-                handle_selection_set(
-                    state,
-                    subgraph_name,
-                    inner_type_def,
-                    &mut new_field.selection_set,
-                )?;
+                if done_for != Some(inner_type_name) {
+                    handle_selection_set(
+                        state,
+                        subgraph_name,
+                        inner_type_def,
+                        &mut new_field.selection_set,
+                        done_for.is_none(),
+                    )?;
+                }
             }
         }
         new_items.push(Selection::InlineFragment(InlineFragment {
