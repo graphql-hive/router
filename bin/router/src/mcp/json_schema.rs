@@ -267,6 +267,7 @@ impl Output<'_, '_> {
                 query::Selection::Field(field) => {
                     let key = field.alias.as_ref().unwrap_or(&field.name).clone();
                     let schema = self.field(type_name, field);
+                    let sure = sure && !is_conditional(&field.directives);
                     if sure && !required.iter().any(|r| r == key.as_str()) {
                         required.push(key.clone().into());
                     }
@@ -278,7 +279,8 @@ impl Output<'_, '_> {
                     });
                     let same = condition.is_none_or(|c| c == type_name);
                     let target = condition.unwrap_or(type_name);
-                    self.collect(target, &inline.selection_set, sure && same, props, required);
+                    let sure = sure && same && !is_conditional(&inline.directives);
+                    self.collect(target, &inline.selection_set, sure, props, required);
                 }
                 query::Selection::FragmentSpread(spread) => {
                     let name = spread.fragment_name.as_str();
@@ -290,14 +292,9 @@ impl Output<'_, '_> {
                     }
                     let query::TypeCondition::On(target) = &fragment.type_condition;
                     let same = target == type_name;
+                    let sure = sure && same && !is_conditional(&spread.directives);
                     let target = target.clone();
-                    self.collect(
-                        &target,
-                        &fragment.selection_set,
-                        sure && same,
-                        props,
-                        required,
-                    );
+                    self.collect(&target, &fragment.selection_set, sure, props, required);
                     self.visiting.remove(name);
                 }
             }
@@ -359,6 +356,13 @@ impl Output<'_, '_> {
     }
 }
 
+/// `@skip` / `@include`: the selection may not be in the response, whatever the variable is.
+fn is_conditional(directives: &[query::Directive]) -> bool {
+    directives
+        .iter()
+        .any(|d| d.name == "skip" || d.name == "include")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +422,46 @@ mod tests {
             json!(["ADMIN", "USER", null])
         );
         assert_eq!(s["properties"]["d"], json!({}));
+    }
+
+    #[test]
+    fn conditional_selections_are_optional() {
+        let schema = schema();
+        let types = type_map(&schema);
+        let doc = op(r#"
+            query($show: Boolean!) {
+              users {
+                id
+                name @include(if: $show)
+                ... on User @skip(if: $show) { role }
+                ...F @include(if: $show)
+              }
+            }
+            fragment F on User { friends { id } }
+        "#);
+        let query::Definition::Operation(query::OperationDefinition::Query(q)) =
+            &doc.definitions[0]
+        else {
+            panic!()
+        };
+        let fragments = doc
+            .definitions
+            .iter()
+            .filter_map(|d| match d {
+                query::Definition::Fragment(f) => Some((f.name.as_str(), f)),
+                _ => None,
+            })
+            .collect();
+        let s = output_schema(&types, "Query", &q.selection_set, &fragments);
+        let user = &s["properties"]["users"]["items"];
+        // only `id` is always there
+        assert_eq!(user["required"], json!(["id"]));
+        for field in ["name", "role", "friends"] {
+            assert!(
+                user["properties"].get(field).is_some(),
+                "{field} is still described"
+            );
+        }
     }
 
     #[test]
