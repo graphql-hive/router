@@ -57,7 +57,9 @@ impl<'doc> OperationVisitor<'doc, ValidationErrorContext> for FieldsOnCorrectTyp
             let field_name = &field.name;
             let type_name = parent_type.name();
 
-            if field.name.starts_with("__") {
+            // the spec's meta fields. Anything else starting with `__` has to be in the schema,
+            // or it's an unknown field like any other
+            if matches!(field_name.as_str(), "__typename" | "__schema" | "__type") {
                 return;
             }
 
@@ -579,5 +581,22 @@ fn forbidden_typename_on_subscription_type() {
     assert_eq!(
         messages,
         vec!["`__typename` may not be included as a root field in a subscription operation"]
+    );
+}
+
+#[test]
+fn unknown_double_underscore_field() {
+    use crate::validation::test_utils::*;
+
+    let plan = create_plan_from_rule(Box::new(FieldsOnCorrectType {}));
+    let errors = test_operation_with_schema(
+        "{ __search(query: \"x\") { coordinate } }",
+        TEST_SCHEMA,
+        &plan,
+    );
+    let messages = get_messages(&errors);
+    assert_eq!(
+        messages,
+        vec!["Cannot query field \"__search\" on type \"QueryRoot\"."]
     );
 }
