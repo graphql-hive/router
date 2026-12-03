@@ -47,6 +47,8 @@ use crate::executor::{
     hooks::on_subgraph_execute::{
         OnSubgraphExecuteEndHookPayload, OnSubgraphExecuteStartHookPayload,
     },
+    hooks::on_supergraph_load::SupergraphOptions,
+    introspection::schema::SchemaMetadata,
     plugin_context::PluginRequestState,
     plugin_trait::{EndControlFlow, StartControlFlow},
     plugins::hooks,
@@ -63,6 +65,14 @@ type WebSocketTargetsBySubgraphMap =
 type StaticEndpointsBySubgraphMap = DashMap<SubgraphName, Arc<str>>;
 type ExpressionEndpointsBySubgraphMap = HashMap<SubgraphName, VrlProgram>;
 type TimeoutsBySubgraph = DashMap<SubgraphName, DurationOrProgram>;
+
+#[derive(Clone, Copy)]
+pub struct ConnectorBuildContext<'a> {
+    pub definitions: &'a crate::query_planner::connectors::ConnectorDefinitions,
+    pub schema: &'a Arc<SchemaMetadata>,
+    pub document: &'a graphql_tools::static_graphql::schema::Document,
+    pub options: &'a SupergraphOptions,
+}
 
 #[derive(Default)]
 struct GlobalSubgraphUrlOverride {
@@ -263,11 +273,7 @@ impl SubgraphExecutorMap {
     #[allow(clippy::too_many_arguments)]
     pub fn from_http_endpoint_map(
         subgraph_endpoint_map: &HashMap<SubgraphName, String>,
-        connectors: Option<(
-            &Arc<crate::query_planner::connectors::ConnectorDefinitions>,
-            &Arc<crate::executor::introspection::schema::SchemaMetadata>,
-            &Arc<graphql_tools::static_graphql::schema::Document>,
-        )>,
+        connectors: Option<ConnectorBuildContext<'_>>,
         traffic_shaping: SupergraphTrafficShapingConfig,
         override_subgraph_urls: OverrideSubgraphUrlsConfig,
         subscriptions: SupergraphSubscriptionsConfig,
@@ -299,8 +305,8 @@ impl SubgraphExecutorMap {
             GlobalSubgraphUrlOverride::new(config.override_subgraph_urls.get_all_url())?;
 
         let connector_runtime = connectors
-            .filter(|(definitions, _, _)| !definitions.synthetic.is_empty())
-            .map(|(_, _, document)| {
+            .filter(|context| !context.definitions.synthetic.is_empty())
+            .map(|context| {
                 HttpClientProvider::new(
                     &config.traffic_shaping,
                     None,
@@ -310,13 +316,19 @@ impl SubgraphExecutorMap {
                 .map(|client| {
                     (
                         Arc::new(client),
-                        Arc::new(connector_input_objects(document)),
+                        Arc::new(connector_input_objects(context.document)),
                     )
                 })
             })
             .transpose()?;
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
-            if let Some((definitions, schema, document)) = connectors {
+            if let Some(ConnectorBuildContext {
+                definitions,
+                schema,
+                document,
+                options,
+            }) = connectors
+            {
                 if let Some(synthetic) = definitions.synthetic.get(subgraph_name) {
                     let (client, input_objects) = connector_runtime
                         .as_ref()
@@ -333,7 +345,8 @@ impl SubgraphExecutorMap {
                         subgraph_executor_map.semaphores_by_origin.clone(),
                         subgraph_executor_map.telemetry_context.clone(),
                         subgraph_executor_map.build_circuit_breaker(subgraph_name)?,
-                    );
+                        &options.connectors,
+                    )?;
                     subgraph_executor_map
                         .connectors
                         .insert(subgraph_name.clone(), connector);
