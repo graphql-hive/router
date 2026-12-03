@@ -252,17 +252,12 @@ impl SearchIndex {
         .collect();
 
         let types = schema.type_map();
+        let mutation_like = mutation_types(schema, &types);
         let mut raw = Vec::new();
         for definition in &schema.definitions {
             match definition {
                 Definition::TypeDefinition(t) if !is_internal_type(t.name()) => {
-                    add_type_docs(
-                        t,
-                        &roots,
-                        schema.mutation_type().map(|m| m.name.as_str()),
-                        &types,
-                        &mut raw,
-                    );
+                    add_type_docs(t, &roots, &mutation_like, &types, &mut raw);
                 }
                 Definition::DirectiveDefinition(d) if !is_builtin_directive(&d.name) => {
                     add_directive_docs(d, &mut raw);
@@ -411,6 +406,10 @@ impl SearchIndex {
     /// The best `limit` hits, best first, scores in 0..1.
     pub fn search(&self, query: &str, limit: usize) -> Vec<Hit<'_>> {
         let mut words = tokenize(query);
+        if words.is_empty() {
+            // "who did this": nothing but stop words, better to match on them than on nothing
+            words = tokenize_with(query, false);
+        }
         words.dedup();
         let wants_list = words.iter().any(|w| LIST_WORDS.contains(&w.as_str()));
         // "star a repository", "refund an order": the first word is the action
@@ -822,16 +821,52 @@ fn tokens_of(text: Option<&String>) -> Vec<String> {
     tokens
 }
 
+/// The mutation type plus its namespaces: `Mutation.card: CardMutation` groups the card
+/// mutations under `CardMutation`. A type counts as one when a mutation root field returns it
+/// and either its name says so, or the field takes nothing and most of the type's own fields
+/// take arguments (actions, not a payload to read).
+fn mutation_types<'a>(
+    schema: &'a Document,
+    types: &HashMap<&'a str, &'a TypeDefinition>,
+) -> HashSet<&'a str> {
+    let mut out = HashSet::new();
+    let Some(mutation) = schema.mutation_type() else {
+        return out;
+    };
+    out.insert(mutation.name.as_str());
+    for field in &mutation.fields {
+        let name = field.field_type.inner_type();
+        let Some(TypeDefinition::Object(object)) = types.get(name) else {
+            continue;
+        };
+        if is_plumbing(name) || name.ends_with("Result") {
+            continue;
+        }
+        let named_so = name.ends_with("Mutation") || name.ends_with("Mutations");
+        let with_args = object
+            .fields
+            .iter()
+            .filter(|f| !f.arguments.is_empty())
+            .count();
+        let acts = field.arguments.is_empty() && with_args * 2 >= object.fields.len().max(1);
+        if named_so || acts {
+            out.insert(name);
+        }
+    }
+    out
+}
+
 fn add_type_docs(
     t: &TypeDefinition,
     roots: &[&str],
-    mutation_type: Option<&str>,
+    mutation_like: &HashSet<&str>,
     types: &HashMap<&str, &TypeDefinition>,
     docs: &mut Vec<RawDoc>,
 ) {
     let type_name = t.name();
-    let is_root = roots.contains(&type_name);
-    let is_mutation = mutation_type == Some(type_name);
+    let is_mutation = mutation_like.contains(type_name);
+    // a namespace's fields are entry points as much as the root's own
+    let is_root = roots.contains(&type_name) || is_mutation;
     let type_tokens = tokenize(type_name);
     let mut children = Vec::new();
 
@@ -1093,11 +1128,22 @@ fn edges(t: &TypeDefinition) -> Vec<(Option<String>, &str)> {
 /// `createPullRequest` -> `create pull request`, `user_ids` -> `user id`, descriptions word by
 /// word. Lowercase, stemmed, no stop words.
 pub fn tokenize(text: &str) -> Vec<String> {
+    tokenize_with(text, true)
+}
+
+/// `skip_stop_words: false` keeps them, for a query made of nothing else.
+fn tokenize_with(text: &str, skip_stop_words: bool) -> Vec<String> {
     let mut out = Vec::new();
     for chunk in text.split(|c: char| !c.is_alphanumeric()) {
         for word in split_case(chunk) {
             let word = word.to_lowercase();
-            if word.len() < 2 || STOP_WORDS.contains(&word.as_str()) {
+            if word.len() < 2 || (skip_stop_words && STOP_WORDS.contains(&word.as_str())) {
+                continue;
+            }
+            // `unarchive` is `un` + `archive`: it matches "archive" and the undo words
+            if let Some(rest) = un_prefixed(&word) {
+                out.push("un".to_string());
+                out.push(stem(rest));
                 continue;
             }
             out.push(stem(&word));
@@ -1105,6 +1151,18 @@ pub fn tokenize(text: &str) -> Vec<String> {
     }
     out
 }
+
+/// The word after a reversing `un`: `unarchive` -> `archive`, `unfollow` -> `follow`. Not
+/// `unique`, `union`, `under...`, where `un` isn't a prefix.
+fn un_prefixed(word: &str) -> Option<&str> {
+    let rest = word.strip_prefix("un")?;
+    if rest.len() < 4 || NOT_UN_PREFIXED.iter().any(|w| word.starts_with(w)) {
+        return None;
+    }
+    Some(rest)
+}
+
+const NOT_UN_PREFIXED: &[&str] = &["under", "uni", "until", "unless", "unti"];
 
 fn split_case(chunk: &str) -> Vec<&str> {
     let chars: Vec<(usize, char)> = chunk.char_indices().collect();
@@ -1288,6 +1346,8 @@ const SYNONYMS: &[&[&str]] = &[
     &["repository", "repo"],
     &["cancel", "abort"],
     &["close", "resolve"],
+    // what an `un...` name does
+    &["un", "undo", "revert", "again", "back", "restore"],
     // the verb and the noun, which stemming doesn't line up
     &["subscribe", "subscription"],
     &["fulfill", "fulfillment"],
@@ -1374,6 +1434,12 @@ mod tests {
         );
         assert_eq!(tokenize("user_ids"), vec!["user", "id"]);
         assert_eq!(tokenize("HTTPStatusCode"), vec!["http", "status", "code"]);
+        assert_eq!(
+            tokenize("unarchiveRepository"),
+            vec!["un", "archive", "repository"]
+        );
+        assert_eq!(tokenize("uniqueId"), vec!["unique", "id"]);
+        assert_eq!(tokenize("underline"), vec!["underline"]);
         assert_eq!(
             tokenize("fulfillmentCreateV2"),
             vec!["fulfillment", "create"]
@@ -1625,9 +1691,12 @@ mod tests {
         let schema = parse_schema::<String>(&sdl).unwrap().into_static();
         let index = SearchIndex::build(&schema);
         let (mut at1, mut at3, mut at5) = (0, 0, 0);
+        // mean reciprocal rank: 1 for a first place, 1/2 for second, ... 0 when not found
+        let mut reciprocal_ranks = 0.0;
         for (query, expected) in cases {
             let hits = index.search(query, usize::MAX);
             let rank = hits.iter().position(|h| expected.contains(&h.coordinate));
+            reciprocal_ranks += rank.map_or(0.0, |r| 1.0 / (r + 1) as f64);
             match rank {
                 Some(0) => at1 += 1,
                 Some(1..=2) => at3 += 1,
@@ -1645,8 +1714,58 @@ mod tests {
         let recall1 = at1 as f64 / n;
         let recall3 = (at1 + at3) as f64 / n;
         let recall5 = (at1 + at3 + at5) as f64 / n;
-        println!("{schema_file}: recall@1 {recall1:.2}, @3 {recall3:.2}, @5 {recall5:.2}");
+        let mrr = reciprocal_ranks / n;
+        println!(
+            "{schema_file}: recall@1 {recall1:.2}, @3 {recall3:.2}, @5 {recall5:.2}, MRR {mrr:.2} ({} questions)",
+            cases.len()
+        );
         (recall1, recall3, recall5)
+    }
+
+    /// Questions written without looking at the ranking code, so tuning against the sets above
+    /// can't quietly overfit. Run with `--no-capture` to see every miss.
+    #[test]
+    fn accuracy_held_out() {
+        let path = format!(
+            "{}/src/executor/introspection/search_eval_heldout.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let raw = std::fs::read_to_string(path).unwrap();
+        let sets: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        for (schema_file, cases) in &sets {
+            let owned: Vec<(String, Vec<String>)> = cases
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    let q = c["q"].as_str().unwrap().to_string();
+                    let expected = c["expected"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e.as_str().unwrap().to_string())
+                        .collect();
+                    (q, expected)
+                })
+                .collect();
+            let expected: Vec<Vec<&str>> = owned
+                .iter()
+                .map(|(_, e)| e.iter().map(String::as_str).collect())
+                .collect();
+            let cases: Vec<(&str, &[&str])> = owned
+                .iter()
+                .zip(&expected)
+                .map(|((q, _), e)| (q.as_str(), e.as_slice()))
+                .collect();
+            let (_, _, r5) = evaluate(schema_file, &cases);
+            // the floor sits under today's numbers (0.55 to 0.60): it catches regressions,
+            // it's not a target. Don't tune the ranking against these questions, that's what
+            // keeps them honest
+            assert!(
+                r5 >= 0.5,
+                "{schema_file}: held-out recall@5 dropped to {r5}"
+            );
+        }
     }
 
     #[test]
