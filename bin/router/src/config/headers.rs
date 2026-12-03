@@ -50,6 +50,10 @@ pub static NEVER_JOIN_HEADERS: &[&str] = &["set-cookie", "www-authenticate"];
 #[schemars(example = headers_example_1())]
 #[non_exhaustive]
 pub struct HeadersConfig {
+    /// Request header rules for Apollo Connectors. Subgraph rules do not apply to connectors.
+    #[serde(default)]
+    pub connector: super::connectors::ConnectorHeadersConfig,
+
     /// Rules applied to all subgraphs (global defaults).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all: Option<HeaderRules>,
@@ -65,6 +69,7 @@ pub struct HeadersConfig {
 
 fn headers_example_1() -> HeadersConfig {
     HeadersConfig {
+        connector: Default::default(),
         all: Some(HeaderRules {
             request: Some(vec![
                 RequestHeaderRule::Propagate(RequestPropagateRule {

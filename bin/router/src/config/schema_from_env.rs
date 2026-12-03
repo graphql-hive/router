@@ -44,7 +44,7 @@ fn augment_field_map(map: &mut Map<String, Value>) {
     recurse_into_properties_and_items(map);
     recurse_into_union_branches(map);
 
-    if !is_object_or_array_only(map) {
+    if !map.is_empty() && !is_object_or_array_only(map) {
         add_from_env_alternative(map);
     }
 }
@@ -55,8 +55,10 @@ fn recurse_into_properties_and_items(map: &mut Map<String, Value>) {
             augment_field_value(value);
         }
     }
-    if let Some(items) = map.get_mut("items") {
-        augment_field_value(items);
+    for key in ["items", "additionalProperties"] {
+        if let Some(value) = map.get_mut(key) {
+            augment_field_value(value);
+        }
     }
 }
 
@@ -184,6 +186,22 @@ mod tests {
         };
         augment_field_map(&mut map);
         Value::Object(map)
+    }
+
+    #[test]
+    fn augments_typed_map_entries_without_restricting_free_form_json() {
+        let result = augmented(json!({
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "max_requests": {"type": "integer"},
+                    "$config": {"type": "object", "additionalProperties": true}
+                }
+            }
+        }));
+        let properties = &result["additionalProperties"]["properties"];
+        assert!(properties["max_requests"]["oneOf"][1]["properties"]["from_env"].is_object());
+        assert_eq!(properties["$config"]["additionalProperties"], true);
     }
 
     #[test]
