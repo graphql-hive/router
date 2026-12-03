@@ -423,4 +423,94 @@ mod mcp_e2e_tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[ntex::test]
+    async fn hive_app_deployment_source() {
+        let mut cdn = mockito::Server::new_async().await;
+        let manifest = |active: bool| {
+            json!({
+                "id": "1",
+                "appName": "web",
+                "appVersion": "1.0.0",
+                "isActive": active,
+                "documentHashes": ["h1", "h2"]
+            })
+            .to_string()
+        };
+        let active = cdn
+            .mock("GET", "/apps/web/1.0.0")
+            .match_header("x-hive-cdn-key", "cdn_key")
+            .with_body(manifest(true))
+            .create();
+        // documents are fetched once, the manifest on every poll
+        let h1 = cdn
+            .mock("GET", "/apps/web/1.0.0/h1")
+            .with_body(
+                r#"
+                """
+                Every user.
+                """
+                query Users { users { id } }
+                "#,
+            )
+            .expect(1)
+            .create();
+        let h2 = cdn
+            .mock("GET", "/apps/web/1.0.0/h2")
+            .with_body("query Me { me { id } }")
+            .expect(1)
+            .create();
+
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                r#"
+                mcp:
+                  enabled: true
+                  poll_interval: 100ms
+                  operations:
+                    - hive:
+                        app: web
+                        version: 1.0.0
+                        endpoint: http://{}
+                        key: cdn_key
+                "#,
+                cdn.host_with_port()
+            ))
+            .build()
+            .start()
+            .await;
+
+        let list = || async {
+            router
+                .send_post_request("/mcp", rpc("tools/list", json!({})), None)
+                .await
+                .json_body()
+                .await
+        };
+        let tools = list().await;
+        assert_eq!(tool_names(&tools), vec!["me", "users"], "{tools}");
+        assert_eq!(tools["result"]["tools"][1]["description"], "Every user.");
+
+        let res = router
+            .send_post_request("/mcp", call("users", json!({})), None)
+            .await
+            .json_body()
+            .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+
+        ntex::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(tool_names(&list().await), vec!["me", "users"]);
+        h1.assert();
+        h2.assert();
+
+        // a retired version serves nothing
+        active.remove();
+        cdn.mock("GET", "/apps/web/1.0.0")
+            .with_body(manifest(false))
+            .create();
+        ntex::time::sleep(Duration::from_millis(150)).await;
+        assert!(tool_names(&list().await).is_empty());
+    }
 }

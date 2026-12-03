@@ -3,7 +3,7 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::config::primitives::file_path::FilePath;
+use crate::config::primitives::{file_path::FilePath, single_or_multiple::SingleOrMultiple};
 
 /// Model Context Protocol (MCP) server, so AI agents can call the graph.
 ///
@@ -64,6 +64,25 @@ pub enum McpOperationsSource {
     /// format). It's a release, so it's all or nothing: one broken operation rejects the new
     /// manifest and the last good one keeps serving.
     Manifest(FilePath),
+    /// An app deployment from Hive Console, read from the CDN. All or nothing like `manifest`.
+    /// A retired version serves no tools.
+    Hive(McpHiveSource),
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct McpHiveSource {
+    /// The app deployment's name.
+    pub app: String,
+    /// The app deployment's version.
+    pub version: String,
+    /// The CDN endpoint of the Hive Console target. Can also be set using the `HIVE_CDN_ENDPOINT`
+    /// environment variable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<SingleOrMultiple<String>>,
+    /// The CDN access token. Can also be set using the `HIVE_CDN_KEY` environment variable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Default)]
@@ -164,6 +183,9 @@ mod tests {
 operations:
   - directory: ./src
   - manifest: ./Cargo.toml
+  - hive:
+      app: web
+      version: 1.2.0
 poll_interval: 2s
 explore:
   enabled: true
@@ -182,6 +204,10 @@ auth:
             config.operations[1],
             McpOperationsSource::Manifest(_)
         ));
+        let McpOperationsSource::Hive(hive) = &config.operations[2] else {
+            panic!("expected a hive source");
+        };
+        assert_eq!((hive.app.as_str(), hive.version.as_str()), ("web", "1.2.0"));
         assert_eq!(config.poll_interval, Duration::from_secs(2));
         assert_eq!(config.explore.execute, McpExecuteMode::Queries);
         assert_eq!(config.auth.unwrap().resource, "https://api.example.com/mcp");

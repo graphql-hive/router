@@ -8,18 +8,21 @@ use std::{
     sync::Arc,
 };
 
+use futures::{StreamExt, TryStreamExt};
 use graphql_tools::{
     parser::parse_query,
     static_graphql::{query, schema},
     validation::{utils::ValidationError, validate::validate, validate::ValidationPlan},
 };
-use hive_console_sdk::expressions::lib::CompileExpression;
+use hive_console_sdk::{
+    expressions::lib::CompileExpression, persisted_documents::PersistedDocumentsManager,
+};
 use serde_json::{json, Map, Value};
 use tracing::{error, warn};
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::{
-    config::mcp::McpOperationsSource,
+    config::mcp::{McpHiveSource, McpOperationsSource},
     mcp::{
         front_matter::{self, Annotations, OperationMeta, VariableMeta},
         json_schema::{self, InputProperty, TypeMap},
@@ -103,6 +106,8 @@ pub struct SourceDocument {
 /// A source as last read, plus the last version that built fine (manifests fall back to it).
 pub struct LoadedSource {
     pub config: McpOperationsSource,
+    /// The CDN client of a `hive` source.
+    pub cdn: Option<PersistedDocumentsManager>,
     pub hash: u64,
     pub current: Arc<Vec<SourceDocument>>,
     pub last_good: Option<Arc<Vec<SourceDocument>>>,
@@ -110,14 +115,18 @@ pub struct LoadedSource {
 
 impl LoadedSource {
     fn strict(&self) -> bool {
-        matches!(self.config, McpOperationsSource::Manifest(_))
+        !matches!(self.config, McpOperationsSource::Directory(_))
     }
-}
 
-pub async fn read_source(source: &McpOperationsSource) -> Result<Vec<SourceDocument>, String> {
-    match source {
-        McpOperationsSource::Directory(path) => read_directory(Path::new(&path.absolute)).await,
-        McpOperationsSource::Manifest(path) => read_manifest(&path.absolute).await,
+    pub async fn read(&self) -> Result<Vec<SourceDocument>, String> {
+        match (&self.config, &self.cdn) {
+            (McpOperationsSource::Directory(path), _) => {
+                read_directory(Path::new(&path.absolute)).await
+            }
+            (McpOperationsSource::Manifest(path), _) => read_manifest(&path.absolute).await,
+            (McpOperationsSource::Hive(hive), Some(cdn)) => read_hive(hive, cdn).await,
+            (McpOperationsSource::Hive(_), None) => Err("hive source has no CDN client".into()),
+        }
     }
 }
 
@@ -177,6 +186,52 @@ async fn read_manifest(path: &str) -> Result<Vec<SourceDocument>, String> {
     Ok(documents)
 }
 
+/// The app deployment manifest Console puts on the CDN at `apps/<app>/<version>`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HiveManifest {
+    is_active: bool,
+    document_hashes: Vec<String>,
+}
+
+async fn read_hive(
+    source: &McpHiveSource,
+    cdn: &PersistedDocumentsManager,
+) -> Result<Vec<SourceDocument>, String> {
+    let app = format!("{}~{}", source.app, source.version);
+    // the manifest flips to inactive when the version is retired, so it's never cached
+    let raw = cdn
+        .fetch_uncached(&app)
+        .await
+        .map_err(|err| format!("can't fetch the manifest of app deployment {app}: {err}"))?;
+    let manifest: HiveManifest = serde_json::from_str(&raw)
+        .map_err(|err| format!("can't parse the manifest of app deployment {app}: {err}"))?;
+    if !manifest.is_active {
+        warn!(target: LOG_TARGET, app, "app deployment is retired, none of its tools are served");
+        return Ok(Vec::new());
+    }
+
+    // documents never change for a hash, the CDN client caches them
+    let mut documents: Vec<SourceDocument> =
+        futures::stream::iter(manifest.document_hashes.into_iter().map(|hash| {
+            let id = format!("{app}~{hash}");
+            async move {
+                match cdn.resolve_document(&id).await {
+                    Ok(text) => Ok(SourceDocument {
+                        origin: id,
+                        text: text.into(),
+                    }),
+                    Err(err) => Err(format!("can't fetch document {id}: {err}")),
+                }
+            }
+        }))
+        .buffer_unordered(16)
+        .try_collect()
+        .await?;
+    documents.sort_by(|a, b| a.origin.cmp(&b.origin));
+    Ok(documents)
+}
+
 pub fn hash_documents(documents: &[SourceDocument]) -> u64 {
     let mut hasher = Xxh3::new();
     for d in documents {
@@ -193,7 +248,7 @@ pub struct BuildContext<'a> {
 }
 
 /// Builds every source's tools. A directory skips what's broken, a manifest is all or
-/// nothing and falls back to its last good version.
+/// nothing (manifest, hive) and falls back to its last good version.
 pub fn build_tool_set(ctx: &BuildContext, sources: &mut [LoadedSource]) -> ToolSet {
     let mut tools: Vec<Arc<Tool>> = Vec::new();
     let mut names = HashSet::new();

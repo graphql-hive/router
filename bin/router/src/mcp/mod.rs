@@ -11,7 +11,10 @@ mod tools;
 
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
-use hive_console_sdk::expressions::lib::{ExecutableProgram, ToVrlValue};
+use hive_console_sdk::{
+    expressions::lib::{ExecutableProgram, ToVrlValue},
+    persisted_documents::PersistedDocumentsManager,
+};
 use http::{header::CONTENT_TYPE, Method};
 use ntex::{
     http::body::{Body, ResponseBody},
@@ -21,7 +24,10 @@ use serde_json::{json, Map, Value};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    config::mcp::McpConfig,
+    config::{
+        mcp::{McpConfig, McpHiveSource, McpOperationsSource},
+        persisted_documents::PersistedDocumentsHiveStorageConfig,
+    },
     consts::ROUTER_VERSION,
     executor::{
         execution::client_request_details::ntex_header_map_to_vrl_value,
@@ -35,6 +41,7 @@ use crate::{
         error::handle_pipeline_error,
         header::{ResponseMode, SingleContentType},
         operation::{execute_operation, OperationOutcome, OperationRequest, Transport},
+        persisted_documents::resolve::hive::build_manager,
         usage_reporting,
     },
     schema_state::SelectedSupergraph,
@@ -82,13 +89,20 @@ impl McpRuntime {
         let sources = config
             .operations
             .iter()
-            .map(|source| LoadedSource {
-                config: source.clone(),
-                hash: 0,
-                current: Arc::new(Vec::new()),
-                last_good: None,
+            .map(|source| {
+                let cdn = match source {
+                    McpOperationsSource::Hive(hive) => Some(hive_cdn(hive)?),
+                    _ => None,
+                };
+                Ok(LoadedSource {
+                    config: source.clone(),
+                    cdn,
+                    hash: 0,
+                    current: Arc::new(Vec::new()),
+                    last_good: None,
+                })
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         Ok(Some(Self {
             config,
             state: tokio::sync::Mutex::new(State {
@@ -146,12 +160,27 @@ impl McpRuntime {
     }
 }
 
+/// The CDN client of a `hive` source, from its own endpoint and key or `HIVE_CDN_ENDPOINT` /
+/// `HIVE_CDN_KEY`.
+fn hive_cdn(source: &McpHiveSource) -> Result<PersistedDocumentsManager, String> {
+    let mut config: PersistedDocumentsHiveStorageConfig =
+        serde_json::from_value(json!({})).expect("every field has a default");
+    config.endpoint = source.endpoint.clone();
+    config.key = source.key.clone();
+    build_manager(&config).map_err(|err| {
+        format!(
+            "mcp hive source ({}@{}): set endpoint and key on it, or HIVE_CDN_ENDPOINT / HIVE_CDN_KEY: {err}",
+            source.app, source.version
+        )
+    })
+}
+
 /// Re-reads every source, returns whether anything changed. A source that can't be read keeps
 /// what it had.
 async fn reload_sources(sources: &mut [LoadedSource]) -> bool {
     let mut changed = false;
     for source in sources.iter_mut() {
-        let documents = match tools::read_source(&source.config).await {
+        let documents = match source.read().await {
             Ok(documents) => documents,
             Err(err) => {
                 error!(target: LOG_TARGET, "{err}, keeping what was loaded before");

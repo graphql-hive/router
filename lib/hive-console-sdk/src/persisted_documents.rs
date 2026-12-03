@@ -159,6 +159,25 @@ impl PersistedDocumentsManager {
         Err(PersistedDocumentsError::DocumentNotFound)
     }
 
+    /// Fetches a CDN artifact under `apps/`, skipping the caches. For things that change, like an
+    /// app deployment manifest (`appName~appVersion`).
+    pub async fn fetch_uncached(
+        &self,
+        document_id: &str,
+    ) -> Result<String, PersistedDocumentsError> {
+        let mut last_error = PersistedDocumentsError::Unknown;
+        for (endpoint, circuit_breaker) in self.endpoints_with_circuit_breakers.iter() {
+            match self
+                .resolve_from_endpoint(endpoint, document_id, circuit_breaker)
+                .await
+            {
+                Ok(document) => return Ok(document),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+
     /// Resolves the document from the cache, or from the CDN
     pub async fn resolve_document(
         &self,
