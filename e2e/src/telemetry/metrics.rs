@@ -733,19 +733,28 @@ async fn test_otlp_all_metrics_path_attribute_names() {
         ),
         (
             names::HTTP_CLIENT_REQUEST_DURATION,
-            &[labels::HTTP_RESPONSE_STATUS_CODE][..],
+            &[
+                labels::HTTP_RESPONSE_STATUS_CODE,
+                labels::CONNECTOR_SOURCE_NAME,
+            ][..],
         ),
         (
             names::HTTP_CLIENT_REQUEST_BODY_SIZE,
-            &[labels::HTTP_RESPONSE_STATUS_CODE][..],
+            &[
+                labels::HTTP_RESPONSE_STATUS_CODE,
+                labels::CONNECTOR_SOURCE_NAME,
+            ][..],
         ),
         (
             names::HTTP_CLIENT_RESPONSE_BODY_SIZE,
-            &[labels::HTTP_RESPONSE_STATUS_CODE][..],
+            &[
+                labels::HTTP_RESPONSE_STATUS_CODE,
+                labels::CONNECTOR_SOURCE_NAME,
+            ][..],
         ),
         (
             names::HTTP_CLIENT_ACTIVE_REQUESTS,
-            &[labels::HTTP_RESPONSE_STATUS_CODE][..],
+            &[labels::CONNECTOR_SOURCE_NAME][..],
         ),
         (names::PARSE_CACHE_REQUESTS_TOTAL, &[][..]),
         (names::PARSE_CACHE_DURATION, &[][..]),
@@ -838,17 +847,20 @@ async fn test_otlp_all_metrics_happy_path_attribute_names() {
         (names::HTTP_SERVER_ACTIVE_REQUESTS, &[][..]),
         (
             names::HTTP_CLIENT_REQUEST_DURATION,
-            &[labels::ERROR_TYPE][..],
+            &[labels::ERROR_TYPE, labels::CONNECTOR_SOURCE_NAME][..],
         ),
         (
             names::HTTP_CLIENT_REQUEST_BODY_SIZE,
-            &[labels::ERROR_TYPE][..],
+            &[labels::ERROR_TYPE, labels::CONNECTOR_SOURCE_NAME][..],
         ),
         (
             names::HTTP_CLIENT_RESPONSE_BODY_SIZE,
-            &[labels::ERROR_TYPE][..],
+            &[labels::ERROR_TYPE, labels::CONNECTOR_SOURCE_NAME][..],
         ),
-        (names::HTTP_CLIENT_ACTIVE_REQUESTS, &[][..]),
+        (
+            names::HTTP_CLIENT_ACTIVE_REQUESTS,
+            &[labels::CONNECTOR_SOURCE_NAME][..],
+        ),
         (names::PARSE_CACHE_REQUESTS_TOTAL, &[][..]),
         (names::PARSE_CACHE_DURATION, &[][..]),
         (names::PARSE_CACHE_SIZE, &[][..]),

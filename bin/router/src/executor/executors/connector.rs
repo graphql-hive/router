@@ -17,8 +17,10 @@ use http::{
     header, response::Parts, HeaderMap, HeaderName, HeaderValue as HttpHeaderValue, Request, Uri,
 };
 use http_body_util::Full;
+use hyper::body::Body;
 use serde_json::{json, Map, Value};
 use tokio::{sync::Semaphore, time::Instant};
+use tracing::Instrument;
 
 use crate::{
     config::{connectors::parse_override_url, traffic_shaping::AcceptEncodingConfig},
@@ -34,10 +36,14 @@ use crate::{
     },
     query_planner::connectors::{
         expand::SyntheticSubgraph,
-        mapping::{Problem, Selection, Variables},
+        mapping::{Selection, Variables},
         Connector, ConnectorGraph, Header, HeaderValue, Source,
     },
-    telemetry::{logging::targets, TelemetryContext},
+    telemetry::{
+        logging::targets,
+        traces::spans::{connector::operation_span, http_request::HttpClientRequestSpan, otel_int},
+        TelemetryContext,
+    },
     vrl::expressions::DurationOrProgram,
 };
 
@@ -52,13 +58,14 @@ use super::{
 };
 
 pub(super) struct ConnectorExecutor {
-    name: String,
     connector: Arc<Connector>,
+    url_template: String,
+    static_origin: bool,
     source: Option<Arc<Source>>,
     override_url: Option<Uri>,
     mapping_config: Value,
     env: Value,
-    service: String,
+    pub(super) service: String,
     coordinate: String,
     schema: Arc<SchemaMetadata>,
     arguments: Vec<schema::InputValue>,
@@ -125,6 +132,14 @@ struct Invocation<'a> {
 }
 
 impl ConnectorExecutor {
+    pub(super) fn operation_span(&self) -> tracing::Span {
+        operation_span(
+            &self.service,
+            self.source.as_ref().map(|source| source.name.as_str()),
+            &self.coordinate,
+        )
+    }
+
     pub(super) async fn execute(
         &self,
         request: SubgraphExecutionRequest<'_>,
@@ -418,9 +433,23 @@ impl ConnectorExecutor {
                 })
                 .collect(),
         );
+        let url_template = connector.http.as_ref().map_or_else(String::new, |http| {
+            http.url.telemetry_path_template(source.is_none())
+        });
+        let static_origin = override_url.is_some()
+            || source.as_ref().map_or_else(
+                || {
+                    connector
+                        .http
+                        .as_ref()
+                        .is_some_and(|http| http.url.has_static_url_origin())
+                },
+                |source| source.http.base_url.has_static_url_origin(),
+            );
         Ok(Self {
-            name,
             connector,
+            url_template,
+            static_origin,
             source,
             override_url,
             mapping_config,
@@ -464,10 +493,23 @@ impl ConnectorExecutor {
         let connector = &self.connector;
         let source = self.source.as_deref();
         let Some(http) = connector.http.as_ref() else {
-            return Ok(evaluate(&connector.selection, &json!({}), &vars).unwrap_or(Value::Null));
+            let mut problems = MappingProblems {
+                executor: self,
+                phase: "virtual",
+                count: 0,
+            };
+            return Ok(
+                evaluate(&connector.selection, &json!({}), &vars, &mut problems.count)
+                    .unwrap_or(Value::Null),
+            );
         };
         let failure = |kind, context: Option<(u16, &Value, &Variables)>| {
-            Box::new(response::failure(self, kind, context))
+            Box::new(response::failure(self, kind, context, &mut 0))
+        };
+        let mut problems = MappingProblems {
+            executor: self,
+            phase: "request",
+            count: 0,
         };
         let request = request::build(
             source.map(|source| &source.http),
@@ -476,6 +518,7 @@ impl ConnectorExecutor {
             &self.headers,
             invocation.incoming,
             &vars,
+            &mut problems.count,
             |headers| {
                 for rule in &self.configured_headers {
                     rule.apply(&invocation.header_context, headers)?;
@@ -487,6 +530,7 @@ impl ConnectorExecutor {
             self.log_failure(ConnectorFailure::Request);
             failure(ConnectorFailure::Request, None)
         })?;
+        drop(problems);
         if let Some((key, limit)) = &self.budget {
             let (rejected, first) = {
                 let mut admitted = invocation
@@ -528,27 +572,37 @@ impl ConnectorExecutor {
                 Some((status, &Value::Null, &vars)),
             )
         })?;
+        let mut problems = MappingProblems {
+            executor: self,
+            phase: "response",
+            count: 0,
+        };
         let success = connector
             .is_success
             .as_ref()
             .or_else(|| source.and_then(|source| source.is_success.as_ref()));
         let success = success.map_or_else(
             || parts.status.is_success(),
-            |selection| match evaluate(selection, &data, &vars) {
+            |selection| match evaluate(selection, &data, &vars, &mut problems.count) {
                 Some(Value::Bool(success)) => success,
                 _ => {
-                    tracing::debug!(coordinate = %self.coordinate, "connector isSuccess did not evaluate to a boolean");
+                    problems.count += 1;
                     false
                 }
             },
         );
         if success {
-            Ok(evaluate(&connector.selection, &data, &vars).unwrap_or(Value::Null))
+            Ok(
+                evaluate(&connector.selection, &data, &vars, &mut problems.count)
+                    .unwrap_or(Value::Null),
+            )
         } else {
-            Err(failure(
+            Err(Box::new(response::failure(
+                self,
                 ConnectorFailure::Status,
                 Some((status, &data, &vars)),
-            ))
+                &mut problems.count,
+            )))
         }
     }
 
@@ -574,12 +628,14 @@ impl ConnectorExecutor {
         });
         let remaining =
             || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let (host, port) = endpoint_host_port(request.uri());
+        let authority = self
+            .static_origin
+            .then(|| endpoint_host_port(request.uri()));
         let wait = self
             .telemetry
             .metrics
             .connection_limit
-            .slot_wait(&self.name, host, port);
+            .slot_wait_attributed(&self.service, authority);
         let (_permit, _) = acquire_slot(slot.as_deref(), remaining(), &wait)
             .await
             .map_err(|_| fail(ConnectorFailure::Timeout, None))?;
@@ -587,25 +643,91 @@ impl ConnectorExecutor {
             return Err(fail(ConnectorFailure::Timeout, None));
         }
         let send = async {
-            if let Some(value) = DEFAULT_ACCEPT_ENCODING.as_ref() {
-                request
-                    .headers_mut()
-                    .entry(header::ACCEPT_ENCODING)
-                    .or_insert_with(|| value.clone());
-            }
-            let response = self
-                .client
-                .request(request, remaining())
-                .await
-                .map_err(|_| fail(ConnectorFailure::Timeout, None))?
-                .map_err(|_| fail(ConnectorFailure::Transport, None))?;
-            let (parts, body) = response.into_parts();
-            let status = Some(parts.status.as_u16());
-            let bytes =
-                response::read_http_body(&parts.headers, body, self.response_size_limit, deadline)
+            let authority = self
+                .static_origin
+                .then(|| endpoint_host_port(request.uri()));
+            let source = self.source.as_ref().map(|source| source.name.as_str());
+            let span = HttpClientRequestSpan::for_connector(
+                &request,
+                &self.service,
+                source,
+                &self.url_template,
+                authority,
+            );
+            let mut capture = self.telemetry.metrics.http_client.capture_attributed(
+                &request,
+                request.body().size_hint().exact().unwrap_or_default(),
+                Some(&self.service),
+                source,
+                authority,
+            );
+            let started = Instant::now();
+            let (result, size, error_type) = async {
+                self.telemetry
+                    .inject_context_into_http_headers(request.headers_mut());
+                if let Some(value) = DEFAULT_ACCEPT_ENCODING.as_ref() {
+                    request
+                        .headers_mut()
+                        .entry(header::ACCEPT_ENCODING)
+                        .or_insert_with(|| value.clone());
+                }
+                let result = async {
+                    let response = self
+                        .client
+                        .request(request, remaining())
+                        .await
+                        .map_err(|_| fail(ConnectorFailure::Timeout, None))?
+                        .map_err(|_| fail(ConnectorFailure::Transport, None))?;
+                    let (parts, body) = response.into_parts();
+                    let status = parts.status.as_u16();
+                    capture.record_connector_response_head(status, parts.version);
+                    span.record("http.response.status_code", otel_int(status));
+                    span.record(
+                        "network.protocol.version",
+                        crate::telemetry::utils::http::HttpVersionAsStr::as_static_str(
+                            &parts.version,
+                        ),
+                    );
+                    let (bytes, size) = response::read_http_body(
+                        &parts.headers,
+                        body,
+                        self.response_size_limit,
+                        deadline,
+                    )
                     .await
-                    .map_err(|kind| fail(kind, status))?;
-            Ok((parts, bytes))
+                    .map_err(|kind| fail(kind, Some(status)))?;
+                    Ok::<_, (ConnectorFailure, Option<u16>)>((parts, bytes, size))
+                }
+                .await;
+                match result {
+                    Ok((parts, bytes, size)) => {
+                        if parts.status.is_client_error() || parts.status.is_server_error() {
+                            span.record_error(parts.status.as_str());
+                        } else {
+                            span.record("otel.status_code", "Ok");
+                        }
+                        span.record("http.response.body.size", otel_int(size));
+                        (Ok((parts, bytes)), Some(size), None)
+                    }
+                    Err((kind, status)) => (
+                        Err((kind, status)),
+                        None,
+                        Some(match kind {
+                            ConnectorFailure::Timeout => "timeout",
+                            ConnectorFailure::ResponseSizeLimit => "response_size_limit",
+                            ConnectorFailure::Response => "response_body_error",
+                            _ => "http_client_error",
+                        }),
+                    ),
+                }
+            }
+            .instrument(span.span.clone())
+            .await;
+            if let Some(error) = error_type {
+                span.record_error(error);
+            }
+            capture.finish_connector(size, started.elapsed(), error_type);
+            result
         };
         if let Some(breaker) = &self.circuit_breaker {
             let mut result = None;
@@ -754,18 +876,35 @@ fn header_variable(headers: &HeaderMap, allowed: &HashSet<String>) -> Value {
     json!({"headers": headers})
 }
 
-fn evaluate(selection: &Selection, input: &Value, vars: &Variables) -> Option<Value> {
+fn evaluate(
+    selection: &Selection,
+    input: &Value,
+    vars: &Variables,
+    count: &mut usize,
+) -> Option<Value> {
     let (value, problems) = selection.apply(input, vars);
-    record_problems(&problems);
+    *count += problems.len();
     value
 }
 
-fn record_problems(problems: &[Problem]) {
-    if !problems.is_empty() {
-        // messages and paths can contain values from the upstream response.
-        tracing::debug!(
-            count = problems.len(),
-            "connector mapping reported problems"
-        );
+struct MappingProblems<'a> {
+    executor: &'a ConnectorExecutor,
+    phase: &'static str,
+    count: usize,
+}
+
+impl Drop for MappingProblems<'_> {
+    fn drop(&mut self) {
+        if self.count != 0 {
+            // messages and paths can contain values from the upstream response.
+            tracing::debug!(target: targets::GRAPHQL_EXECUTION,
+                subgraph = %self.executor.service,
+                source = self.executor.source.as_ref().map(|source| source.name.as_str()),
+                coordinate = %self.executor.coordinate,
+                phase = self.phase,
+                count = self.count,
+                "connector mapping reported problems"
+            );
+        }
     }
 }
