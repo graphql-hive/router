@@ -841,10 +841,15 @@ fn resolve_schema_member<'exec>(
     ctx: &'exec IntrospectionContext,
 ) -> Value<'exec> {
     let typename = member.typename();
-    let mut data = Vec::new();
+    // the response projection picks the matching `... on __Field` (or other member) by the
+    // object's `__typename`, so it's always there. The projection only shows it if it was asked for
+    let mut data = vec![("__typename", Value::String(typename.into()))];
     for item in items {
         match item {
-            SelectionItem::Field(field) if field.name == "__typename" => {
+            // already there under its own name, an alias needs its own key
+            SelectionItem::Field(field)
+                if field.name == "__typename" && field.selection_identifier() != "__typename" =>
+            {
                 data.push((field.selection_identifier(), Value::String(typename.into())));
             }
             SelectionItem::InlineFragment(fragment)

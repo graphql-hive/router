@@ -123,6 +123,90 @@ mod semantic_introspection_e2e_tests {
         );
     }
 
+    /// The union's members selected through named fragments, not inline ones.
+    #[ntex::test]
+    async fn named_fragments_on_definitions() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(ENABLED)
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                r#"
+                query {
+                  __definitions(coordinates: ["User", "Query.user"]) { ...Def }
+                  __search(query: "reviews of a product", first: 1) {
+                    coordinate
+                    definition { ...FieldName }
+                  }
+                }
+                fragment Def on __SchemaDefinition {
+                  __typename
+                  ...TypeName
+                  ...FieldName
+                }
+                fragment TypeName on __Type { typeName: name kind }
+                fragment FieldName on __Field { fieldName: name }
+                "#,
+                None,
+                None,
+            )
+            .await;
+        let body = res.json_body().await;
+        assert_eq!(
+            body["data"]["__definitions"],
+            json!([
+                { "__typename": "__Type", "typeName": "User", "kind": "OBJECT" },
+                { "__typename": "__Field", "fieldName": "user" }
+            ]),
+            "{body}"
+        );
+        assert_eq!(
+            body["data"]["__search"][0]["definition"],
+            json!({ "fieldName": "reviews" }),
+            "{body}"
+        );
+    }
+
+    /// The projection picks a union member's fragment by `__typename`, so a fragment has to work
+    /// without the query asking for `__typename`, and it must not show up when not asked for.
+    #[ntex::test]
+    async fn fragments_without_typename() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(ENABLED)
+            .build()
+            .start()
+            .await;
+        let cases = [
+            (
+                r#"{ __search(query: "reviews of a product", first: 1) { definition { ... on __Field { fieldName: name } } } }"#,
+                json!({ "__search": [{ "definition": { "fieldName": "reviews" } }] }),
+            ),
+            (
+                r#"{ __definitions(coordinates: ["Query.user"]) { ... on __Field { fieldName: name } } }"#,
+                json!({ "__definitions": [{ "fieldName": "user" }] }),
+            ),
+            (
+                r#"{ __definitions(coordinates: ["User"]) { t: __typename ... on __Type { typeName: name } } }"#,
+                json!({ "__definitions": [{ "t": "__Type", "typeName": "User" }] }),
+            ),
+        ];
+        for (query, expected) in cases {
+            let body = router
+                .send_graphql_request(query, None, None)
+                .await
+                .json_body()
+                .await;
+            assert_eq!(body["data"], expected, "{query}: {body}");
+        }
+    }
+
     #[ntex::test]
     async fn off_by_default() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
