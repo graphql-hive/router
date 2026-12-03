@@ -14,6 +14,9 @@ use crate::config::primitives::{
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct TrafficShapingConfig {
+    /// Source-specific transport settings for Apollo Connectors.
+    #[serde(default)]
+    pub connector: super::connectors::ConnectorTrafficShapingConfig,
     /// The default configuration that will be applied to all subgraphs, unless overridden by a specific subgraph configuration.
     #[serde(default)]
     pub all: TrafficShapingExecutorGlobalConfig,
@@ -44,6 +47,7 @@ impl Default for TrafficShapingConfig {
         Self {
             all: TrafficShapingExecutorGlobalConfig::default(),
             subgraphs: HashMap::new(),
+            connector: Default::default(),
             max_connections_per_host: default_max_connections_per_host(),
             http_client_mode: HttpClientMode::default(),
             entity_reuse: false,
@@ -56,6 +60,7 @@ impl Default for TrafficShapingConfig {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct SupergraphTrafficShapingConfig {
+    pub connector: super::connectors::ConnectorTrafficShapingConfig,
     pub all: TrafficShapingExecutorGlobalConfig,
     pub subgraphs: HashMap<String, TrafficShapingExecutorSubgraphConfig>,
     pub max_connections_per_host: usize,
@@ -144,6 +149,7 @@ impl SupergraphTrafficShapingConfig {
 impl Default for SupergraphTrafficShapingConfig {
     fn default() -> Self {
         Self {
+            connector: Default::default(),
             all: TrafficShapingExecutorGlobalConfig::default(),
             subgraphs: HashMap::new(),
             max_connections_per_host: default_max_connections_per_host(),
@@ -158,6 +164,7 @@ impl From<&TrafficShapingConfig> for SupergraphTrafficShapingConfig {
         Self {
             all: config.all.clone(),
             subgraphs: config.subgraphs.clone(),
+            connector: config.connector.clone(),
             max_connections_per_host: config.max_connections_per_host,
             http_client_mode: config.http_client_mode,
             entity_reuse: config.entity_reuse,
