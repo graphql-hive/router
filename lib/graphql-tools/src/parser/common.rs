@@ -6,7 +6,7 @@ use combine::{parser, Parser};
 
 use super::helpers::{ident, kind, name, punct};
 use super::position::Pos;
-use super::tokenizer::{decode_escape, EscapeError, Kind as T, Token, TokenStream};
+use super::tokenizer::{check_escapes, decode_escape, Kind as T, Token, TokenStream};
 
 /// Text abstracts over types that hold a string value.
 /// It is used to make the AST generic over the string type.
@@ -234,7 +234,12 @@ pub(crate) fn unquote_string<'a>(s: &'a str) -> Result<String, Error<Token<'a>, 
     let end = s.len() - 1;
     while index < end {
         if bytes[index] == b'\\' {
-            let (value, consumed) = decode_escape(bytes, index).map_err(escape_error)?;
+            let Some((value, consumed)) = decode_escape(bytes, index) else {
+                // both accept the same escapes, the fallback is never hit
+                return Err(check_escapes(&s[1..end])
+                    .err()
+                    .unwrap_or(Error::Unexpected(Info::Static("bad escape"))));
+            };
             res.push(value);
             index += consumed;
         } else {
@@ -244,21 +249,6 @@ pub(crate) fn unquote_string<'a>(s: &'a str) -> Result<String, Error<Token<'a>, 
         }
     }
     Ok(res)
-}
-
-fn escape_error<'a>(error: EscapeError) -> Error<Token<'a>, Token<'a>> {
-    let message = match error {
-        EscapeError::Unknown(byte) => {
-            format_args!("bad escaped char {:?}", byte as char).to_string()
-        }
-        EscapeError::IncompleteUnicode(found) => {
-            format_args!("\\u must have 4 characters after it, only found {found}").to_string()
-        }
-        EscapeError::InvalidUnicode(value) => {
-            format_args!("{value:04X} is not a valid unicode code point").to_string()
-        }
-    };
-    Error::Unexpected(Info::Owned(message))
 }
 
 pub fn string<'a>(input: &mut TokenStream<'a>) -> StdParseResult<String, TokenStream<'a>> {

@@ -293,55 +293,26 @@ fn scan_number(bytes: &[u8], start: usize) -> Option<NumberToken> {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EscapeError {
-    Unknown(u8),
-    IncompleteUnicode(usize),
-    InvalidUnicode(u32),
-}
-
-/// Decode the escape beginning at `index`, returning the character and byte
-/// width. The existing four-digit Unicode form is intentional; surrogate code
-/// units remain rejected individually.
-pub(crate) fn decode_escape(bytes: &[u8], index: usize) -> Result<(char, usize), EscapeError> {
+/// Decodes the escape starting at `index`, giving the char and how many bytes it took.
+/// `\u` takes exactly four hex digits, and a lone surrogate is rejected.
+pub(crate) fn decode_escape(bytes: &[u8], index: usize) -> Option<(char, usize)> {
     debug_assert_eq!(bytes.get(index), Some(&b'\\'));
-    let Some(&escaped) = bytes.get(index + 1) else {
-        return Err(EscapeError::Unknown(b'\\'));
+    let value = match *bytes.get(index + 1)? {
+        escaped @ (b'"' | b'\\' | b'/') => escaped as char,
+        b'b' => '\u{0008}',
+        b'f' => '\u{000c}',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => {
+            // `from_str_radix` takes a leading `+`, and the old parser accepted `\u+041`
+            let digits = std::str::from_utf8(bytes.get(index + 2..index + 6)?).ok()?;
+            let code_point = u32::from_str_radix(digits, 16).ok()?;
+            return char::from_u32(code_point).map(|value| (value, 6));
+        }
+        _ => return None,
     };
-    let simple = match escaped {
-        b'"' | b'\\' | b'/' => Some(escaped as char),
-        b'b' => Some('\u{0008}'),
-        b'f' => Some('\u{000c}'),
-        b'n' => Some('\n'),
-        b'r' => Some('\r'),
-        b't' => Some('\t'),
-        _ => None,
-    };
-    if let Some(value) = simple {
-        return Ok((value, 2));
-    }
-    if escaped != b'u' {
-        return Err(EscapeError::Unknown(escaped));
-    }
-
-    let available = bytes.len().saturating_sub(index + 2);
-    if available < 4 {
-        return Err(EscapeError::IncompleteUnicode(available));
-    }
-    let digits = &bytes[index + 2..index + 6];
-    let mut code_point = 0u32;
-    for &digit in digits {
-        let value = match digit {
-            b'0'..=b'9' => digit - b'0',
-            b'a'..=b'f' => digit - b'a' + 10,
-            b'A'..=b'F' => digit - b'A' + 10,
-            _ => return Err(EscapeError::Unknown(digit)),
-        };
-        code_point = (code_point << 4) | u32::from(value);
-    }
-    char::from_u32(code_point)
-        .map(|value| (value, 6))
-        .ok_or(EscapeError::InvalidUnicode(code_point))
+    Some((value, 2))
 }
 
 const DEFAULT_RECURSION_LIMIT: usize = 50;
@@ -455,12 +426,12 @@ impl<'a> TokenStream<'a> {
                 (Name, end - before.offset, before)
             }
             b'-' | b'0'..=b'9' => {
-                let number = scan_number(bytes, before.offset).ok_or_else(|| {
-                    Error::Unexpected(Info::Owned(
-                        format_args!("unsupported number {:?}", &self.buf[before.offset..])
-                            .to_string(),
-                    ))
-                })?;
+                let number = match scan_number(bytes, before.offset) {
+                    Some(number) if !glued_to_number(&bytes[before.offset + number.length..]) => {
+                        number
+                    }
+                    _ => old_number(&self.buf[before.offset..])?,
+                };
                 (number.kind, number.length, before)
             }
             b'"' => return self.scan_string_impl::<TRACK_POSITION>(before),
@@ -476,7 +447,9 @@ impl<'a> TokenStream<'a> {
         if TRACK_POSITION {
             after.position.column += length;
         }
-        if self.token_limit.is_some() {
+        // Strings and floats don't count toward the limit, the old lexer skipped them and
+        // `max_tokens` values were picked with that count.
+        if self.token_limit.is_some() && kind != FloatValue {
             after.token_count += 1;
         }
         skip_ignored::<TRACK_POSITION>(bytes, &mut after);
@@ -496,24 +469,14 @@ impl<'a> TokenStream<'a> {
         if self.buf[start..].starts_with(BLOCK_STRING_DELIMITER) {
             let tail = &self.buf[start + BLOCK_STRING_DELIMITER.len()..];
             for (end, _) in tail.match_indices(BLOCK_STRING_DELIMITER) {
-                let mut slashes = 0;
-                for &byte in tail.as_bytes()[..end].iter().rev() {
-                    if byte == b'\\' {
-                        slashes += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if slashes % 2 == 0 {
+                // `\"""` is an escaped quote, not the end, even after another backslash
+                if !tail[..end].ends_with('\\') {
                     let length = BLOCK_STRING_DELIMITER.len() + end + BLOCK_STRING_DELIMITER.len();
                     let mut after = before;
                     if TRACK_POSITION {
                         self.update_position(&mut after, length);
                     } else {
                         after.offset += length;
-                    }
-                    if self.token_limit.is_some() {
-                        after.token_count += 1;
                     }
                     skip_ignored::<TRACK_POSITION>(bytes, &mut after);
                     return Ok(Some((
@@ -535,10 +498,16 @@ impl<'a> TokenStream<'a> {
         while index < bytes.len() {
             match bytes[index] {
                 b'\\' => {
-                    let (_, consumed) = decode_escape(bytes, index).map_err(string_escape_error)?;
-                    index += consumed;
+                    // Only `\"` and `\\` matter for finding the end. The parser checks the
+                    // escapes when it reads the string.
+                    let step = if matches!(bytes.get(index + 1), Some(b'"' | b'\\')) {
+                        2
+                    } else {
+                        1
+                    };
+                    index += step;
                     if TRACK_POSITION {
-                        columns += consumed;
+                        columns += step;
                     }
                 }
                 b'"' => {
@@ -547,9 +516,6 @@ impl<'a> TokenStream<'a> {
                     after.offset += length;
                     if TRACK_POSITION {
                         after.position.column += columns + 1;
-                    }
-                    if self.token_limit.is_some() {
-                        after.token_count += 1;
                     }
                     skip_ignored::<TRACK_POSITION>(bytes, &mut after);
                     return Ok(Some((
@@ -560,7 +526,8 @@ impl<'a> TokenStream<'a> {
                         after,
                     )));
                 }
-                b'\n' | b'\r' => {
+                // the old parser let `\r` through, only `\n` ends a string early
+                b'\n' => {
                     return Err(Error::Unexpected(Info::Owned(
                         "unterminated string value".to_string(),
                     )));
@@ -607,19 +574,144 @@ impl<'a> TokenStream<'a> {
     }
 }
 
-fn string_escape_error(error: EscapeError) -> Error<Token<'static>, Token<'static>> {
-    let message = match error {
-        EscapeError::Unknown(byte) => {
-            format_args!("bad escaped char {:?}", byte as char).to_string()
+/// Finds the first bad escape in a string's content and describes it the way the old parser did.
+#[cold]
+pub(crate) fn check_escapes(content: &str) -> Result<(), Error<Token<'static>, Token<'static>>> {
+    let unexpected = |message: String| Err(Error::Unexpected(Info::Owned(message)));
+    let mut chars = content.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
         }
-        EscapeError::IncompleteUnicode(found) => {
-            format_args!("\\u must have 4 characters after it, only found {found}").to_string()
+        // the lexer pairs a backslash with `"` or `\\`, so it's never the last char
+        match chars.next().unwrap_or('\\') {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+            'u' => {
+                let digits: String = chars.by_ref().take(4).collect();
+                if digits.chars().count() < 4 {
+                    return unexpected(format!(
+                        "\\u must have 4 characters after it, only found '{digits}'"
+                    ));
+                }
+                let valid = u32::from_str_radix(&digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .is_some();
+                if !valid {
+                    return unexpected(format!("{digits} is not a valid unicode code point"));
+                }
+            }
+            other => return unexpected(format!("bad escaped char {other:?}")),
         }
-        EscapeError::InvalidUnicode(value) => {
-            format_args!("{value:04X} is not a valid unicode code point").to_string()
-        }
+    }
+    Ok(())
+}
+
+/// The old lexer read a number up to the next separator, so a byte that can't start a token
+/// right after a number was reported as part of the number.
+#[inline]
+fn glued_to_number(rest: &[u8]) -> bool {
+    rest.first().is_some_and(|&byte| {
+        !matches!(
+            byte,
+            b' ' | b'\t'
+                | b'\n'
+                | b'\r'
+                | b','
+                | b'#'
+                | b'!'
+                | b'$'
+                | b':'
+                | b'='
+                | b'@'
+                | b'|'
+                | b'&'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'"'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'0'..=b'9'
+                | b'a'..=b'z'
+                | b'A'..=b'Z'
+        ) && !rest.starts_with(UTF8_BOM)
+    })
+}
+
+/// Reads a number the way the old lexer did: the text up to the next separator, a float if it
+/// has `.`, `e` or `E` in it. Only used when our own scan says no. A few odd ones like `1e+` got
+/// through the old checks, so they still lex and fail later when read as a float.
+#[cold]
+fn old_number(rest: &str) -> Result<NumberToken, Error<Token<'static>, Token<'static>>> {
+    let length = rest[1..]
+        .find([
+            ' ', '\n', '\r', '\t', ',', '#', '!', '$', ':', '=', '@', '|', '&', '(', ')', '[', ']',
+            '{', '}',
+        ])
+        .map_or(rest.len(), |index| index + 1);
+    let value = &rest[..length];
+    let real = value[1..].rfind('.').map(|index| index + 1);
+    let exponent = value[1..].rfind(['e', 'E']).map(|index| index + 1);
+    let (kind, valid) = match (exponent, real) {
+        (None, None) => (Kind::IntValue, old_int_check(value)),
+        (Some(e), Some(r)) => (
+            Kind::FloatValue,
+            e > r
+                && old_int_check(&value[..r])
+                && is_digits(&value[r + 1..e])
+                && old_exponent_check(&value[e + 1..]),
+        ),
+        (Some(e), None) => (
+            Kind::FloatValue,
+            old_int_check(&value[..e]) && old_exponent_check(&value[e + 1..]),
+        ),
+        (None, Some(r)) => (
+            Kind::FloatValue,
+            old_int_check(&value[..r]) && is_digits(&value[r + 1..]),
+        ),
     };
-    Error::Unexpected(Info::Owned(message))
+    if valid {
+        return Ok(NumberToken { length, kind });
+    }
+    let what = if kind == Kind::IntValue {
+        "integer"
+    } else {
+        "float"
+    };
+    Err(Error::Unexpected(Info::Owned(format!(
+        "unsupported {what} {value:?}"
+    ))))
+}
+
+fn old_int_check(value: &str) -> bool {
+    value == "0"
+        || value == "-0"
+        || (!value.starts_with('0')
+            && value != "-"
+            && !value.starts_with("-0")
+            && value[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Copied as is, including the bug that rejects `0` and `9` as the first exponent digit.
+fn old_exponent_check(value: &str) -> bool {
+    let Some(first) = value.chars().next() else {
+        return false;
+    };
+    if first != '-' && first != '+' && (first <= '0' || first >= '9') {
+        return false;
+    }
+    value[first.len_utf8()..]
+        .bytes()
+        .all(|b| b.is_ascii_digit())
 }
 
 #[inline(always)]
@@ -981,11 +1073,12 @@ mod test {
     #[test]
     fn escaped_string_characters() {
         assert_eq!(tok_str(r#""line\n\b""#), [r#""line\n\b""#]);
-        assert!(TokenStream::new(r#""bad\q""#).uncons().is_err());
-        assert!(TokenStream::new(r#""bad\u12zz""#).uncons().is_err());
+        // escapes get checked when the parser reads the string, not here
+        assert!(TokenStream::new(r#""bad\q""#).uncons().is_ok());
+        assert!(TokenStream::new(r#""bad\u12zz""#).uncons().is_ok());
 
-        let mut stream = TokenStream::new("\"line\r\"");
-        assert!(stream.uncons().is_err());
+        // the old parser accepted a raw `\r` in a string
+        assert!(TokenStream::new("\"line\r\"").uncons().is_ok());
     }
 
     #[test]

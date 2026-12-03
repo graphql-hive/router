@@ -3,7 +3,7 @@ use crate::parser::{
         Definition, Directive, Document, FragmentDefinition, OperationDefinition, Selection,
         SelectionSet, Text, Type, TypeCondition, Value, VariableDefinition,
     },
-    tokenizer::{Kind, Token, TokenStream},
+    tokenizer::{check_escapes, Kind, Token, TokenStream},
 };
 use thiserror::Error;
 
@@ -21,6 +21,10 @@ pub fn minify_query(source: &str) -> Result<String, MinifyError> {
         match stream.next_token_untracked() {
             Ok(x) => {
                 let token: Token = x;
+                if token.kind == Kind::StringValue && token.value.contains('\\') {
+                    check_escapes(&token.value[1..token.value.len() - 1])
+                        .map_err(|e| MinifyError(e.to_string()))?;
+                }
                 let is_non_punctuator = token.kind != Kind::Punctuator;
 
                 if prev_was_punctuator && is_non_punctuator {
