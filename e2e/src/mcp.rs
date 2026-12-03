@@ -323,6 +323,58 @@ mod mcp_e2e_tests {
         assert_eq!(res["result"]["structuredContent"]["id"], "2", "{res}");
     }
 
+    /// `jwt.require_authentication: false` lets GraphQL in without a token, but with
+    /// `mcp.auth` the MCP endpoint told clients to log in, so it must not.
+    #[ntex::test]
+    async fn mcp_auth_requires_a_token_even_when_jwt_is_optional() {
+        let jwks = format!("{}/jwks.rsa512.json", env!("CARGO_MANIFEST_DIR"));
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                r#"
+                jwt:
+                  enabled: true
+                  require_authentication: false
+                  jwks_providers:
+                    - source: file
+                      path: {jwks}
+                mcp:
+                  enabled: true
+                  operations:
+                    - directory: {ops}
+                  auth:
+                    resource: https://api.example.com/mcp
+                    authorization_servers: [https://auth.example.com]
+                "#,
+                ops = fixtures("mcp"),
+            ))
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_post_request("/mcp", call("get_user", json!({ "id": "1" })), None)
+            .await;
+        assert_eq!(res.status().as_u16(), 401);
+
+        // plain GraphQL still works without one, that's what the jwt config says
+        let res = router
+            .send_graphql_request("{ me { id } }", None, None)
+            .await;
+        assert!(res.status().is_success());
+
+        let headers = some_header_map! {
+            http::header::AUTHORIZATION => format!("Bearer {}", token("1"))
+        };
+        let res = router
+            .send_post_request("/mcp", call("get_user", json!({ "id": "1" })), headers)
+            .await
+            .json_body()
+            .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+    }
+
     #[ntex::test]
     async fn picks_up_operation_changes() {
         let dir = std::env::temp_dir().join(format!(

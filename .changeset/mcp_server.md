@@ -39,5 +39,5 @@ query GetUser(
 - Variable keys: `examples`, and `inject`, a VRL expression over `.request` (headers, `jwt`) that fills the variable in. The agent never sees or sets it.
 - Tools come from a directory of `.graphql` files (a broken operation is skipped) or a persisted documents manifest (all or nothing, the last good manifest keeps serving). Both are re-read every `poll_interval` and checked against the supergraph whenever it changes.
 - `mcp.explore` adds opt-in `search`, `introspect`, `validate` and `execute` tools (`execute: queries | all`). They follow the introspection policy.
-- `mcp.auth` serves the OAuth protected resource metadata (RFC 9728) and a `WWW-Authenticate` challenge on 401, so MCP clients can find where to log in. Tokens are validated by the `jwt` config.
+- `mcp.auth` serves the OAuth protected resource metadata (RFC 9728) and a `WWW-Authenticate` challenge on 401, so MCP clients can find where to log in. Tokens are validated by the `jwt` config, which `mcp.auth` requires (the router won't start without it). With `mcp.auth` set, MCP requests need a valid token even when `jwt.require_authentication` is off.
 - Streamable HTTP, stateless, JSON responses. Protocol versions `2025-03-26` to `2026-07-28`.

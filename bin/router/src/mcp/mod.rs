@@ -67,9 +67,17 @@ struct State {
 }
 
 impl McpRuntime {
-    pub fn new(config: &'static McpConfig) -> Option<Self> {
+    /// `None` when MCP is off. `jwt_enabled`: whether the router validates tokens at all.
+    pub fn new(config: &'static McpConfig, jwt_enabled: bool) -> Result<Option<Self>, String> {
         if !config.enabled {
-            return None;
+            return Ok(None);
+        }
+        // advertising OAuth while letting anyone in would be worse than no auth at all
+        if config.auth.is_some() && !jwt_enabled {
+            return Err(
+                "mcp.auth needs jwt to be enabled, it only tells clients where to log in, the jwt config checks the tokens"
+                    .to_string(),
+            );
         }
         let sources = config
             .operations
@@ -81,7 +89,7 @@ impl McpRuntime {
                 last_good: None,
             })
             .collect();
-        Some(Self {
+        Ok(Some(Self {
             config,
             state: tokio::sync::Mutex::new(State {
                 last_poll: None,
@@ -89,7 +97,7 @@ impl McpRuntime {
                 generation: 0,
                 built: None,
             }),
-        })
+        }))
     }
 
     pub fn path(&self) -> &str {
@@ -282,7 +290,14 @@ async fn authenticate(
     shared: &RouterSharedState,
     req: &HttpRequest,
 ) -> Result<Jwt, web::HttpResponse> {
+    // with `mcp.auth` the router told clients to log in, so a token is required here even when
+    // `jwt.require_authentication` lets plain GraphQL requests in without one
+    let token_required = shared
+        .mcp
+        .as_ref()
+        .is_some_and(|mcp| mcp.config.auth.is_some());
     let Some(jwt_runtime) = shared.jwt_auth_runtime.as_ref() else {
+        // startup refuses `mcp.auth` without jwt, this is only the no-auth setup
         return Ok(Jwt::Unauthenticated);
     };
     match jwt_runtime
@@ -290,6 +305,10 @@ async fn authenticate(
         .await
     {
         Ok(Some(context)) => Ok(Jwt::Authenticated(context)),
+        Ok(None) if token_required => {
+            debug!(target: LOG_TARGET, "mcp request rejected, no token");
+            Err(unauthorized(shared))
+        }
         Ok(None) => Ok(Jwt::Unauthenticated),
         Err(err) => {
             debug!(target: LOG_TARGET, error = %err, "mcp request rejected, bad or missing token");
@@ -697,6 +716,21 @@ fn vrl_to_json(value: VrlValue) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_without_jwt_is_refused() {
+        let config: &'static McpConfig = Box::leak(Box::new(McpConfig {
+            enabled: true,
+            auth: Some(crate::config::mcp::McpAuthConfig {
+                resource: "https://api.example.com/mcp".into(),
+                authorization_servers: vec!["https://auth.example.com".into()],
+                scopes_supported: vec![],
+            }),
+            ..McpConfig::default()
+        }));
+        assert!(McpRuntime::new(config, false).is_err());
+        assert!(McpRuntime::new(config, true).unwrap().is_some());
+    }
 
     #[test]
     fn negotiates_protocol_version() {

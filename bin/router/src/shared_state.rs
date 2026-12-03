@@ -515,6 +515,8 @@ impl RouterSharedState {
             })
             .transpose()?;
         check_laboratory_config(&router_config.laboratory)?;
+        let mcp = crate::mcp::McpRuntime::new(&router_config.mcp, jwt_auth_runtime.is_some())
+            .map_err(SharedStateError::McpConfig)?;
 
         Ok(Self {
             validation_plan: Arc::new(validation_plan),
@@ -545,7 +547,7 @@ impl RouterSharedState {
             long_lived_client_count: Arc::new(AtomicUsize::new(0)),
             active_subscriptions,
             storage_manager,
-            mcp: crate::mcp::McpRuntime::new(&router_config.mcp),
+            mcp,
             laboratory_html: OnceLock::new(),
         })
     }
@@ -609,6 +611,8 @@ pub enum SharedStateError {
     #[cfg(not(feature = "graphiql"))]
     #[error("invalid laboratory config: {0}")]
     LaboratoryConfig(#[from] Box<LaboratoryConfigError>),
+    #[error("invalid mcp config: {0}")]
+    McpConfig(String),
 }
 
 #[cfg(test)]
