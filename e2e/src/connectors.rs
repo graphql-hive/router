@@ -100,6 +100,60 @@ async fn connectors_root_aliases_projection_and_header_isolation() {
 }
 
 #[ntex::test]
+async fn connectors_override_source_url_and_supply_mapping_inputs() {
+    let mut server = mockito::Server::new_async().await;
+    let upstream = server.url();
+    let router = runtime(
+        "http://127.0.0.1:1",
+        &format!(
+            r#"
+connectors:
+  sources:
+    warehouse.warehouse:
+      override_url: {upstream}/override?scope=override
+      "$config":
+        version: v3
+        token: {{ from_env: HIVE_CONNECTOR_TEST_ABSENT, default: config-token }}
+        enabled: true
+        items: [1, null, {{flag: false}}]
+"#
+        ),
+    )
+    .await;
+    let request = server
+        .mock(
+            "GET",
+            "/override/catalog/inputs/v3?scope=override&scope=source",
+        )
+        .match_header("x-token", "config-token")
+        .match_header("x-shared", "warehouse")
+        .with_body("{}")
+        .create_async()
+        .await;
+    let response = router
+        .serv()
+        .post(router.graphql_path())
+        .header("content-type", "application/json")
+        .header("accept", "application/graphql-response+json")
+        .header("x-input", "one")
+        .header("x-input", "two")
+        .send_json(&json!({"query": "{ sourceInputs unsetVariables }"}))
+        .await
+        .unwrap()
+        .json_body()
+        .await;
+    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(response["data"]["unsetVariables"], "[{},{},{}]");
+    let inputs: Value =
+        serde_json::from_str(response["data"]["sourceInputs"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        inputs,
+        json!({"enabled":true,"items":[1,null,{"flag":false}],"region":std::env::var("HOME").unwrap(),"request":["one","two"]})
+    );
+    request.assert_async().await;
+}
+
+#[ntex::test]
 async fn connectors_negotiate_and_decode_compressed_responses() {
     use std::io::Write;
 

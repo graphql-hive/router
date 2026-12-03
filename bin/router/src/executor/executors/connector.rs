@@ -23,7 +23,10 @@ use serde_json::{json, Map, Value};
 use tokio::{sync::Semaphore, time::Instant};
 
 use crate::{
-    config::traffic_shaping::AcceptEncodingConfig,
+    config::{
+        connectors::{parse_override_url, ConnectorsConfig},
+        traffic_shaping::AcceptEncodingConfig,
+    },
     executor::{
         introspection::schema::SchemaMetadata,
         plugin_context::PluginRequestState,
@@ -54,6 +57,9 @@ pub(super) struct ConnectorExecutor {
     name: String,
     connector: Arc<Connector>,
     source: Option<Arc<Source>>,
+    override_url: Option<Uri>,
+    mapping_config: Value,
+    env: Value,
     service: String,
     coordinate: String,
     schema: Arc<SchemaMetadata>,
@@ -137,9 +143,9 @@ impl SubgraphExecutor for ConnectorExecutor {
                 header_variable(&request.headers, &self.header_variables.request),
             ),
             // apollo treats these namespaces as empty when no values are supplied.
-            ("config".into(), json!({})),
+            ("config".into(), self.mapping_config.clone()),
             ("context".into(), json!({})),
-            ("env".into(), json!({})),
+            ("env".into(), self.env.clone()),
             ("args".into(), json!({})),
             ("this".into(), json!({})),
             ("batch".into(), json!([])),
@@ -233,7 +239,8 @@ impl ConnectorExecutor {
         slots: Arc<DashMap<String, Arc<Semaphore>>>,
         telemetry: Arc<TelemetryContext>,
         circuit_breaker: Option<SubgraphCircuitBreaker>,
-    ) -> Self {
+        config: &ConnectorsConfig,
+    ) -> Result<Self, SubgraphExecutorError> {
         let connector = graph.connectors[synthetic.connector_index].clone();
         let source = connector
             .source
@@ -264,11 +271,46 @@ impl ConnectorExecutor {
             .effective_headers(source.as_deref().map(|source| &source.http))
             .cloned()
             .collect();
-        let header_variables = HeaderVariables::new(&connector, source.as_deref(), &headers);
-        Self {
+        let source_config = source.as_ref().and_then(|source| {
+            config
+                .sources
+                .0
+                .get(&format!("{}.{}", synthetic.origin_name, source.name))
+        });
+        let override_url = source_config
+            .and_then(|config| config.override_url.as_deref())
+            .map(|url| {
+                parse_override_url(url)
+                    .ok_or_else(|| connector_error("Invalid connector source URL override"))
+            })
+            .transpose()?;
+        let mapping_config = Value::Object(
+            source_config.map_or_else(Map::new, |config| config.mapping_config.clone()),
+        );
+        let header_variables = HeaderVariables::new(
+            &connector,
+            source.as_deref(),
+            &headers,
+            override_url.is_some(),
+        );
+        let env = Value::Object(
+            header_variables
+                .env
+                .iter()
+                .filter_map(|key| {
+                    std::env::var(key)
+                        .ok()
+                        .map(|value| (key.clone(), Value::String(value)))
+                })
+                .collect(),
+        );
+        Ok(Self {
             name,
             connector,
             source,
+            override_url,
+            mapping_config,
+            env,
             service: synthetic.origin_name.clone(),
             coordinate: synthetic.coordinate.clone(),
             schema,
@@ -283,7 +325,7 @@ impl ConnectorExecutor {
             telemetry,
             circuit_breaker,
             endpoint: Uri::default(),
-        }
+        })
     }
 
     pub(super) fn copy_request_headers(&self, from: &ntex::http::HeaderMap, to: &mut HeaderMap) {
@@ -313,6 +355,7 @@ impl ConnectorExecutor {
         };
         let request = request::build(
             source.map(|source| &source.http),
+            self.override_url.as_ref(),
             http,
             &self.headers,
             incoming,
@@ -462,13 +505,24 @@ struct HeaderVariables {
     request: HashSet<String>,
     response: HashSet<String>,
     incoming: HashSet<HeaderName>,
+    env: HashSet<String>,
 }
 
 impl HeaderVariables {
-    fn new(connector: &Connector, source: Option<&Source>, headers: &[Header]) -> Self {
+    fn new(
+        connector: &Connector,
+        source: Option<&Source>,
+        headers: &[Header],
+        has_override_url: bool,
+    ) -> Self {
         let mut variables = Self::default();
         let mut record = |selection: &Selection| {
             for reference in selection.variable_paths() {
+                if reference.variable == "env" {
+                    if let Some(name) = reference.path.first() {
+                        variables.env.insert(name.clone());
+                    }
+                }
                 if let [headers, name, ..] = reference.path.as_slice() {
                     if headers == "headers" {
                         match reference.variable.as_str() {
@@ -509,11 +563,13 @@ impl HeaderVariables {
                 .chain(&http.body)
                 .for_each(&mut record);
             if let Some(source) = source {
+                if !has_override_url {
+                    source.http.base_url.expressions().for_each(&mut record);
+                }
                 source
                     .http
-                    .base_url
-                    .expressions()
-                    .chain(&source.http.path)
+                    .path
+                    .iter()
                     .chain(&source.http.query_params)
                     .for_each(&mut record);
             }
