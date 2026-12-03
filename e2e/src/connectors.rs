@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 mod budget;
 mod context;
 mod headers;
+mod integration;
 mod reload;
 mod telemetry;
 mod transport;
@@ -60,7 +61,7 @@ async fn connectors_root_aliases_projection_and_header_isolation() {
         "headers:\n  all:\n    request:\n      - propagate:\n          named: x-confidential\n",
     )
     .await;
-    let first = server.mock("GET", "/v1/catalog/stock/a%2Fb%3F%23/a%2Fb%3F%23?scope=base&scope=source&scope=connector&label=a%26b%3Dc&label=")
+    let first = server.mock("GET", "/v1/catalog/stock/a%2Fb%3F%23%252F%C3%A9/a%2Fb%3F%23%252F%C3%A9?scope=base&scope=source&scope=connector&label=a%26b%3Dc&label=")
         .match_header("x-confidential", mockito::Matcher::Missing)
         .match_header("x-track", "trace")
         .match_header("x-shared", "warehouse")
@@ -80,7 +81,7 @@ async fn connectors_root_aliases_projection_and_header_isolation() {
         .send_graphql_request(
             r#"
         query Pick($show: Boolean!) {
-          one: stock(id: "a/b?#", labels: ["a&b=c", null]) { ...Names origin track kind: __typename }
+          one: stock(id: "a/b?#%2Fé", labels: ["a&b=c", null]) { ...Names origin track kind: __typename }
           two: stock { id ... on Stock { title @include(if: $show) } }
           local(value: "done")
         }
@@ -777,12 +778,12 @@ async fn connectors_defer_entity_hops_on_the_same_root_list() {
         .await;
     let detail = server
         .mock("GET", "/store/observations?region=eu&id=one&id=two")
-        .with_body(r#"[{"id":"two","notes":"second"},{"id":"one","notes":"first"}]"#)
+        .with_body(r#"[{"id":"two","reference":"ref-two","notes":"second"},{"id":"one","reference":"ref-one","notes":"first"}]"#)
         .create_async()
         .await;
     let deferred = crate::defer::send_deferred(
         &router,
-        r#"{ plants { name ... @defer(label: "visits") { observations { notes } } } }"#,
+        r#"{ plants { name ... @defer(label: "visits") { observations { key: reference notes } } } }"#,
         None,
     )
     .await;
@@ -798,7 +799,7 @@ async fn connectors_defer_entity_hops_on_the_same_root_list() {
     assert_eq!(deferred.parts.last().unwrap()["hasNext"], false);
     assert_eq!(
         deferred.merged,
-        json!({"data":{"plants":[{"name":"Rose","observations":[{"notes":"first"},{"notes":"second"}]}]}})
+        json!({"data":{"plants":[{"name":"Rose","observations":[{"key":"ref-one","notes":"first"},{"key":"ref-two","notes":"second"}]}]}})
     );
     for mock in [plants, visits, detail] {
         mock.assert_async().await;
