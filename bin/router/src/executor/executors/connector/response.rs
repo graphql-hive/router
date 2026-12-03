@@ -28,7 +28,7 @@ pub(super) async fn read_http_body(
     mut body: hyper::body::Incoming,
     limit: Option<usize>,
     deadline: Option<Instant>,
-) -> Result<Bytes, ConnectorFailure> {
+) -> Result<(Bytes, u64), ConnectorFailure> {
     let bytes = until(deadline, async {
         let Some(limit) = limit else {
             return read_body(body)
@@ -49,20 +49,21 @@ pub(super) async fn read_http_body(
     })
     .await
     .map_err(|_| ConnectorFailure::Timeout)??;
+    let encoded_size = bytes.len() as u64;
     let Some(limit) = limit else {
         let bytes =
             decode_content_encoding(headers, bytes).map_err(|_| ConnectorFailure::Response)?;
         return if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             Err(ConnectorFailure::Timeout)
         } else {
-            Ok(bytes)
+            Ok((bytes, encoded_size))
         };
     };
     let Some(encoding) = headers
         .get(header::CONTENT_ENCODING)
         .filter(|value| !is_identity_or_empty_encoding(value))
     else {
-        return Ok(bytes);
+        return Ok((bytes, encoded_size));
     };
     let algorithm = encoding
         .to_str()
@@ -70,7 +71,7 @@ pub(super) async fn read_http_body(
         .and_then(CompressionAlgorithm::from_token)
         .ok_or(ConnectorFailure::Response)?;
     decompress_limited(&bytes, algorithm, limit, deadline)
-        .map(Bytes::from)
+        .map(|bytes| (Bytes::from(bytes), encoded_size))
         .map_err(|err| match err {
             LimitedDecodeError::Invalid => ConnectorFailure::Response,
             LimitedDecodeError::SizeLimit => ConnectorFailure::ResponseSizeLimit,
@@ -118,6 +119,7 @@ pub(super) fn failure(
     executor: &ConnectorExecutor,
     failure: ConnectorFailure,
     response: Option<(u16, &Value, &Variables)>,
+    count: &mut usize,
 ) -> GraphQLError {
     let (message, code) = match failure {
         ConnectorFailure::Request => ("Failed to build connector request", "CONNECTOR_FETCH"),
@@ -154,7 +156,7 @@ pub(super) fn failure(
                 .and_then(|e| e.message.as_ref())
                 .or_else(|| source_errors.and_then(|e| e.message.as_ref()))
             {
-                let value = evaluate(selection, data, vars);
+                let value = evaluate(selection, data, vars, count);
                 error.message = value
                     .as_ref()
                     .and_then(Value::as_str)
@@ -165,7 +167,7 @@ pub(super) fn failure(
                 if let Some(Value::Object(extensions)) = settings
                     .extensions
                     .as_ref()
-                    .and_then(|sel| evaluate(sel, data, vars))
+                    .and_then(|sel| evaluate(sel, data, vars, count))
                 {
                     merge_object(&mut info, extensions);
                 }
