@@ -72,6 +72,7 @@ type Query
   local(value: String!): String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {selection: "$args.value"})
   inspection(id: ID!): String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {http: {GET: "http://0.0.0.0:4200/inspection/{$args.id}"}, selection: "$.answer", isSuccess: "$.accepted", errors: {message: "$.detail", extensions: "code: $(\"INSPECTION_FAILED\")"}})
   unsetVariables: String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {selection: "[$config, $context, $env]->jsonStringify"})
+  contextInput: String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {selection: "{ tenant: $context.'tenant.info', reserved: $context.'hive::operation::name' }->jsonStringify"})
   sourceInputs: String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {source: "warehouse", http: {GET: "/inputs/{$config.version}", headers: [{name: "x-token", value: "{$config.token}"}]}, selection: "{ enabled: $config.enabled, items: $config.items, region: $env.HOME, absent: $env.HIVE_CONNECTOR_TEST_ABSENT, request: $request.headers.'x-input' }->jsonStringify"})
 }
 

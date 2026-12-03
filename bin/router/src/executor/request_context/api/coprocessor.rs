@@ -31,7 +31,7 @@ impl RequestContextCoprocessorApi<'_> {
     /// Otherwise, it is stored in the custom context.
     fn set(&mut self, key: &str, value: ResponseValue<'_>) -> Result<(), RequestContextError> {
         if !key.starts_with(HIVE_PREFIX) {
-            self.context.custom.apply(key, value);
+            self.context.custom.apply(key, value.as_ref().into());
             return Ok(());
         }
 
