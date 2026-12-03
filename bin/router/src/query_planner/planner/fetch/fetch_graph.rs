@@ -2057,6 +2057,11 @@ impl<'a> Builder<'a> {
             },
         )?;
 
+        // a leaf, no paths below it to build
+        if query_node.children.is_empty() {
+            return Ok(vec![parent_fetch_step_index]);
+        }
+
         let segment_args_hash = query_node
             .selection_arguments()
             .map(|a| a.hash_u64())
