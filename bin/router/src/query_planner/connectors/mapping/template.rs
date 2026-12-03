@@ -62,6 +62,7 @@ pub enum TemplateMode {
 pub struct RenderError {
     pub offset: usize,
     pub reason: &'static str,
+    pub(crate) problem_count: usize,
 }
 
 impl StringTemplate {
@@ -133,6 +134,29 @@ impl StringTemplate {
             && matches!(self.parts.first(), Some(Part::Text(prefix)) if prefix
                 .split_once("://")
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")))
+    }
+
+    pub(crate) fn telemetry_path_template(&self, absolute: bool) -> String {
+        let mut path = String::new();
+        for (index, part) in self.parts.iter().enumerate() {
+            let text = match part {
+                Part::Text(text) => text.as_str(),
+                Part::Expression { .. } => "{}",
+            };
+            let text = if absolute && index == 0 {
+                let rest = text.split_once("://").map_or("", |(_, rest)| rest);
+                let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                &rest[authority_end..]
+            } else {
+                text
+            };
+            if let Some(end) = text.find(['?', '#']) {
+                path.push_str(&text[..end]);
+                break;
+            }
+            path.push_str(text);
+        }
+        path
     }
 
     pub(crate) fn has_expressions(&self) -> bool {
@@ -215,6 +239,7 @@ impl StringTemplate {
                         |reason| RenderError {
                             offset: *start,
                             reason,
+                            problem_count: problems.len(),
                         },
                     )?;
                     (&rendered, URL_COMPONENT)

@@ -54,23 +54,30 @@ impl ConnectionLimitMetrics {
         server_address: &str,
         server_port: u16,
     ) -> SlotWaitMetrics {
+        self.slot_wait_attributed(subgraph_name, Some((server_address, server_port)))
+    }
+
+    pub(crate) fn slot_wait_attributed(
+        &self,
+        subgraph_name: &str,
+        authority: Option<(&str, u16)>,
+    ) -> SlotWaitMetrics {
         let Some(instruments) = &self.instruments else {
             return SlotWaitMetrics::disabled();
         };
 
-        let endpoint_attributes = [
-            KeyValue::new(labels::SUBGRAPH_NAME, subgraph_name.to_string()),
-            KeyValue::new(labels::SERVER_ADDRESS, server_address.to_string()),
-            KeyValue::new(labels::SERVER_PORT, i64::from(server_port)),
-        ];
+        let mut endpoint_attributes = vec![KeyValue::new(
+            labels::SUBGRAPH_NAME,
+            subgraph_name.to_owned(),
+        )];
+        if let Some((host, port)) = authority {
+            endpoint_attributes.push(KeyValue::new(labels::SERVER_ADDRESS, host.to_owned()));
+            endpoint_attributes.push(KeyValue::new(labels::SERVER_PORT, i64::from(port)));
+        }
         let with_result = |result: SlotWaitResult| {
-            let [subgraph_name, server_address, server_port] = endpoint_attributes.clone();
-            [
-                subgraph_name,
-                server_address,
-                server_port,
-                KeyValue::new(labels::RESULT, result.as_str()),
-            ]
+            let mut attrs = endpoint_attributes.clone();
+            attrs.push(KeyValue::new(labels::RESULT, result.as_str()));
+            attrs
         };
         let result_attributes = ResultAttributes {
             acquired: with_result(SlotWaitResult::Acquired),
@@ -106,19 +113,19 @@ pub struct SlotWaitMetrics {
 
 struct SlotWaitRecorder {
     instruments: SlotWaitInstruments,
-    endpoint_attributes: [KeyValue; 3],
+    endpoint_attributes: Vec<KeyValue>,
     result_attributes: ResultAttributes,
 }
 
 /// The duration attributes for each [`SlotWaitResult`], built once per endpoint.
 struct ResultAttributes {
-    acquired: [KeyValue; 4],
-    timeout: [KeyValue; 4],
-    cancelled: [KeyValue; 4],
+    acquired: Vec<KeyValue>,
+    timeout: Vec<KeyValue>,
+    cancelled: Vec<KeyValue>,
 }
 
 impl ResultAttributes {
-    fn get(&self, result: SlotWaitResult) -> &[KeyValue; 4] {
+    fn get(&self, result: SlotWaitResult) -> &[KeyValue] {
         match result {
             SlotWaitResult::Acquired => &self.acquired,
             SlotWaitResult::Timeout => &self.timeout,

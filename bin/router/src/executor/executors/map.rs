@@ -517,6 +517,12 @@ impl SubgraphExecutorMap {
         self.connectors.contains_key(service)
     }
 
+    pub(crate) fn connector_operation_span(&self, service: &str) -> Option<tracing::Span> {
+        self.connectors
+            .get(service)
+            .map(|executor| executor.operation_span())
+    }
+
     pub(crate) fn connector_operation_state(
         &self,
         request_context: SharedRequestContext,
@@ -592,7 +598,7 @@ impl SubgraphExecutorMap {
                         "Could not resolve connector request timeout".into(),
                     )
                 })?;
-            summary::record(|s| s.record_subgraph(subgraph_name));
+            summary::record(|s| s.record_subgraph(&executor.service));
             let started = Instant::now();
             let result = executor
                 .execute(
@@ -602,7 +608,9 @@ impl SubgraphExecutorMap {
                     client_request,
                 )
                 .await;
-            summary::record(|s| s.record_subgraph_call_duration(subgraph_name, started.elapsed()));
+            summary::record(|s| {
+                s.record_subgraph_call_duration(&executor.service, started.elapsed())
+            });
             return result;
         }
 

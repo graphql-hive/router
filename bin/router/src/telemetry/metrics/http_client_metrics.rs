@@ -32,22 +32,40 @@ pub struct HttpClientRequestState<'a> {
     instruments: &'a HttpClientInstruments,
     _active_request_guard: HttpClientActiveRequestGuard<'a>,
     method: &'static str,
-    server_address: String,
-    server_port: u16,
+    identity: HttpClientIdentity,
     status_code: Option<u16>,
     scheme: &'static str,
     protocol_version: &'static str,
     request_body_size: u64,
-    subgraph_name: Option<String>,
 }
 
 pub struct HttpClientActiveRequestGuard<'a> {
     instruments: &'a HttpClientInstruments,
     method: &'static str,
-    server_address: String,
-    server_port: u16,
-    subgraph_name: Option<String>,
+    identity: HttpClientIdentity,
     scheme: &'static str,
+}
+
+#[derive(Clone)]
+struct HttpClientIdentity {
+    authority: Option<(String, u16)>,
+    subgraph: Option<String>,
+    source: Option<String>,
+}
+
+impl HttpClientIdentity {
+    fn add_attributes(&self, attrs: &mut Vec<KeyValue>) {
+        if let Some((host, port)) = &self.authority {
+            attrs.push(KeyValue::new(labels::SERVER_ADDRESS, host.clone()));
+            attrs.push(KeyValue::new(labels::SERVER_PORT, i64::from(*port)));
+        }
+        if let Some(name) = &self.subgraph {
+            attrs.push(KeyValue::new(labels::SUBGRAPH_NAME, name.clone()));
+        }
+        if let Some(name) = &self.source {
+            attrs.push(KeyValue::new(labels::CONNECTOR_SOURCE_NAME, name.clone()));
+        }
+    }
 }
 
 pub struct HttpClientMetrics {
@@ -104,36 +122,47 @@ impl HttpClientMetrics {
         body_size: u64,
         subgraph_name: Option<&str>,
     ) -> Capture<HttpClientRequestState<'a>> {
-        if !self.instruments.is_enabled() {
-            return Capture::disabled();
-        }
-
-        let method = request.method().as_static_str();
         let scheme = request.uri().scheme_static_str();
-        let server_address = request.uri().host().unwrap_or("unknown").to_string();
+        let server_address = request.uri().host().unwrap_or("unknown");
         let server_port =
             request
                 .uri()
                 .port_u16()
                 .unwrap_or_else(|| if scheme == "https" { 443 } else { 80 });
-        let protocol_version = request.version().as_static_str();
+        self.capture_attributed(
+            request,
+            body_size,
+            subgraph_name,
+            None,
+            Some((server_address, server_port)),
+        )
+    }
 
-        let subgraph_name = subgraph_name.map(|name| name.to_string());
+    pub(crate) fn capture_attributed<'a, T>(
+        &'a self,
+        request: &http::Request<T>,
+        body_size: u64,
+        subgraph: Option<&str>,
+        source: Option<&str>,
+        authority: Option<(&str, u16)>,
+    ) -> Capture<HttpClientRequestState<'a>> {
+        if !self.instruments.is_enabled() {
+            return Capture::disabled();
+        }
+        let method = request.method().as_static_str();
+        let scheme = request.uri().scheme_static_str();
+        let identity = HttpClientIdentity {
+            authority: authority.map(|(host, port)| (host.to_owned(), port)),
+            subgraph: subgraph.map(str::to_owned),
+            source: source.map(str::to_owned),
+        };
         Capture::enabled(HttpClientRequestState {
             instruments: &self.instruments,
-            _active_request_guard: self.active_request_started(
-                method,
-                server_address.clone(),
-                server_port,
-                scheme,
-                subgraph_name.clone(),
-            ),
+            _active_request_guard: self.active_request_started(method, scheme, identity.clone()),
             method,
-            server_address,
-            server_port,
+            identity,
             scheme,
-            protocol_version,
-            subgraph_name,
+            protocol_version: request.version().as_static_str(),
             request_body_size: body_size,
             status_code: None,
         })
@@ -142,19 +171,11 @@ impl HttpClientMetrics {
     fn active_request_started(
         &self,
         method: &'static str,
-        server_address: String,
-        server_port: u16,
         scheme: &'static str,
-        subgraph_name: Option<String>,
+        identity: HttpClientIdentity,
     ) -> HttpClientActiveRequestGuard<'_> {
         if let Some(counter) = &self.instruments.active_requests {
-            let attrs = active_request_attributes(
-                method,
-                &server_address,
-                server_port,
-                scheme,
-                subgraph_name.clone(),
-            );
+            let attrs = active_request_attributes(method, scheme, &identity);
             #[cfg(debug_assertions)]
             debug_assert_attrs(names::HTTP_CLIENT_ACTIVE_REQUESTS, &attrs);
             counter.add(1, &attrs);
@@ -163,10 +184,8 @@ impl HttpClientMetrics {
         HttpClientActiveRequestGuard {
             instruments: &self.instruments,
             method,
-            server_address,
-            server_port,
+            identity,
             scheme,
-            subgraph_name,
         }
     }
 }
@@ -183,7 +202,7 @@ impl Capture<HttpClientRequestState<'_>> {
             Some(response_body_size),
             error_type,
             transport_duration,
-            graphql_response_status,
+            Some(graphql_response_status),
         );
     }
 
@@ -192,7 +211,7 @@ impl Capture<HttpClientRequestState<'_>> {
             None,
             Some(error_type),
             transport_duration,
-            values::GraphQLResponseStatus::Error,
+            Some(values::GraphQLResponseStatus::Error),
         );
     }
 
@@ -202,12 +221,28 @@ impl Capture<HttpClientRequestState<'_>> {
         }
     }
 
+    pub(crate) fn record_connector_response_head(&mut self, status: u16, version: http::Version) {
+        if let Some(state) = self.as_mut() {
+            state.status_code = Some(status);
+            state.protocol_version = version.as_static_str();
+        }
+    }
+
+    pub(crate) fn finish_connector(
+        &mut self,
+        size: Option<u64>,
+        duration: Duration,
+        error: Option<&'static str>,
+    ) {
+        self.record(size, error, duration, None);
+    }
+
     fn record(
         &mut self,
         response_body_size: Option<u64>,
         error_type: Option<&str>,
         transport_duration: Duration,
-        graphql_response_status: values::GraphQLResponseStatus,
+        graphql_response_status: Option<values::GraphQLResponseStatus>,
     ) {
         let Some(state) = self.as_mut() else {
             return;
@@ -215,19 +250,16 @@ impl Capture<HttpClientRequestState<'_>> {
 
         let mut attributes = vec![
             KeyValue::new(labels::HTTP_REQUEST_METHOD, state.method),
-            KeyValue::new(labels::SERVER_ADDRESS, state.server_address.clone()),
-            KeyValue::new(labels::SERVER_PORT, i64::from(state.server_port)),
             KeyValue::new(labels::NETWORK_PROTOCOL_NAME, "http"),
             KeyValue::new(labels::NETWORK_PROTOCOL_VERSION, state.protocol_version),
             KeyValue::new(labels::URL_SCHEME, state.scheme),
-            KeyValue::new(
-                labels::GRAPHQL_RESPONSE_STATUS,
-                graphql_response_status.as_str(),
-            ),
         ];
-
-        if let Some(subgraph_name) = state.subgraph_name.take() {
-            attributes.push(KeyValue::new(labels::SUBGRAPH_NAME, subgraph_name));
+        state.identity.add_attributes(&mut attributes);
+        if let Some(status) = graphql_response_status {
+            attributes.push(KeyValue::new(
+                labels::GRAPHQL_RESPONSE_STATUS,
+                status.as_str(),
+            ));
         }
 
         if let Some(status_code) = state.status_code {
@@ -236,7 +268,7 @@ impl Capture<HttpClientRequestState<'_>> {
                 status_code as i64,
             ));
 
-            if status_code >= 400 {
+            if status_code >= 400 && (error_type.is_none() || graphql_response_status.is_some()) {
                 attributes.push(KeyValue::new(labels::ERROR_TYPE, status_code as i64));
             }
         }
@@ -272,13 +304,7 @@ impl Capture<HttpClientRequestState<'_>> {
 impl Drop for HttpClientActiveRequestGuard<'_> {
     fn drop(&mut self) {
         if let Some(counter) = &self.instruments.active_requests {
-            let attrs = active_request_attributes(
-                self.method,
-                &self.server_address,
-                self.server_port,
-                self.scheme,
-                self.subgraph_name.take(),
-            );
+            let attrs = active_request_attributes(self.method, self.scheme, &self.identity);
             #[cfg(debug_assertions)]
             debug_assert_attrs(names::HTTP_CLIENT_ACTIVE_REQUESTS, &attrs);
             counter.add(-1, &attrs);
@@ -288,21 +314,13 @@ impl Drop for HttpClientActiveRequestGuard<'_> {
 
 fn active_request_attributes(
     method: &'static str,
-    server_address: &str,
-    server_port: u16,
     scheme: &'static str,
-    subgraph_name: Option<String>,
+    identity: &HttpClientIdentity,
 ) -> Vec<KeyValue> {
     let mut attrs = vec![
         KeyValue::new(labels::HTTP_REQUEST_METHOD, method),
-        KeyValue::new(labels::SERVER_ADDRESS, server_address.to_string()),
-        KeyValue::new(labels::SERVER_PORT, server_port as i64),
         KeyValue::new(labels::URL_SCHEME, scheme),
     ];
-
-    if let Some(subgraph_name) = subgraph_name {
-        attrs.push(KeyValue::new(labels::SUBGRAPH_NAME, subgraph_name));
-    }
-
+    identity.add_attributes(&mut attrs);
     attrs
 }
