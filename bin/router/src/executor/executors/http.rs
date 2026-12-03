@@ -156,7 +156,7 @@ pub enum Apq<'h> {
 enum ApqError {
     NotFound,
     NotSupported,
-    /// Failed without an APQ error. If the plain query then works, the subgraph ignores APQ.
+    /// Failed without an APQ error. Retried with the plain query, APQ stays on.
     Failed,
 }
 
@@ -1182,14 +1182,10 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
 
         // both attempts share one timeout
         let timeout = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
-        let (response, ..) = self
-            .attempt(execution_request, timeout, plugin_req_state, apq)
-            .await?;
-        // the plain query worked where the hash didn't, so the subgraph ignores APQ
-        if apq_error == ApqError::Failed && !response.data.is_null() {
-            self.turn_apq_off();
-        }
-        Ok(response)
+        // a generic error (a timeout, say) doesn't turn APQ off, only PERSISTED_QUERY_NOT_SUPPORTED does
+        self.attempt(execution_request, timeout, plugin_req_state, apq)
+            .await
+            .map(|(response, ..)| response)
     }
 
     async fn subscribe<'a>(

@@ -212,15 +212,15 @@ mod subgraph_apq_e2e_tests {
     }
 
     #[ntex::test]
-    async fn turns_apq_off_only_for_subgraphs_without_it() {
+    async fn generic_errors_retry_plainly_and_keep_apq_on() {
         let subgraphs = TestSubgraphs::builder()
             .with_on_request(|request| {
                 let hash_only = body_json(&request).get("query").is_none();
                 match request.path.as_str() {
-                    // a server without APQ
+                    // a hash that fails with a generic error (a timeout, say), then the query works
                     "/accounts" if hash_only => Some(json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "errors": [{ "message": "Must provide query string." }] }),
+                        StatusCode::OK,
+                        json!({ "data": null, "errors": [{ "message": "Timeout" }] }),
                     )),
                     // fails with or without APQ
                     "/products" => Some(json_response(
@@ -253,7 +253,10 @@ mod subgraph_apq_e2e_tests {
             .send_graphql_request("mutation { reentryTest { ok } }", None, None)
             .await;
 
-        assert_eq!(sent_hash(&subgraphs, "accounts"), [true, false, false]);
+        assert_eq!(
+            sent_hash(&subgraphs, "accounts"),
+            [true, false, true, false]
+        );
         // queries retry plainly and keep APQ on, the mutation doesn't retry
         assert_eq!(
             sent_hash(&subgraphs, "products"),
