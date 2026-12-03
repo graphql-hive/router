@@ -23,6 +23,7 @@ pub(super) fn build(
     effective_headers: &[Header],
     incoming: &HeaderMap,
     vars: &Variables,
+    configure_headers: impl FnOnce(&mut HeaderMap) -> Result<(), &'static str>,
 ) -> Result<Request<Full<Bytes>>, String> {
     let uri = uri(source, override_url, connect, vars)?;
     let mut headers = HeaderMap::new();
@@ -43,6 +44,7 @@ pub(super) fn build(
             }
         }
     }
+    configure_headers(&mut headers)?;
     let body = if let Some(selection) = &connect.body {
         let content_type = headers
             .entry(header::CONTENT_TYPE)
@@ -312,15 +314,30 @@ mod tests {
         let connect = connector.http.as_ref().unwrap();
         let mut incoming = HeaderMap::new();
         let vars = Variables::from([("args".into(), json!({}))]);
-        assert!(
-            build(Some(&source), None, connect, &headers, &incoming, &vars)
-                .unwrap()
-                .headers()
-                .is_empty()
-        );
+        assert!(build(
+            Some(&source),
+            None,
+            connect,
+            &headers,
+            &incoming,
+            &vars,
+            |_| Ok(())
+        )
+        .unwrap()
+        .headers()
+        .is_empty());
         incoming.append("x-client-track", HeaderValue::from_static("one"));
         incoming.append("x-client-track", HeaderValue::from_static("two"));
-        let request = build(Some(&source), None, connect, &headers, &incoming, &vars).unwrap();
+        let request = build(
+            Some(&source),
+            None,
+            connect,
+            &headers,
+            &incoming,
+            &vars,
+            |_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(
             request
                 .headers()
@@ -421,6 +438,7 @@ mod tests {
                 &connect.headers,
                 &HeaderMap::new(),
                 &vars,
+                |_| Ok(()),
             )
             .unwrap();
             assert_eq!(request.method(), wire);
@@ -438,6 +456,7 @@ mod tests {
             &connect.headers,
             &HeaderMap::new(),
             &vars,
+            |_| Ok(()),
         )
         .unwrap_err();
         let details = format!("{error:?}");
