@@ -10,7 +10,7 @@ use crate::query_planner::ast::{
     selection_set::{
         find_selection_set_by_path, find_selection_set_by_path_mut,
         find_selection_set_by_path_mut_with_trail, find_selection_sets_by_path_mut,
-        follow_trail_mut, merge_mutation_root, merge_selection_set, merge_selection_set_owned,
+        merge_mutation_root, merge_selection_set, merge_selection_set_owned,
         path_through_condition, response_keys_conflict, selection_items_are_subset_of, trail_holds,
         FieldSelection, InlineFragmentSelection, ResponseKeyConflict, SelectionSet, TrailStep,
     },
@@ -317,27 +317,43 @@ impl FetchStepSelections {
                 definition_name.unwrap_or_default(),
             );
         }
-        let last = self.last_path.take().filter(|last| {
-            last.definition_name == key
-                && (Rc::ptr_eq(&last.path.inner, &fetch_path.inner) || last.path == *fetch_path)
-                && trail_holds(current, fetch_path, &last.trail)
-        });
-        let (at_path, last) = match last {
-            Some(last) => (follow_trail_mut(current, &last.trail), Some(last)),
-            None => {
-                let mut trail = Vec::new();
-                let at_path =
-                    find_selection_set_by_path_mut_with_trail(current, fetch_path, &mut trail);
-                let last = (!trail.is_empty() || fetch_path.inner.is_empty()).then(|| {
-                    Box::new(LastPath {
-                        definition_name: key.to_string(),
-                        path: fetch_path.clone(),
-                        trail,
-                    })
-                });
-                (at_path, last)
+        // fields come depth first, so the next path mostly starts like the last one: the
+        // part they share is followed by index, if the items on the way are still the same
+        let mut trail = Vec::new();
+        let mut from = 0;
+        if let Some(last) = self.last_path.take() {
+            if last.definition_name == key {
+                let shared = last
+                    .path
+                    .inner
+                    .iter()
+                    .zip(fetch_path.inner.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let steps = fetch_path.inner[..shared]
+                    .iter()
+                    .filter(|segment| !matches!(segment, Segment::List))
+                    .count();
+                trail = last.trail;
+                trail.truncate(steps);
+                if trail.len() == steps && trail_holds(current, &fetch_path.inner[..shared], &trail)
+                {
+                    from = shared;
+                } else {
+                    trail.clear();
+                }
             }
-        };
+        }
+        let at_path =
+            find_selection_set_by_path_mut_with_trail(current, &fetch_path.inner, from, &mut trail);
+        let complete = !trail.is_empty() || fetch_path.inner.is_empty();
+        let last = complete.then(|| {
+            Box::new(LastPath {
+                definition_name: key.to_string(),
+                path: fetch_path.clone(),
+                trail,
+            })
+        });
         let at_path = at_path.ok_or_else(|| {
             FetchStepSelectionsError::MissingPathInSelection(
                 fetch_path.to_string(),

@@ -835,16 +835,18 @@ fn find_selection_set_by_segments_mut<'a>(
 pub type TrailStep = (u32, u32);
 
 /// `find_selection_set_by_path_mut`, writing down the item it went into at each field or
-/// fragment of `path`. `trail` is left empty when a step had more than one item to pick from:
-/// then the first one that has the rest of the path wins, and only a full search knows which.
+/// fragment of `path`. `trail` comes in with the steps for `path[..from]`, checked with
+/// `trail_holds`, so the search picks up from there. It's left empty when a step had more
+/// than one item to pick from: then the first one that has the rest of the path wins, and
+/// only a full search knows which.
 pub fn find_selection_set_by_path_mut_with_trail<'a>(
     root_selection_set: &'a mut SelectionSet,
-    path: &MergePath,
+    path: &[Segment],
+    from: usize,
     trail: &mut Vec<TrailStep>,
 ) -> Option<&'a mut SelectionSet> {
-    trail.clear();
-    let mut current = root_selection_set;
-    for (depth, segment) in path.inner.iter().enumerate() {
+    let mut current = follow_trail_mut(root_selection_set, trail)?;
+    for (depth, segment) in path.iter().enumerate().skip(from) {
         if matches!(segment, Segment::List) {
             continue;
         }
@@ -855,7 +857,7 @@ pub fn find_selection_set_by_path_mut_with_trail<'a>(
             .filter(|(_, item)| segment_selects(segment, item));
         let (Some((index, _)), None) = (matching.next(), matching.next()) else {
             trail.clear();
-            return find_selection_set_by_segments_mut(current, &path.inner[depth..]);
+            return find_selection_set_by_segments_mut(current, &path[depth..]);
         };
         trail.push((index as u32, current.items.len() as u32));
         current = item_selections_mut(&mut current.items[index])?;
@@ -867,12 +869,12 @@ pub fn find_selection_set_by_path_mut_with_trail<'a>(
 /// where it did: every step's item still there and still the one the path takes.
 pub fn trail_holds(
     root_selection_set: &SelectionSet,
-    path: &MergePath,
+    path: &[Segment],
     trail: &[TrailStep],
 ) -> bool {
     let mut current = root_selection_set;
     let mut steps = trail.iter();
-    for segment in path.inner.iter() {
+    for segment in path {
         if matches!(segment, Segment::List) {
             continue;
         }
@@ -897,7 +899,7 @@ pub fn trail_holds(
 }
 
 /// The selection set `trail` leads to. Check it with `trail_holds` first.
-pub fn follow_trail_mut<'a>(
+fn follow_trail_mut<'a>(
     root_selection_set: &'a mut SelectionSet,
     trail: &[TrailStep],
 ) -> Option<&'a mut SelectionSet> {
