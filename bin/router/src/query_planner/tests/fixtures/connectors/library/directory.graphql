@@ -8,6 +8,8 @@ type Publication @key(fields: "id") @key(fields: "code", resolvable: false) @int
   id: ID!
   code: String!
   inStock: Boolean
+  location: String
+    @connect(source: "directory", http: {GET: "/location/{$this.id}"}, selection: "$.room")
 }
 
 type Query {
