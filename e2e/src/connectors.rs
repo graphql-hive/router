@@ -4,9 +4,11 @@ use crate::testkit::{
 };
 use serde_json::{json, Value};
 
+mod budget;
 mod context;
 mod headers;
 mod reload;
+mod telemetry;
 mod transport;
 
 const RUNTIME_FIXTURE: &str = concat!(

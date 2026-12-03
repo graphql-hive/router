@@ -4,54 +4,78 @@ use hive_router::plugins::{
     hooks::{
         on_execute::{OnExecuteStartHookPayload, OnExecuteStartHookResult},
         on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+        on_subgraph_execute::{
+            OnSubgraphExecuteStartHookPayload, OnSubgraphExecuteStartHookResult,
+        },
+        on_subgraph_http_request::{
+            OnSubgraphHttpRequestHookPayload, OnSubgraphHttpRequestHookResult,
+        },
     },
     plugin_trait::{RouterPlugin, StartHookPayload},
 };
+use sonic_rs::JsonValueTrait;
 
 #[ntex::test]
 async fn connectors_read_custom_coprocessor_context_without_plugins() {
     let mut coprocessor = TestCoprocessor::new().await;
     let host = coprocessor.host_with_port();
-    let patch = coprocessor
-        .mock_stage_with_matcher("graphql.request", |_| true)
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(
-            json!({
-                "version": 1, "control": "continue",
-                "context": {"tenant.info": {"id": "eu", "features": [true, 2]}}
-            })
-            .to_string(),
-        )
-        .expect(1)
-        .create();
+    let patches = ["eu", "us"].map(|tenant| {
+        coprocessor.mock_stage_with_matcher("graphql.request", move |payload| {
+            payload.get("headers").and_then(|headers| headers.get("x-tenant"))
+                .is_some_and(|value| value == &sonic_rs::json!([tenant]) || value == &sonic_rs::json!(tenant))
+        }).with_status(200).with_header("content-type", "application/json").with_body(
+            json!({ "version": 1, "control": "continue", "context": {"tenant.info": {"id": tenant, "features": [true, 2]}} }).to_string(),
+        ).expect(1).create()
+    });
     let router = runtime(
         "http://127.0.0.1:1",
         &format!(
             r#"
+traffic_shaping:
+  router:
+    dedupe:
+      enabled: true
+      headers: {{ include: [x-tenant] }}
 coprocessor:
   url: http://{host}/coprocessor
   protocol: http1
   stages:
     graphql:
-      request: {{}}
+      request:
+        include: {{ headers: true }}
 "#
         ),
     )
     .await;
-    let response = router
-        .send_graphql_request("query Named { contextInput }", None, None)
-        .await
-        .json_body()
-        .await;
-    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
-    let mapped: Value =
-        serde_json::from_str(response["data"]["contextInput"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        mapped,
-        json!({"tenant": {"id": "eu", "features": [true, 2]}})
-    );
-    patch.assert_async().await;
+    let request = |tenant: &'static str| {
+        let router = &router;
+        async move {
+            router
+                .send_graphql_request(
+                    "query Named { contextInput }",
+                    None,
+                    some_header_map! {
+                        http::header::HeaderName::from_static("x-tenant") => tenant
+                    },
+                )
+                .await
+                .json_body()
+                .await
+        }
+    };
+    let (eu, us) = tokio::join!(request("eu"), request("us"));
+    for (tenant, response) in [("eu", eu), ("us", us)] {
+        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        let mapped: Value =
+            serde_json::from_str(response["data"]["contextInput"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            mapped,
+            json!({"tenant": {"id": tenant, "features": [true, 2]}})
+        );
+    }
+    for patch in patches {
+        patch.assert_async().await;
+    }
 }
 
 #[derive(Default)]
@@ -94,27 +118,53 @@ impl RouterPlugin for ContextPlugin {
         assert!(snapshot.get_custom("temporary").is_none());
         payload.proceed()
     }
+
+    async fn on_subgraph_execute<'exec>(
+        &'exec self,
+        _: OnSubgraphExecuteStartHookPayload<'exec>,
+    ) -> OnSubgraphExecuteStartHookResult<'exec> {
+        panic!("connector fetch ran a GraphQL subgraph execution hook");
+    }
+
+    async fn on_subgraph_http_request<'exec>(
+        &'exec self,
+        _: OnSubgraphHttpRequestHookPayload<'exec>,
+    ) -> OnSubgraphHttpRequestHookResult<'exec> {
+        panic!("connector fetch ran a GraphQL subgraph HTTP hook");
+    }
 }
 
 #[ntex::test]
 async fn connectors_read_custom_rust_context_from_operation_hook() {
+    let mut upstream = mockito::Server::new_async().await;
+    let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, &upstream.url());
+    let plain = upstream
+        .mock("GET", "/plain/hook")
+        .with_body(r#""rest""#)
+        .create_async()
+        .await;
     let router = TestRouter::builder()
         .inline_config(format!(
             r#"
 supergraph:
   source: file
-  path: {RUNTIME_FIXTURE}
+  path: {}
 plugins:
   connector_context:
     enabled: true
-"#
+"#,
+            file.display()
         ))
         .register_plugin::<ContextPlugin>()
         .build()
         .start()
         .await;
     let response = router
-        .send_graphql_request("query Named { contextInput }", None, None)
+        .send_graphql_request(
+            r#"query Named { contextInput plain(id: "hook") }"#,
+            None,
+            None,
+        )
         .await
         .json_body()
         .await;
@@ -123,4 +173,6 @@ plugins:
         response["data"]["contextInput"],
         r#"{"tenant":{"id":"plugin"}}"#
     );
+    assert_eq!(response["data"]["plain"], "rest");
+    plain.assert_async().await;
 }

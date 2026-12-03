@@ -2725,15 +2725,20 @@ impl<'exec> Executor<'exec> {
         &self,
         opts: PrepareExecutionJobOpts<'exec>,
     ) -> Result<ExecutionJob<'exec>, PlanExecutionError> {
-        let subgraph_operation_span =
-            GraphQLSubgraphOperationSpan::new(opts.subgraph_name, &opts.operation.document_str);
+        let connector_span = self.executors.connector_operation_span(opts.subgraph_name);
+        let subgraph_operation_span = connector_span.is_none().then(|| {
+            GraphQLSubgraphOperationSpan::new(opts.subgraph_name, &opts.operation.document_str)
+        });
+        let span = connector_span
+            .clone()
+            .unwrap_or_else(|| (**subgraph_operation_span.as_ref().unwrap()).clone());
 
         async {
             // TODO: We could optimize header map creation by caching them per service name
             let mut headers_map = HeaderMap::new();
             let subgraph_name_factory = || Some(opts.subgraph_name.to_string());
             let affected_path_factory = || opts.affected_path.map(|p| p.to_string());
-            let connector = self.executors.is_connector(opts.subgraph_name);
+            let connector = connector_span.is_some();
             if !connector {
                 modify_subgraph_request_headers(
                     self.headers_plan,
@@ -2764,16 +2769,17 @@ impl<'exec> Executor<'exec> {
                 is_query: matches!(opts.operation_kind, Some(OperationKind::Query)),
             };
 
-            let client_document_hash_str = opts.operation.hash.to_string();
-            subgraph_operation_span.record_operation_identity(GraphQLSpanOperationIdentity {
-                name: subgraph_request.operation_name.as_deref(),
-                operation_type: match opts.operation_kind {
-                    Some(OperationKind::Query) | None => "query",
-                    Some(OperationKind::Mutation) => "mutation",
-                    Some(OperationKind::Subscription) => "subscription",
-                },
-                client_document_hash: &client_document_hash_str,
-            });
+            if let Some(span) = &subgraph_operation_span {
+                span.record_operation_identity(GraphQLSpanOperationIdentity {
+                    name: subgraph_request.operation_name.as_deref(),
+                    operation_type: match opts.operation_kind {
+                        Some(OperationKind::Query) | None => "query",
+                        Some(OperationKind::Mutation) => "mutation",
+                        Some(OperationKind::Subscription) => "subscription",
+                    },
+                    client_document_hash: &opts.operation.hash.to_string(),
+                });
+            }
 
             if !connector {
                 if let Some(jwt_forwarding_plan) = &self.jwt_forwarding_plan {
@@ -2800,11 +2806,19 @@ impl<'exec> Executor<'exec> {
                     affected_path: affected_path_factory,
                 })?;
 
-            if let Some(errors) = &response.errors {
-                if !errors.is_empty() {
-                    subgraph_operation_span.record_error_count(errors.len());
-                    subgraph_operation_span
-                        .record_errors(|| errors.iter().map(|e| e.into()).collect());
+            if let Some(span) = &connector_span {
+                span.record(
+                    "hive.graphql.error.count",
+                    crate::telemetry::traces::spans::otel_int(
+                        response.errors.as_ref().map_or(0, Vec::len),
+                    ),
+                );
+            } else if let Some(errors) =
+                response.errors.as_ref().filter(|errors| !errors.is_empty())
+            {
+                if let Some(span) = &subgraph_operation_span {
+                    span.record_error_count(errors.len());
+                    span.record_errors(|| errors.iter().map(|e| e.into()).collect());
                 }
             }
 
@@ -2826,11 +2840,14 @@ impl<'exec> Executor<'exec> {
             })
         }
         .inspect_err(|err: &PlanExecutionError| {
-            subgraph_operation_span.record_error_count(1);
-            subgraph_operation_span
-                .record_errors(|| vec![ObservedError::from(&GraphQLError::from(err))]);
+            if let Some(span) = &connector_span {
+                span.record("hive.graphql.error.count", 1i64);
+            } else if let Some(span) = &subgraph_operation_span {
+                span.record_error_count(1);
+                span.record_errors(|| vec![ObservedError::from(&GraphQLError::from(err))]);
+            }
         })
-        .instrument(subgraph_operation_span.clone())
+        .instrument(span)
         .await
     }
 }
