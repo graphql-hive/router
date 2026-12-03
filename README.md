@@ -13,6 +13,8 @@ It can be run as a standalone binary or a Docker Image. The query planner is bun
 
 [Binary Releases](https://github.com/graphql-hive/router/releases) | [Docker Releases](https://github.com/graphql-hive/router/pkgs/container/router) | [Documentation](https://the-guild.dev/graphql/hive/docs/router)
 
+For Apollo Connectors, see the [Hive Router connector configuration guide](docs/connectors.md).
+
 ## Try it out
 
 Download Hive Router using the following install script:
