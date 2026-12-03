@@ -1,17 +1,81 @@
+use bytes::{Bytes, BytesMut};
+use tokio::time::Instant;
+
 use encoding_rs::{Encoding, UTF_8};
 use http::{header, HeaderMap};
 use serde_json::{json, Map, Value};
 
 use crate::{
-    executor::response::graphql_error::GraphQLError, query_planner::connectors::mapping::Variables,
+    config::traffic_shaping::CompressionAlgorithm,
+    executor::response::graphql_error::GraphQLError,
+    http_utils::compression::{decompress_limited, LimitedDecodeError},
+    query_planner::connectors::mapping::Variables,
 };
 
+use super::super::http::{
+    decode_content_encoding, is_identity_or_empty_encoding, next_chunk, read_body, until,
+};
 use super::{evaluate, ConnectorExecutor, ConnectorFailure};
 
 enum ContentKind {
     Json,
     Text(&'static Encoding),
     Opaque,
+}
+
+pub(super) async fn read_http_body(
+    headers: &HeaderMap,
+    mut body: hyper::body::Incoming,
+    limit: Option<usize>,
+    deadline: Option<Instant>,
+) -> Result<Bytes, ConnectorFailure> {
+    let bytes = until(deadline, async {
+        let Some(limit) = limit else {
+            return read_body(body)
+                .await
+                .map_err(|_| ConnectorFailure::Response);
+        };
+        let mut bytes = BytesMut::new();
+        while let Some(chunk) = next_chunk(&mut body)
+            .await
+            .map_err(|_| ConnectorFailure::Response)?
+        {
+            if chunk.len() > limit - bytes.len() {
+                return Err(ConnectorFailure::ResponseSizeLimit);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes.freeze())
+    })
+    .await
+    .map_err(|_| ConnectorFailure::Timeout)??;
+    let Some(limit) = limit else {
+        let bytes =
+            decode_content_encoding(headers, bytes).map_err(|_| ConnectorFailure::Response)?;
+        return if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            Err(ConnectorFailure::Timeout)
+        } else {
+            Ok(bytes)
+        };
+    };
+    let Some(encoding) = headers
+        .get(header::CONTENT_ENCODING)
+        .filter(|value| !is_identity_or_empty_encoding(value))
+    else {
+        return Ok(bytes);
+    };
+    let algorithm = encoding
+        .to_str()
+        .ok()
+        .and_then(CompressionAlgorithm::from_token)
+        .ok_or(ConnectorFailure::Response)?;
+    decompress_limited(&bytes, algorithm, limit, deadline)
+        .map(Bytes::from)
+        .map_err(|err| match err {
+            LimitedDecodeError::Invalid => ConnectorFailure::Response,
+            LimitedDecodeError::SizeLimit => ConnectorFailure::ResponseSizeLimit,
+            LimitedDecodeError::Timeout => ConnectorFailure::Timeout,
+        })
 }
 
 pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, String> {
@@ -67,6 +131,10 @@ pub(super) fn failure(
         ConnectorFailure::RequestLimit => {
             ("Connector request limit exceeded", "REQUEST_LIMIT_EXCEEDED")
         }
+        ConnectorFailure::ResponseSizeLimit => (
+            "Connector response size limit exceeded",
+            "CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED",
+        ),
         ConnectorFailure::Status => ("Request failed", "CONNECTOR_FETCH"),
     };
     let source_errors = executor

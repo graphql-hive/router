@@ -5,7 +5,6 @@ mod response;
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Debug,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -22,11 +21,9 @@ use serde_json::{json, Map, Value};
 use tokio::{sync::Semaphore, time::Instant};
 
 use crate::{
-    config::{
-        connectors::{parse_override_url, ConnectorsConfig},
-        traffic_shaping::AcceptEncodingConfig,
-    },
+    config::{connectors::parse_override_url, traffic_shaping::AcceptEncodingConfig},
     executor::{
+        hooks::on_supergraph_load::SupergraphOptions,
         introspection::schema::SchemaMetadata,
         response::{
             graphql_error::{GraphQLError, GraphQLErrorPath},
@@ -39,16 +36,17 @@ use crate::{
         Connector, ConnectorGraph, Header, HeaderValue, Source,
     },
     telemetry::{logging::targets, TelemetryContext},
+    vrl::expressions::DurationOrProgram,
 };
 
 use super::{
     common::SubgraphExecutionRequest,
     error::SubgraphExecutorError,
-    http::{
-        accept_encoding_header, acquire_slot, decode_content_encoding, endpoint_host_port,
-        read_body, until, HttpClientProvider,
+    http::{accept_encoding_header, acquire_slot, endpoint_host_port, HttpClientProvider},
+    map::{
+        compile_duration_or_expression, http_origin, ConnectorOperationState,
+        SubgraphCircuitBreaker,
     },
-    map::{http_origin, ConnectorOperationState, SubgraphCircuitBreaker},
 };
 
 pub(super) struct ConnectorExecutor {
@@ -72,6 +70,8 @@ pub(super) struct ConnectorExecutor {
     telemetry: Arc<TelemetryContext>,
     circuit_breaker: Option<SubgraphCircuitBreaker>,
     budget: Option<(BudgetKey, usize)>,
+    response_size_limit: Option<usize>,
+    pub(super) request_timeout: Option<DurationOrProgram>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +82,7 @@ enum ConnectorFailure {
     Timeout,
     CircuitOpen,
     RequestLimit,
+    ResponseSizeLimit,
     Status,
 }
 
@@ -249,7 +250,8 @@ impl ConnectorExecutor {
         slots: Arc<DashMap<String, Arc<Semaphore>>>,
         telemetry: Arc<TelemetryContext>,
         circuit_breaker: Option<SubgraphCircuitBreaker>,
-        config: &ConnectorsConfig,
+        options: &SupergraphOptions,
+        tls_clients: &mut HashMap<String, Arc<HttpClientProvider>>,
     ) -> Result<Self, SubgraphExecutorError> {
         let connector = graph.connectors[synthetic.connector_index].clone();
         let source = connector
@@ -286,12 +288,12 @@ impl ConnectorExecutor {
             .map(|source| format!("{}.{}", synthetic.origin_name, source.name));
         let source_config = source_key
             .as_ref()
-            .and_then(|key| config.sources.0.get(key));
+            .and_then(|key| options.connectors.sources.0.get(key));
         let budget = source_config
             .and_then(|config| config.max_requests_per_operation)
-            .or(config.max_requests_per_operation_per_source)
+            .or(options.connectors.max_requests_per_operation_per_source)
             .map(|limit| {
-                let key = source_key.map_or_else(
+                let key = source_key.as_deref().map_or_else(
                     || BudgetKey::Application(Arc::from(name.as_str())),
                     |key| BudgetKey::Source(Arc::from(key)),
                 );
@@ -304,6 +306,67 @@ impl ConnectorExecutor {
                     .ok_or_else(|| connector_error("Invalid connector source URL override"))
             })
             .transpose()?;
+        let response_limits = &options.connector_limits;
+        let response_size_limit = source_key
+            .as_ref()
+            .and_then(|key| response_limits.sources.0.get(key)?.http_max_response_size)
+            .or(response_limits.all.http_max_response_size)
+            .map(|size| usize::try_from(size.to_bytes()).unwrap_or(usize::MAX));
+        let traffic = &options.traffic_shaping;
+        let source_traffic = source_key
+            .as_ref()
+            .and_then(|key| traffic.connector.sources.0.get(key));
+        let request_timeout = source_traffic
+            .and_then(|source| source.request_timeout.as_ref())
+            .map(|timeout| {
+                compile_duration_or_expression(timeout, None).map_err(|_| {
+                    connector_error(&format!(
+                        "Invalid request timeout for connector source {}",
+                        source_key.as_deref().unwrap_or_default()
+                    ))
+                })
+            })
+            .transpose()?;
+        let client = if let Some((key, tls)) = source_key
+            .as_ref()
+            .zip(source_traffic.and_then(|source| source.tls.as_ref()))
+        {
+            if tls.client_auth.is_some() {
+                let static_https_origin = override_url.as_ref().map_or_else(
+                    || {
+                        source
+                            .as_ref()
+                            .is_some_and(|source| source.http.base_url.has_static_https_origin())
+                    },
+                    |url| url.scheme_str() == Some("https"),
+                );
+                if !static_https_origin {
+                    return Err(connector_error(&format!("Client authentication for connector source {key} requires a static HTTPS origin")));
+                }
+            }
+            match tls_clients.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    if tls.insecure_skip_ca_verification {
+                        tracing::warn!(target: targets::SUPERGRAPH, source = %key, "connector source disables TLS certificate verification");
+                    }
+                    let client = HttpClientProvider::new(
+                        traffic,
+                        Some(tls),
+                        traffic.all.pool_idle_timeout,
+                        false,
+                    )
+                    .map_err(|_| {
+                        connector_error(&format!(
+                            "Could not build TLS client for connector source {key}"
+                        ))
+                    })?;
+                    entry.insert(Arc::new(client)).clone()
+                }
+            }
+        } else {
+            client
+        };
         let mapping_config = Value::Object(
             source_config.map_or_else(Map::new, |config| config.mapping_config.clone()),
         );
@@ -345,6 +408,8 @@ impl ConnectorExecutor {
             telemetry,
             circuit_breaker,
             budget,
+            response_size_limit,
+            request_timeout,
         })
     }
 
@@ -380,8 +445,8 @@ impl ConnectorExecutor {
             invocation.incoming,
             &vars,
         )
-        .map_err(|err| {
-            self.log_failure(ConnectorFailure::Request, &err);
+        .map_err(|_| {
+            self.log_failure(ConnectorFailure::Request);
             failure(ConnectorFailure::Request, None)
         })?;
         if let Some((key, limit)) = &self.budget {
@@ -418,8 +483,8 @@ impl ConnectorExecutor {
             "response".into(),
             header_variable(&parts.headers, &self.header_variables.response),
         );
-        let data = response::decode(&parts.headers, &body).map_err(|err| {
-            self.log_failure(ConnectorFailure::Response, &err);
+        let data = response::decode(&parts.headers, &body).map_err(|_| {
+            self.log_failure(ConnectorFailure::Response);
             failure(
                 ConnectorFailure::Response,
                 Some((status, &Value::Null, &vars)),
@@ -449,8 +514,8 @@ impl ConnectorExecutor {
         }
     }
 
-    fn log_failure(&self, failure: ConnectorFailure, reason: &dyn Debug) {
-        tracing::error!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, coordinate = %self.coordinate, ?failure, ?reason, "connector request failed");
+    fn log_failure(&self, failure: ConnectorFailure) {
+        tracing::error!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, "connector request failed");
     }
 
     async fn send(
@@ -458,8 +523,8 @@ impl ConnectorExecutor {
         mut request: Request<Full<Bytes>>,
         timeout: Option<Duration>,
     ) -> Result<(Parts, Bytes), (ConnectorFailure, Option<u16>)> {
-        let fail = |kind, status, reason: &dyn Debug| {
-            self.log_failure(kind, reason);
+        let fail = |kind, status| {
+            self.log_failure(kind);
             (kind, status)
         };
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
@@ -479,13 +544,9 @@ impl ConnectorExecutor {
             .slot_wait(&self.name, host, port);
         let (_permit, _) = acquire_slot(slot.as_deref(), remaining(), &wait)
             .await
-            .map_err(|err| fail(ConnectorFailure::Timeout, None, &err))?;
+            .map_err(|_| fail(ConnectorFailure::Timeout, None))?;
         if remaining().is_some_and(|time| time.is_zero()) {
-            return Err(fail(
-                ConnectorFailure::Timeout,
-                None,
-                &"deadline elapsed before send",
-            ));
+            return Err(fail(ConnectorFailure::Timeout, None));
         }
         let send = async {
             if let Some(value) = DEFAULT_ACCEPT_ENCODING.as_ref() {
@@ -498,16 +559,14 @@ impl ConnectorExecutor {
                 .client
                 .request(request, remaining())
                 .await
-                .map_err(|err| fail(ConnectorFailure::Timeout, None, &err))?
-                .map_err(|err| fail(ConnectorFailure::Transport, None, &err))?;
+                .map_err(|_| fail(ConnectorFailure::Timeout, None))?
+                .map_err(|_| fail(ConnectorFailure::Transport, None))?;
             let (parts, body) = response.into_parts();
             let status = Some(parts.status.as_u16());
-            let bytes = until(deadline, read_body(body))
-                .await
-                .map_err(|err| fail(ConnectorFailure::Timeout, status, &err))?
-                .map_err(|err| fail(ConnectorFailure::Response, status, &err))?;
-            let bytes = decode_content_encoding(&parts.headers, bytes)
-                .map_err(|err| fail(ConnectorFailure::Response, status, &err))?;
+            let bytes =
+                response::read_http_body(&parts.headers, body, self.response_size_limit, deadline)
+                    .await
+                    .map_err(|kind| fail(kind, status))?;
             Ok((parts, bytes))
         };
         if let Some(breaker) = &self.circuit_breaker {
@@ -516,12 +575,13 @@ impl ConnectorExecutor {
                 .recloser
                 .call(async {
                     let fetched = send.await;
-                    let failed = fetched.as_ref().map_or(true, |(parts, _)| {
-                        breaker
+                    let failed = match &fetched {
+                        Ok((parts, _)) => breaker
                             .error_status_codes
                             .iter()
-                            .any(|code| code.matches(parts.status))
-                    });
+                            .any(|code| code.matches(parts.status)),
+                        Err((kind, _)) => !matches!(kind, ConnectorFailure::ResponseSizeLimit),
+                    };
                     result = Some(fetched);
                     if failed {
                         Err(())
@@ -531,11 +591,7 @@ impl ConnectorExecutor {
                 })
                 .await;
             match status {
-                Err(recloser::Error::Rejected) => Err(fail(
-                    ConnectorFailure::CircuitOpen,
-                    None,
-                    &"circuit breaker rejected",
-                )),
+                Err(recloser::Error::Rejected) => Err(fail(ConnectorFailure::CircuitOpen, None)),
                 _ => result.expect("breaker ran the request"),
             }
         } else {
