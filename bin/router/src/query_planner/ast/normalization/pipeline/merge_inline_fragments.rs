@@ -23,7 +23,13 @@ pub fn merge_inline_fragments(ctx: &mut NormalizationContext) -> Result<(), Norm
                                 type_name: query_type_name.to_string(),
                             }
                         })?;
-                    handle_selection_set(supergraph, selection_set, root_def, Merge::Anywhere)?;
+                    handle_selection_set(
+                        supergraph,
+                        selection_set,
+                        root_def,
+                        Merge::Anywhere,
+                        false,
+                    )?;
                 }
                 OperationDefinition::Query(Query { selection_set, .. }) => {
                     let root_def =
@@ -32,7 +38,13 @@ pub fn merge_inline_fragments(ctx: &mut NormalizationContext) -> Result<(), Norm
                                 type_name: query_type_name.to_string(),
                             }
                         })?;
-                    handle_selection_set(supergraph, selection_set, root_def, Merge::Anywhere)?;
+                    handle_selection_set(
+                        supergraph,
+                        selection_set,
+                        root_def,
+                        Merge::Anywhere,
+                        false,
+                    )?;
                 }
                 OperationDefinition::Mutation(Mutation { selection_set, .. }) => {
                     let mutation_type_name =
@@ -49,7 +61,13 @@ pub fn merge_inline_fragments(ctx: &mut NormalizationContext) -> Result<(), Norm
                                 type_name: mutation_type_name.to_string(),
                             })?;
                     // mutation fields run in order
-                    handle_selection_set(supergraph, selection_set, root_def, Merge::IntoPrevious)?;
+                    handle_selection_set(
+                        supergraph,
+                        selection_set,
+                        root_def,
+                        Merge::IntoPrevious,
+                        false,
+                    )?;
                 }
                 OperationDefinition::Subscription(Subscription { selection_set, .. }) => {
                     let subscription_type_name = ctx
@@ -64,7 +82,13 @@ pub fn merge_inline_fragments(ctx: &mut NormalizationContext) -> Result<(), Norm
                         .ok_or_else(|| NormalizationError::SchemaTypeNotFound {
                             type_name: subscription_type_name.to_string(),
                         })?;
-                    handle_selection_set(supergraph, selection_set, root_def, Merge::Anywhere)?;
+                    handle_selection_set(
+                        supergraph,
+                        selection_set,
+                        root_def,
+                        Merge::Anywhere,
+                        false,
+                    )?;
                 }
             },
             Definition::Fragment(_) => {
@@ -88,13 +112,16 @@ enum Merge {
     IntoPrevious,
 }
 
-/// Merges equal inline fragments of `selection_set`, see `Merge`.
+/// Merges equal inline fragments of `selection_set`, see `Merge`. With `below_done`, each item's
+/// own selections are merged already: two merged fragments put one after the other, where only
+/// the items themselves can still repeat a fragment.
 #[inline]
 fn handle_selection_set<'a>(
     state: &SupergraphState,
     selection_set: &mut SelectionSet<'a, String>,
     parent_type_def: &SupergraphDefinition,
     merge: Merge,
+    below_done: bool,
 ) -> Result<(), NormalizationError> {
     let old_items = std::mem::take(&mut selection_set.items);
     let mut new_items: Vec<Selection<'a, String>> = Vec::new();
@@ -109,7 +136,7 @@ fn handle_selection_set<'a>(
                     continue;
                 }
 
-                if !field.selection_set.items.is_empty() {
+                if !below_done && !field.selection_set.items.is_empty() {
                     let field_type_name = parent_type_def
                         .fields()
                         .get(&field.name)
@@ -131,6 +158,7 @@ fn handle_selection_set<'a>(
                         &mut field.selection_set,
                         field_type_def,
                         Merge::Anywhere,
+                        false,
                     )?;
                 }
                 new_items.push(Selection::Field(field));
@@ -146,14 +174,17 @@ fn handle_selection_set<'a>(
                     })
                     .unwrap_or(parent_type_def);
 
-                // a fragment doesn't leave the object, its fields keep running in order
-                handle_selection_set(
-                    state,
-                    &mut current_fragment.selection_set,
-                    child_parent_type,
-                    merge,
-                )?;
-                flatten_redundant_nested_inline_fragments(&mut current_fragment);
+                if !below_done {
+                    // a fragment doesn't leave the object, its fields keep running in order
+                    handle_selection_set(
+                        state,
+                        &mut current_fragment.selection_set,
+                        child_parent_type,
+                        merge,
+                        false,
+                    )?;
+                    flatten_redundant_nested_inline_fragments(&mut current_fragment);
+                }
 
                 let mut merged_into_existing = false;
                 let candidates = match merge {
@@ -194,7 +225,8 @@ fn handle_selection_set<'a>(
     }
     for (index, parent_type) in merged {
         if let Selection::InlineFragment(fragment) = &mut new_items[index] {
-            handle_selection_set(state, &mut fragment.selection_set, parent_type, merge)?;
+            // what was merged in is merged already inside, only where it meets isn't
+            handle_selection_set(state, &mut fragment.selection_set, parent_type, merge, true)?;
         }
     }
     selection_set.items = new_items;

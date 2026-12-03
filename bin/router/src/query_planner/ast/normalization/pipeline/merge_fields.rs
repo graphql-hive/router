@@ -54,17 +54,38 @@ fn fields_equal<'a>(a: &Field<'a, String>, b: &Field<'a, String>) -> bool {
     true
 }
 
+/// Merges equal fields of `selection_set`, and so on all the way down. Below a field that
+/// others merged into, the selections are merged already, except where the two met, so only
+/// that is looked at again, see `Done`.
 #[inline]
 fn handle_selection_set<'a>(
     selection_set: &mut SelectionSet<'a, String>,
 ) -> Result<(), NormalizationError> {
+    merge(selection_set, Done::No)
+}
+
+/// Whether the selections are merged already, everywhere below them.
+#[derive(Clone, Copy, PartialEq)]
+enum Done {
+    No,
+    /// Each item's own selections are, but the items themselves may repeat a field: two
+    /// merged selection sets put one after the other.
+    BelowItems,
+}
+
+fn merge<'a>(
+    selection_set: &mut SelectionSet<'a, String>,
+    done: Done,
+) -> Result<(), NormalizationError> {
     let old_items = std::mem::take(&mut selection_set.items);
-    let mut new_items: Vec<Selection<'a, String>> = Vec::new();
+    let mut new_items: Vec<Selection<'a, String>> = Vec::with_capacity(old_items.len());
 
     for selection in old_items {
         match selection {
             Selection::Field(mut current_field) => {
-                handle_selection_set(&mut current_field.selection_set)?;
+                if done == Done::No {
+                    merge(&mut current_field.selection_set, Done::No)?;
+                }
 
                 let mut merged_into_existing = false;
                 for new_item_selection in new_items.iter_mut() {
@@ -75,7 +96,8 @@ fn handle_selection_set<'a>(
                                 .items
                                 .append(&mut current_field.selection_set.items);
 
-                            handle_selection_set(&mut existing_field.selection_set)?;
+                            // both halves are merged already, only where they meet isn't
+                            merge(&mut existing_field.selection_set, Done::BelowItems)?;
                             merged_into_existing = true;
                             break;
                         }
@@ -87,7 +109,9 @@ fn handle_selection_set<'a>(
                 }
             }
             Selection::InlineFragment(mut inline_fragment) => {
-                handle_selection_set(&mut inline_fragment.selection_set)?;
+                if done == Done::No {
+                    merge(&mut inline_fragment.selection_set, Done::No)?;
+                }
                 new_items.push(Selection::InlineFragment(inline_fragment));
             }
             Selection::FragmentSpread(_) => {
