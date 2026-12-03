@@ -11,7 +11,7 @@ QueryPlan {
       },
     }, [
       Deferred(depends: [2], path: "plants.@", label: "observations") {
-        { observations { notes } }:
+        { observations { key: reference notes } }:
         Sequence {
           Flatten(path: "plants.@") {
             Fetch(service: "catalog_Plant_observations_0", id: 3) {
@@ -32,7 +32,7 @@ QueryPlan {
                   id
                 }
               } =>
-              query($representations:[_Any!]!){_entities(representations: $representations){...on Observation{notes}}}
+              query($representations:[_Any!]!){_entities(representations: $representations){...on Observation{key: reference notes}}}
             },
           },
         },
