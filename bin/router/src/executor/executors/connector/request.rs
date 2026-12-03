@@ -18,12 +18,13 @@ const FORM: &str = "application/x-www-form-urlencoded";
 
 pub(super) fn build(
     source: Option<&SourceHttp>,
+    override_url: Option<&Uri>,
     connect: &ConnectHttp,
     effective_headers: &[Header],
     incoming: &HeaderMap,
     vars: &Variables,
 ) -> Result<Request<Full<Bytes>>, String> {
-    let uri = uri(source, connect, vars)?;
+    let uri = uri(source, override_url, connect, vars)?;
     let mut headers = HeaderMap::new();
     for part in effective_headers {
         let name = &part.name;
@@ -78,13 +79,16 @@ fn render(
 
 fn uri(
     source: Option<&SourceHttp>,
+    override_url: Option<&Uri>,
     connect: &ConnectHttp,
     vars: &Variables,
 ) -> Result<Uri, String> {
     let connect_url = render(&connect.url, vars, TemplateMode::Url)
         .map_err(|err| format!("rendering connect URL: {err}"))?;
     let connect_url = connect_url.split('#').next().unwrap_or_default();
-    let base = if let Some(source) = source {
+    let base = if let Some(override_url) = override_url {
+        override_url.clone()
+    } else if let Some(source) = source {
         let base = render(&source.base_url, vars, TemplateMode::Url)
             .map_err(|err| format!("rendering source base URL: {err}"))?;
         let uri = base
@@ -128,7 +132,9 @@ fn uri(
     query_params(&mut query, connect.query_params.as_ref(), vars)?;
     if (connect.url.has_expressions()
         || connect.path.is_some()
-        || source.is_some_and(|s| s.base_url.has_expressions() || s.path.is_some()))
+        || source.is_some_and(|s| {
+            (override_url.is_none() && s.base_url.has_expressions()) || s.path.is_some()
+        }))
         && has_dot_segments(&path)
     {
         return Err("URL path cannot contain dot segments".into());
@@ -252,13 +258,13 @@ mod tests {
             headers: Vec::new(),
         };
         let vars = |id| Variables::from([("args".into(), json!({"id": id}))]);
-        let uri = uri(None, &connect, &vars("x/y?a=b&c=d#e")).unwrap();
+        let uri = uri(None, None, &connect, &vars("x/y?a=b&c=d#e")).unwrap();
         assert_eq!(
             uri.path(),
             "/lookup/x%2Fy%3Fa%3Db%26c%3Dd%23e/x%2Fy%3Fa%3Db%26c%3Dd%23e"
         );
         assert_eq!(uri.query(), Some("raw=x%2Fy%3Fa%3Db%26c%3Dd%23e&repeat=x%2Fy%3Fa%3Db%26c%3Dd%23e&repeat=&repeat=x%2Fy%3Fa%3Db%26c%3Dd%23e"));
-        assert!(super::uri(None, &connect, &vars("..")).is_err());
+        assert!(super::uri(None, None, &connect, &vars("..")).is_err());
     }
 
     #[test]
@@ -306,13 +312,15 @@ mod tests {
         let connect = connector.http.as_ref().unwrap();
         let mut incoming = HeaderMap::new();
         let vars = Variables::from([("args".into(), json!({}))]);
-        assert!(build(Some(&source), connect, &headers, &incoming, &vars)
-            .unwrap()
-            .headers()
-            .is_empty());
+        assert!(
+            build(Some(&source), None, connect, &headers, &incoming, &vars)
+                .unwrap()
+                .headers()
+                .is_empty()
+        );
         incoming.append("x-client-track", HeaderValue::from_static("one"));
         incoming.append("x-client-track", HeaderValue::from_static("two"));
-        let request = build(Some(&source), connect, &headers, &incoming, &vars).unwrap();
+        let request = build(Some(&source), None, connect, &headers, &incoming, &vars).unwrap();
         assert_eq!(
             request
                 .headers()
@@ -345,7 +353,7 @@ mod tests {
                     body: None,
                     headers: Vec::new(),
                 };
-                let uri = uri(Some(&source), &connect, &Variables::new()).unwrap();
+                let uri = uri(Some(&source), None, &connect, &Variables::new()).unwrap();
                 assert_eq!(
                     uri.to_string(),
                     "https://example.test/items/entry?first=1&second=2"
@@ -379,7 +387,7 @@ mod tests {
                 query_params: None,
                 headers: Vec::new(),
             };
-            assert!(uri(Some(&source), &connect, &vars).is_err());
+            assert!(uri(Some(&source), None, &connect, &vars).is_err());
         }
     }
 
@@ -406,8 +414,15 @@ mod tests {
         ] {
             connect.method = method;
             let vars = Variables::from([("args".into(), json!({"label": "valid"}))]);
-            let request =
-                build(None, &connect, &connect.headers, &HeaderMap::new(), &vars).unwrap();
+            let request = build(
+                None,
+                None,
+                &connect,
+                &connect.headers,
+                &HeaderMap::new(),
+                &vars,
+            )
+            .unwrap();
             assert_eq!(request.method(), wire);
             assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
             assert_eq!(
@@ -416,7 +431,15 @@ mod tests {
             );
         }
         let vars = Variables::from([("args".into(), json!({"label": "ok\r\nx-injected: yes"}))]);
-        let error = build(None, &connect, &connect.headers, &HeaderMap::new(), &vars).unwrap_err();
+        let error = build(
+            None,
+            None,
+            &connect,
+            &connect.headers,
+            &HeaderMap::new(),
+            &vars,
+        )
+        .unwrap_err();
         let details = format!("{error:?}");
         assert!(details.contains("x-label"), "{details}");
         assert!(!details.contains("x-injected"), "{details}");

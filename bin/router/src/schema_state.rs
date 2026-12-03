@@ -9,7 +9,10 @@ use crate::executor::execution::operation_name::OperationNameForwardConfig;
 use crate::executor::executors::http_callback::{CallbackFailure, CallbackSubscriptionsMap};
 use crate::executor::{
     execution::error_masking::ErrorMaskingRuntime,
-    executors::{error::SubgraphExecutorError, map::HttpCallbackRuntimeConfig},
+    executors::{
+        error::SubgraphExecutorError,
+        map::{ConnectorBuildContext, HttpCallbackRuntimeConfig},
+    },
     hooks::on_supergraph_load::{
         OnSupergraphLoadEndHookPayload, OnSupergraphLoadStartHookPayload, Supergraph,
         SupergraphBuildError, SupergraphOptions, SupergraphSnapshot,
@@ -274,7 +277,12 @@ impl RouterSupergraphRuntime {
                 .planner
                 .connectors
                 .as_ref()
-                .map(|defs| (defs, &snapshot.metadata, &snapshot.supergraph_schema)),
+                .map(|definitions| ConnectorBuildContext {
+                    definitions,
+                    schema: &snapshot.metadata,
+                    document: &snapshot.supergraph_schema,
+                    options: &snapshot.options,
+                }),
             snapshot.options.traffic_shaping.clone(),
             snapshot.options.override_subgraph_urls.clone(),
             snapshot.options.subscriptions.clone(),
