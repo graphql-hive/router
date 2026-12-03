@@ -254,16 +254,11 @@ impl PathTrie {
         }
     }
 
-    /// How many nodes the trie has
-    pub fn len(&self) -> usize {
+    pub fn node_count(&self) -> usize {
         match &self.0 {
             Repr::One(_) => 1,
             Repr::Tree(tree) => tree.nodes.len(),
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Calls `callback` for every value at the end of every path, with the node the path ends at
@@ -1228,7 +1223,7 @@ mod tests {
         let trie = super::PathTrie::new(paths.iter().map(|path| path.as_slice()));
         let ends = trie.ends();
         assert_eq!(ends[0], ends[4], "identical paths end at the same node");
-        let mut by_node: Vec<Found> = vec![Vec::new(); trie.len()];
+        let mut by_node: Vec<Found> = vec![Vec::new(); trie.node_count()];
         let mut target = data.clone();
         trie.walk_mut(
             &mut target,
@@ -1242,7 +1237,7 @@ mod tests {
             },
         );
         // the objects above each value are the ones holding the fields walked to get there
-        let mut by_node_shared: Vec<Vec<(String, usize)>> = vec![Vec::new(); trie.len()];
+        let mut by_node_shared: Vec<Vec<(String, usize)>> = vec![Vec::new(); trie.node_count()];
         trie.walk(
             &data,
             &metadata.possible_types,

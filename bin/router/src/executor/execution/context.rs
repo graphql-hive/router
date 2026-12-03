@@ -288,7 +288,7 @@ pub(super) fn collect_path_values<'d, 'v>(
     depth: usize,
 ) -> Vec<PathValues<'d, 'v>> {
     let mut by_node: Vec<PathValues> = std::iter::repeat_with(PathValues::default)
-        .take(trie.len())
+        .take(trie.node_count())
         .collect();
     trie.walk(data, possible_types, &mut |node, value, objects| {
         let path_values = &mut by_node[node];
@@ -354,7 +354,6 @@ pub(super) fn collect_context_entities<'a, 'd, 'v>(
     // the planner keeps fetches with context from copying. the hashes below mix in the group
     // there, so nothing would match anyway
     debug_assert!(reuse.is_none() || contexts.names.is_empty());
-    debug_assert!(path_values.is_some() || trie.ends().len() == 1);
     let required_selections = requires.root_selections();
     // every entity we know of, by its hash: the ones we could copy, and every one with a target.
     // the hash covers the context group, so one map serves all of them

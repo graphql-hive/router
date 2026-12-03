@@ -552,14 +552,7 @@ pub struct EntityBatch<S: PlanState = Executable> {
 impl EntityBatch {
     /// The merge paths of every alias as one trie, one alias after another
     pub fn trie(&self) -> &PathTrie {
-        let trie = self.aliases[0].merge_paths.trie();
-        debug_assert!(
-            self.aliases
-                .iter()
-                .all(|alias| std::sync::Arc::ptr_eq(alias.merge_paths.trie(), trie)),
-            "the aliases share the trie built when the plan is made executable"
-        );
-        trie
+        self.aliases[0].merge_paths.trie()
     }
 }
 

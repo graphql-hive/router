@@ -64,47 +64,39 @@ pub fn merge_copies<'v>(
     // the aliases of a batch fetch come one after another and share its trie, so one walk merges
     // all of them
     for group in batches.chunk_by_mut(|a, b| std::ptr::eq(a.trie, b.trie)) {
-        merge_walk(data, group, possible_types);
-    }
-}
-
-fn merge_walk<'v>(
-    data: &mut Value<'v>,
-    group: &mut [EntityCopyBatch<'_, 'v>],
-    possible_types: &PossibleTypes,
-) {
-    let trie = group[0].trie;
-    let mut mergers = Vec::with_capacity(group.len());
-    // for every path of the trie that copies: its batch, and the slots of its targets still to
-    // come, in walk order
-    let mut target_slots = vec![None; trie.ends().len()];
-    for (batch_index, batch) in group.iter_mut().enumerate() {
-        let EntityCopyBatch {
-            paths,
-            targets_by_path,
-            entities,
-            ..
-        } = batch;
-        for (path, trie_path) in paths.clone().enumerate() {
-            target_slots[trie_path] = Some((batch_index, targets_by_path.path(path).iter()));
-        }
-        // the merger only needs the copied ones, to know which entity is used where
-        let used = targets_by_path.iter().filter_map(copied_index);
-        mergers.push(EntityMerger::new(entities, used));
-    }
-    trie.walk_mut(data, possible_types, None, &mut |node, target, _| {
-        for &path in trie.paths_ending_at(node) {
-            let Some((batch_index, slots)) = &mut target_slots[path as usize] else {
-                continue;
-            };
-            // every target the walk visits takes a slot, a `None` or `Fetched` one too. The
-            // slots were collected walking these same targets, so skipping one would put every
-            // later copy into the wrong object.
-            if let Some(index) = slots.next().and_then(copied_index) {
-                mergers[*batch_index].merge_into(target, index);
+        let trie = group[0].trie;
+        let mut mergers = Vec::with_capacity(group.len());
+        // for every path of the trie that copies: its batch, and the slots of its targets still to
+        // come, in walk order
+        let mut target_slots = vec![None; trie.ends().len()];
+        for (batch_index, batch) in group.iter_mut().enumerate() {
+            let EntityCopyBatch {
+                paths,
+                targets_by_path,
+                entities,
+                ..
+            } = batch;
+            for (path, trie_path) in paths.clone().enumerate() {
+                target_slots[trie_path] = Some((batch_index, targets_by_path.path(path).iter()));
             }
+            // the merger only needs the copied ones, to know which entity is used where
+            let used = targets_by_path.iter().filter_map(copied_index);
+            mergers.push(EntityMerger::new(entities, used));
         }
-    });
+        trie.walk_mut(data, possible_types, None, &mut |node, target, _| {
+            for &path in trie.paths_ending_at(node) {
+                let Some((batch_index, slots)) = &mut target_slots[path as usize] else {
+                    continue;
+                };
+                // every target the walk visits takes a slot, a `None` or `Fetched` one too. The
+                // slots were collected walking these same targets, so skipping one would put every
+                // later copy into the wrong object.
+                if let Some(index) = slots.next().and_then(copied_index) {
+                    mergers[*batch_index].merge_into(target, index);
+                }
+            }
+        });
+    }
 }
 
 /// Whether `value` has every field of `selections`, none of them null. An entity with a missing

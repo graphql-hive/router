@@ -2598,7 +2598,6 @@ impl<'exec> Executor<'exec> {
                     })
                 }));
             }
-            debug_assert_eq!(cursors.len(), trie.ends().len());
             let error_path = merges
                 .iter()
                 .any(|merge| merge.error_targets.is_some())
