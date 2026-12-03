@@ -25,7 +25,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     config::{
-        mcp::{McpConfig, McpHiveSource, McpOperationsSource},
+        mcp::{McpAuthConfig, McpConfig, McpHiveSource, McpOperationsSource},
         persisted_documents::PersistedDocumentsHiveStorageConfig,
     },
     consts::ROUTER_VERSION,
@@ -36,7 +36,10 @@ use crate::{
         plugins::hooks::on_graphql_params::GraphQLParams,
         request_context::RequestContextExt,
     },
-    jwt::context::JwtRequestContext,
+    jwt::{
+        context::{Audience, JwtRequestContext},
+        errors::JwtError,
+    },
     pipeline::{
         error::handle_pipeline_error,
         header::{ResponseMode, SingleContentType},
@@ -276,6 +279,7 @@ pub async fn mcp_handler(
         app: state,
         mcp,
         jwt: &jwt,
+        scope_challenge: Default::default(),
     };
     let result = match method {
         "initialize" => Ok(initialize(mcp.config, &params)),
@@ -284,6 +288,10 @@ pub async fn mcp_handler(
         "tools/call" => ctx.call_tool(&params).await,
         _ => Err((-32601, format!("method not found: {method}"))),
     };
+
+    if let Some(scope) = ctx.scope_challenge.take() {
+        return challenge(shared, Challenge::InsufficientScope(scope));
+    }
 
     json_response(match result {
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
@@ -333,27 +341,74 @@ async fn authenticate(
         .validate_headers(req.headers(), &shared.jwt_claims_cache)
         .await
     {
-        Ok(Some(context)) => Ok(Jwt::Authenticated(context)),
+        Ok(Some(context)) => match shared.mcp.as_ref().and_then(|mcp| mcp.config.auth.as_ref()) {
+            // MCP clients ask for tokens issued to this resource (RFC 8707), a token for another
+            // API of the same issuer doesn't get in
+            Some(auth) if !issued_for(&context, &auth.resource) => {
+                debug!(target: LOG_TARGET, "mcp request rejected, token not issued for this resource");
+                Err(challenge(shared, Challenge::InvalidToken))
+            }
+            _ => Ok(Jwt::Authenticated(context)),
+        },
         Ok(None) if token_required => {
             debug!(target: LOG_TARGET, "mcp request rejected, no token");
-            Err(unauthorized(shared))
+            Err(challenge(shared, Challenge::Login))
         }
         Ok(None) => Ok(Jwt::Unauthenticated),
         Err(err) => {
             debug!(target: LOG_TARGET, error = %err, "mcp request rejected, bad or missing token");
-            Err(unauthorized(shared))
+            // no token at all gets the plain challenge, RFC 6750 has no error code for it
+            let kind = match err {
+                JwtError::LookupFailed(_) => Challenge::Login,
+                _ => Challenge::InvalidToken,
+            };
+            Err(challenge(shared, kind))
         }
     }
 }
 
-fn unauthorized(shared: &RouterSharedState) -> web::HttpResponse {
-    let mut challenge = String::from("Bearer");
+/// Whether the token's `aud` names the resource. Trailing slashes don't count.
+fn issued_for(context: &JwtRequestContext, resource: &str) -> bool {
+    let resource = resource.trim_end_matches('/');
+    let matches = |aud: &String| aud.trim_end_matches('/') == resource;
+    match &context.token_payload.claims.aud {
+        Some(Audience::Single(aud)) => matches(aud),
+        Some(Audience::Multiple(auds)) => auds.iter().any(matches),
+        None => false,
+    }
+}
+
+enum Challenge {
+    /// No token, a 401 that says where to log in.
+    Login,
+    /// A token that's bad, expired or for someone else, a 401.
+    InvalidToken,
+    /// A good token without the scopes a tool needs, a 403 with the scopes to ask for.
+    InsufficientScope(String),
+}
+
+/// The 401 / 403 with a `WWW-Authenticate` header that points MCP clients to the metadata.
+fn challenge(shared: &RouterSharedState, challenge: Challenge) -> web::HttpResponse {
+    let mut header = String::from("Bearer");
     let auth = shared.mcp.as_ref().and_then(|mcp| mcp.config.auth.as_ref());
     if let Some(url) = auth.and_then(|auth| resource_metadata_url(&auth.resource)) {
-        challenge.push_str(&format!(" resource_metadata=\"{url}\""));
+        header.push_str(&format!(" resource_metadata=\"{url}\""));
     }
-    web::HttpResponse::Unauthorized()
-        .header(http::header::WWW_AUTHENTICATE, challenge)
+    let mut response = match &challenge {
+        Challenge::Login => web::HttpResponse::Unauthorized(),
+        Challenge::InvalidToken => {
+            header.push_str(", error=\"invalid_token\"");
+            web::HttpResponse::Unauthorized()
+        }
+        Challenge::InsufficientScope(scope) => {
+            header.push_str(&format!(
+                ", error=\"insufficient_scope\", scope=\"{scope}\""
+            ));
+            web::HttpResponse::Forbidden()
+        }
+    };
+    response
+        .header(http::header::WWW_AUTHENTICATE, header)
         .take()
         .into()
 }
@@ -385,6 +440,27 @@ pub async fn protected_resource_handler(
     json_response(document)
 }
 
+/// Where the protected resource metadata is served: the bare well-known path, the one for the
+/// endpoint's path, and the one for `auth.resource`, which the 401 challenge points to. A proxy
+/// can put the endpoint under another path than the router's.
+pub fn metadata_paths(mcp_path: &str, auth: Option<&McpAuthConfig>) -> Vec<String> {
+    let mut paths = vec![
+        PROTECTED_RESOURCE_PATH.to_string(),
+        format!("{PROTECTED_RESOURCE_PATH}{mcp_path}"),
+    ];
+    let resource_path = auth
+        .and_then(|auth| url::Url::parse(&auth.resource).ok())
+        .map(|url| url.path().trim_end_matches('/').to_string())
+        .filter(|path| !path.is_empty());
+    if let Some(path) = resource_path {
+        let path = format!("{PROTECTED_RESOURCE_PATH}{path}");
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
 /// RFC 9728: the well-known part goes between the host and the resource's path, so
 /// `https://api.example.com/mcp` has its metadata at
 /// `https://api.example.com/.well-known/oauth-protected-resource/mcp`.
@@ -404,6 +480,9 @@ struct CallContext<'a> {
     app: &'a RouterAppState,
     mcp: &'a McpRuntime,
     jwt: &'a Jwt,
+    /// Set when a tool hit fields the token's scopes don't cover, and asking for more could
+    /// help: the scopes for a 403 `insufficient_scope` challenge.
+    scope_challenge: std::cell::RefCell<Option<String>>,
 }
 
 type RpcResult = Result<Value, (i64, String)>;
@@ -507,6 +586,9 @@ impl CallContext<'_> {
         };
 
         if has_errors(&response) {
+            if let Some(scope) = self.scopes_to_ask_for(&response) {
+                *self.scope_challenge.borrow_mut() = Some(scope);
+            }
             return tool_error(explore::with_schema_hints(
                 &response.to_string(),
                 &supergraph.snapshot.planner.consumer_schema.document,
@@ -525,6 +607,33 @@ impl CallContext<'_> {
             result["structuredContent"] = data;
         }
         result
+    }
+
+    /// The scopes for an `insufficient_scope` challenge, when the response has authorization
+    /// errors and `mcp.auth.scopes_supported` has scopes the token is missing. The token's own
+    /// scopes stay in, so logging in again doesn't lose them.
+    // ponytail: asks for every supported scope, not just the fields' ones. Authorization errors
+    // only carry paths, mapping them back to `@requiresScopes` is the upgrade.
+    fn scopes_to_ask_for(&self, response: &Value) -> Option<String> {
+        let auth = self.mcp.config.auth.as_ref()?;
+        let Jwt::Authenticated(context) = self.jwt else {
+            return None;
+        };
+        let unauthorized = response["errors"].as_array()?.iter().any(|error| {
+            error["extensions"]["code"].as_str() == Some("UNAUTHORIZED_FIELD_OR_TYPE")
+        });
+        if !unauthorized {
+            return None;
+        }
+        let mut scopes = context.extract_scopes().unwrap_or_default();
+        let held = scopes.len();
+        for scope in &auth.scopes_supported {
+            if !scopes.contains(scope) {
+                scopes.push(scope.clone());
+            }
+        }
+        // nothing new to ask for, the failure isn't about scopes (`@policy`), a tool error it is
+        (scopes.len() > held).then(|| scopes.join(" "))
     }
 
     fn run_inject(&self, program: &VrlProgram) -> Result<Value, String> {

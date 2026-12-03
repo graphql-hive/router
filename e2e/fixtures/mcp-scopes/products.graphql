@@ -1,0 +1,6 @@
+query TopProducts {
+  topProducts(first: 1) {
+    upc
+    price
+  }
+}

@@ -275,10 +275,6 @@ impl HiveRouterConfig {
         Seconds(u16::try_from(secs).unwrap_or(u16::MAX))
     }
 
-    pub fn mcp_path(&self) -> Option<&str> {
-        self.mcp.enabled.then_some(self.mcp.path.as_str())
-    }
-
     pub fn graphql_path(&self) -> &str {
         &self.http.graphql_endpoint
     }

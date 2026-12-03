@@ -705,7 +705,7 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
 
     // after callback config check because there we decide if callback_path should be set
     let paths = RouterPaths::new(graphql_path.clone(), websocket_path, callback_path)
-        .with_mcp(router_config.mcp_path().map(str::to_string));
+        .with_mcp(&router_config.mcp);
     paths.detect_conflicts(&prometheus)?;
 
     let graphql_path = graphql_path.to_string();
@@ -923,6 +923,8 @@ pub struct RouterPaths {
     websocket: Option<String>,
     callback: Option<String>,
     mcp: Option<String>,
+    /// Where the OAuth protected resource metadata is served, see [`mcp::metadata_paths`].
+    mcp_metadata: Vec<String>,
     pub health: String,
     pub readiness: String,
 }
@@ -934,14 +936,18 @@ impl RouterPaths {
             websocket,
             callback,
             mcp: None,
+            mcp_metadata: Vec::new(),
             health: "/health".to_string(),
             readiness: "/readiness".to_string(),
         }
     }
 
-    /// Serves the MCP endpoint at `path` when it's set.
-    pub fn with_mcp(mut self, path: Option<String>) -> Self {
-        self.mcp = path;
+    /// Serves the MCP endpoint and its OAuth metadata when MCP is enabled.
+    pub fn with_mcp(mut self, config: &config::mcp::McpConfig) -> Self {
+        if config.enabled {
+            self.mcp_metadata = mcp::metadata_paths(&config.path, config.auth.as_ref());
+            self.mcp = Some(config.path.clone());
+        }
         self
     }
 
@@ -1024,16 +1030,13 @@ pub fn configure_ntex_app(
 
     // before the graphql route, which may be `/` and would swallow it
     if let Some(mcp_path) = &paths.mcp {
-        let well_known = mcp::PROTECTED_RESOURCE_PATH;
-        cfg.route(mcp_path.as_str(), web::to_with_state(mcp::mcp_handler))
-            .route(
-                &format!("{well_known}{mcp_path}"),
-                web::get().to_with_state(mcp::protected_resource_handler),
-            )
-            .route(
-                well_known,
+        cfg.route(mcp_path.as_str(), web::to_with_state(mcp::mcp_handler));
+        for path in &paths.mcp_metadata {
+            cfg.route(
+                path.as_str(),
                 web::get().to_with_state(mcp::protected_resource_handler),
             );
+        }
     }
 
     cfg.route(

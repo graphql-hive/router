@@ -953,7 +953,7 @@ impl TestRouter<Built> {
             serv_websocket_path,
             serv_callback_path.clone(),
         )
-        .with_mcp(shared_state.router_config.mcp_path().map(str::to_string));
+        .with_mcp(&shared_state.router_config.mcp);
         paths
             .detect_conflicts(&prometheus)
             .expect("failed to detect endpoint conflicts");

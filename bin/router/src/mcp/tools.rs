@@ -137,7 +137,12 @@ async fn read_directory(root: &Path) -> Result<Vec<SourceDocument>, String> {
         let mut entries = tokio::fs::read_dir(&dir)
             .await
             .map_err(|err| format!("can't read directory {}: {err}", dir.display()))?;
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        // an error mid-listing fails the read, a partial list would drop tools
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|err| format!("can't read directory {}: {err}", dir.display()))?
+        {
             let path = entry.path();
             if path.is_dir() {
                 dirs.push(path);

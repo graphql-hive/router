@@ -22,22 +22,36 @@ mod mcp_e2e_tests {
         )
     }
 
-    fn token(sub: &str) -> String {
-        let exp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3600;
+    fn sign(claims: Value) -> String {
         encode(
             &jsonwebtoken::Header {
                 alg: jsonwebtoken::Algorithm::RS512,
                 kid: Some("test_id".to_string()),
                 ..Default::default()
             },
-            &json!({ "sub": sub, "iat": 1516239022, "exp": exp }),
+            &claims,
             &EncodingKey::from_rsa_pem(include_bytes!("../jwks.rsa512.pem")).unwrap(),
         )
         .unwrap()
+    }
+
+    fn exp() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600
+    }
+
+    /// A token issued for `https://api.example.com/mcp`.
+    fn token(sub: &str) -> String {
+        sign(
+            json!({ "sub": sub, "iat": 1516239022, "exp": exp(), "aud": "https://api.example.com/mcp" }),
+        )
+    }
+
+    fn bearer(token: String) -> Option<http::HeaderMap> {
+        some_header_map! { http::header::AUTHORIZATION => format!("Bearer {token}") }
     }
 
     fn tool_names(list: &Value) -> Vec<String> {
@@ -512,5 +526,92 @@ mod mcp_e2e_tests {
             .create();
         ntex::time::sleep(Duration::from_millis(150)).await;
         assert!(tool_names(&list().await).is_empty());
+    }
+
+    /// With `mcp.auth`, a token has to be issued for the MCP resource, and a tool that needs more
+    /// scopes gets a 403 that says which ones to ask for.
+    #[ntex::test]
+    async fn mcp_auth_audience_and_scopes() {
+        let jwks = format!("{}/jwks.rsa512.json", env!("CARGO_MANIFEST_DIR"));
+        let supergraph = format!("{}/supergraph-authz.graphql", env!("CARGO_MANIFEST_DIR"));
+        let resource = "https://api.example.com/graph/mcp";
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                r#"
+                supergraph:
+                  source: file
+                  path: {supergraph}
+                jwt:
+                  enabled: true
+                  jwks_providers:
+                    - source: file
+                      path: {jwks}
+                mcp:
+                  enabled: true
+                  operations:
+                    - directory: {ops}
+                  auth:
+                    resource: {resource}
+                    authorization_servers: [https://auth.example.com]
+                    scopes_supported: [read:price, read:shipping]
+                "#,
+                ops = fixtures("mcp-scopes"),
+            ))
+            .build()
+            .start()
+            .await;
+
+        // a proxy serves the router's /mcp at /graph/mcp, the challenge points to the metadata
+        // for that path, so the router serves it too
+        let metadata = router
+            .serv()
+            .get("/.well-known/oauth-protected-resource/graph/mcp")
+            .send()
+            .await
+            .unwrap()
+            .json_body()
+            .await;
+        assert_eq!(metadata["resource"], resource);
+
+        let token_with = |aud: &str, scope: &str| {
+            sign(json!({ "sub": "1", "exp": exp(), "aud": aud, "scope": scope }))
+        };
+        let call_tool = |token: String| {
+            router.send_post_request("/mcp", call("top_products", json!({})), bearer(token))
+        };
+        let www_authenticate = |res: &ntex::client::ClientResponse| {
+            res.headers()
+                .get("www-authenticate")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // a token for another API of the same issuer
+        let res = call_tool(token_with("https://api.example.com/other", "read:price")).await;
+        assert_eq!(res.status().as_u16(), 401);
+        assert!(www_authenticate(&res).contains(r#"error="invalid_token""#));
+
+        // the right audience, without the price scope
+        let res = call_tool(token_with(resource, "openid")).await;
+        assert_eq!(res.status().as_u16(), 403);
+        assert_eq!(
+            www_authenticate(&res),
+            r#"Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/graph/mcp", error="insufficient_scope", scope="openid read:price read:shipping""#
+        );
+
+        // a trailing slash in `aud` is the same resource
+        let res = call_tool(token_with(&format!("{resource}/"), "read:price"))
+            .await
+            .json_body()
+            .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+        assert!(
+            res["result"]["structuredContent"]["topProducts"][0]["price"].is_number(),
+            "{res}"
+        );
     }
 }
