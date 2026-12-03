@@ -8,7 +8,7 @@ use crate::query_planner::{
     ast::{
         merge_path::{MergePath, Segment},
         selection_item::SelectionItem,
-        selection_set::{FieldSelection, SelectionSet},
+        selection_set::{FieldSelection, InlineFragmentSelection, SelectionSet},
     },
     planner::fetch::selections::FetchStepSelections,
     state::{
@@ -45,6 +45,41 @@ struct Level<'field, 'schema> {
     aliased: Vec<(&'field str, Seen<'field, 'schema>, usize)>,
 }
 
+/// Where a field is, made into a `MergePath` only for a field that needs an alias: most
+/// fields don't, and the path would be copied for each.
+struct PathLink<'p, 'f> {
+    /// The field it's below, if any.
+    parent: Option<&'p PathLink<'p, 'f>>,
+    /// The fragments it's in, below the parent.
+    fragments: &'p [&'f InlineFragmentSelection],
+    field: &'f FieldSelection,
+}
+
+impl PathLink<'_, '_> {
+    fn to_path(&self) -> MergePath {
+        let mut segments = Vec::new();
+        self.push_segments(&mut segments);
+        MergePath::new(segments)
+    }
+
+    fn push_segments(&self, segments: &mut Vec<Segment>) {
+        if let Some(parent) = self.parent {
+            parent.push_segments(segments);
+        }
+        for fragment in self.fragments {
+            segments.push(Segment::TypeCondition(
+                Rc::new(BTreeSet::from([fragment.type_condition.clone()])),
+                (*fragment).into(),
+            ));
+        }
+        segments.push(Segment::Field(
+            Rc::new(self.field.into()),
+            self.field.arguments_hash(),
+            self.field.into(),
+        ));
+    }
+}
+
 impl Seen<'_, '_> {
     /// The same field of the same type with the same arguments, one value in the response
     fn same_field(&self, other: &Seen) -> bool {
@@ -74,7 +109,6 @@ impl<'a> SelectionMismatchFinder<'a> {
 
         for (definition_name, selection_set) in selections.iter_selections() {
             let entrypoint_type = subgraph_state.definitions.get(definition_name).unwrap();
-            let start_path = MergePath::default();
 
             handle_selection_set(
                 definition_name,
@@ -82,7 +116,7 @@ impl<'a> SelectionMismatchFinder<'a> {
                 subgraph_state,
                 entrypoint_type,
                 selection_set,
-                start_path,
+                None,
                 &mut mismtaches_found,
             );
 
@@ -106,17 +140,17 @@ fn handle_selection_set<'schema>(
     subgraph_state: &'schema SubgraphState,
     parent_def: &'schema SubgraphDefinition,
     selection_set: &SelectionSet,
-    parent_path: MergePath,
+    parent_path: Option<&PathLink<'_, '_>>,
     mismatches_found: &mut MismatchesFound,
 ) {
     let mut level = Level::default();
 
     // A queue for traversing the selection set. In case of an inline fragment, we "flatten" the selections and update the path.
-    // Values are: (ParentType, Path, Selections)
+    // Values are: (ParentType, the fragments it's in at this level, Selections)
     let mut traversal_queue =
-        VecDeque::from([(parent_def, parent_path, selection_set.items.iter())]);
+        VecDeque::from([(parent_def, Vec::new(), selection_set.items.iter())]);
 
-    while let Some((type_def, path, selections_group)) = traversal_queue.pop_front() {
+    while let Some((type_def, fragments, selections_group)) = traversal_queue.pop_front() {
         for selection_item in selections_group {
             match selection_item {
                 SelectionItem::Field(field) => {
@@ -124,11 +158,11 @@ fn handle_selection_set<'schema>(
                         continue;
                     }
 
-                    let next_path = path.push(Segment::Field(
-                        Rc::new(field.into()),
-                        field.arguments_hash(),
-                        field.into(),
-                    ));
+                    let next_path = PathLink {
+                        parent: parent_path,
+                        fragments: &fragments,
+                        field,
+                    };
 
                     let next_parent_type_name = handle_field(
                         root_def_type_name,
@@ -149,7 +183,7 @@ fn handle_selection_set<'schema>(
                             subgraph_state,
                             next_parent_def,
                             &field.selections,
-                            next_path,
+                            Some(&next_path),
                             mismatches_found,
                         );
                     }
@@ -164,10 +198,8 @@ fn handle_selection_set<'schema>(
                     else {
                         continue;
                     };
-                    let fragment_enter_path = path.push(Segment::TypeCondition(
-                        Rc::new(BTreeSet::from([fragment.type_condition.clone()])),
-                        fragment.into(),
-                    ));
+                    let mut fragment_enter_path = fragments.clone();
+                    fragment_enter_path.push(fragment);
 
                     traversal_queue.push_back((
                         fragment_type,
@@ -190,7 +222,7 @@ fn handle_field<'field, 'schema>(
     state: &'schema SupergraphState,
     parent_def: &'schema SubgraphDefinition,
     field: &'field FieldSelection,
-    field_path: &MergePath,
+    field_path: &PathLink<'_, '_>,
     level: &mut Level<'field, 'schema>,
     mismatches_found: &mut MismatchesFound,
 ) -> Option<&'schema str> {
@@ -230,7 +262,7 @@ fn handle_field<'field, 'schema>(
               field_identifier,
               first.in_subgraph,
               field_type,
-              field_path,
+              field_path.to_path(),
           );
 
             // the same field selected again joins the group of the first one, its value is
@@ -248,7 +280,7 @@ fn handle_field<'field, 'schema>(
                     mismatches_found.len()
                 }
             };
-            mismatches_found.push((root_def_type_name.to_string(), field_path.clone(), group));
+            mismatches_found.push((root_def_type_name.to_string(), field_path.to_path(), group));
         }
     } else {
         level.first.insert(field_identifier, this);
