@@ -4,7 +4,7 @@ use std::mem::take;
 use crate::query_planner::ast::document::Document;
 use crate::query_planner::ast::fragment::FragmentDefinition;
 use crate::query_planner::ast::minification::error::MinificationError;
-use crate::query_planner::ast::minification::selection_id::{generate_selection_id, SelectionId};
+use crate::query_planner::ast::minification::selection_id::SelectionId;
 use crate::query_planner::ast::minification::stats::Stats;
 use crate::query_planner::ast::minification::Types;
 use crate::query_planner::ast::operation::OperationDefinition;
@@ -63,7 +63,7 @@ fn transform_selection_set(
     selection_set: &mut SelectionSet,
     type_name: &str,
 ) -> Result<SelectionSet, MinificationError> {
-    let id = generate_selection_id(type_name, selection_set);
+    let id = stats.id(type_name, selection_set);
     if stats.is_duplicated(&id) {
         // This is a duplicate, so replace it with a fragment spread
         let fragment_name = get_or_create_fragment(

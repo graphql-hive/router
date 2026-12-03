@@ -1,13 +1,14 @@
 use ahash::{HashMap, HashMapExt};
 
 use crate::query_planner::ast::minification::error::MinificationError;
-use crate::query_planner::ast::minification::selection_id::{generate_selection_id, SelectionId};
+use crate::query_planner::ast::minification::selection_id::{Digests, SelectionId};
 use crate::query_planner::ast::minification::Types;
 use crate::query_planner::ast::selection_item::SelectionItem;
 use crate::query_planner::ast::selection_set::SelectionSet;
 
 pub struct Stats {
     state: HashMap<SelectionId, usize>,
+    digests: Digests,
     contains_duplicates: bool,
 }
 
@@ -19,11 +20,17 @@ impl Stats {
     ) -> Result<Self, MinificationError> {
         let mut stats = Self {
             state: HashMap::new(),
+            digests: Digests::of(selection_set),
             contains_duplicates: false,
         };
 
         walk_and_collect_stats(&mut stats, types, selection_set, root_type_name)?;
         Ok(stats)
+    }
+
+    /// The id of `selection_set` on `type_name`, equal for equal sets.
+    pub fn id(&self, type_name: &str, selection_set: &SelectionSet) -> SelectionId {
+        self.digests.selection_id(type_name, selection_set)
     }
 
     pub fn has_duplicates(&self) -> bool {
@@ -56,7 +63,7 @@ fn walk_and_collect_stats(
         return Ok(());
     }
 
-    let id = generate_selection_id(type_name, selection_set);
+    let id = stats.id(type_name, selection_set);
     let occurrences = stats.increase(id);
 
     if *occurrences > 1 {
