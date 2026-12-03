@@ -2822,7 +2822,7 @@ dependencies = [
 
 [[package]]
 name = "hive-router"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4673,7 +4673,7 @@ dependencies = [
 
 [[package]]
 name = "node-addon"
-version = "0.0.61"
+version = "0.0.62"
 dependencies = [
  "graphql-tools",
  "hive-router",
