@@ -570,7 +570,9 @@ pub(super) async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, 
     Ok(buf.freeze())
 }
 
-async fn next_chunk(body: &mut hyper::body::Incoming) -> Result<Option<Bytes>, hyper::Error> {
+pub(super) async fn next_chunk(
+    body: &mut hyper::body::Incoming,
+) -> Result<Option<Bytes>, hyper::Error> {
     while let Some(frame) = body.frame().await {
         // trailers aren't part of the body
         if let Ok(data) = frame?.into_data() {
@@ -1430,7 +1432,7 @@ pub(super) fn decode_content_encoding(
 /// token (RFC 9110 §8.4.1) or an empty value - so the body can be used as-is without
 /// decompression
 #[inline]
-fn is_identity_or_empty_encoding(value: &HeaderValue) -> bool {
+pub(super) fn is_identity_or_empty_encoding(value: &HeaderValue) -> bool {
     match value.to_str() {
         Ok(token) => {
             let token = token.trim();
