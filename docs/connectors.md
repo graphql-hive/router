@@ -50,7 +50,15 @@ headers:
 
 When migrating from Apollo Router, use Hive `request_timeout` (not `timeout`) and put TLS in `traffic_shaping.connector.sources` rather than a top-level `tls.connector` section. The GraphQL subgraph URL, TLS, compression, and header configuration do not apply to REST requests. Connectors negotiate response compression automatically. The router warns about source keys not declared in the selected supergraph and explicit GraphQL-only settings targeting connectors. It does not add config file, environment, or certificate watchers. A supergraph reload builds and validates new settings before publishing the replacement; work in flight keeps the configuration it started with.
 
-Per-subgraph demand control `default_list_size` and `subgraphs_budget` entries for a connector-only original name warn: they do not target connector fetches. If the same name also has a GraphQL executor, those entries still apply to its GraphQL fetches. Error masking continues to use the original subgraph name.
+Demand control's operation cost limit and `default_list_size.all` apply to connector fetches. A global `subgraphs_budget.all` limit is checked against each synthetic planning service separately, not against the original subgraph or `@source` total. Entries in `default_list_size.subgraphs` and `subgraphs_budget.subgraphs` keyed by a connector-only original name warn and do not target REST fetches. If the same name has a GraphQL executor, those entries still apply to its GraphQL fetches. For a ceiling on REST calls, use the connector request budget above. Error masking uses the original subgraph name.
+
+## GraphQL integration
+
+- Enable `defer` in Hive Router to stream deferred connector fields. Primary and deferred parts can share the same connector list without issuing a second root request. Mutations run serially in document order.
+- Progressive `@override` can route a field from a GraphQL subgraph to a connector. Hive supports percentage thresholds and configured labels; Apollo composition 2.14.1 rejects overrides from a connector-enabled subgraph.
+- Stored operations resolved by Hive's `persisted_documents` configuration can execute connectors just like inline operations. Queries over `graphql-transport-ws` can also execute connectors. A REST connector is not a subscription event source.
+- Connect v0.4 supports type and field connectors on federation `@interfaceObject` types. The planner gets representation inputs from their owners, and a connector returns the fields its mapping supplies.
+- Connect v0.5 is [still in preview](https://www.apollographql.com/docs/graphos/connectors/reference/preview-features) and is not supported. See the [end-to-end coverage matrix](../e2e/CONNECTORS_APOLLO_DOCS_COVERAGE.md) for tested scenarios and limits.
 
 ## Headers and request context
 
