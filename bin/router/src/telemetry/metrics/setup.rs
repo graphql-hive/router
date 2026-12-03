@@ -34,7 +34,7 @@ use crate::telemetry::{
     error::TelemetryError,
     logging::targets,
     metrics::catalog::{
-        all_metric_names, labels_for, names,
+        all_metric_names, labels, labels_for, names,
         units::{BYTES, DEMAND_CONTROL_COST_UNIT, SECONDS},
     },
     resolve_string_map,
@@ -74,6 +74,13 @@ fn build_instrument_rules(
                 }
 
                 let mut allowed_labels: HashSet<&str> = default_labels.iter().copied().collect();
+                if instrument_config
+                    .attributes
+                    .get(labels::CONNECTOR_SOURCE_NAME)
+                    != Some(&true)
+                {
+                    allowed_labels.remove(labels::CONNECTOR_SOURCE_NAME);
+                }
 
                 // Unknown attribute keys log a warning and are ignored.
                 for (attribute_name, keep) in &instrument_config.attributes {
@@ -97,7 +104,9 @@ fn build_instrument_rules(
                 }
 
                 // No effective label change means no custom rule is needed.
-                if allowed_labels.len() == default_labels.len() {
+                if allowed_labels.len() == default_labels.len()
+                    && !default_labels.contains(&labels::CONNECTOR_SOURCE_NAME)
+                {
                     continue;
                 }
 
@@ -196,8 +205,23 @@ fn setup_view(
             }
         }
 
-        if let Some(InstrumentRule::Filtered(filtered_labels)) = instrument_rules.get(inst.name()) {
-            stream = stream.with_allowed_attribute_keys(filtered_labels.clone());
+        match instrument_rules.get(inst.name()) {
+            Some(InstrumentRule::Filtered(filtered_labels)) => {
+                stream = stream.with_allowed_attribute_keys(filtered_labels.clone());
+            }
+            None => {
+                if let Some(keys) = labels_for(inst.name())
+                    .filter(|keys| keys.contains(&labels::CONNECTOR_SOURCE_NAME))
+                {
+                    stream = stream.with_allowed_attribute_keys(
+                        keys.iter()
+                            .copied()
+                            .filter(|key| *key != labels::CONNECTOR_SOURCE_NAME)
+                            .map(Key::new),
+                    );
+                }
+            }
+            Some(InstrumentRule::Disabled) => {}
         }
 
         Some(stream.build().expect("Failed to build stream"))

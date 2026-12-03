@@ -158,6 +158,7 @@ impl ConnectorExecutor {
                             self,
                             ConnectorFailure::Response,
                             None,
+                            &mut 0,
                         )))
                     }
                 }
