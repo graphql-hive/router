@@ -13,7 +13,11 @@ extend schema
     errors: {message: "$.detail", extensions: "info: { region: $(\"west\") }"}
   )
 
+extend schema @source(name: "anonymous", http: {baseURL: "http://0.0.0.0:4200"})
+
 type Query {
+  anonymous: String
+    @connect(source: "anonymous", http: { GET: "/anon" }, selection: "$")
   stock(id: ID! = "default", labels: [String] = []): [Stock]
     @connect(source: "warehouse", http: {
       GET: "/stock/{$args.id}?scope=connector"

@@ -128,6 +128,13 @@ impl StringTemplate {
         self.static_url_origin
     }
 
+    pub(crate) fn has_static_https_origin(&self) -> bool {
+        self.has_static_url_origin()
+            && matches!(self.parts.first(), Some(Part::Text(prefix)) if prefix
+                .split_once("://")
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")))
+    }
+
     pub(crate) fn has_expressions(&self) -> bool {
         !matches!(self.parts.as_slice(), [] | [Part::Text(_)])
     }
