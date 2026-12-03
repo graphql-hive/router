@@ -57,9 +57,14 @@ impl<'doc> OperationVisitor<'doc, ValidationErrorContext> for FieldsOnCorrectTyp
             let field_name = &field.name;
             let type_name = parent_type.name();
 
-            // the spec's meta fields. Anything else starting with `__` has to be in the schema,
-            // or it's an unknown field like any other
-            if matches!(field_name.as_str(), "__typename" | "__schema" | "__type") {
+            // the spec's meta fields: `__typename` on any type, `__schema` and `__type` only on
+            // the query root. Anything else starting with `__` has to be in the schema, or it's
+            // an unknown field like any other
+            if field_name == "__typename" {
+                return;
+            }
+            let on_query_root = visitor_context.schema.query_type().name == type_name;
+            if on_query_root && matches!(field_name.as_str(), "__schema" | "__type") {
                 return;
             }
 
@@ -598,5 +603,31 @@ fn unknown_double_underscore_field() {
     assert_eq!(
         messages,
         vec!["Cannot query field \"__search\" on type \"QueryRoot\"."]
+    );
+}
+
+#[test]
+fn schema_and_type_only_on_the_query_root() {
+    use crate::validation::test_utils::*;
+
+    let plan = create_plan_from_rule(Box::new(FieldsOnCorrectType {}));
+    let errors = test_operation_with_schema(
+        "{ __schema { queryType { name } } __type(name: \"Dog\") { name } dog { __typename } }",
+        TEST_SCHEMA,
+        &plan,
+    );
+    assert_eq!(get_messages(&errors).len(), 0);
+
+    let errors = test_operation_with_schema(
+        "{ dog { __schema { queryType { name } } __type(name: \"Dog\") { name } } }",
+        TEST_SCHEMA,
+        &plan,
+    );
+    assert_eq!(
+        get_messages(&errors),
+        vec![
+            "Cannot query field \"__schema\" on type \"Dog\".",
+            "Cannot query field \"__type\" on type \"Dog\"."
+        ]
     );
 }
