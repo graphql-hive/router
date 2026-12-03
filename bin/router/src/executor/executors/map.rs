@@ -351,7 +351,8 @@ impl SubgraphExecutorMap {
                         subgraph_executor_map.max_connections_per_host,
                         subgraph_executor_map.semaphores_by_origin.clone(),
                         subgraph_executor_map.telemetry_context.clone(),
-                        subgraph_executor_map.build_circuit_breaker(subgraph_name)?,
+                        subgraph_executor_map
+                            .build_circuit_breaker(&synthetic.origin_name, false)?,
                         options,
                         &mut connector_tls_clients,
                     )?;
@@ -1206,7 +1207,7 @@ impl SubgraphExecutorMap {
         {
             return Ok(());
         }
-        if let Some(breaker) = self.build_circuit_breaker(subgraph_name)? {
+        if let Some(breaker) = self.build_circuit_breaker(subgraph_name, true)? {
             self.circuit_breakers_by_subgraph
                 .insert(subgraph_name.to_string(), breaker);
         }
@@ -1216,14 +1217,19 @@ impl SubgraphExecutorMap {
     fn build_circuit_breaker(
         &self,
         subgraph_name: &str,
+        use_subgraph_override: bool,
     ) -> Result<Option<SubgraphCircuitBreaker>, SubgraphExecutorError> {
         let global_circuit_breaker_cfg = self.config.traffic_shaping.all.circuit_breaker.as_ref();
-        let subgraph_circuit_breaker_cfg = self
-            .config
-            .traffic_shaping
-            .subgraphs
-            .get(subgraph_name)
-            .and_then(|s| s.circuit_breaker.as_ref());
+        let subgraph_circuit_breaker_cfg = use_subgraph_override
+            .then(|| {
+                self.config
+                    .traffic_shaping
+                    .subgraphs
+                    .get(subgraph_name)?
+                    .circuit_breaker
+                    .as_ref()
+            })
+            .flatten();
 
         let circuit_breaker_enabled = subgraph_circuit_breaker_cfg
             .and_then(|c| c.enabled)
