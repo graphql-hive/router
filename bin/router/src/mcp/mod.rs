@@ -7,6 +7,7 @@
 mod explore;
 pub mod front_matter;
 mod json_schema;
+mod scopes;
 mod tools;
 
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
@@ -586,7 +587,7 @@ impl CallContext<'_> {
         };
 
         if has_errors(&response) {
-            if let Some(scope) = self.scopes_to_ask_for(&response) {
+            if let Some(scope) = self.scopes_to_ask_for(tool, &response, supergraph) {
                 *self.scope_challenge.borrow_mut() = Some(scope);
             }
             return tool_error(explore::with_schema_hints(
@@ -609,31 +610,46 @@ impl CallContext<'_> {
         result
     }
 
-    /// The scopes for an `insufficient_scope` challenge, when the response has authorization
-    /// errors and `mcp.auth.scopes_supported` has scopes the token is missing. The token's own
-    /// scopes stay in, so logging in again doesn't lose them.
-    // ponytail: asks for every supported scope, not just the fields' ones. Authorization errors
-    // only carry paths, mapping them back to `@requiresScopes` is the upgrade.
-    fn scopes_to_ask_for(&self, response: &Value) -> Option<String> {
-        let auth = self.mcp.config.auth.as_ref()?;
+    /// The scopes for an `insufficient_scope` challenge: when every authorization error is a
+    /// `@requiresScopes` the token doesn't meet, its scopes plus the missing ones, so logging in
+    /// again doesn't lose any. `None` for anything scopes can't fix (`@policy`).
+    fn scopes_to_ask_for(
+        &self,
+        tool: &Tool,
+        response: &Value,
+        supergraph: &SelectedSupergraph,
+    ) -> Option<String> {
+        self.mcp.config.auth.as_ref()?;
         let Jwt::Authenticated(context) = self.jwt else {
             return None;
         };
-        let unauthorized = response["errors"].as_array()?.iter().any(|error| {
-            error["extensions"]["code"].as_str() == Some("UNAUTHORIZED_FIELD_OR_TYPE")
-        });
-        if !unauthorized {
+        let errors = response["errors"].as_array()?;
+        let mut paths = Vec::new();
+        for error in errors {
+            if error["extensions"]["code"].as_str() != Some("UNAUTHORIZED_FIELD_OR_TYPE") {
+                continue;
+            }
+            paths.push(error["extensions"]["affectedPath"].as_str()?);
+        }
+        if paths.is_empty() {
             return None;
         }
-        let mut scopes = context.extract_scopes().unwrap_or_default();
-        let held = scopes.len();
-        for scope in &auth.scopes_supported {
-            if !scopes.contains(scope) {
-                scopes.push(scope.clone());
-            }
-        }
-        // nothing new to ask for, the failure isn't about scopes (`@policy`), a tool error it is
-        (scopes.len() > held).then(|| scopes.join(" "))
+        let held = context.extract_scopes().unwrap_or_default();
+        let schema = &supergraph.snapshot.planner.consumer_schema.document;
+        let missing = scopes::missing_scopes(
+            &json_schema::type_map(schema),
+            &tool.root_type,
+            &tool.document,
+            &supergraph.runtime.authorization,
+            &held,
+            &paths,
+        )?;
+        Some(
+            held.into_iter()
+                .chain(missing)
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
     }
 
     fn run_inject(&self, program: &VrlProgram) -> Result<Value, String> {

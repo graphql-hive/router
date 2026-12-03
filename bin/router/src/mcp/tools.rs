@@ -44,6 +44,8 @@ pub struct Tool {
     pub title: Option<String>,
     pub description: Option<String>,
     pub operation_name: String,
+    /// `Query` or `Mutation` type name, where the operation starts.
+    pub root_type: String,
     /// The operation plus the fragments it uses, without descriptions.
     pub document: String,
     pub input_schema: Value,
@@ -467,6 +469,7 @@ fn build_tool(
         title: Some(meta.title.unwrap_or_else(|| op_name.to_string())),
         description,
         operation_name: op_name.to_string(),
+        root_type: root_type.to_string(),
         document: document.to_string(),
         input_schema,
         output_schema,

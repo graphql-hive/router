@@ -533,7 +533,8 @@ mod mcp_e2e_tests {
     #[ntex::test]
     async fn mcp_auth_audience_and_scopes() {
         let jwks = format!("{}/jwks.rsa512.json", env!("CARGO_MANIFEST_DIR"));
-        let supergraph = format!("{}/supergraph-authz.graphql", env!("CARGO_MANIFEST_DIR"));
+        // `price` needs the read:price scope, `weight` a policy no one grants here
+        let supergraph = format!("{}/supergraph-policy.graphql", env!("CARGO_MANIFEST_DIR"));
         let resource = "https://api.example.com/graph/mcp";
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = TestRouter::builder()
@@ -575,12 +576,13 @@ mod mcp_e2e_tests {
             .await;
         assert_eq!(metadata["resource"], resource);
 
+        let call_named = |name: &'static str, token: String| {
+            router.send_post_request("/mcp", call(name, json!({})), bearer(token))
+        };
         let token_with = |aud: &str, scope: &str| {
             sign(json!({ "sub": "1", "exp": exp(), "aud": aud, "scope": scope }))
         };
-        let call_tool = |token: String| {
-            router.send_post_request("/mcp", call("top_products", json!({})), bearer(token))
-        };
+        let call_tool = |token: String| call_named("top_products", token);
         let www_authenticate = |res: &ntex::client::ClientResponse| {
             res.headers()
                 .get("www-authenticate")
@@ -600,8 +602,14 @@ mod mcp_e2e_tests {
         assert_eq!(res.status().as_u16(), 403);
         assert_eq!(
             www_authenticate(&res),
-            r#"Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/graph/mcp", error="insufficient_scope", scope="openid read:price read:shipping""#
+            r#"Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/graph/mcp", error="insufficient_scope", scope="openid read:price""#
         );
+
+        // a policy denial isn't fixed by logging in again, it stays a tool error
+        let res = call_named("top_weights", token_with(resource, "openid")).await;
+        assert_eq!(res.status().as_u16(), 200);
+        let res = res.json_body().await;
+        assert_eq!(res["result"]["isError"], true, "{res}");
 
         // a trailing slash in `aud` is the same resource
         let res = call_tool(token_with(&format!("{resource}/"), "read:price"))
