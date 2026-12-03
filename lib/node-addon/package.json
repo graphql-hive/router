@@ -9,7 +9,10 @@
     "dist/index.js",
     "dist/index.cjs",
     "dist/index.d.ts",
-    "dist/*.node"
+    "dist/*.node",
+    "dist/*.wasm",
+    "dist/*.wasi.cjs",
+    "dist/wasi-worker.mjs"
   ],
   "exports": {
     ".": {
@@ -40,8 +43,12 @@
       "aarch64-unknown-linux-gnu",
       "x86_64-unknown-linux-gnu",
       "aarch64-apple-darwin",
-      "x86_64-apple-darwin"
+      "x86_64-apple-darwin",
+      "wasm32-wasip1-threads"
     ]
+  },
+  "dependencies": {
+    "@napi-rs/wasm-runtime": "^1.0.0"
   },
   "engines": {
     "node": ">=20",
