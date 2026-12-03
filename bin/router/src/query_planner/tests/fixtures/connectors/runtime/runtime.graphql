@@ -36,6 +36,11 @@ type Query {
     )
   unsetVariables: String
     @connect(selection: "[$config, $context, $env]->jsonStringify")
+  sourceInputs: String
+    @connect(source: "warehouse", http: {
+      GET: "/inputs/{$config.version}"
+      headers: [{name: "x-token", value: "{$config.token}"}]
+    }, selection: "{ enabled: $config.enabled, items: $config.items, region: $env.HOME, absent: $env.HIVE_CONNECTOR_TEST_ABSENT, request: $request.headers.'x-input' }->jsonStringify")
 }
 
 type Stock {
