@@ -2121,17 +2121,18 @@ impl<'exec> Executor<'exec> {
 
                 let possible_types = &self.schema_metadata.possible_types;
                 let trie = flatten_node.trie();
+                let depth = context_depth(&fetch_node.context);
+                let path_values = collect_path_values(trie, data, possible_types, depth);
                 let Collected {
                     groups,
                     targets,
                     copies,
                 } = collect_context_entities(
-                    // one path, walked as it's collected
                     EntityPaths {
                         data,
                         trie,
                         paths: 0..trie.ends().len(),
-                        path_values: None,
+                        path_values: &path_values,
                     },
                     EntityInputs {
                         requires: requires_nodes,
@@ -2684,7 +2685,7 @@ impl<'exec> Executor<'exec> {
                         data,
                         trie,
                         paths: paths.clone(),
-                        path_values: Some(&path_values),
+                        path_values: &path_values,
                     },
                     EntityInputs {
                         requires: &alias_spec.requires,

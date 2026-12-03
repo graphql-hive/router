@@ -313,9 +313,8 @@ pub(super) struct EntityPaths<'p, 'd, 'v> {
     pub data: &'d Value<'v>,
     pub trie: &'p PathTrie,
     pub paths: Range<usize>,
-    /// The values at the ends of the paths of `trie`, see [`collect_path_values`]. Without them
-    /// `trie` has to have one path, and it's walked.
-    pub path_values: Option<&'p [PathValues<'d, 'v>]>,
+    /// The values at the ends of the paths of `trie`, see [`collect_path_values`]
+    pub path_values: &'p [PathValues<'d, 'v>],
 }
 
 /// What a fetch sends for each entity, and where it may copy one from instead. `context` lives as
@@ -442,19 +441,11 @@ pub(super) fn collect_context_entities<'a, 'd, 'v>(
             }
             entities.push(target);
         };
-        match path_values {
-            Some(path_values) => {
-                let values = &path_values[end];
-                let mut objects_start = 0;
-                for &(entity, objects_end) in &values.values {
-                    collect(entity, &values.objects[objects_start..objects_end]);
-                    objects_start = objects_end;
-                }
-            }
-            // a trie of one path walks in the order it collects, so nothing to keep in between
-            None => trie.walk(data, possible_types, &mut |_, entity, objects| {
-                collect(entity, objects)
-            }),
+        let values = &path_values[end];
+        let mut objects_start = 0;
+        for &(entity, objects_end) in &values.values {
+            collect(entity, &values.objects[objects_start..objects_end]);
+            objects_start = objects_end;
         }
         targets.paths.push(start..targets.targets.len());
     }
@@ -625,15 +616,13 @@ mod tests {
         reuse: Option<&EntityReuse>,
     ) -> Collected<'a, 'v> {
         let trie = PathTrie::new(paths.into_iter().map(|path| path.as_slice()));
-        // like a fetch: one path is walked directly, more are collected first
-        let path_values = (trie.ends().len() > 1)
-            .then(|| collect_path_values(&trie, data, possible_types, context_depth(context)));
+        let path_values = collect_path_values(&trie, data, possible_types, context_depth(context));
         collect_context_entities(
             EntityPaths {
                 data,
                 trie: &trie,
                 paths: 0..trie.ends().len(),
-                path_values: path_values.as_deref(),
+                path_values: &path_values,
             },
             EntityInputs {
                 requires,
