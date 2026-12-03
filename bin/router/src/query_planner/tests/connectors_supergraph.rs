@@ -220,7 +220,7 @@ fn plans_connector_defer() {
     let (plan, deferred) = plan_with_defer(
         CATALOG,
         parse_operation(
-            "{ plants { name ... @defer(label: \"observations\") { observations { notes } } } }",
+            "{ plants { name ... @defer(label: \"observations\") { observations { key: reference notes } } } }",
         ),
         Default::default(),
         options,
@@ -253,6 +253,7 @@ fn plans_connector_fixtures() {
         ("connector_nested_composite_batch", BATCH, "{ a: parcels { first: location } b: parcels { second: location } }"),
         ("connector_mutation_order", CATALOG, "mutation { recordObservation(plant: \"1\", notes: \"new\") { notes } clearHealth }"),
         ("connector_interface_object", LIBRARY, "{ shelf { id inStock ... on Map { scale } } }"),
+        ("connector_interface_object_field", LIBRARY, "{ shelf { __typename id room: location } }"),
         ("connector_abstract_entity_aliases", NODES, "{ recent { kind: __typename headline: title } screenings { kind: __typename filmmaker: director } }"),
         ("connector_abstract_results", LIBRARY, "{ find(q: \"x\") { ... on Collection { label } ... on Librarian { displayName } } directoryEntries { id ... on PublicEntry { title } ... on StaffEntry { department } } }"),
         ("connector_virtual_root", LIBRARY, "{ circulationVersion }"),

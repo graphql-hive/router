@@ -1,0 +1,10 @@
+federation_version: =2.14.1
+subgraphs:
+  documents:
+    routing_url: http://documents.example.com/graphql
+    schema:
+      file: documents.graphql
+  archive:
+    routing_url: none
+    schema:
+      file: archive.graphql
