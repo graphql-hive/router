@@ -267,9 +267,19 @@ impl Kept {
         parent_type_name: Option<&str>,
         supergraph: &SupergraphState,
     ) -> ast::selection_set::SelectionSet {
+        let parent = parent_type_name.and_then(|name| supergraph.definitions.get(name));
+        self.convert_in(items, parent, supergraph)
+    }
+
+    fn convert_in(
+        &mut self,
+        items: Vec<Selection<'static, String>>,
+        parent: Option<&SupergraphDefinition>,
+        supergraph: &SupergraphState,
+    ) -> ast::selection_set::SelectionSet {
         let mut converted = Vec::with_capacity(items.len());
         for selection in items {
-            converted.push(self.convert_item(selection, parent_type_name, supergraph));
+            converted.push(self.convert_item(selection, parent, supergraph));
         }
         ast::selection_set::SelectionSet { items: converted }
     }
@@ -277,7 +287,7 @@ impl Kept {
     fn convert_item(
         &mut self,
         selection: Selection<'static, String>,
-        parent_type_name: Option<&str>,
+        parent: Option<&SupergraphDefinition>,
         supergraph: &SupergraphState,
     ) -> SelectionItem {
         match selection {
@@ -285,21 +295,20 @@ impl Kept {
                 let index = kept_index(&field.selection_set);
                 let items = std::mem::take(&mut field.selection_set.items);
                 let mut converted = FieldSelection::from(field);
-                let type_name = parent_type_name
-                    .and_then(|parent| supergraph.definitions.get(parent))
-                    .and_then(|definition| definition.fields().get(&converted.name))
-                    .map(|field_definition| field_definition.field_type.inner_type())
-                    .filter(|type_name| {
+                // only composite fields of a known type get the skipped `__typename`
+                let type_def = parent
+                    .and_then(|parent| parent.fields().get(&converted.name))
+                    .and_then(|field_definition| {
                         supergraph
                             .definitions
-                            .get(*type_name)
-                            .is_some_and(|definition| definition.is_composite_type())
-                    });
+                            .get(field_definition.field_type.inner_type())
+                    })
+                    .filter(|definition| definition.is_composite_type());
                 converted.selections = match index {
-                    Some(index) => self.convert_kept(index, type_name, supergraph),
-                    None => self.convert(items, type_name, supergraph),
+                    Some(index) => self.convert_kept(index, type_def, supergraph),
+                    None => self.convert_in(items, type_def, supergraph),
                 };
-                if type_name.is_some() && converted.selections.items.is_empty() {
+                if type_def.is_some() && converted.selections.items.is_empty() {
                     converted
                         .selections
                         .items
@@ -310,9 +319,8 @@ impl Kept {
             Selection::InlineFragment(mut fragment) => {
                 let items = std::mem::take(&mut fragment.selection_set.items);
                 let mut converted = InlineFragmentSelection::from(fragment);
-                let type_condition = std::mem::take(&mut converted.type_condition);
-                converted.selections = self.convert(items, Some(&type_condition), supergraph);
-                converted.type_condition = type_condition;
+                let type_def = supergraph.definitions.get(&converted.type_condition);
+                converted.selections = self.convert_in(items, type_def, supergraph);
                 SelectionItem::InlineFragment(converted)
             }
             other => other.into(),
@@ -322,19 +330,21 @@ impl Kept {
     fn convert_kept(
         &mut self,
         index: usize,
-        type_name: Option<&str>,
+        type_def: Option<&SupergraphDefinition>,
         supergraph: &SupergraphState,
     ) -> ast::selection_set::SelectionSet {
         // read as another type than it's normalized for, not worth keeping
-        if type_name != Some(self.entries[index].type_name.as_str()) {
+        if type_def.map(|definition| definition.name())
+            != Some(self.entries[index].type_name.as_str())
+        {
             let items = self.entries[index].items.clone();
-            return self.convert(items, type_name, supergraph);
+            return self.convert_in(items, type_def, supergraph);
         }
         if let Some(converted) = &self.entries[index].converted {
             return converted.clone();
         }
         let items = self.entries[index].items.clone();
-        let converted = self.convert(items, type_name, supergraph);
+        let converted = self.convert_in(items, type_def, supergraph);
         self.entries[index].converted = Some(converted.clone());
         converted
     }
