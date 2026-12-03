@@ -64,6 +64,9 @@ pub(super) fn failure(
         ConnectorFailure::Transport => ("HTTP client error", "HTTP_CLIENT_ERROR"),
         ConnectorFailure::Timeout => ("Gateway timeout", "GATEWAY_TIMEOUT"),
         ConnectorFailure::CircuitOpen => ("Circuit breaker open", "REQUEST_CIRCUIT_BREAKER_OPEN"),
+        ConnectorFailure::RequestLimit => {
+            ("Connector request limit exceeded", "REQUEST_LIMIT_EXCEEDED")
+        }
         ConnectorFailure::Status => ("Request failed", "CONNECTOR_FETCH"),
     };
     let source_errors = executor

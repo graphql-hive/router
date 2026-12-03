@@ -832,6 +832,7 @@ pub async fn execute_pipeline<'exec>(
             .collect(),
         demand_control_execution_context,
         plugin_req_state,
+        request_context,
         connection_fingerprint,
         defer,
     };
