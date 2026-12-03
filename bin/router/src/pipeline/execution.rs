@@ -8,6 +8,7 @@ use crate::executor::execution::plan::{
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::response::ResponseHeaderSink;
+use crate::executor::request_context::SharedRequestContext;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::schema_state::SelectedSupergraph;
@@ -40,6 +41,7 @@ pub struct PlannedRequest<'req> {
     pub initial_errors: Vec<GraphQLError>,
     pub demand_control_execution_context: Option<DemandControlExecutionContext>,
     pub plugin_req_state: Option<PluginRequestState<'req>>,
+    pub request_context: &'req SharedRequestContext,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
     /// Set when the operation has an active `@defer`.
     pub defer: Option<DeferExecution>,
@@ -169,6 +171,7 @@ pub async fn execute_plan<'exec>(
             initial_errors: planned_request.initial_errors,
             span,
             plugin_req_state: planned_request.plugin_req_state,
+            request_context: planned_request.request_context.clone(),
             operation_name_factory: OperationNameFactory::new(
                 supergraph.runtime.operation_name_forward_config.clone(),
                 operation_name,

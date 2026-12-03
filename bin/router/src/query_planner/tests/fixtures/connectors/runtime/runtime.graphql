@@ -36,6 +36,8 @@ type Query {
     )
   unsetVariables: String
     @connect(selection: "[$config, $context, $env]->jsonStringify")
+  contextInput: String
+    @connect(selection: "{ tenant: $context.'tenant.info', reserved: $context.'hive::operation::name' }->jsonStringify")
   sourceInputs: String
     @connect(source: "warehouse", http: {
       GET: "/inputs/{$config.version}"

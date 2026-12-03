@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -34,7 +34,7 @@ use crate::executor::{
     },
     executors::{
         common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
-        connector::{connector_input_objects, ConnectorExecutor},
+        connector::{connector_input_objects, BudgetKey, ConnectorExecutor},
         error::SubgraphExecutorError,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
@@ -52,6 +52,7 @@ use crate::executor::{
     plugin_context::PluginRequestState,
     plugin_trait::{EndControlFlow, StartControlFlow},
     plugins::hooks,
+    request_context::SharedRequestContext,
     response::subgraph_response::SubgraphResponse,
 };
 
@@ -72,6 +73,11 @@ pub struct ConnectorBuildContext<'a> {
     pub schema: &'a Arc<SchemaMetadata>,
     pub document: &'a graphql_tools::static_graphql::schema::Document,
     pub options: &'a SupergraphOptions,
+}
+
+pub(crate) struct ConnectorOperationState {
+    pub(super) request_context: SharedRequestContext,
+    pub(super) admitted: Mutex<HashMap<BudgetKey, (usize, bool)>>,
 }
 
 #[derive(Default)]
@@ -386,6 +392,16 @@ impl SubgraphExecutorMap {
         self.connectors.contains_key(service)
     }
 
+    pub(crate) fn connector_operation_state(
+        &self,
+        request_context: SharedRequestContext,
+    ) -> Option<ConnectorOperationState> {
+        (!self.connectors.is_empty()).then(|| ConnectorOperationState {
+            request_context,
+            admitted: Default::default(),
+        })
+    }
+
     pub fn entity_reuse_enabled(&self) -> bool {
         self.config.traffic_shaping.entity_reuse
     }
@@ -395,13 +411,14 @@ impl SubgraphExecutorMap {
         self.callback_subscriptions.clone()
     }
 
-    pub async fn execute<'exec>(
+    pub(crate) async fn execute<'exec>(
         &self,
         subgraph_name: &'exec str,
         mut execution_request: SubgraphExecutionRequest<'exec>,
         client_request: &ClientRequestDetails<'exec>,
         plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
         demand_control_ctx: Option<&DemandControlExecutionContext>,
+        connector_state: Option<&ConnectorOperationState>,
     ) -> Result<SubgraphResponse<'exec>, SubgraphExecutorError> {
         if let Some(demand_control_opts) = demand_control_ctx {
             if let Some(subgraph_max_cost) = demand_control_opts
@@ -444,7 +461,11 @@ impl SubgraphExecutorMap {
             summary::record(|s| s.record_subgraph(subgraph_name));
             let started = Instant::now();
             let result = executor
-                .execute(execution_request, Some(timeout), None)
+                .execute(
+                    execution_request,
+                    Some(timeout),
+                    connector_state.expect("operation has connector state"),
+                )
                 .await;
             summary::record(|s| s.record_subgraph_call_duration(subgraph_name, started.elapsed()));
             return result;
