@@ -476,6 +476,7 @@ impl SubgraphExecutorMap {
                     execution_request,
                     Some(timeout),
                     connector_state.expect("operation has connector state"),
+                    client_request,
                 )
                 .await;
             summary::record(|s| s.record_subgraph_call_duration(subgraph_name, started.elapsed()));
