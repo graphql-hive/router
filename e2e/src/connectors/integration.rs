@@ -209,7 +209,9 @@ headers:
     .await;
     let legacy = server
         .mock("POST", "/graphql")
-        .match_body(mockito::Matcher::Regex("title".into()))
+        .match_body(mockito::Matcher::Regex(
+            r#""query"\s*:\s*"(?:query[^{"]*)?\{\s*document\s*\{\s*title\s*\}"#.into(),
+        ))
         .match_header("x-private", "graphql-only")
         .with_header("content-type", "application/json")
         .with_body(r#"{"data":{"document":{"title":"Draft"}}}"#)
@@ -217,7 +219,9 @@ headers:
         .await;
     let entity = server
         .mock("POST", "/graphql")
-        .match_body(mockito::Matcher::Regex("id".into()))
+        .match_body(mockito::Matcher::Regex(
+            r#""query"\s*:\s*"(?:query[^{"]*)?\{\s*document\s*\{\s*(?:__typename[\s,]+id|id[\s,]+__typename)\s*\}"#.into(),
+        ))
         .match_header("x-private", "graphql-only")
         .with_header("content-type", "application/json")
         .with_body(r#"{"data":{"document":{"__typename":"Document","id":"d1"}}}"#)
