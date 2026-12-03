@@ -4,6 +4,7 @@ schema
   @link(url: "https://specs.apollo.dev/connect/v0.4", for: EXECUTION)
   @join__directive(graphs: [WAREHOUSE], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect", "@source"]})
   @join__directive(graphs: [WAREHOUSE], name: "source", args: {name: "warehouse", http: {baseURL: "http://0.0.0.0:4200/v1?scope=base", path: "[\"catalog\"]", queryParams: "scope: $(\"source\")", headers: [{name: "x-track", value: "default"}, {name: "x-shared", value: "warehouse"}]}, isSuccess: "$status->eq(200)", errors: {message: "$.detail", extensions: "info: { region: $(\"west\") }"}})
+  @join__directive(graphs: [WAREHOUSE], name: "source", args: {name: "anonymous", http: {baseURL: "http://0.0.0.0:4200"}})
 {
   query: Query
   mutation: Mutation
@@ -66,6 +67,7 @@ type Mutation
 type Query
   @join__type(graph: WAREHOUSE)
 {
+  anonymous: String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {source: "anonymous", http: {GET: "/anon"}, selection: "$"})
   stock(id: ID! = "default", labels: [String] = []): [Stock] @join__directive(graphs: [WAREHOUSE], name: "connect", args: {source: "warehouse", http: {GET: "/stock/{$args.id}?scope=connector", path: "[ $args.id ]", queryParams: "label: $args.labels", headers: [{name: "x-track", from: "x-client-track"}]}, selection: "id title origin: $response.headers.'x-origin'->first track: $request.headers.'x-client-track'->first"})
   verdict(id: ID!): String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {source: "warehouse", http: {GET: "/verdict/{$args.id}"}, selection: "$", isSuccess: "$status->eq(404)", errors: {message: "$.title", extensions: "code: $(\"STOCK_ERROR\") info: { reason: $.detail }"}})
   plain(id: ID!): String @join__directive(graphs: [WAREHOUSE], name: "connect", args: {http: {GET: "http://0.0.0.0:4200/plain/{$args.id}"}, selection: "$"})

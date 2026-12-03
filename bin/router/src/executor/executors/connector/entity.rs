@@ -153,10 +153,7 @@ impl ConnectorExecutor {
                 match self.invoke(invocation, vars).await? {
                     Value::Array(items) => Ok(items),
                     _ => {
-                        self.log_failure(
-                            ConnectorFailure::Response,
-                            &"batch selection did not return an array",
-                        );
+                        self.log_failure(ConnectorFailure::Response);
                         Err(Box::new(response::failure(
                             self,
                             ConnectorFailure::Response,

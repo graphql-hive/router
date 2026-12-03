@@ -327,6 +327,7 @@ impl SubgraphExecutorMap {
                 })
             })
             .transpose()?;
+        let mut connector_tls_clients = HashMap::new();
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
             if let Some(ConnectorBuildContext {
                 definitions,
@@ -351,7 +352,8 @@ impl SubgraphExecutorMap {
                         subgraph_executor_map.semaphores_by_origin.clone(),
                         subgraph_executor_map.telemetry_context.clone(),
                         subgraph_executor_map.build_circuit_breaker(subgraph_name)?,
-                        &options.connectors,
+                        options,
+                        &mut connector_tls_clients,
                     )?;
                     subgraph_executor_map
                         .connectors
@@ -457,7 +459,16 @@ impl SubgraphExecutorMap {
 
         if let Some(executor) = self.connectors.get(subgraph_name) {
             executor.copy_request_headers(&client_request.headers, &mut execution_request.headers);
-            let timeout = resolve_timeout(&self.global_timeout, client_request, None)?;
+            let timeout = resolve_timeout(&self.global_timeout, client_request, None)
+                .and_then(|default| match &executor.request_timeout {
+                    Some(timeout) => resolve_timeout(timeout, client_request, Some(default)),
+                    None => Ok(default),
+                })
+                .map_err(|_| {
+                    SubgraphExecutorError::ConnectorExecutionError(
+                        "Could not resolve connector request timeout".into(),
+                    )
+                })?;
             summary::record(|s| s.record_subgraph(subgraph_name));
             let started = Instant::now();
             let result = executor
