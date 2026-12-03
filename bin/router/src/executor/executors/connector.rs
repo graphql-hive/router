@@ -23,6 +23,8 @@ use tokio::{sync::Semaphore, time::Instant};
 use crate::{
     config::{connectors::parse_override_url, traffic_shaping::AcceptEncodingConfig},
     executor::{
+        execution::client_request_details::ClientRequestDetails,
+        headers::{connector::ConnectorHeaderRule, request::RequestExpressionContext},
         hooks::on_supergraph_load::SupergraphOptions,
         introspection::schema::SchemaMetadata,
         response::{
@@ -63,6 +65,7 @@ pub(super) struct ConnectorExecutor {
     batch_key: Vec<Vec<String>>,
     input_objects: Arc<InputObjects>,
     headers: Vec<Header>,
+    configured_headers: Vec<ConnectorHeaderRule>,
     header_variables: HeaderVariables,
     client: Arc<HttpClientProvider>,
     max_connections: usize,
@@ -116,6 +119,7 @@ pub(super) enum BudgetKey {
 
 struct Invocation<'a> {
     incoming: &'a HeaderMap,
+    header_context: RequestExpressionContext<'a>,
     timeout: Option<Duration>,
     operation: &'a ConnectorOperationState,
 }
@@ -126,6 +130,7 @@ impl ConnectorExecutor {
         request: SubgraphExecutionRequest<'_>,
         timeout: Option<Duration>,
         state: &ConnectorOperationState,
+        client_request: &ClientRequestDetails<'_>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
         let operation = operation::Operation::parse(&request)
             .map_err(|_| connector_error("Invalid connector operation"))?;
@@ -171,6 +176,10 @@ impl ConnectorExecutor {
         ]);
         let invocation = Invocation {
             incoming: &request.headers,
+            header_context: RequestExpressionContext {
+                subgraph_name: &self.service,
+                client_request,
+            },
             timeout,
             operation: state,
         };
@@ -286,6 +295,28 @@ impl ConnectorExecutor {
         let source_key = source
             .as_ref()
             .map(|source| format!("{}.{}", synthetic.origin_name, source.name));
+        let configured_headers = if connector.http.is_some() {
+            let config = &options.headers.connector;
+            config
+                .all
+                .request
+                .iter()
+                .chain(
+                    source_key
+                        .as_ref()
+                        .and_then(|key| config.sources.0.get(key))
+                        .into_iter()
+                        .flat_map(|source| &source.request),
+                )
+                .map(|rule| {
+                    ConnectorHeaderRule::compile(rule).map_err(|err| {
+                        connector_error(&format!("{err} for connector {}", synthetic.coordinate))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let source_config = source_key
             .as_ref()
             .and_then(|key| options.connectors.sources.0.get(key));
@@ -401,6 +432,7 @@ impl ConnectorExecutor {
             batch_key: synthetic.batch_key.clone(),
             input_objects,
             headers,
+            configured_headers,
             header_variables,
             client,
             max_connections,
@@ -444,6 +476,12 @@ impl ConnectorExecutor {
             &self.headers,
             invocation.incoming,
             &vars,
+            |headers| {
+                for rule in &self.configured_headers {
+                    rule.apply(&invocation.header_context, headers)?;
+                }
+                Ok(())
+            },
         )
         .map_err(|_| {
             self.log_failure(ConnectorFailure::Request);
