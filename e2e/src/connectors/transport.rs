@@ -58,6 +58,83 @@ async fn connectors_bound_chunked_and_decoded_response_bodies() {
 }
 
 #[ntex::test]
+async fn connectors_zero_byte_cap_allows_empty_bodies_without_tripping_the_breaker() {
+    let mut upstream = mockito::Server::new_async().await;
+    let router = runtime(
+        &upstream.url(),
+        r#"
+limits:
+  connector:
+    all: { http_max_response_size: 0B }
+telemetry:
+  metrics:
+    exporters: [{ kind: prometheus, path: /metrics }]
+traffic_shaping:
+  all:
+    circuit_breaker:
+      enabled: true
+      volume_threshold: 3
+      error_threshold: 50%
+      reset_timeout: 30s
+"#,
+    )
+    .await;
+    let oversized = upstream
+        .mock("GET", "/plain/oversized")
+        .with_status(503)
+        .with_body("x")
+        .expect(5)
+        .create_async()
+        .await;
+    let empty = upstream
+        .mock("GET", "/plain/empty")
+        .with_status(204)
+        .create_async()
+        .await;
+    for _ in 0..5 {
+        let response = router
+            .send_graphql_request(r#"{ plain(id:"oversized") }"#, None, None)
+            .await
+            .json_body()
+            .await;
+        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        assert_eq!(
+            response["errors"][0]["extensions"]["code"], "CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED",
+            "{response}"
+        );
+    }
+    let response = router
+        .send_graphql_request(r#"{ plain(id:"empty") }"#, None, None)
+        .await
+        .json_body()
+        .await;
+    assert_eq!(response, sonic_rs::json!({"data": {"plain": null}}));
+    oversized.assert_async().await;
+    empty.assert_async().await;
+    let scrape = router
+        .serv()
+        .get("/metrics")
+        .send()
+        .await
+        .unwrap()
+        .string_body()
+        .await;
+    let rejected = scrape
+        .lines()
+        .find(|line| {
+            line.starts_with("http_client_request_duration_seconds_count{")
+                && line.contains("http_response_status_code=\"503\"")
+        })
+        .expect("request count for capped 503 responses");
+    assert!(
+        rejected.contains("error_type=\"response_size_limit\""),
+        "{rejected}"
+    );
+    assert!(!rejected.contains("graphql_response_status"), "{rejected}");
+    assert!(rejected.ends_with(" 5"), "{rejected}");
+}
+
+#[ntex::test]
 async fn connectors_apply_source_timeout_to_the_body() {
     let mut server = mockito::Server::new_async().await;
     let router = runtime(

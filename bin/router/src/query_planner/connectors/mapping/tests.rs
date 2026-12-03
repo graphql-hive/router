@@ -3,6 +3,34 @@ use serde_json::json;
 use ConnectVersion::*;
 
 #[test]
+fn telemetry_path_template_omits_the_entire_origin() {
+    for (url, absolute, expected) in [
+        (
+            "https://example.test:8443/items/{$args.id}?secret=yes#hidden",
+            true,
+            "/items/{}",
+        ),
+        (
+            "https://prefix-{$config.host}.test:{$config.port}/items/{$args.id}?secret=yes",
+            true,
+            "/items/{}",
+        ),
+        ("https://{$config.host}:8443?secret=/hidden", true, ""),
+        ("https://{$config.host}:8443", true, ""),
+        ("https://{$config.host}#hidden/path", true, ""),
+        ("/items/{$args.id}?secret=yes", false, "/items/{}"),
+    ] {
+        assert_eq!(
+            StringTemplate::parse(url, V0_4)
+                .unwrap()
+                .telemetry_path_template(absolute),
+            expected,
+            "{url}"
+        );
+    }
+}
+
+#[test]
 fn versioned_grammar() {
     for (version, text, valid) in [
         (V0_1, "id name", true),

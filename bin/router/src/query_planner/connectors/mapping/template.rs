@@ -138,18 +138,28 @@ impl StringTemplate {
 
     pub(crate) fn telemetry_path_template(&self, absolute: bool) -> String {
         let mut path = String::new();
-        for (index, part) in self.parts.iter().enumerate() {
-            let text = match part {
+        let mut in_scheme = absolute;
+        let mut in_authority = absolute;
+        for part in &self.parts {
+            let mut text = match part {
                 Part::Text(text) => text.as_str(),
+                Part::Expression { .. } if in_authority => continue,
                 Part::Expression { .. } => "{}",
             };
-            let text = if absolute && index == 0 {
-                let rest = text.split_once("://").map_or("", |(_, rest)| rest);
-                let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-                &rest[authority_end..]
-            } else {
-                text
-            };
+            if in_scheme {
+                let Some((_, rest)) = text.split_once("://") else {
+                    continue;
+                };
+                text = rest;
+                in_scheme = false;
+            }
+            if in_authority {
+                let Some(end) = text.find(['/', '?', '#']) else {
+                    continue;
+                };
+                text = &text[end..];
+                in_authority = false;
+            }
             if let Some(end) = text.find(['?', '#']) {
                 path.push_str(&text[..end]);
                 break;
