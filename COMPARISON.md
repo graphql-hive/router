@@ -171,7 +171,7 @@ Docs: https://www.apollographql.com/docs/graphos/connectors/entities, `.../entit
 | Entity fetches to the same subgraph merged into `BatchFetch` | n/a (one synthetic subgraph per connector) | tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | A single synthetic service can receive multiple `_entities` aliases. |
 | `@defer` with connectors | `tests/samples/enterprise/connectors-defer` | tested | `connectors_supergraph.rs`, `e2e/src/connectors.rs` | A deferred fragment uses a field connector and a batch entity hop without repeating the root list request. The `_entities` response supplies an alternate key alongside another requested field. |
 | Progressive `@override` to connectors | `tests/progressive_override.rs` | tested | `connectors_supergraph.rs`, `e2e/src/connectors/integration.rs` | Percentage thresholds are tested in planning. A request label switches between GraphQL and REST at runtime. Rover 2.14.1 rejects overrides from a connector-enabled subgraph. |
-| Demand control | `tests/samples/enterprise/connectors-demand-control` | partially tested | `e2e/src/connectors/integration.rs`, `schema_state.rs` | Global list defaults and operation cost limits apply. Global per-subgraph limits are keyed by synthetic service. Original connector-only overrides warn and do not apply; for mixed names they still apply to GraphQL fetches. |
+| Demand control | `tests/samples/enterprise/connectors-demand-control` | partially tested | `e2e/src/connectors/integration.rs`, `schema_state.rs` | Global list defaults and operation cost limits apply. The current code checks `subgraphs_budget.all` per synthetic service. This is not covered by an e2e test and may change once demand-control naming is decided. Original connector-only overrides warn and do not apply; for mixed names they still apply to GraphQL fetches. |
 | Persisted documents | `tests/samples/enterprise/connectors-pqs` | tested | `e2e/src/connectors/integration.rs` | A configured Hive document ID resolves to an operation that calls REST, using Apollo's `extensions.persistedQuery.sha256Hash` shape as the selector. This does not test APQ registration. |
 | WebSocket queries and subscriptions | `validation/test_data/subscriptions_with_connectors.graphql` | WebSocket query tested | `e2e/src/connectors/integration.rs` | A query over `graphql-transport-ws` returns connector data and completes. Connectors are not supported as subscription sources. Hive does not separately validate connector subscription declarations at load. |
 
@@ -408,7 +408,7 @@ The mapping engine compiles expressions and templates at load, and provides stan
 6. Batching: `$batch` enables batching without config; `maxSize` chunking (concurrent); representation dedupe; key-based result alignment; composite keys; `[BATCH]` label.
 7. Keep distinct connector fetches separate through optimization using their synthetic subgraph identities. Remove the legacy fetch transport scaffolding.
 8. Virtual connectors (`http` omitted): mapping-only execution against `{}`.
-9. Check and add tests for `@defer`, progressive `@override`, demand control and persisted queries together with connectors.
+9. Check and add tests for `@defer`, progressive `@override`, demand control and persisted queries together with connectors. (Done in P7.)
 
 ### M5. Router integration and configuration (mostly independent; M5.1 depends on M2)
 
@@ -439,7 +439,7 @@ The mapping engine compiles expressions and templates at load, and provides stan
    - nullability
    - default arguments
 2. Security regression tests: path encoding, header leakage, error message redaction.
-3. Rewrite `e2e/CONNECTORS_APOLLO_DOCS_COVERAGE.md` from section 3 of this document, with test references only for scenarios backed by composed fixtures.
+3. Rewrite `e2e/CONNECTORS_APOLLO_DOCS_COVERAGE.md` from section 3 of this document, with test references only for scenarios backed by composed fixtures. (Done in P7.)
 
 ### Dependency overview
 
