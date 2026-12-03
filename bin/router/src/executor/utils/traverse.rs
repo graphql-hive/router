@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use ahash::HashMap as AHashMap;
-
 use crate::query_planner::planner::plan_nodes::{PathSegment, SharedSteps, TypeCondition};
 
 use crate::executor::{
@@ -39,11 +37,6 @@ fn pop(error_path: &mut Option<GraphQLErrorPath>) {
     }
 }
 
-/// From this many fields on, a trie node goes over the object's keys once instead of searching
-/// the object for every field.
-// ponytail: picked by benching, not tuned per object width
-const FIELDS_BY_NAME_FROM: usize = 8;
-
 /// No list step below a node, or nothing rare about it
 const NONE: u32 = u32::MAX;
 
@@ -74,17 +67,16 @@ struct Tree {
     /// The node each path ends at, then the paths ending at each node, then each node's parent.
     /// One list, so a small trie is one allocation.
     ids: Box<[u32]>,
-    /// What only a few nodes have, and many tries have none of
-    rare: Option<Box<RareParts>>,
+    /// Type conditions, which only a few nodes have and many tries have none of
+    conditions: Option<Box<Conditions>>,
 }
 
 #[derive(Debug, Clone)]
-struct RareParts {
-    nodes: Box<[Rare]>,
+struct Conditions {
+    /// The run of each node that has some in `steps`, see [`TrieNode::conditions`]
+    ranges: Box<[(u32, u32)]>,
     /// The type conditions below every node that has some, each node's next to each other
-    conditions: Box<[(Arc<TypeCondition>, u32)]>,
-    /// The fields of nodes that have lots of them, by name
-    fields_by_name: Box<[AHashMap<Arc<str>, u32>]>,
+    steps: Box<[(Arc<TypeCondition>, u32)]>,
 }
 
 /// Lists are (start, length) in the trie's shared ones
@@ -93,8 +85,8 @@ struct TrieNode {
     fields: (u32, u32),
     paths: (u32, u32),
     list: u32,
-    /// Index into [`RareParts::nodes`], or `NONE`
-    rare: u32,
+    /// Index into [`Conditions::ranges`], or `NONE`
+    conditions: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,16 +96,9 @@ struct FieldStep {
     child: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Rare {
-    conditions: (u32, u32),
-    /// Index into [`RareParts::fields_by_name`], or `NONE`
-    fields_by_name: u32,
-}
-
 impl TrieNode {
     fn has_children(&self) -> bool {
-        self.fields.1 != 0 || self.list != NONE || self.rare != NONE
+        self.fields.1 != 0 || self.list != NONE || self.conditions != NONE
     }
 
     fn has_fields(&self) -> bool {
@@ -524,44 +509,26 @@ impl Tree {
         ids.extend(nodes.iter().map(|node| node.parent));
 
         let mut fields = Vec::with_capacity(steps.len());
-        let mut rare = Vec::new();
-        let mut conditions = Vec::new();
-        let mut fields_by_name = Vec::new();
+        let mut ranges = Vec::new();
+        let mut condition_steps = Vec::new();
         let nodes = nodes
             .iter()
             .enumerate()
             .map(|(index, node)| {
                 let field_start = fields.len();
                 fields.extend(linked(&steps, node.fields.0).copied());
-                let by_name = if node.field_count as usize >= FIELDS_BY_NAME_FROM {
-                    fields_by_name.push(
-                        fields[field_start..]
-                            .iter()
-                            .map(|step: &FieldStep| {
-                                (Arc::clone(&names[step.name as usize]), step.child)
-                            })
-                            .collect(),
-                    );
-                    fields_by_name.len() as u32 - 1
-                } else {
+                let conditions = if node.condition_count == 0 {
                     NONE
-                };
-                let rare_index = if by_name != NONE || node.condition_count > 0 {
-                    let condition_start = conditions.len() as u32;
-                    conditions.extend(linked(&type_conditions, node.conditions.0).cloned());
-                    rare.push(Rare {
-                        conditions: (condition_start, node.condition_count),
-                        fields_by_name: by_name,
-                    });
-                    rare.len() as u32 - 1
                 } else {
-                    NONE
+                    ranges.push((condition_steps.len() as u32, node.condition_count));
+                    condition_steps.extend(linked(&type_conditions, node.conditions.0).cloned());
+                    ranges.len() as u32 - 1
                 };
                 TrieNode {
                     fields: (field_start as u32, node.field_count),
                     paths: (path_starts[index], path_ends[index] - path_starts[index]),
                     list: node.list,
-                    rare: rare_index,
+                    conditions,
                 }
             })
             .collect();
@@ -570,11 +537,10 @@ impl Tree {
             fields: fields.into(),
             names: names.into(),
             ids: ids.into(),
-            rare: (!rare.is_empty()).then(|| {
-                Box::new(RareParts {
-                    nodes: rare.into(),
-                    conditions: conditions.into(),
-                    fields_by_name: fields_by_name.into(),
+            conditions: (!ranges.is_empty()).then(|| {
+                Box::new(Conditions {
+                    ranges: ranges.into(),
+                    steps: condition_steps.into(),
                 })
             }),
         }
@@ -626,8 +592,8 @@ impl Tree {
                 {
                     return PathSegment::Field(Arc::clone(&self.names[step.name as usize]));
                 }
-                let (parts, rare) = self.rare(parent);
-                let (condition, _) = range(&parts.conditions, rare.conditions)
+                let (condition, _) = self
+                    .conditions_of(parent)
                     .iter()
                     .find(|(_, condition_child)| *condition_child == child)
                     .expect("a node is a step below its parent");
@@ -636,12 +602,15 @@ impl Tree {
             .collect()
     }
 
-    fn rare(&self, node: &TrieNode) -> (&RareParts, &Rare) {
-        let parts = self
-            .rare
-            .as_deref()
-            .expect("a node with rare parts has them");
-        (parts, &parts.nodes[node.rare as usize])
+    /// The type conditions below `node`
+    fn conditions_of(&self, node: &TrieNode) -> &[(Arc<TypeCondition>, u32)] {
+        let Some(conditions) = self.conditions.as_deref() else {
+            return &[];
+        };
+        let Some(&range_of_node) = conditions.ranges.get(node.conditions as usize) else {
+            return &[];
+        };
+        range(&conditions.steps, range_of_node)
     }
 
     /// Inlined, so most paths reach their end without a call. A call costs more than the
@@ -678,73 +647,18 @@ impl Tree {
         objects: &mut Vec<&'d Value<'v>>,
         callback: &mut impl FnMut(usize, &'d Value<'v>, &[&'d Value<'v>]),
     ) {
-        if node.rare != NONE {
-            self.walk_below_rare(node, data, possible_types, objects, callback);
-        } else {
-            self.walk_steps(node, None, data, possible_types, objects, callback);
+        for (condition, child) in self.conditions_of(node) {
+            let child = *child as usize;
+            self.walk_type_condition(condition, child, data, possible_types, objects, callback);
         }
-    }
-
-    /// Kept apart, so the nodes with only fields and lists don't pay for what few nodes have
-    fn walk_below_rare<'d, 'v>(
-        &self,
-        node: &TrieNode,
-        data: &'d Value<'v>,
-        possible_types: &PossibleTypes,
-        objects: &mut Vec<&'d Value<'v>>,
-        callback: &mut impl FnMut(usize, &'d Value<'v>, &[&'d Value<'v>]),
-    ) {
-        let (parts, rare) = self.rare(node);
-        let fields_by_name = parts.fields_by_name.get(rare.fields_by_name as usize);
-        self.walk_steps(
-            node,
-            fields_by_name,
-            data,
-            possible_types,
-            objects,
-            callback,
-        );
-        for (condition, child_index) in range(&parts.conditions, rare.conditions) {
-            self.walk_type_condition(
-                condition,
-                *child_index as usize,
-                data,
-                possible_types,
-                objects,
-                callback,
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn walk_steps<'d, 'v>(
-        &self,
-        node: &TrieNode,
-        fields_by_name: Option<&AHashMap<Arc<str>, u32>>,
-        data: &'d Value<'v>,
-        possible_types: &PossibleTypes,
-        objects: &mut Vec<&'d Value<'v>>,
-        callback: &mut impl FnMut(usize, &'d Value<'v>, &[&'d Value<'v>]),
-    ) {
         match data {
             Value::Object(object) if node.has_fields() => {
                 objects.push(data);
-                if let Some(fields_by_name) = fields_by_name {
-                    // a key the object has twice is walked twice, a search would find it once
-                    for (key, child) in object {
-                        if let Some(&child_index) = fields_by_name.get(*key) {
-                            let child_index = child_index as usize;
-                            self.walk_node(child_index, child, possible_types, objects, callback);
-                        }
-                    }
-                } else {
-                    for step in range(&self.fields, node.fields) {
-                        if let Some(child) =
-                            Value::object_get(object, &self.names[step.name as usize])
-                        {
-                            let child_index = step.child as usize;
-                            self.walk_node(child_index, child, possible_types, objects, callback);
-                        }
+                for step in range(&self.fields, node.fields) {
+                    let name = &self.names[step.name as usize];
+                    if let Some(child) = Value::object_get(object, name) {
+                        let index = step.child as usize;
+                        self.walk_node(index, child, possible_types, objects, callback);
                     }
                 }
                 objects.pop();
@@ -817,6 +731,7 @@ impl Tree {
         }
     }
 
+    /// See [`Self::walk_below`]
     fn walk_below_mut<'a>(
         &self,
         node: &TrieNode,
@@ -825,85 +740,28 @@ impl Tree {
         error_path: &mut Option<GraphQLErrorPath>,
         callback: &mut impl FnMut(usize, &mut Value<'a>, Option<&GraphQLErrorPath>),
     ) {
-        if node.rare != NONE {
-            self.walk_below_rare_mut(node, data, possible_types, error_path, callback);
-        } else {
-            self.walk_steps_mut(node, None, data, possible_types, error_path, callback);
-        }
-    }
-
-    /// See [`Self::walk_below_rare`]
-    fn walk_below_rare_mut<'a>(
-        &self,
-        node: &TrieNode,
-        data: &mut Value<'a>,
-        possible_types: &PossibleTypes,
-        error_path: &mut Option<GraphQLErrorPath>,
-        callback: &mut impl FnMut(usize, &mut Value<'a>, Option<&GraphQLErrorPath>),
-    ) {
-        let (parts, rare) = self.rare(node);
-        let fields_by_name = parts.fields_by_name.get(rare.fields_by_name as usize);
-        self.walk_steps_mut(
-            node,
-            fields_by_name,
-            data,
-            possible_types,
-            error_path,
-            callback,
-        );
-        for (condition, child_index) in range(&parts.conditions, rare.conditions) {
+        for (condition, child) in self.conditions_of(node) {
+            let child = *child as usize;
             self.walk_type_condition_mut(
                 condition,
-                *child_index as usize,
+                child,
                 data,
                 possible_types,
                 error_path,
                 callback,
             );
         }
-    }
-
-    #[inline(always)]
-    fn walk_steps_mut<'a>(
-        &self,
-        node: &TrieNode,
-        fields_by_name: Option<&AHashMap<Arc<str>, u32>>,
-        data: &mut Value<'a>,
-        possible_types: &PossibleTypes,
-        error_path: &mut Option<GraphQLErrorPath>,
-        callback: &mut impl FnMut(usize, &mut Value<'a>, Option<&GraphQLErrorPath>),
-    ) {
         match data {
             Value::Object(object) if node.has_fields() => {
-                if let Some(fields_by_name) = fields_by_name {
-                    for (key, child) in object.iter_mut() {
-                        if let Some(&child_index) = fields_by_name.get(*key) {
-                            push_field(error_path, key);
-                            self.walk_node_mut(
-                                child_index as usize,
-                                child,
-                                possible_types,
-                                error_path,
-                                callback,
-                            );
-                            pop(error_path);
-                        }
-                    }
-                } else {
-                    for step in range(&self.fields, node.fields) {
-                        let name = &self.names[step.name as usize];
-                        if let Some(child) = Value::object_get_mut(object, name) {
-                            push_field(error_path, name);
-                            self.walk_node_mut(
-                                step.child as usize,
-                                child,
-                                possible_types,
-                                error_path,
-                                callback,
-                            );
-                            pop(error_path);
-                        }
-                    }
+                for step in range(&self.fields, node.fields) {
+                    let name = &self.names[step.name as usize];
+                    let Some(child) = Value::object_get_mut(object, name) else {
+                        continue;
+                    };
+                    push_field(error_path, name);
+                    let index = step.child as usize;
+                    self.walk_node_mut(index, child, possible_types, error_path, callback);
+                    pop(error_path);
                 }
             }
             Value::Array(items) if node.list != NONE => {
