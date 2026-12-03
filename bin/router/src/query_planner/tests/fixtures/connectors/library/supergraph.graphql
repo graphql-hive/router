@@ -67,6 +67,7 @@ type Journal implements Publication
   code: String!
   issue: Int
   inStock: Boolean @join__field
+  location: String @join__field
 }
 
 type Librarian
@@ -99,6 +100,7 @@ type Map implements Publication
   code: String!
   scale: Int
   inStock: Boolean @join__field
+  location: String @join__field
 }
 
 interface Publication
@@ -111,6 +113,7 @@ interface Publication
   id: ID!
   code: String!
   inStock: Boolean @join__field(graph: DIRECTORY)
+  location: String @join__field(graph: DIRECTORY) @join__directive(graphs: [DIRECTORY], name: "connect", args: {source: "directory", http: {GET: "/location/{$this.id}"}, selection: "$.room"})
 }
 
 type PublicEntry implements DirectoryEntry
