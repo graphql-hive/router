@@ -23,7 +23,10 @@ use tokio::{sync::Semaphore, time::Instant};
 use tracing::Instrument;
 
 use crate::{
-    config::{connectors::parse_override_url, traffic_shaping::AcceptEncodingConfig},
+    config::{
+        connectors::parse_override_url, headers::RequestHeaderRule,
+        traffic_shaping::AcceptEncodingConfig,
+    },
     executor::{
         execution::client_request_details::ClientRequestDetails,
         headers::{connector::ConnectorHeaderRule, request::RequestExpressionContext},
@@ -72,7 +75,7 @@ pub(super) struct ConnectorExecutor {
     batch_key: Vec<Vec<String>>,
     input_objects: Arc<InputObjects>,
     headers: Vec<Header>,
-    configured_headers: Vec<ConnectorHeaderRule>,
+    configured_headers: [Option<CompiledHeaders>; 2],
     header_variables: HeaderVariables,
     client: Arc<HttpClientProvider>,
     max_connections: usize,
@@ -100,6 +103,14 @@ static DEFAULT_ACCEPT_ENCODING: LazyLock<Option<HttpHeaderValue>> =
     LazyLock::new(|| accept_encoding_header(&AcceptEncodingConfig::default()));
 
 type InputObjects = HashMap<String, Vec<schema::InputValue>>;
+type CompiledHeaders = Arc<[ConnectorHeaderRule]>;
+
+#[derive(Default)]
+pub(super) struct ConnectorBuildCache {
+    tls_clients: HashMap<String, Arc<HttpClientProvider>>,
+    global_headers: Option<CompiledHeaders>,
+    source_headers: HashMap<String, CompiledHeaders>,
+}
 
 pub(super) fn connector_input_objects(document: &schema::Document) -> InputObjects {
     document
@@ -275,7 +286,7 @@ impl ConnectorExecutor {
         telemetry: Arc<TelemetryContext>,
         circuit_breaker: Option<SubgraphCircuitBreaker>,
         options: &SupergraphOptions,
-        tls_clients: &mut HashMap<String, Arc<HttpClientProvider>>,
+        cache: &mut ConnectorBuildCache,
     ) -> Result<Self, SubgraphExecutorError> {
         let connector = graph.connectors[synthetic.connector_index].clone();
         let source = connector
@@ -312,25 +323,38 @@ impl ConnectorExecutor {
             .map(|source| format!("{}.{}", synthetic.origin_name, source.name));
         let configured_headers = if connector.http.is_some() {
             let config = &options.headers.connector;
-            config
-                .all
-                .request
-                .iter()
-                .chain(
-                    source_key
-                        .as_ref()
-                        .and_then(|key| config.sources.0.get(key))
-                        .into_iter()
-                        .flat_map(|source| &source.request),
-                )
-                .map(|rule| {
-                    ConnectorHeaderRule::compile(rule).map_err(|err| {
-                        connector_error(&format!("{err} for connector {}", synthetic.coordinate))
+            let compile = |rules: &[RequestHeaderRule]| {
+                rules
+                    .iter()
+                    .map(|rule| {
+                        ConnectorHeaderRule::compile(rule).map_err(|err| {
+                            connector_error(&format!(
+                                "{err} for connector {}",
+                                synthetic.coordinate
+                            ))
+                        })
                     })
+                    .collect::<Result<CompiledHeaders, _>>()
+            };
+            if cache.global_headers.is_none() && !config.all.request.is_empty() {
+                cache.global_headers = Some(compile(&config.all.request)?);
+            }
+            let scoped = if let Some((key, source)) = source_key
+                .as_ref()
+                .and_then(|key| Some((key, config.sources.0.get(key)?)))
+                .filter(|(_, source)| !source.request.is_empty())
+            {
+                use std::collections::hash_map::Entry;
+                Some(match cache.source_headers.entry(key.clone()) {
+                    Entry::Occupied(entry) => entry.get().clone(),
+                    Entry::Vacant(entry) => entry.insert(compile(&source.request)?).clone(),
                 })
-                .collect::<Result<Vec<_>, _>>()?
+            } else {
+                None
+            };
+            [cache.global_headers.clone(), scoped]
         } else {
-            Vec::new()
+            [None, None]
         };
         let source_config = source_key
             .as_ref()
@@ -390,7 +414,7 @@ impl ConnectorExecutor {
                     return Err(connector_error(&format!("Client authentication for connector source {key} requires a static HTTPS origin")));
                 }
             }
-            match tls_clients.entry(key.clone()) {
+            match cache.tls_clients.entry(key.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     if tls.insecure_skip_ca_verification {
@@ -520,7 +544,12 @@ impl ConnectorExecutor {
             &vars,
             &mut problems.count,
             |headers| {
-                for rule in &self.configured_headers {
+                for rule in self
+                    .configured_headers
+                    .iter()
+                    .flatten()
+                    .flat_map(|rules| rules.iter())
+                {
                     rule.apply(&invocation.header_context, headers)?;
                 }
                 Ok(())
