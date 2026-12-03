@@ -57,7 +57,10 @@ impl<'doc> MaxDepthVisitor<'doc> {
         if self.config.ignore_introspection {
             if let CountableNode::Field(field) = node {
                 let field_name = field.name.as_str();
-                if field_name == "__schema" || field_name == "__type" {
+                if matches!(
+                    field_name,
+                    "__schema" | "__type" | "__search" | "__definitions"
+                ) {
                     return Ok(0);
                 }
             }

@@ -1,3 +1,4 @@
+use crate::executor::introspection::search::SearchIndex;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -87,6 +88,7 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
                 arguments_to_variables: config.query_planner.arguments_to_variables,
                 entity_reuse: config.traffic_shaping.entity_reuse,
                 defer: config.defer.enabled,
+                semantic_introspection: config.semantic_introspection.enabled,
                 allow_expose: config.query_planner.allow_expose,
                 max_aliases_per_request: config.traffic_shaping.all.max_aliases_per_request,
                 subgraph_max_aliases_per_request: config
@@ -224,8 +226,14 @@ impl Supergraph {
         options: SupergraphOptions,
     ) -> Result<Self, SupergraphBuildError> {
         let planner = Planner::new_from_supergraph(&document, options.query_planner.clone())?;
+        // built here, with the rest of the supergraph, so no request waits for it
+        let search_index = options
+            .query_planner
+            .semantic_introspection
+            .then(|| Arc::new(SearchIndex::build(&planner.consumer_schema.document)));
         let metadata = Arc::new(SchemaMetadata {
             entity_keys: Arc::clone(&planner.supergraph().entity_keys),
+            search_index,
             ..planner.consumer_schema.schema_metadata()
         });
 

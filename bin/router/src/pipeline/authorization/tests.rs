@@ -181,7 +181,7 @@ impl SupergraphTestData {
 fn build_supergraph_data(supergraph_sdl: &str) -> SupergraphTestData {
     let parsed_schema = parse_schema(&build_supergraph_sdl(supergraph_sdl));
     let supergraph_state = SupergraphState::new(&parsed_schema);
-    let consumer_schema = ConsumerSchema::new_from_supergraph(&parsed_schema, false);
+    let consumer_schema = ConsumerSchema::new_from_supergraph(&parsed_schema, false, false);
     let schema_metadata = consumer_schema.schema_metadata();
     let auth_metadata = AuthorizationMetadata::build(&supergraph_state, &schema_metadata).unwrap();
 
