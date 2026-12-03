@@ -34,7 +34,7 @@ use crate::executor::{
     },
     executors::{
         common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
-        connector::{connector_input_objects, BudgetKey, ConnectorExecutor},
+        connector::{connector_input_objects, BudgetKey, ConnectorBuildCache, ConnectorExecutor},
         error::SubgraphExecutorError,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
@@ -327,7 +327,7 @@ impl SubgraphExecutorMap {
                 })
             })
             .transpose()?;
-        let mut connector_tls_clients = HashMap::new();
+        let mut connector_build_cache = ConnectorBuildCache::default();
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
             if let Some(ConnectorBuildContext {
                 definitions,
@@ -354,7 +354,7 @@ impl SubgraphExecutorMap {
                         subgraph_executor_map
                             .build_circuit_breaker(&synthetic.origin_name, false)?,
                         options,
-                        &mut connector_tls_clients,
+                        &mut connector_build_cache,
                     )?;
                     subgraph_executor_map
                         .connectors
