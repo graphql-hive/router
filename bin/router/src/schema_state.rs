@@ -25,7 +25,7 @@ use crate::executor::{
 use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::pipeline::query_plan::PlannedQuery;
-use crate::query_planner::utils::parsing::safe_parse_schema;
+use crate::query_planner::{connectors::ConnectorDefinitions, utils::parsing::safe_parse_schema};
 use crate::storage::StorageManager;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::utils::resolve_value_or_expression;
@@ -207,6 +207,32 @@ fn reject_websocket_execution(
     ))
 }
 
+fn warn_subgraph_transport<'a>(
+    setting: &str,
+    connector_setting: Option<&str>,
+    known: &HashSet<&str>,
+    connectors: Option<&ConnectorDefinitions>,
+    names: impl IntoIterator<Item = &'a String>,
+) {
+    for name in names {
+        let synthetic = connectors.is_some_and(|defs| defs.synthetic.contains_key(name));
+        let original = connectors
+            .is_some_and(|defs| defs.graphs.values().any(|graph| graph.subgraph == *name));
+        if original || synthetic {
+            warn!(
+                target: targets::SUPERGRAPH,
+                setting,
+                subgraph = name,
+                connector_setting,
+                graphql_transport_applies = !synthetic && known.contains(name.as_str()),
+                "GraphQL transport configuration does not apply to connectors"
+            );
+        } else {
+            warn_unknown_subgraphs(setting, known, [name]);
+        }
+    }
+}
+
 impl RouterSupergraphRuntime {
     pub async fn build(
         snapshot: &SupergraphSnapshot,
@@ -217,26 +243,113 @@ impl RouterSupergraphRuntime {
             reject_websocket_execution(snapshot)?;
         }
 
-        let known_subgraphs: HashSet<_> = snapshot
+        let connectors = snapshot.planner.connectors.as_deref();
+        let mut known_subgraphs: HashSet<_> = snapshot
             .planner
             .supergraph()
             .subgraph_endpoint_map
             .keys()
             .map(String::as_str)
             .collect();
-        warn_unknown_subgraphs(
+        warn_subgraph_transport(
             "traffic_shaping.subgraphs",
+            Some("traffic_shaping.connector.sources"),
             &known_subgraphs,
+            connectors,
             snapshot.options.traffic_shaping.subgraphs.keys(),
         );
-        warn_unknown_subgraphs(
+        warn_subgraph_transport(
             "override_subgraph_urls.subgraphs",
+            Some("connectors.sources"),
             &known_subgraphs,
+            connectors,
             snapshot.options.override_subgraph_urls.subgraphs.keys(),
         );
         if let Some(headers) = snapshot.options.headers.subgraphs.as_ref() {
-            warn_unknown_subgraphs("headers.subgraphs", &known_subgraphs, headers.keys());
+            warn_subgraph_transport(
+                "headers.subgraphs",
+                Some("headers.connector"),
+                &known_subgraphs,
+                connectors,
+                headers.keys(),
+            );
         }
+        warn_subgraph_transport(
+            "subscriptions.callback.subgraphs",
+            None,
+            &known_subgraphs,
+            connectors,
+            snapshot.options.subscriptions.callback_subgraphs.iter(),
+        );
+        if let Some(websocket) = snapshot.options.subscriptions.websocket.as_ref() {
+            warn_subgraph_transport(
+                "subscriptions.websocket.subgraphs",
+                None,
+                &known_subgraphs,
+                connectors,
+                websocket.subgraphs.keys(),
+            );
+        }
+        let declared_sources: HashSet<_> = connectors
+            .into_iter()
+            .flat_map(|defs| defs.graphs.values())
+            .flat_map(|graph| {
+                graph
+                    .sources
+                    .keys()
+                    .map(|name| format!("{}.{name}", graph.subgraph))
+            })
+            .collect();
+        for (setting, keys) in [
+            (
+                "connectors.sources",
+                snapshot
+                    .options
+                    .connectors
+                    .sources
+                    .0
+                    .keys()
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "headers.connector.sources",
+                snapshot
+                    .options
+                    .headers
+                    .connector
+                    .sources
+                    .0
+                    .keys()
+                    .collect(),
+            ),
+            (
+                "limits.connector.sources",
+                snapshot.options.connector_limits.sources.0.keys().collect(),
+            ),
+            (
+                "traffic_shaping.connector.sources",
+                snapshot
+                    .options
+                    .traffic_shaping
+                    .connector
+                    .sources
+                    .0
+                    .keys()
+                    .collect(),
+            ),
+        ] {
+            for key in keys {
+                if !declared_sources.contains(key) {
+                    warn!(target: targets::SUPERGRAPH, setting, source = key, "configuration refers to a connector source absent from the selected supergraph");
+                }
+            }
+        }
+        known_subgraphs.extend(
+            connectors
+                .into_iter()
+                .flat_map(|defs| defs.graphs.values())
+                .map(|graph| graph.subgraph.as_str()),
+        );
         if let Some(demand_control) = snapshot.options.demand_control.as_ref() {
             if let Some(subgraphs) = demand_control.default_list_size.subgraphs.as_ref() {
                 warn_unknown_subgraphs(
@@ -252,18 +365,6 @@ impl RouterSupergraphRuntime {
                     subgraphs.keys(),
                 );
             }
-        }
-        warn_unknown_subgraphs(
-            "subscriptions.callback.subgraphs",
-            &known_subgraphs,
-            snapshot.options.subscriptions.callback_subgraphs.iter(),
-        );
-        if let Some(websocket) = snapshot.options.subscriptions.websocket.as_ref() {
-            warn_unknown_subgraphs(
-                "subscriptions.websocket.subgraphs",
-                &known_subgraphs,
-                websocket.subgraphs.keys(),
-            );
         }
         if let Some(error_masking) = snapshot.options.error_masking.subgraphs.as_ref() {
             warn_unknown_subgraphs(

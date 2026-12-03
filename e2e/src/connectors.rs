@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 mod context;
 mod headers;
+mod reload;
 mod transport;
 
 const RUNTIME_FIXTURE: &str = concat!(
