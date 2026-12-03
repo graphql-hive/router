@@ -729,7 +729,9 @@ fn resolve_search<'exec>(
         .search(query, start.saturating_add(first))
         .into_iter()
         .enumerate()
-        .filter(|(_, hit)| min_score.is_none_or(|min| hit.score >= min))
+        // hits come best first, so the first one under minScore ends the list,
+        // nothing further down can make it back into a page
+        .take_while(|(_, hit)| min_score.is_none_or(|min| hit.score >= min))
         .skip_while(|(position, _)| *position < start)
         .take(first)
         .filter_map(|(position, hit)| {
