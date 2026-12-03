@@ -216,10 +216,10 @@ fn compile_response_header_rules(
     Ok(response_actions)
 }
 
-struct HeaderMatchSpecResult {
-    header_names: Vec<HeaderName>,
-    include_regex: Option<meta::Regex>,
-    exclude_regex: Option<meta::Regex>,
+pub(crate) struct HeaderMatchSpecResult {
+    pub(super) header_names: Vec<HeaderName>,
+    pub(super) include_regex: Option<meta::Regex>,
+    pub(super) exclude_regex: Option<meta::Regex>,
     rename_header: Option<HeaderName>,
     default_header_value: Option<http::HeaderValue>,
 }
@@ -249,7 +249,7 @@ fn validate_cache_control(
     Ok(())
 }
 
-fn materialize_match_spec(
+pub(super) fn materialize_match_spec(
     match_spec: &config::MatchSpec,
     rename_to: Option<&String>,
     default_value: Option<&String>,
@@ -297,12 +297,14 @@ fn materialize_match_spec(
     })
 }
 
-fn build_header_name(header_name_str: &str) -> Result<http::HeaderName, HeaderRuleCompileError> {
+pub(super) fn build_header_name(
+    header_name_str: &str,
+) -> Result<http::HeaderName, HeaderRuleCompileError> {
     http::HeaderName::from_bytes(header_name_str.as_bytes())
         .map_err(|err| HeaderRuleCompileError::BadHeaderName(header_name_str.into(), err))
 }
 
-fn build_header_value(
+pub(super) fn build_header_value(
     header_name_str: &str,
     header_value_str: &str,
 ) -> Result<http::HeaderValue, HeaderRuleCompileError> {
