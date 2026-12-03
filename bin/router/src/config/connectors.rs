@@ -145,20 +145,23 @@ fn deserialize_override_url<'de, D: Deserializer<'de>>(
 ) -> Result<Option<String>, D::Error> {
     let value = Option::<String>::deserialize(deserializer)?;
     if let Some(value) = &value {
-        let valid = !value.contains(['#', '{', '}', '\\'])
-            && value.parse::<Uri>().is_ok_and(|uri| {
-                validate_http_origin(&uri).is_ok()
-                    && uri
-                        .authority()
-                        .is_some_and(|authority| !authority.as_str().contains('@'))
-                    && !has_dot_segments(uri.path())
-                    && url::Url::parse(value).is_ok()
-            });
-        if !valid {
+        if parse_override_url(value).is_none() {
             return Err(de::Error::custom("expected a literal absolute HTTP(S) connector URL without userinfo, fragment, or dot segments"));
         }
     }
     Ok(value)
+}
+
+pub(crate) fn parse_override_url(value: &str) -> Option<Uri> {
+    let uri = value.parse::<Uri>().ok()?;
+    (!value.contains(['#', '{', '}', '\\'])
+        && validate_http_origin(&uri).is_ok()
+        && uri
+            .authority()
+            .is_some_and(|authority| !authority.as_str().contains('@'))
+        && !has_dot_segments(uri.path())
+        && url::Url::parse(value).is_ok())
+    .then_some(uri)
 }
 
 fn deserialize_mapping_config<'de, D: Deserializer<'de>>(
