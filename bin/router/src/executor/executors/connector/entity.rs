@@ -1,14 +1,13 @@
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use futures::future::join_all;
 use graphql_tools::static_graphql::query as gql;
-use http::HeaderMap;
 use indexmap::IndexSet;
 use serde_json::{Map, Value};
 
 use super::{
     connector_error, operation::Operation, response, ConnectorExecutor, ConnectorFailure,
-    GraphQLErrorPath,
+    GraphQLErrorPath, Invocation,
 };
 use crate::{
     executor::{executors::error::SubgraphExecutorError, response::graphql_error::GraphQLError},
@@ -32,9 +31,8 @@ impl ConnectorExecutor {
         &self,
         operation: &'a Operation,
         groups: Vec<(&'a str, Vec<&'a gql::Field>)>,
-        incoming: &HeaderMap,
         base_vars: &Variables,
-        timeout: Option<Duration>,
+        invocation: &Invocation<'_>,
     ) -> Result<(Map<String, Value>, Vec<GraphQLError>), SubgraphExecutorError> {
         let connector = &self.connector;
         let parent = &connector.position.type_name;
@@ -128,7 +126,7 @@ impl ConnectorExecutor {
                         args.map_or(Value::Null, |args| field_args[args].1.clone()),
                     );
                 }
-                self.invoke(incoming, vars, timeout)
+                self.invoke(invocation, vars)
             }))
             .await;
             entity_responses
@@ -152,7 +150,7 @@ impl ConnectorExecutor {
                     "batch".into(),
                     Value::Array(chunk.iter().copied().cloned().collect()),
                 );
-                match self.invoke(incoming, vars, timeout).await? {
+                match self.invoke(invocation, vars).await? {
                     Value::Array(items) => Ok(items),
                     _ => {
                         self.log_failure(

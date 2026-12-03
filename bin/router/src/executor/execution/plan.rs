@@ -50,7 +50,6 @@ use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::entity_reuse::{self, Copies};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::operation_name::OperationNameFactory;
-use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::executors::graphql_transport_ws::RetryableClose;
 use crate::executor::headers::cache_control;
 use crate::executor::{
@@ -67,7 +66,7 @@ use crate::executor::{
         common::SubgraphExecutionRequest,
         error::SubgraphExecutorError,
         http_callback::CallbackFailure,
-        map::{SubgraphExecutorMap, SubgraphSubscription},
+        map::{ConnectorOperationState, SubgraphExecutorMap, SubgraphSubscription},
         websocket_client::WsClientError,
     },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
@@ -103,6 +102,9 @@ use crate::executor::{
         value::Value,
     },
     utils::traverse::traverse_and_callback_mut,
+};
+use crate::executor::{
+    executors::common::ConnectionFingerprint, request_context::SharedRequestContext,
 };
 use crate::query_planner::state::entity_keys::KeysByType;
 
@@ -166,6 +168,7 @@ pub struct QueryPlanExecutionOpts<'exec> {
     pub initial_errors: Vec<GraphQLError>,
     pub span: GraphQLOperationSpan,
     pub plugin_req_state: Option<PluginRequestState<'exec>>,
+    pub request_context: SharedRequestContext,
     pub operation_name_factory: OperationNameFactory,
     pub response_header_sink: ResponseHeaderSink,
     pub error_masking_runtime: Arc<Option<ErrorMaskingRuntime>>,
@@ -596,6 +599,7 @@ pub async fn execute_query_plan<'exec>(
                     span: GraphQLOperationSpan { span: opts.span.clone() },
                     // TODO: support per-event execution hooks
                     plugin_req_state: None,
+                    request_context: opts.request_context.clone(),
                     graphql_error_recorder: None,
                     operation_name_factory: operation_name_factory.clone(),
                     demand_control_context: opts.demand_control_context.clone(),
@@ -856,6 +860,7 @@ fn execute_deferred(
         initial_errors,
         span,
         plugin_req_state,
+        request_context,
         operation_name_factory,
         response_header_sink,
         error_masking_runtime,
@@ -914,6 +919,7 @@ fn execute_deferred(
             dedupe_subgraph_requests: operation_kind.is_query(),
             demand_control_context: demand_control_context.clone(),
             plugin_req_state: plugin_state.as_ref(),
+            connector_state: executors.connector_operation_state(request_context),
             operation_name_factory: &operation_name_factory,
             connection_fingerprint,
             aliased_requests: &aliased_requests,
@@ -1328,6 +1334,9 @@ async fn execute_query_plan_with_data<'exec>(
         dedupe_subgraph_requests,
         demand_control_context: opts.demand_control_context.clone(),
         plugin_req_state: opts.plugin_req_state.as_ref(),
+        connector_state: opts
+            .executors
+            .connector_operation_state(opts.request_context),
         operation_name_factory: &opts.operation_name_factory,
         connection_fingerprint: opts.connection_fingerprint,
         aliased_requests: &aliased_requests,
@@ -1487,6 +1496,7 @@ pub struct Executor<'exec> {
     pub dedupe_subgraph_requests: bool,
     pub demand_control_context: Option<Arc<DemandControlExecutionContext>>,
     pub plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
+    connector_state: Option<ConnectorOperationState>,
     pub operation_name_factory: &'exec OperationNameFactory,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
     pub aliased_requests: &'exec AliasedRequests,
@@ -2924,6 +2934,7 @@ impl<'exec> Executor<'exec> {
                     self.client_request,
                     self.plugin_req_state,
                     self.demand_control_context.as_deref(),
+                    self.connector_state.as_ref(),
                 )
                 .await
                 .with_plan_context(LazyPlanContext {
@@ -3212,6 +3223,7 @@ mod tests {
             dedupe_subgraph_requests: false,
             demand_control_context: None,
             plugin_req_state: None,
+            connector_state: None,
             operation_name_factory: &OperationNameFactory::default(),
             connection_fingerprint: None,
         };
@@ -3407,6 +3419,7 @@ mod tests {
             dedupe_subgraph_requests: false,
             demand_control_context: None,
             plugin_req_state: None,
+            connector_state: None,
             operation_name_factory: &OperationNameFactory::default(),
             connection_fingerprint: None,
         };

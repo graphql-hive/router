@@ -4,6 +4,8 @@ use crate::testkit::{
 };
 use serde_json::{json, Value};
 
+mod context;
+
 const RUNTIME_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql"
@@ -151,6 +153,75 @@ connectors:
         json!({"enabled":true,"items":[1,null,{"flag":false}],"region":std::env::var("HOME").unwrap(),"request":["one","two"]})
     );
     request.assert_async().await;
+}
+
+#[ntex::test]
+async fn connectors_share_source_budget_across_fetches_but_not_operations() {
+    let mut server = mockito::Server::new_async().await;
+    let router = runtime(
+        &server.url(),
+        r#"
+connectors:
+  max_requests_per_operation_per_source: 0
+  sources:
+    warehouse.warehouse:
+      max_requests_per_operation: 1
+traffic_shaping:
+  router:
+    dedupe: { enabled: false }
+"#,
+    )
+    .await;
+    let admitted = server
+        .mock(
+            "POST",
+            mockito::Matcher::Regex("^/v1/catalog/(update|submit)".into()),
+        )
+        .with_body(r#""stored""#)
+        .expect(2)
+        .create_async()
+        .await;
+    let denied = server
+        .mock("GET", "/plain/denied")
+        .expect(0)
+        .create_async()
+        .await;
+    for _ in 0..2 {
+        let response = router.send_graphql_request(
+            r#"mutation { a: update(id: "first") b: update(id: "second") c: submit(id: "third") }"#,
+            None, None,
+        ).await.json_body().await;
+        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        let errors = response["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 2, "{response}");
+        assert!(
+            errors
+                .iter()
+                .all(|error| error["extensions"]["code"] == "REQUEST_LIMIT_EXCEEDED"),
+            "{response}"
+        );
+        assert_eq!(
+            response["data"],
+            json!({"a": "stored", "b": null, "c": null})
+        );
+    }
+    let response = router
+        .send_graphql_request(
+            r#"{ plain(id: "denied") local(value: "virtual") }"#,
+            None,
+            None,
+        )
+        .await
+        .json_body()
+        .await;
+    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(response["data"], json!({"plain": null, "local": "virtual"}));
+    assert_eq!(
+        response["errors"][0]["extensions"]["code"],
+        "REQUEST_LIMIT_EXCEEDED"
+    );
+    admitted.assert_async().await;
+    denied.assert_async().await;
 }
 
 #[ntex::test]

@@ -10,10 +10,9 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures::{future::join_all, stream::BoxStream};
+use futures::future::join_all;
 use graphql_tools::static_graphql::schema;
 use http::{
     header, response::Parts, HeaderMap, HeaderName, HeaderValue as HttpHeaderValue, Request, Uri,
@@ -29,7 +28,6 @@ use crate::{
     },
     executor::{
         introspection::schema::SchemaMetadata,
-        plugin_context::PluginRequestState,
         response::{
             graphql_error::{GraphQLError, GraphQLErrorPath},
             subgraph_response::SubgraphResponse,
@@ -44,13 +42,13 @@ use crate::{
 };
 
 use super::{
-    common::{SubgraphExecutionRequest, SubgraphExecutor},
+    common::SubgraphExecutionRequest,
     error::SubgraphExecutorError,
     http::{
         accept_encoding_header, acquire_slot, decode_content_encoding, endpoint_host_port,
         read_body, until, HttpClientProvider,
     },
-    map::{http_origin, SubgraphCircuitBreaker},
+    map::{http_origin, ConnectorOperationState, SubgraphCircuitBreaker},
 };
 
 pub(super) struct ConnectorExecutor {
@@ -73,7 +71,7 @@ pub(super) struct ConnectorExecutor {
     slots: Arc<DashMap<String, Arc<Semaphore>>>,
     telemetry: Arc<TelemetryContext>,
     circuit_breaker: Option<SubgraphCircuitBreaker>,
-    endpoint: Uri,
+    budget: Option<(BudgetKey, usize)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +81,7 @@ enum ConnectorFailure {
     Transport,
     Timeout,
     CircuitOpen,
+    RequestLimit,
     Status,
 }
 
@@ -108,21 +107,24 @@ fn connector_error(message: &str) -> SubgraphExecutorError {
     SubgraphExecutorError::ConnectorExecutionError(message.to_owned())
 }
 
-#[async_trait]
-impl SubgraphExecutor for ConnectorExecutor {
-    fn executor_name(&self) -> &str {
-        "connector"
-    }
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(super) enum BudgetKey {
+    Source(Arc<str>),
+    Application(Arc<str>),
+}
 
-    fn endpoint(&self) -> &Uri {
-        &self.endpoint
-    }
+struct Invocation<'a> {
+    incoming: &'a HeaderMap,
+    timeout: Option<Duration>,
+    operation: &'a ConnectorOperationState,
+}
 
-    async fn execute<'a>(
+impl ConnectorExecutor {
+    pub(super) async fn execute(
         &self,
-        request: SubgraphExecutionRequest<'a>,
+        request: SubgraphExecutionRequest<'_>,
         timeout: Option<Duration>,
-        _plugin_req_state: Option<&'a PluginRequestState<'a>>,
+        state: &ConnectorOperationState,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
         let operation = operation::Operation::parse(&request)
             .map_err(|_| connector_error("Invalid connector operation"))?;
@@ -137,6 +139,22 @@ impl SubgraphExecutor for ConnectorExecutor {
         .as_deref()
         .ok_or_else(|| connector_error("Missing connector root type"))?;
         let fields = operation.fields([selections], &self.schema, root_type);
+        let context = if self.header_variables.context.is_empty() {
+            Map::new()
+        } else {
+            let context = state
+                .request_context
+                .read_lock()
+                .map_err(|_| connector_error("Connector request context is unavailable"))?;
+            self.header_variables
+                .context
+                .iter()
+                .filter_map(|key| {
+                    let value = sonic_rs::from_value(context.custom.get(key)?).ok()?;
+                    Some((key.clone(), value))
+                })
+                .collect()
+        };
         let vars = Variables::from([
             (
                 "request".into(),
@@ -144,24 +162,29 @@ impl SubgraphExecutor for ConnectorExecutor {
             ),
             // apollo treats these namespaces as empty when no values are supplied.
             ("config".into(), self.mapping_config.clone()),
-            ("context".into(), json!({})),
+            ("context".into(), Value::Object(context)),
             ("env".into(), self.env.clone()),
             ("args".into(), json!({})),
             ("this".into(), json!({})),
             ("batch".into(), json!([])),
         ]);
+        let invocation = Invocation {
+            incoming: &request.headers,
+            timeout,
+            operation: state,
+        };
         let (entities, fields): (Vec<_>, Vec<_>) = fields
             .into_iter()
             .partition(|(_, group)| group[0].name == "_entities");
         let (mut data, mut errors) = if entities.is_empty() {
             (Map::new(), Vec::new())
         } else {
-            self.entities(&operation, entities, &request.headers, &vars, timeout)
+            self.entities(&operation, entities, &vars, &invocation)
                 .await?
         };
         let mut calls = fields.into_iter().map(|(key, group)| {
             let operation = &operation;
-            let incoming = &request.headers;
+            let invocation = &invocation;
             let mut vars = vars.clone();
             async move {
                 let field = group[0];
@@ -172,7 +195,7 @@ impl SubgraphExecutor for ConnectorExecutor {
                     "args".into(),
                     operation.arguments(field, &self.arguments, &self.input_objects),
                 );
-                let result = self.invoke(incoming, vars, timeout).await;
+                let result = self.invoke(invocation, vars).await;
                 let result = result.map(|mapped| {
                     let ty = self
                         .schema
@@ -213,19 +236,6 @@ impl SubgraphExecutor for ConnectorExecutor {
         Ok(result)
     }
 
-    async fn subscribe<'a>(
-        &self,
-        _request: SubgraphExecutionRequest<'a>,
-        _timeout: Option<Duration>,
-    ) -> Result<
-        BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
-        SubgraphExecutorError,
-    > {
-        Err(connector_error("Connector subscriptions are not supported"))
-    }
-}
-
-impl ConnectorExecutor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         name: String,
@@ -271,12 +281,22 @@ impl ConnectorExecutor {
             .effective_headers(source.as_deref().map(|source| &source.http))
             .cloned()
             .collect();
-        let source_config = source.as_ref().and_then(|source| {
-            config
-                .sources
-                .0
-                .get(&format!("{}.{}", synthetic.origin_name, source.name))
-        });
+        let source_key = source
+            .as_ref()
+            .map(|source| format!("{}.{}", synthetic.origin_name, source.name));
+        let source_config = source_key
+            .as_ref()
+            .and_then(|key| config.sources.0.get(key));
+        let budget = source_config
+            .and_then(|config| config.max_requests_per_operation)
+            .or(config.max_requests_per_operation_per_source)
+            .map(|limit| {
+                let key = source_key.map_or_else(
+                    || BudgetKey::Application(Arc::from(name.as_str())),
+                    |key| BudgetKey::Source(Arc::from(key)),
+                );
+                (key, limit)
+            });
         let override_url = source_config
             .and_then(|config| config.override_url.as_deref())
             .map(|url| {
@@ -324,7 +344,7 @@ impl ConnectorExecutor {
             slots,
             telemetry,
             circuit_breaker,
-            endpoint: Uri::default(),
+            budget,
         })
     }
 
@@ -341,9 +361,8 @@ impl ConnectorExecutor {
 
     async fn invoke(
         &self,
-        incoming: &HeaderMap,
+        invocation: &Invocation<'_>,
         mut vars: Variables,
-        timeout: Option<Duration>,
     ) -> Result<Value, Box<GraphQLError>> {
         let connector = &self.connector;
         let source = self.source.as_deref();
@@ -358,16 +377,41 @@ impl ConnectorExecutor {
             self.override_url.as_ref(),
             http,
             &self.headers,
-            incoming,
+            invocation.incoming,
             &vars,
         )
         .map_err(|err| {
             self.log_failure(ConnectorFailure::Request, &err);
             failure(ConnectorFailure::Request, None)
         })?;
-        let (parts, body) = self.send(request, timeout).await.map_err(|(err, status)| {
-            failure(err, status.map(|status| (status, &Value::Null, &vars)))
-        })?;
+        if let Some((key, limit)) = &self.budget {
+            let (rejected, first) = {
+                let mut admitted = invocation
+                    .operation
+                    .admitted
+                    .lock()
+                    .expect("connector budget lock");
+                let (count, logged) = admitted.entry(key.clone()).or_default();
+                if *count < *limit {
+                    *count += 1;
+                    (false, false)
+                } else {
+                    (true, !std::mem::replace(logged, true))
+                }
+            };
+            if rejected {
+                if first {
+                    tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, source = self.source.as_ref().map(|source| source.name.as_str()), "connector request budget exhausted");
+                }
+                return Err(failure(ConnectorFailure::RequestLimit, None));
+            }
+        }
+        let (parts, body) =
+            self.send(request, invocation.timeout)
+                .await
+                .map_err(|(err, status)| {
+                    failure(err, status.map(|status| (status, &Value::Null, &vars)))
+                })?;
         let status = parts.status.as_u16();
         vars.insert("status".into(), Value::from(status));
         vars.insert(
@@ -506,6 +550,7 @@ struct HeaderVariables {
     response: HashSet<String>,
     incoming: HashSet<HeaderName>,
     env: HashSet<String>,
+    context: HashSet<String>,
 }
 
 impl HeaderVariables {
@@ -518,9 +563,15 @@ impl HeaderVariables {
         let mut variables = Self::default();
         let mut record = |selection: &Selection| {
             for reference in selection.variable_paths() {
-                if reference.variable == "env" {
-                    if let Some(name) = reference.path.first() {
-                        variables.env.insert(name.clone());
+                if let Some(name) = reference.path.first() {
+                    match reference.variable.as_str() {
+                        "env" => {
+                            variables.env.insert(name.clone());
+                        }
+                        "context" => {
+                            variables.context.insert(name.clone());
+                        }
+                        _ => {}
                     }
                 }
                 if let [headers, name, ..] = reference.path.as_slice() {
