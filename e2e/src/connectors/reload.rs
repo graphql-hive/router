@@ -7,23 +7,40 @@ use std::{
 
 #[ntex::test]
 async fn connectors_warn_only_once_per_ignored_setting_and_name() {
+    let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, "http://127.0.0.1:1");
     let (logs, _router) = async {
-        runtime(
-            "http://127.0.0.1:1",
-            r#"
-log: { format: json }
+        TestRouter::builder()
+            .inline_config(format!(
+                r#"
+supergraph:
+  source: file
+  path: {}
+log: {{ format: json }}
 connectors:
   sources:
-    warehouse.dormant: {}
+    warehouse.dormant: {{}}
 headers:
   subgraphs:
-    warehouse: {}
+    warehouse: {{}}
 traffic_shaping:
   subgraphs:
-    warehouse_Query_plain_0: {}
+    warehouse_Query_plain_0: {{}}
+demand_control:
+  enabled: true
+  operation_cost: {{ max: 1000, mode: enforce }}
+  default_list_size:
+    subgraphs: {{ warehouse: 2 }}
+  subgraphs_budget:
+    mode: enforce
+    subgraphs: {{ warehouse: 1 }}
+error_masking:
+  subgraphs: {{ warehouse: {{ enabled: false }} }}
 "#,
-        )
-        .await
+                file.display()
+            ))
+            .build()
+            .start()
+            .await
     }
     .capture_stdout_json_and_result()
     .await;
@@ -32,6 +49,8 @@ traffic_shaping:
         ("connectors.sources", "warehouse.dormant"),
         ("headers.subgraphs", "warehouse"),
         ("traffic_shaping.subgraphs", "warehouse_Query_plain_0"),
+        ("demand_control.default_list_size.subgraphs", "warehouse"),
+        ("demand_control.subgraphs_budget.subgraphs", "warehouse"),
     ] {
         let matching = logs
             .iter()
@@ -47,7 +66,143 @@ traffic_shaping:
             .as_str()
             .unwrap()
             .contains("refers to a subgraph absent"));
+        if section.starts_with("demand_control.") {
+            assert_eq!(
+                matching[0]["message"],
+                "demand control configuration does not apply to connector fetches"
+            );
+        }
     }
+    assert!(!logs.iter().any(|log| log
+        .get("setting")
+        .is_some_and(|setting| setting == "error_masking.subgraphs")));
+}
+
+#[ntex::test]
+async fn connectors_reject_invalid_source_settings_on_reload_and_keep_serving() {
+    let mut upstream = mockito::Server::new_async().await;
+    let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, &upstream.url());
+    let original = fs::read_to_string(&file).unwrap();
+    let invalid_pem = tempfile::NamedTempFile::new().unwrap();
+    let old_request = upstream
+        .mock("GET", "/v1/catalog/inputs/old?scope=base&scope=source")
+        .with_body("{}")
+        .expect(3)
+        .create_async()
+        .await;
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+supergraph:
+  source: file
+  path: {}
+  poll_interval: 100ms
+log: {{ format: json }}
+telemetry:
+  metrics:
+    exporters: [{{ kind: prometheus, path: /metrics }}]
+connectors:
+  sources:
+    warehouse.warehouse:
+      "$config": {{ version: old, enabled: true }}
+traffic_shaping:
+  connector:
+    sources:
+      warehouse.bad_tls:
+        tls: {{ cert_file: '{}' }}
+      warehouse.bad_timeout:
+        request_timeout: {{ expression: 'if {{' }}
+headers:
+  connector:
+    sources:
+      warehouse.bad_header:
+        request:
+          - insert: {{ name: accept-encoding, value: private-marker }}
+"#,
+            file.display(),
+            invalid_pem.path().display(),
+        ))
+        .build()
+        .start()
+        .await;
+    let (logs, result) = async {
+        for (index, source) in ["bad_tls", "bad_timeout", "bad_header"]
+            .into_iter()
+            .enumerate()
+        {
+            let updated = original
+                .replace(
+                    "args: {name: \"warehouse\", http:",
+                    &format!("args: {{name: \"{source}\", http:"),
+                )
+                .replace("source: \"warehouse\",", &format!("source: \"{source}\","));
+            assert_ne!(updated, original);
+            let replacement = tempfile::NamedTempFile::new_in(file.parent().unwrap()).unwrap();
+            fs::write(replacement.path(), updated).unwrap();
+            replacement.persist(&file).unwrap();
+            let count = format!(" {}", index + 1);
+            let mut process_metrics = Vec::new();
+            if tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let scrape = router
+                        .serv()
+                        .get("/metrics")
+                        .send()
+                        .await
+                        .unwrap()
+                        .string_body()
+                        .await;
+                    process_metrics = scrape
+                        .lines()
+                        .filter(|line| line.starts_with("hive_router_supergraph_process_duration"))
+                        .map(str::to_owned)
+                        .collect();
+                    if process_metrics.iter().any(|line| {
+                        line.starts_with("hive_router_supergraph_process_duration_seconds_count{")
+                            && line.contains("status=\"error\"")
+                            && line.ends_with(&count)
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .is_err()
+            {
+                return Err(format!(
+                    "reload for {source} did not fail: {process_metrics:?}"
+                ));
+            }
+            let response = router
+                .send_graphql_request("{ sourceInputs }", None, None)
+                .await
+                .json_body()
+                .await;
+            let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+            let value: Value =
+                serde_json::from_str(response["data"]["sourceInputs"].as_str().unwrap()).unwrap();
+            assert_eq!(value["enabled"], true, "{response}");
+        }
+        Ok(())
+    }
+    .capture_stdout_json_and_result()
+    .await;
+    assert!(
+        result.is_ok(),
+        "{result:?}: {:?}",
+        logs.by_message("Supergraph updated successfully")
+    );
+    let logs = logs.lines.join("\n");
+    for expected in [
+        "Could not build TLS client for connector source warehouse.bad_tls",
+        "Invalid request timeout for connector source warehouse.bad_timeout",
+        "connector insertion destination is reserved",
+    ] {
+        assert!(logs.contains(expected), "missing {expected}: {logs}");
+    }
+    assert!(!logs.contains("private-marker"));
+    old_request.assert_async().await;
 }
 
 #[ntex::test]

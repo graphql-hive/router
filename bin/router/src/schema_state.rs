@@ -190,6 +190,29 @@ fn warn_subgraph_transport<'a>(
     }
 }
 
+fn warn_demand_control_subgraphs<'a>(
+    setting: &str,
+    known: &HashSet<&str>,
+    connector_subgraphs: &HashSet<&str>,
+    names: impl IntoIterator<Item = &'a String>,
+) {
+    for name in names {
+        if known.contains(name.as_str()) {
+            continue;
+        }
+        if connector_subgraphs.contains(name.as_str()) {
+            warn!(
+                target: targets::SUPERGRAPH,
+                setting,
+                subgraph = name,
+                "demand control configuration does not apply to connector fetches"
+            );
+        } else {
+            warn_unknown_subgraphs(setting, known, [name]);
+        }
+    }
+}
+
 impl RouterSupergraphRuntime {
     pub async fn build(
         snapshot: &SupergraphSnapshot,
@@ -296,29 +319,31 @@ impl RouterSupergraphRuntime {
                 }
             }
         }
-        known_subgraphs.extend(
-            connectors
-                .into_iter()
-                .flat_map(|defs| defs.graphs.values())
-                .map(|graph| graph.subgraph.as_str()),
-        );
+        let connector_subgraphs = connectors
+            .into_iter()
+            .flat_map(|defs| defs.graphs.values())
+            .map(|graph| graph.subgraph.as_str())
+            .collect();
         if let Some(demand_control) = snapshot.options.demand_control.as_ref() {
             if let Some(subgraphs) = demand_control.default_list_size.subgraphs.as_ref() {
-                warn_unknown_subgraphs(
+                warn_demand_control_subgraphs(
                     "demand_control.default_list_size.subgraphs",
                     &known_subgraphs,
+                    &connector_subgraphs,
                     subgraphs.keys(),
                 );
             }
             if let Some(subgraphs) = demand_control.subgraphs_budget.subgraphs.as_ref() {
-                warn_unknown_subgraphs(
+                warn_demand_control_subgraphs(
                     "demand_control.subgraphs_budget.subgraphs",
                     &known_subgraphs,
+                    &connector_subgraphs,
                     subgraphs.keys(),
                 );
             }
         }
         if let Some(error_masking) = snapshot.options.error_masking.subgraphs.as_ref() {
+            known_subgraphs.extend(connector_subgraphs);
             warn_unknown_subgraphs(
                 "error_masking.subgraphs",
                 &known_subgraphs,
