@@ -14,10 +14,10 @@ use crate::query_planner::ast::normalization::pipeline::drop_skipped_fields;
 use crate::query_planner::ast::normalization::pipeline::drop_unused_operations;
 use crate::query_planner::ast::normalization::pipeline::inline_fragment_spreads;
 use crate::query_planner::ast::normalization::pipeline::normalize_fields;
-use crate::query_planner::ast::normalization::pipeline::normalize_selections;
 use crate::query_planner::ast::normalization::pipeline::{
     drop_duplicated_fields, drop_fragment_definitions,
 };
+use crate::query_planner::ast::normalization::pipeline::{normalize_selections, Kept};
 use crate::query_planner::state::supergraph_state::{OperationKind, SupergraphState};
 use error::NormalizationError;
 
@@ -30,6 +30,29 @@ pub fn normalize_operation_mut(
     root_types_overwrite: Option<RootTypes>,
     subgraph_name: Option<&str>,
 ) -> Result<(), NormalizationError> {
+    let kept = normalize_document(
+        supergraph,
+        query,
+        operation_name,
+        root_types_overwrite,
+        subgraph_name,
+    )?;
+    for definition in &mut query.definitions {
+        if let Definition::Operation(operation) = definition {
+            kept.expand_all(operation_selection_set(operation));
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes the operation, with fields that repeat pointing at what `Kept` holds.
+fn normalize_document(
+    supergraph: &SupergraphState,
+    query: &mut query_ast::Document<'static, String>,
+    operation_name: Option<&str>,
+    root_types_overwrite: Option<RootTypes>,
+    subgraph_name: Option<&str>,
+) -> Result<Kept, NormalizationError> {
     let mut ctx = NormalizationContext {
         supergraph,
         operation_name,
@@ -43,10 +66,21 @@ pub fn normalize_operation_mut(
     normalize_fields(&mut ctx)?;
     inline_fragment_spreads(&mut ctx)?;
     drop_fragment_definitions(&mut ctx)?;
-    normalize_selections(&mut ctx)?;
+    let kept = normalize_selections(&mut ctx)?;
     drop_duplicated_fields(&mut ctx)?;
 
-    Ok(())
+    Ok(kept)
+}
+
+fn operation_selection_set<'d>(
+    operation: &'d mut OperationDefinition<'static, String>,
+) -> &'d mut query_ast::SelectionSet<'static, String> {
+    match operation {
+        OperationDefinition::SelectionSet(selection_set) => selection_set,
+        OperationDefinition::Query(query) => &mut query.selection_set,
+        OperationDefinition::Mutation(mutation) => &mut mutation.selection_set,
+        OperationDefinition::Subscription(subscription) => &mut subscription.selection_set,
+    }
 }
 
 #[inline]
@@ -56,7 +90,7 @@ pub fn normalize_operation(
     operation_name: Option<&str>,
 ) -> Result<NormalizedDocument, NormalizationError> {
     let mut query_mut = query.clone();
-    normalize_operation_mut(supergraph, &mut query_mut, operation_name, None, None)?;
+    let kept = normalize_document(supergraph, &mut query_mut, operation_name, None, None)?;
     // taken out of the document, rather than copied, as it's the whole expanded operation
     let operation = query_mut.definitions.into_iter().find_map(|def| match def {
         Definition::Operation(op) => Some(op),
@@ -76,7 +110,7 @@ pub fn normalize_operation(
         })
         .map(|n| n.to_string());
 
-    create_normalized_document(supergraph, op_def, operation_name)
+    create_document(supergraph, op_def, operation_name, kept)
 }
 
 #[inline]
@@ -87,6 +121,28 @@ pub fn create_normalized_document<'a>(
 ) -> Result<NormalizedDocument, NormalizationError> {
     let mut operation: ast::operation::OperationDefinition = operation_ast.into();
     inject_skipped_typename_for_empty_composites(&mut operation, supergraph);
+    finish_document(supergraph, operation, operation_name)
+}
+
+/// `create_normalized_document` for an operation with fields pointing at what `kept` holds.
+fn create_document(
+    supergraph: &SupergraphState,
+    mut operation_ast: query_ast::OperationDefinition<'static, String>,
+    operation_name: Option<String>,
+    mut kept: Kept,
+) -> Result<NormalizedDocument, NormalizationError> {
+    let items = std::mem::take(&mut operation_selection_set(&mut operation_ast).items);
+    let mut operation: ast::operation::OperationDefinition = operation_ast.into();
+    let root_type_name = root_type_name(&operation, supergraph);
+    operation.selection_set = kept.convert(items, Some(root_type_name), supergraph);
+    finish_document(supergraph, operation, operation_name)
+}
+
+fn finish_document(
+    supergraph: &SupergraphState,
+    mut operation: ast::operation::OperationDefinition,
+    operation_name: Option<String>,
+) -> Result<NormalizedDocument, NormalizationError> {
     if matches!(
         operation.operation_kind,
         Some(crate::query_planner::state::supergraph_state::OperationKind::Mutation)
@@ -106,11 +162,11 @@ pub fn create_normalized_document<'a>(
     })
 }
 
-fn inject_skipped_typename_for_empty_composites(
-    operation: &mut ast::operation::OperationDefinition,
-    supergraph: &SupergraphState,
-) {
-    let root_type_name = match operation.operation_kind.as_ref() {
+fn root_type_name<'s>(
+    operation: &ast::operation::OperationDefinition,
+    supergraph: &'s SupergraphState,
+) -> &'s str {
+    match operation.operation_kind.as_ref() {
         Some(OperationKind::Query) | None => supergraph.query_type.as_str(),
         Some(OperationKind::Mutation) => supergraph
             .mutation_type
@@ -120,7 +176,14 @@ fn inject_skipped_typename_for_empty_composites(
             .subscription_type
             .as_deref()
             .expect("subscription root type should exist"),
-    };
+    }
+}
+
+fn inject_skipped_typename_for_empty_composites(
+    operation: &mut ast::operation::OperationDefinition,
+    supergraph: &SupergraphState,
+) {
+    let root_type_name = root_type_name(operation, supergraph);
     inject_skipped_typename_for_selection_set(
         &mut operation.selection_set,
         root_type_name,

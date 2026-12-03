@@ -5,6 +5,7 @@ use graphql_tools::parser::query::{
     SelectionSet, Subscription, TypeCondition,
 };
 
+use super::fused::{expand, Entry};
 use crate::query_planner::{
     ast::normalization::{context::NormalizationContext, error::NormalizationError},
     state::supergraph_state::{SupergraphDefinition, SupergraphObjectType, SupergraphState},
@@ -72,7 +73,7 @@ pub fn type_expand(ctx: &mut NormalizationContext) -> Result<(), NormalizationEr
             }
         })?;
 
-        handle_selection_set(supergraph, subgraph_name, root, selection_set, true)?;
+        handle_selection_set(supergraph, subgraph_name, root, selection_set, true, &[])?;
     }
 
     Ok(())
@@ -85,8 +86,9 @@ pub(super) fn handle_selection_set(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
     type_def: &SupergraphDefinition,
-    selection_set: &mut SelectionSet<String>,
+    selection_set: &mut SelectionSet<'static, String>,
     into_fields: bool,
+    entries: &[Entry],
 ) -> Result<(), NormalizationError> {
     let old_items = std::mem::take(&mut selection_set.items);
     let mut new_items = Vec::with_capacity(old_items.len());
@@ -150,6 +152,7 @@ pub(super) fn handle_selection_set(
                             possible_object_types,
                             field,
                             &mut new_items,
+                            entries,
                             match into_fields {
                                 true => None,
                                 false => Some(field_def.field_type.inner_type()),
@@ -173,6 +176,7 @@ pub(super) fn handle_selection_set(
                         inner_type_def,
                         &mut field.selection_set,
                         into_fields,
+                        entries,
                     )?;
                 }
                 new_items.push(Selection::Field(field));
@@ -187,6 +191,7 @@ pub(super) fn handle_selection_set(
                             type_def,
                             &mut frag.selection_set,
                             into_fields,
+                            entries,
                         )?;
                     }
                 } else {
@@ -196,6 +201,7 @@ pub(super) fn handle_selection_set(
                         type_def,
                         &mut frag.selection_set,
                         into_fields,
+                        entries,
                     )?;
                 }
                 new_items.push(Selection::InlineFragment(frag));
@@ -318,35 +324,39 @@ fn should_expand_to_objects(
 /// The field as one inline fragment per object type, its selections normalized for that type.
 /// `done_for` is the type its selections are done for already, when they are: then only an
 /// object that gives the field another type has its copy looked at, and only on its own level.
-fn expand_to_objects<'a>(
+fn expand_to_objects(
     state: &SupergraphState,
     subgraph_name: Option<&str>,
     possible_object_types: &[&SupergraphObjectType],
-    field: Field<'a, String>,
-    new_items: &mut Vec<Selection<'a, String>>,
+    field: Field<'static, String>,
+    new_items: &mut Vec<Selection<'static, String>>,
+    entries: &[Entry],
     done_for: Option<&str>,
 ) -> Result<(), NormalizationError> {
     // a copy for each type, the last one takes the field itself
     let copies = std::iter::repeat_n(field, possible_object_types.len());
     for (mut new_field, obj) in copies.zip(possible_object_types) {
         let directives = new_field.directives.clone();
-        if !new_field.selection_set.items.is_empty() {
-            if let Some(obj_field) = obj.fields.get(&new_field.name) {
-                let inner_type_name = obj_field.field_type.inner_type();
+        if let Some(obj_field) = obj.fields.get(&new_field.name) {
+            let inner_type_name = obj_field.field_type.inner_type();
+            // done for another type: the copy gets looked at again, so it has to be spelled out
+            if done_for != Some(inner_type_name) {
+                expand(&mut new_field.selection_set, entries);
+            }
+            if !new_field.selection_set.items.is_empty() && done_for != Some(inner_type_name) {
                 let inner_type_def = state.definitions.get(inner_type_name).ok_or_else(|| {
                     NormalizationError::SchemaTypeNotFound {
                         type_name: inner_type_name.to_string(),
                     }
                 })?;
-                if done_for != Some(inner_type_name) {
-                    handle_selection_set(
-                        state,
-                        subgraph_name,
-                        inner_type_def,
-                        &mut new_field.selection_set,
-                        done_for.is_none(),
-                    )?;
-                }
+                handle_selection_set(
+                    state,
+                    subgraph_name,
+                    inner_type_def,
+                    &mut new_field.selection_set,
+                    done_for.is_none(),
+                    entries,
+                )?;
             }
         }
         new_items.push(Selection::InlineFragment(InlineFragment {

@@ -6,6 +6,8 @@ use crate::query_planner::ast::normalization::context::NormalizationContext;
 use crate::query_planner::ast::normalization::error::NormalizationError;
 use crate::query_planner::utils::ast::equal_directives_arr;
 
+use super::fused::{expand, Entry};
+
 #[inline]
 pub fn merge_fields(ctx: &mut NormalizationContext) -> Result<(), NormalizationError> {
     for definition in &mut ctx.document.definitions {
@@ -58,10 +60,10 @@ fn fields_equal<'a>(a: &Field<'a, String>, b: &Field<'a, String>) -> bool {
 /// others merged into, the selections are merged already, except where the two met, so only
 /// that is looked at again, see `Done`.
 #[inline]
-fn handle_selection_set<'a>(
-    selection_set: &mut SelectionSet<'a, String>,
+fn handle_selection_set(
+    selection_set: &mut SelectionSet<'static, String>,
 ) -> Result<(), NormalizationError> {
-    merge(selection_set, Done::No)
+    merge(selection_set, Done::No, &[])
 }
 
 /// Whether the selections are merged already, everywhere below them.
@@ -75,31 +77,35 @@ pub(super) enum Done {
     BelowItems,
 }
 
-pub(super) fn merge<'a>(
-    selection_set: &mut SelectionSet<'a, String>,
+pub(super) fn merge(
+    selection_set: &mut SelectionSet<'static, String>,
     done: Done,
+    entries: &[Entry],
 ) -> Result<(), NormalizationError> {
     let old_items = std::mem::take(&mut selection_set.items);
-    let mut new_items: Vec<Selection<'a, String>> = Vec::with_capacity(old_items.len());
+    let mut new_items: Vec<Selection<'static, String>> = Vec::with_capacity(old_items.len());
 
     for selection in old_items {
         match selection {
             Selection::Field(mut current_field) => {
                 if done == Done::No {
-                    merge(&mut current_field.selection_set, Done::No)?;
+                    merge(&mut current_field.selection_set, Done::No, entries)?;
                 }
 
                 let mut merged_into_existing = false;
                 for new_item_selection in new_items.iter_mut() {
                     if let Selection::Field(ref mut existing_field) = new_item_selection {
                         if fields_equal(&current_field, existing_field) {
+                            // a field kept once for many places has to be spelled out to take more
+                            expand(&mut existing_field.selection_set, entries);
+                            expand(&mut current_field.selection_set, entries);
                             existing_field
                                 .selection_set
                                 .items
                                 .append(&mut current_field.selection_set.items);
 
                             // both halves are merged already, only where they meet isn't
-                            merge(&mut existing_field.selection_set, Done::BelowItems)?;
+                            merge(&mut existing_field.selection_set, Done::BelowItems, entries)?;
                             merged_into_existing = true;
                             break;
                         }
@@ -112,7 +118,7 @@ pub(super) fn merge<'a>(
             }
             Selection::InlineFragment(mut inline_fragment) => {
                 if done != Done::BelowItems {
-                    merge(&mut inline_fragment.selection_set, done)?;
+                    merge(&mut inline_fragment.selection_set, done, entries)?;
                 }
                 new_items.push(Selection::InlineFragment(inline_fragment));
             }

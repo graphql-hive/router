@@ -7,6 +7,8 @@ use crate::query_planner::ast::normalization::context::NormalizationContext;
 use crate::query_planner::ast::normalization::error::NormalizationError;
 use crate::query_planner::utils::ast::equal_directives_arr;
 
+use super::fused::is_kept;
+
 #[inline]
 pub fn drop_duplicated_fields(ctx: &mut NormalizationContext) -> Result<(), NormalizationError> {
     for def in &mut ctx.document.definitions {
@@ -52,7 +54,11 @@ fn are_fields_shallow_equal<'a>(a: &Field<'a, String>, b: &Field<'a, String>) ->
         return false;
     }
 
-    a.selection_set.items.is_empty() && b.selection_set.items.is_empty()
+    // a field kept once for many places has nothing in `items`, but isn't a leaf
+    a.selection_set.items.is_empty()
+        && b.selection_set.items.is_empty()
+        && !is_kept(&a.selection_set)
+        && !is_kept(&b.selection_set)
 }
 
 #[inline]
