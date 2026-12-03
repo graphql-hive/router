@@ -67,8 +67,9 @@ pub fn group_fragments(
         ))
         .ok()?;
     let mut grouped = Vec::new();
+    let items: Vec<&SelectionItem> = operation.selection_set.items.iter().collect();
     let selection_set = Splitter { graph, supergraph }.selection_set(
-        &operation.selection_set,
+        &items,
         root,
         &[],
         &mut Vec::new(),
@@ -113,43 +114,40 @@ struct Splitter<'a> {
     supergraph: &'a SupergraphState,
 }
 
-/// An item of a selection set being split: one of the operation's, or a fragment made for it.
+/// An item of a selection set being split: one of the operation's, or a fragment made for it
+/// out of some of the items of one of the operation's.
 enum Part<'s> {
     Kept(&'s SelectionItem),
-    Made(SelectionItem),
-}
-
-impl Part<'_> {
-    fn item(&self) -> &SelectionItem {
-        match self {
-            Part::Kept(item) => item,
-            Part::Made(item) => item,
-        }
-    }
+    Made {
+        fragment: &'s InlineFragmentSelection,
+        items: Vec<&'s SelectionItem>,
+    },
 }
 
 /// Fragments that go together: the first one's type, and the items all of them select.
 struct Cluster<'s> {
     members: Vec<usize>,
     shared: Vec<&'s SelectionItem>,
+    /// Where each shared item is in each member's selections, by member.
+    at: Vec<Vec<usize>>,
 }
 
 impl<'a> Splitter<'a> {
-    /// `selection_set` on `type_name`, with its fragments split, `None` when nothing in it is.
-    /// The objects come from `subgraphs`. `position` is where it is, by item indexes, and
-    /// `grouped` gets where each fragment planned for more types ends up.
-    fn selection_set(
+    /// `items` of a selection set on `type_name`, with its fragments split, `None` when nothing
+    /// in it is. The objects come from `subgraphs`. `position` is where it is, by item indexes,
+    /// and `grouped` gets where each fragment planned for more types ends up.
+    fn selection_set<'s>(
         &self,
-        selection_set: &SelectionSet,
+        items: &[&'s SelectionItem],
         type_name: &str,
         subgraphs: &[&str],
         position: &mut Vec<usize>,
         grouped: &mut Vec<(Vec<usize>, Rc<[String]>)>,
     ) -> Option<SelectionSet> {
-        let clusters = self.clusters(selection_set, subgraphs);
-        let mut parts = Vec::with_capacity(selection_set.items.len());
+        let clusters = self.clusters(items, subgraphs);
+        let mut parts = Vec::with_capacity(items.len());
         let mut new_groups = Vec::new();
-        for (index, item) in selection_set.items.iter().enumerate() {
+        for (index, &item) in items.iter().enumerate() {
             let cluster = clusters
                 .iter()
                 .find(|cluster| cluster.members.contains(&index));
@@ -159,7 +157,7 @@ impl<'a> Splitter<'a> {
                         let mut types: Vec<String> = cluster
                             .members
                             .iter()
-                            .filter_map(|&member| match &selection_set.items[member] {
+                            .filter_map(|&member| match items[member] {
                                 SelectionItem::InlineFragment(other) => {
                                     Some(other.type_condition.clone())
                                 }
@@ -169,39 +167,25 @@ impl<'a> Splitter<'a> {
                         types.sort();
                         types.dedup();
                         new_groups.push((parts.len(), Rc::<[String]>::from(types)));
-                        parts.push(Part::Made(SelectionItem::InlineFragment(
-                            InlineFragmentSelection {
-                                type_condition: fragment.type_condition.clone(),
-                                selections: SelectionSet {
-                                    items: cluster
-                                        .shared
-                                        .iter()
-                                        .map(|item| (*item).clone())
-                                        .collect(),
-                                },
-                                skip_if: fragment.skip_if.clone(),
-                                include_if: fragment.include_if.clone(),
-                                defer: fragment.defer.clone(),
-                            },
-                        )));
+                        parts.push(Part::Made {
+                            fragment,
+                            items: cluster.shared.clone(),
+                        });
                     }
-                    let rest: Vec<SelectionItem> = fragment
+                    let member = cluster.members.iter().position(|&m| m == index)?;
+                    let rest: Vec<&'s SelectionItem> = fragment
                         .selections
                         .items
                         .iter()
-                        .filter(|item| !cluster.shared.contains(item))
-                        .cloned()
+                        .enumerate()
+                        .filter(|(at, _)| !cluster.at[member].contains(at))
+                        .map(|(_, item)| item)
                         .collect();
                     if !rest.is_empty() {
-                        parts.push(Part::Made(SelectionItem::InlineFragment(
-                            InlineFragmentSelection {
-                                type_condition: fragment.type_condition.clone(),
-                                selections: SelectionSet { items: rest },
-                                skip_if: fragment.skip_if.clone(),
-                                include_if: fragment.include_if.clone(),
-                                defer: fragment.defer.clone(),
-                            },
-                        )));
+                        parts.push(Part::Made {
+                            fragment,
+                            items: rest,
+                        });
                     }
                 }
                 (item, _) => parts.push(Part::Kept(item)),
@@ -213,7 +197,7 @@ impl<'a> Splitter<'a> {
         let mut below = Vec::with_capacity(parts.len());
         for (index, part) in parts.iter().enumerate() {
             position.push(index);
-            let selections = self.below(part.item(), type_name, subgraphs, position, grouped);
+            let selections = self.below(part, type_name, subgraphs, position, grouped);
             position.pop();
             changed |= selections.is_some();
             below.push(selections);
@@ -232,45 +216,53 @@ impl<'a> Splitter<'a> {
             .map(|(part, below)| match (part, below) {
                 (Part::Kept(item), None) => item.clone(),
                 (Part::Kept(item), Some(selections)) => item.with_new_selections(selections),
-                (Part::Made(item), Some(selections)) => item.with_new_selections(selections),
-                (Part::Made(item), None) => item,
+                (Part::Made { fragment, items }, below) => SelectionItem::InlineFragment(
+                    fragment.with_new_selections(below.unwrap_or_else(|| SelectionSet {
+                        items: items.into_iter().cloned().collect(),
+                    })),
+                ),
             })
             .collect();
         Some(SelectionSet { items })
     }
 
-    /// The selections of `item` on `type_name`, with their fragments split, `None` when
+    /// The selections of `part` on `type_name`, with their fragments split, `None` when
     /// nothing in them is.
-    fn below(
+    fn below<'s>(
         &self,
-        item: &SelectionItem,
+        part: &Part<'s>,
         type_name: &str,
         subgraphs: &[&str],
         position: &mut Vec<usize>,
         grouped: &mut Vec<(Vec<usize>, Rc<[String]>)>,
     ) -> Option<SelectionSet> {
-        match item {
-            SelectionItem::Field(field) => {
+        match part {
+            Part::Kept(SelectionItem::Field(field)) => {
                 let return_type = self
                     .supergraph
                     .field_return_type_name(type_name, &field.name)?;
                 let subgraphs = self.resolving(type_name, field);
+                let items: Vec<&'s SelectionItem> = field.selections.items.iter().collect();
+                self.selection_set(&items, return_type, &subgraphs, position, grouped)
+            }
+            Part::Kept(SelectionItem::InlineFragment(fragment)) => {
+                let items: Vec<&'s SelectionItem> = fragment.selections.items.iter().collect();
                 self.selection_set(
-                    &field.selections,
-                    return_type,
-                    &subgraphs,
+                    &items,
+                    &fragment.type_condition,
+                    subgraphs,
                     position,
                     grouped,
                 )
             }
-            SelectionItem::InlineFragment(fragment) => self.selection_set(
-                &fragment.selections,
+            Part::Made { fragment, items } => self.selection_set(
+                items,
                 &fragment.type_condition,
                 subgraphs,
                 position,
                 grouped,
             ),
-            SelectionItem::FragmentSpread(_) => None,
+            Part::Kept(SelectionItem::FragmentSpread(_)) => None,
         }
     }
 
@@ -312,16 +304,11 @@ impl<'a> Splitter<'a> {
     }
 
     /// The fragments of `selection_set` planned together, each with what they all select.
-    fn clusters<'s>(
-        &self,
-        selection_set: &'s SelectionSet,
-        subgraphs: &[&str],
-    ) -> Vec<Cluster<'s>> {
-        let fragments: Vec<(usize, &InlineFragmentSelection)> = selection_set
-            .items
+    fn clusters<'s>(&self, items: &[&'s SelectionItem], subgraphs: &[&str]) -> Vec<Cluster<'s>> {
+        let fragments: Vec<(usize, &'s InlineFragmentSelection)> = items
             .iter()
             .enumerate()
-            .filter_map(|(index, item)| match item {
+            .filter_map(|(index, &item)| match item {
                 // a deferred fragment is its own part, it's planned on its own
                 SelectionItem::InlineFragment(fragment)
                     if fragment.defer.is_none()
@@ -346,26 +333,32 @@ impl<'a> Splitter<'a> {
         for &(index, fragment) in &fragments {
             let mut joined = false;
             for cluster in clusters.iter_mut() {
-                let SelectionItem::InlineFragment(first) = &selection_set.items[cluster.members[0]]
-                else {
+                let SelectionItem::InlineFragment(first) = items[cluster.members[0]] else {
                     continue;
                 };
                 if first.skip_if != fragment.skip_if || first.include_if != fragment.include_if {
                     continue;
                 }
-                let shared: Vec<&'s SelectionItem> = cluster
-                    .shared
-                    .iter()
-                    .copied()
-                    .filter(|item| {
-                        fragment
-                            .selections
-                            .items
-                            .iter()
-                            .any(|theirs| *item == theirs)
-                    })
-                    .filter(|item| !self.per_type(&fragment.type_condition, item))
-                    .collect();
+                // the shared items this one selects too, and where
+                let mut kept = Vec::with_capacity(cluster.shared.len());
+                let mut shared = Vec::with_capacity(cluster.shared.len());
+                let mut found = Vec::with_capacity(cluster.shared.len());
+                for (k, &item) in cluster.shared.iter().enumerate() {
+                    let Some(at) = fragment
+                        .selections
+                        .items
+                        .iter()
+                        .position(|theirs| item == theirs)
+                    else {
+                        continue;
+                    };
+                    if self.per_type(&fragment.type_condition, item) {
+                        continue;
+                    }
+                    kept.push(k);
+                    shared.push(item);
+                    found.push(at);
+                }
                 if shared.is_empty()
                     || !self
                         .with_requirements(
@@ -387,20 +380,27 @@ impl<'a> Splitter<'a> {
                     continue;
                 }
                 cluster.shared = shared;
+                for at in cluster.at.iter_mut() {
+                    *at = kept.iter().map(|&k| at[k]).collect();
+                }
+                cluster.at.push(found);
                 cluster.members.push(index);
                 joined = true;
                 break;
             }
             if !joined {
+                let (at, shared) = fragment
+                    .selections
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| matches!(item, SelectionItem::Field(_)))
+                    .filter(|(_, item)| !self.per_type(&fragment.type_condition, item))
+                    .unzip();
                 clusters.push(Cluster {
                     members: vec![index],
-                    shared: fragment
-                        .selections
-                        .items
-                        .iter()
-                        .filter(|item| matches!(item, SelectionItem::Field(_)))
-                        .filter(|item| !self.per_type(&fragment.type_condition, item))
-                        .collect(),
+                    shared,
+                    at: vec![at],
                 });
             }
         }
