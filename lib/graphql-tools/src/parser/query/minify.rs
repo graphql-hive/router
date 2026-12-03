@@ -39,6 +39,9 @@ pub fn minify_query(source: &str) -> Result<String, MinifyError> {
         }
     }
 
+    // Callers cache the result, so don't keep the input-sized buffer around
+    // when comments and whitespace made the output much smaller.
+    output.shrink_to_fit();
     Ok(output)
 }
 
@@ -460,6 +463,14 @@ impl Minifier {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn minified_output_does_not_keep_input_capacity() {
+        let source = format!("{{ a }} #{}", "x".repeat(256 * 1024));
+        let minified = super::minify_query(&source).unwrap();
+        assert_eq!(minified, "{a}");
+        assert!(minified.capacity() < 64, "capacity {}", minified.capacity());
+    }
+
     #[test]
     fn strip_ignored_characters() {
         let source = "

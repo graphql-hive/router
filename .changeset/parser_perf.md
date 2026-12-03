@@ -9,5 +9,7 @@ lookahead, checkpoint replay, token accounting, nesting limits, positions, and s
 explicit. The old query `combine` grammar is removed and its fixture coverage now exercises the
 public parser.
 
-This also fixes two deliberate token-limit behaviors: strings count as tokens, and input ending
-exactly at the configured token limit is accepted. No public AST or function signatures change.
+Input ending exactly at the configured token limit is now accepted, so every operation needs one
+token fewer than before. Strings, block strings and floats still don't count toward the limit.
+Parse errors keep the same messages, and `\b` in a string now decodes to U+0008 instead of
+U+0010. No public AST or function signatures change.
