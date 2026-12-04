@@ -1024,9 +1024,14 @@ impl<'graph> Graph<'graph> {
             // A type can repeat @join__type for one subgraph (one per @key), so visit each
             // subgraph once. Everything below adds each edge once per subgraph, no dedup needed.
             let mut subgraphs: BTreeMap<&str, bool> = BTreeMap::new();
+            // The subgraphs an entity call can go into, with a key that's not `resolvable: false`
+            let mut enterable: Vec<&str> = Vec::new();
             for join_type in definition.join_types() {
                 *subgraphs.entry(join_type.graph_id.as_str()).or_default() |=
                     join_type.is_interface_object;
+                if join_type.resolvable && join_type.key.is_some() {
+                    enterable.push(join_type.graph_id.as_str());
+                }
             }
 
             // The fields each subgraph has, sorted once per type. Asking every field's
@@ -1109,6 +1114,21 @@ impl<'graph> Graph<'graph> {
                             graph_id
                         );
 
+                        continue;
+                    }
+
+                    // A `@requires` field is read with an entity call into this subgraph, there's
+                    // none when it has no resolvable key for the type. Another subgraph may have
+                    // the field, and an edge here would only end in a plan that can't be built.
+                    let has_requires =
+                        maybe_join_field.is_some_and(|join_field| join_field.requires.is_some());
+                    if has_requires && !enterable.contains(&graph_id) {
+                        trace!(
+                            "[ ] Field '{}.{}/{}' has @requires but no entity call goes in, skipping",
+                            def_name,
+                            field_name,
+                            graph_id
+                        );
                         continue;
                     }
 

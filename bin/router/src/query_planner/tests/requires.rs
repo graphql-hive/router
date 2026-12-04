@@ -2416,3 +2416,113 @@ fn requires_provider_follows_where_the_object_came_from() -> Result<(), Box<dyn 
 
     Ok(())
 }
+
+/// `Order`'s key in orders is `resolvable: false`, so no entity call goes there, and orders
+/// can't get the `weight` its `@requires` reads. `total` and `shippingCost` come from pricing,
+/// which can, `weight` from shipping first. The planner used to pick orders for them and fail
+/// with "Failed to find Satisfiable Key".
+#[test]
+fn requires_field_in_a_subgraph_without_a_resolvable_key() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/requires-in-unenterable-subgraph.supergraph.graphql",
+        parse_operation("{ orders { id total shippingCost } }"),
+    )?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "orders") {
+          {
+            orders {
+              __typename
+              id
+            }
+          }
+        },
+        Flatten(path: "orders.@") {
+          Fetch(service: "shipping") {
+            {
+              ... on Order {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Order {
+                weight
+              }
+            }
+          },
+        },
+        Flatten(path: "orders.@") {
+          Fetch(service: "pricing") {
+            {
+              ... on Order {
+                __typename
+                id
+                weight
+              }
+            } =>
+            {
+              ... on Order {
+                total
+                shippingCost
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/requires-in-unenterable-subgraph.supergraph.graphql",
+        parse_operation("{ orders { id shippingCost } }"),
+    )?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "orders") {
+          {
+            orders {
+              __typename
+              id
+            }
+          }
+        },
+        Flatten(path: "orders.@") {
+          Fetch(service: "shipping") {
+            {
+              ... on Order {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Order {
+                weight
+              }
+            }
+          },
+        },
+        Flatten(path: "orders.@") {
+          Fetch(service: "pricing") {
+            {
+              ... on Order {
+                __typename
+                weight
+                id
+              }
+            } =>
+            {
+              ... on Order {
+                shippingCost
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
