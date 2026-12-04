@@ -650,8 +650,6 @@ impl<'p, 's> Run<'p, 's> {
         self.s.errors.extend_from_slice(b"}}");
     }
 
-    /// The errors of a body, its array at `a..b`.
-
     /// Writes the client response and gives the arena back.
     /// The client response, and how many errors it has.
     pub fn finish(mut self) -> (Vec<u8>, usize) {
