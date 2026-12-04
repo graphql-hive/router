@@ -775,8 +775,19 @@ pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
         Cell::True => out.extend_from_slice(b"true"),
         Cell::False => out.extend_from_slice(b"false"),
         Cell::Raw(span) => crate::write::put(out, arena.json(span)),
+        // a list of scalars, or a custom scalar that's an array
+        Cell::List { start, len } => {
+            out.push(b'[');
+            for i in 0..len {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_cell_raw(arena, arena.items[(start + i) as usize], out);
+            }
+            out.push(b']');
+        }
         // objects in a key are written by their fields, see `write_rep_value`
-        Cell::Object { .. } | Cell::List { .. } => out.extend_from_slice(b"null"),
+        Cell::Object { .. } => out.extend_from_slice(b"null"),
     }
 }
 
@@ -793,8 +804,20 @@ fn mix_cell(arena: &Arena, h: u64, cell: Cell) -> u64 {
         Cell::Raw(span) => mix(h, hash(arena.json(span))),
         Cell::True => mix(h, 5),
         Cell::False => mix(h, 6),
+        Cell::List { start, len } => mix_list(arena, h, start, len),
         _ => mix(h, 7),
     }
+}
+
+/// Lists in keys are rare: kept out of `mix_cell` so that one stays inlined
+#[cold]
+#[inline(never)]
+fn mix_list(arena: &Arena, h: u64, start: u32, len: u32) -> u64 {
+    let mut h = mix(h, 8 + len as u64);
+    for i in 0..len {
+        h = mix_cell(arena, h, arena.items[(start + i) as usize]);
+    }
+    h
 }
 
 /// FNV-1a over 8 byte words
