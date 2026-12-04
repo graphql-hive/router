@@ -216,6 +216,10 @@ impl<'s> Fused<'s> {
 /// it's spelled out (`expand_all`) or converted (`convert`).
 pub struct Kept {
     entries: Vec<Entry>,
+    /// The entries met below the one being converted to be kept: its copy holds them, so they
+    /// don't keep their own. A chain of entries would otherwise keep a copy of the rest of the
+    /// chain at every level of it.
+    below: Option<Vec<usize>>,
 }
 
 /// `flatten_fragments` to `merge_fields` on the operation, see `Fused`.
@@ -304,6 +308,7 @@ pub fn normalize_selections(
     }
     Ok(Kept {
         entries: fused.entries,
+        below: None,
     })
 }
 
@@ -394,13 +399,45 @@ impl Kept {
             let items = self.entries[index].items.clone();
             return self.convert_in(items, type_def, supergraph);
         }
+        if let Some(below) = &mut self.below {
+            below.push(index);
+        }
         if let Some(converted) = &self.entries[index].converted {
             return converted.clone();
         }
         let items = self.entries[index].items.clone();
+        if self.below.is_some() {
+            // the one being kept above holds this copy
+            return self.convert_in(items, type_def, supergraph);
+        }
+        self.below = Some(Vec::new());
         let converted = self.convert_in(items, type_def, supergraph);
+        for below in self.below.take().unwrap_or_default() {
+            self.entries[below].converted = None;
+        }
         self.entries[index].converted = Some(converted.clone());
         converted
+    }
+
+    /// How many items the converted copies kept hold, all the way down.
+    #[cfg(test)]
+    pub(crate) fn kept_items(&self) -> usize {
+        fn count(selection_set: &ast::selection_set::SelectionSet) -> usize {
+            selection_set
+                .items
+                .iter()
+                .map(|item| match item {
+                    SelectionItem::Field(field) => 1 + count(&field.selections),
+                    SelectionItem::InlineFragment(fragment) => 1 + count(&fragment.selections),
+                    SelectionItem::FragmentSpread(_) => 1,
+                })
+                .sum()
+        }
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.converted.as_ref())
+            .map(count)
+            .sum()
     }
 }
 

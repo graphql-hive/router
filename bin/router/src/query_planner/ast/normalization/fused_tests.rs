@@ -136,3 +136,26 @@ fn fixture_operations_normalize_like_one_pass_at_a_time() {
         }
     }
 }
+
+/// A chain of fields in a fragment spread twice keeps one converted copy of the chain, not one
+/// at every level of it.
+#[test]
+fn converted_copies_kept_grow_with_the_chain_not_its_square() {
+    let schema = parse_schema("type T { id: ID next: T } type Query { a: T b: T }");
+    let supergraph = SupergraphState::new(&schema);
+    let depth = 48;
+    let chain = format!("{}id{}", "next { ".repeat(depth), " }".repeat(depth));
+    let query = format!("{{ a {{ ...F }} b {{ ...F }} }} fragment F on T {{ {chain} }}");
+    let mut document = parse_operation(&query);
+    let mut kept = super::normalize_document(&supergraph, &mut document, None, None, None).unwrap();
+    let Some(Definition::Operation(mut operation)) = document.definitions.into_iter().next() else {
+        panic!("no operation");
+    };
+    let items = std::mem::take(&mut super::operation_selection_set(&mut operation).items);
+    let converted = kept.convert(items, Some("Query"), &supergraph);
+
+    // both copies of the chain in the operation
+    assert!(converted.to_string().matches("id").count() == 2);
+    // a chain of 48 fields and its leaf, kept once (it was 1176 items, a copy at each level)
+    assert!(kept.kept_items() <= depth + 2, "{}", kept.kept_items());
+}
