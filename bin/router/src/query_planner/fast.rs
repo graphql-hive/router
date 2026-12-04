@@ -38,8 +38,7 @@ impl FastSchema {
 
     /// The plan for `query`, the client's document, `None` for what isn't covered yet.
     pub fn plan(&self, query: &str, supergraph: &SupergraphState) -> Option<QueryPlan<Planning>> {
-        // not yet: `@defer`, the fetch conditions `@skip`/`@include` need (`run_if`), and
-        // mutations, whose fields the router runs one fetch at a time
+        // not yet: `@defer`, and the fetch conditions `@skip`/`@include` need (`run_if`)
         if ["@defer", "@skip", "@include"]
             .iter()
             .any(|directive| query.contains(directive))
@@ -48,7 +47,7 @@ impl FastSchema {
         }
         let s = &self.schema;
         let op = op::parse(query, s).ok()?;
-        if op.subscription || op.mutation {
+        if op.subscription {
             return None;
         }
         let p = plan::plan(s, &op);
@@ -93,6 +92,16 @@ impl FastSchema {
                 }
             }
             let at_root = !r.entity && !first.query;
+            // a mutation field starts once everything before it is done, its whole value
+            // included: the planner gives it the wave after all of that
+            if at_root && op.mutation {
+                for (j, earlier) in requests[..i as usize].iter().enumerate() {
+                    let j = id(j as u32);
+                    if earlier.wave < r.wave && !depends_on.contains(&j) {
+                        depends_on.push(j);
+                    }
+                }
+            }
 
             let service_name = s.sg_names[r.sg as usize].to_string();
             let node = if !r.entity {
@@ -397,6 +406,27 @@ mod tests {
             let plan = plan.into_executable(&state);
             assert!(plan.schedule().fetch_count() > 0, "{operation}");
         }
+    }
+
+    /// A mutation field waits for the entity call under the one before it, and shares a
+    /// request with it only when that one is done there.
+    #[test]
+    fn mutation_plan() {
+        let path = "fixture/tests/mutation-stops-on-null.supergraph.graphql";
+        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let state = read_supergraph_state(path);
+        let plan = |query| {
+            fast.plan(query, &state)
+                .unwrap()
+                .into_executable(&state)
+                .to_string()
+        };
+        insta::assert_snapshot!(plan(
+            r#"mutation { create(name: "x") { id isExpensive } double: multiply(by: 2) }"#
+        ));
+        insta::assert_snapshot!(plan(
+            r#"mutation { create(name: "x") { id name } double: multiply(by: 2) }"#
+        ));
     }
 
     #[test]

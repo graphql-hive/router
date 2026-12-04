@@ -174,6 +174,42 @@ fn mutation_keeps_order() {
     assert_eq!(got, vec![("a", 0, "mutation{a}"), ("b", 1, "mutation{b}")]);
 }
 
+const MUTATE: &str = r#"
+type Query @join__type(graph: A) { q: Int }
+type Mutation @join__type(graph: A) {
+  create: Product!
+  multiply: Int
+}
+type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: A)
+  isExpensive: Boolean! @join__field(graph: B)
+}
+"#;
+
+/// Two fields of one subgraph share a request only when the first one is done
+/// in it: its entity call has to finish before the next field starts.
+#[test]
+fn mutation_field_joins_the_request_before_only_when_done_there() {
+    let ops = |query| {
+        let out = run(MUTATE, query);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        out.ops
+            .into_iter()
+            .map(|(s, w, t)| format!("{s} {w} {t}"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ops("mutation { create { id name } multiply }"),
+        ["a 0 mutation{create{id name} multiply}"]
+    );
+    let split = ops("mutation { create { id isExpensive } multiply }");
+    assert_eq!(split.len(), 3, "{split:?}");
+    assert!(split[0].starts_with("a 0 mutation{create{"), "{split:?}");
+    assert!(split[1].starts_with("b 1 "), "{split:?}");
+    assert_eq!(split[2], "a 2 mutation{multiply}");
+}
+
 #[test]
 fn skip_include_carried_into_entity_fetch() {
     let out = run(

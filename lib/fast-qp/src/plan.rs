@@ -817,7 +817,11 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
         }
         let fetch = if op.mutation {
-            let last = (*last_root != NONE)
+            // a field joins the request before it only when nothing was planned
+            // after that request: a field's whole value is done before the next
+            // field starts, and a later fetch under the earlier field would run
+            // after this one
+            let last = (*last_root != NONE && *last_root as usize + 1 == self.fetches.len())
                 .then(|| self.fetches[*last_root as usize].sg)
                 .filter(|g| owners.contains(g));
             let g = self.root_owner(fid, fd, last.unwrap_or(owners[0]));
