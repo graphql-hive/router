@@ -1,0 +1,1225 @@
+//! What the executor runs: built once per operation from fast-qp's plan and printed requests.
+//!
+//! - **Store classes**: every object in the response is a block of cells of its class. A class
+//!   is a set of the client's selection sets (hash-consed by fast-qp, so a fragment spread in
+//!   100 places is one), with every response key any of them or any fetch writes there. Classes
+//!   are merged when one parsed object has to fit both places (a batched alias at several
+//!   paths), and their children with the same key along with them.
+//! - **Requests**: the printed texts, ready to send, their dependencies, conditions, and for
+//!   entity requests per alias the paths to the entity targets and how to write their
+//!   representations.
+//! - **Client layouts**: per (selection, store class, concrete type), the response keys in the
+//!   order the spec's field collection gives them, each with its store cell, its condition and
+//!   what kind of value it is. The writer walks these, never the data.
+
+use fast_qp::cond::{self, Atom};
+use fast_qp::lex::FxMap;
+use fast_qp::op::{Op, Sel, Span};
+use fast_qp::plan::{req_alias, PKind, Plan};
+use fast_qp::print::Request as Printed;
+use fast_qp::schema::{KeySel, Kind, Schema, TypeId, NONE};
+
+pub const NO_FIELD: u16 = u16::MAX;
+pub const NO_CLASS: u32 = u32::MAX;
+/// A condition that never holds (`@include(if: false)`, or `$a` and `!$a`)
+pub const NEVER: u32 = u32::MAX;
+/// `"key":` padded to a fixed window, written with one fixed-size copy
+pub const KEY_WINDOW: usize = 24;
+
+pub struct Program {
+    pub classes: Vec<Class>,
+    pub widths: Vec<u16>,
+    pub root_class: u32,
+    pub requests: Vec<Request>,
+    pub layouts: Vec<Layout>,
+    /// For an object field: the layout per concrete type of its value
+    pub children: Vec<Children>,
+    pub root_layout: u32,
+    /// The operation's variables, by id
+    pub vars: Vec<Var>,
+    /// Conditions as all-of atoms (variable id, wanted value); 0 always holds
+    pub conds: Vec<Box<[(u16, bool)]>>,
+    /// Enum values, by `Entry::child` of an enum leaf
+    pub enums: Vec<Box<[Box<[u8]>]>>,
+    pub mutation: bool,
+    pub root_type: Box<str>,
+}
+
+pub struct Var {
+    pub name: Box<str>,
+    /// `$name` with quotes, as a JSON key: `"name":`
+    pub json_key: Box<[u8]>,
+    /// The default when it's a literal boolean, for conditions
+    pub default_bool: Option<bool>,
+}
+
+pub struct Class {
+    /// The cell of each key, by position
+    pub keys: Box<[Key]>,
+    /// The cell of `__typename`, `NO_FIELD` when there's none
+    pub typename: u16,
+}
+
+pub struct Key {
+    pub name: Box<str>,
+    /// Length of the key with its quotes
+    pub quoted: u16,
+    /// The first (up to) 8 bytes of the quoted key, little endian
+    pub prefix: u64,
+    /// The quoted key and its colon, when that fits 16 bytes, 0 otherwise
+    pub key_colon: u128,
+    /// The class of objects under it, `NO_CLASS` for a leaf
+    pub child: u32,
+}
+
+impl Key {
+    fn new(name: &str, child: u32) -> Key {
+        let mut quoted = Vec::with_capacity(name.len() + 3);
+        quoted.push(b'"');
+        quoted.extend_from_slice(name.as_bytes());
+        quoted.push(b'"');
+        let mut prefix = [0u8; 8];
+        let n = quoted.len().min(8);
+        prefix[..n].copy_from_slice(&quoted[..n]);
+        let mut key_colon = 0u128;
+        if quoted.len() < 16 {
+            let mut kc = [0u8; 16];
+            kc[..quoted.len()].copy_from_slice(&quoted);
+            kc[quoted.len()] = b':';
+            key_colon = u128::from_le_bytes(kc);
+        }
+        Key {
+            name: name.into(),
+            quoted: quoted.len() as u16,
+            prefix: u64::from_le_bytes(prefix),
+            key_colon,
+            child,
+        }
+    }
+
+    /// The key with its quotes
+    pub fn quoted_bytes(&self) -> Vec<u8> {
+        let mut q = Vec::with_capacity(self.name.len() + 2);
+        q.push(b'"');
+        q.extend_from_slice(self.name.as_bytes());
+        q.push(b'"');
+        q
+    }
+
+    pub fn index_in(keys: &[Key], name: &str) -> u16 {
+        keys.iter()
+            .position(|k| &*k.name == name)
+            .map_or(NO_FIELD, |i| i as u16)
+    }
+}
+
+/// Any of these conditions (ids into `Program::conds`); `None` always.
+pub type When = Option<Box<[u32]>>;
+
+pub struct Request {
+    pub sg: u16,
+    pub sg_name: Box<str>,
+    /// `{"query":"<the text>","variables":{`
+    pub head: Box<[u8]>,
+    /// The operation's variables the text uses
+    pub vars: Box<[u16]>,
+    /// Requests that have to be done first
+    pub deps: Box<[u32]>,
+    pub when: When,
+    /// The class `data` is read with
+    pub class: u32,
+    pub kind: RequestKind,
+}
+
+pub enum RequestKind {
+    /// Its `data` merges into the root object
+    Root,
+    /// A root query merged in at the objects at a path
+    Query(Path),
+    Entities(Box<[Alias]>),
+}
+
+pub struct Alias {
+    /// The representations variable, `"representations":`
+    pub var_key: Box<[u8]>,
+    /// Its cell in `data`'s class
+    pub field: u16,
+    pub when: When,
+    pub paths: Box<[Path]>,
+    /// The class of the entities (and of every entity target)
+    pub class: u32,
+    /// Per type an entity target can have: what its representation holds
+    pub reps: Box<[Rep]>,
+}
+
+pub type Path = Box<[Step]>;
+
+#[derive(Clone, Copy)]
+pub struct Step {
+    /// Keep only objects of this type (or one of its objects) first, `NONE`: all
+    pub on: TypeId,
+    /// The cell of the field
+    pub field: u16,
+}
+
+pub struct Rep {
+    /// The entity target types it's for (sorted)
+    pub types: Box<[TypeId]>,
+    pub fields: Box<[RepField]>,
+}
+
+/// `... on T` fields in a key: the types and their fields
+pub type OnType = (Box<[TypeId]>, Box<[RepField]>);
+
+pub struct RepField {
+    /// `"name":`, as written into the representation
+    pub out: Box<[u8]>,
+    /// Its cell in the object read
+    pub field: u16,
+    /// Fields of an object value, empty for a leaf
+    pub fields: Box<[RepField]>,
+    /// Per type of an object value: more fields (`... on T` in a key)
+    pub on: Box<[OnType]>,
+    /// Write `__typename` of the object value first
+    pub typename: bool,
+}
+
+/// One object of the client response, for one concrete type.
+pub struct Layout {
+    pub type_name: Box<str>,
+    pub entries: Box<[Entry]>,
+    /// Slots of keys that may be written at more than one place (see `Entry::dup`)
+    pub dups: u16,
+}
+
+pub const NO_DUP: u16 = u16::MAX;
+
+pub struct Entry {
+    pub key: [u8; KEY_WINDOW],
+    /// Length of `"key":`, 0 when it doesn't fit the window (then `long_key` has it)
+    pub key_len: u8,
+    pub kind: EntryKind,
+    /// List depth of the field's type
+    pub depth: u8,
+    /// Bit `i`: level `i` is non-null (0 the field, `depth` the items)
+    pub non_null: u16,
+    /// The cell in the store class, `NO_FIELD` when nothing writes it
+    pub field: u16,
+    /// Condition id, 0 always
+    pub cond: u32,
+    /// A key written at its first place that holds: the slot that says it's written
+    pub dup: u16,
+    /// `Children` index of an object, enum index of an enum
+    pub child: u32,
+    pub long_key: Option<Box<[u8]>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    Typename,
+    Scalar,
+    Enum,
+    Object,
+}
+
+/// (type name, type, layout)
+pub type ChildType = (Box<[u8]>, TypeId, u32);
+
+pub struct Children {
+    /// (type name, type, layout); one entry when the field's type is an object type
+    pub types: Box<[ChildType]>,
+}
+
+// ---------------------------------------------------------------------------------------------
+
+pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> Program {
+    let mut b = Builder::new(s, p);
+    b.client_classes();
+    let entity_classes = b.request_classes(requests);
+    for f in 0..p.fetches.len() {
+        b.fetch_keys(f as u32);
+    }
+    b.finish_classes();
+    let reqs = b.requests(requests, &entity_classes);
+    let root_type = p.root_ty();
+    let root_class = b.final_class(0);
+    let root_layout = b.layout(b.root_group, root_class, root_type);
+    let classes = std::mem::take(&mut b.classes_out);
+    Program {
+        widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
+        classes,
+        root_class,
+        requests: reqs,
+        layouts: b.layouts,
+        children: b.children,
+        root_layout,
+        vars: b.vars,
+        conds: b.conds,
+        enums: b.enums,
+        mutation: p.op.mutation,
+        root_type: s.type_name(root_type).into(),
+    }
+}
+
+struct ClassB {
+    /// union-find parent (itself for a root)
+    parent: u32,
+    /// (key, child class or NO_CLASS), in the order seen
+    kids: Vec<(u32, u32)>,
+}
+
+struct Builder<'a, 's, 'o> {
+    s: &'a Schema<'s>,
+    p: &'a Plan<'s, 'o>,
+    op: &'a Op<'o>,
+    /// response key names, by key id
+    key_names: Vec<Box<str>>,
+    key_ids: FxMap<Box<str>, u32>,
+    classes: Vec<ClassB>,
+    set_lists: FxMap<Vec<u32>, u32>,
+    /// class of each path node, NO_CLASS until asked
+    path_class: Vec<u32>,
+    walked: FxMap<(u32, u32), ()>,
+    /// final class id of each root class
+    final_ids: Vec<u32>,
+    classes_out: Vec<Class>,
+    vars: Vec<Var>,
+    conds: Vec<Box<[(u16, bool)]>>,
+    cond_ids: FxMap<Vec<(u16, bool)>, u32>,
+    groups: FxMap<Vec<(u32, u32)>, u32>,
+    group_list: Vec<Vec<(u32, u32)>>,
+    root_group: u32,
+    layouts: Vec<Layout>,
+    layout_ids: FxMap<(u32, u32, TypeId), u32>,
+    children: Vec<Children>,
+    enums: Vec<Box<[Box<[u8]>]>>,
+    enum_ids: FxMap<TypeId, u32>,
+}
+
+impl<'a, 's, 'o> Builder<'a, 's, 'o> {
+    fn new(s: &'a Schema<'s>, p: &'a Plan<'s, 'o>) -> Self {
+        let op = p.op;
+        let vars = op
+            .vars
+            .iter()
+            .map(|&(name, def)| {
+                let name = op.text(name).trim_start_matches('$');
+                let def = op.text(def);
+                let default_bool = def.split_once('=').and_then(|(_, d)| match d.trim() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                });
+                Var {
+                    name: name.into(),
+                    json_key: format!("\"{name}\":").into_bytes().into(),
+                    default_bool,
+                }
+            })
+            .collect();
+        let mut b = Builder {
+            s,
+            p,
+            op,
+            key_names: Vec::new(),
+            key_ids: FxMap::default(),
+            classes: Vec::new(),
+            set_lists: FxMap::default(),
+            path_class: vec![NO_CLASS; p.paths.nodes.len()],
+            walked: FxMap::default(),
+            final_ids: Vec::new(),
+            classes_out: Vec::new(),
+            vars,
+            conds: vec![Box::new([])],
+            cond_ids: FxMap::default(),
+            groups: FxMap::default(),
+            group_list: Vec::new(),
+            root_group: 0,
+            layouts: Vec::new(),
+            layout_ids: FxMap::default(),
+            children: Vec::new(),
+            enums: Vec::new(),
+            enum_ids: FxMap::default(),
+        };
+        b.cond_ids.insert(Vec::new(), 0);
+        b.root_group = b.group(vec![(op.root, 0)]);
+        b
+    }
+
+    fn key(&mut self, name: &str) -> u32 {
+        if let Some(&k) = self.key_ids.get(name) {
+            return k;
+        }
+        let k = self.key_names.len() as u32;
+        self.key_names.push(name.into());
+        self.key_ids.insert(name.into(), k);
+        k
+    }
+
+    // ---- store classes ----------------------------------------------------------------------
+
+    fn new_class(&mut self) -> u32 {
+        let id = self.classes.len() as u32;
+        self.classes.push(ClassB {
+            parent: id,
+            kids: Vec::new(),
+        });
+        id
+    }
+
+    fn find(&mut self, mut c: u32) -> u32 {
+        while self.classes[c as usize].parent != c {
+            let gp = self.classes[self.classes[c as usize].parent as usize].parent;
+            self.classes[c as usize].parent = gp;
+            c = gp;
+        }
+        c
+    }
+
+    /// One class for both, and for their children with the same key.
+    fn union(&mut self, a: u32, b: u32) {
+        let mut work = vec![(a, b)];
+        while let Some((a, b)) = work.pop() {
+            let (a, b) = (self.find(a), self.find(b));
+            if a == b {
+                continue;
+            }
+            self.classes[b as usize].parent = a;
+            let kids = std::mem::take(&mut self.classes[b as usize].kids);
+            for (k, cb) in kids {
+                match self.classes[a as usize]
+                    .kids
+                    .iter()
+                    .position(|&(ka, _)| ka == k)
+                {
+                    Some(i) => {
+                        let ca = self.classes[a as usize].kids[i].1;
+                        match (ca == NO_CLASS, cb == NO_CLASS) {
+                            (false, false) => work.push((ca, cb)),
+                            (true, false) => self.classes[a as usize].kids[i].1 = cb,
+                            _ => {}
+                        }
+                    }
+                    None => self.classes[a as usize].kids.push((k, cb)),
+                }
+            }
+        }
+    }
+
+    /// The child class of `c` at key `k`, made when there's none. `object`: the value is an
+    /// object (a leaf kid becomes one).
+    fn kid(&mut self, c: u32, k: u32, object: bool) -> u32 {
+        let c = self.find(c);
+        if let Some(i) = self.classes[c as usize]
+            .kids
+            .iter()
+            .position(|&(ka, _)| ka == k)
+        {
+            let child = self.classes[c as usize].kids[i].1;
+            if child != NO_CLASS || !object {
+                return child;
+            }
+            let n = self.new_class();
+            self.classes[c as usize].kids[i].1 = n;
+            return n;
+        }
+        let child = if object { self.new_class() } else { NO_CLASS };
+        self.classes[c as usize].kids.push((k, child));
+        child
+    }
+
+    /// Classes from the client's selections: the root class holds the root set, a key's child
+    /// class every sub-selection of the fields with that key, fragments included.
+    fn client_classes(&mut self) {
+        let root = self.new_class();
+        self.set_lists.insert(vec![self.op.root], root);
+        let mut work = vec![(root, vec![self.op.root])];
+        let mut flat: Vec<(u32, u32)> = Vec::new();
+        while let Some((c, sets)) = work.pop() {
+            flat.clear();
+            for &set in &sets {
+                self.flatten(set, &mut flat);
+            }
+            // key -> its child sets, in the order seen
+            let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
+            for &(k, child) in &flat {
+                let i = match groups.iter().position(|g| g.0 == k) {
+                    Some(i) => i,
+                    None => {
+                        groups.push((k, Vec::new()));
+                        groups.len() - 1
+                    }
+                };
+                if child != NONE && !groups[i].1.contains(&child) {
+                    groups[i].1.push(child);
+                }
+            }
+            for (k, mut child_sets) in groups {
+                if child_sets.is_empty() {
+                    self.classes[c as usize].kids.push((k, NO_CLASS));
+                    continue;
+                }
+                child_sets.sort_unstable();
+                let child = match self.set_lists.get(&child_sets) {
+                    Some(&id) => id,
+                    None => {
+                        let id = self.new_class();
+                        self.set_lists.insert(child_sets.clone(), id);
+                        work.push((id, child_sets));
+                        id
+                    }
+                };
+                self.classes[c as usize].kids.push((k, child));
+            }
+        }
+    }
+
+    /// Every (key, sub-selection set) of `set`, fragments opened, type conditions ignored.
+    fn flatten(&mut self, set: u32, out: &mut Vec<(u32, u32)>) {
+        let op = self.op;
+        for &sel in op.set(set) {
+            match sel {
+                Sel::Field(fid) => {
+                    let f = &op.fields[fid as usize];
+                    let k = self.key(op.keys.name(f.key));
+                    out.push((
+                        k,
+                        if op.set(f.set).is_empty() {
+                            NONE
+                        } else {
+                            f.set
+                        },
+                    ));
+                }
+                Sel::Inline(i) => self.flatten(op.inlines[i as usize].set, out),
+                Sel::Spread(sp) => {
+                    let frag = op.spreads[sp as usize].frag;
+                    self.flatten(op.frags[frag as usize].set, out)
+                }
+            }
+        }
+    }
+
+    fn path_class(&mut self, path: u32) -> u32 {
+        if path == 0 {
+            return self.find(0);
+        }
+        let known = self.path_class[path as usize];
+        if known != NO_CLASS {
+            return self.find(known);
+        }
+        let (parent, key, _, _) = self.p.paths.nodes[path as usize];
+        let pc = self.path_class(parent);
+        let k = self.key(self.p.key_name(key));
+        let c = self.kid(pc, k, true);
+        self.path_class[path as usize] = c;
+        c
+    }
+
+    /// Unions the classes of every path an alias is sent for. Returns per request, per alias,
+    /// the class of its entities.
+    fn request_classes(&mut self, requests: &[Printed]) -> Vec<Vec<u32>> {
+        let mut out = Vec::with_capacity(requests.len());
+        for r in requests {
+            let mut per = Vec::new();
+            if r.entity {
+                for a in &r.aliases {
+                    let mut class = NO_CLASS;
+                    for &f in &a.fetches {
+                        let c = self.path_class(self.p.fetches[f as usize].path);
+                        if class == NO_CLASS {
+                            class = c;
+                        } else {
+                            self.union(class, c);
+                        }
+                    }
+                    per.push(class);
+                }
+            }
+            out.push(per);
+        }
+        out
+    }
+
+    /// Adds the keys fetch `f` writes that the client didn't ask for (keys, `@requires` fields,
+    /// `__typename`).
+    fn fetch_keys(&mut self, f: u32) {
+        let x = &self.p.fetches[f as usize];
+        let class = if x.parent == NONE {
+            self.find(0)
+        } else {
+            self.path_class(x.path)
+        };
+        self.walk_keys(x.root, class);
+    }
+
+    fn walk_keys(&mut self, n: u32, class: u32) {
+        let class = self.find(class);
+        if self.walked.insert((n, class), ()).is_some() {
+            return;
+        }
+        let (p, op, s) = (self.p, self.op, self.s);
+        for c in p.children(n) {
+            let node = p.nodes[c as usize];
+            let object = node.first != NONE;
+            let name: Option<String> = match node.kind {
+                PKind::Field(fid) | PKind::Typed(fid, _) => {
+                    Some(op.keys.name(op.fields[fid as usize].key).to_string())
+                }
+                PKind::Added(nm) => Some(s.names.name(nm).to_string()),
+                PKind::Req(i) => {
+                    let (nm, args) = &p.reqf[i as usize];
+                    Some(req_alias(s.names.name(*nm), args))
+                }
+                _ => None,
+            };
+            if let Some(name) = name {
+                let k = self.key(&name);
+                let kid = self.kid(class, k, object);
+                if object {
+                    self.walk_keys(c, kid);
+                }
+                continue;
+            }
+            match node.kind {
+                PKind::Spread(v, _) => self.walk_keys(p.variants[v as usize].root, class),
+                PKind::Shared(root, _) | PKind::Unit(root, _) => self.walk_keys(root, class),
+                _ => self.walk_keys(c, class),
+            }
+        }
+    }
+
+    /// Gives every root class its final id and its keys their cells.
+    fn finish_classes(&mut self) {
+        let n = self.classes.len();
+        self.final_ids = vec![NO_CLASS; n];
+        let mut next = 0u32;
+        for c in 0..n as u32 {
+            if self.find(c) == c {
+                self.final_ids[c as usize] = next;
+                next += 1;
+            }
+        }
+        let typename = self.key("__typename");
+        for c in 0..n as u32 {
+            if self.find(c) != c {
+                continue;
+            }
+            let kids = std::mem::take(&mut self.classes[c as usize].kids);
+            let mut keys = Vec::with_capacity(kids.len());
+            let mut tn = NO_FIELD;
+            for &(k, child) in &kids {
+                if k == typename {
+                    tn = keys.len() as u16;
+                }
+                let child = if child == NO_CLASS {
+                    NO_CLASS
+                } else {
+                    self.final_class(child)
+                };
+                keys.push(Key::new(&self.key_names[k as usize], child));
+            }
+            self.classes[c as usize].kids = kids;
+            self.classes_out.push(Class {
+                keys: keys.into(),
+                typename: tn,
+            });
+        }
+    }
+
+    fn final_class(&mut self, c: u32) -> u32 {
+        let r = self.find(c);
+        self.final_ids[r as usize]
+    }
+
+    // ---- requests ---------------------------------------------------------------------------
+
+    fn requests(&mut self, requests: &[Printed], entity_classes: &[Vec<u32>]) -> Vec<Request> {
+        let p = self.p;
+        let mut owner = vec![0u32; p.fetches.len()];
+        for (i, r) in requests.iter().enumerate() {
+            for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
+                owner[f as usize] = i as u32;
+            }
+        }
+        let mut out = Vec::with_capacity(requests.len());
+        for (i, r) in requests.iter().enumerate() {
+            let first = &p.fetches[r.aliases[0].fetches[0] as usize];
+            let mut deps: Vec<u32> = Vec::new();
+            for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
+                let x = &p.fetches[f as usize];
+                for &d in std::iter::once(&x.parent).chain(&x.deps) {
+                    if d == NONE || owner[d as usize] == i as u32 {
+                        continue;
+                    }
+                    if !deps.contains(&owner[d as usize]) {
+                        deps.push(owner[d as usize]);
+                    }
+                }
+            }
+            let at_root = !r.entity && !first.query;
+            // a mutation field starts once everything before it is done
+            if at_root && p.op.mutation {
+                for (j, earlier) in requests[..i].iter().enumerate() {
+                    if earlier.wave < r.wave && !deps.contains(&(j as u32)) {
+                        deps.push(j as u32);
+                    }
+                }
+            }
+            let mut head = Vec::with_capacity(r.text.len() + 32);
+            head.extend_from_slice(b"{\"query\":");
+            json_string(&mut head, &r.text);
+            head.extend_from_slice(b",\"variables\":{");
+            let vars = used_vars(&r.text, &self.vars);
+            let (when, class, kind) = if !r.entity {
+                let when = self.when(&r.aliases[0].fetches);
+                if at_root {
+                    (when, self.final_class(0), RequestKind::Root)
+                } else {
+                    let c = self.path_class(first.path);
+                    let path = self.path(first.path);
+                    (when, self.final_class(c), RequestKind::Query(path))
+                }
+            } else {
+                let mut aliases = Vec::with_capacity(r.aliases.len());
+                let single = r.aliases.len() == 1;
+                let mut data_keys = Vec::with_capacity(r.aliases.len());
+                for (a, alias) in r.aliases.iter().enumerate() {
+                    let class = self.final_class(entity_classes[i][a]);
+                    let name = if single {
+                        "_entities".to_string()
+                    } else {
+                        format!("_e{a}")
+                    };
+                    let var = if single {
+                        "representations".to_string()
+                    } else {
+                        format!("__batch_reps_{a}")
+                    };
+                    let reps = self.reps(&alias.fetches, class);
+                    let mut paths: Vec<Path> = Vec::new();
+                    for &f in &alias.fetches {
+                        paths.push(self.path(p.fetches[f as usize].path));
+                    }
+                    data_keys.push(Key::new(&name, class));
+                    aliases.push(Alias {
+                        var_key: format!("\"{var}\":").into_bytes().into(),
+                        field: a as u16,
+                        when: self.when(&alias.fetches),
+                        paths: paths.into(),
+                        class,
+                        reps: reps.into(),
+                    });
+                }
+                // `data` of an entity request: one key per alias
+                let class = self.classes_out.len() as u32;
+                self.classes_out.push(Class {
+                    keys: data_keys.into(),
+                    typename: NO_FIELD,
+                });
+                (None, class, RequestKind::Entities(aliases.into()))
+            };
+            out.push(Request {
+                sg: r.sg,
+                sg_name: self.s.sg_names[r.sg as usize].into(),
+                head: head.into(),
+                vars,
+                deps: deps.into(),
+                when,
+                class,
+                kind,
+            });
+        }
+        out
+    }
+
+    /// When the fetches run, as condition ids.
+    fn when(&mut self, fetches: &[u32]) -> When {
+        let p = self.p;
+        let w = cond::any_of(p, fetches.iter().map(|&f| p.fetches[f as usize].root))?;
+        let mut ids: Vec<u32> = Vec::with_capacity(w.len());
+        for chain in w {
+            let id = self.cond_of(&chain);
+            if id == 0 {
+                return None;
+            }
+            if id != NEVER && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Some(ids.into())
+    }
+
+    fn cond_of(&mut self, chain: &[Atom]) -> u32 {
+        let mut atoms: Vec<(u16, bool)> =
+            chain.iter().map(|a| (self.var_id(a.var), a.want)).collect();
+        self.intern_cond(&mut atoms)
+    }
+
+    fn var_id(&mut self, name: &str) -> u16 {
+        if let Some(i) = self.vars.iter().position(|v| &*v.name == name) {
+            return i as u16;
+        }
+        // not declared: never true
+        self.vars.push(Var {
+            name: name.into(),
+            json_key: format!("\"{name}\":").into_bytes().into(),
+            default_bool: None,
+        });
+        (self.vars.len() - 1) as u16
+    }
+
+    fn intern_cond(&mut self, atoms: &mut Vec<(u16, bool)>) -> u32 {
+        atoms.sort_unstable();
+        atoms.dedup();
+        if atoms.windows(2).any(|w| w[0].0 == w[1].0) {
+            return NEVER;
+        }
+        if let Some(&id) = self.cond_ids.get(atoms) {
+            return id;
+        }
+        let id = self.conds.len() as u32;
+        self.conds.push(atoms.clone().into());
+        self.cond_ids.insert(atoms.clone(), id);
+        id
+    }
+
+    /// `a` and `b`
+    fn and(&mut self, a: u32, b: u32) -> u32 {
+        if a == NEVER || b == NEVER {
+            return NEVER;
+        }
+        if a == 0 {
+            return b;
+        }
+        if b == 0 || a == b {
+            return a;
+        }
+        let mut atoms: Vec<(u16, bool)> = self.conds[a as usize]
+            .iter()
+            .chain(self.conds[b as usize].iter())
+            .copied()
+            .collect();
+        self.intern_cond(&mut atoms)
+    }
+
+    /// The condition of the `@include`/`@skip` in `dirs`.
+    fn dirs(&mut self, dirs: Span) -> u32 {
+        if dirs.0 == dirs.1 {
+            return 0;
+        }
+        let text = self.op.text(dirs);
+        if !text.contains("@include") && !text.contains("@skip") {
+            return 0;
+        }
+        let mut atoms = Vec::new();
+        for part in text.split('@').skip(1) {
+            let include = part.starts_with("include");
+            if !include && !part.starts_with("skip") {
+                continue;
+            }
+            let Some(at) = part.find("if") else { continue };
+            let Some(rest) = part[at + 2..].trim_start().strip_prefix(':') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            if let Some(var) = rest.strip_prefix('$') {
+                let end = var
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(var.len());
+                let id = self.var_id(&var[..end]);
+                atoms.push((id, include));
+            } else if rest.starts_with("true") != include {
+                return NEVER;
+            }
+        }
+        self.intern_cond(&mut atoms)
+    }
+
+    /// A path program: the cells from the root to the objects at `path` (final classes).
+    fn path(&mut self, path: u32) -> Path {
+        let segs = self.p.paths.segments(path);
+        let mut steps = Vec::with_capacity(segs.len());
+        let mut class = self.final_class(0);
+        for (key, _, on) in segs {
+            let keys = &self.classes_out[class as usize].keys;
+            let field = Key::index_in(keys, self.p.key_name(key));
+            steps.push(Step { on, field });
+            class = if field == NO_FIELD {
+                NO_CLASS
+            } else {
+                keys[field as usize].child
+            };
+            if class == NO_CLASS {
+                break;
+            }
+        }
+        steps.into()
+    }
+
+    /// The representations of an alias's fetches, per type.
+    fn reps(&mut self, fetches: &[u32], class: u32) -> Vec<Rep> {
+        let (p, s) = (self.p, self.s);
+        let mut out: Vec<Rep> = Vec::new();
+        for &f in fetches {
+            let x = &p.fetches[f as usize];
+            for r in &x.reps {
+                let mut fields = Vec::new();
+                self.rep_fields(&s.ty(r.ty).keys[r.key as usize].sel, class, &mut fields);
+                for q in &r.reqs {
+                    let sel = &s.requires[&(*q, x.sg)];
+                    self.rep_fields(sel, class, &mut fields);
+                }
+                let mut types: Vec<TypeId> = Vec::new();
+                for &t in r.types() {
+                    types.extend(s.possible_all(t));
+                    types.push(t);
+                }
+                types.sort_unstable();
+                types.dedup();
+                if out.iter().any(|o| o.types == types.as_slice().into()) {
+                    continue;
+                }
+                out.push(Rep {
+                    types: types.into(),
+                    fields: fields.into(),
+                });
+            }
+        }
+        out
+    }
+
+    fn rep_fields(&mut self, sel: &KeySel, class: u32, out: &mut Vec<RepField>) {
+        let (p, s) = (self.p, self.s);
+        let fc = class;
+        for (i, (n, sub)) in sel.fields.iter().enumerate() {
+            let name = s.names.name(*n);
+            let args = sel.fargs.get(i).map_or("", |a| a.as_str());
+            let key = if !args.is_empty() || p.is_alias(*n) {
+                p.added_key(*n, args)
+            } else {
+                name.to_string()
+            };
+            let field = Key::index_in(&self.classes_out[fc as usize].keys, &key);
+            let mut out_key = Vec::new();
+            json_string(&mut out_key, name);
+            out_key.push(b':');
+            if out
+                .iter()
+                .any(|f: &RepField| f.out.as_ref() == out_key.as_slice())
+            {
+                continue;
+            }
+            let mut fields = Vec::new();
+            let mut on = Vec::new();
+            let child = if field == NO_FIELD {
+                NO_CLASS
+            } else {
+                self.classes_out[fc as usize].keys[field as usize].child
+            };
+            if child != NO_CLASS && (!sub.fields.is_empty() || !sub.on.is_empty()) {
+                self.rep_fields(sub, child, &mut fields);
+                for (t, osub) in &sub.on {
+                    let mut of = Vec::new();
+                    self.rep_fields(osub, child, &mut of);
+                    let ty = s.type_of_name.get(t).copied().unwrap_or(NONE);
+                    let mut types = s.possible_all(ty);
+                    types.push(ty);
+                    types.sort_unstable();
+                    on.push((types.into(), of.into()));
+                }
+            }
+            out.push(RepField {
+                out: out_key.into(),
+                field,
+                fields: fields.into(),
+                on: on.into(),
+                typename: !sub.on.is_empty(),
+            });
+        }
+    }
+
+    // ---- client layouts ---------------------------------------------------------------------
+
+    fn group(&mut self, mut g: Vec<(u32, u32)>) -> u32 {
+        g.dedup();
+        if let Some(&id) = self.groups.get(&g) {
+            return id;
+        }
+        let id = self.group_list.len() as u32;
+        self.groups.insert(g.clone(), id);
+        self.group_list.push(g);
+        id
+    }
+
+    fn applies(&self, cond: Span, ty: TypeId) -> bool {
+        let Some(t) = self.s.type_by_name(self.op.text(cond)) else {
+            return false;
+        };
+        t == ty || self.s.ty(t).possible.iter().any(|&(o, _)| o == ty)
+    }
+
+    /// The fields of `group` that apply to `ty`, in document order: (field, condition).
+    fn collect(&mut self, set: u32, cond: u32, ty: TypeId, out: &mut Vec<(u32, u32)>) {
+        let op = self.op;
+        for &sel in op.set(set) {
+            match sel {
+                Sel::Field(fid) => {
+                    let c = self.dirs(op.fields[fid as usize].dirs);
+                    let c = self.and(cond, c);
+                    if c != NEVER {
+                        out.push((fid, c));
+                    }
+                }
+                Sel::Inline(i) => {
+                    let inl = &op.inlines[i as usize];
+                    if inl.cond.is_some_and(|tc| !self.applies(tc, ty)) {
+                        continue;
+                    }
+                    let c = self.dirs(inl.dirs);
+                    let c = self.and(cond, c);
+                    if c != NEVER {
+                        self.collect(inl.set, c, ty, out);
+                    }
+                }
+                Sel::Spread(sp) => {
+                    let spread = &op.spreads[sp as usize];
+                    let frag = &op.frags[spread.frag as usize];
+                    if !self.applies(frag.cond, ty) {
+                        continue;
+                    }
+                    let c = self.dirs(spread.dirs);
+                    let c = self.and(cond, c);
+                    if c != NEVER {
+                        self.collect(frag.set, c, ty, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The client layout of `group` read from objects of `class` of type `ty`.
+    fn layout(&mut self, group: u32, class: u32, ty: TypeId) -> u32 {
+        if let Some(&id) = self.layout_ids.get(&(group, class, ty)) {
+            return id;
+        }
+        let id = self.layouts.len() as u32;
+        self.layout_ids.insert((group, class, ty), id);
+        let (s, op) = (self.s, self.op);
+        self.layouts.push(Layout {
+            type_name: s.type_name(ty).into(),
+            entries: Box::new([]),
+            dups: 0,
+        });
+        let mut occ: Vec<(u32, u32)> = Vec::new();
+        for i in 0..self.group_list[group as usize].len() {
+            let (set, cond) = self.group_list[group as usize][i];
+            self.collect(set, cond, ty, &mut occ);
+        }
+        // per key, its places in order
+        let mut keys: Vec<(u32, Vec<usize>)> = Vec::new();
+        for (i, &(fid, _)) in occ.iter().enumerate() {
+            let k = op.fields[fid as usize].key;
+            match keys.iter_mut().find(|(kk, _)| *kk == k) {
+                Some((_, v)) => v.push(i),
+                None => keys.push((k, vec![i])),
+            }
+        }
+        let mut placed: Vec<(usize, Entry)> = Vec::new();
+        let mut dups = 0u16;
+        for (k, places) in &keys {
+            let name = op.keys.name(*k);
+            let fid = occ[places[0]].0;
+            let f = &op.fields[fid as usize];
+            // the sub-selections of every place, each under its own condition
+            let sub: Vec<(u32, u32)> = places
+                .iter()
+                .map(|&i| (op.fields[occ[i].0 as usize].set, occ[i].1))
+                .filter(|&(set, _)| !op.set(set).is_empty())
+                .collect();
+            // a key whose first place may not hold is written at each place until one that
+            // always does, at the first that holds
+            let mut written: Vec<usize> = Vec::new();
+            for &i in places {
+                written.push(i);
+                if occ[i].1 == 0 {
+                    break;
+                }
+            }
+            let dup = if written.len() > 1 {
+                dups += 1;
+                dups - 1
+            } else {
+                NO_DUP
+            };
+            let sc = Key::index_in(&self.classes_out[class as usize].keys, name);
+            let child_class = if sc == NO_FIELD {
+                NO_CLASS
+            } else {
+                self.classes_out[class as usize].keys[sc as usize].child
+            };
+            let template = self.entry(ty, f.name, name, sc, child_class, &sub);
+            let Some(template) = template else { continue };
+            for &i in &written {
+                let mut e = template.clone_entry();
+                e.cond = occ[i].1;
+                e.dup = dup;
+                placed.push((i, e));
+            }
+        }
+        placed.sort_by_key(|(i, _)| *i);
+        let l = &mut self.layouts[id as usize];
+        l.entries = placed.into_iter().map(|(_, e)| e).collect();
+        l.dups = dups;
+        id
+    }
+
+    /// The entry of a field `name` of `ty` with response key `key`, `None` for a field the
+    /// schema doesn't have.
+    fn entry(
+        &mut self,
+        ty: TypeId,
+        name: u32,
+        key: &str,
+        field: u16,
+        child_class: u32,
+        sub: &[(u32, u32)],
+    ) -> Option<Entry> {
+        let s = self.s;
+        let (mut window, key_len, long_key) = key_window(key);
+        let _ = &mut window;
+        let base = Entry {
+            key: window,
+            key_len,
+            kind: EntryKind::Typename,
+            depth: 0,
+            non_null: 1,
+            field,
+            cond: 0,
+            dup: NO_DUP,
+            child: 0,
+            long_key,
+        };
+        if name == s.typename {
+            return Some(base);
+        }
+        let fd = &s.fields[s.field(ty, name)? as usize];
+        let depth = fd.flags >> fast_qp::schema::LIST_SHIFT;
+        let ret = fd.ret;
+        let mut e = Entry {
+            depth,
+            non_null: fd.non_null,
+            ..base
+        };
+        match s.ty(ret).kind {
+            Kind::Object | Kind::Interface | Kind::Union => {
+                e.kind = EntryKind::Object;
+                let group = self.group(sub.to_vec());
+                let idx = self.children.len() as u32;
+                self.children.push(Children {
+                    types: Box::new([]),
+                });
+                let mut types = Vec::new();
+                if child_class != NO_CLASS {
+                    for t in s.possible_all(ret) {
+                        let l = self.layout(group, child_class, t);
+                        types.push((s.type_name(t).as_bytes().into(), t, l));
+                    }
+                }
+                self.children[idx as usize].types = types.into();
+                e.child = idx;
+            }
+            Kind::Other => match s.enums.get(&ret) {
+                Some(values) => {
+                    e.kind = EntryKind::Enum;
+                    e.child = match self.enum_ids.get(&ret) {
+                        Some(&i) => i,
+                        None => {
+                            let i = self.enums.len() as u32;
+                            self.enums
+                                .push(values.iter().map(|v| v.as_bytes().into()).collect());
+                            self.enum_ids.insert(ret, i);
+                            i
+                        }
+                    };
+                }
+                None => e.kind = EntryKind::Scalar,
+            },
+        }
+        Some(e)
+    }
+}
+
+impl Entry {
+    fn clone_entry(&self) -> Entry {
+        Entry {
+            key: self.key,
+            key_len: self.key_len,
+            kind: self.kind,
+            depth: self.depth,
+            non_null: self.non_null,
+            field: self.field,
+            cond: self.cond,
+            dup: self.dup,
+            child: self.child,
+            long_key: self.long_key.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn key_bytes(&self) -> &[u8] {
+        match &self.long_key {
+            Some(k) => k,
+            None => &self.key[..self.key_len as usize],
+        }
+    }
+}
+
+fn key_window(key: &str) -> ([u8; KEY_WINDOW], u8, Option<Box<[u8]>>) {
+    let mut window = [0u8; KEY_WINDOW];
+    let len = key.len() + 3;
+    let mut quoted = Vec::with_capacity(len);
+    quoted.push(b'"');
+    quoted.extend_from_slice(key.as_bytes());
+    quoted.extend_from_slice(b"\":");
+    if len > KEY_WINDOW {
+        return (window, 0, Some(quoted.into()));
+    }
+    window[..len].copy_from_slice(&quoted);
+    (window, len as u8, None)
+}
+
+/// The variables (by id) the text uses
+fn used_vars(text: &str, vars: &[Var]) -> Box<[u16]> {
+    let mut used = Vec::new();
+    for (i, _) in text.match_indices('$') {
+        let rest = &text[i + 1..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if let Some(v) = vars.iter().position(|v| &*v.name == name) {
+            if !used.contains(&(v as u16)) {
+                used.push(v as u16);
+            }
+        }
+    }
+    used.into()
+}
+
+/// `s` as a JSON string
+pub fn json_string(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    for &b in s.as_bytes() {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b if b < 0x20 => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
+            b => out.push(b),
+        }
+    }
+    out.push(b'"');
+}

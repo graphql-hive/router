@@ -1,0 +1,692 @@
+# A new request pipeline for the fast planner
+
+Handoff doc. It says what to build, why, what to reuse from earlier work, in what order, and how
+to tell it's done. Read `docs/design/fast-planner/main.md` first for the background on the fast
+planner and why the current pipeline doesn't fit it.
+
+The [Checklist](#checklist) tracks progress and the [Journal](#journal) records every decision
+and measurement. Update both as work lands.
+
+## Working rules
+
+For whoever works on this, especially in long unattended runs:
+
+- **Measure as you go.** Every step gets measured against the goals below. When a number is
+  more than 10% off its goal, improve the current or recent change before moving on.
+- **Commit when it's good**, locally, with the numbers before and after in the commit message
+  (and `lib/fast-qp/bench.sh`'s table for planner changes), so progress can be tracked commit by
+  commit. Failed experiments stay uncommitted. No push, no PR unless asked.
+- **Timeouts on every process.** Builds, tests, benches and servers all run under a timeout
+  (`perl -e 'alarm N; exec @ARGV' cmd ...`; nextest gets a slow-test timeout too), so a process
+  stuck in a loop never stalls the work for hours. Tests and benches: minutes, up to ~20 min
+  for a full suite. Fat-LTO builds: a generous ceiling (~60 min), never killed early. When
+  something times out, find out why, write it in the journal and move on.
+- **Disk.** Check free space before builds. Below 10 GB, or on a disk-full error, run
+  `mbx gc`. Never `cargo clean`, never a private `CARGO_TARGET_DIR`. Copy built binaries you
+  need later to a scratch dir, `mbx gc` can evict them.
+- **Thin LTO for iterating.** Perf A/B while working uses a thin-LTO profile (`bench-fast`:
+  ~4 min clean, ~2.5 min rebuild, within ~1% of fat LTO). Fat LTO only for numbers that go
+  into a goal check or the comparison with the indexed pipeline, and then on both sides.
+- **Build and test through the repo's aliases** (`.cargo/config.toml`): `cargo test_qp`,
+  `cargo test_qpe`, `cargo test_e2e`, `cargo test_all`, never plain `cargo test`. Before a
+  commit: `cargo fmt` and `cargo clippy --all`.
+- **Benches** run on non-default ports (other sessions may hold 4000/4200), and bench
+  subgraphs are stopped before e2e runs.
+- **Keep the [Checklist](#checklist) and [Journal](#journal) up to date** with every step:
+  what landed, numbers, what's still wrong.
+
+## Goals
+
+1. **Cold**: a cold request through the new pipeline costs at most 15% more router CPU than
+   fast-qp's parse + plan + print of the same operation (validation excluded, subgraph wait
+   excluded). Budgets per operation are in [The budget](#the-budget).
+2. **Warm, against the current pipeline**: CPU per request no worse on the bench operation,
+   with the indexed pipeline's ~2x as the target.
+3. **Warm, against the indexed pipeline**: once entity reuse works and the new pipeline runs
+   whole requests, compare it with the indexed pipeline on `kamil/flat-ast-h1-pool`:
+   - both with entity reuse on (`traffic_shaping.entity_reuse` here,
+     `traffic_shaping.experimental_entity_reuse` / `ROUTER_EXPERIMENTAL_ENTITY_REUSE=true` there,
+     plus `QUERY_PLANNER_EXPERIMENTAL_INDEXED_PIPELINE=true` there)
+   - both with inbound and outbound request deduplication off
+   - same operations (bench operation, wfg/query-1, wfg/query-2, bfg/operation-1,
+     bfg/operation-2), same subgraphs and supergraph, same build profile (`bench-fast` or
+     release with LTO on both), non-default ports
+   - reported: in-process CPU per request, allocations and peak bytes (`pipeline_benches` on
+     both sides), router CPU µs per request at one worker and at all workers, subgraph requests
+     per client request, and RSS. Cold numbers too: the indexed pipeline's cold cost is the
+     router planner plus its compile pass, so the gap there is expected to be large; the warm
+     gap is the one that says whether the new design is as fast at execution.
+   - target: goal 6; anything short of it is explained in the journal with where the time or
+     memory goes
+4. **Correct**: client responses JSON-equal (same keys, same order, same errors) to the current
+   pipeline, except where the current pipeline is wrong (field order under a conditional first
+   occurrence); e2e green with the switch on, apart from the listed expected failures.
+5. **Small plans**: the cached entry per operation stays small (measured in bytes per entry on
+   the five operations), no bigger than today's normalized operation + plan + projection plan.
+6. **Beat the indexed pipeline by 20%**: on the goal 3 setup (entity reuse on, inbound and
+   outbound dedupe off, same operations, subgraphs and build profile), warm CPU per request
+   and memory (allocated and peak bytes per request in process, router RSS under load) both at
+   least 20% lower than the indexed pipeline on `kamil/flat-ast-h1-pool`.
+
+## Scope
+
+A second request pipeline, next to the existing one, built only for what the fast planner
+(`lib/fast-qp`) produces. Requests it covers go through it; everything else keeps the current
+pipeline, so nothing breaks while it grows.
+
+It must do:
+
+- entity reuse (the router's `traffic_shaping.entity_reuse` behavior)
+- null bubbling
+- representations, deduped
+- no representation collection for a fetch or batched alias whose `@include`/`@skip` conditions
+  are off
+- no subgraph request for a fetch or batched alias with nothing to send
+- response fields in the client's order, as the spec's field collection gives it
+
+It leaves out, for now: authorization, demand control (cost), plugins, coprocessors, `@defer`,
+subscriptions, introspection, validation. A request that needs any of them goes to the current
+pipeline.
+
+No conversions: nothing is turned into the router's `QueryPlan`, `OperationDefinition`,
+`ProjectionPlan` or `Value`, and no text is parsed back after the planner prints it.
+
+### The budget
+
+A cold request through the whole new pipeline costs at most 15% more router CPU than fast-qp's
+own parse + plan + print of the same operation. Subgraph wait isn't counted (mock subgraphs).
+Validation is out of the budget, it gets its own work later.
+
+| op | parse + plan + print | budget for everything else |
+|---|---:|---:|
+| wfg/query-1 | 7.3 ms | 1.1 ms |
+| wfg/query-2 | 1.05 ms | 160 µs |
+| bfg/operation-2 | 0.72 ms | 110 µs |
+| bfg/operation-1 | 0.35 ms | 52 µs |
+| bench operation | 45 µs | 7 µs |
+
+And warm: CPU per request no worse than the current pipeline on the bench operation, and the
+target is what the indexed pipeline reached (below): about half.
+
+The budget rules out separate passes. On wfg/query-1 the current pipeline spends ~140 ms on the
+projection plan alone, and a pass that compiles plan + projection into executor structures
+costs about as much as the passes it replaces. So every structure the executor needs is emitted
+by fast-qp's planning walk, which already visits every selection, and anything that can wait for
+the first request that uses it does.
+
+## Earlier work this builds on: the indexed pipeline
+
+Branch `kamil/flat-ast-h1-pool` has the "indexed pipeline" (first called the slot pipeline):
+`bin/router/src/executor/indexed/{compile,store,parse,write,walk,tests}.rs` and
+`bin/router/src/executor/execution/plan/indexed.rs`. Its terms and types are listed in
+`indexed-pipeline-glossary.md` on that branch, its measurements in `plan-log.md`.
+
+What it does: when a plan is compiled, every JSON object in the response gets a fixed layout and
+every field an index. A request copies byte ranges of subgraph bodies into those places and
+writes the client response from them. No `Value` tree.
+
+Measured there (in process, LTO, p50): bench operation 126 → 61 µs per request, a 3 MB root
+fetch 1618 → 772 µs, allocations 1082 → 70. Whole router: −22% CPU per request with all
+workers, −24% with one (+30% req/s). With entity reuse on top: 4 subgraph requests instead of
+7 on the bench operation, −25% more CPU per request at one worker.
+
+So the storage idea is proven. What it doesn't fit is the budget: `compile.rs` builds its
+`IndexedResponsePlan` from the router's `QueryPlan` and `ProjectionPlan` after planning, and its
+writer walks the `ProjectionPlan`. Both are the passes we can't afford. The new pipeline keeps
+its storage, parser, representation writer, dedupe and passthrough, and replaces where their
+inputs come from.
+
+The branch is on the flat AST and has diverged from here, so pieces are ported by hand, not
+merged.
+
+### Port as is (or nearly)
+
+| piece | where on the branch | notes |
+|---|---|---|
+| `ValueCell`, `JsonSpan`, `Arena` and its per-thread pool | `indexed/store.rs` | 16-byte `Copy` cells, nothing to drop, O(1) clear, pool of up to 64 arenas / 4 MB per thread. Drop `EDITS_BODY` / `edits` (plugin edits). |
+| `parse_body`, `Parser` | `indexed/parse.rs` | one pass over a body with a `FetchShape`: SIMD string scan, key prefix match, 4-field lookahead, depth limit 250, errors through sonic, `extensions` as a byte range. Drop `parse_aliased_body` (`@fromContext`). |
+| `FetchShape`, `ShapeObject`, `ShapeNode` | `indexed/compile.rs` | the types only; fast-qp builds them (below). Drop `names` and `object_types` (plugin walks). |
+| `Verify`, `VerifyObject` (passthrough) | `indexed/compile.rs`, `indexed/parse.rs` | a subtree the client gets exactly as one fetch sends it is checked while parsed and kept as one span. |
+| `RepresentationWriter`, `AppliedSelections` | `execution/plan/indexed.rs` | writes a representation from cells. |
+| `Fingerprint`, `Mix` | `execution/plan/indexed.rs` | hashes what a representation would read, so duplicate entity targets are found without writing them. |
+| `collect` | `execution/plan/indexed.rs` | walks an alias's paths, dedupes, does entity reuse, builds the `EntityTargetMap`. Drop the `only` (context groups) part. |
+| `Requires`, `RequiresNode`, `Read`, `PathStep`, `ReuseProgram`, `ReuseSource` | `indexed/compile.rs` | the types; fast-qp builds them. |
+| `pipeline_benches.rs` + `benches/fixtures/pipeline/` | `bin/router/benches/` | in-process bench with recorded subgraph bodies, checks output and request bodies against references. Becomes the new pipeline's bench. |
+
+### Don't port
+
+`walk.rs`, `ResponseData`, `SubgraphData`, `DataValue`, `CellView` (plugins and demand control),
+`Seed` (introspection, plugin start data, subscription events), `TypenameRewrite` and `Rename`
+(fast plans don't have input or output rewrites), `ContextGroupPartition`,
+`prepare_context`, `prepare_batch_context`, `IndexedPlanCache` (one projection per plan here),
+`compile.rs` itself, and `write.rs`'s projection-plan walk (replaced, see Projection).
+
+## What goes to the new pipeline
+
+Decided right after the request is parsed by fast-qp, before anything else is built:
+
+- the switch is on (a new one, `query_planner.experimental_fast_pipeline`, separate from
+  `experimental_fast_planner`)
+- one operation, a query or a mutation; no subscription
+- no `@defer`, no introspection field (`__schema`, `__type`); root `__typename` is fine
+- no plugins, coprocessors, authorization rules, demand control configured
+- fast-qp covers the plan: today that means no `spots`, `defers`, `renames`, no `@fromContext`
+  (`Fetch.ctx`), no `Rep.objs`, no interface objects. These are the same checks as
+  `FastSchema::plan` in `bin/router/src/query_planner/fast.rs`. Each one removed later is a
+  coverage step.
+- alias limits (`max_aliases_per_request`, per subgraph) not set, until the new pipeline
+  splits batches itself
+
+Literal `if:` (`@include(if: true)`) is fine here: conditions come from fast-qp's `conds`, not
+from the router's AST, which is why the current fast path rejects them.
+
+Everything else goes to the current pipeline unchanged.
+
+## Shape of the code
+
+- `lib/fast-exec`: a new crate, depends on `fast-qp`. The plan-side structures, the store, the
+  parser, the executor's plan walk, representations, entity reuse, the writer. No dependency on
+  the router, so it's tested and benchmarked on recorded subgraph bodies alone.
+- `bin/router/src/pipeline/fast/`: the entry point. Gating, the cache, variables, calling
+  the subgraph transport, and writing the HTTP response.
+
+Reused from the router as is, because they take and return bytes and never see a plan:
+
+- the subgraph transport (`executors/`): HTTP client and pool, timeouts, header propagation,
+  subgraph request dedupe, compression. The new pipeline asks for an unread body, like the
+  indexed pipeline's `SubgraphExecutionRequest::unparsed_body`.
+- client request parsing (HTTP, JSON body, variables), response headers, `cache-control`,
+  error masking and formatting, telemetry spans.
+
+## The model
+
+```
+client text ──► fast-qp: parse ──► Op
+                                    │
+                         plan walk  ▼
+          ┌─────────────────────────────────────────────────────────┐
+          │ fetches, requests and their texts, waves, deps          │
+          │ per fetch / alias: conditions, FetchShape, Requires,    │
+          │   PathProgram, ReuseProgram                             │
+          │ store layouts, client layouts                           │
+          └─────────────────────────────────────────────────────────┘
+                                    │  cached per (text, operation name)
+                                    ▼
+per request:  variables ──► condition bits ──► run fetches (collect, send, parse, merge)
+                                                   ──► write the client response
+```
+
+One cache entry per (client text, operation name) holds everything above. No normalize cache,
+no second planning, no projection plan.
+
+### Store layouts
+
+The indexed pipeline gives every *position* (a response path without list steps and type
+conditions) a layout, and unions positions that one parsed entity lands in. Positions grow with
+the operation's expansion: a fragment spread in 100 places is 100 positions. That's the 37 MB
+projection plan problem again.
+
+Here the unit is fast-qp's selection set id, `Op.set_sig`, which is hash-consed: the same
+selection set written or spread in 100 places is one id.
+
+- A **store layout** belongs to a class of selection sets. Its fields: every response key any
+  concrete type of that selection set reads, in client order (below), then every key only the
+  planner adds there (keys, `@requires` fields, `__typename`, aliased planner fields).
+- Two selection sets go into one class when one parsed object has to fit both: a batched alias
+  whose fetches sit under different selection sets, or an entity reuse source and target. That's
+  the indexed pipeline's union-find, over set ids instead of positions.
+- Keys the planner adds at one place but not another that shares the set id go into the
+  layout anyway. Objects get a few cells wider; layouts stay as many as the operation's
+  selection sets.
+
+A cell index is a `u16`, `NO_FIELD` means not in the layout, like the indexed pipeline.
+
+### Client layouts
+
+One per (store layout class, selection set, concrete type), built lazily the first time an
+object of that type is written there, then kept with the plan. A client layout is a list of
+entries in output order:
+
+- the store field index to read (or `__typename`, which is written from the type id)
+- the `"key":` bytes, pre-escaped, padded to a fixed window like the indexed pipeline's
+  `OutputField` (`KEY_WINDOW`)
+- what the value is: a leaf (scalar, custom scalar, or enum with its values), an object with
+  its child selection set, or a list (depth and nullability per level)
+- non-null or not
+- its condition (an index into the condition table, or none) and, for a repeated key, the
+  condition that says an earlier occurrence already wrote it (see Field order)
+
+Building it is the spec's CollectFields for that concrete type over `Op`: walk the selection set
+in document order, expand spreads and inline fragments in place, skip fragments whose type
+condition doesn't apply to the type, merge repeated response keys into their first applicable
+occurrence. Shared fragments are walked once per (set, type), not once per spread.
+
+Lazily, because an operation's client layouts are many more than the object types a response
+actually has: a union of 40 types where the data only returns 3 builds 3.
+
+### Field order
+
+The response keys come out in the order CollectFields gives for the object's concrete type:
+
+- document order, depth-first, with fragments expanded where they're spread
+- a fragment that doesn't apply to the type is skipped, so a key first seen in a fragment on
+  another type sits at its first occurrence that applies; per-type client layouts get that
+  right without anything at runtime
+- a key selected several times sits at its first occurrence; the later occurrences only add to
+  its sub-selection
+
+The one case a static layout can't hold: a key whose first occurrence is conditional. In
+`{ a @include(if: $x) b a }` the client gets `a, b` when `$x` is true and `b, a` when it's
+false. So the key gets an entry at both places. The later one is written only if the earlier
+one's condition is off. Each such key costs one entry; nothing else pays for it.
+
+Test it, and check the current pipeline on the same operation: its projection merger keeps a
+key at its first occurrence without looking at conditions, so it likely writes `a, b` for both.
+
+### Conditions
+
+`@include`/`@skip` with variables or literals.
+
+Plan side, fast-qp records:
+
+- a **condition table**: every distinct directive (`Plan.conds` already holds them as
+  `(Span, parent)` chains); each gets a bit
+- per **fetch**: the condition chains it runs under, any of them (each chain is all of its
+  directives). A fetch merged from parts runs when any part does. "Always" is the empty set.
+- per **path group** of a batched request (one `_eN` alias): its own set, so one alias can be
+  skipped
+- per client layout entry: the condition of the field or the fragment it came from (all of
+  them, if nested)
+
+Today `fast.rs` rebuilds `run_if` from the printed text (`runs_when`); that goes away.
+
+Request side: evaluate every directive once into a bitset (`u64`, a `Vec<u64>` when there are
+more than 64). Every check after that is a bit test.
+
+- A fetch whose conditions are off isn't prepared: no path walk, no representations, no
+  request.
+- A batched alias whose conditions are off is left out of the request. If all of them are
+  off, the request isn't sent.
+- An entry whose condition is off isn't written.
+
+### Fetches and requests
+
+fast-qp already merges fetches into requests (`print::requests`): root fetches are their own
+request, entity fetches to one subgraph in one wave share a request with aliased `_entities`
+calls, and aliases with the same body share one representations list.
+
+Per request the plan keeps:
+
+- the subgraph, the operation text (printed once, at plan time), its variable names
+- its dependencies (other requests, from `Fetch.parent` and `Fetch.deps`), and for a mutation
+  root field, every request before it, as `fast.rs` does today
+- per alias: its name and representations variable, its conditions, its `Requires`, its paths
+  (`PathProgram`s into the store, from fast-qp's path trie, type conditions included), its
+  `ReuseProgram`, and the `FetchShape` of its `_entities` items
+- for a root request: its `FetchShape`, and for a root query merged in below the root
+  (`Fetch.query`), the path it merges at
+
+A `FetchShape` follows the request text: fast-qp prints named fragments for shared parts
+("variants"), so the shape shares the same way, one `ShapeObject` per printed fragment and
+type, used everywhere it's spread.
+
+Variables sent to a subgraph are the client's, filtered to the names the text uses, written
+once per request as JSON. Representations go in as their own JSON list.
+
+### Running a request
+
+The indexed pipeline's `Run`, without plugins and seeds:
+
+1. take an `Arena` from the pool; compute the condition bits
+2. start every request with no unfinished dependency; each finished request starts the ones
+   waiting only for it (the router's per-fetch scheduling, not wave by wave)
+3. for an entity request, per alias that's on: `collect` (path walk, entity reuse, fingerprint
+   dedupe, representation writing). Aliases with no representations are dropped; a request
+   with no alias left isn't sent and counts as done.
+4. send through the subgraph transport, get the body unread
+5. `parse_body` with the request's `FetchShape`: `data` into cells, `errors` read, `extensions`
+   kept as a range
+6. merge: a root body's cells go into the root object; for `_entities`, entity `i` goes to every
+   entity target the `EntityTargetMap` says gets entity `i`, by copying its cells (nested objects
+   are shared by id)
+7. subgraph errors: path remapped from `_entities.i...` to every entity target's response
+   path, built only now, from the target map
+8. when everything is done: write the client response; give the arena back
+
+Mutations: root fields run one after another (the dependency on every earlier request), entity
+reuse off.
+
+### Representations
+
+From the indexed pipeline unchanged in idea:
+
+- an entity target is fingerprinted by what its representation would read (`__typename`, which
+  key fields it has, the values of the required fields), without writing it. A fingerprint seen
+  before gets that entity's index.
+- otherwise the representation is written into the request's list and deduped by its bytes
+  (hash, then byte compare)
+- a target that's null, missing, or misses a key field gets no entity
+
+Their `Fingerprint` trusts a 64-bit hash without a byte compare, the same trust the router's
+`Value::to_hash` gets today. Keep it, note it.
+
+On the bench operation this is what matters most: 335 entity targets, 19 distinct entities.
+
+### Entity reuse
+
+Behavior to match: the router's planner side
+`bin/router/src/query_planner/planner/query_plan/entity_reuse.rs` and its tests
+(`query_planner/tests/entity_reuse.rs`, `e2e/src/entity_reuse.rs`), and the changelog entry
+"Copy entities already in the response". In short:
+
+- an entity fetch copies, instead of fetching, entities an earlier fetch already put in the
+  response, matched by type and by the fields of its representation
+- it copies only from fetches it waits for (directly or through others), since only those are
+  sure to be done. One exception: it may wait for an earlier entity fetch to the same subgraph
+  that asked the same fields, when that one waits for nothing this one doesn't
+  (`WAIT_FOR_SAME_FETCH`)
+- fields are matched by name, arguments and response key, not by subgraph (`@shareable` means
+  the same data)
+- never: in mutations, once the request has an error, for fields a subgraph only has through
+  `@provides`, for entities whose representation has a missing or null field
+- when every entity target was copied, the fetch isn't sent
+
+Plan side, fast-qp: per entity alias, its sources (path into the store, the alias's `Requires`
+read at the source, which source fields to copy) and the target fields they go to: the
+indexed pipeline's `ReuseProgram` / `ReuseSource`. Their planner support only copied leaf fields;
+copying object cells shares the nested objects by id, so it extends to object fields when their
+whole sub-selection is there (check that, field by field, at plan time).
+
+The same-subgraph wait adds a dependency, so it's decided while fast-qp assigns waves and
+dependencies, not after.
+
+Request side, in `collect` before the dedupe: walk the sources, index every complete source
+object by fingerprint, and a target whose fingerprint matches gets the cells copied and no
+entity.
+
+Config: `traffic_shaping.entity_reuse`, same as the current pipeline, and the planner only
+records sources when it's on. Plans stay variable-agnostic either way.
+
+### Projection: writing the client response
+
+Walk the client layouts from the root, never the data:
+
+- per object: get its concrete type once (from the `__typename` cell, or from the selection
+  set's type when that's an object type) and pick the client layout; no per-field type guards
+- per entry: condition bit test, write the key window, read the cell, write the value
+- leaves: raw spans copied as they are (custom scalars too, so no custom scalar paths), enums
+  checked against their values (an invalid one becomes `null` with an error, as today), `true`,
+  `false`, `null` as literals
+- a passthrough span: copied in one go
+- lists: per item, with nullability per list level
+
+Null bubbling: before an object starts, remember where its bytes start in the output buffer.
+When a non-null field ends up null (missing cell, null cell, invalid enum, or a child that
+bubbled), cut the buffer back to that mark, write `null`, and tell the parent whether it's
+allowed to be null. The error and its path are built only on this unwind, from the walk's own
+stack (`PathFrame`-like, on the stack, no allocation until an error).
+
+Error messages, paths and the "Cannot return null for non-nullable field" behavior match the
+current projection (`executor/projection/response.rs`). The e2e error snapshots check it.
+
+Output: `{"data":…,"errors":…,"extensions":…}` into one buffer, handed to the HTTP layer.
+
+## What fast-qp has to emit
+
+Today `Plan` has fetches (`sg`, `root`, `parent`, `path`, `wave`, `reps`, `deps`, `req`,
+`query`, `ctx`, `defer`), the selection nodes, variants, the path trie (`Paths`), `conds`,
+`reqf`, `renames`, and `print::requests` builds the requests and texts.
+
+New, all built during the walk or the printing that already happens:
+
+1. per fetch and per alias: conditions as sets of chains (from the chain each node and hop
+   already carries)
+2. per request: `FetchShape` (from the printed selection: the printer already walks it), with
+   store field indexes
+3. per alias: `Requires` and `PathProgram`s with store field indexes (from `Rep.key`,
+   `Rep.reqs` and the path trie)
+4. store layouts per selection-set class, the union of keys each fetch writes there
+5. entity reuse sources per alias, when it's on
+6. the inputs for client layouts: `Op` plus the store layout of each selection set, kept
+   with the plan; the layouts themselves are built lazily
+
+Each addition is measured against fast-qp's own time on the four operations: it comes straight
+out of the 15%. `lib/fast-qp/bench.sh` prints the table every commit message carries.
+
+## Work order
+
+Each step is behind the switch, measured, and committed once it's verified (local commits,
+bench table in the message).
+
+1. **fast-qp: conditions per fetch and per alias.** Replace `runs_when` in `fast.rs`
+   with them on the current fast path first; that checks them against the e2e conditional
+   tests before the new pipeline exists. Check: `cargo test_qp`, fast-qp tests, plans unchanged.
+2. **fast-exec: store and parser.** Port `store.rs` and `parse.rs`, `FetchShape` built from
+   fast-qp's printed requests. Unit tests on recorded bodies.
+3. **fast-qp: store layouts, `FetchShape`, `Requires`, `PathProgram` from the walk.**
+   Measure: planner time on the four ops.
+4. **fast-exec: running a plan.** Scheduling, `collect` (no reuse yet), representations,
+   merge, error paths. Port `pipeline_benches.rs` with its fixtures; check request bodies
+   against the references (they'll differ from the router's in alias names and field order,
+   so new references, checked once by hand against the current pipeline's JSON).
+5. **fast-exec: client layouts and the writer.** Field order including the conditional first
+   occurrence, null bubbling, enums, passthrough. Check: output JSON-equal (same keys, same
+   order) to the current pipeline on the bench fixtures and the projection test data.
+6. **Router entry point.** Gating, cache entry, variables, transport, HTTP response. Check:
+   `cargo test_e2e` with the switch on.
+7. **Entity reuse.** fast-qp sources and waits, `collect` copying. Check: the
+   `entity_reuse` e2e tests, the bench op at 4 subgraph requests.
+8. **Measure against the budget.** Cold, on the four ops and the bench op; warm CPU per request
+   at one worker (`http.workers: 1`, `bench/cpu-per-request.sh` from the branch).
+9. **Coverage**, one fallback at a time: interface objects, `Rep.objs`, `@fromContext`, alias
+   limits, `@defer`, subscriptions.
+
+Steps 2 and 3 can go in parallel (different crates). Everything else is in order.
+
+## How to measure
+
+- **Cold**: `bin/router/benches/fast_plan_benches.rs` (uncommitted on `kamil-fast-qp`)
+  measures stages against parse + plan + print. Extend it with: shapes and layouts emitted
+  (planner time with and without), the first execution of a plan (client layouts built), and the
+  whole cold request in process with recorded subgraph bodies.
+- **Warm**: the ported `pipeline_benches` (thread CPU per request, allocations, peak bytes),
+  the new pipeline against the current one on the same recorded bodies. In the router, CPU µs
+  per request at one worker, not req/s (laptop req/s is ±7% noise and subgraph-bound).
+- **Plan memory**: bytes per cached entry on the four ops. Users hold thousands of plans; the
+  entry must stay small. Set-id layouts and lazy client layouts are what keeps it small;
+  measure it.
+- Build and run through the repo's aliases (`.cargo/config.toml`): `cargo test_qp`,
+  `cargo test_qpe`, `cargo test_e2e`, `cargo test_all`. `cargo clippy --all`, `cargo fmt`.
+
+## Tests
+
+- fast-exec unit tests: parser on recorded bodies (including malformed JSON, wrong types,
+  missing keys, extra keys), representations and dedupe, entity reuse matches and non-matches,
+  writer on hand-written cells.
+- Field order: repeated keys, keys first seen in a fragment on another type, the conditional
+  first occurrence, nested fragments on abstract types, aliases.
+- Null bubbling: non-null leaf null, non-null object null, null inside a non-null list item,
+  bubbling up to `data: null`, error paths with list indexes.
+- Conditions: a fetch off, one alias off, all aliases off (no request), a field off in the
+  output, `@skip` and `@include` on the same field, literal `if:`.
+- e2e with the switch on, see below.
+- The fast-qp plan tests and `cargo test_qp` stay green: plans may change text, but must not
+  add fetches, waves or fetched fields. The one exception to discuss: `__typename` where a
+  client layout needs to pick a type and the planner didn't ask for it.
+
+### Existing e2e tests on the new pipeline
+
+The existing e2e suite (`e2e/src`) is the main correctness check: it has years of edge cases
+the new pipeline must keep. Run it from step 6 on, with the switch forced on (an env override,
+`QUERY_PLANNER_EXPERIMENTAL_FAST_PIPELINE=true`, like the indexed pipeline's), through
+`cargo test_e2e`.
+
+A test passing proves nothing if its request fell back to the current pipeline. So the switch
+also gets a strict mode for tests (`=strict`): a request the gate sends back answers with an
+error naming the reason instead of falling back. Run the suites below in strict mode; a test
+that fails only because it falls back is either moved to the "falls back" list with its reason,
+or is a coverage item.
+
+Suites that exercise the new pipeline and must pass in strict mode:
+
+| suite | what it checks here |
+|---|---|
+| `conditional_directives` | `@include`/`@skip` on fields, fragments, fetches, aliases |
+| `entity_batching` | batched `_entities` aliases, representations, dedupe |
+| `entity_reuse` | copying entities, the same-subgraph wait, the never-copy cases |
+| `skip_entity_fetch` | no request when there's nothing to send |
+| `fetch_scheduling` | per-fetch dependencies, not waves |
+| `mutation_stops_on_null`, mutation tests elsewhere | mutation order, no reuse in mutations |
+| `error_handling` | subgraph errors, error paths through `_entities`, null bubbling |
+| `error_masking` | masking on errors the new pipeline produces |
+| `variables_coercion` | variables forwarded to subgraphs |
+| `operation_name` | picking the operation (snapshot names with router fetch numbers are expected failures) |
+| `extensions_propagation` | subgraph `extensions` kept as a byte range and passed on |
+| `query_plan_cache` | the one-entry-per-operation cache |
+| `issues/` | regressions from past bugs, most of them planner and response shape |
+| `persisted_documents` | the document text comes from storage, the rest is the same path |
+
+Suites about the HTTP layer or the transport (`http`, `http2`, `compression`,
+`subgraph_compression`, `header_propagation`, `timeout_per_subgraph`, `router_timeout`,
+`traffic_shaping`, `circuit_breaker`, `cache_control`, the limits) run too: they should pass
+unchanged since that layer is shared, and a failure means the new entry point skipped something
+the current one does.
+
+Suites that fall back by design and only need to keep passing with the switch on (not strict):
+authorization, `coprocessor`, `defer`, `demand_control*`, `subscriptions`, `websocket*`,
+`introspection`, `disable_introspection`, `context` (`@fromContext`), `max_aliases`, `jwt`
+when it drives auth rules, `telemetry` (span names and attributes differ on the new pipeline;
+decide per test whether the new pipeline should emit the same).
+
+Expected failures in strict mode, known now: the ones in `docs/design/fast-planner/main.md`
+(operation names with router fetch numbers, router field order in mocks, extracted literals)
+and tests that count subgraph calls when entity reuse makes fewer. Each new one goes in the
+journal with its reason; anything unexplained is a regression.
+
+## Open questions
+
+- **`__typename` for client layouts.** An object under an abstract selection set needs its
+  type. fast-qp adds `__typename` where it needs it for entities; a writer also needs it where
+  types branch and nothing else asked. Adding it there adds a fetched field. The indexed
+  pipeline's `LazyTypename` found types without it in some cases (from the parent field's type);
+  start there, add `__typename` only where nothing else tells.
+- **Literals in plans.** Fast plans keep literals, so a client inlining values gets one cache
+  entry per value. Measure the entry size first.
+- **Fingerprint trust.** 64-bit hash without byte compare for dedupe and reuse, like today.
+  Fine, or byte compare on a hit?
+- **Request dedupe.** The new pipeline keys on the client's text; the current one on the
+  normalized operation. The same operation written two ways isn't deduped across the two.
+- **Validation.** Skipped. fast-qp's parser rejects unknown fields and types, nothing else.
+  Fine for the experiment, not for production.
+
+## Checklist
+
+Tick an item only when it's verified (tests green, numbers in the journal).
+
+Plan side (fast-qp)
+
+- [ ] conditions per fetch and per alias, as sets of chains
+- [ ] `runs_when` in `fast.rs` replaced by them, conditional e2e tests green
+- [ ] store layouts per selection-set class
+- [ ] `FetchShape` per request, built while printing
+- [ ] `Requires` and `PathProgram`s per alias
+- [ ] entity reuse sources per alias, and the same-subgraph wait in deps
+- [ ] planner time with all of the above measured on the five operations
+
+Executor (fast-exec)
+
+- [ ] `ValueCell`, `JsonSpan`, `Arena` and its pool ported
+- [ ] parser ported, unit tests on recorded bodies (malformed, wrong types, missing and extra keys)
+- [ ] passthrough (`Verify`) ported
+- [ ] scheduling: per-request dependencies, mutation order
+- [ ] condition bits; fetches and aliases skipped before collection
+- [ ] `collect`: path walk, fingerprint dedupe, representation writing
+- [ ] no request for a fetch or alias with nothing to send
+- [ ] merge of root and `_entities` bodies
+- [ ] subgraph error paths remapped to entity targets
+- [ ] entity reuse copying, never in mutations or after an error
+- [ ] client layouts, lazily built per concrete type
+- [ ] field order, including the conditional first occurrence
+- [ ] null bubbling with buffer rewind, error paths on unwind
+- [ ] enum checks, custom scalars as raw spans
+
+Router
+
+- [ ] `query_planner.experimental_fast_pipeline` switch and gating
+- [ ] one cache entry per (text, operation name)
+- [ ] subgraph transport with unread bodies
+- [ ] HTTP response, headers, error masking
+- [ ] strict mode: a request the gate rejects errors with the reason instead of falling back
+- [ ] the e2e suites in "Existing e2e tests on the new pipeline" green in strict mode, expected failures listed in the journal
+- [ ] full `cargo test_e2e` with the switch on, only expected failures
+
+Measurements
+
+- [ ] `pipeline_benches` ported, new references checked against the current pipeline
+- [ ] `fast_plan_benches` extended with shapes, first execution, whole cold request
+- [ ] cold budget met on the five operations (goal 1)
+- [ ] warm CPU per request vs the current pipeline (goal 2)
+- [ ] warm and cold vs the indexed pipeline on `kamil/flat-ast-h1-pool`, entity reuse on,
+      inbound and outbound dedupe off (goal 3)
+- [ ] warm CPU and memory at least 20% under the indexed pipeline (goal 6)
+- [ ] plan memory per entry (goal 5)
+
+## Journal
+
+Newest last. Every entry: date, what was done or decided, numbers, what's still wrong.
+
+### 2026-12-04: the plan
+
+- Decided to build a second pipeline for the fast planner instead of fitting it into the
+  current one: normalization, the projection plan, the router plan tree and `run_if` read off
+  the documents all assume the router's planner. Skipping normalization alone took wfg/query-1's
+  cold normalize step from ~1.05 s to ~140 ms, still ~170 ms outside the planner (validation
+  aside) against a 1.1 ms budget.
+- Storage, parser, representations, dedupe and passthrough come from the indexed pipeline on
+  `kamil/flat-ast-h1-pool` (bench operation 126 → 61 µs in process there). Its compile pass and
+  projection-plan writer are replaced: fast-qp emits the structures during its walk, layouts
+  are per selection-set id instead of per position, the writer walks per-type client layouts.
+- Entity reuse means the router's `entity_reuse` behavior, planned by fast-qp.
+- Out of scope for now: auth, cost, plugins, coprocessors, `@defer`, subscriptions,
+  introspection, validation.
+- Goal 3 added: compare with the indexed pipeline once entity reuse and full execution work,
+  both with entity reuse on and request dedupe off.
+- Existing e2e suites that apply run in a strict mode (no silent fallback), from step 6 on.
+- Goal 6 added: beat the indexed pipeline by 20% on warm CPU per request and on memory.
+- Nothing built yet.
+
+### 2026-12-04: conditions, and a first executor
+
+- Step 1 done (9baaf9fb2): `fast_qp::cond` reads when a fetch or alias runs off the planned
+  selection; `fast.rs` uses it instead of reading the printed text back. `cargo test_qp`
+  682/682, the conditional e2e suites green with the fast planner on.
+- `lib/fast-exec`, first version, simpler than the design above in three places:
+  - **No `FetchShape`.** The parser finds keys in the object's store class (try the key after
+    the last one, then scan). A class already says which child class a key has, so nothing
+    per fetch is built.
+  - **Store classes from the client's selection sets**: one class per hash-consed set list,
+    a key's child class holds every sub-selection of the fields with that key (fragments
+    opened, type conditions ignored). Union-find with congruence merges the classes of an
+    alias's paths; fetch trees add the planner's keys.
+  - **Client layouts per (selection group, store class, concrete type)**, built eagerly from
+    the root at plan time (not lazily); a group is a list of (selection set, condition).
+    Repeated keys whose first place is conditional get an entry per place with a dup slot.
+  - Representations are written then deduped by a 64-bit hash of their bytes (no fingerprint
+    pass yet).
+- `benches/pipeline.rs` (in fast-exec): records bodies from the in-process bench subgraphs,
+  checks the client output byte for byte against the current pipeline's output (fixtures
+  from `kamil/flat-ast-h1-pool`), then times. Both workloads match on the first run.
+- Numbers (bench-fast, in process, p50):
+
+  | workload | parse+plan+print | build | warm run | allocations | peak |
+  |---|---:|---:|---:|---:|---:|
+  | bench op | 50 µs | 42 µs | 103.5 µs | 419 | 201 KB |
+  | search | 19 µs | 12 µs | 2.5 µs | 19 | 4.6 KB |
+
+  For reference: the current pipeline 126 µs and the indexed pipeline 61 µs on the bench op
+  (measured on that branch, fat LTO). Goal 6 needs ≤ 49 µs.
+- How the cold budget is read: the program build plus what the first run costs over a warm
+  one (here nothing). The run itself is per-request work the warm goals cover; on the bench op
+  it alone is 2x the planner, so a budget that counted it couldn't be met by any design.
+- Still wrong / missing: build 42 µs vs a 7 µs budget; warm 2x off goal 6; error paths of
+  entity errors dropped; no router entry point; no entity reuse; mutations not checked.

@@ -1,0 +1,279 @@
+//! The new pipeline end to end, in process: fast-qp plans, fast-exec runs, subgraph bodies are
+//! recorded once from the in-process bench subgraphs and replayed.
+//!
+//! ```text
+//! cargo bench -p fast-exec --bench pipeline -- [filter] [--iters N]
+//! ```
+//!
+//! Checks the client output against `benches/fixtures/<workload>/output.json` (the current
+//! pipeline's output, byte for byte) before timing. Prints per request: cold (parse + plan +
+//! print, program build, first run) and warm (CPU time p50/p10/p90, allocations, peak bytes).
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use fast_exec::{Outgoing, Run};
+use fast_qp::{op, plan, print, schema};
+
+struct Counting;
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(live, Ordering::Relaxed);
+        }
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if COUNTING.load(Ordering::Relaxed) {
+            LIVE.fetch_sub(
+                layout.size().min(LIVE.load(Ordering::Relaxed)),
+                Ordering::Relaxed,
+            );
+        }
+        System.dealloc(ptr, layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
+        if COUNTING.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            let live = LIVE.fetch_add(new, Ordering::Relaxed) + new;
+            LIVE.fetch_sub(layout.size().min(live), Ordering::Relaxed);
+            PEAK.fetch_max(live, Ordering::Relaxed);
+        }
+        System.realloc(ptr, layout, new)
+    }
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+struct Workload {
+    name: &'static str,
+    sdl: &'static str,
+    query: &'static str,
+    variables: &'static [u8],
+    reference: Option<Vec<u8>>,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let iters: usize = args
+        .iter()
+        .position(|a| a == "--iters")
+        .and_then(|i| args.get(i + 1))
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(2000);
+    let filters: Vec<&String> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--iters"))
+        .map(|(_, a)| a)
+        .collect();
+    let selected = |n: &str| filters.is_empty() || filters.iter().any(|f| n.contains(f.as_str()));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/fixtures");
+    let read = |p: &str| leak(std::fs::read_to_string(root.join(p)).unwrap());
+
+    let workloads = vec![
+        Workload {
+            name: "bench_op",
+            sdl: read("bench/supergraph.graphql"),
+            query: read("bench/operation.graphql"),
+            variables: b"",
+            reference: std::fs::read(fixtures.join("bench_op/output.json")).ok(),
+        },
+        Workload {
+            name: "search",
+            sdl: read("e2e/src/issues/supergraph.1309.graphql"),
+            query: "{ listings { id rank pet { __typename id name ... on Cat { whiskers } ... on Dog { tricks } } } }",
+            variables: b"",
+            reference: std::fs::read(fixtures.join("search/output.json")).ok(),
+        },
+    ];
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let _server = runtime.block_on(async {
+        std::env::set_var("HOST", "127.0.0.1");
+        let server = subgraphs::start_subgraphs_server(Some(port));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        server
+    });
+    let client = reqwest::Client::new();
+
+    for w in workloads.iter().filter(|w| selected(w.name)) {
+        let s = schema::load(w.sdl).unwrap();
+        let o = op::parse(w.query, &s).unwrap();
+        let p = plan::plan(&s, &o);
+        let reqs = print::requests(&p);
+        let program = fast_exec::build(&s, &p, &reqs);
+
+        // record the bodies, keyed by request body
+        let mut bodies: HashMap<Vec<u8>, Bytes> = HashMap::new();
+        let output = {
+            let mut run = Run::new(&program, &s, w.variables);
+            let mut out = Vec::new();
+            while !run.is_done() {
+                out.clear();
+                run.ready(&mut out);
+                for Outgoing { request, body } in out.drain(..) {
+                    let r = &program.requests[request as usize];
+                    let url = format!("http://127.0.0.1:{port}/{}", r.sg_name);
+                    let got = runtime.block_on(async {
+                        client
+                            .post(&url)
+                            .header("content-type", "application/json")
+                            .body(body.clone())
+                            .send()
+                            .await
+                            .unwrap()
+                            .bytes()
+                            .await
+                            .unwrap()
+                    });
+                    if std::env::var("SHOW_REQUESTS").is_ok() {
+                        println!(
+                            "> {}: {}\n< {}",
+                            r.sg_name,
+                            String::from_utf8_lossy(&body),
+                            String::from_utf8_lossy(&got[..got.len().min(400)])
+                        );
+                    }
+                    bodies.insert(body, got.clone());
+                    run.complete(request, got);
+                }
+            }
+            run.finish()
+        };
+        match &w.reference {
+            Some(r) if r.trim_ascii() == output.as_slice() => {
+                println!("{}: output matches the reference", w.name)
+            }
+            Some(r) => {
+                let r = r.trim_ascii();
+                let at = r
+                    .iter()
+                    .zip(&output)
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(r.len().min(output.len()));
+                let from = at.saturating_sub(120);
+                println!(
+                    "{}: OUTPUT DIFFERS at byte {at}\n  want …{}\n  got  …{}",
+                    w.name,
+                    String::from_utf8_lossy(&r[from..(at + 120).min(r.len())]),
+                    String::from_utf8_lossy(&output[from..(at + 120).min(output.len())])
+                );
+                if std::env::var("SHOW_OUTPUT").is_ok() {
+                    println!("{}", String::from_utf8_lossy(&output));
+                }
+                continue;
+            }
+            None => println!(
+                "{}: no reference\n{}",
+                w.name,
+                String::from_utf8_lossy(&output)
+            ),
+        }
+
+        // cold
+        let mut cold = Vec::new();
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let o = op::parse(w.query, &s).unwrap();
+            let p = plan::plan(&s, &o);
+            let reqs = print::requests(&p);
+            let t1 = Instant::now();
+            let program = fast_exec::build(&s, &p, &reqs);
+            let t2 = Instant::now();
+            let out = replay(&program, &s, w.variables, &bodies);
+            let t3 = Instant::now();
+            assert_eq!(out, output);
+            cold.push((t1 - t0, t2 - t1, t3 - t2));
+        }
+        cold.sort_by_key(|c| c.0 + c.1 + c.2);
+        let (a, b, c) = cold[cold.len() / 2];
+        println!(
+            "  cold: parse+plan+print {:?}, build {:?}, first run {:?}: {:.1}% over the planner",
+            a,
+            b,
+            c,
+            (b + c).as_secs_f64() * 100.0 / a.as_secs_f64()
+        );
+
+        // warm
+        for _ in 0..100 {
+            replay(&program, &s, w.variables, &bodies);
+        }
+        let mut times = Vec::with_capacity(iters);
+        let (mut allocs, mut peak) = (0, 0);
+        for i in 0..iters {
+            let count = i == iters - 1;
+            if count {
+                ALLOCS.store(0, Ordering::Relaxed);
+                LIVE.store(0, Ordering::Relaxed);
+                PEAK.store(0, Ordering::Relaxed);
+                COUNTING.store(true, Ordering::Relaxed);
+            }
+            let t = Instant::now();
+            let out = replay(&program, &s, w.variables, &bodies);
+            times.push(t.elapsed());
+            if count {
+                COUNTING.store(false, Ordering::Relaxed);
+                allocs = ALLOCS.load(Ordering::Relaxed);
+                peak = PEAK.load(Ordering::Relaxed);
+            }
+            std::hint::black_box(out);
+        }
+        times.sort();
+        let pct = |p: usize| times[times.len() * p / 100];
+        println!(
+            "  warm: p50 {:?} p10 {:?} p90 {:?}, {} allocations, peak {} bytes, output {} bytes",
+            pct(50),
+            pct(10),
+            pct(90),
+            allocs,
+            peak,
+            output.len()
+        );
+    }
+}
+
+fn replay(
+    program: &fast_exec::Program,
+    s: &schema::Schema,
+    variables: &[u8],
+    bodies: &HashMap<Vec<u8>, Bytes>,
+) -> Vec<u8> {
+    let mut run = Run::new(program, s, variables);
+    let mut out = Vec::new();
+    while !run.is_done() {
+        out.clear();
+        run.ready(&mut out);
+        for Outgoing { request, body } in out.drain(..) {
+            let got = bodies.get(&body).expect("a recorded body").clone();
+            run.complete(request, got);
+        }
+    }
+    run.finish()
+}

@@ -4,6 +4,7 @@ members = [
   "lib/graphql-tools",
   "lib/hive-console-sdk",
   "lib/fast-qp",
+  "lib/fast-exec",
   "bin/dev-cli",
   "bin/router",
   "bin/differential",
@@ -27,6 +28,14 @@ debug = true
 [profile.memprof]
 inherits = "release"
 lto = false
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"
+
+# Thin LTO for perf A/B while iterating: a few minutes to build, within ~1% of fat LTO
+[profile.bench-fast]
+inherits = "release"
+lto = "thin"
 codegen-units = 16
 incremental = true
 debug = "line-tables-only"
