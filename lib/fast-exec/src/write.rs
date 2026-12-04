@@ -87,6 +87,11 @@ impl Writer<'_, '_, '_> {
             } else {
                 self.run.arena.cells[(first + e.field as u32) as usize]
             };
+            // most entries: a scalar the subgraph sent, copied as it is
+            if let (EntryKind::Scalar, 0, Cell::Raw(span)) = (e.kind, e.depth, cell) {
+                put(out, self.run.arena.json(span));
+                continue;
+            }
             if self.value(e, cell, 0, out).is_err() {
                 out.truncate(mark);
                 return Err(Null);
