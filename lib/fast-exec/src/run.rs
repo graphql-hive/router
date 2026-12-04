@@ -7,7 +7,9 @@ use fast_qp::lex::FxMap;
 use fast_qp::schema::{Schema, TypeId, NONE};
 
 use crate::parse::{self, parse_body};
-use crate::program::{Alias, Path, Program, RepField, RequestKind, When, NO_CLASS, NO_FIELD};
+use crate::program::{
+    Alias, Path, Program, RepField, RequestKind, When, NO_CLASS, NO_FIELD, NO_SET,
+};
 use crate::store::{Arena, Cell};
 
 /// A subgraph request to send
@@ -27,11 +29,21 @@ pub struct Run<'p, 's> {
     pub(crate) program: &'p Program,
     pub(crate) schema: &'p Schema<'s>,
     pub(crate) arena: Arena,
-    /// Client variables JSON and where each variable's value is in it
+    /// Client variables JSON
     variables: &'p [u8],
-    var_spans: Vec<Option<(u32, u32)>>,
-    pub(crate) cond_ok: Vec<bool>,
     pub(crate) root: Cell,
+    left: usize,
+    /// Everything else a run needs, kept with the pooled arena so a run allocates nothing
+    pub(crate) s: Scratch,
+}
+
+/// The per-run buffers, pooled with the arena.
+#[derive(Default)]
+pub struct Scratch {
+    /// Where each variable's value is in the client's variables
+    var_spans: Vec<Option<(u32, u32)>>,
+    values: Vec<bool>,
+    pub(crate) cond_ok: Vec<bool>,
     state: Vec<State>,
     /// unfinished dependencies per request
     waiting_on: Vec<u32>,
@@ -39,36 +51,57 @@ pub struct Run<'p, 's> {
     targets: Vec<Vec<Vec<(u32, u32)>>>,
     /// Errors so far, as JSON array elements separated by commas
     pub(crate) errors: Vec<u8>,
-    left: usize,
     seen: FxMap<u64, u32>,
     found: Vec<Cell>,
     frontier: Vec<Cell>,
+    next: Vec<Cell>,
+}
+
+impl Scratch {
+    pub fn clear(&mut self) {
+        self.var_spans.clear();
+        self.values.clear();
+        self.cond_ok.clear();
+        self.state.clear();
+        self.waiting_on.clear();
+        for t in &mut self.targets {
+            t.clear();
+        }
+        self.errors.clear();
+        self.seen.clear();
+        self.found.clear();
+        self.frontier.clear();
+        self.next.clear();
+    }
+
+    pub fn kept_bytes(&self) -> usize {
+        self.errors.capacity()
+            + (self.found.capacity() + self.frontier.capacity() + self.next.capacity()) * 16
+    }
 }
 
 impl<'p, 's> Run<'p, 's> {
     /// `variables`: the client's `variables` JSON object (or empty).
     pub fn new(program: &'p Program, schema: &'p Schema<'s>, variables: &'p [u8]) -> Self {
         let n = program.requests.len();
+        let mut arena = Arena::take();
+        let mut s = std::mem::take(&mut arena.run);
+        s.var_spans.resize(program.vars.len(), None);
+        s.cond_ok.resize(program.conds.len(), true);
+        s.state.resize(n, State::Waiting);
+        s.waiting_on
+            .extend(program.requests.iter().map(|r| r.deps.len() as u32));
+        if s.targets.len() < n {
+            s.targets.resize_with(n, Vec::new);
+        }
         let mut run = Run {
             program,
             schema,
-            arena: Arena::take(),
+            arena,
             variables,
-            var_spans: vec![None; program.vars.len()],
-            cond_ok: vec![true; program.conds.len()],
             root: Cell::Missing,
-            state: vec![State::Waiting; n],
-            waiting_on: program
-                .requests
-                .iter()
-                .map(|r| r.deps.len() as u32)
-                .collect(),
-            targets: (0..n).map(|_| Vec::new()).collect(),
-            errors: Vec::new(),
             left: n,
-            seen: FxMap::default(),
-            found: Vec::new(),
-            frontier: Vec::new(),
+            s,
         };
         run.read_variables();
         run
@@ -77,32 +110,34 @@ impl<'p, 's> Run<'p, 's> {
     fn read_variables(&mut self) {
         if !self.variables.is_empty() {
             let vars = &self.program.vars;
-            let spans = &mut self.var_spans;
+            let spans = &mut self.s.var_spans;
             parse::object_entries(self.variables, |key, start, end| {
                 if let Some(i) = vars.iter().position(|v| v.name.as_bytes() == key) {
                     spans[i] = Some((start, end));
                 }
             });
         }
-        let values: Vec<bool> = self
-            .program
-            .vars
-            .iter()
-            .zip(&self.var_spans)
-            .map(|(v, span)| match span {
-                Some((a, b)) => &self.variables[*a as usize..*b as usize] == b"true",
-                None => v.default_bool.unwrap_or(false),
-            })
-            .collect();
+        let variables = self.variables;
+        let s = &mut self.s;
+        s.values.extend(
+            self.program
+                .vars
+                .iter()
+                .zip(&s.var_spans)
+                .map(|(v, span)| match span {
+                    Some((a, b)) => &variables[*a as usize..*b as usize] == b"true",
+                    None => v.default_bool.unwrap_or(false),
+                }),
+        );
         for (i, atoms) in self.program.conds.iter().enumerate() {
-            self.cond_ok[i] = atoms.iter().all(|&(v, want)| values[v as usize] == want);
+            s.cond_ok[i] = atoms.iter().all(|&(v, want)| s.values[v as usize] == want);
         }
     }
 
     fn holds(&self, when: &When) -> bool {
         match when {
             None => true,
-            Some(ids) => ids.iter().any(|&c| self.cond_ok[c as usize]),
+            Some(ids) => ids.iter().any(|&c| self.s.cond_ok[c as usize]),
         }
     }
 
@@ -114,14 +149,14 @@ impl<'p, 's> Run<'p, 's> {
     /// finished on the spot (and may make more ready).
     pub fn ready(&mut self, out: &mut Vec<Outgoing>) {
         let mut i = 0;
-        while i < self.state.len() {
-            if self.state[i] != State::Waiting || self.waiting_on[i] != 0 {
+        while i < self.s.state.len() {
+            if self.s.state[i] != State::Waiting || self.s.waiting_on[i] != 0 {
                 i += 1;
                 continue;
             }
             match self.prepare(i as u32) {
                 Some(body) => {
-                    self.state[i] = State::Sent;
+                    self.s.state[i] = State::Sent;
                     out.push(Outgoing {
                         request: i as u32,
                         body,
@@ -138,13 +173,10 @@ impl<'p, 's> Run<'p, 's> {
     }
 
     fn finish_request(&mut self, i: u32) {
-        self.state[i as usize] = State::Done;
+        self.s.state[i as usize] = State::Done;
         self.left -= 1;
-        let program = self.program;
-        for (j, r) in program.requests.iter().enumerate() {
-            if r.deps.contains(&i) {
-                self.waiting_on[j] -= 1;
-            }
+        for &j in self.program.requests[i as usize].dependents.iter() {
+            self.s.waiting_on[j as usize] -= 1;
         }
     }
 
@@ -155,11 +187,12 @@ impl<'p, 's> Run<'p, 's> {
         if !self.holds(&r.when) {
             return None;
         }
-        let mut body = Vec::with_capacity(r.head.len() + 256);
+        let hint = r.body_hint.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let mut body = Vec::with_capacity(hint.max(r.head.len() + 64));
         body.extend_from_slice(&r.head);
         let mut comma = false;
         for &v in r.vars.iter() {
-            let Some((a, b)) = self.var_spans[v as usize] else {
+            let Some((a, b)) = self.s.var_spans[v as usize] else {
                 continue;
             };
             if comma {
@@ -170,10 +203,12 @@ impl<'p, 's> Run<'p, 's> {
             body.extend_from_slice(&self.variables[a as usize..b as usize]);
         }
         if let RequestKind::Entities(aliases) = &r.kind {
-            let mut targets = Vec::with_capacity(aliases.len());
+            let mut targets = std::mem::take(&mut self.s.targets[i as usize]);
+            targets.resize_with(aliases.len(), Vec::new);
             let mut any = false;
-            for alias in aliases.iter() {
-                let mut t = Vec::new();
+            for (a, alias) in aliases.iter().enumerate() {
+                let mut t = std::mem::take(&mut targets[a]);
+                t.clear();
                 if self.holds(&alias.when) {
                     if comma {
                         body.push(b',');
@@ -190,22 +225,24 @@ impl<'p, 's> Run<'p, 's> {
                         any = true;
                     }
                 }
-                targets.push(t);
+                targets[a] = t;
             }
+            self.s.targets[i as usize] = targets;
             if !any {
                 return None;
             }
-            self.targets[i as usize] = targets;
         }
         body.extend_from_slice(b"}}");
+        r.body_hint
+            .store(body.len() as u32, std::sync::atomic::Ordering::Relaxed);
         Some(body)
     }
 
     /// Finds the entity targets of an alias and writes their representations into `body`,
     /// each distinct one once. Returns how many it wrote.
     fn collect(&mut self, alias: &Alias, body: &mut Vec<u8>, targets: &mut Vec<(u32, u32)>) -> u32 {
-        self.seen.clear();
-        let mut found = std::mem::take(&mut self.found);
+        self.s.seen.clear();
+        let mut found = std::mem::take(&mut self.s.found);
         found.clear();
         for path in alias.paths.iter() {
             self.walk(path, &mut found);
@@ -216,13 +253,16 @@ impl<'p, 's> Run<'p, 's> {
             let Cell::Object { first, .. } = cell else {
                 continue;
             };
-            let ty = self.type_of(first, typename);
-            let Some(rep) = alias
-                .reps
-                .iter()
-                .find(|r| ty != NONE && r.types.binary_search(&ty).is_ok())
-                .or_else(|| (ty == NONE && alias.reps.len() == 1).then(|| &alias.reps[0]))
-            else {
+            let name = self.typename(first, typename);
+            let rep = match name {
+                Some(n) => alias
+                    .reps
+                    .iter()
+                    .find(|r| r.names.iter().any(|t| &**t == n)),
+                None if alias.reps.len() == 1 => Some(&alias.reps[0]),
+                None => None,
+            };
+            let Some(rep) = rep else {
                 continue;
             };
             let start = body.len();
@@ -248,19 +288,19 @@ impl<'p, 's> Run<'p, 's> {
             }
             body.push(b'}');
             let h = hash(&body[rep_start..]);
-            match self.seen.get(&h) {
+            match self.s.seen.get(&h) {
                 Some(&idx) => {
                     body.truncate(start);
                     targets.push((first, idx));
                 }
                 None => {
-                    self.seen.insert(h, count);
+                    self.s.seen.insert(h, count);
                     targets.push((first, count));
                     count += 1;
                 }
             }
         }
-        self.found = found;
+        self.s.found = found;
         count
     }
 
@@ -346,6 +386,16 @@ impl<'p, 's> Run<'p, 's> {
         }
     }
 
+    /// The `__typename` of the object at `first`, without quotes
+    #[inline]
+    pub(crate) fn typename(&self, first: u32, typename: u16) -> Option<&[u8]> {
+        if typename == NO_FIELD {
+            return None;
+        }
+        self.arena
+            .plain_str(self.arena.cells[(first + typename as u32) as usize])
+    }
+
     /// The type of the object at `first` from its `__typename` cell, `NONE` when unknown
     pub(crate) fn type_of(&self, first: u32, typename: u16) -> TypeId {
         if typename == NO_FIELD {
@@ -361,16 +411,12 @@ impl<'p, 's> Run<'p, 's> {
             .unwrap_or(NONE)
     }
 
-    fn fits(&self, ty: TypeId, on: TypeId) -> bool {
-        ty == on || (ty != NONE && self.schema.ty(on).possible.iter().any(|&(o, _)| o == ty))
-    }
-
     /// The objects at the end of `path`, lists flattened, into `out`.
     fn walk(&mut self, path: &Path, out: &mut Vec<Cell>) {
-        let mut frontier = std::mem::take(&mut self.frontier);
+        let mut frontier = std::mem::take(&mut self.s.frontier);
+        let mut next = std::mem::take(&mut self.s.next);
         frontier.clear();
         frontier.push(self.root);
-        let mut next: Vec<Cell> = Vec::new();
         for step in path.iter() {
             next.clear();
             for &cell in &frontier {
@@ -387,18 +433,20 @@ impl<'p, 's> Run<'p, 's> {
         for &cell in &frontier {
             flatten(&self.arena, cell, out);
         }
-        self.frontier = frontier;
+        self.s.frontier = frontier;
+        self.s.next = next;
     }
 
-    fn step(&self, cell: Cell, on: TypeId, field: u16, out: &mut Vec<Cell>) {
+    fn step(&self, cell: Cell, on: u32, field: u16, out: &mut Vec<Cell>) {
         match cell {
             Cell::Object { class, first } => {
                 if field == NO_FIELD {
                     return;
                 }
-                if on != NONE {
-                    let ty = self.type_of(first, self.program.classes[class as usize].typename);
-                    if !self.fits(ty, on) {
+                if on != NO_SET {
+                    let tn = self.typename(first, self.program.classes[class as usize].typename);
+                    let names = &self.program.type_sets[on as usize];
+                    if !tn.is_some_and(|n| names.iter().any(|t| &**t == n)) {
                         return;
                     }
                 }
@@ -428,14 +476,12 @@ impl<'p, 's> Run<'p, 's> {
             }
             None => self.add_error(i, "Failed to parse the subgraph response"),
         }
-        self.targets[i as usize].clear();
         self.finish_request(i);
     }
 
     /// Request `i` failed without a body.
     pub fn fail(&mut self, i: u32, message: &str) {
         self.add_error(i, message);
-        self.targets[i as usize].clear();
         self.finish_request(i);
     }
 
@@ -457,17 +503,17 @@ impl<'p, 's> Run<'p, 's> {
                 }
             }
             RequestKind::Query(path) => {
-                let mut found = std::mem::take(&mut self.found);
+                let mut found = std::mem::take(&mut self.s.found);
                 found.clear();
                 self.walk(path, &mut found);
                 for &cell in &found {
                     let _ = self.arena.merge(&program.widths, cell, data);
                 }
-                self.found = found;
+                self.s.found = found;
             }
             RequestKind::Entities(aliases) => {
                 for (a, alias) in aliases.iter().enumerate() {
-                    let Some(targets) = self.targets[i as usize].get(a) else {
+                    let Some(targets) = self.s.targets[i as usize].get(a) else {
                         continue;
                     };
                     let list = self.arena.cells[(data_first + alias.field as u32) as usize];
@@ -494,16 +540,16 @@ impl<'p, 's> Run<'p, 's> {
 
     fn add_error(&mut self, i: u32, message: &str) {
         let sg = &self.program.requests[i as usize].sg_name;
-        if !self.errors.is_empty() {
-            self.errors.push(b',');
+        if !self.s.errors.is_empty() {
+            self.s.errors.push(b',');
         }
-        self.errors.extend_from_slice(b"{\"message\":");
-        crate::program::json_string(&mut self.errors, message);
-        self.errors.extend_from_slice(
+        self.s.errors.extend_from_slice(b"{\"message\":");
+        crate::program::json_string(&mut self.s.errors, message);
+        self.s.errors.extend_from_slice(
             b",\"extensions\":{\"code\":\"SUBGRAPH_REQUEST_FAILURE\",\"serviceName\":",
         );
-        crate::program::json_string(&mut self.errors, sg);
-        self.errors.extend_from_slice(b"}}");
+        crate::program::json_string(&mut self.s.errors, sg);
+        self.s.errors.extend_from_slice(b"}}");
     }
 
     /// The errors of a body, its array at `a..b`.
@@ -514,23 +560,31 @@ impl<'p, 's> Run<'p, 's> {
             RequestKind::Entities(_)
         );
         parse::array_items(&bytes[a as usize..b as usize], |item| {
-            if !self.errors.is_empty() {
-                self.errors.push(b',');
+            if !self.s.errors.is_empty() {
+                self.s.errors.push(b',');
             }
             if entity {
                 // ponytail: entity error paths are dropped, remap them to the entity targets
-                crate::errors::without_path(item, &mut self.errors);
+                crate::errors::without_path(item, &mut self.s.errors);
             } else {
-                self.errors.extend_from_slice(item);
+                self.s.errors.extend_from_slice(item);
             }
         });
     }
 
     /// Writes the client response and gives the arena back.
     pub fn finish(mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4096);
+        let hint = self
+            .program
+            .output_hint
+            .load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let mut out = Vec::with_capacity(hint.max(64));
         crate::write::response(&mut self, &mut out);
-        let arena = std::mem::take(&mut self.arena);
+        self.program
+            .output_hint
+            .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);
+        let mut arena = std::mem::take(&mut self.arena);
+        arena.run = std::mem::take(&mut self.s);
         arena.give_back();
         out
     }
