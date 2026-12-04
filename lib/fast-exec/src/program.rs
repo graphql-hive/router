@@ -139,6 +139,9 @@ pub struct Request {
     pub kind: RequestKind,
     /// Where it merges, as errors name it (`users.@.reviews`); `None` at the root
     pub affected_path: Option<Box<str>>,
+    /// A mutation's root request: the root cells its fields fill. The next one only goes when
+    /// these didn't make `data` null.
+    pub root_cells: Box<[u16]>,
 }
 
 pub enum RequestKind {
@@ -661,6 +664,36 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
     }
 
+    /// The root cells a root request's fields fill, found by their response keys
+    fn root_cells(&mut self, r: &Printed) -> Box<[u16]> {
+        let p = self.p;
+        let class = self.final_class(0);
+        let keys = &self.classes_out[class as usize].keys;
+        let mut cells = Vec::new();
+        let mut stack: Vec<u32> = r.aliases[0]
+            .fetches
+            .iter()
+            .map(|&f| p.nodes[p.fetches[f as usize].root as usize].first)
+            .collect();
+        while let Some(n) = stack.pop() {
+            if n == NONE {
+                continue;
+            }
+            let node = &p.nodes[n as usize];
+            stack.push(node.next);
+            let PKind::Field(fid) = node.kind else {
+                // `@include` / `@skip` wrappers hold fields too
+                stack.push(node.first);
+                continue;
+            };
+            let key = p.op.keys.name(p.op.fields[fid as usize].key);
+            if let Some(at) = keys.iter().position(|k| &*k.name == key) {
+                cells.push(at as u16);
+            }
+        }
+        cells.into()
+    }
+
     fn final_class(&mut self, c: u32) -> u32 {
         let r = self.find(c);
         self.final_ids[r as usize]
@@ -705,6 +738,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             json_string(&mut head, &r.text);
             head.extend_from_slice(b",\"variables\":{");
             let vars = used_vars(&r.text, &self.vars);
+            let root_cells = if at_root && p.op.mutation {
+                self.root_cells(r)
+            } else {
+                Box::default()
+            };
             let (when, class, kind) = if !r.entity {
                 let when = self.when(&r.aliases[0].fetches);
                 if at_root {
@@ -757,6 +795,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let affected_path = (!at_root).then(|| self.affected_path(first.path));
             out.push(Request {
                 affected_path,
+                root_cells,
                 dependents: Box::new([]),
                 body_hint: Default::default(),
                 sg: r.sg,

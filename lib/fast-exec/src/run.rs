@@ -23,6 +23,8 @@ enum State {
     Waiting,
     Sent,
     Done,
+    /// Finished without being sent: its condition was off, or nothing to send
+    Skipped,
 }
 
 /// What a subgraph body turned out to be
@@ -57,6 +59,8 @@ pub struct Scratch {
     values: Vec<bool>,
     pub(crate) cond_ok: Vec<bool>,
     state: Vec<State>,
+    /// A mutation field made `data` null, nothing more is sent
+    stopped: bool,
     /// unfinished dependencies per request
     waiting_on: Vec<u32>,
     /// entity targets of each sent request: per alias (target block, entity index)
@@ -77,6 +81,7 @@ impl Scratch {
         self.values.clear();
         self.cond_ok.clear();
         self.state.clear();
+        self.stopped = false;
         self.waiting_on.clear();
         for t in &mut self.targets {
             t.clear();
@@ -172,7 +177,25 @@ impl<'p, 's> Run<'p, 's> {
                 i += 1;
                 continue;
             }
-            match self.prepare(i as u32) {
+            // a mutation stops at the field that made `data` null: the rest never run
+            let next_field = !self.program.requests[i].root_cells.is_empty()
+                && !self.program.requests[i].deps.is_empty();
+            if next_field && !self.s.stopped {
+                // the fields so far are final once everything not after this one is in
+                if self.others_pending(i) {
+                    i += 1;
+                    continue;
+                }
+                if self.data_is_null() {
+                    self.s.stopped = true;
+                }
+            }
+            let body = if self.s.stopped {
+                None
+            } else {
+                self.prepare(i as u32)
+            };
+            match body {
                 Some(body) => {
                     self.s.state[i] = State::Sent;
                     out.push(Outgoing {
@@ -190,8 +213,45 @@ impl<'p, 's> Run<'p, 's> {
         }
     }
 
+    /// Whether a request that doesn't wait on `i` (even through others) isn't finished yet.
+    /// ponytail: a fixpoint over the requests per mutation field, fine for mutation sizes
+    fn others_pending(&self, i: usize) -> bool {
+        let requests = &self.program.requests;
+        let mut after = vec![false; requests.len()];
+        after[i] = true;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (j, r) in requests.iter().enumerate() {
+                if !after[j] && r.deps.iter().any(|&d| after[d as usize]) {
+                    after[j] = true;
+                    changed = true;
+                }
+            }
+        }
+        (0..requests.len())
+            .any(|j| !after[j] && matches!(self.s.state[j], State::Waiting | State::Sent))
+    }
+
+    /// Whether the mutation fields done so far make `data` null
+    fn data_is_null(&self) -> bool {
+        let done = |cell: u16| {
+            self.program
+                .requests
+                .iter()
+                .enumerate()
+                .any(|(j, r)| self.s.state[j] == State::Done && r.root_cells.contains(&cell))
+        };
+        crate::write::root_is_null(self, done)
+    }
+
     fn finish_request(&mut self, i: u32) {
-        self.s.state[i as usize] = State::Done;
+        let state = &mut self.s.state[i as usize];
+        *state = if *state == State::Sent {
+            State::Done
+        } else {
+            State::Skipped
+        };
         self.left -= 1;
         for &j in self.program.requests[i as usize].dependents.iter() {
             self.s.waiting_on[j as usize] -= 1;
