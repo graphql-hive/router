@@ -188,7 +188,7 @@ impl<'p, 's> Run<'p, 's> {
             return None;
         }
         let hint = r.body_hint.load(std::sync::atomic::Ordering::Relaxed) as usize;
-        let mut body = Vec::with_capacity(hint.max(r.head.len() + 64));
+        let mut body = Vec::with_capacity(hint.max(r.head.len()) + 64);
         body.extend_from_slice(&r.head);
         let mut comma = false;
         for &v in r.vars.iter() {
@@ -578,7 +578,8 @@ impl<'p, 's> Run<'p, 's> {
             .program
             .output_hint
             .load(std::sync::atomic::Ordering::Relaxed) as usize;
-        let mut out = Vec::with_capacity(hint.max(64));
+        // slack for the writer's word copies past the end, so the last one doesn't double it
+        let mut out = Vec::with_capacity(hint + 64);
         crate::write::response(&mut self, &mut out);
         self.program
             .output_hint
@@ -607,7 +608,7 @@ pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
         Cell::Missing | Cell::Null => out.extend_from_slice(b"null"),
         Cell::True => out.extend_from_slice(b"true"),
         Cell::False => out.extend_from_slice(b"false"),
-        Cell::Raw(span) => out.extend_from_slice(arena.json(span)),
+        Cell::Raw(span) => crate::write::put(out, arena.json(span)),
         // objects in a key are written by their fields, see `write_rep_value`
         Cell::Object { .. } | Cell::List { .. } => out.extend_from_slice(b"null"),
     }

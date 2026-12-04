@@ -24,6 +24,7 @@ static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static FINISH_NS: AtomicUsize = AtomicUsize::new(0);
 static TRACING: AtomicBool = AtomicBool::new(false);
 static TRACES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 thread_local! {
@@ -248,6 +249,7 @@ fn main() {
         for _ in 0..100 {
             replay(&program, &s, w.variables, &bodies);
         }
+        FINISH_NS.store(0, Ordering::Relaxed);
         let mut times = Vec::with_capacity(iters);
         let (mut allocs, mut peak) = (0, 0);
         for i in 0..iters {
@@ -279,13 +281,15 @@ fn main() {
             }
             std::hint::black_box(out);
         }
+        let finish = Duration::from_nanos((FINISH_NS.load(Ordering::Relaxed) / iters) as u64);
         times.sort();
         let pct = |p: usize| times[times.len() * p / 100];
         println!(
-            "  warm: p50 {:?} p10 {:?} p90 {:?}, {} allocations, peak {} bytes, output {} bytes",
+            "  warm: p50 {:?} p10 {:?} p90 {:?} (writing {:?}), {} allocations, peak {} bytes, output {} bytes",
             pct(50),
             pct(10),
             pct(90),
+            finish,
             allocs,
             peak,
             output.len()
@@ -311,5 +315,8 @@ fn replay(
             run.complete(request, got);
         }
     }
-    run.finish()
+    let t = Instant::now();
+    let out = run.finish();
+    FINISH_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+    out
 }
