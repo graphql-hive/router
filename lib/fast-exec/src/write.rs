@@ -214,6 +214,11 @@ impl Writer<'_, '_, '_> {
                     null(out)
                 }
             }
+            // a custom scalar that's an array
+            Cell::List { .. } if e.kind == EntryKind::Scalar => {
+                write_cell_raw(&self.run.arena, cell, out);
+                Ok(())
+            }
             Cell::Object { .. } | Cell::List { .. } => null(out),
             _ if e.kind == EntryKind::Object => null(out),
             _ => {
