@@ -1550,6 +1550,11 @@ impl<'graph> Graph<'graph> {
                         .get(field_move.name)
                         .cloned()
                         .unwrap_or_default();
+                    // A field narrowed in this subgraph is read with the type it has here, so
+                    // what's provided under it is for that type, like its own `@provides`.
+                    if let Some(to) = self.graph[target].narrowed_field_type() {
+                        below = below.on_type(to);
+                    }
                     // The field's own `@provides` counts on every path.
                     if let Some(own) = ctx.provides.get(&edge_index) {
                         below.merge(own.clone());

@@ -1031,3 +1031,32 @@ fn fragments_under_a_provided_field_stay_apart_for_a_subgraph_without_one_type(
 
     Ok(())
 }
+
+/// `item` is `Media` in the supergraph and `Book` in a, where there's no `Media`. a's provides
+/// reads `item { title }` on `Book`, the planner used to look for `Media` in a and panic while
+/// building, for every operation on that supergraph.
+#[test]
+fn provides_through_a_field_narrowed_in_that_subgraph() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/provides-narrowed-nested.supergraph.graphql",
+        parse_operation("{ shelf { item { title } } }"),
+    )?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Fetch(service: "a") {
+        {
+          shelf {
+            item {
+              __typename
+              ... on Book {
+                title
+              }
+            }
+          }
+        }
+      },
+    },
+    "#);
+    Ok(())
+}

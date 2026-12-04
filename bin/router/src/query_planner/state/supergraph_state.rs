@@ -1376,6 +1376,24 @@ pub struct SupergraphField {
     pub argument_types: HashMap<String, TypeNode>,
 }
 
+impl SupergraphField {
+    /// The named type it returns in `graph_id`: the `@join__field(type:)` of that subgraph when
+    /// there's one, like `Book` for a `Media` field the subgraph narrowed, the supergraph's
+    /// otherwise. A field set of a subgraph is read with its types, it may not have the others.
+    pub fn inner_type_in(&self, graph_id: Option<&str>) -> &str {
+        graph_id
+            .and_then(|graph_id| {
+                self.join_field
+                    .iter()
+                    .find(|join_field| join_field.graph_id.as_deref() == Some(graph_id))
+            })
+            .and_then(|join_field| join_field.type_in_graph.as_ref())
+            .map_or(self.field_type.inner_type(), |type_in_graph| {
+                type_in_graph.inner_type()
+            })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum TypeNode {
     List(Box<TypeNode>),
