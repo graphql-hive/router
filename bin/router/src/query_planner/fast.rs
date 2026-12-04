@@ -693,7 +693,7 @@ fn name_requests(
                 } else {
                     b"query"
                 });
-                &text[..]
+                text
             }
         };
         head.push(b' ');
