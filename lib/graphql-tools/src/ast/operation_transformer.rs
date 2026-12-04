@@ -163,6 +163,7 @@ pub trait OperationTransformer<'a, T: Text<'a> + Clone> {
         }
 
         Transformed::Replace(Query {
+            description: node.description.clone(),
             directives: directives.replace_or_else(|| node.directives.clone()),
             selection_set: SelectionSet {
                 items: selections.replace_or_else(|| node.selection_set.items.clone()),
@@ -195,6 +196,7 @@ pub trait OperationTransformer<'a, T: Text<'a> + Clone> {
         }
 
         Transformed::Replace(Mutation {
+            description: node.description.clone(),
             directives: directives.replace_or_else(|| node.directives.clone()),
             selection_set: SelectionSet {
                 items: selections.replace_or_else(|| node.selection_set.items.clone()),
@@ -230,6 +232,7 @@ pub trait OperationTransformer<'a, T: Text<'a> + Clone> {
         }
 
         Transformed::Replace(Subscription {
+            description: node.description.clone(),
             directives: directives.replace_or_else(|| node.directives.clone()),
             selection_set: SelectionSet {
                 items: selections.replace_or_else(|| node.selection_set.items.clone()),
@@ -261,6 +264,7 @@ pub trait OperationTransformer<'a, T: Text<'a> + Clone> {
         }
 
         Transformed::Replace(FragmentDefinition {
+            description: fragment.description.clone(),
             directives: directives.replace_or_else(|| fragment.directives.clone()),
             selection_set: SelectionSet {
                 items: selections.replace_or_else(|| fragment.selection_set.items.clone()),
@@ -479,6 +483,7 @@ pub trait OperationTransformer<'a, T: Text<'a> + Clone> {
             } else {
                 return TransformedValue::Replace(VariableDefinition {
                     position: variable_definition.position,
+                    description: variable_definition.description.clone(),
                     name: variable_definition.name.clone(),
                     var_type: variable_definition.var_type.clone(),
                     default_value: Some(transformed_default_value.replace_or_else(|| value)),

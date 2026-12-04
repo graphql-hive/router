@@ -107,6 +107,7 @@ pub fn query<'a, T: Text<'a>>(
         .map(
             |(position, (name, variable_definitions, directives, selection_set))| Query {
                 position,
+                description: None,
                 name,
                 selection_set,
                 variable_definitions,
@@ -136,20 +137,20 @@ pub fn operation_common<'a, T: Text<'a>>(
                     .with(many1(
                         (
                             position(),
-                            // The description has no meaning for execution, so it is not kept.
-                            optional(parser(string))
-                                .with(punct("$"))
-                                .with(name::<'a, T>())
-                                .skip(punct(":")),
+                            optional(parser(string)),
+                            punct("$").with(name::<'a, T>()).skip(punct(":")),
                             parser(parse_type),
                             optional(punct("=").with(parser(default_value))),
                         )
                             .map(
-                                |(position, name, var_type, default_value)| VariableDefinition {
-                                    position,
-                                    name,
-                                    var_type,
-                                    default_value,
+                                |(position, description, name, var_type, default_value)| {
+                                    VariableDefinition {
+                                        position,
+                                        description,
+                                        name,
+                                        var_type,
+                                        default_value,
+                                    }
                                 },
                             ),
                     ))
@@ -173,6 +174,7 @@ pub fn mutation<'a, T: Text<'a>>(
         .map(
             |(position, (name, variable_definitions, directives, selection_set))| Mutation {
                 position,
+                description: None,
                 name,
                 selection_set,
                 variable_definitions,
@@ -192,6 +194,7 @@ pub fn subscription<'a, T: Text<'a>>(
         .map(
             |(position, (name, variable_definitions, directives, selection_set))| Subscription {
                 position,
+                description: None,
                 name,
                 selection_set,
                 variable_definitions,
@@ -230,6 +233,7 @@ pub fn fragment_definition<'a, T: Text<'a>>(
         .map(
             |(position, name, type_condition, directives, selection_set)| FragmentDefinition {
                 position,
+                description: None,
                 name,
                 type_condition,
                 directives,
@@ -246,8 +250,24 @@ pub fn definition<'a, S>(
 where
     S: Text<'a>,
 {
-    parser(operation_definition)
-        .map(Definition::Operation)
+    // a description goes before a named operation or a fragment, never before the `{ ... }`
+    // shorthand. Executing ignores it, tools (like MCP) read it
+    let described = parser(string)
+        .and(
+            parser(query)
+                .map(OperationDefinition::Query)
+                .or(parser(mutation).map(OperationDefinition::Mutation))
+                .or(parser(subscription).map(OperationDefinition::Subscription))
+                .map(Definition::Operation)
+                .or(parser(fragment_definition).map(Definition::Fragment)),
+        )
+        .map(|(description, mut definition)| {
+            definition.set_description(description);
+            definition
+        });
+
+    described
+        .or(parser(operation_definition).map(Definition::Operation))
         .or(parser(fragment_definition).map(Definition::Fragment))
         .parse_stream(input)
         .into_result()
@@ -389,6 +409,60 @@ mod test {
     }
 
     #[test]
+    fn variable_definition_descriptions_are_kept() {
+        let doc = ast(r#"query ("a" $a: Int, """b""" $b: String = "x", $c: ID) { f }"#);
+        let Definition::Operation(OperationDefinition::Query(q)) = &doc.definitions[0] else {
+            panic!("expected a query");
+        };
+        let descriptions: Vec<_> = q
+            .variable_definitions
+            .iter()
+            .map(|v| v.description.as_deref())
+            .collect();
+        assert_eq!(descriptions, vec![Some("a"), Some("b"), None]);
+    }
+
+    #[test]
+    fn operation_and_fragment_descriptions() {
+        let doc = ast(r#"
+            """
+            Gets a user.
+            ---
+            name: get_user
+            """
+            query GetUser { user { ...U } }
+            "a mutation" mutation M { m }
+            "a subscription" subscription S { s }
+            "a fragment" fragment U on User { id }
+            query NoDescription { a }
+        "#);
+        let descriptions: Vec<_> = doc.definitions.iter().map(|d| d.description()).collect();
+        assert_eq!(
+            descriptions,
+            vec![
+                Some("Gets a user.\n---\nname: get_user"),
+                Some("a mutation"),
+                Some("a subscription"),
+                Some("a fragment"),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn descriptions_are_not_printed() {
+        assert_eq!(
+            ast(r#""d" query Q("v" $v: Int) { a(v: $v) } "f" fragment F on T { b }"#).to_string(),
+            ast(r#"query Q($v: Int) { a(v: $v) } fragment F on T { b }"#).to_string(),
+        );
+    }
+
+    #[test]
+    fn description_before_shorthand_is_an_error() {
+        assert!(parse_query::<String>(r#""nope" { a }"#).is_err());
+    }
+
+    #[test]
     fn consume_single_query() {
         let (query, remainder) = consume_definition::<String>("query { a } query { b }").unwrap();
         assert!(matches!(query, Definition::Operation(_)));
@@ -415,7 +489,7 @@ mod test {
         let err = consume_definition::<String>("where a > 1 => 10.0")
             .expect_err("Expected parse to fail with an error");
         let err = format!("{}", err);
-        assert_eq!(err, "Parse error at 1:1\nUnexpected `where[Name]`\nExpected {, query, mutation, subscription or fragment\n");
+        assert_eq!(err, "Parse error at 1:1\nUnexpected `where[Name]`\nExpected StringValue, BlockString, {, query, mutation, subscription or fragment\n");
     }
 
     #[test]

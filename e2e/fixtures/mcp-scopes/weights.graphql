@@ -1,0 +1,6 @@
+query TopWeights {
+  topProducts(first: 1) {
+    upc
+    weight
+  }
+}

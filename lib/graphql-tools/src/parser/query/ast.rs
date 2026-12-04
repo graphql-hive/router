@@ -43,6 +43,8 @@ pub enum Definition<'a, T: Text<'a>> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FragmentDefinition<'a, T: Text<'a>> {
     pub position: Pos,
+    /// Spec-wise it means nothing for execution, it's just text for humans and tools.
+    pub description: Option<String>,
     pub name: T::Value,
     pub type_condition: TypeCondition<'a, T>,
     pub directives: Vec<Directive<'a, T>>,
@@ -60,6 +62,8 @@ pub enum OperationDefinition<'a, T: Text<'a>> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query<'a, T: Text<'a>> {
     pub position: Pos,
+    /// Spec-wise it means nothing for execution, it's just text for humans and tools.
+    pub description: Option<String>,
     pub name: Option<T::Value>,
     pub variable_definitions: Vec<VariableDefinition<'a, T>>,
     pub directives: Vec<Directive<'a, T>>,
@@ -69,6 +73,8 @@ pub struct Query<'a, T: Text<'a>> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mutation<'a, T: Text<'a>> {
     pub position: Pos,
+    /// Spec-wise it means nothing for execution, it's just text for humans and tools.
+    pub description: Option<String>,
     pub name: Option<T::Value>,
     pub variable_definitions: Vec<VariableDefinition<'a, T>>,
     pub directives: Vec<Directive<'a, T>>,
@@ -78,6 +84,8 @@ pub struct Mutation<'a, T: Text<'a>> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Subscription<'a, T: Text<'a>> {
     pub position: Pos,
+    /// Spec-wise it means nothing for execution, it's just text for humans and tools.
+    pub description: Option<String>,
     pub name: Option<T::Value>,
     pub variable_definitions: Vec<VariableDefinition<'a, T>>,
     pub directives: Vec<Directive<'a, T>>,
@@ -93,6 +101,8 @@ pub struct SelectionSet<'a, T: Text<'a>> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariableDefinition<'a, T: Text<'a>> {
     pub position: Pos,
+    /// Spec-wise it means nothing for execution, it's just text for humans and tools.
+    pub description: Option<String>,
     pub name: T::Value,
     pub var_type: Type<'a, T>,
     pub default_value: Option<Value<'a, T>>,
@@ -141,4 +151,38 @@ pub struct InlineFragment<'a, T: Text<'a>> {
     pub type_condition: Option<TypeCondition<'a, T>>,
     pub directives: Vec<Directive<'a, T>>,
     pub selection_set: SelectionSet<'a, T>,
+}
+
+impl<'a, T: Text<'a>> Definition<'a, T> {
+    /// The `"""..."""` text before the definition, if any.
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            Definition::Operation(op) => op.description(),
+            Definition::Fragment(f) => f.description.as_deref(),
+        }
+    }
+
+    pub(crate) fn set_description(&mut self, description: String) {
+        let slot = match self {
+            Definition::Operation(OperationDefinition::Query(q)) => &mut q.description,
+            Definition::Operation(OperationDefinition::Mutation(m)) => &mut m.description,
+            Definition::Operation(OperationDefinition::Subscription(s)) => &mut s.description,
+            // the `{ ... }` shorthand can't have one, grammar never gets here with it
+            Definition::Operation(OperationDefinition::SelectionSet(_)) => return,
+            Definition::Fragment(f) => &mut f.description,
+        };
+        *slot = Some(description);
+    }
+}
+
+impl<'a, T: Text<'a>> OperationDefinition<'a, T> {
+    /// The `"""..."""` text before the operation, if any.
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            OperationDefinition::SelectionSet(_) => None,
+            OperationDefinition::Query(q) => q.description.as_deref(),
+            OperationDefinition::Mutation(m) => m.description.as_deref(),
+            OperationDefinition::Subscription(s) => s.description.as_deref(),
+        }
+    }
 }
