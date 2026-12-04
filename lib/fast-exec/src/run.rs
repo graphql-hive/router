@@ -649,16 +649,29 @@ impl<'p, 's> Run<'p, 's> {
     }
 }
 
+/// The objects in `cell`, lists flattened, into `out`
+#[inline]
 fn flatten(arena: &Arena, cell: Cell, out: &mut Vec<Cell>) {
     match cell {
         Cell::Object { .. } => out.push(cell),
         Cell::List { start, len } => {
-            for i in 0..len {
-                flatten(arena, arena.items[(start + i) as usize], out);
+            let items = arena.list(start, len);
+            out.reserve(items.len());
+            for &item in items {
+                match item {
+                    Cell::Object { .. } => out.push(item),
+                    Cell::List { .. } => flatten_nested(arena, item, out),
+                    _ => {}
+                }
             }
         }
         _ => {}
     }
+}
+
+#[inline(never)]
+fn flatten_nested(arena: &Arena, cell: Cell, out: &mut Vec<Cell>) {
+    flatten(arena, cell, out)
 }
 
 #[inline]
