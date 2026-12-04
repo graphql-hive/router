@@ -51,6 +51,8 @@ pub struct Scratch {
     targets: Vec<Vec<Vec<(u32, u32)>>>,
     /// Errors so far, as JSON array elements separated by commas
     pub(crate) errors: Vec<u8>,
+    /// How many errors `errors` has
+    pub(crate) error_count: usize,
     seen: FxMap<u64, u32>,
     found: Vec<Cell>,
     frontier: Vec<Cell>,
@@ -68,6 +70,7 @@ impl Scratch {
             t.clear();
         }
         self.errors.clear();
+        self.error_count = 0;
         self.seen.clear();
         self.found.clear();
         self.frontier.clear();
@@ -546,6 +549,21 @@ impl<'p, 's> Run<'p, 's> {
         self.finish_request(i);
     }
 
+    /// Request `i` failed with this error, a JSON object the caller wrote.
+    pub fn fail_with(&mut self, i: u32, error: &[u8]) {
+        self.error(error);
+        self.finish_request(i);
+    }
+
+    /// Adds an error, a JSON object the caller wrote.
+    pub fn error(&mut self, error: &[u8]) {
+        if !self.s.errors.is_empty() {
+            self.s.errors.push(b',');
+        }
+        self.s.errors.extend_from_slice(error);
+        self.s.error_count += 1;
+    }
+
     fn merge(&mut self, i: u32, data: Cell) {
         let program = self.program;
         let r = &program.requests[i as usize];
@@ -604,6 +622,7 @@ impl<'p, 's> Run<'p, 's> {
         if !self.s.errors.is_empty() {
             self.s.errors.push(b',');
         }
+        self.s.error_count += 1;
         self.s.errors.extend_from_slice(b"{\"message\":");
         crate::program::json_string(&mut self.s.errors, message);
         self.s.errors.extend_from_slice(
@@ -621,6 +640,7 @@ impl<'p, 's> Run<'p, 's> {
             RequestKind::Entities(_)
         );
         parse::array_items(&bytes[a as usize..b as usize], |item| {
+            self.s.error_count += 1;
             if !self.s.errors.is_empty() {
                 self.s.errors.push(b',');
             }
@@ -634,21 +654,30 @@ impl<'p, 's> Run<'p, 's> {
     }
 
     /// Writes the client response and gives the arena back.
-    pub fn finish(mut self) -> Vec<u8> {
+    /// The client response, and how many errors it has.
+    pub fn finish(mut self) -> (Vec<u8>, usize) {
         let hint = self
             .program
             .output_hint
             .load(std::sync::atomic::Ordering::Relaxed) as usize;
         // slack for the writer's word copies past the end, so the last one doesn't double it
         let mut out = Vec::with_capacity(hint + 64);
-        crate::write::response(&mut self, &mut out);
+        // no root data: the root fields are written as missing (null, or nothing when skipped)
+        if !matches!(self.root, Cell::Object { .. }) {
+            let class = self.program.root_class;
+            let first = self
+                .arena
+                .object(self.program.widths[class as usize] as usize);
+            self.root = Cell::Object { class, first };
+        }
+        let error_count = crate::write::response(&mut self, &mut out);
         self.program
             .output_hint
             .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);
         let mut arena = std::mem::take(&mut self.arena);
         arena.run = std::mem::take(&mut self.s);
         arena.give_back();
-        out
+        (out, error_count)
     }
 }
 

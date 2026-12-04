@@ -71,6 +71,7 @@ fast-qp = { path = "../../lib/fast-qp" }
 tokio = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
+fast-exec = { path = "../../lib/fast-exec" }
 reqwest = { workspace = true }
 sonic-rs = { workspace = true }
 tracing = { workspace = true }

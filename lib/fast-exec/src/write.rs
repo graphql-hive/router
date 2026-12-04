@@ -7,8 +7,8 @@ use crate::program::{EntryKind, Layout, KEY_WINDOW, NO_DUP, NO_FIELD};
 use crate::run::{write_cell_raw, Run};
 use crate::store::Cell;
 
-/// `{"data":…,"errors":[…]}`
-pub fn response(run: &mut Run, out: &mut Vec<u8>) {
+/// `{"data":…,"errors":[…]}`; returns how many errors it wrote
+pub fn response(run: &mut Run, out: &mut Vec<u8>) -> usize {
     out.extend_from_slice(b"{\"data\":");
     let mut w = Writer {
         run,
@@ -38,6 +38,7 @@ pub fn response(run: &mut Run, out: &mut Vec<u8>) {
         out.push(b']');
     }
     out.push(b'}');
+    run.s.error_count + enum_errors as usize
 }
 
 struct Writer<'r, 'p, 's> {

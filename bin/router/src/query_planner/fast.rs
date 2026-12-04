@@ -22,7 +22,9 @@ use crate::query_planner::{
 
 /// The supergraph as the fast planner reads it. It borrows the SDL it was loaded from.
 pub struct FastSchema {
-    // declared first, so it's dropped before the SDL it points into
+    /// Fast pipeline programs by (client text, operation name), or why it can't run one
+    programs: moka::sync::Cache<u128, Result<std::sync::Arc<fast_exec::Program>, &'static str>>,
+    // declared before the SDL, so it's dropped before the SDL it points into
     schema: schema::Schema<'static>,
     _sdl: Box<str>,
 }
@@ -33,9 +35,59 @@ impl FastSchema {
         // SAFETY: the box's contents never move and outlive `schema`, see the field order
         let text: &'static str = unsafe { &*(sdl.as_ref() as *const str) };
         Ok(Self {
+            // ponytail: a fixed size, take the plan cache's setting once it matters
+            programs: moka::sync::Cache::new(10_000),
             schema: schema::load(text)?,
             _sdl: sdl,
         })
+    }
+
+    pub fn schema(&self) -> &schema::Schema<'static> {
+        &self.schema
+    }
+
+    /// The fast pipeline's program for `query`, built once per (text, operation name), or the
+    /// reason the fast pipeline can't run it.
+    pub fn program(
+        &self,
+        query: &str,
+        operation_name: Option<&str>,
+    ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
+        use std::hash::Hash;
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        query.hash(&mut hasher);
+        operation_name.hash(&mut hasher);
+        let key = hasher.digest128();
+        self.programs.get_with(key, || self.build_program(query))
+    }
+
+    fn build_program(
+        &self,
+        query: &str,
+    ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
+        if query.contains("@defer") {
+            return Err("@defer");
+        }
+        let s = &self.schema;
+        let op = op::parse(query, s).map_err(|_| "the fast planner can't read the operation")?;
+        if op.subscription {
+            return Err("a subscription");
+        }
+        let p = plan::plan(s, &op);
+        if !p.spots.is_empty() || !p.defers.is_empty() || !p.renames.is_empty() {
+            return Err("a plan the fast pipeline doesn't run yet");
+        }
+        let unsupported = p.fetches.iter().any(|x| {
+            !x.ctx.is_empty()
+                || x.reps
+                    .iter()
+                    .any(|r| !r.objs.is_empty() || s.is_iobj(r.ty, x.sg))
+        });
+        if unsupported {
+            return Err("@fromContext or interface objects");
+        }
+        let requests = print::requests(&p);
+        Ok(std::sync::Arc::new(fast_exec::build(s, &p, &requests)))
     }
 
     /// The plan for `query`, the client's document, `None` for what isn't covered yet.

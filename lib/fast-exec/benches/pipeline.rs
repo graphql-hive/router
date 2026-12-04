@@ -232,7 +232,7 @@ fn main() {
                     run.complete(request, got);
                 }
             }
-            run.finish()
+            run.finish().0
         };
         let (sent, got) = bodies
             .iter()
@@ -382,7 +382,7 @@ fn replay(
         }
     }
     let t = Instant::now();
-    let out = run.finish();
+    let out = run.finish().0;
     FINISH_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
     out
 }

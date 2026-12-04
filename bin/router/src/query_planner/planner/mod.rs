@@ -68,6 +68,9 @@ pub struct QueryPlannerOptions {
     /// Plan with the fast planner where it covers the operation, see
     /// `query_planner.experimental_fast_planner`.
     pub fast_planner: bool,
+    /// Run operations through the fast pipeline, see
+    /// `query_planner.experimental_fast_pipeline`.
+    pub fast_pipeline: crate::config::query_planner::FastPipelineMode,
 }
 
 impl Default for QueryPlannerOptions {
@@ -82,6 +85,7 @@ impl Default for QueryPlannerOptions {
             max_aliases_per_request: None,
             subgraph_max_aliases_per_request: HashMap::new(),
             fast_planner: false,
+            fast_pipeline: Default::default(),
         }
     }
 }

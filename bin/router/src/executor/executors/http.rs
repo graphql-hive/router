@@ -162,7 +162,7 @@ enum ApqError {
 
 enum HashOnlyResult<'a> {
     Done(SubgraphResponse<'static>),
-    Rejected(SubgraphExecutionRequest<'a>, ApqError),
+    Rejected(Box<SubgraphExecutionRequest<'a>>, ApqError),
 }
 
 /// SHA-256 of the query as sent, operation name included.
@@ -848,7 +848,10 @@ impl HTTPSubgraphExecutor {
         SubgraphExecutorError,
     > {
         let mut execution_request: SubgraphExecutionRequest<'s> = execution_request;
-        let mut body = build_request_body_with_apq(&execution_request, apq)?;
+        let mut body = match execution_request.body.take() {
+            Some(body) => body,
+            None => build_request_body_with_apq(&execution_request, apq)?,
+        };
 
         self.header_map.iter().for_each(|(key, value)| {
             execution_request.headers.insert(key, value.clone());
@@ -1054,10 +1057,21 @@ impl HTTPSubgraphExecutor {
             ));
         }
 
-        let response_result = response.deserialize_http_response(
-            execution_request.custom_scalar_paths,
-            execution_request.response_shape,
-        );
+        let response_result = if execution_request.unparsed_body {
+            Ok(SubgraphResponse {
+                data: Default::default(),
+                errors: None,
+                extensions: None,
+                headers: Some(response.headers.clone()),
+                bytes: Some(response.body),
+                status: Some(response.status),
+            })
+        } else {
+            response.deserialize_http_response(
+                execution_request.custom_scalar_paths,
+                execution_request.response_shape,
+            )
+        };
 
         if let Some(mut http_request_capture) = http_request_capture {
             finish_capture_from_subgraph_result(
@@ -1122,7 +1136,7 @@ impl HTTPSubgraphExecutor {
                 ..execution_request
             },
         };
-        Ok(HashOnlyResult::Rejected(retry, apq_error))
+        Ok(HashOnlyResult::Rejected(Box::new(retry), apq_error))
     }
 
     fn turn_apq_off(&self) {
@@ -1153,7 +1167,7 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
         timeout: Option<Duration>,
         plugin_req_state: Option<&'a PluginRequestState<'a>>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
-        if !self.apq.should_send_hash() {
+        if !self.apq.should_send_hash() || execution_request.body.is_some() {
             return self
                 .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
                 .await
@@ -1168,7 +1182,7 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
         {
             HashOnlyResult::Done(response) => return Ok(response),
             HashOnlyResult::Rejected(execution_request, apq_error) => {
-                (execution_request, apq_error)
+                (*execution_request, apq_error)
             }
         };
 
@@ -1872,6 +1886,8 @@ mod tests {
             connection_fingerprint: None,
             query_hash: None,
             is_query: false,
+            body: None,
+            unparsed_body: false,
         };
 
         let body = build_request_body(&execution_request).expect("request body should serialize");
@@ -1906,6 +1922,8 @@ mod tests {
             connection_fingerprint: None,
             query_hash: None,
             is_query: false,
+            body: None,
+            unparsed_body: false,
         };
         let hash = query_hash(&execution_request);
 
@@ -2013,6 +2031,8 @@ mod tests {
                     connection_fingerprint: None,
                     query_hash: None,
                     is_query: false,
+                    body: None,
+                    unparsed_body: false,
                 };
                 build_request_body(&execution_request).expect("request body should serialize")
             })
