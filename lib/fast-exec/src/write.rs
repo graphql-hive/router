@@ -3,7 +3,7 @@
 //! field that ends up null cuts the output back to where its object started and nulls that
 //! object instead, up to the nearest nullable place.
 
-use crate::program::{EntryKind, Layout, NO_DUP, NO_FIELD};
+use crate::program::{EntryKind, Layout, KEY_WINDOW, NO_DUP, NO_FIELD};
 use crate::run::{write_cell_raw, Run};
 use crate::store::Cell;
 
@@ -72,7 +72,10 @@ impl Writer<'_, '_, '_> {
                 out.push(b',');
             }
             comma = true;
-            out.extend_from_slice(e.key_bytes());
+            match &e.long_key {
+                Some(k) => out.extend_from_slice(k),
+                None => put_window(out, &e.key, e.key_len),
+            }
             if e.kind == EntryKind::Typename {
                 out.push(b'"');
                 out.extend_from_slice(l.type_name.as_bytes());
@@ -179,5 +182,50 @@ impl Writer<'_, '_, '_> {
                 Ok(())
             }
         }
+    }
+}
+
+/// Appends a short slice without a memcpy call: two overlapping word copies. Most keys and
+/// scalars are a few bytes, where the call costs more than the copy.
+#[inline(always)]
+pub(crate) fn put(out: &mut Vec<u8>, src: &[u8]) {
+    let n = src.len();
+    if n > 16 {
+        out.extend_from_slice(src);
+        return;
+    }
+    out.reserve(16);
+    // SAFETY: 16 bytes are reserved past len, and every read stays inside `src`
+    unsafe {
+        let d = out.as_mut_ptr().add(out.len());
+        let s = src.as_ptr();
+        if n >= 8 {
+            let a = s.cast::<u64>().read_unaligned();
+            let b = s.add(n - 8).cast::<u64>().read_unaligned();
+            d.cast::<u64>().write_unaligned(a);
+            d.add(n - 8).cast::<u64>().write_unaligned(b);
+        } else if n >= 4 {
+            let a = s.cast::<u32>().read_unaligned();
+            let b = s.add(n - 4).cast::<u32>().read_unaligned();
+            d.cast::<u32>().write_unaligned(a);
+            d.add(n - 4).cast::<u32>().write_unaligned(b);
+        } else {
+            for i in 0..n {
+                *d.add(i) = *s.add(i);
+            }
+        }
+        out.set_len(out.len() + n);
+    }
+}
+
+/// Appends the first `len` bytes of a key window: copies the whole window, keeps `len`.
+#[inline(always)]
+fn put_window(out: &mut Vec<u8>, window: &[u8; KEY_WINDOW], len: u8) {
+    out.reserve(KEY_WINDOW);
+    // SAFETY: KEY_WINDOW bytes are reserved past len, and len <= KEY_WINDOW
+    unsafe {
+        let d = out.as_mut_ptr().add(out.len());
+        std::ptr::copy_nonoverlapping(window.as_ptr(), d, KEY_WINDOW);
+        out.set_len(out.len() + len as usize);
     }
 }
