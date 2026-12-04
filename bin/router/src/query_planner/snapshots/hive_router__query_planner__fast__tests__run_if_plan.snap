@@ -1,0 +1,33 @@
+---
+source: bin/router/src/query_planner/fast.rs
+expression: plan.into_executable(&state).to_string()
+---
+QueryPlan {
+  Sequence {
+    Fetch(service: "accounts") {
+      {me{__typename name id}}
+    },
+    Flatten(path: "me") {
+      Fetch(service: "reviews") {
+        {
+          ... on User {
+            __typename
+            id
+          }
+        } =>
+        query($representations:[_Any!]!, $skip:Boolean!, $include:Boolean!){_entities(representations: $representations){...on User{reviews{product{upc ...on Product @skip(if: $skip) @include(if: $include){__typename upc}}}}}}
+      },
+    },
+    Flatten(path: "me.reviews.@.product") {
+      Fetch(service: "products", if: $include && !$skip) {
+        {
+          ... on Product {
+            __typename
+            upc
+          }
+        } =>
+        query($representations:[_Any!]!, $skip:Boolean!, $include:Boolean!){_entities(representations: $representations){...on Product{...on Product @skip(if: $skip) @include(if: $include){name}}}}
+      },
+    },
+  },
+},
