@@ -1,4 +1,20 @@
 # @graphql-hive/router-query-planner changelog
+## 0.0.63 (2026-12-04)
+
+### Fixes
+
+#### Supergraphs with a `@provides` through a narrowed field load again
+
+A field can return an interface in the supergraph and one of its object types in a subgraph, recorded as `@join__field(graph: A, type: "Book")`. When a `@provides` of that subgraph selected such a field further down, like `provides: "item { title }"`, the planner read it with the interface, which the subgraph doesn't have, and panicked while loading the supergraph. No operation could be planned.
+
+Now a subgraph's field set is read with the types that subgraph has, and what it provides under such a field is used for planning, so those fields are read from it without another request.
+
+#### `@requires` fields plan through a subgraph that can resolve them
+
+A field with `@requires` is read with an entity call into its subgraph. When the type's key there is `resolvable: false`, that call can't be made, yet the planner could still pick that subgraph for the field and fail with "Failed to find Satisfiable Key", even when another subgraph had the field.
+
+Now such a field is only planned through subgraphs an entity call can go into, so the operation plans through the other subgraph.
+
 ## 0.0.62 (2026-12-03)
 
 ### Fixes
