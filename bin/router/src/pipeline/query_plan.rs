@@ -6,6 +6,7 @@ use crate::executor::execution::plan::PlanExecutionOutput;
 use crate::executor::hooks::on_query_plan::{
     OnQueryPlanEndHookPayload, OnQueryPlanStartHookPayload,
 };
+use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
@@ -15,6 +16,7 @@ use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::progressive_override::{RequestOverrideContext, StableOverrideContext};
 use crate::query_planner::ast::defer::{has_defer, prepare_for_planning, DeferLayout};
 use crate::query_planner::ast::hash::Blake3Hasher;
+use crate::query_planner::fast::FastSchema;
 use crate::query_planner::planner::plan_nodes::{Planning, QueryPlan};
 use crate::query_planner::state::supergraph_state::OperationKind;
 use crate::query_planner::utils::cancellation::CancellationToken;
@@ -107,18 +109,10 @@ pub async fn plan_operation_with_cache(
         let contains_introspection = normalized_operation.operation_for_introspection.is_some();
         // the fast planner keeps argument values in its plans, so its plans are cached by the
         // client's text
-        let fast = supergraph
-            .snapshot
-            .fast_planner
-            .as_ref()
+        let fast = fast_planner(&supergraph.snapshot)
             .zip(client_query)
             .filter(|_| {
-                let options = &supergraph.snapshot.options.query_planner;
-                // not yet: entity reuse and the alias limits
-                !options.entity_reuse
-                    && options.max_aliases_per_request.is_none()
-                    && options.subgraph_max_aliases_per_request.is_empty()
-                    && !is_subscription
+                !is_subscription
                     && !contains_introspection
                     && !is_plan_operation_empty
                     && std::ptr::eq(
@@ -298,4 +292,14 @@ pub fn calculate_cache_key(operation_hash: u128, context: &StableOverrideContext
     operation_hash.hash(&mut hasher);
     context.hash(&mut hasher);
     hasher.finish_u128()
+}
+
+/// The fast planner, when it's on and nothing configured needs the router's own planner.
+pub fn fast_planner(snapshot: &SupergraphSnapshot) -> Option<&FastSchema> {
+    let options = &snapshot.options.query_planner;
+    // not yet: entity reuse and the alias limits
+    let supported = !options.entity_reuse
+        && options.max_aliases_per_request.is_none()
+        && options.subgraph_max_aliases_per_request.is_empty();
+    snapshot.fast_planner.as_ref().filter(|_| supported)
 }

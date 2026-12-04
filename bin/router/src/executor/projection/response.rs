@@ -1475,4 +1475,88 @@ mod tests {
             ]
         );
     }
+
+    /// The plan of the client's document, spreads in place, projects what the plan of its
+    /// normalized operation does.
+    #[test]
+    fn projects_fragment_spreads_like_inlined_fragments() {
+        // one subgraph, the join directives are where unions and interfaces get their types
+        let supergraph = parse_schema(
+            r#"
+            schema @link(url: "https://specs.apollo.dev/link/v1.0")
+              @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) { query: Query }
+            directive @join__field(graph: join__Graph) repeatable on FIELD_DEFINITION
+            directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+            directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+            directive @join__type(graph: join__Graph!, key: join__FieldSet) repeatable on OBJECT | INTERFACE | UNION
+            directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+            directive @link(url: String, for: link__Purpose) repeatable on SCHEMA
+            scalar join__FieldSet
+            enum link__Purpose { EXECUTION }
+            enum join__Graph { A @join__graph(name: "a", url: "http://a") }
+            interface Node @join__type(graph: A) { id: ID! }
+            interface Named @join__type(graph: A) { name: String }
+            type User implements Node & Named @join__type(graph: A)
+              @join__implements(graph: A, interface: "Node")
+              @join__implements(graph: A, interface: "Named")
+              { id: ID!, name: String, friends: [Node] }
+            type Post implements Node @join__type(graph: A)
+              @join__implements(graph: A, interface: "Node")
+              { id: ID!, title: String, author: User }
+            type Tag implements Named @join__type(graph: A)
+              @join__implements(graph: A, interface: "Named") { name: String }
+            union Item @join__type(graph: A) @join__unionMember(graph: A, member: "User")
+              @join__unionMember(graph: A, member: "Post") @join__unionMember(graph: A, member: "Tag")
+              = User | Post | Tag
+            type Query @join__type(graph: A) { nodes: [Node], items: [Item], me: User }
+            "#,
+        );
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let schema_metadata = consumer_schema.schema_metadata();
+        let supergraph_state = SupergraphState::new(&supergraph);
+        let data = r#"{"__typename":"Query",
+            "nodes":[
+                {"__typename":"User","id":"u1","name":"Ann","friends":[
+                    {"__typename":"Post","id":"p2","title":"T2","author":{"__typename":"User","id":"u3","name":"Bo"}},
+                    {"__typename":"User","id":"u4","name":"Cy"}]},
+                {"__typename":"Post","id":"p1","title":"T1","author":null}],
+            "items":[
+                {"__typename":"Tag","name":"rust"},
+                {"__typename":"User","id":"u1","name":"Ann"},
+                {"__typename":"Post","id":"p1","title":"T1"}],
+            "me":{"__typename":"User","id":"u1","name":"Ann","friends":[]}}"#;
+        let operations = [
+            "query($x: Boolean!) { items { ... on Named { name } } }",
+            // spreads on interfaces, nested, and next to the same fields written inline
+            r#"
+            query { nodes { ...N id } me { ...U friends { ...N } } }
+            fragment N on Node { __typename id ...U ... on Post { title author { ...U } } }
+            fragment U on User { id name }
+            "#,
+            // spreads on a union, on an interface it doesn't implement, and under a condition
+            r#"
+            query($x: Boolean!) { items { ...Named ...P @skip(if: $x) ... on User @include(if: $x) { ...U } } }
+            fragment Named on Named { name }
+            fragment P on Post { id title }
+            fragment U on User { id }
+            "#,
+        ];
+        let data_json: sonic_rs::Value = sonic_rs::from_str(data).unwrap();
+        let data = Value::from(data_json.as_ref());
+        for operation in operations {
+            let parsed = parse_operation(operation);
+            let normalized = normalize_operation(&supergraph_state, &parsed, None).unwrap();
+            let (root, expected) =
+                ProjectionPlan::from_operation(normalized.executable_operation(), &schema_metadata);
+            let document = crate::query_planner::fast::client_document(&parsed).unwrap();
+            let (_, plan) = ProjectionPlan::from_document(&document, &schema_metadata);
+            for x in [true, false] {
+                let variables = Some(HashMap::from([("x".to_string(), sonic_rs::Value::from(x))]));
+                let want =
+                    project_plan(&data, root, &expected, variables.clone(), &schema_metadata);
+                let got = project_plan(&data, root, &plan, variables, &schema_metadata);
+                assert_eq!(got, want, "{operation} with $x = {x}");
+            }
+        }
+    }
 }

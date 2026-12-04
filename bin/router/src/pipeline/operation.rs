@@ -230,12 +230,22 @@ pub(crate) async fn execute_operation<'exec>(
         }
     }
 
+    let auth = &supergraph.runtime.authorization;
+    let may_skip_normalization = plugin_req_state.is_none()
+        && !supergraph
+            .runtime
+            .demand_control_runtime
+            .as_ref()
+            .is_some_and(|dc| dc.reads_operation())
+        && (!shared_state.router_config.authorization.directives.enabled
+            || (auth.type_rules.is_empty() && auth.field_rules.is_empty()));
     let normalize_payload = normalize_request_with_cache(
         &supergraph.snapshot,
         &supergraph.runtime,
         schema_state,
         &graphql_params,
         &parser_payload,
+        may_skip_normalization,
     )
     .await?;
 
