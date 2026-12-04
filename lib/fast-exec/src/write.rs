@@ -45,6 +45,35 @@ pub fn response(run: &mut Run, extensions: &[u8], out: &mut Vec<u8>) -> usize {
     run.s.error_count + enum_errors as usize
 }
 
+/// Whether the root's fields `done` picks make `data` null. Only for mutations, between their
+/// fields, so writing them out once more is fine.
+pub fn root_is_null(run: &Run, done: impl Fn(u16) -> bool) -> bool {
+    let mut w = Writer {
+        run,
+        enum_errors: 0,
+    };
+    let l = &run.program.layouts[run.program.root_layout as usize];
+    let mut scratch = Vec::new();
+    for e in l.entries.iter() {
+        if e.kind == EntryKind::Typename || e.field == NO_FIELD || !done(e.field) {
+            continue;
+        }
+        if e.cond != 0 && !run.s.cond_ok[e.cond as usize] {
+            continue;
+        }
+        // nothing merged yet: every field done so far came back null
+        let cell = match run.root {
+            Cell::Object { first, .. } => run.arena.cells[(first + e.field as u32) as usize],
+            _ => Cell::Missing,
+        };
+        scratch.clear();
+        if w.value(e, cell, 0, &mut scratch).is_err() {
+            return true;
+        }
+    }
+    false
+}
+
 struct Writer<'r, 'p, 's> {
     run: &'r Run<'p, 's>,
     enum_errors: u32,
