@@ -33,7 +33,9 @@ use crate::executor::response::graphql_error::{
 use crate::executor::response::value::Value;
 use crate::executor::utils::consts::TYPENAME_FIELD_NAME;
 use crate::pipeline::trie::{PathIndex, Trie};
-use crate::query_planner::ast::defer::{variable_bool, DeferId, DeferPart, PartPathSegment};
+use crate::query_planner::ast::defer::{
+    has_defer, variable_bool, DeferId, DeferPart, PartPathSegment,
+};
 use crate::query_planner::ast::operation::OperationDefinition;
 use crate::query_planner::ast::selection_item::SelectionItem;
 use crate::query_planner::ast::selection_set::{
@@ -231,6 +233,11 @@ pub struct DeferPlans {
 impl DeferPlans {
     /// `None` when the operation has no `@defer`.
     pub fn build(operation: &OperationDefinition, schema: &SchemaMetadata) -> Option<Self> {
+        // the walk below indexes every field, a second on a big operation, so skip it when
+        // there's nothing to find
+        if !has_defer(&operation.selection_set) {
+            return None;
+        }
         let root = schema.expect_root_type_name(operation.operation_kind.as_ref());
         let mut builder = Builder {
             schema,
