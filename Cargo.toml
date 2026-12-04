@@ -124,4 +124,4 @@ tracing-tree = "0.4.0"
 tracing-appender = "0.2.5"
 
 # Storage
-object_store = { version = "0.13.2", features = ["aws"] }
+object_store = { version = "0.14.2", features = ["aws"] }
