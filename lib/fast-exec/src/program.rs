@@ -30,6 +30,8 @@ pub const KEY_WINDOW: usize = 24;
 
 pub struct Program {
     pub classes: Vec<Class>,
+    /// Slots of the parser's next-key guesses, see `Class::guesses`
+    pub guesses: u32,
     pub widths: Vec<u16>,
     pub root_class: u32,
     pub requests: Vec<Request>,
@@ -64,6 +66,8 @@ pub struct Class {
     pub keys: Box<[Key]>,
     /// The cell of `__typename`, `NO_FIELD` when there's none
     pub typename: u16,
+    /// Where the class's slots start in the parser's next-key guesses (`keys.len() + 1` slots)
+    pub guesses: u32,
 }
 
 pub struct Key {
@@ -250,8 +254,14 @@ pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> Program {
     let root_type = p.root_ty();
     let root_class = b.final_class(0);
     let root_layout = b.layout(b.root_group, root_class, root_type);
-    let classes = std::mem::take(&mut b.classes_out);
+    let mut classes = std::mem::take(&mut b.classes_out);
+    let mut guesses = 0;
+    for c in classes.iter_mut() {
+        c.guesses = guesses;
+        guesses += c.keys.len() as u32 + 1;
+    }
     Program {
+        guesses,
         widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
         classes,
         root_class,
@@ -635,6 +645,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             self.classes_out.push(Class {
                 keys: keys.into(),
                 typename: tn,
+                guesses: 0,
             });
         }
     }
@@ -728,6 +739,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 self.classes_out.push(Class {
                     keys: data_keys.into(),
                     typename: NO_FIELD,
+                    guesses: 0,
                 });
                 (None, class, RequestKind::Entities(aliases.into()))
             };
