@@ -206,7 +206,8 @@ pub const NO_DUP: u16 = u16::MAX;
 
 pub struct Entry {
     pub key: [u8; KEY_WINDOW],
-    /// Length of `"key":`, 0 when it doesn't fit the window (then `long_key` has it)
+    /// Length of `,"key":`, 0 when it doesn't fit the window (then `long_key` has it). The
+    /// writer writes every key with its comma and turns the first one into the `{`.
     pub key_len: u8,
     pub kind: EntryKind,
     /// List depth of the field's type
@@ -1221,14 +1222,6 @@ impl Entry {
             long_key: self.long_key.clone(),
         }
     }
-
-    #[inline]
-    pub fn key_bytes(&self) -> &[u8] {
-        match &self.long_key {
-            Some(k) => k,
-            None => &self.key[..self.key_len as usize],
-        }
-    }
 }
 
 /// `"name"`: type names and enum values are compared with the raw JSON string, quotes and all
@@ -1242,9 +1235,9 @@ fn quoted(name: &str) -> Box<[u8]> {
 
 fn key_window(key: &str) -> ([u8; KEY_WINDOW], u8, Option<Box<[u8]>>) {
     let mut window = [0u8; KEY_WINDOW];
-    let len = key.len() + 3;
+    let len = key.len() + 4;
     let mut quoted = Vec::with_capacity(len);
-    quoted.push(b'"');
+    quoted.extend_from_slice(b",\"");
     quoted.extend_from_slice(key.as_bytes());
     quoted.extend_from_slice(b"\":");
     if len > KEY_WINDOW {

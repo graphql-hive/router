@@ -53,8 +53,6 @@ impl Writer<'_, '_, '_> {
         let program = self.run.program;
         let l: &Layout = &program.layouts[layout as usize];
         let mark = out.len();
-        out.push(b'{');
-        let mut comma = false;
         let mut dups = 0u64;
         for e in l.entries.iter() {
             if e.cond != 0 && !self.run.s.cond_ok[e.cond as usize] {
@@ -68,10 +66,6 @@ impl Writer<'_, '_, '_> {
                 }
                 dups |= bit;
             }
-            if comma {
-                out.push(b',');
-            }
-            comma = true;
             match &e.long_key {
                 Some(k) => out.extend_from_slice(k),
                 None => put_window(out, &e.key, e.key_len),
@@ -96,6 +90,12 @@ impl Writer<'_, '_, '_> {
                 out.truncate(mark);
                 return Err(Null);
             }
+        }
+        // the first key's comma is the object's `{`
+        if out.len() == mark {
+            out.push(b'{');
+        } else {
+            out[mark] = b'{';
         }
         out.push(b'}');
         Ok(())
