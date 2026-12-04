@@ -87,6 +87,7 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
                 merge_across_waves: MERGE_ACROSS_WAVES,
                 arguments_to_variables: config.query_planner.arguments_to_variables,
                 fast_planner: config.query_planner.experimental_fast_planner,
+                fast_pipeline: config.query_planner.experimental_fast_pipeline,
                 entity_reuse: config.traffic_shaping.entity_reuse,
                 defer: config.defer.enabled,
                 allow_expose: config.query_planner.allow_expose,
@@ -240,17 +241,18 @@ impl Supergraph {
         };
 
         let overrides = &planner.supergraph().progressive_overrides;
-        let fast_planner = (options.query_planner.fast_planner
-            && overrides.flags.is_empty()
-            && overrides.percentages.is_empty())
-        .then(|| FastSchema::new(document.to_string()))
-        .and_then(|loaded| {
-            loaded
-                .inspect_err(|error| {
-                    tracing::warn!(error, "the fast planner can't load the supergraph")
-                })
-                .ok()
-        });
+        let fast_wanted = options.query_planner.fast_planner
+            || options.query_planner.fast_pipeline != Default::default();
+        let fast_planner =
+            (fast_wanted && overrides.flags.is_empty() && overrides.percentages.is_empty())
+                .then(|| FastSchema::new(document.to_string()))
+                .and_then(|loaded| {
+                    loaded
+                        .inspect_err(|error| {
+                            tracing::warn!(error, "the fast planner can't load the supergraph")
+                        })
+                        .ok()
+                });
 
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))

@@ -352,6 +352,8 @@ pub async fn execute_query_plan<'exec>(
                 fetch_node.operation.query_hash(),
             )),
             is_query: false,
+            body: None,
+            unparsed_body: false,
         };
 
         // TODO: otel instrumentation and stuff
@@ -2746,6 +2748,8 @@ impl<'exec> Executor<'exec> {
                 connection_fingerprint: self.connection_fingerprint,
                 query_hash: Some((&opts.operation.document_str, opts.operation.query_hash())),
                 is_query: matches!(opts.operation_kind, Some(OperationKind::Query)),
+                body: None,
+                unparsed_body: false,
             };
 
             let client_document_hash_str = opts.operation.hash.to_string();

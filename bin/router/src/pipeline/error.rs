@@ -198,6 +198,10 @@ pub enum ClientPipelineError {
 #[derive(Debug, thiserror::Error, IntoStaticStr)]
 #[non_exhaustive]
 pub enum InternalPipelineError {
+    #[error("The fast pipeline can't run this operation: {0}")]
+    #[strum(serialize = "FAST_PIPELINE_REJECTED")]
+    FastPipelineRejected(&'static str),
+
     #[error("Failed to produce a plan: {0}")]
     #[strum(serialize = "QUERY_PLAN_BUILD_FAILED")]
     PlannerError(Arc<PlannerError>),

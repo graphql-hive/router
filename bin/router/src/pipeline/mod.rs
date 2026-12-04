@@ -98,6 +98,7 @@ pub mod demand_control;
 pub mod error;
 pub mod execution;
 pub mod execution_request;
+pub mod fast;
 pub mod header;
 pub mod http_callback;
 pub mod introspection_policy;
@@ -418,6 +419,19 @@ pub async fn execute_planned_request<'exec>(
         _ => None,
     };
 
+    let exposes_plan = shared_state.router_config.query_planner.allow_expose
+        && headers.contains_key(&execution::EXPOSE_QUERY_PLAN_HEADER);
+    let fast = fast::gate(
+        supergraph,
+        shared_state,
+        normalize_payload,
+        graphql_params.query.as_deref(),
+        graphql_params.operation_name.as_deref(),
+        plugin_req_state.is_some(),
+        defer.is_some(),
+        exposes_plan,
+    )?;
+
     let client_request_details = MutableClientRequestDetails {
         method,
         url,
@@ -434,6 +448,28 @@ pub async fn execute_planned_request<'exec>(
         jwt: jwt_request_details.into(),
         path_params,
     };
+
+    if let Some(ready) = fast {
+        // the coerced values, defaults included
+        let variables = match &variable_payload.variables_map {
+            Some(map) => sonic_rs::to_vec(map).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let client_request_details = client_request_details.freeze();
+        let output = fast::execute(
+            ready,
+            &variables,
+            supergraph,
+            &client_request_details,
+            connection_fingerprint,
+        )
+        .await?;
+        return Ok(single_response(
+            output,
+            response_mode,
+            &response_header_sink,
+        ));
+    }
 
     match execute_pipeline(
         client_request_details,

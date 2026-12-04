@@ -479,6 +479,8 @@ mod tests {
             connection_fingerprint: None,
             query_hash: None,
             is_query: false,
+            body: None,
+            unparsed_body: false,
         }
     }
 

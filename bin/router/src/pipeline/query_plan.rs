@@ -298,7 +298,9 @@ pub fn calculate_cache_key(operation_hash: u128, context: &StableOverrideContext
 pub fn fast_planner(snapshot: &SupergraphSnapshot) -> Option<&FastSchema> {
     let options = &snapshot.options.query_planner;
     // not yet: entity reuse and the alias limits
-    let supported = !options.entity_reuse
+    // the schema is also loaded for the fast pipeline alone
+    let supported = options.fast_planner
+        && !options.entity_reuse
         && options.max_aliases_per_request.is_none()
         && options.subgraph_max_aliases_per_request.is_empty();
     snapshot.fast_planner.as_ref().filter(|_| supported)
