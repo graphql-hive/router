@@ -1,0 +1,313 @@
+// Tiny GraphQL lexer shared by the SDL and operation parsers, plus a fast hasher.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default, Clone, Copy)]
+pub struct Fx(u64);
+
+impl Fx {
+    #[inline]
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut x = [0u8; 8];
+            x[..c.len()].copy_from_slice(c);
+            self.add(u64::from_le_bytes(x));
+        }
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64)
+    }
+    fn write_u16(&mut self, i: u16) {
+        self.add(i as u64)
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64)
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.add(i)
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64)
+    }
+}
+
+pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+
+/// Names to small ids. Strings borrow from the (leaked or long-lived) source text.
+#[derive(Default)]
+pub struct Interner<'a> {
+    map: FxMap<&'a str, u32>,
+    pub names: Vec<&'a str>,
+}
+
+impl<'a> Interner<'a> {
+    pub fn intern(&mut self, s: &'a str) -> u32 {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(s);
+        self.map.insert(s, id);
+        id
+    }
+    pub fn get(&self, s: &str) -> Option<u32> {
+        self.map.get(s).copied()
+    }
+    pub fn name(&self, id: u32) -> &'a str {
+        self.names[id as usize]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tk {
+    Name,
+    Str,
+    Num,
+    P(u8),
+    Spread,
+    Eof,
+}
+
+pub struct Lex<'a> {
+    pub src: &'a str,
+    s: &'a [u8],
+    pos: usize,
+    pub tk: Tk,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl<'a> Lex<'a> {
+    pub fn new(src: &'a str) -> Self {
+        let mut l = Lex {
+            src,
+            s: src.as_bytes(),
+            pos: 0,
+            tk: Tk::Eof,
+            start: 0,
+            end: 0,
+        };
+        l.bump();
+        l
+    }
+
+    /// Text of the current token (strings without quotes).
+    pub fn text(&self) -> &'a str {
+        match self.tk {
+            Tk::Str if self.s[self.start..].starts_with(b"\"\"\"") => {
+                &self.src[self.start + 3..self.end - 3]
+            }
+            Tk::Str => &self.src[self.start + 1..self.end - 1],
+            _ => &self.src[self.start..self.end],
+        }
+    }
+
+    pub fn is(&self, name: &str) -> bool {
+        self.tk == Tk::Name && self.text() == name
+    }
+
+    pub fn bump(&mut self) {
+        self.skip_ignored();
+        self.start = self.pos;
+        if self.pos >= self.s.len() {
+            self.tk = Tk::Eof;
+            self.end = self.pos;
+            return;
+        }
+        let c = self.s[self.pos];
+        self.tk = match c {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                while self.pos < self.s.len() && is_name_byte(self.s[self.pos]) {
+                    self.pos += 1;
+                }
+                Tk::Name
+            }
+            b'-' | b'0'..=b'9' => {
+                self.pos += 1;
+                while self.pos < self.s.len()
+                    && matches!(
+                        self.s[self.pos],
+                        b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+                    )
+                {
+                    self.pos += 1;
+                }
+                Tk::Num
+            }
+            b'"' => {
+                self.string();
+                Tk::Str
+            }
+            b'.' if self.s[self.pos..].starts_with(b"...") => {
+                self.pos += 3;
+                Tk::Spread
+            }
+            _ => {
+                self.pos += 1;
+                Tk::P(c)
+            }
+        };
+        self.end = self.pos;
+    }
+
+    fn skip_ignored(&mut self) {
+        while self.pos < self.s.len() {
+            match self.s[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' | b',' | 0xEF | 0xBB | 0xBF => self.pos += 1,
+                b'#' => {
+                    while self.pos < self.s.len() && self.s[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn string(&mut self) {
+        if self.s[self.pos..].starts_with(b"\"\"\"") {
+            self.pos += 3;
+            while self.pos < self.s.len() && !self.s[self.pos..].starts_with(b"\"\"\"") {
+                self.pos += if self.s[self.pos] == b'\\' { 2 } else { 1 };
+            }
+            self.pos = (self.pos + 3).min(self.s.len());
+            return;
+        }
+        self.pos += 1;
+        while self.pos < self.s.len() && self.s[self.pos] != b'"' {
+            self.pos += if self.s[self.pos] == b'\\' { 2 } else { 1 };
+        }
+        self.pos = (self.pos + 1).min(self.s.len());
+    }
+
+    pub fn expect(&mut self, p: u8) -> Result<(), String> {
+        if self.tk != Tk::P(p) {
+            return Err(self.err(&format!("expected '{}'", p as char)));
+        }
+        self.bump();
+        Ok(())
+    }
+
+    pub fn name(&mut self) -> Result<&'a str, String> {
+        if self.tk != Tk::Name {
+            return Err(self.err("expected a name"));
+        }
+        let t = self.text();
+        self.bump();
+        Ok(t)
+    }
+
+    pub fn err(&self, msg: &str) -> String {
+        let line = self.src[..self.start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1;
+        format!(
+            "{msg} at line {line}, got {:?} {:?}",
+            self.tk,
+            &self.src[self.start..self.end.min(self.start + 40)]
+        )
+    }
+
+    /// Skips a balanced (...) / [...] / {...} group starting at the current token.
+    pub fn skip_group(&mut self) {
+        let mut depth = 0i32;
+        loop {
+            match self.tk {
+                Tk::P(b'(') | Tk::P(b'[') | Tk::P(b'{') => depth += 1,
+                Tk::P(b')') | Tk::P(b']') | Tk::P(b'}') => depth -= 1,
+                Tk::Eof => return,
+                _ => {}
+            }
+            self.bump();
+            if depth <= 0 {
+                return;
+            }
+        }
+    }
+
+    /// Skips `@name(args)` directives, returns the byte span they covered.
+    pub fn skip_directives(&mut self) -> (u32, u32) {
+        let start = self.start;
+        let mut end = start;
+        while self.tk == Tk::P(b'@') {
+            self.bump();
+            self.bump();
+            if self.tk == Tk::P(b'(') {
+                self.skip_group_end(&mut end);
+            } else {
+                end = self.prev_end();
+            }
+        }
+        (start as u32, end as u32)
+    }
+
+    fn skip_group_end(&mut self, end: &mut usize) {
+        let mut depth = 0i32;
+        loop {
+            match self.tk {
+                Tk::P(b'(') | Tk::P(b'[') | Tk::P(b'{') => depth += 1,
+                Tk::P(b')') | Tk::P(b']') | Tk::P(b'}') => depth -= 1,
+                Tk::Eof => return,
+                _ => {}
+            }
+            *end = self.end;
+            self.bump();
+            if depth <= 0 {
+                return;
+            }
+        }
+    }
+
+    /// Skips a balanced group and returns its span.
+    pub fn group_span(&mut self) -> (u32, u32) {
+        let start = self.start;
+        let mut end = start;
+        self.skip_group_end(&mut end);
+        (start as u32, end as u32)
+    }
+
+    // End of the token just consumed. We only call this right after bump(), so we
+    // walk back over ignored bytes from the current start.
+    fn prev_end(&self) -> usize {
+        let mut e = self.start;
+        while e > 0 && matches!(self.s[e - 1], b' ' | b'\t' | b'\n' | b'\r' | b',') {
+            e -= 1;
+        }
+        e
+    }
+}
+
+fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Copies source text collapsing whitespace runs (and commas) to one space.
+pub fn push_min(out: &mut String, text: &str) {
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch == ',' {
+            space = true;
+            continue;
+        }
+        if space
+            && !out.ends_with(['(', '[', '{', ':', ' '])
+            && !matches!(ch, ')' | ']' | '}' | ':')
+        {
+            out.push(' ');
+        }
+        space = false;
+        out.push(ch);
+    }
+}

@@ -1,0 +1,327 @@
+// Operation parser: keeps the query as written, in flat tables. No inlining.
+
+use crate::lex::{FxMap, Interner, Lex, Tk};
+use crate::schema::{Schema, NONE};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Sel {
+    Field(u32),
+    Inline(u32),
+    Spread(u32),
+}
+
+pub type Span = (u32, u32);
+
+pub struct Field {
+    /// schema name id (NONE if the schema doesn't know the name)
+    pub name: u32,
+    /// response key, op-local id
+    pub key: u32,
+    pub alias: Option<Span>,
+    pub name_span: Span,
+    pub args: Span,
+    pub dirs: Span,
+    pub set: u32,
+    /// same id = same alias, name, arguments and directives (as written)
+    pub sig: u32,
+    /// same id = same field including its whole sub-selection (as written)
+    pub full: u32,
+}
+
+pub struct Inline {
+    pub cond: Option<Span>,
+    pub dirs: Span,
+    pub set: u32,
+}
+
+pub struct Spread {
+    pub frag: u32,
+    pub dirs: Span,
+}
+
+pub struct Frag {
+    pub name: Span,
+    pub cond: Span,
+    pub set: u32,
+}
+
+pub struct Op<'a> {
+    pub src: &'a str,
+    pub mutation: bool,
+    pub subscription: bool,
+    pub keys: Interner<'a>,
+    pub sigs: Interner<'a>,
+    /// content id per selection set (hash-consed)
+    pub set_sig: Vec<u32>,
+    pub root: u32,
+    pub sets: Vec<(u32, u32)>,
+    pub items: Vec<Sel>,
+    pub fields: Vec<Field>,
+    pub inlines: Vec<Inline>,
+    pub spreads: Vec<Spread>,
+    pub frags: Vec<Frag>,
+    /// (variable name, definition text)
+    pub vars: Vec<(Span, Span)>,
+}
+
+impl<'a> Op<'a> {
+    pub fn text(&self, s: Span) -> &'a str {
+        &self.src[s.0 as usize..s.1 as usize]
+    }
+    pub fn set(&self, set: u32) -> &[Sel] {
+        if set == NONE {
+            return &[];
+        }
+        let (a, b) = self.sets[set as usize];
+        &self.items[a as usize..b as usize]
+    }
+    /// How many fields are written in the source (fragment bodies once).
+    pub fn written_fields(&self) -> usize {
+        self.fields.len()
+    }
+}
+
+pub fn parse<'a>(src: &'a str, schema: &Schema) -> Result<Op<'a>, String> {
+    let mut op = Op {
+        src,
+        mutation: false,
+        subscription: false,
+        keys: Interner::default(),
+        sigs: Interner::default(),
+        set_sig: Vec::new(),
+        root: NONE,
+        sets: Vec::new(),
+        items: Vec::new(),
+        fields: Vec::new(),
+        inlines: Vec::new(),
+        spreads: Vec::new(),
+        frags: Vec::new(),
+        vars: Vec::new(),
+    };
+    let mut frag_names: Vec<&str> = Vec::new();
+    let mut spread_names: Vec<&str> = Vec::new();
+    let mut lx = Lex::new(src);
+    let mut p = P {
+        schema,
+        stack: Vec::new(),
+        cons: FxMap::default(),
+        spread_names: &mut spread_names,
+    };
+    while lx.tk != Tk::Eof {
+        if lx.is("fragment") {
+            lx.bump();
+            let name = span(&lx);
+            frag_names.push(lx.name()?);
+            if !lx.is("on") {
+                return Err(lx.err("expected 'on'"));
+            }
+            lx.bump();
+            let cond = span(&lx);
+            lx.name()?;
+            lx.skip_directives();
+            let set = p.set(&mut lx, &mut op)?;
+            op.frags.push(Frag { name, cond, set });
+            continue;
+        }
+        if op.root != NONE {
+            return Err("only one operation per document".into());
+        }
+        if lx.tk == Tk::Name {
+            match lx.text() {
+                "query" => {}
+                "mutation" => op.mutation = true,
+                "subscription" => op.subscription = true,
+                other => return Err(format!("{other} operations are not supported")),
+            }
+            lx.bump();
+            if lx.tk == Tk::Name {
+                lx.bump();
+            }
+            if lx.tk == Tk::P(b'(') {
+                var_defs(&mut lx, &mut op)?;
+            }
+            lx.skip_directives();
+        }
+        op.root = p.set(&mut lx, &mut op)?;
+    }
+    for (i, name) in spread_names.iter().enumerate() {
+        let f = frag_names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| format!("unknown fragment {name}"))?;
+        op.spreads[i].frag = f as u32;
+    }
+    if op.root == NONE {
+        return Err("no operation".into());
+    }
+    Ok(op)
+}
+
+fn span(lx: &Lex) -> Span {
+    (lx.start as u32, lx.end as u32)
+}
+
+fn var_defs(lx: &mut Lex, op: &mut Op) -> Result<(), String> {
+    lx.expect(b'(')?;
+    while lx.tk == Tk::P(b'$') {
+        let start = lx.start as u32;
+        lx.bump();
+        let name = span(lx);
+        lx.name()?;
+        lx.expect(b':')?;
+        let mut end = lx.end;
+        // type, default value and directives run until the next '$' or ')'
+        let mut depth = 0;
+        loop {
+            match lx.tk {
+                Tk::P(b'$') | Tk::P(b')') if depth == 0 => break,
+                Tk::P(b'(') | Tk::P(b'[') | Tk::P(b'{') => depth += 1,
+                Tk::P(b')') | Tk::P(b']') | Tk::P(b'}') => depth -= 1,
+                Tk::Eof => return Err("unterminated variables".into()),
+                _ => {}
+            }
+            end = lx.end;
+            lx.bump();
+        }
+        op.vars.push((name, (start, end as u32)));
+    }
+    lx.expect(b')')
+}
+
+struct P<'s, 'n, 'a> {
+    schema: &'s Schema<'s>,
+    stack: Vec<(Sel, u64)>,
+    cons: FxMap<Vec<u64>, u32>,
+    spread_names: &'n mut Vec<&'a str>,
+}
+
+impl<'s, 'n, 'a> P<'s, 'n, 'a> {
+    fn set(&mut self, lx: &mut Lex<'a>, op: &mut Op<'a>) -> Result<u32, String> {
+        lx.expect(b'{')?;
+        let mark = self.stack.len();
+        while lx.tk != Tk::P(b'}') {
+            let sel = self.selection(lx, op)?;
+            let dirs = match sel.0 {
+                Sel::Field(i) => op.fields[i as usize].dirs,
+                Sel::Inline(i) => op.inlines[i as usize].dirs,
+                Sel::Spread(i) => op.spreads[i as usize].dirs,
+            };
+            if dirs.0 != dirs.1 && never(op.text(dirs)) {
+                continue; // `@skip(if: true)` / `@include(if: false)`: not there at all
+            }
+            self.stack.push(sel);
+        }
+        lx.bump();
+        let start = op.items.len() as u32;
+        let codes: Vec<u64> = self.stack[mark..].iter().map(|x| x.1).collect();
+        op.items.extend(self.stack.drain(mark..).map(|x| x.0));
+        op.sets.push((start, op.items.len() as u32));
+        let sig = self.cons(codes);
+        op.set_sig.push(sig);
+        Ok(op.sets.len() as u32 - 1)
+    }
+
+    fn cons(&mut self, v: Vec<u64>) -> u32 {
+        let n = self.cons.len() as u32;
+        *self.cons.entry(v).or_insert(n)
+    }
+
+    fn selection(&mut self, lx: &mut Lex<'a>, op: &mut Op<'a>) -> Result<(Sel, u64), String> {
+        if lx.tk == Tk::Spread {
+            lx.bump();
+            if lx.tk == Tk::Name && !lx.is("on") {
+                let start = lx.start;
+                self.spread_names.push(lx.name()?);
+                let dirs = lx.skip_directives();
+                let end = if dirs.0 == dirs.1 {
+                    start + self.spread_names.last().unwrap().len()
+                } else {
+                    dirs.1 as usize
+                };
+                let code = 3 << 60 | op.sigs.intern(&op.src[start..end]) as u64;
+                op.spreads.push(Spread { frag: NONE, dirs });
+                return Ok((Sel::Spread(op.spreads.len() as u32 - 1), code));
+            }
+            let mut cond = None;
+            if lx.is("on") {
+                lx.bump();
+                cond = Some(span(lx));
+                lx.name()?;
+            }
+            let dirs = lx.skip_directives();
+            let set = self.set(lx, op)?;
+            let c = op.sigs.intern(cond.map_or("", |c| op.text(c))) as u64;
+            let d = op.sigs.intern(op.text(dirs)) as u64;
+            let code = 2 << 60 | self.cons(vec![c, d, op.set_sig[set as usize] as u64]) as u64;
+            op.inlines.push(Inline { cond, dirs, set });
+            return Ok((Sel::Inline(op.inlines.len() as u32 - 1), code));
+        }
+        let first = span(lx);
+        let first_text = lx.name()?;
+        let (alias, name_span, name_text) = if lx.tk == Tk::P(b':') {
+            lx.bump();
+            let ns = span(lx);
+            let nt = lx.name()?;
+            (Some(first), ns, nt)
+        } else {
+            (None, first, first_text)
+        };
+        let args = if lx.tk == Tk::P(b'(') {
+            lx.group_span()
+        } else {
+            (0, 0)
+        };
+        let dirs = lx.skip_directives();
+        let set = if lx.tk == Tk::P(b'{') {
+            self.set(lx, op)?
+        } else {
+            NONE
+        };
+        let key = op.keys.intern(first_text);
+        let end = [name_span, args, dirs]
+            .iter()
+            .filter(|s| s.0 != s.1)
+            .map(|s| s.1)
+            .max()
+            .unwrap_or(name_span.1);
+        let sig = op.sigs.intern(&op.src[first.0 as usize..end as usize]);
+        let name = self.schema.names.get(name_text).unwrap_or(NONE);
+        let sub = if set == NONE {
+            u64::MAX
+        } else {
+            op.set_sig[set as usize] as u64
+        };
+        let full = self.cons(vec![1 << 60 | sig as u64, sub]);
+        op.fields.push(Field {
+            name,
+            key,
+            alias,
+            name_span,
+            args,
+            dirs,
+            set,
+            sig,
+            full,
+        });
+        Ok((
+            Sel::Field(op.fields.len() as u32 - 1),
+            1 << 60 | full as u64,
+        ))
+    }
+}
+
+/// Directives that leave the selection out whatever the variables.
+fn never(dirs: &str) -> bool {
+    let bare: String = dirs
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect();
+    if bare.contains("@skip(if:true)") || bare.contains("@include(if:false)") {
+        return true;
+    }
+    // `@include(if: $x) @skip(if: $x)`: off either way
+    bare.split("@include(if:$").skip(1).any(|r| {
+        let v = r.split(')').next().unwrap_or("");
+        bare.contains(&format!("@skip(if:${v})"))
+    })
+}
