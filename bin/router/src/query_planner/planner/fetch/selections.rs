@@ -38,6 +38,9 @@ pub struct FetchStepSelections {
 struct LastPath {
     definition_name: String,
     path: MergePath,
+    /// How much of `path` the trail covers: all of it, or up to a type condition with
+    /// several types.
+    covered: usize,
     trail: Vec<TrailStep>,
 }
 
@@ -305,29 +308,25 @@ impl FetchStepSelections {
                 definition_name.unwrap_or_default().to_string(),
             )
         })?;
-        let several_types = fetch_path.inner.iter().any(
-            |segment| matches!(segment, Segment::TypeCondition(type_names, _) if type_names.len() > 1),
-        );
-        if several_types {
-            return add_at_each_path(
-                current,
-                fetch_path,
-                selection_set,
-                as_first,
-                definition_name.unwrap_or_default(),
-            );
-        }
+        // the trail goes up to a type condition with several types, the rest has a place for
+        // each of them
+        let covered = fetch_path
+            .inner
+            .iter()
+            .position(|segment| {
+                matches!(segment, Segment::TypeCondition(type_names, _) if type_names.len() > 1)
+            })
+            .unwrap_or(fetch_path.inner.len());
+        let several_types = covered < fetch_path.inner.len();
         // fields come depth first, so the next path mostly starts like the last one: the
         // part they share is followed by index, if the items on the way are still the same
         let mut trail = Vec::new();
         let mut from = 0;
         if let Some(last) = self.last_path.take() {
             if last.definition_name == key {
-                let shared = last
-                    .path
-                    .inner
+                let shared = last.path.inner[..last.covered]
                     .iter()
-                    .zip(fetch_path.inner.iter())
+                    .zip(fetch_path.inner[..covered].iter())
                     .take_while(|(a, b)| a == b)
                     .count();
                 let steps = fetch_path.inner[..shared]
@@ -344,23 +343,48 @@ impl FetchStepSelections {
                 }
             }
         }
-        let at_path =
-            find_selection_set_by_path_mut_with_trail(current, &fetch_path.inner, from, &mut trail);
-        let complete = !trail.is_empty() || fetch_path.inner.is_empty();
-        let last = complete.then(|| {
-            Box::new(LastPath {
-                definition_name: key.to_string(),
-                path: fetch_path.clone(),
-                trail,
-            })
-        });
-        let at_path = at_path.ok_or_else(|| {
+        let missing = || {
             FetchStepSelectionsError::MissingPathInSelection(
                 fetch_path.to_string(),
                 definition_name.unwrap_or_default().to_string(),
             )
-        })?;
-        merge_selection_set_owned(at_path, selection_set, as_first)?;
+        };
+        let at_path = find_selection_set_by_path_mut_with_trail(
+            current,
+            &fetch_path.inner[..covered],
+            from,
+            &mut trail,
+        );
+        let complete = !trail.is_empty() || covered == 0;
+        if several_types && !complete {
+            // a step with more than one item to pick from: only a search of the whole path
+            // knows which one has the rest
+            return add_at_each_path(
+                current,
+                fetch_path,
+                selection_set,
+                as_first,
+                definition_name.unwrap_or_default(),
+            );
+        }
+        let last = complete.then(|| {
+            Box::new(LastPath {
+                definition_name: key.to_string(),
+                path: fetch_path.clone(),
+                covered,
+                trail,
+            })
+        });
+        let at_path = at_path.ok_or_else(missing)?;
+        if several_types {
+            let mut found = Vec::new();
+            if !find_selection_sets_by_path_mut(at_path, &fetch_path.inner[covered..], &mut found) {
+                return Err(missing());
+            }
+            merge_at_each(found, selection_set, as_first)?;
+        } else {
+            merge_selection_set_owned(at_path, selection_set, as_first)?;
+        }
         self.last_path = last;
         Ok(())
     }
@@ -394,7 +418,15 @@ fn add_at_each_path(
     if !find_selection_sets_by_path_mut(current, &fetch_path.inner, &mut found) {
         return Err(missing());
     }
-    // the last one takes `selection_set` itself, the others a copy
+    merge_at_each(found, selection_set, as_first)
+}
+
+/// Merges `selection_set` into each of `found`: the last one takes it, the others a copy.
+fn merge_at_each(
+    mut found: Vec<&mut SelectionSet>,
+    selection_set: SelectionSet,
+    as_first: bool,
+) -> Result<(), FetchStepSelectionsError> {
     let last = found.pop();
     for at_path in found {
         merge_selection_set_owned(at_path, selection_set.clone(), as_first)?;
@@ -455,6 +487,7 @@ impl FetchStepSelections {
     }
 
     pub fn iter_selections_mut(&mut self) -> impl Iterator<Item = (&str, &mut SelectionSet)> {
+        self.last_path = None;
         self.selections
             .iter_mut()
             .map(|(name, selection_set)| (name.as_str(), selection_set))
@@ -464,6 +497,7 @@ impl FetchStepSelections {
         &mut self,
         definition_name: &str,
     ) -> Option<&mut SelectionSet> {
+        self.last_path = None;
         self.selections.get_mut(definition_name)
     }
 
@@ -564,6 +598,7 @@ impl FetchStepSelections {
     /// Without that, trying to add selections using any function will either fail or result in trying to force-add to a root type.
     /// Calling this method is crucial if you wish to create multi-type steps.
     pub fn declare_known_type(&mut self, def_name: &str) {
+        self.last_path = None;
         self.selections.entry(def_name.to_string()).or_default();
     }
 
@@ -572,6 +607,7 @@ impl FetchStepSelections {
         abstract_type: &str,
         selection_set: SelectionSet,
     ) {
+        self.last_path = None;
         self.selections.clear();
         self.selections
             .insert(abstract_type.to_string(), selection_set);
@@ -613,6 +649,7 @@ impl FetchStepSelections {
 
     /// Adds `other` after ours at a mutation's root, see `merge_mutation_root`.
     pub fn migrate_mutation_root(&mut self, other: Self) -> Result<(), FetchStepSelectionsError> {
+        self.last_path = None;
         for (definition_name, selection_set) in other.selections {
             let current = self
                 .selections_for_definition_mut(&definition_name)
@@ -633,10 +670,12 @@ impl FetchStepSelections {
     }
 
     pub fn remove_definition(&mut self, definition_name: &str) {
+        self.last_path = None;
         self.selections.remove(definition_name);
     }
 
     pub fn wrap_with_condition(&mut self, condition: Condition) {
+        self.last_path = None;
         for (def_name, selection_set) in self.selections.iter_mut() {
             Self::wrap_definition_selection_with_condition(def_name, selection_set, &condition);
         }
@@ -647,6 +686,7 @@ impl FetchStepSelections {
         condition: Condition,
         type_names: &BTreeSet<String>,
     ) {
+        self.last_path = None;
         for (def_name, selection_set) in self.selections.iter_mut() {
             if type_names.contains(def_name.as_str()) {
                 Self::wrap_definition_selection_with_condition(def_name, selection_set, &condition);
@@ -660,6 +700,7 @@ impl FetchStepSelections {
     // The lifted wrapper directives are cleared from the output
     // to avoid duplicating the same condition at both fetch and selection level.
     pub fn take_shared_top_level_fragment_condition(&mut self) -> Option<Condition> {
+        self.last_path = None;
         if self.is_empty() {
             return None;
         }
@@ -691,6 +732,7 @@ impl FetchStepSelections {
 impl FetchStepSelections {
     /// Adds to the only type of a step that has one.
     pub fn add(&mut self, selection_set: &SelectionSet) -> Result<(), FetchStepSelectionsError> {
+        self.last_path = None;
         debug_assert!(self.selections.len() == 1, "the step takes several types");
         let current = self
             .selections
@@ -719,6 +761,7 @@ impl FetchStepSelections {
 
     /// Makes room for another type, for an entity call that takes several.
     pub fn add_definition(&mut self, definition_name: &str) {
+        self.last_path = None;
         self.selections
             .entry(definition_name.to_string())
             .or_default();

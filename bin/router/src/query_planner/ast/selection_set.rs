@@ -866,7 +866,9 @@ pub fn find_selection_set_by_path_mut_with_trail<'a>(
 }
 
 /// Whether `trail`, from `find_selection_set_by_path_mut_with_trail` for `path`, still leads
-/// where it did: every step's item still there and still the one the path takes.
+/// where it did: every step's item still there and still the one the path takes. Only the
+/// lengths are checked: the caller makes sure nothing touched the items but merges since,
+/// and a merge keeps what an item is, it only adds items, which changes the length.
 pub fn trail_holds(
     root_selection_set: &SelectionSet,
     path: &[Segment],
@@ -887,9 +889,10 @@ pub fn trail_holds(
         let Some(item) = current.items.get(index as usize) else {
             return false;
         };
-        if !segment_selects(segment, item) {
-            return false;
-        }
+        debug_assert!(
+            segment_selects(segment, item),
+            "a trail step changed its item"
+        );
         let Some(selections) = item_selections(item) else {
             return false;
         };
