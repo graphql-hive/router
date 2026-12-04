@@ -690,3 +690,36 @@ Newest last. Every entry: date, what was done or decided, numbers, what's still 
   it alone is 2x the planner, so a budget that counted it couldn't be met by any design.
 - Still wrong / missing: build 42 µs vs a 7 µs budget; warm 2x off goal 6; error paths of
   entity errors dropped; no router entry point; no entity reuse; mutations not checked.
+
+### 2026-12-04 (night): warm run 103.5 → 52.8 µs
+
+Each step committed with its numbers (bench op, bench-fast, in process, warm p50):
+
+| commit | change | warm | allocations | build |
+|---|---|---:|---:|---:|
+| 843826c12 | pooled run buffers, byte-compared type sets, quoted keys stored | 74.3 µs | 42 | 38 µs |
+| 6352448f1 | keys and short scalars copied as words, not memcpy calls | 65.8 µs | 40 | |
+| 14be5cd0b | type names and enum values compared as raw JSON | 63.8 µs | 40 | |
+| dad1369ba | writer fast path for plain scalar fields | 61.3 µs | 40 | |
+| 2180cf0d5 | duplicate representations found by a hash of their cells, before writing | 55.5 µs | 40 | |
+| d8c1287f5 | flatten without recursion per item | 54.3 µs | 40 | |
+| 86e9ff6aa | parser learns which key follows which, per class | 53.3 µs | 40 | |
+| 8fe08cf6b | keys carry their comma | 52.8 µs | 40 | |
+| 471fe3b7b | layout build buffers reused | 52.8 µs | 40 | 36.4 µs |
+
+- Split of the 52.8 µs: building requests 15.7 µs (460 entity targets, 19 distinct
+  representations), parsing and merging 23.1 µs (80 KB received), writing 13.7 µs (87 KB, 1657
+  keys). Peak 94 KB. Search: 1.9 µs, 7 allocations.
+- Representations are now deduped by the fingerprint pass the design describes (a hash of the
+  cells, mixed per field), not by hashing written bytes.
+- The profiling script was symbolizing system-library frames (malloc, memcpy) against the
+  bench binary, which showed up as "async_graphql" noise. Fixed in the scratchpad's
+  `agg.py`/`callers.py` (group by library first).
+- Goal 6 (≤ 49 µs, from the indexed 61 µs fat LTO) is 7.7% away on thin LTO; to be checked
+  with fat LTO on both sides.
+- Build is the big gap: 36 µs vs ~5 µs left in the cold budget. 57% of it is malloc and
+  memcpy (837 allocations; search alone does ~300 for a tiny query: interned key names, boxed
+  slices shrunk from Vecs, per-item boxes in requests and reps). Chasing allocations one by one
+  gives a few µs; meeting the budget needs the build folded into the planner's walk or flat
+  storage in `Program` (ranges into a few shared Vecs). Parked while the router entry point is
+  built, since nothing runs end to end yet.
