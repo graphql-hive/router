@@ -287,22 +287,18 @@ impl<'p, 's> Run<'p, 's> {
             for (a, alias) in aliases.iter().enumerate() {
                 let mut t = std::mem::take(&mut targets[a]);
                 t.clear();
-                if self.holds(&alias.when) {
-                    if comma {
-                        body.push(b',');
-                    }
-                    let mark = body.len();
-                    body.extend_from_slice(&alias.var_key);
-                    body.push(b'[');
-                    let n = self.collect(alias, &mut body, &mut t);
-                    body.push(b']');
-                    if n == 0 {
-                        body.truncate(mark - comma as usize);
-                    } else {
-                        comma = true;
-                        any = true;
-                    }
+                // every alias gets its variable, `[]` when it's off or has nothing: the text
+                // declares them all non-null
+                if comma {
+                    body.push(b',');
                 }
+                comma = true;
+                body.extend_from_slice(&alias.var_key);
+                body.push(b'[');
+                if self.holds(&alias.when) && self.collect(alias, &mut body, &mut t) > 0 {
+                    any = true;
+                }
+                body.push(b']');
                 targets[a] = t;
             }
             self.s.targets[i as usize] = targets;
