@@ -90,7 +90,7 @@ use crate::telemetry::metrics::catalog::values::GraphQLResponseStatus;
 
 pub mod active_subscriptions;
 pub mod authorization;
-mod client_identification;
+pub(crate) mod client_identification;
 pub mod coerce_variables;
 pub mod cors;
 pub mod csrf_prevention;
@@ -114,6 +114,7 @@ pub mod request_decompression;
 pub mod request_extensions;
 pub mod request_identifiers;
 pub mod request_summary;
+pub mod request_view;
 pub mod response_compression;
 pub mod sse;
 pub mod timeout;
@@ -260,7 +261,8 @@ pub async fn graphql_request_handler(
         operation_span.record_hive_target(supergraph.snapshot.options.hive_target.as_deref());
 
         let operation_preparation_result = OperationPreparation::prepare_http(
-            req,
+            (&*req).into(),
+            &request_context,
             shared_state,
             &supergraph,
             &plugin_req_state,

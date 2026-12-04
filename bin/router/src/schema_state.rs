@@ -543,9 +543,22 @@ impl SchemaState {
 
         // not selected yet, maybe a plugin selected one for this request - this must be checked
         // before the configured default, otherwise a plugin's override could never take effect
-
         let plugin_supergraph = req.extensions().get::<SupergraphSnapshot>().cloned();
-        if let Some(plugin_supergraph) = plugin_supergraph {
+        let selected = self.select_supergraph_for(plugin_supergraph).await?;
+        if let Some(selected) = &selected {
+            req.extensions_mut().insert(selected.clone());
+        }
+
+        Ok(selected)
+    }
+
+    /// Selects the supergraph for an operation: `snapshot` when a plugin chose one, otherwise
+    /// the router's configured default.
+    pub(crate) async fn select_supergraph_for(
+        &self,
+        snapshot: Option<SupergraphSnapshot>,
+    ) -> Result<Option<SelectedSupergraph>, RouterSupergraphRuntimeError> {
+        if let Some(plugin_supergraph) = snapshot {
             // a plugin selected a supergraph for this request, maybe we cached its runtime (fast)
             // and if we didnt cache the runtime, we will build a new one (slow)
 
@@ -564,7 +577,6 @@ impl SchemaState {
             );
 
             selected.record_selection();
-            req.extensions_mut().insert(selected.clone());
 
             return Ok(Some(selected));
         }
@@ -581,7 +593,6 @@ impl SchemaState {
             debug!(target: targets::SUPERGRAPH, "using supergraph from the configured default");
 
             selected.record_selection();
-            req.extensions_mut().insert(selected.clone());
         }
 
         Ok(selected)
@@ -687,6 +698,16 @@ impl SchemaState {
                 Err(error)
             }
         }
+    }
+
+    /// Whether the configured default supergraph is loaded and current, which is what an
+    /// operation no plugin selected a supergraph for runs against.
+    pub(crate) fn has_configured_supergraph(&self) -> bool {
+        self.configured
+            .load()
+            .as_ref()
+            .as_ref()
+            .is_some_and(|configured| !configured.snapshot.is_retired())
     }
 
     /// Returns true if the router is ready to serve requests, i.e. if a supergraph is available for

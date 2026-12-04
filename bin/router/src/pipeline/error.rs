@@ -10,7 +10,7 @@ use crate::executor::{
     hooks::on_graphql_error::handle_graphql_errors_with_plugins,
     operation_filter::OperationFilterError,
     plugin_context::PluginContext,
-    request_context::{RequestContextError, RequestContextExt},
+    request_context::{RequestContextError, RequestContextExt, SharedRequestContext},
     response::graphql_error::GraphQLError,
 };
 use crate::http_utils::body::ReadBodyStreamError;
@@ -498,6 +498,34 @@ pub fn handle_pipeline_error(
     shared_state: &RouterSharedState,
     response_mode: &ResponseMode,
 ) -> web::HttpResponse {
+    let plugin_context = req.extensions().get::<Arc<PluginContext>>().cloned();
+    let request_context = req.read_request_context().ok();
+    let supergraph_name = req
+        .extensions()
+        .get::<crate::schema_state::SelectedSupergraph>()
+        .map(|selected| selected.snapshot.name.clone());
+
+    pipeline_error_response(
+        err,
+        plugin_context.as_deref(),
+        request_context.as_ref(),
+        supergraph_name,
+        shared_state,
+        response_mode,
+    )
+}
+
+/// Renders a pipeline error as the response a client gets, running the plugins'
+/// `on_graphql_error` hooks and recording the error metrics. Takes what it needs from the
+/// request instead of the request, for operations that have none.
+pub(crate) fn pipeline_error_response(
+    err: PipelineError,
+    plugin_context: Option<&PluginContext>,
+    request_context: Option<&SharedRequestContext>,
+    supergraph_name: Option<Arc<str>>,
+    shared_state: &RouterSharedState,
+    response_mode: &ResponseMode,
+) -> web::HttpResponse {
     if let PipelineError::Internal(inner) = &err {
         error!(target: targets::CORE, error = %inner, "internal pipeline error");
     }
@@ -558,13 +586,11 @@ pub fn handle_pipeline_error(
     };
 
     if let Some(plugins) = &shared_state.plugins {
-        let plugin_context = req.extensions().get::<Arc<PluginContext>>().cloned();
-        let request_context = req.read_request_context().ok();
         if let (Some(plugin_context), Some(request_context)) = (plugin_context, request_context) {
             let (new_errors, new_status_code) = handle_graphql_errors_with_plugins(
                 plugins,
-                plugin_context.as_ref(),
-                &request_context,
+                plugin_context,
+                request_context,
                 errors,
                 status,
             );
@@ -573,10 +599,6 @@ pub fn handle_pipeline_error(
         }
     }
 
-    let supergraph_name = req
-        .extensions()
-        .get::<crate::schema_state::SelectedSupergraph>()
-        .map(|selected| selected.snapshot.name.clone());
     if let Some(error_recorder) = shared_state
         .telemetry_context
         .metrics

@@ -1,0 +1,690 @@
+#[cfg(test)]
+mod embedded_router_e2e_tests {
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use hive_router::{
+        async_trait,
+        background_tasks::{BackgroundTask, CancellationToken},
+        config::parse_yaml_config,
+        error::RouterInitError,
+        http::StatusCode,
+        ntex::http::{
+            header::{HeaderName, HeaderValue},
+            HeaderMap,
+        },
+        plugins::{
+            hooks::{
+                on_graphql_params::{
+                    OnGraphQLParamsStartHookPayload, OnGraphQLParamsStartHookResult,
+                },
+                on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+                on_supergraph_load::{Supergraph, SupergraphOptions},
+            },
+            plugin_trait::{RouterPlugin, StartHookPayload},
+            registry::PluginRegistryError,
+        },
+        ExecuteError, ExecutionRequest, GraphQLError, PluginRegistry, Router, RouterBuildError,
+    };
+
+    use crate::testkit::{supergraph_temp_file_with_subgraphs, TestSubgraphs};
+    use serde::Deserialize;
+
+    /// What the probe plugins did, as `"{name}:{event}"`. Each test uses its own name.
+    static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record(name: &str, event: &str) {
+        EVENTS.lock().unwrap().push(format!("{name}:{event}"));
+    }
+
+    fn happened(name: &str, event: &str) -> bool {
+        let expected = format!("{name}:{event}");
+        EVENTS.lock().unwrap().contains(&expected)
+    }
+
+    async fn wait_for(name: &str, event: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !happened(name, event) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {name}:{event}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct ProbeConfig {
+        name: String,
+    }
+
+    /// Registers a background task that spawns on ntex, and records its shutdown.
+    struct ProbePlugin {
+        name: String,
+    }
+
+    struct NtexSpawningTask {
+        name: String,
+    }
+
+    #[async_trait]
+    impl BackgroundTask for NtexSpawningTask {
+        fn id(&self) -> &str {
+            "embedded_probe"
+        }
+
+        async fn run(&self, token: CancellationToken) {
+            // needs the ntex runtime the router thread provides, and panics without it
+            let name = self.name.clone();
+            drop(ntex::rt::spawn(async move { record(&name, "ntex_spawn") }));
+            token.cancelled().await;
+        }
+    }
+
+    #[async_trait]
+    impl RouterPlugin for ProbePlugin {
+        type Config = ProbeConfig;
+
+        fn plugin_name() -> &'static str {
+            "embedded_probe"
+        }
+
+        fn on_plugin_init(mut payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            let config = payload.config()?;
+            payload.register_background_task(NtexSpawningTask {
+                name: config.name.clone(),
+            });
+            payload.initialize_plugin(Self { name: config.name })
+        }
+
+        async fn on_shutdown<'exec>(&'exec self) {
+            record(&self.name, "shutdown");
+        }
+    }
+
+    fn config_with_probe(name: &str) -> hive_router::config::HiveRouterConfig {
+        let supergraph =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+        parse_yaml_config(format!(
+            r#"
+            supergraph:
+              source: file
+              path: {}
+            plugins:
+              embedded_probe:
+                enabled: true
+                config:
+                  name: {name}
+            "#,
+            supergraph.display()
+        ))
+        .expect("valid config")
+    }
+
+    fn probe_plugins() -> PluginRegistry {
+        PluginRegistry::new().register::<ProbePlugin>()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn starts_and_shuts_down_on_a_multi_thread_runtime() {
+        let name = "starts_and_shuts_down";
+        let router = Router::builder(config_with_probe(name))
+            .plugins(probe_plugins())
+            .build()
+            .await
+            .expect("router starts");
+
+        // a plugin's background task can spawn on ntex
+        wait_for(name, "ntex_spawn").await;
+        assert!(!happened(name, "shutdown"));
+
+        router.shutdown().await;
+        // `shutdown` returns after the plugins' `on_shutdown`
+        assert!(happened(name, "shutdown"));
+
+        // shutting down again, from any clone, returns right away
+        router.clone().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn starts_and_shuts_down_on_a_current_thread_runtime() {
+        let name = "current_thread";
+        let router = Router::builder(config_with_probe(name))
+            .plugins(probe_plugins())
+            .build()
+            .await
+            .expect("router starts");
+
+        wait_for(name, "ntex_spawn").await;
+        router.shutdown().await;
+        assert!(happened(name, "shutdown"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stops_when_the_last_clone_is_dropped() {
+        let name = "stops_when_dropped";
+        let router = Router::builder(config_with_probe(name))
+            .plugins(probe_plugins())
+            .build()
+            .await
+            .expect("router starts");
+        wait_for(name, "ntex_spawn").await;
+
+        let clone = router.clone();
+        drop(router);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!happened(name, "shutdown"), "a clone is still alive");
+
+        drop(clone);
+        wait_for(name, "shutdown").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn returns_startup_errors() {
+        // the config enables a plugin the registry doesn't have
+        let result = Router::builder(config_with_probe("returns_startup_errors"))
+            .build()
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(RouterBuildError::Init(RouterInitError::PluginRegistryError(
+                    PluginRegistryError::MissingInRegistry(ref plugin)
+                ))) if plugin == "embedded_probe"
+            ),
+            "unexpected result: {:?}",
+            result.err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exports_metrics_without_global_providers() {
+        let otlp_collector = crate::testkit::otel::OtlpCollector::start()
+            .await
+            .expect("Failed to start OTLP collector");
+        let supergraph =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+        let config = parse_yaml_config(format!(
+            r#"
+            supergraph:
+              source: file
+              path: {}
+            telemetry:
+              metrics:
+                exporters:
+                  - kind: otlp
+                    endpoint: {}
+                    protocol: http
+                    interval: 30ms
+                    max_export_timeout: 2s
+            "#,
+            supergraph.display(),
+            otlp_collector.http_metrics_endpoint()
+        ))
+        .expect("valid config");
+
+        let router = Router::builder(config)
+            .build()
+            .await
+            .expect("router starts");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let metrics = otlp_collector.metrics_view().await;
+        let no_attrs: [(&str, &str); 0] = [];
+        assert!(
+            metrics.has_gauge(
+                hive_router::telemetry::metrics::catalog::names::PARSE_CACHE_SIZE,
+                &no_attrs
+            ),
+            "expected the router's cache size gauges to be exported"
+        );
+
+        router.shutdown().await;
+    }
+
+    #[test]
+    fn requires_a_tokio_runtime() {
+        let result = futures::executor::block_on(
+            Router::builder(config_with_probe("requires_a_tokio_runtime"))
+                .plugins(probe_plugins())
+                .build(),
+        );
+
+        assert!(matches!(result, Err(RouterBuildError::NoTokioRuntime)));
+    }
+
+    /// Ends an operation from `on_graphql_params` when the request has an `x-block` header.
+    struct BlockPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for BlockPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "embedded_block"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin(Self)
+        }
+
+        async fn on_graphql_params<'exec>(
+            &'exec self,
+            payload: OnGraphQLParamsStartHookPayload<'exec>,
+        ) -> OnGraphQLParamsStartHookResult<'exec> {
+            if payload.router_http_request.headers.contains_key("x-block") {
+                return payload.end_with_graphql_error(
+                    GraphQLError::from_message_and_code("blocked by a plugin", "BLOCKED"),
+                    StatusCode::FORBIDDEN,
+                );
+            }
+            payload.proceed()
+        }
+    }
+
+    /// A router config whose supergraph points at `subgraphs`. The returned path must outlive
+    /// the router.
+    fn config_with_subgraphs(
+        subgraphs: &TestSubgraphs<crate::testkit::Started>,
+        extra: &str,
+    ) -> (hive_router::config::HiveRouterConfig, tempfile::TempPath) {
+        let supergraph =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+        let supergraph =
+            supergraph_temp_file_with_subgraphs(supergraph.to_str().unwrap(), &subgraphs.url());
+        let config = parse_yaml_config(format!(
+            "supergraph:\n  source: file\n  path: {}\n{extra}",
+            supergraph.display()
+        ))
+        .expect("valid config");
+        (config, supergraph)
+    }
+
+    async fn router_with_subgraphs(
+        subgraphs: &TestSubgraphs<crate::testkit::Started>,
+        extra: &str,
+    ) -> (Router, tempfile::TempPath) {
+        let (config, supergraph) = config_with_subgraphs(subgraphs, extra);
+        let router = Router::builder(config)
+            .plugins(PluginRegistry::new().register::<BlockPlugin>())
+            .build()
+            .await
+            .expect("router starts");
+
+        // the supergraph loads in the background
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !router.is_ready() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the supergraph"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (router, supergraph)
+    }
+
+    fn body(response: &hive_router::ExecutionResponse) -> &str {
+        std::str::from_utf8(&response.body).expect("utf-8 body")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn executes_an_operation() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+
+        let response = router
+            .execute(
+                ExecutionRequest::new("query User($id: ID!) { user(id: $id) { id name } }")
+                    .operation_name("User")
+                    .variable("id", "1"),
+            )
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            response
+                .headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/graphql-response+json")
+        );
+        insta::assert_snapshot!(body(&response), @r#"{"data":{"user":{"id":"1","name":"Uri Goldshtein"}}}"#);
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_concurrently_on_tokio_tasks() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+
+        // `execute` is `Send`, so it can run on any worker thread
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let router = router.clone();
+                tokio::spawn(async move {
+                    router
+                        .execute(ExecutionRequest::new("{ users { id } }"))
+                        .await
+                        .expect("executes")
+                        .status
+                })
+            })
+            .collect();
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), StatusCode::OK);
+        }
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn returns_validation_errors_as_a_response() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+
+        let response = router
+            .execute(ExecutionRequest::new("{ nope }"))
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        insta::assert_snapshot!(body(&response), @r#"{"errors":[{"message":"Cannot query field \"nope\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"FieldsOnCorrectType"}}]}"#);
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn propagates_the_passed_headers() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(
+            &subgraphs,
+            "headers:\n  all:\n    request:\n      - propagate:\n          named: x-context\n",
+        )
+        .await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-context"),
+            HeaderValue::from_static("my-context-value"),
+        );
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }").headers(headers))
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+
+        let requests = subgraphs
+            .get_requests_log("accounts")
+            .expect("accounts was called");
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("x-context")
+                .and_then(|value| value.to_str().ok()),
+            Some("my-context-value")
+        );
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn returns_a_plugin_early_response() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(
+            &subgraphs,
+            "plugins:\n  embedded_block:\n    enabled: true\n",
+        )
+        .await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-block"),
+            HeaderValue::from_static("1"),
+        );
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }").headers(headers))
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+        // the plugin's error serializes its keys in no fixed order
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+            serde_json::json!({
+                "errors": [{ "message": "blocked by a plugin", "extensions": { "code": "BLOCKED" } }]
+            })
+        );
+        assert!(
+            subgraphs.get_requests_log("accounts").is_none(),
+            "the plugin ended the operation before execution"
+        );
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn times_out_with_the_router_request_timeout() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_delay(Duration::from_secs(5))
+            .build()
+            .start()
+            .await;
+        let (router, _supergraph) = router_with_subgraphs(
+            &subgraphs,
+            "traffic_shaping:\n  router:\n    request_timeout: 500ms\n",
+        )
+        .await;
+
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::GATEWAY_TIMEOUT);
+        insta::assert_snapshot!(body(&response), @r#"{"errors":[{"message":"Request timed out","extensions":{"code":"GATEWAY_TIMEOUT"}}]}"#);
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_subscriptions() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+
+        let response = router
+            .execute(ExecutionRequest::new("subscription { reviewAdded { id } }"))
+            .await
+            .expect("executes");
+
+        insta::assert_snapshot!(format!("{} {}", response.status, body(&response)), @r#"415 Unsupported Media Type {"errors":[{"message":"Subscriptions are not supported","extensions":{"code":"SUBSCRIPTIONS_NOT_SUPPORTED"}}]}"#);
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fails_after_shutdown() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+
+        router.shutdown().await;
+        let result = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await;
+
+        assert!(matches!(result, Err(ExecuteError::ShutDown)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_websocket_execution_of_queries() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (config, _supergraph) = config_with_subgraphs(
+            &subgraphs,
+            "traffic_shaping:\n  all:\n    websocket:\n      execute_mode: websocket\n",
+        );
+
+        let result = Router::builder(config).build().await;
+
+        assert!(
+            matches!(result, Err(RouterBuildError::UnsupportedConfig(_))),
+            "unexpected result: {:?}",
+            result.err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_the_graphql_response_coprocessor_stage() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let mut coprocessor = crate::testkit::coprocessor::TestCoprocessor::new().await;
+        let host = coprocessor.host_with_port();
+        // the stage gets the executed response's body, and replaces it
+        let stage = coprocessor
+            .mock_stage_with_matcher("graphql.response", |payload| {
+                payload.to_string().contains("Uri Goldshtein")
+            })
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                sonic_rs::json!({
+                    "version": 1,
+                    "control": "continue",
+                    "body": { "data": { "me": { "name": "from coprocessor" } } }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create();
+
+        let (router, _supergraph) = router_with_subgraphs(
+            &subgraphs,
+            &format!(
+                "coprocessor:\n  url: http://{host}/coprocessor\n  protocol: http1\n  stages:\n    graphql:\n      response:\n        include:\n          body: true\n"
+            ),
+        )
+        .await;
+
+        let response = router
+            .execute(ExecutionRequest::new("{ me { name } }"))
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::OK);
+        insta::assert_snapshot!(body(&response), @r#"{"data":{"me":{"name":"from coprocessor"}}}"#);
+        stage.assert_async().await;
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_against_a_supergraph_the_caller_provides() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let config =
+            parse_yaml_config("supergraph:\n  source: plugin\n".to_string()).expect("valid config");
+        let router = Router::builder(config)
+            .build()
+            .await
+            .expect("router starts");
+
+        // nothing to load with `source: plugin`, the operations bring their supergraph
+        assert!(router.is_ready());
+
+        let without_supergraph = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+        assert_eq!(without_supergraph.status, StatusCode::SERVICE_UNAVAILABLE);
+        insta::assert_snapshot!(body(&without_supergraph), @r#"{"errors":[{"message":"Internal server error","extensions":{"code":"NO_SUPERGRAPH_AVAILABLE"}}]}"#);
+
+        let sdl = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql"),
+        )
+        .expect("supergraph file");
+        let supergraph = Supergraph::from_sdl(
+            "from_the_caller",
+            &crate::testkit::supergraph_with_subgraphs(&sdl, &subgraphs.url()),
+            SupergraphOptions::default(),
+        )
+        .expect("valid supergraph");
+
+        let response = router
+            .execute(
+                ExecutionRequest::new("query User($id: ID!) { user(id: $id) { name } }")
+                    .variable("id", "1")
+                    .supergraph(&supergraph),
+            )
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+        insta::assert_snapshot!(body(&response), @r#"{"data":{"user":{"name":"Uri Goldshtein"}}}"#);
+
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plans_across_subgraphs() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+
+        let response = router
+            .execute(ExecutionRequest::new(
+                "{ topProducts(first: 1) { name reviews { author { name } } } }",
+            ))
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::OK);
+        for subgraph in ["products", "reviews", "accounts"] {
+            assert!(
+                subgraphs.get_requests_log(subgraph).is_some(),
+                "expected a request to {subgraph}"
+            );
+        }
+        insta::assert_snapshot!(body(&response), @r#"{"data":{"topProducts":[{"name":"Table","reviews":[{"author":{"name":"Uri Goldshtein"}},{"author":{"name":"Uri Goldshtein"}},{"author":{"name":"Uri Goldshtein"}},{"author":{"name":"Uri Goldshtein"}}]}]}}"#);
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authenticates_with_the_passed_headers() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let jwks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("jwks.rsa512.json");
+        let (router, _supergraph) = router_with_subgraphs(
+            &subgraphs,
+            &format!(
+                "jwt:\n  enabled: true\n  require_authentication: true\n  jwks_providers:\n    - source: file\n      path: {}\n",
+                jwks.display()
+            ),
+        )
+        .await;
+
+        let unauthenticated = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+        assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header {
+                alg: jsonwebtoken::Algorithm::RS512,
+                kid: Some("test_id".to_string()),
+                ..Default::default()
+            },
+            &sonic_rs::json!({ "sub": "user1", "iat": 1516239022, "exp": exp }),
+            &jsonwebtoken::EncodingKey::from_rsa_pem(include_str!("../jwks.rsa512.pem").as_bytes())
+                .expect("valid pem"),
+        )
+        .expect("token");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::try_from(format!("Bearer {token}")).unwrap(),
+        );
+        let authenticated = router
+            .execute(ExecutionRequest::new("{ users { id } }").headers(headers))
+            .await
+            .expect("executes");
+        assert_eq!(authenticated.status, StatusCode::OK);
+
+        router.shutdown().await;
+    }
+}

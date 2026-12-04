@@ -17,7 +17,7 @@ use crate::executor::coprocessor::error::CoprocessorError;
 use crate::executor::coprocessor::stage::Stage;
 use crate::executor::coprocessor::stages::graphql::{
     GraphqlAnalysisInput, GraphqlAnalysisStage, GraphqlRequestInput, GraphqlRequestStage,
-    GraphqlResponseInput, GraphqlResponseStage,
+    GraphqlResponseInput, GraphqlResponseParts, GraphqlResponseStage,
 };
 use crate::executor::coprocessor::stages::router::{
     RouterRequestInput, RouterRequestStage, RouterResponseInput, RouterResponseStage,
@@ -28,6 +28,8 @@ use crate::executor::request_context::{
     RequestContextError, RequestContextExt, RequestContextPatch, SharedRequestContext,
 };
 use crate::executor::response::graphql_error::GraphQLError;
+use crate::pipeline::request_view::RequestView;
+use ntex::http::body::{Body, ResponseBody};
 
 pub struct CoprocessorRuntime {
     router_request: Option<StageRuntime<RouterRequestStage>>,
@@ -405,15 +407,56 @@ impl CoprocessorRuntime {
         // With `Option<T>`, the coprocessor runtime handles the case where sdl is not available.
         sdl_fn: impl FnOnce() -> Option<Arc<str>>,
     ) -> Result<ControlFlow<web::HttpResponse, web::HttpResponse>, CoprocessorError> {
+        if self.graphql_response.is_none() {
+            return Ok(ControlFlow::Continue(response));
+        }
+
+        let shared_context = request.read_request_context()?;
+
+        // the stage works on the response's parts, so take them out without copying, and put
+        // them back afterwards. A streamed body isn't part of them and is kept here
+        let mut response = response;
+        let headers = std::mem::take(response.headers_mut());
+        let (body, streamed_body) = match response.take_body() {
+            ResponseBody::Body(Body::Bytes(bytes)) => (Some(bytes), None),
+            other => (None, Some(other)),
+        };
+        let parts = GraphqlResponseParts {
+            status: response.status(),
+            headers,
+            body,
+        };
+
+        let flow = self
+            .on_graphql_response_parts(parts, request.into(), &shared_context, sdl_fn)
+            .await?;
+
+        Ok(flow.map_continue(|parts| {
+            *response.headers_mut() = parts.headers;
+            match parts.body {
+                Some(bytes) => response.set_body(Body::Bytes(bytes)),
+                None => response
+                    .map_body(|_, _| streamed_body.unwrap_or(ResponseBody::Body(Body::None))),
+            }
+        }))
+    }
+
+    /// Runs the `graphql.response` stage on a response's parts.
+    pub async fn on_graphql_response_parts(
+        &self,
+        response: GraphqlResponseParts,
+        request: RequestView<'_>,
+        context: &SharedRequestContext,
+        sdl_fn: impl FnOnce() -> Option<Arc<str>>,
+    ) -> Result<ControlFlow<web::HttpResponse, GraphqlResponseParts>, CoprocessorError> {
         let Some(stage) = &self.graphql_response else {
             return Ok(ControlFlow::Continue(response));
         };
 
         let sdl = stage.stage.include_sdl().then(sdl_fn).flatten();
-        let shared_context = request.read_request_context()?;
         let mut input = GraphqlResponseInput::new(response, request, sdl.as_deref());
         Ok(stage
-            .execute(&mut input, &shared_context)
+            .execute(&mut input, context)
             .await?
             .map_continue(|_| input.response))
     }
