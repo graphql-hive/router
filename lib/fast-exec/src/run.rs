@@ -392,11 +392,12 @@ impl<'p, 's> Run<'p, 's> {
     ) -> bool {
         let mut comma = comma;
         for f in fields {
-            if f.field == NO_FIELD {
-                return false;
-            }
-            let cell = self.arena.cells[(first + f.field as u32) as usize];
-            if matches!(cell, Cell::Missing | Cell::Null) {
+            let cell = if f.field == NO_FIELD {
+                Cell::Missing
+            } else {
+                self.arena.cells[(first + f.field as u32) as usize]
+            };
+            if matches!(cell, Cell::Missing | Cell::Null) && !f.nullable {
                 return false;
             }
             if comma {
@@ -470,11 +471,12 @@ impl<'p, 's> Run<'p, 's> {
     /// `h`. `None` where `write_fields` fails.
     fn fingerprint(&self, fields: &[RepField], first: u32, mut h: u64) -> Option<u64> {
         for f in fields {
-            if f.field == NO_FIELD {
-                return None;
-            }
-            let cell = self.arena.cells[(first + f.field as u32) as usize];
-            if matches!(cell, Cell::Missing | Cell::Null) {
+            let cell = if f.field == NO_FIELD {
+                Cell::Missing
+            } else {
+                self.arena.cells[(first + f.field as u32) as usize]
+            };
+            if matches!(cell, Cell::Missing | Cell::Null) && !f.nullable {
                 return None;
             }
             h = self.fingerprint_value(f, cell, h)?;
