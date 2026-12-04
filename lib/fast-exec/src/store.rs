@@ -49,9 +49,14 @@ pub struct Arena {
     pub items: Vec<Cell>,
     /// List items being parsed, one run per open list
     pub scratch: Vec<Cell>,
+    /// The parser's next-key guesses: per class, the key that came after each key last time
+    /// (slot 0 the first key). `NO_GUESS`: the next key in the class.
+    pub guesses: Vec<u16>,
     /// The run's own buffers, pooled along
     pub run: crate::run::Scratch,
 }
+
+pub const NO_GUESS: u16 = u16::MAX;
 
 /// Arenas kept for the next request on this thread: up to one per request in flight.
 const POOL_SIZE: usize = 64;
@@ -82,6 +87,7 @@ impl Arena {
     fn kept_bytes(&self) -> usize {
         (self.cells.capacity() + self.items.capacity() + self.scratch.capacity())
             * size_of::<Cell>()
+            + self.guesses.capacity() * 2
             + self.run.kept_bytes()
     }
 
@@ -90,6 +96,7 @@ impl Arena {
         self.cells.clear();
         self.items.clear();
         self.scratch.clear();
+        self.guesses.clear();
         self.run.clear();
     }
 

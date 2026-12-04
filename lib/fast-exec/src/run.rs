@@ -86,6 +86,9 @@ impl<'p, 's> Run<'p, 's> {
         let n = program.requests.len();
         let mut arena = Arena::take();
         let mut s = std::mem::take(&mut arena.run);
+        arena
+            .guesses
+            .resize(program.guesses as usize, crate::store::NO_GUESS);
         s.var_spans.resize(program.vars.len(), None);
         s.cond_ok.resize(program.conds.len(), true);
         s.state.resize(n, State::Waiting);

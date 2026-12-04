@@ -9,7 +9,7 @@
 use bytes::Bytes;
 
 use crate::program::{Class, Key, NO_CLASS};
-use crate::store::{Arena, Cell, Span};
+use crate::store::{Arena, Cell, Span, NO_GUESS};
 
 /// A body deeper than this is rejected
 const MAX_DEPTH: u32 = 250;
@@ -247,14 +247,19 @@ impl Parser<'_, '_> {
         }
         self.enter()?;
         let keys = &c.keys[..];
-        // subgraphs answer in the order asked: try the key after the last one first
-        let mut next = 0usize;
+        // subgraphs answer in the order asked: try the key that came after the last one the
+        // last time (a class mixes selections, so it's not always the next one in the class)
+        let base = c.guesses as usize;
+        let mut slot = base;
         loop {
+            let next = match self.arena.guesses[slot] {
+                NO_GUESS => slot - base,
+                g => g as usize,
+            };
             if let Some(key) = keys.get(next).filter(|k| self.at_key_colon(k)) {
                 self.pos += key.quoted as usize + 1;
-                let at = next;
-                next += 1;
-                self.field(key, first + at as u32)?;
+                slot = base + next + 1;
+                self.field(key, first + next as u32)?;
             } else {
                 self.whitespace();
                 let word = word(self.input, self.pos);
@@ -265,7 +270,8 @@ impl Parser<'_, '_> {
                 match found {
                     Some(at) => {
                         let key = &keys[at];
-                        next = at + 1;
+                        self.arena.guesses[slot] = at as u16;
+                        slot = base + at + 1;
                         self.pos += key.quoted as usize;
                         self.expect(b':')?;
                         self.field(key, first + at as u32)?;
