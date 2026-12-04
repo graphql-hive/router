@@ -745,6 +745,8 @@ pub async fn execute_pipeline<'exec>(
         .filter_map(|(policy, granted)| granted.unwrap_or(false).then_some(policy))
         .collect();
 
+    // the fast planner plans the client's text, only while nothing below changes the operation
+    let unfiltered_operation = Arc::clone(&normalize_payload.operation_for_plan);
     let (mut normalize_payload, authorization_errors) = enforce_operation_authorization(
         shared_state.router_config,
         &normalize_payload,
@@ -762,10 +764,15 @@ pub async fn execute_pipeline<'exec>(
         }
     }
 
+    let client_query = graphql_params
+        .query
+        .as_deref()
+        .filter(|_| Arc::ptr_eq(&unfiltered_operation, &normalize_payload.operation_for_plan));
     let query_plan_result = plan_operation_with_cache(
         supergraph,
         schema_state,
         &normalize_payload,
+        client_query,
         &progressive_override_ctx,
         &cancellation_token,
         &plugin_req_state,

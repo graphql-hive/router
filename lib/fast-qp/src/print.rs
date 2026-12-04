@@ -574,6 +574,8 @@ impl<'a, 'p> Printer<'a, 'p> {
                     if let Some(cs) = inl.cond {
                         self.out.push_str("on ");
                         self.out.push_str(op.text(cs));
+                    } else {
+                        self.on(ty);
                     }
                     self.dirs(inl.dirs);
                     self.set(c, cty);
@@ -591,6 +593,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                 PKind::Cond(span) => {
                     self.sep(first);
                     self.out.push_str("...");
+                    self.on(ty);
                     self.dirs(span);
                     self.set(c, ty);
                 }
@@ -602,12 +605,22 @@ impl<'a, 'p> Printer<'a, 'p> {
                         None => (" @include", &t["@skip".len()..]),
                     };
                     self.out.push_str("...");
+                    self.on(ty);
                     self.out.push_str(to);
                     push_min(&mut self.out, rest);
                     self.set(c, ty);
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+
+    /// `on T` for a fragment that only adds directives: some readers want every inline
+    /// fragment typed. Left out where the type isn't known.
+    fn on(&mut self, ty: TypeId) {
+        if ty != NONE {
+            self.out.push_str("on ");
+            self.out.push_str(self.p.s.type_name(ty));
         }
     }
 
@@ -667,7 +680,7 @@ pub fn path_string(p: &Plan, path: u32) -> String {
             s.push('.');
         }
         s.push_str(p.key_name(k));
-        if list {
+        for _ in 0..list {
             s.push_str(".@");
         }
     }

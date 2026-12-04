@@ -65,6 +65,9 @@ pub struct QueryPlannerOptions {
     pub max_aliases_per_request: Option<usize>,
     /// Per-subgraph overrides of `max_aliases_per_request`, keyed by subgraph name.
     pub subgraph_max_aliases_per_request: HashMap<String, usize>,
+    /// Plan with the fast planner where it covers the operation, see
+    /// `query_planner.experimental_fast_planner`.
+    pub fast_planner: bool,
 }
 
 impl Default for QueryPlannerOptions {
@@ -78,6 +81,7 @@ impl Default for QueryPlannerOptions {
             allow_expose: false,
             max_aliases_per_request: None,
             subgraph_max_aliases_per_request: HashMap::new(),
+            fast_planner: false,
         }
     }
 }

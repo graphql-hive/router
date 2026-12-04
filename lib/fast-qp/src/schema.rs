@@ -54,6 +54,8 @@ pub struct TypeDef {
 pub const F_LIST: u8 = 1;
 pub const F_REQUIRES: u8 = 2;
 pub const F_PROVIDES: u8 = 4;
+/// The high bits of a field's flags: how many lists deep its type is.
+pub const LIST_SHIFT: u8 = 4;
 
 /// An argument whose value comes from the nearest ancestor that sets `ctx`.
 pub struct CtxArg<'a> {
@@ -480,12 +482,13 @@ fn parse_fields<'a>(
         }
         lx.expect(b':')?;
         let mut written = String::new();
-        let mut list = false;
+        let mut depth = 0u8;
         while lx.tk == Tk::P(b'[') {
             written.push('[');
-            list = true;
+            depth = depth.saturating_add(1);
             lx.bump();
         }
+        let list = depth > 0;
         let ret = lx.name()?;
         written.push_str(ret);
         while matches!(lx.tk, Tk::P(b'!') | Tk::P(b']')) {
@@ -496,7 +499,7 @@ fn parse_fields<'a>(
         let fid = s.fields.len() as u32;
         let name = s.names.intern(fname);
         let own_start = s.owners.len() as u32;
-        let mut flags = if list { F_LIST } else { 0 };
+        let mut flags = if list { F_LIST } else { 0 } | depth.min(15) << LIST_SHIFT;
         let mut any_join = false;
         for d in dirs.iter().filter(|d| d.name == "join__field") {
             // a bare `@join__field`: no subgraph that has the type resolves

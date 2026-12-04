@@ -184,7 +184,7 @@ fn skip_include_carried_into_entity_fetch() {
     assert!(
         out.ops[1]
             .2
-            .contains("...on User{... @include(if:$x){reviews{body}}}"),
+            .contains("...on User{...on User @include(if:$x){reviews{body}}}"),
         "{}",
         out.ops[1].2
     );

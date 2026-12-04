@@ -2850,6 +2850,7 @@ dependencies = [
  "datadog-opentelemetry",
  "dhat",
  "envconfig",
+ "fast-qp",
  "flate2",
  "futures",
  "futures-timer",
