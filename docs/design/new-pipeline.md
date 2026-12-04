@@ -598,25 +598,25 @@ Executor (fast-exec)
 - [ ] `ValueCell`, `JsonSpan`, `Arena` and its pool ported
 - [ ] parser ported, unit tests on recorded bodies (malformed, wrong types, missing and extra keys)
 - [ ] passthrough (`Verify`) ported
-- [ ] scheduling: per-request dependencies, mutation order
-- [ ] condition bits; fetches and aliases skipped before collection
-- [ ] `collect`: path walk, fingerprint dedupe, representation writing
-- [ ] no request for a fetch or alias with nothing to send
-- [ ] merge of root and `_entities` bodies
+- [x] scheduling: per-request dependencies, mutation order
+- [x] condition bits; fetches and aliases skipped before collection
+- [x] `collect`: path walk, fingerprint dedupe, representation writing
+- [x] no request for a fetch or alias with nothing to send
+- [x] merge of root and `_entities` bodies
 - [ ] subgraph error paths remapped to entity targets
 - [ ] entity reuse copying, never in mutations or after an error
 - [ ] client layouts, lazily built per concrete type
 - [ ] field order, including the conditional first occurrence
-- [ ] null bubbling with buffer rewind, error paths on unwind
+- [x] null bubbling with buffer rewind, error paths on unwind
 - [ ] enum checks, custom scalars as raw spans
 
 Router
 
-- [ ] `query_planner.experimental_fast_pipeline` switch and gating
-- [ ] one cache entry per (text, operation name)
-- [ ] subgraph transport with unread bodies
-- [ ] HTTP response, headers, error masking
-- [ ] strict mode: a request the gate rejects errors with the reason instead of falling back
+- [x] `query_planner.experimental_fast_pipeline` switch and gating
+- [x] one cache entry per (text, operation name)
+- [x] subgraph transport with unread bodies
+- [x] HTTP response, headers, error masking
+- [x] strict mode: a request the gate rejects errors with the reason instead of falling back
 - [ ] the e2e suites in "Existing e2e tests on the new pipeline" green in strict mode, expected failures listed in the journal
 - [ ] full `cargo test_e2e` with the switch on, only expected failures
 
@@ -723,3 +723,53 @@ Each step committed with its numbers (bench op, bench-fast, in process, warm p50
   gives a few µs; meeting the budget needs the build folded into the planner's walk or flat
   storage in `Program` (ranges into a few shared Vecs). Parked while the router entry point is
   built, since nothing runs end to end yet.
+
+### 2026-12-04 (late night): router parity
+
+The router side of the fast pipeline, commit by commit:
+
+| commit | what | strict e2e |
+|---|---|---|
+| e63e3e173 | entry point behind `query_planner.experimental_fast_pipeline` (bool or `strict`), gate with reasons, program cache per (text, operation name), prebuilt bodies through the usual transport | |
+| 88d9a1b09 | subgraph errors like the usual pipeline: service, code, affected path, parse and status errors | `error_handling` 9/9 |
+| 17830b8cb | error masking, response headers, `extensions` (kept as byte ranges, read once at the end), cache-control | 127/172 on the router suites |
+| f0b889dce | operation names forwarded, baked into the request head when the program is built (no per-request cost) | names right, see below |
+| 0dfbee9ae | a mutation stops at the field that makes `data` null: before the next root mutation request, the fields done so far are written once more (dry) and checked | `mutation_stops_on_null` 6/6 |
+
+Warm `bench_op` after all of it: p50 53.1 µs (52.8 before, noise), 40 allocations, 94 KB peak.
+
+Known failures in strict mode, none of them in client output:
+
+- **Subgraph request text.** The fast planner prints `query{…}` for `{…}`, always sends
+  `"variables":{}`, keeps literals inline (no `$_v0`), and orders `__typename` after the
+  fields. `operation_name` snapshots (5), `extracted_literals_keep_their_own_values`.
+- **Aliases whose condition is off.** `entity_calls_under_other_conditions_share_one_request`
+  wants an empty representations list for the alias that's off; the fast pipeline sends no
+  alias at all, which is what the doc asks for.
+- **Mock subgraphs don't merge fields.** `mutation_selected_twice_*` and
+  `mutation_fragments_with_one_condition_keep_their_order`: fast-qp prints the repeated
+  `create` in nested `... on Mutation @include(…)` fragments; the mock answers with the last
+  selection only (`{"create":{"id":"1"}}`), so `price` is missing for the entity request and
+  `isExpensive` nulls `data`. A GraphQL server merges them. Flatter printing in fast-qp would
+  fix both the redundancy and the mocks.
+- **Multi-operation documents.** fast-qp parses one operation per document, so
+  `forwards_selected_transport_operation_name` is rejected (falls back when not strict).
+- **By design** (rejected by the gate): plugins and plugin hooks (`plugin_cache_control_*`,
+  `on_execute_end` headers), coprocessor, demand control, introspection, subscriptions,
+  websockets, alias limits.
+
+Whole strict run over the suites in "Existing e2e tests on the new pipeline" (the HTTP-layer
+ones included): 290 of 344 pass. Besides the above and gate rejections (subscriptions in
+`circuit_breaker`, exposed plans in `http`, plugins and coprocessors in `persisted_documents`
+and `http`), real bugs left in `issues`: `batched_calls_keep_their_fragment_condition`,
+`issue_966_*` (custom scalars), `issue_1669_*`, `issue_1829_*`,
+`requires_with_argument_conflict_after_entity_hop`,
+`provided_field_missing_from_the_subgraph_keeps_its_selections_together`,
+`root_typename_is_answered_without_a_subgraph`. Request text only: `issue_1309_*`
+(representation key order), `non_null_root_field_error_propagates_to_data` (error column in
+the subgraph text).
+
+Disk ran full once (ENOSPC in the e2e build): `mbx gc` freed 0.7 GB, `mbx gc --max-size 10GiB`
+and `4GiB` another 6.5 GB. mbx keeps 58 GB of target directories and 25 GB of incremental state
+it won't evict (most recently used), so free space stays around 7 GB.
+
