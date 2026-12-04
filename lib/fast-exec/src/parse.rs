@@ -318,7 +318,7 @@ impl Parser<'_, '_> {
             && self
                 .input
                 .get(self.pos + 8..self.pos + len)
-                .is_some_and(|rest| rest == &key.quoted_bytes()[8..])
+                .is_some_and(|rest| rest == &key.quoted_key[8..])
     }
 
     fn list(&mut self, object: u32) -> Option<Cell> {

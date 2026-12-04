@@ -25,11 +25,12 @@ pub fn response(run: &mut Run, out: &mut Vec<u8>) {
         _ => out.extend_from_slice(b"null"),
     }
     let enum_errors = w.enum_errors;
-    if !run.errors.is_empty() || enum_errors > 0 {
+    let errors = &run.s.errors;
+    if !errors.is_empty() || enum_errors > 0 {
         out.extend_from_slice(b",\"errors\":[");
-        out.extend_from_slice(&run.errors);
+        out.extend_from_slice(errors);
         for i in 0..enum_errors {
-            if i > 0 || !run.errors.is_empty() {
+            if i > 0 || !errors.is_empty() {
                 out.push(b',');
             }
             out.extend_from_slice(b"{\"message\":\"Value is not a valid enum value\"}");
@@ -56,7 +57,7 @@ impl Writer<'_, '_, '_> {
         let mut comma = false;
         let mut dups = 0u64;
         for e in l.entries.iter() {
-            if e.cond != 0 && !self.run.cond_ok[e.cond as usize] {
+            if e.cond != 0 && !self.run.s.cond_ok[e.cond as usize] {
                 continue;
             }
             if e.dup != NO_DUP {

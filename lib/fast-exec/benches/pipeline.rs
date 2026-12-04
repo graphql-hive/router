@@ -24,6 +24,27 @@ static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static TRACING: AtomicBool = AtomicBool::new(false);
+static TRACES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    static IN_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `TRACE_ALLOCS=1`: where the allocations of the last warm request come from
+fn trace() {
+    if !TRACING.load(Ordering::Relaxed) || IN_TRACE.with(|t| t.replace(true)) {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let frame = bt
+        .lines()
+        .filter(|l| l.contains("fast_exec::") && !l.contains("pipeline::"))
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" <- ");
+    TRACES.lock().unwrap().push(frame);
+    IN_TRACE.with(|t| t.set(false));
+}
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -32,6 +53,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING.load(Ordering::Relaxed) {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
+            trace();
             let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             PEAK.fetch_max(live, Ordering::Relaxed);
         }
@@ -49,6 +71,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
         if COUNTING.load(Ordering::Relaxed) {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
+            trace();
             let live = LIVE.fetch_add(new, Ordering::Relaxed) + new;
             LIVE.fetch_sub(layout.size().min(live), Ordering::Relaxed);
             PEAK.fetch_max(live, Ordering::Relaxed);
@@ -88,7 +111,7 @@ fn main() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/fixtures");
     let read = |p: &str| leak(std::fs::read_to_string(root.join(p)).unwrap());
 
-    let workloads = vec![
+    let workloads = [
         Workload {
             name: "bench_op",
             sdl: read("bench/supergraph.graphql"),
@@ -130,7 +153,7 @@ fn main() {
         let program = fast_exec::build(&s, &p, &reqs);
 
         // record the bodies, keyed by request body
-        let mut bodies: HashMap<Vec<u8>, Bytes> = HashMap::new();
+        let mut bodies: Vec<Option<(Vec<u8>, Bytes)>> = vec![None; program.requests.len()];
         let output = {
             let mut run = Run::new(&program, &s, w.variables);
             let mut out = Vec::new();
@@ -160,7 +183,7 @@ fn main() {
                             String::from_utf8_lossy(&got[..got.len().min(400)])
                         );
                     }
-                    bodies.insert(body, got.clone());
+                    bodies[request as usize] = Some((body, got.clone()));
                     run.complete(request, got);
                 }
             }
@@ -234,12 +257,23 @@ fn main() {
                 LIVE.store(0, Ordering::Relaxed);
                 PEAK.store(0, Ordering::Relaxed);
                 COUNTING.store(true, Ordering::Relaxed);
+                TRACING.store(std::env::var("TRACE_ALLOCS").is_ok(), Ordering::Relaxed);
             }
             let t = Instant::now();
             let out = replay(&program, &s, w.variables, &bodies);
             times.push(t.elapsed());
             if count {
                 COUNTING.store(false, Ordering::Relaxed);
+                TRACING.store(false, Ordering::Relaxed);
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for t in TRACES.lock().unwrap().drain(..) {
+                    *counts.entry(t).or_default() += 1;
+                }
+                let mut counts: Vec<_> = counts.into_iter().collect();
+                counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+                for (t, c) in counts.iter().take(15) {
+                    println!("  {c:5} {t}");
+                }
                 allocs = ALLOCS.load(Ordering::Relaxed);
                 peak = PEAK.load(Ordering::Relaxed);
             }
@@ -263,7 +297,7 @@ fn replay(
     program: &fast_exec::Program,
     s: &schema::Schema,
     variables: &[u8],
-    bodies: &HashMap<Vec<u8>, Bytes>,
+    bodies: &[Option<(Vec<u8>, Bytes)>],
 ) -> Vec<u8> {
     let mut run = Run::new(program, s, variables);
     let mut out = Vec::new();
@@ -271,7 +305,9 @@ fn replay(
         out.clear();
         run.ready(&mut out);
         for Outgoing { request, body } in out.drain(..) {
-            let got = bodies.get(&body).expect("a recorded body").clone();
+            let (sent, got) = bodies[request as usize].as_ref().expect("a recorded body");
+            debug_assert_eq!(sent, &body);
+            let got = got.clone();
             run.complete(request, got);
         }
     }

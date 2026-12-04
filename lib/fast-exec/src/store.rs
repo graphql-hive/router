@@ -49,6 +49,8 @@ pub struct Arena {
     pub items: Vec<Cell>,
     /// List items being parsed, one run per open list
     pub scratch: Vec<Cell>,
+    /// The run's own buffers, pooled along
+    pub run: crate::run::Scratch,
 }
 
 /// Arenas kept for the next request on this thread: up to one per request in flight.
@@ -80,6 +82,7 @@ impl Arena {
     fn kept_bytes(&self) -> usize {
         (self.cells.capacity() + self.items.capacity() + self.scratch.capacity())
             * size_of::<Cell>()
+            + self.run.kept_bytes()
     }
 
     pub fn clear(&mut self) {
@@ -87,6 +90,7 @@ impl Arena {
         self.cells.clear();
         self.items.clear();
         self.scratch.clear();
+        self.run.clear();
     }
 
     #[inline]

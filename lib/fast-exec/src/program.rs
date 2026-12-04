@@ -20,6 +20,8 @@ use fast_qp::print::Request as Printed;
 use fast_qp::schema::{KeySel, Kind, Schema, TypeId, NONE};
 
 pub const NO_FIELD: u16 = u16::MAX;
+/// No type set: a step that keeps every object
+pub const NO_SET: u32 = u32::MAX;
 pub const NO_CLASS: u32 = u32::MAX;
 /// A condition that never holds (`@include(if: false)`, or `$a` and `!$a`)
 pub const NEVER: u32 = u32::MAX;
@@ -43,6 +45,10 @@ pub struct Program {
     pub enums: Vec<Box<[Box<[u8]>]>>,
     pub mutation: bool,
     pub root_type: Box<str>,
+    /// Type names a step keeps (an abstract type's objects, or one object type)
+    pub type_sets: Vec<Box<[Box<[u8]>]>>,
+    /// Size of the last client response, to size the next one's buffer
+    pub output_hint: std::sync::atomic::AtomicU32,
 }
 
 pub struct Var {
@@ -62,6 +68,8 @@ pub struct Class {
 
 pub struct Key {
     pub name: Box<str>,
+    /// The key with its quotes
+    pub quoted_key: Box<[u8]>,
     /// Length of the key with its quotes
     pub quoted: u16,
     /// The first (up to) 8 bytes of the quoted key, little endian
@@ -90,20 +98,12 @@ impl Key {
         }
         Key {
             name: name.into(),
+            quoted_key: quoted.clone().into(),
             quoted: quoted.len() as u16,
             prefix: u64::from_le_bytes(prefix),
             key_colon,
             child,
         }
-    }
-
-    /// The key with its quotes
-    pub fn quoted_bytes(&self) -> Vec<u8> {
-        let mut q = Vec::with_capacity(self.name.len() + 2);
-        q.push(b'"');
-        q.extend_from_slice(self.name.as_bytes());
-        q.push(b'"');
-        q
     }
 
     pub fn index_in(keys: &[Key], name: &str) -> u16 {
@@ -125,6 +125,10 @@ pub struct Request {
     pub vars: Box<[u16]>,
     /// Requests that have to be done first
     pub deps: Box<[u32]>,
+    /// Requests waiting for this one
+    pub dependents: Box<[u32]>,
+    /// Size of the last body sent, to size the next one
+    pub body_hint: std::sync::atomic::AtomicU32,
     pub when: When,
     /// The class `data` is read with
     pub class: u32,
@@ -156,8 +160,8 @@ pub type Path = Box<[Step]>;
 
 #[derive(Clone, Copy)]
 pub struct Step {
-    /// Keep only objects of this type (or one of its objects) first, `NONE`: all
-    pub on: TypeId,
+    /// Keep only objects whose type is in this set first (`Program::type_sets`), `NO_SET`: all
+    pub on: u32,
     /// The cell of the field
     pub field: u16,
 }
@@ -165,6 +169,8 @@ pub struct Step {
 pub struct Rep {
     /// The entity target types it's for (sorted)
     pub types: Box<[TypeId]>,
+    /// Their names
+    pub names: Box<[Box<[u8]>]>,
     pub fields: Box<[RepField]>,
 }
 
@@ -258,6 +264,8 @@ pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> Program {
         enums: b.enums,
         mutation: p.op.mutation,
         root_type: s.type_name(root_type).into(),
+        type_sets: std::mem::take(&mut b.type_sets),
+        output_hint: Default::default(),
     }
 }
 
@@ -294,6 +302,8 @@ struct Builder<'a, 's, 'o> {
     children: Vec<Children>,
     enums: Vec<Box<[Box<[u8]>]>>,
     enum_ids: FxMap<TypeId, u32>,
+    type_sets: Vec<Box<[Box<[u8]>]>>,
+    type_set_ids: FxMap<TypeId, u32>,
 }
 
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
@@ -340,6 +350,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             children: Vec::new(),
             enums: Vec::new(),
             enum_ids: FxMap::default(),
+            type_sets: Vec::new(),
+            type_set_ids: FxMap::default(),
         };
         b.cond_ids.insert(Vec::new(), 0);
         b.root_group = b.group(vec![(op.root, 0)]);
@@ -720,6 +732,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 (None, class, RequestKind::Entities(aliases.into()))
             };
             out.push(Request {
+                dependents: Box::new([]),
+                body_hint: Default::default(),
                 sg: r.sg,
                 sg_name: self.s.sg_names[r.sg as usize].into(),
                 head: head.into(),
@@ -729,6 +743,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 class,
                 kind,
             });
+        }
+        for i in 0..out.len() {
+            let dependents: Vec<u32> = (0..out.len() as u32)
+                .filter(|&j| out[j as usize].deps.contains(&(i as u32)))
+                .collect();
+            out[i].dependents = dependents.into();
         }
         out
     }
@@ -842,6 +862,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut steps = Vec::with_capacity(segs.len());
         let mut class = self.final_class(0);
         for (key, _, on) in segs {
+            let on = if on == NONE {
+                NO_SET
+            } else {
+                self.type_set(on)
+            };
             let keys = &self.classes_out[class as usize].keys;
             let field = Key::index_in(keys, self.p.key_name(key));
             steps.push(Step { on, field });
@@ -855,6 +880,24 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
         }
         steps.into()
+    }
+
+    /// The names of `t` and its object types
+    fn type_set(&mut self, t: TypeId) -> u32 {
+        if let Some(&id) = self.type_set_ids.get(&t) {
+            return id;
+        }
+        let s = self.s;
+        let mut names: Vec<Box<[u8]>> = vec![s.type_name(t).as_bytes().into()];
+        for o in s.possible_all(t) {
+            if o != t {
+                names.push(s.type_name(o).as_bytes().into());
+            }
+        }
+        let id = self.type_sets.len() as u32;
+        self.type_sets.push(names.into());
+        self.type_set_ids.insert(t, id);
+        id
     }
 
     /// The representations of an alias's fetches, per type.
@@ -880,7 +923,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 if out.iter().any(|o| o.types == types.as_slice().into()) {
                     continue;
                 }
+                let names = types
+                    .iter()
+                    .map(|&t| s.type_name(t).as_bytes().into())
+                    .collect();
                 out.push(Rep {
+                    names,
                     types: types.into(),
                     fields: fields.into(),
                 });
