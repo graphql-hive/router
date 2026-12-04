@@ -858,7 +858,7 @@ mod tests {
             type Metadata { id: ID!, timestamp: String!, data: JSON }
             "#,
         );
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false, false);
         let schema_metadata = consumer_schema.schema_metadata();
         let supergraph_state = SupergraphState::new(&supergraph);
         let operation = parse_operation(
@@ -922,7 +922,7 @@ mod tests {
             type Query { nodes: [Container] }
             "#,
         );
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false, false);
         let schema_metadata = consumer_schema.schema_metadata();
         let supergraph_state = SupergraphState::new(&supergraph);
         let operation = parse_operation(
@@ -1037,7 +1037,7 @@ mod tests {
             type Foo { name: String!, nick: String }
             "#,
         );
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false, false);
         let schema_metadata = consumer_schema.schema_metadata();
         let supergraph_state = SupergraphState::new(&supergraph);
 
@@ -1224,7 +1224,7 @@ mod tests {
             type User { id: ID!, email: String! }
             "#,
         );
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false, false);
         let schema_metadata = consumer_schema.schema_metadata();
         let supergraph_state = SupergraphState::new(&supergraph);
 
@@ -1275,7 +1275,7 @@ mod tests {
             type Query { foo: String }
             "#,
         );
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false, false);
         let schema_metadata = consumer_schema.schema_metadata();
         let supergraph_state = SupergraphState::new(&supergraph);
 
@@ -1347,7 +1347,7 @@ mod tests {
             type Query { node: Node }
             "#,
         );
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false, false);
         let schema_metadata = consumer_schema.schema_metadata();
         let supergraph_state = SupergraphState::new(&supergraph);
         let operation = parse_operation(
@@ -1426,7 +1426,7 @@ mod tests {
             type Order { id: ID }
             "#,
         );
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false, false);
         let schema_metadata = consumer_schema.schema_metadata();
         let supergraph_state = SupergraphState::new(&supergraph);
         let operation =

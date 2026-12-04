@@ -196,6 +196,11 @@ pub struct HiveRouterConfig {
     #[serde(default)]
     pub cache: cache::CacheConfig,
 
+    /// Semantic introspection: `__search` and `__definitions`, so agents can find their way
+    /// around a big schema. Experimental, it follows a GraphQL AI working group RFC.
+    #[serde(default)]
+    pub semantic_introspection: SemanticIntrospectionConfig,
+
     /// Model Context Protocol (MCP) server for AI agents.
     #[serde(default)]
     pub mcp: mcp::McpConfig,
@@ -440,4 +445,15 @@ plugins:
         assert_eq!(config.from_env_warnings().len(), 1);
         assert!(config.from_env_warnings()[0].contains("FROM_ENV_PLUGIN_TEST_MISSING"));
     }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticIntrospectionConfig {
+    /// Adds `__search(query:, first:, after:, minScore:)` and `__definitions(coordinates:)` to the
+    /// query type. Off by default. The search index is built when the supergraph loads.
+    ///
+    /// They're introspection fields, so the `introspection` policy applies to them.
+    #[serde(default)]
+    pub enabled: bool,
 }

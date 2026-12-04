@@ -103,6 +103,8 @@ pub struct SchemaMetadata {
     /// Each subgraph's keys, from the supergraph: the consumer schema doesn't have them.
     /// The same `Arc` as the planner's `SupergraphState::entity_keys`, empty if not given.
     pub entity_keys: Arc<EntityKeys>,
+    /// For `__search`, only built when semantic introspection is on.
+    pub search_index: Option<Arc<super::search::SearchIndex>>,
 }
 
 impl SchemaMetadata {
@@ -324,6 +326,7 @@ impl SchemaWithMetadata for ConsumerSchema {
             mutation_type_name,
             subscription_type_name,
             entity_keys: Arc::default(),
+            search_index: None,
         }
     }
 }

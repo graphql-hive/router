@@ -162,7 +162,8 @@ impl Case {
     /// `rejected` are the paths authorization took out, from the root, `Fragment` segments as `...Type`.
     fn run_with(self, format: IncrementalFormat, rejected: &[&[&str]]) -> String {
         let supergraph = parse_schema(SCHEMA);
-        let schema = ConsumerSchema::new_from_supergraph(&supergraph, true).schema_metadata();
+        let schema =
+            ConsumerSchema::new_from_supergraph(&supergraph, true, false).schema_metadata();
         let state = SupergraphState::new(&supergraph);
         let normalized = normalize_operation(&state, &parse_operation(self.query), None).unwrap();
         let operation = normalized.executable_operation();
@@ -234,7 +235,8 @@ fn if_false_keeps_fields_in_primary() {
     let query = r#"query ($d: Boolean!) { me { id ... @defer(if: $d) { name } } }"#;
     let plans_active = {
         let supergraph = parse_schema(SCHEMA);
-        let schema = ConsumerSchema::new_from_supergraph(&supergraph, true).schema_metadata();
+        let schema =
+            ConsumerSchema::new_from_supergraph(&supergraph, true, false).schema_metadata();
         let state = SupergraphState::new(&supergraph);
         let normalized = normalize_operation(&state, &parse_operation(query), None).unwrap();
         let plans = DeferPlans::build(normalized.executable_operation(), &schema).unwrap();
