@@ -386,14 +386,14 @@ impl<'p, 's> Run<'p, 's> {
         }
     }
 
-    /// The `__typename` of the object at `first`, without quotes
+    /// The `__typename` of the object at `first`, quotes and all
     #[inline]
     pub(crate) fn typename(&self, first: u32, typename: u16) -> Option<&[u8]> {
         if typename == NO_FIELD {
             return None;
         }
         self.arena
-            .plain_str(self.arena.cells[(first + typename as u32) as usize])
+            .raw(self.arena.cells[(first + typename as u32) as usize])
     }
 
     /// The type of the object at `first` from its `__typename` cell, `NONE` when unknown
@@ -603,6 +603,7 @@ fn flatten(arena: &Arena, cell: Cell, out: &mut Vec<Cell>) {
     }
 }
 
+#[inline]
 pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
     match cell {
         Cell::Missing | Cell::Null => out.extend_from_slice(b"null"),

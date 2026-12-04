@@ -25,6 +25,8 @@ static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static FINISH_NS: AtomicUsize = AtomicUsize::new(0);
+static COMPLETE_NS: AtomicUsize = AtomicUsize::new(0);
+static READY_NS: AtomicUsize = AtomicUsize::new(0);
 static TRACING: AtomicBool = AtomicBool::new(false);
 static TRACES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 thread_local! {
@@ -190,6 +192,14 @@ fn main() {
             }
             run.finish()
         };
+        let (sent, got) = bodies
+            .iter()
+            .flatten()
+            .fold((0, 0), |(a, b), (s, g)| (a + s.len(), b + g.len()));
+        println!(
+            "  {} requests, {sent} bytes sent, {got} bytes received",
+            bodies.iter().flatten().count()
+        );
         match &w.reference {
             Some(r) if r.trim_ascii() == output.as_slice() => {
                 println!("{}: output matches the reference", w.name)
@@ -250,6 +260,8 @@ fn main() {
             replay(&program, &s, w.variables, &bodies);
         }
         FINISH_NS.store(0, Ordering::Relaxed);
+        COMPLETE_NS.store(0, Ordering::Relaxed);
+        READY_NS.store(0, Ordering::Relaxed);
         let mut times = Vec::with_capacity(iters);
         let (mut allocs, mut peak) = (0, 0);
         for i in 0..iters {
@@ -282,13 +294,17 @@ fn main() {
             std::hint::black_box(out);
         }
         let finish = Duration::from_nanos((FINISH_NS.load(Ordering::Relaxed) / iters) as u64);
+        let complete = Duration::from_nanos((COMPLETE_NS.load(Ordering::Relaxed) / iters) as u64);
+        let ready = Duration::from_nanos((READY_NS.load(Ordering::Relaxed) / iters) as u64);
         times.sort();
         let pct = |p: usize| times[times.len() * p / 100];
         println!(
-            "  warm: p50 {:?} p10 {:?} p90 {:?} (writing {:?}), {} allocations, peak {} bytes, output {} bytes",
+            "  warm: p50 {:?} p10 {:?} p90 {:?} (requests {:?}, parsing and merging {:?}, writing {:?}), {} allocations, peak {} bytes, output {} bytes",
             pct(50),
             pct(10),
             pct(90),
+            ready,
+            complete,
             finish,
             allocs,
             peak,
@@ -307,12 +323,16 @@ fn replay(
     let mut out = Vec::new();
     while !run.is_done() {
         out.clear();
+        let t = Instant::now();
         run.ready(&mut out);
+        READY_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
         for Outgoing { request, body } in out.drain(..) {
             let (sent, got) = bodies[request as usize].as_ref().expect("a recorded body");
             debug_assert_eq!(sent, &body);
             let got = got.clone();
+            let t = Instant::now();
             run.complete(request, got);
+            COMPLETE_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
         }
     }
     let t = Instant::now();

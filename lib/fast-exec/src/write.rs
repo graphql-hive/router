@@ -144,7 +144,7 @@ impl Writer<'_, '_, '_> {
                     } else {
                         self.run
                             .arena
-                            .plain_str(self.run.arena.cells[(first + tn as u32) as usize])
+                            .raw(self.run.arena.cells[(first + tn as u32) as usize])
                     };
                     match name.and_then(|n| children.types.iter().find(|t| &*t.0 == n)) {
                         Some(t) => t.2,
@@ -165,7 +165,7 @@ impl Writer<'_, '_, '_> {
                 let ok = self
                     .run
                     .arena
-                    .plain_str(cell)
+                    .raw(cell)
                     .is_some_and(|v| values.iter().any(|a| &**a == v));
                 if ok {
                     write_cell_raw(&self.run.arena, cell, out);
