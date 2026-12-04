@@ -2,6 +2,7 @@
 //! compact, interned structures and plans straight from those.
 
 pub mod check;
+pub mod cond;
 pub mod display;
 pub mod lex;
 pub mod op;

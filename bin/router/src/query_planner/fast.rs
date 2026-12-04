@@ -3,16 +3,16 @@
 
 use std::collections::HashMap;
 
-use fast_qp::{op, plan, print, schema};
+use fast_qp::{cond, op, plan, print, schema};
 use graphql_tools::parser::query as parser;
 
 use crate::query_planner::{
     ast::{
         document::Document, fragment::FragmentDefinition, operation::PlanningFetchOperation,
-        requires::RequiresSelectionSet, selection_item::SelectionItem, selection_set::SelectionSet,
+        requires::RequiresSelectionSet, selection_set::SelectionSet,
     },
     planner::plan_nodes::{
-        custom_scalar_paths_for_document, run_if_in, BatchFetchNode, ConditionGroup, EntityBatch,
+        any_of, custom_scalar_paths_for_document, BatchFetchNode, ConditionGroup, EntityBatch,
         EntityBatchAlias, FetchId, FetchIdList, FetchNode, FlattenNode, FlattenNodePath,
         PathSegment, PlanNode, Planning, QueryPlan, TypeCondition,
     },
@@ -44,8 +44,8 @@ impl FastSchema {
         if query.contains("@defer") {
             return None;
         }
-        let conditional = query.contains("@include") || query.contains("@skip");
         // the router's AST keeps only variable conditions, `if: false` would read as always
+        let conditional = query.contains("@include") || query.contains("@skip");
         if conditional && has_literal_if(query) {
             return None;
         }
@@ -113,9 +113,7 @@ impl FastSchema {
                 let root = supergraph.expect_root_type_name(Some(&kind(&document)));
                 let mut fetch =
                     fetch_node(id(i), service_name, document, root, depends_on, supergraph);
-                let document = &fetch.operation.document;
-                fetch.run_if =
-                    runs_when(conditional, document, [&document.operation.selection_set])?;
+                fetch.run_if = run_if(&p, &r.aliases[0].fetches)?;
                 if at_root {
                     PlanNode::Fetch(Box::new(fetch))
                 } else {
@@ -131,8 +129,7 @@ impl FastSchema {
                     fetch_node(id(i), service_name, document, "", depends_on, supergraph);
                 let requires = requires(&p, &r.aliases[0].fetches)?;
                 fetch.requires = Some(RequiresSelectionSet::from(&requires));
-                let document = &fetch.operation.document;
-                fetch.run_if = runs_when(conditional, document, entities(document, "_entities"))?;
+                fetch.run_if = run_if(&p, &r.aliases[0].fetches)?;
                 PlanNode::Flatten(FlattenNode {
                     path: path(&p, first.path),
                     node: Box::new(PlanNode::Fetch(Box::new(fetch))),
@@ -162,8 +159,7 @@ impl FastSchema {
                         }
                     }
                     let name = format!("_e{a}");
-                    let document = &fetch.operation.document;
-                    let run_if = runs_when(conditional, document, entities(document, &name))?;
+                    let run_if = run_if(&p, &alias.fetches)?;
                     aliases.push(EntityBatchAlias {
                         alias: name,
                         representations_variable_name: format!("__batch_reps_{a}"),
@@ -215,32 +211,26 @@ fn has_literal_if(query: &str) -> bool {
     })
 }
 
-/// The selections of the `_entities` call aliased `key` (or not aliased, `_entities`).
-fn entities<'d>(document: &'d Document, key: &'d str) -> impl Iterator<Item = &'d SelectionSet> {
-    document
-        .operation
-        .selection_set
-        .items
-        .iter()
-        .filter_map(move |item| match item {
-            SelectionItem::Field(field) if field.selection_identifier() == key => {
-                Some(&field.selections)
-            }
-            _ => None,
-        })
-}
-
-/// A fetch's `run_if`: it runs when any field of `sets` is asked for. `None` (no plan) when it
-/// would never run, the router leaves such fetches out and we don't yet.
-fn runs_when<'d>(
-    conditional: bool,
-    document: &'d Document,
-    sets: impl IntoIterator<Item = &'d SelectionSet>,
-) -> Option<Option<Vec<ConditionGroup>>> {
-    if !conditional {
+/// When the fetches run, from the planner's conditions. `None` (no plan) when they never would,
+/// the router leaves such fetches out and we don't yet.
+fn run_if(p: &plan::Plan, fetches: &[u32]) -> Option<Option<Vec<ConditionGroup>>> {
+    let when = cond::any_of(p, fetches.iter().map(|&f| p.fetches[f as usize].root));
+    let Some(chains) = when else {
         return Some(None);
-    }
-    match run_if_in(&ConditionGroup::default(), sets, &document.fragments) {
+    };
+    let groups = chains
+        .iter()
+        .filter_map(|c| {
+            let names = |want: bool| {
+                c.iter()
+                    .filter(|a| a.want == want)
+                    .map(|a| a.var.to_string())
+                    .collect()
+            };
+            ConditionGroup::new(names(true), names(false))
+        })
+        .collect();
+    match any_of(groups) {
         Some(groups) if groups.is_empty() => None,
         run_if => Some(run_if),
     }

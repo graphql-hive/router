@@ -1,0 +1,168 @@
+// When a fetch runs: the `@include`/`@skip` around its fields, read off the
+// planned selection (not the printed text).
+
+use crate::op::{Op, Span};
+use crate::plan::{cond_dirs, PKind, Plan};
+use crate::schema::NONE;
+
+/// Holds when variable `var` is `want`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct Atom<'o> {
+    pub var: &'o str,
+    pub want: bool,
+}
+
+/// All of its atoms hold. Sorted, no duplicates, never `$a` and `!$a`.
+pub type Chain<'o> = Vec<Atom<'o>>;
+
+/// When something runs: `None` always, otherwise when any chain holds (an
+/// empty list is never).
+pub type RunsWhen<'o> = Option<Vec<Chain<'o>>>;
+
+/// When any field under the selection node `n` is asked for.
+pub fn runs_when<'o>(p: &Plan<'_, 'o>, n: u32) -> RunsWhen<'o> {
+    let mut out = Vec::new();
+    let mut chain = Vec::new();
+    if walk(p, n, &mut chain, &mut out) {
+        return None;
+    }
+    Some(tidy(out))
+}
+
+/// When any of `nodes` runs.
+pub fn any_of<'o>(p: &Plan<'_, 'o>, nodes: impl IntoIterator<Item = u32>) -> RunsWhen<'o> {
+    let mut out = Vec::new();
+    for n in nodes {
+        let mut chain = Vec::new();
+        if walk(p, n, &mut chain, &mut out) {
+            return None;
+        }
+    }
+    Some(tidy(out))
+}
+
+/// Pushes a chain per way a field below `n` is asked for, under `chain`.
+/// `true` as soon as one is asked for unconditionally (the whole thing always runs).
+fn walk<'o>(p: &Plan<'_, 'o>, n: u32, chain: &mut Chain<'o>, out: &mut Vec<Chain<'o>>) -> bool {
+    let op = p.op;
+    for c in p.children(n) {
+        let mark = chain.len();
+        let ok = match p.nodes[c as usize].kind {
+            PKind::Root => true,
+            PKind::Field(fid) | PKind::Typed(fid, _) => {
+                let f = &op.fields[fid as usize];
+                push_dirs(op, f.dirs, false, chain) && leaf(chain, out)
+            }
+            PKind::Added(_) | PKind::Req(_) => leaf(chain, out),
+            PKind::Inline(iid) => {
+                let inl = &op.inlines[iid as usize];
+                push_dirs(op, inl.dirs, false, chain) && walk(p, c, chain, out)
+            }
+            PKind::On(_) => walk(p, c, chain, out),
+            PKind::Cond(span) => push_dirs(op, span, false, chain) && walk(p, c, chain, out),
+            PKind::Not(span) => push_dirs(op, span, true, chain) && walk(p, c, chain, out),
+            PKind::Spread(v, sid) => {
+                let root = p.variants[v as usize].root;
+                push_dirs(op, op.spreads[sid as usize].dirs, false, chain)
+                    && piece(p, root, chain, out)
+            }
+            PKind::Shared(root, _) | PKind::Unit(root, _) => piece(p, root, chain, out),
+        };
+        chain.truncate(mark);
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn piece<'o>(p: &Plan<'_, 'o>, root: u32, chain: &mut Chain<'o>, out: &mut Vec<Chain<'o>>) -> bool {
+    // the printer skips a piece nothing in was needed
+    if p.nodes[root as usize].first == NONE {
+        return false;
+    }
+    walk(p, root, chain, out)
+}
+
+/// A field is asked for under `chain`: `true` when that's always.
+fn leaf<'o>(chain: &Chain<'o>, out: &mut Vec<Chain<'o>>) -> bool {
+    let mut c = chain.clone();
+    c.sort_unstable();
+    c.dedup();
+    if c.windows(2).any(|w| w[0].var == w[1].var) {
+        return false; // `$a` and `!$a`: never
+    }
+    out.push(c);
+    out.last().unwrap().is_empty()
+}
+
+/// Adds the conditions of the directives in `d` (flipped by `not`). `false`
+/// when one of them never holds (`@include(if: false)`).
+fn push_dirs<'o>(op: &Op<'o>, d: Span, not: bool, chain: &mut Chain<'o>) -> bool {
+    if d.0 == d.1 {
+        return true;
+    }
+    for span in cond_dirs(op, d) {
+        let Some((include, value)) = parse_dir(op.text(span)) else {
+            continue;
+        };
+        let include = include != not;
+        match value {
+            Value::Lit(v) => {
+                if v != include {
+                    return false;
+                }
+            }
+            Value::Var(var) => chain.push(Atom { var, want: include }),
+        }
+    }
+    true
+}
+
+enum Value<'o> {
+    Var(&'o str),
+    Lit(bool),
+}
+
+/// `@include(if: $x)` -> (true, $x), `@skip(if: false)` -> (false, false).
+fn parse_dir(text: &str) -> Option<(bool, Value<'_>)> {
+    let include = text.starts_with("@include");
+    let at = text.find("if")?;
+    let rest = text[at + 2..].trim_start().strip_prefix(':')?.trim_start();
+    if let Some(var) = rest.strip_prefix('$') {
+        let end = var
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(var.len());
+        return Some((include, Value::Var(&var[..end])));
+    }
+    if rest.starts_with("true") {
+        return Some((include, Value::Lit(true)));
+    }
+    if rest.starts_with("false") {
+        return Some((include, Value::Lit(false)));
+    }
+    None
+}
+
+/// Drops chains a shorter one covers (`$a || $a && $b` is `$a`), sorted.
+fn tidy(mut chains: Vec<Chain<'_>>) -> Vec<Chain<'_>> {
+    chains.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    let mut kept: Vec<Chain> = Vec::with_capacity(chains.len());
+    for c in chains {
+        if !kept.iter().any(|k| k.iter().all(|a| c.contains(a))) {
+            kept.push(c);
+        }
+    }
+    kept.sort_unstable();
+    kept
+}
+
+/// Whether `when` holds for these variable values.
+pub fn holds(when: &RunsWhen, is_true: impl Fn(&str) -> bool) -> bool {
+    match when {
+        None => true,
+        Some(chains) => chains
+            .iter()
+            .any(|c| c.iter().all(|a| is_true(a.var) == a.want)),
+    }
+}

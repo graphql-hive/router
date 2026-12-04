@@ -73,7 +73,7 @@ pub mod defer;
 mod typename;
 use crate::query_planner::ast::defer::{DeferId, DeferPart};
 pub(crate) use conditions::RunsWhen;
-pub use conditions::{display_run_if, run_if_in, ConditionGroup};
+pub use conditions::{any_of, display_run_if, run_if_in, ConditionGroup};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{Display, Formatter as FmtFormatter, Result as FmtResult},
