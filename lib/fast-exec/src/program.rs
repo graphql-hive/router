@@ -137,6 +137,8 @@ pub struct Request {
     /// The class `data` is read with
     pub class: u32,
     pub kind: RequestKind,
+    /// Where it merges, as errors name it (`users.@.reviews`); `None` at the root
+    pub affected_path: Option<Box<str>>,
 }
 
 pub enum RequestKind {
@@ -752,7 +754,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 });
                 (None, class, RequestKind::Entities(aliases.into()))
             };
+            let affected_path = (!at_root).then(|| self.affected_path(first.path));
             out.push(Request {
+                affected_path,
                 dependents: Box::new([]),
                 body_hint: Default::default(),
                 sg: r.sg,
@@ -901,6 +905,25 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
         }
         steps.into()
+    }
+
+    /// `users.@.reviews`, a type condition as `|[T].` before its field
+    fn affected_path(&self, path: u32) -> Box<str> {
+        let mut out = String::new();
+        for (key, list, on) in self.p.paths.segments(path) {
+            if on != NONE {
+                out.push_str("|[");
+                out.push_str(self.s.type_name(on));
+                out.push_str("].");
+            } else if !out.is_empty() {
+                out.push('.');
+            }
+            out.push_str(self.p.key_name(key));
+            for _ in 0..list {
+                out.push_str(".@");
+            }
+        }
+        out.into()
     }
 
     /// The names of `t` and its object types

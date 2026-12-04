@@ -25,6 +25,15 @@ enum State {
     Done,
 }
 
+/// What a subgraph body turned out to be
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    /// Read and merged; `errors` is where its `errors` array is in the body
+    Done { errors: Option<(u32, u32)> },
+    /// Not JSON, or neither data nor errors: nothing merged
+    Invalid,
+}
+
 pub struct Run<'p, 's> {
     pub(crate) program: &'p Program,
     pub(crate) schema: &'p Schema<'s>,
@@ -528,19 +537,28 @@ impl<'p, 's> Run<'p, 's> {
     }
 
     /// Hands back the body of request `i`.
-    pub fn complete(&mut self, i: u32, body: Bytes) {
+    /// Hands back the body of request `i`. Its errors are the caller's to add (it knows how
+    /// the client wants them), see `Completion`.
+    pub fn complete(&mut self, i: u32, body: Bytes) -> Completion {
         let program = self.program;
         let r = &program.requests[i as usize];
-        match parse_body(&mut self.arena, &program.classes, r.class, &body) {
+        let done = match parse_body(&mut self.arena, &program.classes, r.class, &body) {
+            // no data and no errors isn't a GraphQL response
+            Some(parsed)
+                if parsed.errors.is_none() && matches!(parsed.data, Cell::Missing | Cell::Null) =>
+            {
+                Completion::Invalid
+            }
             Some(parsed) => {
                 self.merge(i, parsed.data);
-                if let Some((a, b)) = parsed.errors {
-                    self.add_errors(i, parsed.body, a, b);
+                Completion::Done {
+                    errors: parsed.errors,
                 }
             }
-            None => self.add_error(i, "Failed to parse the subgraph response"),
-        }
+            None => Completion::Invalid,
+        };
         self.finish_request(i);
+        done
     }
 
     /// Request `i` failed without a body.
@@ -633,25 +651,6 @@ impl<'p, 's> Run<'p, 's> {
     }
 
     /// The errors of a body, its array at `a..b`.
-    fn add_errors(&mut self, i: u32, body: u32, a: u32, b: u32) {
-        let bytes = self.arena.bodies[body as usize].clone();
-        let entity = matches!(
-            self.program.requests[i as usize].kind,
-            RequestKind::Entities(_)
-        );
-        parse::array_items(&bytes[a as usize..b as usize], |item| {
-            self.s.error_count += 1;
-            if !self.s.errors.is_empty() {
-                self.s.errors.push(b',');
-            }
-            if entity {
-                // ponytail: entity error paths are dropped, remap them to the entity targets
-                crate::errors::without_path(item, &mut self.s.errors);
-            } else {
-                self.s.errors.extend_from_slice(item);
-            }
-        });
-    }
 
     /// Writes the client response and gives the arena back.
     /// The client response, and how many errors it has.

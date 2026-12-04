@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use fast_exec::Completion;
 use futures::stream::{FuturesUnordered, StreamExt};
 use http::{HeaderMap, StatusCode};
 
@@ -14,8 +15,10 @@ use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::error::{IntoPlanExecutionError, LazyPlanContext};
 use crate::executor::execution::plan::PlanExecutionOutput;
 use crate::executor::executors::common::{ConnectionFingerprint, SubgraphExecutionRequest};
+use crate::executor::executors::error::SubgraphExecutorError;
 use crate::executor::headers::request::modify_subgraph_request_headers;
 use crate::executor::response::graphql_error::GraphQLError;
+use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::query_planner::fast::FastSchema;
@@ -177,22 +180,54 @@ pub async fn execute(
         let Some((request, sg, response)) = inflight.next().await else {
             break;
         };
-        let response = response.with_plan_context(LazyPlanContext {
+        let affected = program.requests[request as usize].affected_path.as_deref();
+        let context = || LazyPlanContext {
             subgraph_name: || Some(sg.to_string()),
-            affected_path: || None,
-        });
-        match response {
-            Ok(response) => {
-                run.complete(request, response.bytes.unwrap_or_default());
-                if let Some(status) = response.status.filter(|s| !s.is_success()) {
-                    let error = GraphQLError::create_from_status_code(&status, sg);
-                    run.error(&sonic_rs::to_vec(&error).unwrap_or_default());
-                }
-            }
+            affected_path: || affected.map(str::to_string),
+        };
+        let response = match response.with_plan_context(context()) {
+            Ok(response) => response,
             Err(err) => {
-                let error = GraphQLError::from(&err);
-                run.fail_with(request, &sonic_rs::to_vec(&error).unwrap_or_default());
+                run.fail_with(request, &error_json(&GraphQLError::from(&err)));
+                continue;
             }
+        };
+        let bytes = response.bytes.unwrap_or_default();
+        match run.complete(request, bytes.clone()) {
+            Completion::Done { errors: None } => {}
+            Completion::Done {
+                errors: Some((a, b)),
+            } => {
+                let entity = program.requests[request as usize].affected_path.is_some()
+                    && matches!(
+                        program.requests[request as usize].kind,
+                        fast_exec::program::RequestKind::Entities(_)
+                    );
+                subgraph_errors(
+                    &mut run,
+                    &bytes[a as usize..b as usize],
+                    sg,
+                    affected,
+                    entity,
+                );
+            }
+            Completion::Invalid => {
+                // the usual reader names what's wrong with the body
+                let err = SubgraphResponse::deserialize_from_bytes(bytes, None)
+                    .err()
+                    .unwrap_or(SubgraphExecutorError::MalformedResponse(None));
+                let err = Err::<(), _>(err).with_plan_context(context()).unwrap_err();
+                run.error(&error_json(&GraphQLError::from(&err)));
+                // the usual pipeline stops at the body, the status isn't reported too
+                continue;
+            }
+        }
+        if let Some(status) = response.status.filter(|s| !s.is_success()) {
+            let mut error = GraphQLError::create_from_status_code(&status, sg);
+            if let Some(path) = affected {
+                error = error.add_affected_path(path);
+            }
+            run.error(&error_json(&error));
         }
     }
     let (body, error_count) = run.finish();
@@ -201,4 +236,33 @@ pub async fn execute(
         error_count,
         status_code: StatusCode::OK,
     })
+}
+
+fn error_json(error: &GraphQLError) -> Vec<u8> {
+    sonic_rs::to_vec(error).unwrap_or_default()
+}
+
+/// A subgraph's `errors`, as the usual pipeline reports them: its service and the path the
+/// request merged at added.
+fn subgraph_errors(
+    run: &mut fast_exec::Run,
+    errors: &[u8],
+    sg: &str,
+    affected: Option<&str>,
+    entity: bool,
+) {
+    let Ok(errors) = sonic_rs::from_slice::<Vec<GraphQLError>>(errors) else {
+        return;
+    };
+    for mut error in errors {
+        // ponytail: entity error paths are dropped, remap them to the entity targets' paths
+        if entity {
+            error.path = None;
+        }
+        error = error.add_subgraph_name(sg);
+        if let Some(path) = affected {
+            error = error.add_affected_path(path);
+        }
+        run.error(&error_json(&error));
+    }
 }
