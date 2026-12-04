@@ -1,0 +1,670 @@
+// Tiny hand-written supergraphs. Every test also runs the ownership/coverage checks.
+
+use crate::{check, op, plan, print, schema};
+
+const HEAD: &str = r#"
+schema { query: Query mutation: Mutation }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+  C @join__graph(name: "c", url: "")
+}
+"#;
+
+struct Out {
+    ops: Vec<(String, u32, String)>, // (subgraph, wave, text)
+    spots: usize,
+    errors: Vec<String>,
+    computed: usize,
+    reused: usize,
+}
+
+fn run(sdl: &str, query: &'static str) -> Out {
+    let src: &'static str = Box::leak(format!("{HEAD}{sdl}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let o = op::parse(query, &s).unwrap();
+    let p = plan::plan(&s, &o);
+    let reqs = print::requests(&p);
+    let errors = check::run(&p, &reqs);
+    let ops = reqs
+        .iter()
+        .map(|r| {
+            (
+                s.sg_names[r.sg as usize].to_string(),
+                r.wave,
+                r.text.clone(),
+            )
+        })
+        .collect();
+    Out {
+        ops,
+        spots: p.spots.len(),
+        errors,
+        computed: p.stats.frag_computed,
+        reused: p.stats.frag_reused,
+    }
+}
+
+const USERS: &str = r#"
+type Query @join__type(graph: A) {
+  users: [User] @join__field(graph: A)
+  me: User @join__field(graph: A)
+  team: Team @join__field(graph: A)
+}
+type Mutation @join__type(graph: A) @join__type(graph: B) {
+  a: Int @join__field(graph: A)
+  b: Int @join__field(graph: B)
+}
+type Team @join__type(graph: A) { lead: User }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: A)
+  reviews: [Review] @join__field(graph: B)
+}
+type Review @join__type(graph: B) { body: String }
+"#;
+
+#[test]
+fn entity_jump() {
+    let out = run(USERS, "{ users { name reviews { body } } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    assert_eq!(out.ops.len(), 2);
+    assert_eq!(out.ops[0].2, "query{users{name __typename id}}");
+    assert_eq!(out.ops[1].1, 1);
+    assert_eq!(out.ops[1].2, "query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{body}}}}");
+}
+
+#[test]
+fn nested_key() {
+    let sdl = r#"
+type Query @join__type(graph: A) { users: [User] @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+type Org @join__type(graph: A) @join__type(graph: B) { id: ID! }
+type User @join__type(graph: A, key: "org { id } id") @join__type(graph: B, key: "org { id } id") {
+  id: ID!
+  org: Org
+  name: String @join__field(graph: A)
+  age: Int @join__field(graph: B)
+}
+"#;
+    let out = run(sdl, "{ users { name age } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.ops[0].2, "query{users{name __typename org{id} id}}");
+    assert!(out.ops[1].2.contains("...on User{age}"));
+}
+
+#[test]
+fn fragment_reused_at_two_sites() {
+    let q = "{ me { ...U } team { lead { ...U } } } fragment U on User { name reviews { body } }";
+    let out = run(USERS, q);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    // `{ ...U }` is the same written sub-selection at both sites, so it's planned
+    // once as a piece and the fragment is only walked from that piece
+    assert_eq!((out.computed, out.reused), (1, 0));
+    // the fragment stays a fragment in A, keys are added inside it once
+    assert_eq!(
+        out.ops[0].2,
+        "query{me{...U} team{lead{...U}}} fragment U on User{name __typename id}"
+    );
+    // both paths go to B in the same wave: one request, one alias (same body)
+    assert_eq!(out.ops.len(), 2);
+    assert!(out.ops[1].2.starts_with("query($representations:[_Any!]!)"));
+}
+
+#[test]
+fn interface_with_one_implementer_elsewhere() {
+    let sdl = r#"
+type Query @join__type(graph: A) { nodes: [Node] @join__field(graph: A) post: Post @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+interface Node @join__type(graph: A) { id: ID! title: String }
+type Post implements Node @join__type(graph: A, key: "id") @join__implements(graph: A, interface: "Node") {
+  id: ID!
+  title: String
+}
+type Video implements Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__implements(graph: A, interface: "Node") {
+  id: ID!
+  title: String @join__field(graph: B)
+}
+"#;
+    let out = run(sdl, "{ nodes { id title } }");
+    let reused = run(
+        sdl,
+        "{ post { ...N } nodes { ...N } } fragment N on Node { id title }",
+    );
+    assert!(reused.errors.is_empty(), "{:?}", reused.errors);
+    // the Video key goes into the fragment because `nodes` needs it; `post` can't be a Video,
+    // so no entity fetch at `post`
+    assert_eq!(reused.ops.len(), 2, "{:?}", reused.ops);
+    assert!(
+        reused.ops[0]
+            .2
+            .ends_with("fragment N on Node{id ...on Post{title} ...on Video{__typename id}}"),
+        "{}",
+        reused.ops[0].2
+    );
+    let only_post = run(sdl, "{ post { ...N } } fragment N on Node { id title }");
+    assert!(only_post.errors.is_empty(), "{:?}", only_post.errors);
+    // nobody needs the Video key: it's not in the fragment, and no second request
+    assert_eq!(only_post.ops.len(), 1, "{:?}", only_post.ops);
+    assert!(
+        !only_post.ops[0].2.contains("Video{__typename"),
+        "{}",
+        only_post.ops[0].2
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    // id stays abstract, title splits: local for Post, from B for Video
+    // __typename at an abstract position, so the reader can tell the object type
+    assert_eq!(
+        out.ops[0].2,
+        "query{nodes{id ...on Post{title} __typename ...on Video{__typename id}}}"
+    );
+    assert!(out.ops[1].2.contains("...on Video{title}"));
+}
+
+#[test]
+fn mutation_keeps_order() {
+    let out = run(USERS, "mutation { a b }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let got: Vec<(&str, u32, &str)> = out
+        .ops
+        .iter()
+        .map(|(s, w, t)| (s.as_str(), *w, t.as_str()))
+        .collect();
+    assert_eq!(got, vec![("a", 0, "mutation{a}"), ("b", 1, "mutation{b}")]);
+}
+
+#[test]
+fn skip_include_carried_into_entity_fetch() {
+    let out = run(
+        USERS,
+        "query($x: Boolean!) { users { name ... @include(if: $x) { reviews { body } } } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert!(
+        out.ops[1]
+            .2
+            .contains("...on User{... @include(if:$x){reviews{body}}}"),
+        "{}",
+        out.ops[1].2
+    );
+    assert!(out.ops[1].2.contains("$x:Boolean!"));
+}
+
+#[test]
+fn include_and_skip_on_one_variable_never_run() {
+    let out = run(
+        USERS,
+        "mutation($b: Boolean!) { a @include(if: $b) @skip(if: $b) b }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let got: Vec<&str> = out.ops.iter().map(|(_, _, t)| t.as_str()).collect();
+    assert_eq!(got, vec!["mutation{b}"]);
+}
+
+#[test]
+fn checker_catches_a_missing_key() {
+    let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let o = op::parse("{ users { name reviews { body } } }", &s).unwrap();
+    let mut p = plan::plan(&s, &o);
+    // break the plan: drop the key the planner added
+    let id = s.names.get("id").unwrap();
+    for n in p.nodes.iter_mut() {
+        if n.kind == plan::PKind::Added(id) {
+            n.kind = plan::PKind::Added(s.typename);
+        }
+    }
+    let errors = check::run(&p, &[]);
+    assert!(errors.iter().any(|e| e.starts_with("key:")), "{errors:?}");
+}
+
+#[test]
+fn checker_catches_a_dropped_field() {
+    let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let o = op::parse("{ users { name reviews { body } } }", &s).unwrap();
+    let mut p = plan::plan(&s, &o);
+    let body = s.names.get("body").unwrap();
+    for i in 0..p.nodes.len() {
+        if let plan::PKind::Field(fid) = p.nodes[i].kind {
+            if o.fields[fid as usize].name == body {
+                p.nodes[i].kind = plan::PKind::Added(s.typename);
+            }
+        }
+    }
+    let errors = check::run(&p, &[]);
+    assert!(
+        errors.iter().any(|e| e.contains("Review.body dropped")),
+        "{errors:?}"
+    );
+}
+
+const SHIPPING: &str = r#"
+type Query @join__type(graph: A) { users: [User] @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  name: String @join__field(graph: A)
+  weight: Int @join__field(graph: C) @join__field(graph: B, external: true)
+  shipping: Int @join__field(graph: B, requires: "weight")
+}
+"#;
+
+#[test]
+fn requires_from_a_third_subgraph() {
+    // weight lives in C, shipping in B needs it: A, then C, then B
+    let out = run(SHIPPING, "{ users { name shipping } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    let got: Vec<(&str, u32)> = out.ops.iter().map(|(s, w, _)| (s.as_str(), *w)).collect();
+    assert_eq!(got, vec![("a", 0), ("c", 1), ("b", 2)]);
+    assert!(
+        out.ops[1].2.contains("...on User{weight}"),
+        "{}",
+        out.ops[1].2
+    );
+    assert!(
+        out.ops[2].2.contains("...on User{shipping}"),
+        "{}",
+        out.ops[2].2
+    );
+}
+
+#[test]
+fn requires_from_the_parent() {
+    let sdl = SHIPPING.replace(
+        "@join__field(graph: C) @join__field(graph: B, external: true)",
+        "@join__field(graph: A) @join__field(graph: B, external: true)",
+    );
+    let out = run(&sdl, "{ users { name shipping } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.ops.len(), 2);
+    assert_eq!(out.ops[0].2, "query{users{name __typename id weight}}");
+}
+
+#[test]
+fn checker_catches_requires_missing_from_representation() {
+    let src: &'static str = Box::leak(format!("{HEAD}{SHIPPING}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let o = op::parse("{ users { name shipping } }", &s).unwrap();
+    let mut p = plan::plan(&s, &o);
+    assert!(check::run(&p, &[]).is_empty());
+    for f in p.fetches.iter_mut() {
+        for r in f.reps.iter_mut() {
+            r.reqs.clear();
+        }
+    }
+    let errors = check::run(&p, &[]);
+    assert!(
+        errors.iter().any(|e| e.starts_with("requires:")),
+        "{errors:?}"
+    );
+}
+
+const SHOP: &str = r#"
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  best: Item @join__field(graph: A)
+  rank: Int @join__field(graph: B) @join__field(graph: C)
+  score: Int @join__field(graph: C)
+  bio: String @join__field(graph: C)
+  friend: User @join__field(graph: B)
+}
+type Item @join__type(graph: A, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  maker: User @join__field(graph: A)
+  price: Int @join__field(graph: C)
+}
+"#;
+
+#[test]
+fn several_owners_pick_the_one_already_fetched() {
+    // rank is in B and C; C is fetched for score anyway, so rank goes there
+    let out = run(SHOP, "{ me { rank score } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    assert_eq!(out.ops.len(), 2);
+    assert_eq!(out.ops[1].0, "c");
+    assert!(
+        out.ops[1].2.contains("...on User{score rank}"),
+        "{}",
+        out.ops[1].2
+    );
+}
+
+#[test]
+fn delay_to_batch_merges_requests_to_one_subgraph() {
+    // C is needed at wave 1 (me.bio) and wave 2 (me.friend.score, friend comes
+    // from B). Nothing waits on the bio fetch, so it moves to wave 2 and the
+    // two become one request.
+    let out = run(SHOP, "{ me { bio friend { score } } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let c: Vec<u32> = out.ops.iter().filter(|o| o.0 == "c").map(|o| o.1).collect();
+    assert_eq!(c, vec![2], "{:?}", out.ops);
+    assert_eq!(out.ops.iter().map(|o| o.1).max(), Some(2));
+}
+
+#[test]
+fn checker_catches_a_missing_nested_key_field() {
+    let sdl = r#"
+type Query @join__type(graph: A) { users: [User] @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+type Org @join__type(graph: A) @join__type(graph: B) { id: ID! }
+type User @join__type(graph: A, key: "org { id } id") @join__type(graph: B, key: "org { id } id") {
+  id: ID!
+  org: Org
+  age: Int @join__field(graph: B)
+}
+"#;
+    let src: &'static str = Box::leak(format!("{HEAD}{sdl}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let o = op::parse("{ users { age } }", &s).unwrap();
+    let mut p = plan::plan(&s, &o);
+    assert!(check::run(&p, &[]).is_empty());
+    // break the plan: `org { id }` loses its `id`, the top-level `id` stays
+    let (org, id) = (s.names.get("org").unwrap(), s.names.get("id").unwrap());
+    let org_node = (0..p.nodes.len() as u32)
+        .find(|&n| p.nodes[n as usize].kind == plan::PKind::Added(org))
+        .unwrap();
+    let kids: Vec<u32> = p.children(org_node).collect();
+    for k in kids {
+        if p.nodes[k as usize].kind == plan::PKind::Added(id) {
+            p.nodes[k as usize].kind = plan::PKind::Added(s.typename);
+        }
+    }
+    let errors = check::run(&p, &[]);
+    assert!(errors.iter().any(|e| e.starts_with("key:")), "{errors:?}");
+}
+
+const SHAPES: &str = r#"
+type Query @join__type(graph: A) { shape: OnlyCircle @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+union OnlyCircle @join__type(graph: A) @join__unionMember(graph: A, member: "Circle") = Circle
+interface Shape @join__type(graph: A) { id: ID! inner: Inner }
+interface Inner @join__type(graph: A) { id: ID! }
+type Circle implements Shape @join__type(graph: A) @join__implements(graph: A, interface: "Shape") { id: ID! r: Int inner: Ring }
+type Square implements Shape @join__type(graph: A) @join__implements(graph: A, interface: "Shape") { id: ID! side: Int inner: Box }
+type Ring implements Inner @join__type(graph: A) @join__implements(graph: A, interface: "Inner") { id: ID! }
+type Box implements Inner @join__type(graph: A) @join__implements(graph: A, interface: "Inner") { id: ID! w: Int }
+"#;
+
+#[test]
+fn branches_the_site_rules_out_are_dropped() {
+    // the union only holds Circle, so the Square branches are dead, written
+    // inline or in a fragment, and so is the Box branch under `inner`
+    let inline = run(
+        SHAPES,
+        "{ shape { ... on Shape { id ... on Square { side } ... on Circle { r } } } }",
+    );
+    assert!(inline.errors.is_empty(), "{:?}", inline.errors);
+    assert!(!inline.ops[0].2.contains("side"), "{}", inline.ops[0].2);
+    assert!(inline.ops[0].2.contains("r}"), "{}", inline.ops[0].2);
+    let frag = run(SHAPES, "{ shape { ...S } } fragment S on Shape { id ... on Square { side } inner { id ... on Box { w } } }");
+    assert!(frag.errors.is_empty(), "{:?}", frag.errors);
+    assert!(
+        !frag.ops[0].2.contains("side") && !frag.ops[0].2.contains(" w"),
+        "{}",
+        frag.ops[0].2
+    );
+}
+
+const OVERRIDE: &str = r#"
+type Query @join__type(graph: A) @join__type(graph: B) {
+  me: User @join__field(graph: A, overrideLabel: "move") @join__field(graph: B, override: "a", overrideLabel: "move")
+}
+type Mutation @join__type(graph: A) { a: Int }
+type User @join__type(graph: A) @join__type(graph: B) { id: ID! }
+"#;
+
+#[test]
+fn override_label_picks_the_owner() {
+    // label off: the overridden subgraph keeps the field; on: the overriding one
+    let off = run(OVERRIDE, "{ me { id } }");
+    assert_eq!((off.spots, off.ops[0].0.as_str()), (0, "a"));
+    let src: &'static str = Box::leak(format!("{HEAD}{OVERRIDE}").into_boxed_str());
+    let s = schema::load_with(src, vec!["move"]).unwrap();
+    let o = op::parse("{ me { id } }", &s).unwrap();
+    let p = plan::plan(&s, &o);
+    let reqs = print::requests(&p);
+    assert_eq!((p.spots.len(), s.sg_names[reqs[0].sg as usize]), (0, "b"));
+}
+
+#[test]
+fn graph_enum_after_the_types() {
+    // supergraphs printed in alphabetical order name graphs before defining them
+    let src = r#"
+schema { query: Query mutation: Mutation }
+type Mutation @join__type(graph: A) { a: Int }
+type Query @join__type(graph: A) { me: User @join__field(graph: A) }
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID! name: String @join__field(graph: B) }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+"#;
+    let s = schema::load(src).unwrap();
+    let o = op::parse("{ me { name } }", &s).unwrap();
+    let p = plan::plan(&s, &o);
+    let reqs = print::requests(&p);
+    assert!(p.spots.is_empty());
+    assert_eq!(reqs.len(), 2);
+    assert!(check::run(&p, &reqs).is_empty());
+}
+
+#[test]
+fn provides_keeps_fields_local() {
+    // `products` provides `cat { name }`: A answers it, though B owns Cat.name
+    let sdl = r#"
+type Query @join__type(graph: A) { products: [Product] @join__field(graph: A, provides: "cat { name }") }
+type Mutation @join__type(graph: A) { a: Int }
+type Product @join__type(graph: A, key: "id") { id: ID! cat: Cat }
+type Cat @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name: String @join__field(graph: A, external: true) @join__field(graph: B)
+}
+"#;
+    let out = run(sdl, "{ products { cat { name } } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.ops.len(), 1, "{:?}", out.ops);
+    // the same field without the provides path goes to B
+    let other = run(
+        sdl.replace(r#", provides: "cat { name }""#, "").leak(),
+        "{ products { cat { name } } }",
+    );
+    assert_eq!(other.ops.len(), 2, "{:?}", other.ops);
+}
+
+#[test]
+fn requires_chain() {
+    // C.include needs B.expensive, which needs A.price: three waves, and B's
+    // representation carries price
+    let sdl = r#"
+type Query @join__type(graph: A) { product: Product @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  price: Float @join__field(graph: A) @join__field(graph: B, external: true)
+  expensive: Boolean @join__field(graph: B, requires: "price") @join__field(graph: C, external: true)
+  include: Boolean @join__field(graph: C, requires: "expensive")
+}
+"#;
+    let out = run(sdl, "{ product { include } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    assert_eq!(
+        out.ops
+            .iter()
+            .map(|o| (o.0.as_str(), o.1))
+            .collect::<Vec<_>>(),
+        [("a", 0), ("b", 1), ("c", 2)]
+    );
+    assert!(out.ops[0].2.contains("price"), "{}", out.ops[0].2);
+}
+
+const BRANCHES: &str = r#"
+type Query @join__type(graph: A) { thing: Thing @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+union Thing @join__type(graph: A) @join__unionMember(graph: A, member: "Left") @join__unionMember(graph: A, member: "Right") = Left | Right
+type Left @join__type(graph: A) { x: T }
+type Right @join__type(graph: A) { x: T }
+type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: ID! f(a: Int): Int @join__field(graph: B) g: Int @join__field(graph: B) }
+"#;
+
+#[test]
+fn branches_that_cant_merge_get_their_own_fetch() {
+    // `y` means f(a:1) under Left and f(a:2) under Right: one entity selection
+    // at `thing.x` can't hold both, so each branch gets its own fetch
+    for q in [
+        "{ thing { ... on Left { x { y: f(a: 1) } } ... on Right { x { y: f(a: 2) } } } }",
+        "{ thing { ...L ...R } } fragment L on Left { x { y: f(a: 1) } } fragment R on Right { x { y: f(a: 2) } }",
+    ] {
+        let out = run(BRANCHES, q);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.ops.len(), 2, "{:?}", out.ops);
+        assert!(out.ops[1].2.contains("_e0:") && out.ops[1].2.contains("_e1:"), "{}", out.ops[1].2);
+        assert!(!out.ops[1].2.contains("y:f(a:1) y:f(a:2)"), "{}", out.ops[1].2);
+    }
+    // fields that merge fine still share one fetch at the plain path
+    let fine = run(
+        BRANCHES,
+        "{ thing { ... on Left { x { f(a: 1) } } ... on Right { x { g } } } }",
+    );
+    assert_eq!(fine.ops.len(), 2);
+    assert!(
+        fine.ops[1].2.contains("...on T{f(a:1) g}"),
+        "{}",
+        fine.ops[1].2
+    );
+}
+
+const IOBJ: &str = r#"
+type Query @join__type(graph: A) @join__type(graph: B) {
+  users: [Node] @join__field(graph: A)
+  others: [Node] @join__field(graph: B)
+}
+type Mutation @join__type(graph: A) { a: Int }
+interface Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", isInterfaceObject: true) {
+  id: ID!
+  name: String @join__field(graph: A)
+  nick: String @join__field(graph: B)
+}
+type User implements Node @join__implements(graph: A, interface: "Node") @join__type(graph: A, key: "id") {
+  id: ID!
+  name: String
+  age: Int
+  nick: String @join__field
+}
+"#;
+
+#[test]
+fn interface_object_fields() {
+    // B's objects are fetched as the interface, both ways
+    let out = run(IOBJ, "{ users { name nick } others { name nick } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    let texts: Vec<&str> = out.ops.iter().map(|o| o.2.as_str()).collect();
+    assert!(texts.contains(&"query($representations:[_Any!]!){_entities(representations:$representations){...on Node{nick}}}"), "{texts:#?}");
+    assert!(texts.contains(&"query($representations:[_Any!]!){_entities(representations:$representations){...on Node{name}}}"), "{texts:#?}");
+}
+
+#[test]
+fn interface_object_real_type() {
+    // B can't tell a User apart: __typename and `... on User` come from A
+    let out = run(IOBJ, "{ others { __typename ... on User { age nick } } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    assert_eq!(out.ops[0].2, "query{others{__typename id}}");
+    assert!(
+        out.ops[1]
+            .2
+            .contains("...on Node{__typename ...on User{age __typename id}}"),
+        "{:?}",
+        out.ops
+    );
+    // User.nick only through the interface object, back in B
+    assert_eq!(out.ops[2].2, "query($representations:[_Any!]!){_entities(representations:$representations){...on Node{nick}}}");
+}
+
+#[test]
+fn defer_fetches_apart() {
+    // the deferred fields come by entity fetches of their own (even back into
+    // A), in a request apart from the primary; the key field stays put
+    let out = run(
+        USERS,
+        "{ me { ... @defer(label: \"x\") { id name reviews { body } } } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    assert_eq!(out.ops[0].2, "query{me{id __typename}}");
+    let texts: Vec<&str> = out.ops.iter().map(|o| o.2.as_str()).collect();
+    assert!(texts.contains(&"query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}}"), "{texts:#?}");
+    assert!(texts.contains(&"query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{body}}}}"), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t.contains("@defer")), "{texts:#?}");
+}
+
+const CTX: &str = r#"
+type Query @join__type(graph: A) { org: Org @join__field(graph: A) }
+type Org @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @context(name: "a__org") {
+  id: ID!
+  currency: String @join__field(graph: B)
+  items: [Item] @join__field(graph: A)
+}
+type Item @join__type(graph: A, key: "id") {
+  id: ID!
+  price: Int @join__field(graph: A, contextArguments: [{context: "a__org", name: "cur", type: "String", selection: "{ currency }"}])
+}
+"#;
+
+#[test]
+fn from_context() {
+    // the context value comes from B at the ancestor first, then the field
+    // by an entity fetch carrying it as a variable
+    let out = run(CTX, "{ org { items { price } } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    assert_eq!(out.ops.len(), 3, "{:?}", out.ops);
+    assert_eq!(out.ops[1].2, "query($representations:[_Any!]!){_entities(representations:$representations){...on Org{currency}}}");
+    assert_eq!(out.ops[2].1, 2);
+    assert!(
+        out.ops[2].2.contains("price(cur:$contextualArgument_"),
+        "{:?}",
+        out.ops
+    );
+}
+
+#[test]
+fn display() {
+    let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let o = op::parse(
+        "query($n: Int = 3) { users { name reviews { body } } a: me { name } }",
+        &s,
+    )
+    .unwrap();
+    let p = plan::plan(&s, &o);
+    let reqs = print::requests(&p);
+    let text = print::render(&p, &reqs, false);
+    assert_eq!(
+        text,
+        "fetches
+  fetch               after
+  [0] a               -
+  [1] b               [0]
+
+[0] a
+  out
+    { users { name __typename id } a: me { name } }
+
+[1] b   after [0]
+  merge
+    users.@
+  in
+    ... on User { __typename id }
+  out
+    ... on User { reviews { body } }
+"
+    );
+}

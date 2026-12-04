@@ -1,0 +1,930 @@
+// Turns a plan into requests (merged per subgraph + wave) and operation text.
+
+use crate::lex::{push_min, FxMap, Lex, Tk};
+use crate::plan::{PKind, Plan};
+use crate::schema::{KeySel, Sg, TypeId, NONE};
+
+pub struct Alias {
+    pub fetches: Vec<u32>,
+    pub body: String,
+}
+
+pub struct Request {
+    pub sg: Sg,
+    pub wave: u32,
+    /// deferred block (NONE: primary)
+    pub defer: u32,
+    pub entity: bool,
+    pub aliases: Vec<Alias>,
+    pub text: String,
+}
+
+/// Root fetches are their own request; entity fetches to the same subgraph in
+/// the same wave become one request with aliased `_entities` calls. Aliases
+/// with the same body (same types, same selection) share one representations
+/// list, so the same fragment replayed at two paths costs one alias.
+pub fn requests(p: &Plan) -> Vec<Request> {
+    let mut order: Vec<u32> = (0..p.fetches.len() as u32).collect();
+    order.sort_by_key(|&f| {
+        let x = &p.fetches[f as usize];
+        (x.wave, x.defer, x.is_entity(), x.sg, f)
+    });
+    let mut out: Vec<Request> = Vec::new();
+    let cls = classes(p);
+    let mut pr = Printer::new(p, &cls, true);
+    for f in order {
+        let x = &p.fetches[f as usize];
+        // structural body: every shared piece by name, good enough to compare
+        pr.out.clear();
+        pr.sg = x.sg;
+        pr.set(x.root, root_type(p, f));
+        let body = std::mem::take(&mut pr.out);
+        let same = out.last_mut().filter(|r| {
+            x.is_entity() && r.entity && r.sg == x.sg && r.wave == x.wave && r.defer == x.defer
+        });
+        let req = match same {
+            Some(r) => r,
+            None => {
+                out.push(Request {
+                    sg: x.sg,
+                    wave: x.wave,
+                    defer: x.defer,
+                    entity: x.is_entity(),
+                    aliases: Vec::new(),
+                    text: String::new(),
+                });
+                out.last_mut().unwrap()
+            }
+        };
+        match req.aliases.iter_mut().find(|a| a.body == body) {
+            Some(a) => a.fetches.push(f),
+            None => req.aliases.push(Alias {
+                fetches: vec![f],
+                body,
+            }),
+        }
+    }
+    for r in out.iter_mut() {
+        r.text = print_request(p, &cls, r);
+    }
+    out
+}
+
+fn root_type(p: &Plan, f: u32) -> TypeId {
+    let x = &p.fetches[f as usize];
+    if x.is_entity() {
+        NONE
+    } else if x.query {
+        p.s.query
+    } else {
+        p.root_ty()
+    }
+}
+
+fn print_request(p: &Plan, cls: &Classes, r: &Request) -> String {
+    let mut pr = Printer::new(p, cls, false);
+    pr.sg = r.sg;
+    // a shared piece used once is printed in place, twice or more as a fragment
+    for a in &r.aliases {
+        pr.count(p.fetches[a.fetches[0] as usize].root);
+    }
+    let mut body = String::new();
+    if !r.entity {
+        let f = r.aliases[0].fetches[0];
+        pr.set(p.fetches[f as usize].root, root_type(p, f));
+        body = std::mem::take(&mut pr.out);
+    } else {
+        let single = r.aliases.len() == 1;
+        body.push('{');
+        for (i, a) in r.aliases.iter().enumerate() {
+            pr.out.clear();
+            pr.set(p.fetches[a.fetches[0] as usize].root, NONE);
+            if i > 0 {
+                body.push(' ');
+            }
+            if single {
+                body.push_str("_entities(representations:$representations)");
+            } else {
+                body.push_str(&format!(
+                    "_e{i}:_entities(representations:$__batch_reps_{i})"
+                ));
+            }
+            body.push_str(&pr.out);
+        }
+        body.push('}');
+    }
+    let mut frag_text = String::new();
+    let mut i = 0;
+    while i < pr.defs.len() {
+        let (root, ty, ref name) = pr.defs[i].clone();
+        pr.out.clear();
+        pr.set(root, ty);
+        frag_text.push_str(&format!(
+            " fragment {name} on {}{}",
+            p.s.type_name(ty),
+            pr.out
+        ));
+        i += 1;
+    }
+    let mut vars: Vec<String> = Vec::new();
+    if r.entity && r.aliases.len() == 1 {
+        vars.push("$representations:[_Any!]!".into());
+    } else if r.entity {
+        vars.extend((0..r.aliases.len()).map(|i| format!("$__batch_reps_{i}:[_Any!]!")));
+    }
+    let used = used_vars(&body, &frag_text);
+    for (name, def) in &p.op.vars {
+        if used.iter().any(|u| *u == p.op.text(*name)) {
+            let mut d = String::new();
+            push_min(&mut d, p.op.text(*def));
+            vars.push(d);
+        }
+    }
+    if !p.s.ctx_args.is_empty() {
+        ctx_vars(p, r.sg, &used, &mut vars);
+    }
+    // a root query merged in at a path is a query whatever the operation
+    let at_root = !r.entity
+        && r.aliases
+            .iter()
+            .flat_map(|a| &a.fetches)
+            .all(|&f| !p.fetches[f as usize].query);
+    let kind = match () {
+        _ if !at_root => "query",
+        _ if p.op.mutation => "mutation",
+        _ if p.op.subscription => "subscription",
+        _ => "query",
+    };
+    let head = if vars.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{kind}({})", vars.join(","))
+    };
+    format!("{head}{body}{frag_text}")
+}
+
+/// Directives without `@defer(...)`: deferring is the gateway's business,
+/// subgraphs get the fragment plain (with a leading space when any are left).
+#[cold]
+fn no_defer(text: &str) -> String {
+    let mut out = String::new();
+    let mut lx = Lex::new(text);
+    while lx.tk == Tk::P(b'@') {
+        let start = lx.start;
+        lx.bump();
+        let name = lx.text();
+        lx.bump();
+        let mut end = start + 1 + name.len();
+        if lx.tk == Tk::P(b'(') {
+            end = lx.group_span().1 as usize;
+        }
+        if name != "defer" {
+            out.push(' ');
+            push_min(&mut out, &text[start..end]);
+        }
+    }
+    out
+}
+
+/// Name of the variable that carries @fromContext argument `j` of field `fd`.
+pub fn ctx_var(fd: u32, j: usize) -> String {
+    format!("contextualArgument_{fd}_{j}")
+}
+
+/// Adds a field's @fromContext arguments (as variables) to what's written.
+#[cold]
+fn ctx_args(p: &Plan, sg: Sg, ty: TypeId, name: u32, head: &mut String) {
+    let Some(fd) = p.s.field(ty, name) else {
+        return;
+    };
+    let Some(args) = p.s.ctx_args.get(&(fd, sg)) else {
+        return;
+    };
+    let mut more: Vec<String> = args
+        .iter()
+        .enumerate()
+        .map(|(j, a)| format!("{}:${}", a.name, ctx_var(fd, j)))
+        .collect();
+    if head.ends_with(')') {
+        head.pop();
+        more.insert(0, String::new());
+        head.push_str(&more.join(","));
+    } else {
+        head.push('(');
+        head.push_str(&more.join(","));
+    }
+    head.push(')');
+}
+
+/// Definitions of the @fromContext variables a request uses.
+#[cold]
+fn ctx_vars(p: &Plan, sg: Sg, used: &[&str], vars: &mut Vec<String>) {
+    let mut seen: Vec<&str> = Vec::new();
+    for u in used {
+        let Some(rest) = u.strip_prefix("contextualArgument_") else {
+            continue;
+        };
+        if seen.contains(u) {
+            continue;
+        }
+        seen.push(u);
+        let Some((fd, j)) = rest.split_once('_') else {
+            continue;
+        };
+        let (Ok(fd), Ok(j)) = (fd.parse::<u32>(), j.parse::<usize>()) else {
+            continue;
+        };
+        if let Some(a) = p.s.ctx_args.get(&(fd, sg)).and_then(|v| v.get(j)) {
+            vars.push(format!("${u}:{}", a.ty));
+        }
+    }
+}
+
+fn frag_name(p: &Plan, v: u32) -> String {
+    let v = &p.variants[v as usize];
+    let fr = &p.op.frags[v.frag as usize];
+    let name = p.op.text(fr.name);
+    let name = if p.op.text(fr.cond) == p.s.type_name(v.ty) {
+        name.to_string()
+    } else {
+        format!("{name}_{}", p.s.type_name(v.ty))
+    };
+    if v.outer == v.ty {
+        return name;
+    }
+    format!("{name}_in_{}", p.s.type_name(v.outer))
+}
+
+fn used_vars<'t>(a: &'t str, b: &'t str) -> Vec<&'t str> {
+    let mut v = Vec::new();
+    for t in [a, b] {
+        for (i, _) in t.match_indices('$') {
+            let rest = &t[i + 1..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            v.push(&rest[..end]);
+        }
+    }
+    v
+}
+
+/// Same planned content = same piece. Every node gets a content id built from
+/// its children's ids (field sig, kind, type, directive text), so pieces from
+/// different written selections that planned to the same thing (e.g. a field
+/// whose whole sub-selection escaped, leaving only the keys) share one
+/// fragment. `rep[root]` is the first root seen with that content and type.
+pub struct Classes {
+    rep: Vec<u32>,
+    /// the node kind that first referenced each representative root, for its name
+    kind: FxMap<u32, PKind>,
+}
+
+pub fn classes(p: &Plan) -> Classes {
+    let mut b = ClassBuilder {
+        p,
+        id: vec![NONE; p.nodes.len()],
+        cons: FxMap::default(),
+        strs: FxMap::default(),
+        reps: FxMap::default(),
+        rep: vec![NONE; p.nodes.len()],
+        kind: FxMap::default(),
+    };
+    for n in 0..p.nodes.len() as u32 {
+        b.class(n);
+    }
+    Classes {
+        rep: b.rep,
+        kind: b.kind,
+    }
+}
+
+struct ClassBuilder<'a, 'p> {
+    p: &'a Plan<'p, 'p>,
+    id: Vec<u32>,
+    cons: FxMap<Vec<u64>, u32>,
+    strs: FxMap<&'a str, u32>,
+    reps: FxMap<(u32, TypeId), u32>,
+    rep: Vec<u32>,
+    kind: FxMap<u32, PKind>,
+}
+
+impl<'a, 'p> ClassBuilder<'a, 'p> {
+    fn class(&mut self, n: u32) -> u32 {
+        if self.id[n as usize] != NONE {
+            return self.id[n as usize];
+        }
+        let kids: Vec<u32> = self.p.children(n).collect();
+        let mut key = Vec::with_capacity(kids.len());
+        for c in kids {
+            key.push(self.code(c));
+        }
+        let next = self.cons.len() as u32;
+        let id = *self.cons.entry(key).or_insert(next);
+        self.id[n as usize] = id;
+        id
+    }
+
+    fn piece(&mut self, root: u32, ty: TypeId, kind: PKind) -> u32 {
+        let id = self.class(root);
+        let rep = *self.reps.entry((id, ty)).or_insert(root);
+        self.kind.entry(rep).or_insert(kind);
+        self.rep[root as usize] = rep;
+        rep
+    }
+
+    fn text(&mut self, d: (u32, u32)) -> u64 {
+        let t = self.p.op.text(d);
+        let next = self.strs.len() as u32;
+        *self.strs.entry(t).or_insert(next) as u64
+    }
+
+    fn code(&mut self, c: u32) -> u64 {
+        let p = self.p;
+        let sub = self.class(c) as u64;
+        let (tag, a, b): (u64, u64, u64) = match p.nodes[c as usize].kind {
+            PKind::Root => (0, 0, 0),
+            PKind::Field(fid) => (1, p.op.fields[fid as usize].sig as u64, sub),
+            PKind::Added(nm) => (2, nm as u64, sub),
+            PKind::Req(i) => (7, i as u64, sub),
+            PKind::Typed(fid, t) => (
+                8,
+                (p.op.fields[fid as usize].sig as u64) << 24 ^ t as u64,
+                sub,
+            ),
+            PKind::Inline(iid) => {
+                let inl = &p.op.inlines[iid as usize];
+                let cond = inl.cond.map_or(NONE as u64, |cs| self.text(cs));
+                (3, cond << 24 ^ self.text(inl.dirs), sub)
+            }
+            PKind::On(t) => (4, t as u64, sub),
+            PKind::Cond(span) => (5, self.text(span), sub),
+            PKind::Not(span) => (9, self.text(span), sub),
+            kind => {
+                let (root, ty, _, dirs) = shared_piece(p, kind).unwrap();
+                let rep = self.piece(root, ty, kind) as u64;
+                (6, rep << 20 ^ ty as u64, self.text(dirs))
+            }
+        };
+        let next = self.cons.len() as u32;
+        let k = *self.cons.entry(vec![tag, a, b]).or_insert(next);
+        k as u64 | 1 << 40
+    }
+}
+
+struct Printer<'a, 'p> {
+    p: &'a Plan<'p, 'p>,
+    cls: &'a Classes,
+    out: String,
+    /// print every shared piece by name (for comparing bodies)
+    canon: bool,
+    /// uses of each shared piece (by root node) in this request
+    uses: FxMap<u32, u32>,
+    /// fragments to define: (root, type, name)
+    defs: Vec<(u32, TypeId, String)>,
+    defined: FxMap<u32, ()>,
+    /// subgraph of the request (for @fromContext arguments)
+    sg: Sg,
+}
+
+/// A planned piece referenced from several places: (root, type, name, directives).
+fn shared_piece(p: &Plan, kind: PKind) -> Option<(u32, TypeId, String, (u32, u32))> {
+    match kind {
+        PKind::Spread(v, sid) => {
+            let var = &p.variants[v as usize];
+            Some((
+                var.root,
+                var.ty,
+                frag_name(p, v),
+                p.op.spreads[sid as usize].dirs,
+            ))
+        }
+        PKind::Shared(root, ty) => {
+            // a piece that's just one other piece (`{ ...U }`) prints as that piece
+            let mut kids = p.children(root);
+            if let (Some(only), None) = (kids.next(), kids.next()) {
+                if let Some(inner) = shared_piece(p, p.nodes[only as usize].kind) {
+                    if inner.1 == ty {
+                        return Some(inner);
+                    }
+                }
+            }
+            Some((root, ty, format!("_s{root}"), (0, 0)))
+        }
+        PKind::Unit(root, ty) => Some((root, ty, format!("_u{root}"), (0, 0))),
+        _ => None,
+    }
+}
+
+impl<'a, 'p> Printer<'a, 'p> {
+    fn new(p: &'a Plan<'p, 'p>, cls: &'a Classes, canon: bool) -> Self {
+        Printer {
+            p,
+            cls,
+            out: String::new(),
+            canon,
+            uses: FxMap::default(),
+            defs: Vec::new(),
+            defined: FxMap::default(),
+            sg: 0,
+        }
+    }
+
+    fn count(&mut self, n: u32) {
+        for c in self.p.children(n) {
+            match shared_piece(self.p, self.p.nodes[c as usize].kind) {
+                Some((root, ..)) => {
+                    let root = self.cls.rep[root as usize];
+                    let u = self.uses.entry(root).or_insert(0);
+                    *u += 1;
+                    if *u == 1 {
+                        self.count(root);
+                    }
+                }
+                None => self.count(c),
+            }
+        }
+    }
+
+    /// `{...}` for the children of `n`, at a position of type `ty`.
+    fn set(&mut self, n: u32, ty: TypeId) {
+        self.out.push('{');
+        let mut seen = FxMap::default();
+        let mut first = true;
+        self.items(n, ty, &mut seen, &mut first);
+        self.out.push('}');
+    }
+
+    fn sep(&mut self, first: &mut bool) {
+        if !*first {
+            self.out.push(' ');
+        }
+        *first = false;
+    }
+
+    /// Prints the children of `n` into the current selection. Pieces used once
+    /// are opened in place, so identical leaves from different fragments merge.
+    fn items(&mut self, n: u32, ty: TypeId, seen: &mut FxMap<String, ()>, first: &mut bool) {
+        let (p, op, s) = (self.p, self.p.op, self.p.s);
+        for c in p.children(n) {
+            let kind = p.nodes[c as usize].kind;
+            if let Some((root, fty, name, dirs)) = shared_piece(p, kind) {
+                let rep = self.cls.rep[root as usize];
+                let name = if rep == root {
+                    name
+                } else {
+                    shared_piece(p, self.cls.kind[&rep]).unwrap().2
+                };
+                let root = rep;
+                if p.nodes[root as usize].first == NONE {
+                    continue; // nothing in it was needed
+                }
+                let named = self.canon || self.uses.get(&root).copied().unwrap_or(0) > 1;
+                if named {
+                    self.sep(first);
+                    self.out.push_str("...");
+                    self.out.push_str(&name);
+                    self.dirs(dirs);
+                    if !self.canon && self.defined.insert(root, ()).is_none() {
+                        self.defs.push((root, fty, name));
+                    }
+                } else if dirs.0 == dirs.1 && fty == ty {
+                    self.items(root, ty, seen, first);
+                } else {
+                    self.sep(first);
+                    self.out.push_str("...on ");
+                    self.out.push_str(s.type_name(fty));
+                    self.dirs(dirs);
+                    self.set(root, fty);
+                }
+                continue;
+            }
+            match kind {
+                PKind::Root => {}
+                PKind::Field(_) | PKind::Added(_) | PKind::Req(_) | PKind::Typed(..) => {
+                    let mut head = String::new();
+                    let name = match kind {
+                        PKind::Field(fid) | PKind::Typed(fid, _) => {
+                            let f = &op.fields[fid as usize];
+                            if let PKind::Typed(_, t) = kind {
+                                head.push_str(&crate::plan::typed_alias(
+                                    op.keys.name(f.key),
+                                    s.type_name(t),
+                                ));
+                                head.push(':');
+                            } else if let Some(a) = f.alias {
+                                head.push_str(op.text(a));
+                                head.push(':');
+                            }
+                            head.push_str(op.text(f.name_span));
+                            push_min(&mut head, op.text(f.args));
+                            if !s.ctx_args.is_empty() && ty != NONE {
+                                ctx_args(p, self.sg, ty, f.name, &mut head);
+                            }
+                            if f.dirs.0 != f.dirs.1 {
+                                head.push(' ');
+                                push_min(&mut head, op.text(f.dirs));
+                            }
+                            f.name
+                        }
+                        PKind::Added(nm) => {
+                            head.push_str(s.names.name(nm));
+                            nm
+                        }
+                        PKind::Req(i) => {
+                            let (nm, args) = &p.reqf[i as usize];
+                            let name = s.names.name(*nm);
+                            head.push_str(&crate::plan::req_alias(name, args));
+                            head.push(':');
+                            head.push_str(name);
+                            push_min(&mut head, args);
+                            *nm
+                        }
+                        _ => unreachable!(),
+                    };
+                    if p.nodes[c as usize].first == NONE {
+                        // same leaf twice in one selection: once is enough
+                        if seen.insert(head.clone(), ()).is_none() {
+                            self.sep(first);
+                            self.out.push_str(&head);
+                        }
+                        continue;
+                    }
+                    self.sep(first);
+                    self.out.push_str(&head);
+                    let child = if ty == NONE {
+                        NONE
+                    } else {
+                        s.field(ty, name).map_or(NONE, |f| s.fields[f as usize].ret)
+                    };
+                    self.set(c, child);
+                }
+                PKind::Inline(iid) => {
+                    let inl = &op.inlines[iid as usize];
+                    let cty = inl
+                        .cond
+                        .and_then(|cs| s.type_by_name(op.text(cs)))
+                        .unwrap_or(ty);
+                    if inl.dirs.0 == inl.dirs.1 && cty == ty {
+                        self.items(c, ty, seen, first);
+                        continue;
+                    }
+                    self.sep(first);
+                    self.out.push_str("...");
+                    if let Some(cs) = inl.cond {
+                        self.out.push_str("on ");
+                        self.out.push_str(op.text(cs));
+                    }
+                    self.dirs(inl.dirs);
+                    self.set(c, cty);
+                }
+                PKind::On(t) => {
+                    if t == ty {
+                        self.items(c, ty, seen, first);
+                        continue;
+                    }
+                    self.sep(first);
+                    self.out.push_str("...on ");
+                    self.out.push_str(s.type_name(t));
+                    self.set(c, t);
+                }
+                PKind::Cond(span) => {
+                    self.sep(first);
+                    self.out.push_str("...");
+                    self.dirs(span);
+                    self.set(c, ty);
+                }
+                PKind::Not(span) => {
+                    self.sep(first);
+                    let t = self.p.op.text(span);
+                    let (to, rest) = match t.strip_prefix("@include") {
+                        Some(r) => (" @skip", r),
+                        None => (" @include", &t["@skip".len()..]),
+                    };
+                    self.out.push_str("...");
+                    self.out.push_str(to);
+                    push_min(&mut self.out, rest);
+                    self.set(c, ty);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn dirs(&mut self, d: (u32, u32)) {
+        if d.0 == d.1 {
+            return;
+        }
+        let text = self.p.op.text(d);
+        if text.contains("@defer") {
+            return self.out.push_str(&no_defer(text));
+        }
+        self.out.push(' ');
+        push_min(&mut self.out, text);
+    }
+}
+
+/// Counts selected field names in operation text (aliases, args, fragment
+/// names and type conditions don't count). Fragment bodies are counted once.
+pub fn count_fields(text: &str) -> usize {
+    let mut lx = Lex::new(text);
+    let (mut paren, mut brace, mut count) = (0i32, 0i32, 0usize);
+    let mut prev = Tk::Eof;
+    let mut prev_text = "";
+    while lx.tk != Tk::Eof {
+        let (tk, t) = (lx.tk, lx.text());
+        lx.bump();
+        match tk {
+            Tk::P(b'(') => paren += 1,
+            Tk::P(b')') => paren -= 1,
+            Tk::P(b'{') if paren == 0 => brace += 1,
+            Tk::P(b'}') if paren == 0 => brace -= 1,
+            Tk::Name if paren == 0 && brace > 0 => {
+                let after_spread = prev == Tk::Spread || (prev == Tk::Name && prev_text == "on");
+                let directive = prev == Tk::P(b'@');
+                if !after_spread && !directive && lx.tk != Tk::P(b':') {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+        prev = tk;
+        prev_text = t;
+    }
+    count
+}
+
+pub fn path_string(p: &Plan, path: u32) -> String {
+    let mut s = String::new();
+    for (k, list, on) in p.paths.segments(path) {
+        if !s.is_empty() {
+            s.push('.');
+        }
+        // `|T.` keeps only objects of type T before going into the field
+        if on != NONE {
+            s.push('|');
+            s.push_str(p.s.type_name(on));
+            s.push('.');
+        }
+        s.push_str(p.key_name(k));
+        if list {
+            s.push_str(".@");
+        }
+    }
+    s
+}
+
+/// A field set as the representation is built from it: fields with
+/// arguments under the alias the planner selected them with.
+pub fn key_string(p: &Plan, sel: &KeySel) -> String {
+    let mut out = String::new();
+    push_key(&mut out, p, sel);
+    out
+}
+
+/// `key_string` into `out`.
+pub fn push_key(out: &mut String, p: &Plan, sel: &KeySel) {
+    let at = out.len();
+    for (i, (n, sub)) in sel.fields.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let name = p.s.names.name(*n);
+        let args = sel.fargs.get(i).map_or("", |a| a.as_str());
+        if !args.is_empty() || p.is_alias(*n) {
+            out.push_str(&p.added_key(*n, args));
+            out.push(':');
+        }
+        out.push_str(name);
+        push_min(out, args);
+        if !sub.fields.is_empty() || !sub.on.is_empty() {
+            out.push('{');
+            push_key(out, p, sub);
+            out.push('}');
+        }
+    }
+    if !sel.on.is_empty() {
+        out.push_str(if out.len() == at {
+            "__typename"
+        } else {
+            " __typename"
+        });
+    }
+    for (t, sub) in &sel.on {
+        out.push_str(" ...on ");
+        out.push_str(p.s.names.name(*t));
+        out.push('{');
+        push_key(out, p, sub);
+        out.push('}');
+    }
+}
+
+/// `,"context":[{variable, path, selection}]`: the value of each variable is
+/// read at the ancestor at `path`, above each representation.
+fn ctx_json(p: &Plan, x: &crate::plan::Fetch) -> String {
+    if x.ctx.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = x
+        .ctx
+        .iter()
+        .map(|&(fd, j, anc)| {
+            let a = &p.s.ctx_args[&(fd, x.sg)][j as usize];
+            format!(
+                "{{\"variable\":{},\"path\":{},\"selection\":{}}}",
+                json_str(&ctx_var(fd, j as usize)),
+                json_str(&path_string(p, anc)),
+                json_str(&key_string(p, &a.sel))
+            )
+        })
+        .collect();
+    format!(",\"context\":[{}]", items.join(","))
+}
+
+/// `label:` of a `... @defer` fragment, as JSON (null if none).
+fn defer_label(p: &Plan, id: u32) -> String {
+    // an inline fragment, or a spread (tagged)
+    const SPR: u32 = 1 << 29;
+    let dirs = if id & SPR != 0 {
+        p.op.spreads[(id & !SPR) as usize].dirs
+    } else {
+        p.op.inlines[id as usize].dirs
+    };
+    let text = p.op.text(dirs);
+    let mut lx = Lex::new(text);
+    while lx.tk != Tk::Eof {
+        if lx.is("label") {
+            lx.bump();
+            lx.bump();
+            return json_str(lx.text());
+        }
+        lx.bump();
+    }
+    "null".into()
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+pub fn summary(p: &Plan) -> String {
+    if p.spots.is_empty() {
+        return "planned fully".into();
+    }
+    let mut kinds: Vec<(&str, String)> = p
+        .spots
+        .iter()
+        .map(|s| {
+            let f = if s.field == NONE {
+                ""
+            } else {
+                p.s.names.name(s.field)
+            };
+            let t = if s.ty == NONE {
+                "?"
+            } else {
+                p.s.type_name(s.ty)
+            };
+            (s.kind, format!("{t}.{f}"))
+        })
+        .collect();
+    kinds.sort();
+    let total = kinds.len();
+    kinds.dedup();
+    let mut out = format!(
+        "needs the full planner: {total} spots ({} distinct)",
+        kinds.len()
+    );
+    for (k, at) in kinds.iter().take(20) {
+        out.push_str(&format!("\n  {k} at {at}"));
+    }
+    out
+}
+
+pub fn render(p: &Plan, reqs: &[Request], json: bool) -> String {
+    let mut out = String::new();
+    if !json {
+        return crate::display::render(p, reqs);
+    }
+    out.push_str(&format!(
+        "{{\"status\":{},\"fetches\":[",
+        json_str(&summary(p))
+    ));
+    for (i, x) in p.fetches.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let reps: Vec<String> = x
+            .reps
+            .iter()
+            .flat_map(|r| {
+                let mut f = key_string(p, &p.s.ty(r.ty).keys[r.key as usize].sel);
+                for q in &r.reqs {
+                    f.push(' ');
+                    f.push_str(&key_string(p, &p.s.requires[&(*q, x.sg)]));
+                }
+                r.types()
+                    .iter()
+                    .map(move |&t| format!("...on {}{{__typename {f}}}", p.s.type_name(t)))
+            })
+            .collect();
+        let keys: Vec<String> = x
+            .reps
+            .iter()
+            .flat_map(|r| {
+                r.types().iter().map(move |&t| {
+                    format!(
+                        "...on {}{{{}}}",
+                        p.s.type_name(t),
+                        key_string(p, &p.s.ty(r.ty).keys[r.key as usize].sel)
+                    )
+                })
+            })
+            .collect();
+        out.push_str(&format!(
+            "{{\"id\":{i},\"subgraph\":{},\"wave\":{},\"dependsOn\":[{}],\"kind\":\"{}\",\"path\":{},\"requires\":{},\"keys\":{}{}{}}}",
+            json_str(p.s.sg_names[x.sg as usize]),
+            x.wave,
+            std::iter::once(x.parent).chain(x.deps.iter().copied()).filter(|&d| d != NONE).map(|d| d.to_string()).collect::<Vec<_>>().join(","),
+            if x.is_entity() { "entity" } else { "root" },
+            json_str(&path_string(p, x.path)),
+            json_str(&reps.join(" ")),
+            json_str(&keys.join(" ")),
+            ctx_json(p, x),
+            if x.defer == NONE { String::new() } else { format!(",\"defer\":{}", x.defer) }
+        ));
+    }
+    out.push_str("],\"defers\":[");
+    out.push_str(
+        &p.defers
+            .iter()
+            .map(|d| {
+                format!(
+                    "{{\"path\":{},\"parent\":{},\"label\":{}}}",
+                    json_str(&path_string(p, d.path)),
+                    if d.parent == NONE {
+                        "null".to_string()
+                    } else {
+                        d.parent.to_string()
+                    },
+                    defer_label(p, d.inline)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    out.push_str("],\"renames\":[");
+    out.push_str(
+        &p.renames
+            .iter()
+            .map(|(a, k)| format!("[{},{}]", json_str(a), json_str(k)))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    out.push_str("],\"requests\":[");
+    for (i, r) in reqs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let aliases: Vec<String> = r
+            .aliases
+            .iter()
+            .map(|a| {
+                format!(
+                    "[{}]",
+                    a.fetches
+                        .iter()
+                        .map(|f| f.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "{{\"subgraph\":{},\"wave\":{},{}\"aliases\":[{}],\"operation\":{}}}",
+            json_str(p.s.sg_names[r.sg as usize]),
+            r.wave,
+            if r.defer == NONE {
+                String::new()
+            } else {
+                format!("\"defer\":{},", r.defer)
+            },
+            aliases.join(","),
+            json_str(&r.text)
+        ));
+    }
+    out.push_str("]}\n");
+    out
+}

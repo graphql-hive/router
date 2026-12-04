@@ -1,0 +1,724 @@
+// Supergraph loader: reads only the join__ bits we need into flat tables.
+
+use crate::lex::{FxMap, Interner, Lex, Tk};
+
+pub type Sg = u16;
+pub type TypeId = u32;
+pub const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Object,
+    Interface,
+    Union,
+    Other,
+}
+
+/// Parsed key field set, e.g. `id org { id }`.
+#[derive(Clone, Debug, Default)]
+pub struct KeySel {
+    pub fields: Vec<(u32, KeySel)>,
+    /// arguments of each field, as written with the parentheses ("" for none)
+    pub fargs: Vec<String>,
+    /// `... on T { }` parts, by type name id
+    pub on: Vec<(u32, KeySel)>,
+    /// some field in here (at any depth) has arguments
+    pub args: bool,
+}
+
+impl KeySel {
+    /// Has type conditions or arguments (at any depth): the planner only
+    /// knows how to fetch plain field sets
+    pub fn plain(&self) -> bool {
+        !self.args && self.on.is_empty() && self.fields.iter().all(|(_, s)| s.plain())
+    }
+}
+
+pub struct Key {
+    pub sg: Sg,
+    pub resolvable: bool,
+    pub sel: KeySel,
+}
+
+pub struct TypeDef {
+    pub name: u32,
+    pub kind: Kind,
+    pub sgs: Vec<Sg>,
+    pub keys: Vec<Key>,
+    /// (object type, subgraph) pairs, sorted. Only for interfaces/unions.
+    pub possible: Vec<(TypeId, Sg)>,
+    /// subgraphs that see this interface as an object type (@interfaceObject)
+    pub iobj: Vec<Sg>,
+}
+
+pub const F_LIST: u8 = 1;
+pub const F_REQUIRES: u8 = 2;
+pub const F_PROVIDES: u8 = 4;
+
+/// An argument whose value comes from the nearest ancestor that sets `ctx`.
+pub struct CtxArg<'a> {
+    pub ctx: u32,
+    pub name: &'a str,
+    pub ty: &'a str,
+    pub sel: KeySel,
+}
+
+pub struct FieldDef {
+    pub name: u32,
+    pub ret: TypeId,
+    pub own_start: u32,
+    pub own_len: u32,
+    pub flags: u8,
+}
+
+pub struct Schema<'a> {
+    pub names: Interner<'a>,
+    pub types: Vec<TypeDef>,
+    pub type_of_name: FxMap<u32, TypeId>,
+    pub fields: Vec<FieldDef>,
+    pub field_map: FxMap<(TypeId, u32), u32>,
+    pub owners: Vec<Sg>,
+    /// (field, subgraph) -> parsed @requires field set
+    pub requires: FxMap<(u32, Sg), KeySel>,
+    /// (field, subgraph) -> parsed @provides field set
+    pub provides: FxMap<(u32, Sg), KeySel>,
+    /// (field, subgraph) where the subgraph's type for the field differs
+    pub sg_typed: FxMap<(u32, Sg), ()>,
+    pub sg_names: Vec<&'a str>,
+    /// interfaces that are an interface object in some subgraph
+    pub iobjs: Vec<TypeId>,
+    pub query: TypeId,
+    pub mutation: TypeId,
+    pub subscription: TypeId,
+    pub typename: u32,
+    /// (field, subgraph) -> its @fromContext arguments
+    pub ctx_args: FxMap<(u32, Sg), Vec<CtxArg<'a>>>,
+    /// type -> names of the contexts it sets (interned)
+    pub ctx_of: FxMap<TypeId, Vec<u32>>,
+}
+
+impl<'a> Schema<'a> {
+    pub fn field(&self, ty: TypeId, name: u32) -> Option<u32> {
+        self.field_map.get(&(ty, name)).copied()
+    }
+    pub fn owners(&self, f: u32) -> &[Sg] {
+        let fd = &self.fields[f as usize];
+        &self.owners[fd.own_start as usize..(fd.own_start + fd.own_len) as usize]
+    }
+    pub fn owns(&self, f: u32, sg: Sg) -> bool {
+        self.owners(f).contains(&sg)
+    }
+    pub fn ty(&self, t: TypeId) -> &TypeDef {
+        &self.types[t as usize]
+    }
+    pub fn is_object(&self, t: TypeId) -> bool {
+        self.types[t as usize].kind == Kind::Object
+    }
+    pub fn is_abstract(&self, t: TypeId) -> bool {
+        matches!(self.types[t as usize].kind, Kind::Interface | Kind::Union)
+    }
+    /// Is `t` an interface object in `sg` (an object there, an interface elsewhere)?
+    pub fn is_iobj(&self, t: TypeId, sg: Sg) -> bool {
+        self.types[t as usize].iobj.contains(&sg)
+    }
+    pub fn in_sg(&self, t: TypeId, sg: Sg) -> bool {
+        self.types[t as usize].sgs.contains(&sg)
+    }
+    pub fn type_name(&self, t: TypeId) -> &'a str {
+        self.names.name(self.types[t as usize].name)
+    }
+    pub fn type_by_name(&self, name: &str) -> Option<TypeId> {
+        self.type_of_name.get(&self.names.get(name)?).copied()
+    }
+    /// Object types of an abstract type that subgraph `sg` can return.
+    pub fn possible_in(&self, t: TypeId, sg: Sg, out: &mut Vec<TypeId>) {
+        out.clear();
+        for &(o, s) in &self.types[t as usize].possible {
+            if s == sg && self.is_object(o) {
+                out.push(o);
+            }
+        }
+    }
+    /// All object types of an abstract type, any subgraph.
+    pub fn possible_all(&self, t: TypeId) -> Vec<TypeId> {
+        if self.is_object(t) {
+            return vec![t];
+        }
+        let mut v: Vec<TypeId> = self.types[t as usize]
+            .possible
+            .iter()
+            .map(|p| p.0)
+            .filter(|&o| self.is_object(o))
+            .collect();
+        v.dedup();
+        v
+    }
+}
+
+#[derive(Default)]
+struct DirArgs<'a> {
+    graph: Option<&'a str>,
+    key: Option<&'a str>,
+    requires: Option<&'a str>,
+    provides: Option<&'a str>,
+    interface: Option<&'a str>,
+    member: Option<&'a str>,
+    name: Option<&'a str>,
+    external: bool,
+    used_overridden: bool,
+    label: Option<&'a str>,
+    ty: Option<&'a str>,
+    overrides: bool,
+    unresolvable: bool,
+    iface_object: bool,
+    ctx_args: Option<&'a str>,
+}
+
+struct Dir<'a> {
+    name: &'a str,
+    args: DirArgs<'a>,
+}
+
+fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) {
+    out.clear();
+    while lx.tk == Tk::P(b'@') {
+        lx.bump();
+        let name = lx.text();
+        lx.bump();
+        let mut args = DirArgs::default();
+        if lx.tk == Tk::P(b'(') {
+            lx.bump();
+            while lx.tk == Tk::Name {
+                let an = lx.text();
+                lx.bump();
+                lx.bump(); // ':'
+                let (vt, v) = (lx.tk, lx.text());
+                if an == "contextArguments" && lx.tk == Tk::P(b'[') {
+                    let (a, b) = lx.group_span();
+                    args.ctx_args = Some(&lx.src[a as usize..b as usize]);
+                } else if matches!(lx.tk, Tk::P(b'[') | Tk::P(b'{')) {
+                    lx.skip_group();
+                } else {
+                    lx.bump();
+                }
+                let s = matches!(vt, Tk::Str | Tk::Name).then_some(v);
+                match an {
+                    "graph" => args.graph = s,
+                    "key" => args.key = s,
+                    "requires" => args.requires = s,
+                    "provides" => args.provides = s,
+                    "interface" => args.interface = s,
+                    "member" => args.member = s,
+                    "name" => args.name = s,
+                    "external" => args.external = v == "true",
+                    "usedOverridden" => args.used_overridden = v == "true",
+                    "overrideLabel" => args.label = s,
+                    "type" => args.ty = s,
+                    "override" => args.overrides = true,
+                    "resolvable" => args.unresolvable = v == "false",
+                    "isInterfaceObject" => args.iface_object = v == "true",
+                    _ => {}
+                }
+            }
+            lx.bump(); // ')'
+        }
+        out.push(Dir { name, args });
+    }
+}
+
+struct Pending<'a> {
+    keys: Vec<(TypeId, Sg, &'a str, bool)>,
+    // (abstract type name, object type, sg) and (member name, union, sg)
+    impls: Vec<(&'a str, TypeId, Sg)>,
+    members: Vec<(&'a str, TypeId, Sg)>,
+    rets: Vec<(u32, &'a str)>,
+    requires: Vec<(u32, Sg, &'a str)>,
+    provides: Vec<(u32, Sg, &'a str)>,
+    ctx_args: Vec<(u32, Sg, &'a str)>,
+    /// progressive override labels that are on; all others are off
+    labels: Vec<&'a str>,
+}
+
+pub fn load(src: &'static str) -> Result<Schema<'static>, String> {
+    load_with(src, Vec::new())
+}
+
+/// Ownership of fields with an override label depends on which labels are on,
+/// so a schema is loaded for one set of labels (a plan is per label set anyway).
+pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<'static>, String> {
+    let mut s = Schema {
+        names: Interner::default(),
+        types: Vec::new(),
+        type_of_name: FxMap::default(),
+        fields: Vec::new(),
+        field_map: FxMap::default(),
+        owners: Vec::new(),
+        requires: FxMap::default(),
+        provides: FxMap::default(),
+        sg_typed: FxMap::default(),
+        sg_names: Vec::new(),
+        iobjs: Vec::new(),
+        query: NONE,
+        mutation: NONE,
+        subscription: NONE,
+        typename: 0,
+        ctx_args: FxMap::default(),
+        ctx_of: FxMap::default(),
+    };
+    s.typename = s.names.intern("__typename");
+    for b in ["ID", "String", "Int", "Float", "Boolean"] {
+        add_type(&mut s, b, Kind::Other);
+    }
+    let mut graph_ids: FxMap<&str, Sg> = FxMap::default();
+    // the graph enum first: types printed before it already name graphs
+    let mut dirs = Vec::new();
+    if let Some(at) = src.find("enum join__Graph") {
+        let mut lx = Lex::new(&src[at + "enum join__Graph".len()..]);
+        parse_dirs(&mut lx, &mut dirs);
+        lx.expect(b'{')?;
+        while lx.tk == Tk::Name {
+            let v = lx.name()?;
+            parse_dirs(&mut lx, &mut dirs);
+            let gname = dirs.iter().find_map(|d| d.args.name).unwrap_or(v);
+            graph_ids.insert(v, s.sg_names.len() as Sg);
+            s.sg_names.push(gname);
+        }
+    }
+    let mut p = Pending {
+        keys: Vec::new(),
+        impls: Vec::new(),
+        members: Vec::new(),
+        rets: Vec::new(),
+        requires: Vec::new(),
+        provides: Vec::new(),
+        ctx_args: Vec::new(),
+        labels,
+    };
+    let (mut qname, mut mname, mut sname) = ("Query", "Mutation", "Subscription");
+    let mut lx = Lex::new(src);
+    loop {
+        match lx.tk {
+            Tk::Eof => break,
+            Tk::Str => lx.bump(),
+            Tk::Name => {
+                let kw = lx.text();
+                lx.bump();
+                match kw {
+                    "schema" => {
+                        parse_dirs(&mut lx, &mut dirs);
+                        lx.expect(b'{')?;
+                        while lx.tk == Tk::Name {
+                            let op = lx.name()?;
+                            lx.expect(b':')?;
+                            let t = lx.name()?;
+                            match op {
+                                "query" => qname = t,
+                                "mutation" => mname = t,
+                                "subscription" => sname = t,
+                                _ => {}
+                            }
+                        }
+                        lx.expect(b'}')?;
+                    }
+                    "directive" => {
+                        lx.expect(b'@')?;
+                        lx.name()?;
+                        if lx.tk == Tk::P(b'(') {
+                            lx.skip_group();
+                        }
+                        if lx.is("repeatable") {
+                            lx.bump();
+                        }
+                        lx.name()?; // on
+                        if lx.tk == Tk::P(b'|') {
+                            lx.bump();
+                        }
+                        lx.name()?;
+                        while lx.tk == Tk::P(b'|') {
+                            lx.bump();
+                            lx.name()?;
+                        }
+                    }
+                    "extend" => return Err("extend is not supported".into()),
+                    "scalar" | "enum" | "input" | "union" | "type" | "interface" => {
+                        let name = lx.name()?;
+                        let kind = match kw {
+                            "type" => Kind::Object,
+                            "interface" => Kind::Interface,
+                            "union" => Kind::Union,
+                            _ => Kind::Other,
+                        };
+                        if (kw == "type" || kw == "interface") && lx.is("implements") {
+                            lx.bump();
+                            if lx.tk == Tk::P(b'&') {
+                                lx.bump();
+                            }
+                            lx.name()?;
+                            while lx.tk == Tk::P(b'&') {
+                                lx.bump();
+                                lx.name()?;
+                            }
+                        }
+                        parse_dirs(&mut lx, &mut dirs);
+                        let tid = add_type(&mut s, name, kind);
+                        type_dirs(&mut s, &mut p, &graph_ids, tid, &dirs);
+                        match kw {
+                            "type" | "interface" => {
+                                if lx.tk == Tk::P(b'{') {
+                                    parse_fields(
+                                        &mut lx, &mut s, &mut p, &graph_ids, tid, &mut dirs,
+                                    )?;
+                                }
+                            }
+                            "union" => {
+                                for d in &dirs {
+                                    if d.name == "join__unionMember" {
+                                        let g = graph_ids[d.args.graph.unwrap_or("")];
+                                        p.members.push((d.args.member.unwrap_or(""), tid, g));
+                                    }
+                                }
+                                if lx.tk == Tk::P(b'=') {
+                                    lx.bump();
+                                    if lx.tk == Tk::P(b'|') {
+                                        lx.bump();
+                                    }
+                                    lx.name()?;
+                                    while lx.tk == Tk::P(b'|') {
+                                        lx.bump();
+                                        lx.name()?;
+                                    }
+                                }
+                            }
+                            _ => {
+                                if lx.tk == Tk::P(b'{') {
+                                    lx.skip_group();
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err(lx.err(&format!("unexpected keyword {kw}"))),
+                }
+            }
+            _ => return Err(lx.err("unexpected token")),
+        }
+    }
+    finish(&mut s, p, qname, mname, sname)?;
+    Ok(s)
+}
+
+fn add_type<'a>(s: &mut Schema<'a>, name: &'a str, kind: Kind) -> TypeId {
+    let n = s.names.intern(name);
+    let id = s.types.len() as TypeId;
+    s.types.push(TypeDef {
+        name: n,
+        kind,
+        sgs: Vec::new(),
+        keys: Vec::new(),
+        possible: Vec::new(),
+        iobj: Vec::new(),
+    });
+    s.type_of_name.insert(n, id);
+    id
+}
+
+fn type_dirs<'a>(
+    s: &mut Schema<'a>,
+    p: &mut Pending<'a>,
+    graphs: &FxMap<&'a str, Sg>,
+    tid: TypeId,
+    dirs: &[Dir<'a>],
+) {
+    for d in dirs {
+        if d.name == "context" {
+            if let Some(n) = d.args.name {
+                let n = s.names.intern(n);
+                s.ctx_of.entry(tid).or_default().push(n);
+            }
+            continue;
+        }
+        let Some(&g) = d.args.graph.and_then(|g| graphs.get(g)) else {
+            continue;
+        };
+        match d.name {
+            "join__type" => {
+                let t = &mut s.types[tid as usize];
+                if !t.sgs.contains(&g) {
+                    t.sgs.push(g);
+                }
+                if d.args.iface_object && !t.iobj.contains(&g) {
+                    t.iobj.push(g);
+                }
+                if let Some(k) = d.args.key {
+                    p.keys.push((tid, g, k, !d.args.unresolvable));
+                }
+            }
+            "join__implements" => p.impls.push((d.args.interface.unwrap_or(""), tid, g)),
+            _ => {}
+        }
+    }
+}
+
+fn parse_fields<'a>(
+    lx: &mut Lex<'a>,
+    s: &mut Schema<'a>,
+    p: &mut Pending<'a>,
+    graphs: &FxMap<&'a str, Sg>,
+    tid: TypeId,
+    dirs: &mut Vec<Dir<'a>>,
+) -> Result<(), String> {
+    lx.expect(b'{')?;
+    loop {
+        if lx.tk == Tk::Str {
+            lx.bump();
+        }
+        if lx.tk != Tk::Name {
+            break;
+        }
+        let fname = lx.name()?;
+        if lx.tk == Tk::P(b'(') {
+            lx.skip_group();
+        }
+        lx.expect(b':')?;
+        let mut written = String::new();
+        let mut list = false;
+        while lx.tk == Tk::P(b'[') {
+            written.push('[');
+            list = true;
+            lx.bump();
+        }
+        let ret = lx.name()?;
+        written.push_str(ret);
+        while matches!(lx.tk, Tk::P(b'!') | Tk::P(b']')) {
+            written.push(if lx.tk == Tk::P(b'!') { '!' } else { ']' });
+            lx.bump();
+        }
+        parse_dirs(lx, dirs);
+        let fid = s.fields.len() as u32;
+        let name = s.names.intern(fname);
+        let own_start = s.owners.len() as u32;
+        let mut flags = if list { F_LIST } else { 0 };
+        let mut any_join = false;
+        for d in dirs.iter().filter(|d| d.name == "join__field") {
+            // a bare `@join__field`: no subgraph that has the type resolves
+            // it, it comes from an interface object
+            any_join = true;
+            let Some(&g) = d.args.graph.and_then(|g| graphs.get(g)) else {
+                continue;
+            };
+            if let Some(pr) = d.args.provides {
+                flags |= F_PROVIDES;
+                p.provides.push((fid, g, pr));
+            }
+            // with a label: the overriding subgraph (the one with `override:`)
+            // owns it when the label is on, the overridden one when it's off
+            let owns = match d.args.label {
+                Some(l) => p.labels.contains(&l) == d.args.overrides,
+                None => !d.args.used_overridden,
+            };
+            if d.args.external || !owns {
+                continue;
+            }
+            // this subgraph declares another type (e.g. nullable where the supergraph isn't)
+            if d.args
+                .ty
+                .is_some_and(|t| t.split_whitespace().collect::<String>() != written)
+            {
+                s.sg_typed.insert((fid, g), ());
+            }
+            if let Some(r) = d.args.requires {
+                flags |= F_REQUIRES;
+                p.requires.push((fid, g, r));
+            }
+            // fetched like a field with @requires (an entity fetch of its own)
+            if let Some(c) = d.args.ctx_args {
+                flags |= F_REQUIRES;
+                p.ctx_args.push((fid, g, c));
+            }
+            s.owners.push(g);
+        }
+        if !any_join {
+            let sgs = s.types[tid as usize].sgs.clone();
+            s.owners.extend(sgs);
+        }
+        let own_len = s.owners.len() as u32 - own_start;
+        s.fields.push(FieldDef {
+            name,
+            ret: NONE,
+            own_start,
+            own_len,
+            flags,
+        });
+        p.rets.push((fid, ret));
+        s.field_map.insert((tid, name), fid);
+    }
+    lx.expect(b'}')
+}
+
+fn finish<'a>(
+    s: &mut Schema<'a>,
+    p: Pending<'a>,
+    q: &str,
+    m: &str,
+    sub: &str,
+) -> Result<(), String> {
+    for (fid, ret) in p.rets {
+        s.fields[fid as usize].ret = s
+            .type_by_name(ret)
+            .ok_or_else(|| format!("unknown type {ret}"))?;
+    }
+    for (iface, obj, g) in p.impls {
+        let Some(a) = s.type_by_name(iface) else {
+            continue;
+        };
+        s.types[a as usize].possible.push((obj, g));
+    }
+    for (member, u, g) in p.members {
+        let Some(o) = s.type_by_name(member) else {
+            continue;
+        };
+        s.types[u as usize].possible.push((o, g));
+    }
+    for t in s.types.iter_mut() {
+        t.possible.sort_unstable();
+        t.possible.dedup();
+    }
+    for (tid, g, k, resolvable) in p.keys {
+        let sel = parse_key(s, k)?;
+        s.types[tid as usize].keys.push(Key {
+            sg: g,
+            resolvable,
+            sel,
+        });
+    }
+    for (fid, g, r) in p.requires {
+        let sel = parse_key(s, r)?;
+        s.requires.insert((fid, g), sel);
+    }
+    for (fid, g, text) in p.ctx_args {
+        let args = parse_ctx_args(s, text)?;
+        s.requires.entry((fid, g)).or_default();
+        s.ctx_args.insert((fid, g), args);
+    }
+    for (fid, g, r) in p.provides {
+        let sel = parse_key(s, r)?;
+        s.provides.insert((fid, g), sel);
+    }
+    s.iobjs = (0..s.types.len() as TypeId)
+        .filter(|&t| !s.types[t as usize].iobj.is_empty())
+        .collect();
+    s.query = s.type_by_name(q).unwrap_or(NONE);
+    s.mutation = s.type_by_name(m).unwrap_or(NONE);
+    s.subscription = s.type_by_name(sub).unwrap_or(NONE);
+    Ok(())
+}
+
+/// `[{context: "c", name: "a", type: "T", selection: "{ f }"}, ...]`
+#[cold]
+fn parse_ctx_args<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<Vec<CtxArg<'a>>, String> {
+    let mut out = Vec::new();
+    let mut lx = Lex::new(text);
+    let (mut ctx, mut name, mut ty, mut sel) = ("", "", "", "");
+    while lx.tk != Tk::Eof {
+        if lx.tk == Tk::P(b'}') {
+            let t = sel.trim();
+            let t = t
+                .strip_prefix('{')
+                .and_then(|t| t.strip_suffix('}'))
+                .unwrap_or(t);
+            out.push(CtxArg {
+                ctx: s.names.intern(ctx),
+                name,
+                ty,
+                sel: parse_key(s, t)?,
+            });
+        }
+        if lx.tk != Tk::Name {
+            lx.bump();
+            continue;
+        }
+        let an = lx.text();
+        lx.bump();
+        lx.bump(); // ':'
+        let v = lx.text();
+        match an {
+            "context" => ctx = v,
+            "name" => name = v,
+            "type" => ty = v,
+            "selection" => sel = v,
+            _ => {}
+        }
+        lx.bump();
+    }
+    Ok(out)
+}
+
+fn parse_key<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, String> {
+    // field sets are strings: undo `\n` and `\"` before reading them
+    let text: &'a str = if text.contains('\\') {
+        let t = text
+            .replace("\\n", "\n")
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\");
+        Box::leak(t.into_boxed_str())
+    } else {
+        text
+    };
+    let mut lx = Lex::new(text);
+    let mut sel = parse_key_sel(s, &mut lx)?;
+    // representations always carry __typename: `key: "__typename"` is an empty key
+    let tn = s.names.intern("__typename");
+    if let Some(i) = sel.fields.iter().position(|(n, _)| *n == tn) {
+        sel.fields.remove(i);
+        sel.fargs.remove(i);
+    }
+    Ok(sel)
+}
+
+fn parse_key_sel<'a>(s: &mut Schema<'a>, lx: &mut Lex<'a>) -> Result<KeySel, String> {
+    let mut out = KeySel::default();
+    loop {
+        if lx.tk == Tk::Spread {
+            lx.bump();
+            // `... { }` with no type condition: its fields are right here
+            if lx.tk == Tk::P(b'{') {
+                lx.bump();
+                let sub = parse_key_sel(s, lx)?;
+                lx.expect(b'}')?;
+                out.fields.extend(sub.fields);
+                out.fargs.extend(sub.fargs);
+                out.on.extend(sub.on);
+                out.args |= sub.args;
+                continue;
+            }
+            if !lx.is("on") {
+                return Err("fragment spread in a field set".into());
+            }
+            lx.bump();
+            let t = s.names.intern(lx.name()?);
+            lx.expect(b'{')?;
+            let sub = parse_key_sel(s, lx)?;
+            lx.expect(b'}')?;
+            out.on.push((t, sub));
+            continue;
+        }
+        if lx.tk != Tk::Name {
+            break;
+        }
+        let n = s.names.intern(lx.name()?);
+        let mut args = String::new();
+        if lx.tk == Tk::P(b'(') {
+            let (a, b) = lx.group_span();
+            args = lx.src[a as usize..b as usize].to_string();
+            out.args = true;
+        }
+        out.fargs.push(args);
+        let mut sub = KeySel::default();
+        if lx.tk == Tk::P(b'{') {
+            lx.bump();
+            sub = parse_key_sel(s, lx)?;
+            lx.expect(b'}')?;
+        }
+        out.fields.push((n, sub));
+    }
+    Ok(out)
+}
