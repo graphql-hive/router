@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use fast_exec::Completion;
 use futures::stream::{FuturesUnordered, StreamExt};
 use http::{HeaderMap, StatusCode};
@@ -13,12 +14,20 @@ use http::{HeaderMap, StatusCode};
 use crate::config::query_planner::FastPipelineMode;
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::error::{IntoPlanExecutionError, LazyPlanContext};
+use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::PlanExecutionOutput;
 use crate::executor::executors::common::{ConnectionFingerprint, SubgraphExecutionRequest};
 use crate::executor::executors::error::SubgraphExecutorError;
+use crate::executor::extensions::aggregator::{apply_subgraph_extensions, ExtensionsAggregator};
+use crate::executor::extensions::plan::ExtensionsPlan;
+use crate::executor::headers::cache_control;
 use crate::executor::headers::request::modify_subgraph_request_headers;
+use crate::executor::headers::response::{
+    apply_subgraph_response_headers, ResponseHeaderAggregator, ResponseHeaderSink,
+};
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::subgraph_response::SubgraphResponse;
+use crate::executor::response::value::Value;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::query_planner::fast::FastSchema;
@@ -131,15 +140,23 @@ pub async fn execute(
     ready: Ready<'_>,
     variables: &[u8],
     supergraph: &SelectedSupergraph,
+    shared_state: &RouterSharedState,
     client_request: &ClientRequestDetails<'_>,
     connection_fingerprint: Option<ConnectionFingerprint>,
+    response_header_sink: &ResponseHeaderSink,
 ) -> Result<PlanExecutionOutput, PipelineError> {
     let program = &*ready.program;
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
+    let masking = supergraph.runtime.error_masking.as_ref().as_ref();
     let mut run = fast_exec::Run::new(program, ready.fast.schema(), variables);
     let mut outgoing = Vec::new();
     let mut inflight = FuturesUnordered::new();
+    let mut response_headers = ResponseHeaderAggregator::default();
+    let extensions_plan = &*shared_state.extensions_plan;
+    // bodies with `extensions`, read once everything is in
+    let mut extensions: Vec<(Bytes, u32, u32)> = Vec::new();
+    let mut with_bytes = 0usize;
     loop {
         run.ready(&mut outgoing);
         for fast_exec::Outgoing { request, body } in outgoing.drain(..) {
@@ -188,15 +205,53 @@ pub async fn execute(
         let response = match response.with_plan_context(context()) {
             Ok(response) => response,
             Err(err) => {
-                run.fail_with(request, &error_json(&GraphQLError::from(&err)));
+                if let Some(headers) = err.subgraph_response_headers() {
+                    let applied = apply_subgraph_response_headers(
+                        headers_plan,
+                        sg,
+                        headers,
+                        client_request,
+                        &mut response_headers,
+                    )
+                    .with_plan_context(context());
+                    if let Err(err) = applied {
+                        run.error(&error_json(GraphQLError::from(&err), masking));
+                    }
+                }
+                run.fail_with(request, &error_json(GraphQLError::from(&err), masking));
                 continue;
             }
         };
+        if let Some(headers) = &response.headers {
+            let applied = apply_subgraph_response_headers(
+                headers_plan,
+                sg,
+                headers,
+                client_request,
+                &mut response_headers,
+            )
+            .with_plan_context(context());
+            if let Err(err) = applied {
+                run.error(&error_json(GraphQLError::from(&err), masking));
+            }
+        }
         let bytes = response.bytes.unwrap_or_default();
-        match run.complete(request, bytes.clone()) {
-            Completion::Done { errors: None } => {}
+        with_bytes += 1;
+        let completion = run.complete(request, bytes.clone());
+        if let Completion::Done {
+            extensions: Some((a, b)),
+            ..
+        } = completion
+        {
+            if extensions_plan.propagate.is_some() {
+                extensions.push((bytes.clone(), a, b));
+            }
+        }
+        match completion {
+            Completion::Done { errors: None, .. } => {}
             Completion::Done {
                 errors: Some((a, b)),
+                ..
             } => {
                 let entity = program.requests[request as usize].affected_path.is_some()
                     && matches!(
@@ -209,6 +264,7 @@ pub async fn execute(
                     sg,
                     affected,
                     entity,
+                    masking,
                 );
             }
             Completion::Invalid => {
@@ -217,7 +273,7 @@ pub async fn execute(
                     .err()
                     .unwrap_or(SubgraphExecutorError::MalformedResponse(None));
                 let err = Err::<(), _>(err).with_plan_context(context()).unwrap_err();
-                run.error(&error_json(&GraphQLError::from(&err)));
+                run.error(&error_json(GraphQLError::from(&err), masking));
                 // the usual pipeline stops at the body, the status isn't reported too
                 continue;
             }
@@ -227,10 +283,17 @@ pub async fn execute(
             if let Some(path) = affected {
                 error = error.add_affected_path(path);
             }
-            run.error(&error_json(&error));
+            run.error(&error_json(error, masking));
         }
     }
-    let (body, error_count) = run.finish();
+    let extensions = merged_extensions(extensions_plan, &extensions);
+    let (body, error_count) = run.finish_with(&extensions);
+    cache_control::finalize(
+        &mut response_headers,
+        program.mutation || error_count > 0,
+        with_bytes,
+    );
+    response_header_sink.store(response_headers);
     Ok(PlanExecutionOutput {
         body,
         error_count,
@@ -238,8 +301,12 @@ pub async fn execute(
     })
 }
 
-fn error_json(error: &GraphQLError) -> Vec<u8> {
-    sonic_rs::to_vec(error).unwrap_or_default()
+/// The error as the client gets it: masked as configured
+fn error_json(mut error: GraphQLError, masking: Option<&ErrorMaskingRuntime>) -> Vec<u8> {
+    if let Some(masking) = masking {
+        masking.apply(&mut error);
+    }
+    sonic_rs::to_vec(&error).unwrap_or_default()
 }
 
 /// A subgraph's `errors`, as the usual pipeline reports them: its service and the path the
@@ -250,6 +317,7 @@ fn subgraph_errors(
     sg: &str,
     affected: Option<&str>,
     entity: bool,
+    masking: Option<&ErrorMaskingRuntime>,
 ) {
     let Ok(errors) = sonic_rs::from_slice::<Vec<GraphQLError>>(errors) else {
         return;
@@ -263,6 +331,27 @@ fn subgraph_errors(
         if let Some(path) = affected {
             error = error.add_affected_path(path);
         }
-        run.error(&error_json(&error));
+        run.error(&error_json(error, masking));
     }
+}
+
+/// The subgraphs' `extensions`, merged as configured, as a JSON object (empty for none)
+fn merged_extensions(plan: &ExtensionsPlan, bodies: &[(Bytes, u32, u32)]) -> Vec<u8> {
+    if bodies.is_empty() {
+        return Vec::new();
+    }
+    let values: Vec<Value> = bodies
+        .iter()
+        .filter_map(|(body, a, b)| sonic_rs::from_slice(&body[*a as usize..*b as usize]).ok())
+        .collect();
+    let mut aggregator = ExtensionsAggregator::default();
+    for value in &values {
+        apply_subgraph_extensions(plan, value, &mut aggregator);
+    }
+    let mut merged = std::collections::HashMap::new();
+    aggregator.merge_into(&mut merged);
+    if merged.is_empty() {
+        return Vec::new();
+    }
+    sonic_rs::to_vec(&merged).unwrap_or_default()
 }

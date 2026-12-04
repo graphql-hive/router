@@ -459,8 +459,10 @@ pub async fn execute_planned_request<'exec>(
             ready,
             &variables,
             supergraph,
+            shared_state,
             &client_request_details,
             connection_fingerprint,
+            &response_header_sink,
         )
         .await?;
         return Ok(single_response(
