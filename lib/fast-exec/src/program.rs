@@ -197,6 +197,9 @@ pub struct RepField {
     pub on: Box<[OnType]>,
     /// Write `__typename` of the object value first
     pub typename: bool,
+    /// A `@requires` field: sent as `null` when it's missing or null. A key field that is
+    /// leaves the entity out, the subgraph can't find it without.
+    pub nullable: bool,
 }
 
 /// One object of the client response, for one concrete type.
@@ -991,10 +994,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let x = &p.fetches[f as usize];
             for r in &x.reps {
                 let mut fields = Vec::new();
-                self.rep_fields(&s.ty(r.ty).keys[r.key as usize].sel, class, &mut fields);
+                self.rep_fields(
+                    &s.ty(r.ty).keys[r.key as usize].sel,
+                    class,
+                    false,
+                    &mut fields,
+                );
                 for q in &r.reqs {
                     let sel = &s.requires[&(*q, x.sg)];
-                    self.rep_fields(sel, class, &mut fields);
+                    self.rep_fields(sel, class, true, &mut fields);
                 }
                 let mut types: Vec<TypeId> = Vec::new();
                 for &t in r.types() {
@@ -1017,7 +1025,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         out
     }
 
-    fn rep_fields(&mut self, sel: &KeySel, class: u32, out: &mut Vec<RepField>) {
+    fn rep_fields(&mut self, sel: &KeySel, class: u32, nullable: bool, out: &mut Vec<RepField>) {
         let (p, s) = (self.p, self.s);
         let fc = class;
         for (i, (n, sub)) in sel.fields.iter().enumerate() {
@@ -1046,10 +1054,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 self.classes_out[fc as usize].keys[field as usize].child
             };
             if child != NO_CLASS && (!sub.fields.is_empty() || !sub.on.is_empty()) {
-                self.rep_fields(sub, child, &mut fields);
+                self.rep_fields(sub, child, nullable, &mut fields);
                 for (t, osub) in &sub.on {
                     let mut of = Vec::new();
-                    self.rep_fields(osub, child, &mut of);
+                    self.rep_fields(osub, child, nullable, &mut of);
                     let ty = s.type_of_name.get(t).copied().unwrap_or(NONE);
                     let mut types = s.possible_all(ty);
                     types.push(ty);
@@ -1063,6 +1071,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 fields: fields.into(),
                 on: on.into(),
                 typename: !sub.on.is_empty(),
+                nullable,
             });
         }
     }
