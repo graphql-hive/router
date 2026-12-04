@@ -130,7 +130,12 @@ fn decide<'a>(
         return Err("alias limits");
     }
     let query = query.ok_or("no query text")?;
-    let program = fast.program(query, operation_name)?;
+    let forwarded = normalize_payload
+        .operation_identity
+        .name
+        .as_deref()
+        .map(|name| (name, &*supergraph.runtime.operation_name_forward_config));
+    let program = fast.program(query, operation_name, forwarded)?;
     Ok(Ready { fast, program })
 }
 
