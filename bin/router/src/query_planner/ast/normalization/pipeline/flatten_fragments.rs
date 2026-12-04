@@ -123,7 +123,7 @@ fn process_field(
         }
     })?;
 
-    let inner_type_name = field_def.field_type.inner_type();
+    let inner_type_name = field_def.inner_type_in(subgraph_name);
     let inner_type_def = state.definitions.get(inner_type_name).ok_or_else(|| {
         NormalizationError::SchemaTypeNotFound {
             type_name: inner_type_name.to_string(),

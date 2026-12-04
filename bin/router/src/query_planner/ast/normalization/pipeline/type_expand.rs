@@ -153,7 +153,7 @@ fn handle_selection_set(
                 }
 
                 if !field.selection_set.items.is_empty() {
-                    let inner_type_name = field_def.field_type.inner_type();
+                    let inner_type_name = field_def.inner_type_in(subgraph_name);
                     let inner_type_def =
                         state.definitions.get(inner_type_name).ok_or_else(|| {
                             NormalizationError::SchemaTypeNotFound {
@@ -314,7 +314,7 @@ fn expand_to_objects<'a>(
         let directives = new_field.directives.clone();
         if !new_field.selection_set.items.is_empty() {
             if let Some(obj_field) = obj.fields.get(&new_field.name) {
-                let inner_type_name = obj_field.field_type.inner_type();
+                let inner_type_name = obj_field.inner_type_in(subgraph_name);
                 let inner_type_def = state.definitions.get(inner_type_name).ok_or_else(|| {
                     NormalizationError::SchemaTypeNotFound {
                         type_name: inner_type_name.to_string(),
