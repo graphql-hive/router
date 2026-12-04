@@ -71,6 +71,9 @@ pub struct FieldDef {
     pub own_start: u32,
     pub own_len: u32,
     pub flags: u8,
+    /// bit `i` set: level `i` of the type is non-null, 0 the outermost (the field
+    /// itself), the list depth the innermost (the items)
+    pub non_null: u16,
 }
 
 pub struct Schema<'a> {
@@ -97,6 +100,8 @@ pub struct Schema<'a> {
     pub ctx_args: FxMap<(u32, Sg), Vec<CtxArg<'a>>>,
     /// type -> names of the contexts it sets (interned)
     pub ctx_of: FxMap<TypeId, Vec<u32>>,
+    /// enum type -> its values
+    pub enums: FxMap<TypeId, Vec<&'a str>>,
 }
 
 impl<'a> Schema<'a> {
@@ -266,6 +271,7 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         typename: 0,
         ctx_args: FxMap::default(),
         ctx_of: FxMap::default(),
+        enums: FxMap::default(),
     };
     s.typename = s.names.intern("__typename");
     for b in ["ID", "String", "Int", "Float", "Boolean"] {
@@ -391,6 +397,10 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
                                     }
                                 }
                             }
+                            "enum" if lx.tk == Tk::P(b'{') => {
+                                let values = enum_values(&mut lx, &mut dirs)?;
+                                s.enums.insert(tid, values);
+                            }
                             _ => {
                                 if lx.tk == Tk::P(b'{') {
                                     lx.skip_group();
@@ -406,6 +416,38 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
     }
     finish(&mut s, p, qname, mname, sname)?;
     Ok(s)
+}
+
+/// The values of an enum, `{` next.
+fn enum_values<'a>(lx: &mut Lex<'a>, dirs: &mut Vec<Dir<'a>>) -> Result<Vec<&'a str>, String> {
+    lx.expect(b'{')?;
+    let mut values = Vec::new();
+    loop {
+        if lx.tk == Tk::Str {
+            lx.bump();
+        }
+        if lx.tk != Tk::Name {
+            break;
+        }
+        values.push(lx.name()?);
+        parse_dirs(lx, dirs);
+    }
+    lx.expect(b'}')?;
+    Ok(values)
+}
+
+/// `FieldDef::non_null` from a type as written, `[[Int!]]!` say.
+fn non_null_bits(written: &str, depth: u8) -> u16 {
+    let mut bits = 0u16;
+    let mut level = depth as i32;
+    for c in written.bytes().skip(depth as usize) {
+        match c {
+            b'!' if level >= 0 => bits |= 1 << level,
+            b']' => level -= 1,
+            _ => {}
+        }
+    }
+    bits
 }
 
 fn add_type<'a>(s: &mut Schema<'a>, name: &'a str, kind: Kind) -> TypeId {
@@ -496,6 +538,7 @@ fn parse_fields<'a>(
             lx.bump();
         }
         parse_dirs(lx, dirs);
+        let non_null = non_null_bits(&written, depth);
         let fid = s.fields.len() as u32;
         let name = s.names.intern(fname);
         let own_start = s.owners.len() as u32;
@@ -550,6 +593,7 @@ fn parse_fields<'a>(
             own_start,
             own_len,
             flags,
+            non_null,
         });
         p.rets.push((fid, ret));
         s.field_map.insert((tid, name), fid);
