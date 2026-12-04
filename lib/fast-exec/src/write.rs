@@ -72,7 +72,7 @@ impl Writer<'_, '_, '_> {
             }
             if e.kind == EntryKind::Typename {
                 out.push(b'"');
-                out.extend_from_slice(l.type_name.as_bytes());
+                out.extend_from_slice(self.run.schema.type_name(l.ty).as_bytes());
                 out.push(b'"');
                 continue;
             }

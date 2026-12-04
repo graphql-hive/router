@@ -41,10 +41,28 @@ fn trace() {
     let bt = std::backtrace::Backtrace::force_capture().to_string();
     let frame = bt
         .lines()
-        .filter(|l| l.contains("fast_exec::") && !l.contains("pipeline::"))
-        .take(2)
+        .filter(|l| {
+            (l.contains("fast_exec::") || l.contains("fast_qp::"))
+                && !l.contains("alloc::")
+                && !l.contains("core::")
+        })
+        .take(3)
         .collect::<Vec<_>>()
         .join(" <- ");
+    let frame = if frame.is_empty() {
+        bt.lines()
+            .filter(|l| {
+                !l.contains(" at ")
+                    && !l.contains("backtrace")
+                    && !l.contains("pipeline::trace")
+                    && !l.contains("GlobalAlloc")
+            })
+            .take(6)
+            .collect::<Vec<_>>()
+            .join(" <- ")
+    } else {
+        frame
+    };
     TRACES.lock().unwrap().push(frame);
     IN_TRACE.with(|t| t.set(false));
 }
@@ -54,7 +72,7 @@ static GLOBAL: Counting = Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if COUNTING.load(Ordering::Relaxed) && !IN_TRACE.with(|t| t.get()) {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             trace();
             let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
@@ -72,7 +90,7 @@ unsafe impl GlobalAlloc for Counting {
         System.dealloc(ptr, layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if COUNTING.load(Ordering::Relaxed) && !IN_TRACE.with(|t| t.get()) {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             trace();
             let live = LIVE.fetch_add(new, Ordering::Relaxed) + new;
@@ -154,6 +172,30 @@ fn main() {
         let p = plan::plan(&s, &o);
         let reqs = print::requests(&p);
         let program = fast_exec::build(&s, &p, &reqs);
+        // `PROFILE_BUILD=N`: only build the program N times, for a profiler
+        if let Some(n) = std::env::var("PROFILE_BUILD")
+            .ok()
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            ALLOCS.store(0, Ordering::Relaxed);
+            COUNTING.store(true, Ordering::Relaxed);
+            TRACING.store(std::env::var("TRACE_ALLOCS").is_ok(), Ordering::Relaxed);
+            std::hint::black_box(fast_exec::build(&s, &p, &reqs));
+            COUNTING.store(false, Ordering::Relaxed);
+            TRACING.store(false, Ordering::Relaxed);
+            println!(
+                "{}: build allocations {}",
+                w.name,
+                ALLOCS.load(Ordering::Relaxed)
+            );
+            print_traces();
+            let t = Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(fast_exec::build(&s, &p, &reqs));
+            }
+            println!("{}: build {:?}", w.name, t.elapsed() / n as u32);
+            continue;
+        }
 
         // record the bodies, keyed by request body
         let mut bodies: Vec<Option<(Vec<u8>, Bytes)>> = vec![None; program.requests.len()];
@@ -279,15 +321,7 @@ fn main() {
             if count {
                 COUNTING.store(false, Ordering::Relaxed);
                 TRACING.store(false, Ordering::Relaxed);
-                let mut counts: HashMap<String, usize> = HashMap::new();
-                for t in TRACES.lock().unwrap().drain(..) {
-                    *counts.entry(t).or_default() += 1;
-                }
-                let mut counts: Vec<_> = counts.into_iter().collect();
-                counts.sort_by_key(|c| std::cmp::Reverse(c.1));
-                for (t, c) in counts.iter().take(15) {
-                    println!("  {c:5} {t}");
-                }
+                print_traces();
                 allocs = ALLOCS.load(Ordering::Relaxed);
                 peak = PEAK.load(Ordering::Relaxed);
             }
@@ -310,6 +344,18 @@ fn main() {
             peak,
             output.len()
         );
+    }
+}
+
+fn print_traces() {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for t in TRACES.lock().unwrap().drain(..) {
+        *counts.entry(t).or_default() += 1;
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+    for (t, c) in counts.iter().take(25) {
+        println!("  {c:5} {t}");
     }
 }
 

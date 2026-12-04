@@ -196,7 +196,8 @@ pub struct RepField {
 
 /// One object of the client response, for one concrete type.
 pub struct Layout {
-    pub type_name: Box<str>,
+    /// The concrete type, for `__typename`
+    pub ty: TypeId,
     pub entries: Box<[Entry]>,
     /// Slots of keys that may be written at more than one place (see `Entry::dup`)
     pub dups: u16,
@@ -310,6 +311,10 @@ struct Builder<'a, 's, 'o> {
     root_group: u32,
     layouts: Vec<Layout>,
     layout_ids: FxMap<(u32, u32, TypeId), u32>,
+    /// `layout`'s buffers, kept between calls
+    occ: Vec<(u32, u32)>,
+    placed: Vec<(usize, Entry)>,
+    sub: Vec<(u32, u32)>,
     children: Vec<Children>,
     enums: Vec<Box<[Box<[u8]>]>>,
     enum_ids: FxMap<TypeId, u32>,
@@ -358,6 +363,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             root_group: 0,
             layouts: Vec::new(),
             layout_ids: FxMap::default(),
+            occ: Vec::new(),
+            placed: Vec::new(),
+            sub: Vec::new(),
             children: Vec::new(),
             enums: Vec::new(),
             enum_ids: FxMap::default(),
@@ -1063,48 +1071,45 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         let id = self.layouts.len() as u32;
         self.layout_ids.insert((group, class, ty), id);
-        let (s, op) = (self.s, self.op);
+        let op = self.op;
         self.layouts.push(Layout {
-            type_name: s.type_name(ty).into(),
+            ty,
             entries: Box::new([]),
             dups: 0,
         });
-        let mut occ: Vec<(u32, u32)> = Vec::new();
+        let mut occ = std::mem::take(&mut self.occ);
+        let mut placed = std::mem::take(&mut self.placed);
+        let mut sub = std::mem::take(&mut self.sub);
+        occ.clear();
+        placed.clear();
         for i in 0..self.group_list[group as usize].len() {
             let (set, cond) = self.group_list[group as usize][i];
             self.collect(set, cond, ty, &mut occ);
         }
-        // per key, its places in order
-        let mut keys: Vec<(u32, Vec<usize>)> = Vec::new();
-        for (i, &(fid, _)) in occ.iter().enumerate() {
-            let k = op.fields[fid as usize].key;
-            match keys.iter_mut().find(|(kk, _)| *kk == k) {
-                Some((_, v)) => v.push(i),
-                None => keys.push((k, vec![i])),
-            }
-        }
-        let mut placed: Vec<(usize, Entry)> = Vec::new();
+        let key = |o: &(u32, u32)| op.fields[o.0 as usize].key;
         let mut dups = 0u16;
-        for (k, places) in &keys {
-            let name = op.keys.name(*k);
-            let fid = occ[places[0]].0;
-            let f = &op.fields[fid as usize];
+        for first in 0..occ.len() {
+            // each key once, at its first place, with all its places
+            let k = key(&occ[first]);
+            if occ[..first].iter().any(|o| key(o) == k) {
+                continue;
+            }
+            let places = || (first..occ.len()).filter(|&i| key(&occ[i]) == k);
+            let name = op.keys.name(k);
+            let f = &op.fields[occ[first].0 as usize];
             // the sub-selections of every place, each under its own condition
-            let sub: Vec<(u32, u32)> = places
-                .iter()
-                .map(|&i| (op.fields[occ[i].0 as usize].set, occ[i].1))
-                .filter(|&(set, _)| !op.set(set).is_empty())
-                .collect();
+            sub.clear();
+            sub.extend(
+                places()
+                    .map(|i| (op.fields[occ[i].0 as usize].set, occ[i].1))
+                    .filter(|&(set, _)| !op.set(set).is_empty()),
+            );
             // a key whose first place may not hold is written at each place until one that
             // always does, at the first that holds
-            let mut written: Vec<usize> = Vec::new();
-            for &i in places {
-                written.push(i);
-                if occ[i].1 == 0 {
-                    break;
-                }
-            }
-            let dup = if written.len() > 1 {
+            let written = places()
+                .position(|i| occ[i].1 == 0)
+                .map_or(usize::MAX, |p| p + 1);
+            let dup = if written > 1 && places().nth(1).is_some() {
                 dups += 1;
                 dups - 1
             } else {
@@ -1116,9 +1121,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             } else {
                 self.classes_out[class as usize].keys[sc as usize].child
             };
-            let template = self.entry(ty, f.name, name, sc, child_class, &sub);
-            let Some(template) = template else { continue };
-            for &i in &written {
+            let Some(template) = self.entry(ty, f.name, name, sc, child_class, &sub) else {
+                continue;
+            };
+            for i in places().take(written) {
                 let mut e = template.clone_entry();
                 e.cond = occ[i].1;
                 e.dup = dup;
@@ -1127,8 +1133,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         placed.sort_by_key(|(i, _)| *i);
         let l = &mut self.layouts[id as usize];
-        l.entries = placed.into_iter().map(|(_, e)| e).collect();
+        l.entries = placed.drain(..).map(|(_, e)| e).collect();
         l.dups = dups;
+        self.occ = occ;
+        self.placed = placed;
+        self.sub = sub;
         id
     }
 
