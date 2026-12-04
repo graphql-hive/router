@@ -1,6 +1,8 @@
 //! Plans with the fast planner (`fast-qp`) and turns its plan into a router plan. Anything it
 //! doesn't cover yet gives `None`, and the router's own planner plans that operation.
 
+use std::collections::HashMap;
+
 use fast_qp::{op, plan, print, schema};
 use graphql_tools::parser::query as parser;
 
@@ -294,29 +296,7 @@ fn fetch_node(
 
 // ponytail: parses our own printed text back into the router's AST, build it directly later
 fn document(text: &str) -> Option<Document> {
-    let parsed = safe_parse_operation(text).ok()?;
-    let mut operation = None;
-    let mut fragments = Vec::new();
-    for definition in parsed.definitions {
-        match definition {
-            parser::Definition::Operation(op) => {
-                if !typed(op_selections(&op)) {
-                    return None;
-                }
-                operation = Some(op.into());
-            }
-            parser::Definition::Fragment(fragment) => {
-                if !typed(&fragment.selection_set) {
-                    return None;
-                }
-                fragments.push(FragmentDefinition::from(fragment));
-            }
-        }
-    }
-    Some(Document {
-        operation: operation?,
-        fragments,
-    })
+    router_document(&safe_parse_operation(text).ok()?, false)
 }
 
 fn op_selections<'a>(
@@ -338,6 +318,104 @@ fn typed(set: &parser::SelectionSet<'static, String>) -> bool {
             f.type_condition.is_some() && typed(&f.selection_set)
         }
         parser::Selection::FragmentSpread(_) => true,
+    })
+}
+
+/// The client's document in the router's AST, as written, for a request that skips
+/// normalization. `None` when the conversion would lose something, or when the operation needs
+/// what only normalization does (introspection is answered apart from the plan).
+pub fn client_document(parsed: &parser::Document<'static, String>) -> Option<Document> {
+    router_document(parsed, true)
+}
+
+/// `parsed` in the router's AST, `None` for what the conversion would lose.
+fn router_document(parsed: &parser::Document<'static, String>, client: bool) -> Option<Document> {
+    let mut operation = None;
+    let mut fragments = Vec::new();
+    for definition in &parsed.definitions {
+        match definition {
+            parser::Definition::Operation(op) if operation.is_none() => operation = Some(op),
+            parser::Definition::Operation(_) => return None,
+            parser::Definition::Fragment(fragment) => fragments.push(fragment.clone()),
+        }
+    }
+    let mut operation = operation?.clone();
+    let types: HashMap<String, String> = fragments
+        .iter()
+        .map(|f| (f.name.clone(), f.type_condition.as_ref().clone()))
+        .collect();
+    wrap_spreads(op_selections_mut(&mut operation), &types);
+    for fragment in &mut fragments {
+        wrap_spreads(&mut fragment.selection_set, &types);
+    }
+    let all_typed =
+        typed(op_selections(&operation)) && fragments.iter().all(|f| typed(&f.selection_set));
+    let fragment_refs: Vec<_> = fragments.iter().collect();
+    if !all_typed || client && asks_introspection(op_selections(&operation), &fragment_refs) {
+        return None;
+    }
+    Some(Document {
+        operation: operation.into(),
+        fragments: fragments
+            .into_iter()
+            .map(FragmentDefinition::from)
+            .collect(),
+    })
+}
+
+/// `...F @include(if: $x)` becomes `... on T @include(if: $x) { ...F }`, T being F's type: the
+/// same selection, in a shape the router's AST keeps the directives of.
+fn wrap_spreads(set: &mut parser::SelectionSet<'static, String>, types: &HashMap<String, String>) {
+    for item in &mut set.items {
+        match item {
+            parser::Selection::Field(f) => wrap_spreads(&mut f.selection_set, types),
+            parser::Selection::InlineFragment(f) => wrap_spreads(&mut f.selection_set, types),
+            parser::Selection::FragmentSpread(spread) if !spread.directives.is_empty() => {
+                // an unknown fragment fails validation before this
+                let Some(ty) = types.get(&spread.fragment_name) else {
+                    continue;
+                };
+                let position = spread.position;
+                let directives = std::mem::take(&mut spread.directives);
+                let inner = parser::Selection::FragmentSpread(spread.clone());
+                *item = parser::Selection::InlineFragment(parser::InlineFragment {
+                    position,
+                    type_condition: Some(parser::TypeCondition::On(ty.clone())),
+                    directives,
+                    selection_set: parser::SelectionSet {
+                        span: (position, position),
+                        items: vec![inner],
+                    },
+                });
+            }
+            parser::Selection::FragmentSpread(_) => {}
+        }
+    }
+}
+
+fn op_selections_mut<'a>(
+    op: &'a mut parser::OperationDefinition<'static, String>,
+) -> &'a mut parser::SelectionSet<'static, String> {
+    match op {
+        parser::OperationDefinition::SelectionSet(set) => set,
+        parser::OperationDefinition::Query(q) => &mut q.selection_set,
+        parser::OperationDefinition::Mutation(m) => &mut m.selection_set,
+        parser::OperationDefinition::Subscription(s) => &mut s.selection_set,
+    }
+}
+
+/// A root field that starts with `__`, through fragments too.
+fn asks_introspection(
+    set: &parser::SelectionSet<'static, String>,
+    fragments: &[&parser::FragmentDefinition<'static, String>],
+) -> bool {
+    set.items.iter().any(|item| match item {
+        parser::Selection::Field(f) => f.name.starts_with("__"),
+        parser::Selection::InlineFragment(f) => asks_introspection(&f.selection_set, fragments),
+        parser::Selection::FragmentSpread(spread) => fragments
+            .iter()
+            .filter(|f| f.name == spread.fragment_name)
+            .any(|f| asks_introspection(&f.selection_set, fragments)),
     })
 }
 

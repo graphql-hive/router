@@ -27,7 +27,9 @@ use crate::executor::response::graphql_error::GraphQLError;
 use crate::pipeline::error::PipelineError;
 use crate::pipeline::nullify::rebuilder::rebuild_nulled_operation;
 use crate::pipeline::parser::GraphQLParserPayload;
+use crate::pipeline::query_plan::fast_planner;
 use crate::pipeline::trie::Trie;
+use crate::query_planner::fast::client_document;
 use crate::schema_state::{RouterSupergraphRuntime, SchemaState};
 use tracing::{debug, Instrument};
 
@@ -166,6 +168,9 @@ pub async fn normalize_request_with_cache(
     schema_state: &SchemaState,
     graphql_params: &GraphQLParams,
     parser_payload: &GraphQLParserPayload,
+    // nothing after this reads the operation's fields (auth rules, plugins), so a fast plan's
+    // request can skip normalization
+    may_skip: bool,
 ) -> Result<Arc<GraphQLNormalizationPayload>, PipelineError> {
     let metrics = &schema_state.telemetry_context.metrics;
     let normalize_cache_capture = metrics.cache.normalize.capture_request();
@@ -185,6 +190,13 @@ pub async fn normalize_request_with_cache(
             .normalize_cache
             .entry(cache_key)
             .or_try_insert_with::<_, NormalizationError>(async {
+                if may_skip {
+                    if let Some(payload) =
+                        skip_normalization(supergraph, graphql_params, parser_payload)
+                    {
+                        return Ok(Arc::new(payload));
+                    }
+                }
                 let doc = normalize_operation(
                     supergraph.planner.supergraph(),
                     &parser_payload.parsed_operation,
@@ -273,4 +285,53 @@ pub async fn normalize_request_with_cache(
     }
     .instrument(normalize_span.clone())
     .await
+}
+
+/// The payload for a request the fast planner plans, built from the client's document as it is.
+/// Normalization inlines every fragment, and on a big operation that and the projection over
+/// its result are most of a cold request.
+fn skip_normalization(
+    supergraph: &SupergraphSnapshot,
+    graphql_params: &GraphQLParams,
+    parser_payload: &GraphQLParserPayload,
+) -> Option<GraphQLNormalizationPayload> {
+    let fast = fast_planner(supergraph)?;
+    let query = graphql_params.query.as_deref()?;
+    let document = client_document(&parser_payload.parsed_operation)?;
+    // ponytail: plans here only to know it can, the plan cache plans it again. pass the plan
+    // along if the second plan ever shows up in a profile
+    fast.plan(query, supergraph.planner.supergraph())?;
+
+    let (root_type_name, projection_plan) =
+        ProjectionPlan::from_document(&document, &supergraph.metadata);
+    let root_type_name = root_type_name.to_string();
+    let operation = document.operation;
+    // the operation alone doesn't say what its spreads hold, the client's text does
+    let mut hasher = Xxh3::new();
+    query.hash(&mut hasher);
+    graphql_params.operation_name.hash(&mut hasher);
+    let operation_for_plan_hash = hasher.digest128();
+    Some(GraphQLNormalizationPayload {
+        operation_kind: operation
+            .operation_kind
+            .clone()
+            .unwrap_or(OperationKind::Query),
+        operation_identity: OperationIdentity {
+            name: graphql_params
+                .operation_name
+                .clone()
+                .or_else(|| operation.name.clone()),
+            operation_type: parser_payload.operation_type.clone(),
+            client_document_hash: parser_payload.cache_key_string.clone(),
+        },
+        operation_for_plan: Arc::new(operation),
+        operation_for_plan_hash,
+        operation_for_introspection: None,
+        operation_for_introspection_hash: None,
+        normalized_operation_hash: operation_for_plan_hash as u64,
+        root_type_name,
+        projection_plan: Arc::new(projection_plan),
+        defer_plans: None,
+        extracted_variables: Arc::default(),
+    })
 }

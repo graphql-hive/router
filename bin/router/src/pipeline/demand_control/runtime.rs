@@ -39,6 +39,11 @@ pub struct DemandControlRuntime {
 }
 
 impl DemandControlRuntime {
+    /// The actual cost is counted along the operation's fields, which needs it normalized.
+    pub(crate) fn reads_operation(&self) -> bool {
+        self.config.actual_cost_mode != DemandControlActualCostMode::BySubgraph
+    }
+
     pub fn from_config(
         config: Option<&DemandControlConfig>,
         metrics: Arc<Metrics>,

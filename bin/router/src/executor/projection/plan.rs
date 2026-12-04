@@ -13,6 +13,7 @@ mod tables;
 use crate::executor::projection::plan::collect::Collector;
 use crate::executor::projection::plan::encode::Encoder;
 use crate::executor::projection::plan::merge::Merger;
+use crate::query_planner::ast::document::Document;
 use crate::query_planner::ast::operation::OperationDefinition;
 use crate::query_planner::ast::selection_set::SelectionSet;
 use crate::query_planner::state::supergraph_state::OperationKind;
@@ -35,6 +36,25 @@ impl ProjectionPlan {
         )
     }
 
+    /// The plan for an operation that wasn't normalized, its fragment spreads still in place.
+    pub fn from_document<'schema>(
+        document: &Document,
+        schema: &'schema crate::executor::introspection::schema::SchemaMetadata,
+    ) -> (&'schema str, ProjectionPlan) {
+        let root = schema.expect_root_type_name(document.operation.operation_kind.as_ref());
+        let arena = Bump::new();
+        let collected = Collector::collect_fields(
+            &document.operation.selection_set,
+            &document.fragments,
+            schema,
+            root,
+            ir::Condition::Always,
+            &arena,
+        );
+        let merged = Merger::merge_fields(collected, schema, root, &arena);
+        (root, Encoder::encode(&merged))
+    }
+
     /// The plan for `selection_set` on an object of type `root`.
     /// Fragments marked with `@defer` are left out (or kept behind their `if` variable),
     /// they're projected from their own plan, see `projection::defer`.
@@ -44,8 +64,14 @@ impl ProjectionPlan {
         root: &str,
     ) -> ProjectionPlan {
         let arena = Bump::new();
-        let collected =
-            Collector::collect_fields(selection_set, schema, root, ir::Condition::Always, &arena);
+        let collected = Collector::collect_fields(
+            selection_set,
+            &[],
+            schema,
+            root,
+            ir::Condition::Always,
+            &arena,
+        );
         let merged = Merger::merge_fields(collected, schema, root, &arena);
         Encoder::encode(&merged)
     }

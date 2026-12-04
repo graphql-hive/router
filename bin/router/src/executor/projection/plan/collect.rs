@@ -1,6 +1,7 @@
 use crate::executor::introspection::schema::{FieldNullability, SchemaMetadata};
 use crate::executor::utils::consts::TYPENAME_FIELD_NAME;
 use crate::query_planner::ast::{
+    fragment::FragmentDefinition,
     selection_item::SelectionItem,
     selection_set::{FieldSelection, SelectionSet},
 };
@@ -21,17 +22,25 @@ struct FieldInfo<'arena> {
 pub(super) struct Collector<'arena> {
     schema: &'arena SchemaMetadata,
     arena: &'arena Bump,
+    /// empty for a normalized operation, its spreads are inlined
+    fragments: &'arena [FragmentDefinition],
 }
 
 impl<'arena> Collector<'arena> {
     pub(super) fn collect_fields<'a>(
         selection_set: &'a SelectionSet,
+        fragments: &'a [FragmentDefinition],
         schema: &'a SchemaMetadata,
         parent_type: &'a str,
         parent_cond: Condition<'a>,
         arena: &'a Bump,
     ) -> BumpVec<'a, Field<'a>> {
-        Collector { schema, arena }.collect_selection_set(selection_set, parent_type, parent_cond)
+        Collector {
+            schema,
+            arena,
+            fragments,
+        }
+        .collect_selection_set(selection_set, parent_type, parent_cond)
     }
 
     fn collect_selection_set(
@@ -80,8 +89,30 @@ impl<'arena> Collector<'arena> {
                         collected.push(frag_field);
                     }
                 }
-                SelectionItem::FragmentSpread(_) => {
-                    unreachable!("fragments are inlined before projection")
+                // only an operation that skipped normalization has these, see
+                // `ProjectionPlan::from_document`. a spread is an inline fragment on the
+                // fragment's type, with no directives of its own
+                SelectionItem::FragmentSpread(name) => {
+                    let fragment = self
+                        .fragments
+                        .iter()
+                        .find(|fragment| &fragment.name == name)
+                        .expect("validated operation defines its fragments");
+                    let fragment_scope = self.type_set(&fragment.type_condition);
+                    let frag_cond =
+                        parent_cond.and(Condition::ParentType(fragment_scope), self.arena);
+                    let frag_fields = self.collect_selection_set(
+                        &fragment.selection_set,
+                        &fragment.type_condition,
+                        frag_cond,
+                    );
+                    for mut frag_field in frag_fields {
+                        frag_field.parent_scope = Some(match frag_field.parent_scope {
+                            Some(inner) => inner.intersect(fragment_scope, self.arena),
+                            None => fragment_scope,
+                        });
+                        collected.push(frag_field);
+                    }
                 }
             }
         }
@@ -285,6 +316,7 @@ mod tests {
             let collector = Collector {
                 schema: &schema,
                 arena: &arena,
+                fragments: &[],
             };
             let node_types = collector.type_set("Node");
             assert!(node_types.len() > 1);
