@@ -344,7 +344,7 @@ impl Out {
             self.out.push('.');
         }
         self.out.push_str(p.key_name(k));
-        if list {
+        for _ in 0..list {
             self.out.push_str(".@");
         }
     }

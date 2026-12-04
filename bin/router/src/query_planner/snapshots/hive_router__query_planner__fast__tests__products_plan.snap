@@ -1,0 +1,34 @@
+---
+source: bin/router/src/query_planner/fast.rs
+assertion_line: 370
+expression: plan.into_executable(&state).to_string()
+---
+QueryPlan {
+  Sequence {
+    Fetch(service: "products") {
+      query($n:Int){topProducts(first: $n){__typename upc name}}
+    },
+    Flatten(path: "topProducts.@") {
+      Fetch(service: "reviews") {
+        {
+          ... on Product {
+            __typename
+            upc
+          }
+        } =>
+        query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{body author{__typename id}}}}}
+      },
+    },
+    Flatten(path: "topProducts.@.reviews.@.author") {
+      Fetch(service: "accounts") {
+        {
+          ... on User {
+            __typename
+            id
+          }
+        } =>
+        query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}
+      },
+    },
+  },
+},

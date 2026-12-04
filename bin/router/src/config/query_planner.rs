@@ -48,6 +48,14 @@ pub struct QueryPlannerConfig {
     /// Default: true.
     #[serde(default = "default_arguments_to_variables")]
     pub arguments_to_variables: bool,
+    /// Plans with the experimental fast planner. Operations it doesn't cover yet are planned
+    /// as before.
+    ///
+    /// Can also be set via the `QUERY_PLANNER_EXPERIMENTAL_FAST_PLANNER` environment variable.
+    ///
+    /// Default: false.
+    #[serde(default)]
+    pub experimental_fast_planner: bool,
 }
 
 impl Default for QueryPlannerConfig {
@@ -57,6 +65,7 @@ impl Default for QueryPlannerConfig {
             timeout: default_query_planning_timeout(),
             experimental_abstract_type_folding: default_experimental_abstract_type_folding(),
             arguments_to_variables: default_arguments_to_variables(),
+            experimental_fast_planner: false,
         }
     }
 }

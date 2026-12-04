@@ -3,6 +3,7 @@
 
 pub mod ast;
 pub mod consumer_schema;
+pub mod fast;
 pub mod federation_spec;
 pub mod graph;
 pub mod utils;

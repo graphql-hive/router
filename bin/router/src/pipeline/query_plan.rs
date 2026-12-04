@@ -42,6 +42,8 @@ pub async fn plan_operation_with_cache(
     supergraph: &SelectedSupergraph,
     schema_state: &SchemaState,
     normalized_operation: &GraphQLNormalizationPayload,
+    // the client's text, when it's what `normalized_operation` was made from as it is
+    client_query: Option<&str>,
     request_override_context: &RequestOverrideContext,
     cancellation_token: &CancellationToken,
     plugin_req_state: &Option<PluginRequestState<'_>>,
@@ -101,10 +103,40 @@ pub async fn plan_operation_with_cache(
             filtered_operation_for_plan.operation_kind,
             Some(OperationKind::Subscription)
         );
-        let plan_cache_key = calculate_cache_key(operation_for_plan_hash, &stable_override_context);
         let is_plan_operation_empty = filtered_operation_for_plan.selection_set.is_empty();
-        let is_projection_plan_empty = normalized_operation.projection_plan.is_empty();
         let contains_introspection = normalized_operation.operation_for_introspection.is_some();
+        // the fast planner keeps argument values in its plans, so its plans are cached by the
+        // client's text
+        let fast = supergraph
+            .snapshot
+            .fast_planner
+            .as_ref()
+            .zip(client_query)
+            .filter(|_| {
+                let options = &supergraph.snapshot.options.query_planner;
+                // not yet: entity reuse and the alias limits
+                !options.entity_reuse
+                    && options.max_aliases_per_request.is_none()
+                    && options.subgraph_max_aliases_per_request.is_empty()
+                    && !is_subscription
+                    && !contains_introspection
+                    && !is_plan_operation_empty
+                    && std::ptr::eq(
+                        filtered_operation_for_plan,
+                        normalized_operation.operation_for_plan.as_ref(),
+                    )
+            });
+        let plan_cache_key = match fast {
+            Some((_, query)) => {
+                let mut hasher = Blake3Hasher::default();
+                "fast".hash(&mut hasher);
+                query.hash(&mut hasher);
+                stable_override_context.hash(&mut hasher);
+                hasher.finish_u128()
+            }
+            None => calculate_cache_key(operation_for_plan_hash, &stable_override_context),
+        };
+        let is_projection_plan_empty = normalized_operation.projection_plan.is_empty();
         let is_pure_introspection = is_plan_operation_empty && contains_introspection;
         let compile_demand_control = |plan: &QueryPlan<Planning>| {
             supergraph
@@ -198,7 +230,19 @@ pub async fn plan_operation_with_cache(
                     });
                 }
 
-                plan()
+                let fast_plan = fast.and_then(|(fast, query)| {
+                    fast.plan(query, supergraph.snapshot.planner.supergraph())
+                });
+                match fast_plan {
+                    Some(plan) => Ok(PlannedQuery {
+                        demand_control: compile_demand_control(&plan),
+                        plan: Arc::new(
+                            plan.into_executable(supergraph.snapshot.planner.supergraph()),
+                        ),
+                        defer: None,
+                    }),
+                    None => plan(),
+                }
             })
             .await
             .map_err(PipelineError::from)

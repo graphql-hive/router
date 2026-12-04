@@ -66,6 +66,7 @@ harness = false
 [dependencies]
 hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.24" }
 graphql-tools =  { path = "../../lib/graphql-tools", version = "0.5.15" }
+fast-qp = { path = "../../lib/fast-qp" }
 
 tokio = { workspace = true }
 futures = { workspace = true }

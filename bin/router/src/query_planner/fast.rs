@@ -1,0 +1,415 @@
+//! Plans with the fast planner (`fast-qp`) and turns its plan into a router plan. Anything it
+//! doesn't cover yet gives `None`, and the router's own planner plans that operation.
+
+use fast_qp::{op, plan, print, schema};
+use graphql_tools::parser::query as parser;
+
+use crate::query_planner::{
+    ast::{
+        document::Document, fragment::FragmentDefinition, operation::PlanningFetchOperation,
+        requires::RequiresSelectionSet, selection_set::SelectionSet,
+    },
+    planner::plan_nodes::{
+        custom_scalar_paths_for_document, BatchFetchNode, EntityBatch, EntityBatchAlias, FetchId,
+        FetchIdList, FetchNode, FlattenNode, FlattenNodePath, PathSegment, PlanNode, Planning,
+        QueryPlan, TypeCondition,
+    },
+    state::supergraph_state::{OperationKind, SupergraphState},
+    utils::parsing::safe_parse_operation,
+};
+
+/// The supergraph as the fast planner reads it. It borrows the SDL it was loaded from.
+pub struct FastSchema {
+    // declared first, so it's dropped before the SDL it points into
+    schema: schema::Schema<'static>,
+    _sdl: Box<str>,
+}
+
+impl FastSchema {
+    pub fn new(sdl: String) -> Result<Self, String> {
+        let sdl = sdl.into_boxed_str();
+        // SAFETY: the box's contents never move and outlive `schema`, see the field order
+        let text: &'static str = unsafe { &*(sdl.as_ref() as *const str) };
+        Ok(Self {
+            schema: schema::load(text)?,
+            _sdl: sdl,
+        })
+    }
+
+    /// The plan for `query`, the client's document, `None` for what isn't covered yet.
+    pub fn plan(&self, query: &str, supergraph: &SupergraphState) -> Option<QueryPlan<Planning>> {
+        // not yet: `@defer`, the fetch conditions `@skip`/`@include` need (`run_if`), and
+        // mutations, whose fields the router runs one fetch at a time
+        if ["@defer", "@skip", "@include"]
+            .iter()
+            .any(|directive| query.contains(directive))
+        {
+            return None;
+        }
+        let s = &self.schema;
+        let op = op::parse(query, s).ok()?;
+        if op.subscription || op.mutation {
+            return None;
+        }
+        let p = plan::plan(s, &op);
+        if !p.spots.is_empty() || !p.defers.is_empty() || !p.renames.is_empty() {
+            return None;
+        }
+        let unsupported = p.fetches.iter().any(|x| {
+            !x.ctx.is_empty()
+                || x.reps
+                    .iter()
+                    .any(|r| !r.objs.is_empty() || s.is_iobj(r.ty, x.sg))
+        });
+        if unsupported {
+            return None;
+        }
+        let requests = print::requests(&p);
+
+        // the request each fetch went into
+        let mut owner = vec![0u32; p.fetches.len()];
+        for (i, r) in requests.iter().enumerate() {
+            for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
+                owner[f as usize] = i as u32;
+            }
+        }
+        let id = |i: u32| FetchId(i + 1);
+
+        let mut waves: Vec<(u32, Vec<PlanNode<Planning>>)> = Vec::new();
+        for (i, r) in requests.iter().enumerate() {
+            let i = i as u32;
+            let first = &p.fetches[r.aliases[0].fetches[0] as usize];
+            let mut depends_on = FetchIdList::new();
+            for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
+                let x = &p.fetches[f as usize];
+                for &d in std::iter::once(&x.parent).chain(&x.deps) {
+                    if d == schema::NONE || owner[d as usize] == i {
+                        continue;
+                    }
+                    let d = id(owner[d as usize]);
+                    if !depends_on.contains(&d) {
+                        depends_on.push(d);
+                    }
+                }
+            }
+            let at_root = !r.entity && !first.query;
+
+            let service_name = s.sg_names[r.sg as usize].to_string();
+            let node = if !r.entity {
+                let document = document(&r.text)?;
+                let root = supergraph.expect_root_type_name(Some(&kind(&document)));
+                let fetch = fetch_node(id(i), service_name, document, root, depends_on, supergraph);
+                if at_root {
+                    PlanNode::Fetch(Box::new(fetch))
+                } else {
+                    // a root query merged in at a path
+                    PlanNode::Flatten(FlattenNode {
+                        path: path(&p, first.path),
+                        node: Box::new(PlanNode::Fetch(Box::new(fetch))),
+                    })
+                }
+            } else if r.aliases.len() == 1 && r.aliases[0].fetches.len() == 1 {
+                let document = document(&r.text)?;
+                let mut fetch =
+                    fetch_node(id(i), service_name, document, "", depends_on, supergraph);
+                let requires = requires(&p, &r.aliases[0].fetches)?;
+                fetch.requires = Some(RequiresSelectionSet::from(&requires));
+                PlanNode::Flatten(FlattenNode {
+                    path: path(&p, first.path),
+                    node: Box::new(PlanNode::Fetch(Box::new(fetch))),
+                })
+            } else {
+                // one alias at several paths is written as a single `_entities` call
+                let text = if r.aliases.len() == 1 {
+                    r.text
+                        .replacen("$representations:", "$__batch_reps_0:", 1)
+                        .replacen(
+                            "_entities(representations:$representations)",
+                            "_e0:_entities(representations:$__batch_reps_0)",
+                            1,
+                        )
+                } else {
+                    r.text.clone()
+                };
+                let document = document(&text)?;
+                let fetch = fetch_node(id(i), service_name, document, "", depends_on, supergraph);
+                let mut aliases = Vec::with_capacity(r.aliases.len());
+                for (a, alias) in r.aliases.iter().enumerate() {
+                    let mut merge_paths: Vec<FlattenNodePath> = Vec::new();
+                    for &f in &alias.fetches {
+                        let at = path(&p, p.fetches[f as usize].path);
+                        if !merge_paths.contains(&at) {
+                            merge_paths.push(at);
+                        }
+                    }
+                    aliases.push(EntityBatchAlias {
+                        alias: format!("_e{a}"),
+                        representations_variable_name: format!("__batch_reps_{a}"),
+                        merge_paths: merge_paths.into(),
+                        requires: RequiresSelectionSet::from(&requires(&p, &alias.fetches)?),
+                        input_rewrites: None,
+                        output_rewrites: None,
+                        context: None,
+                        run_if: None,
+                        entity_reuse: None,
+                    });
+                }
+                PlanNode::BatchFetch(Box::new(BatchFetchNode {
+                    id: fetch.id,
+                    service_name: fetch.service_name,
+                    variable_usages: fetch.variable_usages,
+                    operation_kind: fetch.operation_kind,
+                    operation: fetch.operation,
+                    custom_scalar_paths: fetch.custom_scalar_paths,
+                    entity_batch: EntityBatch { aliases },
+                    defer: None,
+                    depends_on: fetch.depends_on,
+                    completes: FetchIdList::from_slice(&[fetch.id]),
+                }))
+            };
+            match waves.last_mut() {
+                Some((wave, nodes)) if *wave == r.wave => nodes.push(node),
+                _ => waves.push((r.wave, vec![node])),
+            }
+        }
+        let nodes = waves
+            .into_iter()
+            .map(|(_, nodes)| PlanNode::parallel(nodes))
+            .collect::<Vec<_>>();
+        let node = (!nodes.is_empty()).then(|| PlanNode::sequence(nodes));
+        QueryPlan::new(node).ok()
+    }
+}
+
+fn kind(document: &Document) -> OperationKind {
+    document
+        .operation
+        .operation_kind
+        .clone()
+        .unwrap_or(OperationKind::Query)
+}
+
+/// A fetch of `document`. `root` is the type it starts at, empty for an entity call.
+fn fetch_node(
+    id: FetchId,
+    service_name: String,
+    document: Document,
+    root: &str,
+    depends_on: FetchIdList,
+    supergraph: &SupergraphState,
+) -> FetchNode<Planning> {
+    let variable_usages = document
+        .operation
+        .variable_definitions
+        .iter()
+        .flatten()
+        .map(|v| v.name.clone())
+        .filter(|name| name != "representations" && !name.starts_with("__batch_reps_"))
+        .collect::<std::collections::BTreeSet<_>>();
+    let root = (!root.is_empty()).then_some(root);
+    let custom_scalar_paths = custom_scalar_paths_for_document(&document, root, supergraph);
+    let operation_kind = kind(&document);
+    FetchNode {
+        id,
+        service_name,
+        variable_usages: (!variable_usages.is_empty()).then_some(variable_usages),
+        operation_kind: Some(operation_kind),
+        operation: PlanningFetchOperation::from_anonymous_operation(document),
+        custom_scalar_paths,
+        requires: None,
+        planner_requires: None,
+        input_rewrites: None,
+        output_rewrites: None,
+        context: None,
+        run_if: None,
+        defer: None,
+        depends_on,
+        reuse_waits: FetchIdList::new(),
+        entity_reuse: None,
+    }
+}
+
+// ponytail: parses our own printed text back into the router's AST, build it directly later
+fn document(text: &str) -> Option<Document> {
+    let parsed = safe_parse_operation(text).ok()?;
+    let mut operation = None;
+    let mut fragments = Vec::new();
+    for definition in parsed.definitions {
+        match definition {
+            parser::Definition::Operation(op) => {
+                if !typed(op_selections(&op)) {
+                    return None;
+                }
+                operation = Some(op.into());
+            }
+            parser::Definition::Fragment(fragment) => {
+                if !typed(&fragment.selection_set) {
+                    return None;
+                }
+                fragments.push(FragmentDefinition::from(fragment));
+            }
+        }
+    }
+    Some(Document {
+        operation: operation?,
+        fragments,
+    })
+}
+
+fn op_selections<'a>(
+    op: &'a parser::OperationDefinition<'static, String>,
+) -> &'a parser::SelectionSet<'static, String> {
+    match op {
+        parser::OperationDefinition::SelectionSet(set) => set,
+        parser::OperationDefinition::Query(q) => &q.selection_set,
+        parser::OperationDefinition::Mutation(m) => &m.selection_set,
+        parser::OperationDefinition::Subscription(s) => &s.selection_set,
+    }
+}
+
+/// Every inline fragment has a type condition, the router's AST needs one.
+fn typed(set: &parser::SelectionSet<'static, String>) -> bool {
+    set.items.iter().all(|item| match item {
+        parser::Selection::Field(f) => typed(&f.selection_set),
+        parser::Selection::InlineFragment(f) => {
+            f.type_condition.is_some() && typed(&f.selection_set)
+        }
+        parser::Selection::FragmentSpread(_) => true,
+    })
+}
+
+/// What the entity calls of `fetches` send: `... on T { __typename key required }` per type.
+fn requires(p: &plan::Plan, fetches: &[u32]) -> Option<SelectionSet> {
+    let mut parts: Vec<String> = Vec::new();
+    for &f in fetches {
+        let x = &p.fetches[f as usize];
+        for r in &x.reps {
+            let mut fields = String::new();
+            push_requires(&mut fields, p, &p.s.ty(r.ty).keys[r.key as usize].sel);
+            for q in &r.reqs {
+                fields.push(' ');
+                push_requires(&mut fields, p, &p.s.requires[&(*q, x.sg)]);
+            }
+            for &t in r.types() {
+                let part = format!("...on {}{{__typename {fields}}}", p.s.type_name(t));
+                if !parts.contains(&part) {
+                    parts.push(part);
+                }
+            }
+        }
+    }
+    let parsed = safe_parse_operation(&format!("{{{}}}", parts.join(" "))).ok()?;
+    match parsed.definitions.into_iter().next()? {
+        parser::Definition::Operation(op) => Some(match op {
+            parser::OperationDefinition::SelectionSet(set) => set.into(),
+            _ => return None,
+        }),
+        parser::Definition::Fragment(_) => None,
+    }
+}
+
+/// `sel` as the router's requires read it: `name: key` reads the response at `key` (the alias
+/// the planner fetched it under) and writes `name` into the representation.
+fn push_requires(out: &mut String, p: &plan::Plan, sel: &schema::KeySel) {
+    let at = out.len();
+    for (i, (n, sub)) in sel.fields.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let name = p.s.names.name(*n);
+        let args = sel.fargs.get(i).map_or("", |a| a.as_str());
+        out.push_str(name);
+        if !args.is_empty() || p.is_alias(*n) {
+            out.push(':');
+            out.push_str(&p.added_key(*n, args));
+        }
+        if !sub.fields.is_empty() || !sub.on.is_empty() {
+            out.push('{');
+            push_requires(out, p, sub);
+            out.push('}');
+        }
+    }
+    if !sel.on.is_empty() {
+        out.push_str(if out.len() == at {
+            "__typename"
+        } else {
+            " __typename"
+        });
+    }
+    for (t, sub) in &sel.on {
+        out.push_str(" ...on ");
+        out.push_str(p.s.names.name(*t));
+        out.push('{');
+        push_requires(out, p, sub);
+        out.push('}');
+    }
+}
+
+/// The response path of `at`, from the planner's path trie.
+fn path(p: &plan::Plan, at: u32) -> FlattenNodePath {
+    let mut segments = Vec::new();
+    for (key, list, on) in p.paths.segments(at) {
+        if on != schema::NONE {
+            let name = p.s.type_name(on);
+            segments.push(PathSegment::TypeCondition(Box::new(
+                TypeCondition::from_names([name]),
+            )));
+        }
+        segments.push(PathSegment::Field(p.key_name(key).into()));
+        for _ in 0..list {
+            segments.push(PathSegment::List);
+        }
+    }
+    segments.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FastSchema;
+    use crate::query_planner::tests::testkit::read_supergraph_state;
+
+    /// The bench operations plan fully, and the plans are ones the executor takes. Not the ones
+    /// with `@include`/`@skip` yet, those wait for `run_if`.
+    #[test]
+    fn plans_the_bench_operations() {
+        let cases = [
+            (
+                "fixture/wfg/supergraph.graphql",
+                "fixture/wfg/query-2.graphql",
+            ),
+            (
+                "fixture/bfg/supergraph.graphql",
+                "fixture/bfg/operation-1.graphql",
+            ),
+            (
+                "../../bench/supergraph.graphql",
+                "../../bench/operation.graphql",
+            ),
+        ];
+        for (supergraph, operation) in cases {
+            let sdl = std::fs::read_to_string(supergraph).unwrap();
+            let state = read_supergraph_state(supergraph);
+            let fast = FastSchema::new(sdl).unwrap();
+            let query = std::fs::read_to_string(operation).unwrap();
+            let plan = fast
+                .plan(&query, &state)
+                .unwrap_or_else(|| panic!("{operation} isn't planned"));
+            let plan = plan.into_executable(&state);
+            assert!(plan.schedule().fetch_count() > 0, "{operation}");
+        }
+    }
+
+    #[test]
+    fn products_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let state = read_supergraph_state(path);
+        let plan = fast
+            .plan(
+                "query($n: Int) { topProducts(first: $n) { upc name reviews { body author { name } } } }",
+                &state,
+            )
+            .unwrap();
+        insta::assert_snapshot!(plan.into_executable(&state).to_string());
+    }
+}

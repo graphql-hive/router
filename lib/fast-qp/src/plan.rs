@@ -8,7 +8,7 @@
 
 use crate::lex::FxMap;
 use crate::op::{Op, Sel, Span};
-use crate::schema::{KeySel, Schema, Sg, TypeId, F_LIST, F_REQUIRES, NONE};
+use crate::schema::{KeySel, Schema, Sg, TypeId, F_REQUIRES, LIST_SHIFT, NONE};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PKind {
@@ -167,7 +167,8 @@ pub struct Escape {
 /// below them can't mix, even when both hold the same type.
 #[derive(Default)]
 pub struct Paths {
-    pub nodes: Vec<(u32, u32, bool, TypeId)>,
+    /// (parent, response key, lists deep, type condition)
+    pub nodes: Vec<(u32, u32, u8, TypeId)>,
     map: FxMap<(u32, u32, TypeId), u32>,
     /// the same path with every type condition left out
     pub plain: Vec<u32>,
@@ -180,11 +181,11 @@ impl Paths {
             map: map_for(n),
             plain: Vec::with_capacity(n),
         };
-        p.nodes.push((NONE, NONE, false, NONE));
+        p.nodes.push((NONE, NONE, 0, NONE));
         p.plain.push(0);
         p
     }
-    pub fn child(&mut self, parent: u32, key: u32, list: bool, on: TypeId) -> u32 {
+    pub fn child(&mut self, parent: u32, key: u32, list: u8, on: TypeId) -> u32 {
         if let Some(&id) = self.map.get(&(parent, key, on)) {
             return id;
         }
@@ -222,7 +223,7 @@ impl Paths {
         let b = self.concat_on(base, p, on);
         self.child(b, k, l, o)
     }
-    pub fn segments(&self, mut p: u32) -> Vec<(u32, bool, TypeId)> {
+    pub fn segments(&self, mut p: u32) -> Vec<(u32, u8, TypeId)> {
         let mut v = Vec::new();
         while p != 0 {
             let (parent, k, l, on) = self.nodes[p as usize];
@@ -3095,7 +3096,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let path = self.paths.child(
             c.path,
             self.op.fields[fid as usize].key,
-            fdef.flags & F_LIST != 0,
+            fdef.flags >> LIST_SHIFT,
             c.on,
         );
         (path, fdef.ret)
@@ -5254,7 +5255,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             return;
         }
         let fdef = &s.fields[fd as usize];
-        let (ret, list) = (fdef.ret, fdef.flags & F_LIST != 0);
+        let (ret, list) = (fdef.ret, fdef.flags >> LIST_SHIFT);
         let cp = if f == NONE {
             NONE
         } else {

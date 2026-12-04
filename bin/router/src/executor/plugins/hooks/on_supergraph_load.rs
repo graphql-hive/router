@@ -9,6 +9,7 @@ use crate::config::{
     persisted_documents::PersistedDocumentsConfig, subscriptions::SupergraphSubscriptionsConfig,
     traffic_shaping::SupergraphTrafficShapingConfig, HiveRouterConfig,
 };
+use crate::query_planner::fast::FastSchema;
 use crate::query_planner::planner::{
     Planner, PlannerError, QueryPlannerOptions, MERGE_ACROSS_WAVES,
 };
@@ -85,6 +86,7 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
                     .experimental_abstract_type_folding,
                 merge_across_waves: MERGE_ACROSS_WAVES,
                 arguments_to_variables: config.query_planner.arguments_to_variables,
+                fast_planner: config.query_planner.experimental_fast_planner,
                 entity_reuse: config.traffic_shaping.entity_reuse,
                 defer: config.defer.enabled,
                 allow_expose: config.query_planner.allow_expose,
@@ -134,6 +136,9 @@ pub struct SupergraphData {
     pub planner: Planner,
     pub supergraph_schema: Arc<Document>,
     pub public_schema: PublicSchema,
+    /// The fast planner's view of the supergraph, when it's on. Never with progressive
+    /// overrides, it doesn't plan those yet.
+    pub fast_planner: Option<FastSchema>,
 }
 
 /// A cheap, read-only snapshot of a [`Supergraph`] owner: the schema-derived data plus a clone
@@ -234,6 +239,19 @@ impl Supergraph {
             sdl: Arc::<str>::from(planner.consumer_schema.document.to_string()),
         };
 
+        let overrides = &planner.supergraph().progressive_overrides;
+        let fast_planner = (options.query_planner.fast_planner
+            && overrides.flags.is_empty()
+            && overrides.percentages.is_empty())
+        .then(|| FastSchema::new(document.to_string()))
+        .and_then(|loaded| {
+            loaded
+                .inspect_err(|error| {
+                    tracing::warn!(error, "the fast planner can't load the supergraph")
+                })
+                .ok()
+        });
+
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("supergraph id space exhausted");
@@ -245,6 +263,7 @@ impl Supergraph {
             planner,
             supergraph_schema: Arc::new(document),
             public_schema,
+            fast_planner,
         };
 
         Ok(Self {
