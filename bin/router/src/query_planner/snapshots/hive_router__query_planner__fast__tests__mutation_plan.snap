@@ -1,0 +1,25 @@
+---
+source: bin/router/src/query_planner/fast.rs
+expression: "plan(r#\"mutation { create(name: \"x\") { id isExpensive } double: multiply(by: 2) }\"#)"
+---
+QueryPlan {
+  Sequence {
+    Fetch(service: "a") {
+      mutation{create(name: "x"){__typename id}}
+    },
+    Flatten(path: "create") {
+      Fetch(service: "b") {
+        {
+          ... on Product {
+            __typename
+            id
+          }
+        } =>
+        query($representations:[_Any!]!){_entities(representations: $representations){...on Product{isExpensive}}}
+      },
+    },
+    Fetch(service: "a") {
+      mutation{double: multiply(by: 2)}
+    },
+  },
+},

@@ -1,0 +1,9 @@
+---
+source: bin/router/src/query_planner/fast.rs
+expression: "plan(r#\"mutation { create(name: \"x\") { id name } double: multiply(by: 2) }\"#)"
+---
+QueryPlan {
+  Fetch(service: "a") {
+    mutation{create(name: "x"){id name} double: multiply(by: 2)}
+  },
+},
