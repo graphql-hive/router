@@ -28,8 +28,11 @@ enum State {
 /// What a subgraph body turned out to be
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Completion {
-    /// Read and merged; `errors` is where its `errors` array is in the body
-    Done { errors: Option<(u32, u32)> },
+    /// Read and merged; where its `errors` and `extensions` are in the body
+    Done {
+        errors: Option<(u32, u32)>,
+        extensions: Option<(u32, u32)>,
+    },
     /// Not JSON, or neither data nor errors: nothing merged
     Invalid,
 }
@@ -553,6 +556,7 @@ impl<'p, 's> Run<'p, 's> {
                 self.merge(i, parsed.data);
                 Completion::Done {
                     errors: parsed.errors,
+                    extensions: parsed.extensions,
                 }
             }
             None => Completion::Invalid,
@@ -652,7 +656,12 @@ impl<'p, 's> Run<'p, 's> {
 
     /// Writes the client response and gives the arena back.
     /// The client response, and how many errors it has.
-    pub fn finish(mut self) -> (Vec<u8>, usize) {
+    pub fn finish(self) -> (Vec<u8>, usize) {
+        self.finish_with(&[])
+    }
+
+    /// `finish` with the response's `extensions`, a JSON object (none when empty).
+    pub fn finish_with(mut self, extensions: &[u8]) -> (Vec<u8>, usize) {
         let hint = self
             .program
             .output_hint
@@ -667,7 +676,7 @@ impl<'p, 's> Run<'p, 's> {
                 .object(self.program.widths[class as usize] as usize);
             self.root = Cell::Object { class, first };
         }
-        let error_count = crate::write::response(&mut self, &mut out);
+        let error_count = crate::write::response(&mut self, extensions, &mut out);
         self.program
             .output_hint
             .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);

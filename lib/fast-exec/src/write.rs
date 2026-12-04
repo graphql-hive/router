@@ -8,7 +8,7 @@ use crate::run::{write_cell_raw, Run};
 use crate::store::Cell;
 
 /// `{"data":…,"errors":[…]}`; returns how many errors it wrote
-pub fn response(run: &mut Run, out: &mut Vec<u8>) -> usize {
+pub fn response(run: &mut Run, extensions: &[u8], out: &mut Vec<u8>) -> usize {
     out.extend_from_slice(b"{\"data\":");
     let mut w = Writer {
         run,
@@ -36,6 +36,10 @@ pub fn response(run: &mut Run, out: &mut Vec<u8>) -> usize {
             out.extend_from_slice(b"{\"message\":\"Value is not a valid enum value\"}");
         }
         out.push(b']');
+    }
+    if !extensions.is_empty() {
+        out.extend_from_slice(b",\"extensions\":");
+        out.extend_from_slice(extensions);
     }
     out.push(b'}');
     run.s.error_count + enum_errors as usize
