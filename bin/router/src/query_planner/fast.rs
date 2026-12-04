@@ -1,6 +1,7 @@
 //! Plans with the fast planner (`fast-qp`) and turns its plan into a router plan. Anything it
 //! doesn't cover yet gives `None`, and the router's own planner plans that operation.
 
+use crate::executor::execution::operation_name::OperationNameForwardConfig;
 use std::collections::HashMap;
 
 use fast_qp::{cond, op, plan, print, schema};
@@ -48,22 +49,28 @@ impl FastSchema {
 
     /// The fast pipeline's program for `query`, built once per (text, operation name), or the
     /// reason the fast pipeline can't run it.
+    ///
+    /// `forwarded` is the operation's name and which subgraphs get it, the name is part of the
+    /// request text, so it's baked in here.
     pub fn program(
         &self,
         query: &str,
         operation_name: Option<&str>,
+        forwarded: Option<(&str, &OperationNameForwardConfig)>,
     ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
         use std::hash::Hash;
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
         query.hash(&mut hasher);
         operation_name.hash(&mut hasher);
         let key = hasher.digest128();
-        self.programs.get_with(key, || self.build_program(query))
+        self.programs
+            .get_with(key, || self.build_program(query, forwarded))
     }
 
     fn build_program(
         &self,
         query: &str,
+        forwarded: Option<(&str, &OperationNameForwardConfig)>,
     ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
         if query.contains("@defer") {
             return Err("@defer");
@@ -87,7 +94,11 @@ impl FastSchema {
             return Err("@fromContext or interface objects");
         }
         let requests = print::requests(&p);
-        Ok(std::sync::Arc::new(fast_exec::build(s, &p, &requests)))
+        let mut program = fast_exec::build(s, &p, &requests);
+        if let Some((name, config)) = forwarded {
+            name_requests(&mut program, name, config);
+        }
+        Ok(std::sync::Arc::new(program))
     }
 
     /// The plan for `query`, the client's document, `None` for what isn't covered yet.
@@ -642,5 +653,56 @@ mod tests {
             )
             .unwrap();
         insta::assert_snapshot!(plan.into_executable(&state).to_string());
+    }
+}
+
+/// Names each request the forwarding config picks `<name>__<fetch id>`, in its text and as
+/// `operationName`. Fetch ids start at 2, as the usual pipeline counts them.
+fn name_requests(
+    program: &mut fast_exec::Program,
+    name: &str,
+    config: &OperationNameForwardConfig,
+) {
+    const HEAD: &[u8] = b"{\"query\":\"";
+    for (i, r) in program.requests.iter_mut().enumerate() {
+        if !config.should_forward(&r.sg_name) {
+            continue;
+        }
+        let Some(text) = r.head.strip_prefix(HEAD) else {
+            continue;
+        };
+        let full = format!("{name}__{}", i + 2);
+        let mut quoted = Vec::with_capacity(full.len() + 2);
+        let _ = sonic_rs::to_writer(&mut quoted, &full);
+        let mut head = Vec::with_capacity(r.head.len() + 2 * full.len() + 32);
+        head.extend_from_slice(b"{\"operationName\":");
+        head.extend_from_slice(&quoted);
+        head.extend_from_slice(b",\"query\":\"");
+        // `{…}` has no keyword yet, `query(…)` and `mutation(…)` take the name after it
+        let keyword = [&b"query"[..], b"mutation"]
+            .into_iter()
+            .find(|k| text.starts_with(k));
+        let rest = match keyword {
+            Some(k) => {
+                head.extend_from_slice(k);
+                &text[k.len()..]
+            }
+            None => {
+                head.extend_from_slice(if program.mutation {
+                    b"mutation"
+                } else {
+                    b"query"
+                });
+                &text[..]
+            }
+        };
+        head.push(b' ');
+        // the name inside the text, without its quotes
+        head.extend_from_slice(&quoted[1..quoted.len() - 1]);
+        if rest.first() == Some(&b'{') {
+            head.push(b' ');
+        }
+        head.extend_from_slice(rest);
+        r.head = head.into_boxed_slice();
     }
 }
