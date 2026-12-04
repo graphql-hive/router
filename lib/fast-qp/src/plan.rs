@@ -605,7 +605,7 @@ fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
 }
 
 /// The `@include` / `@skip` directives in `d`, one span each.
-fn cond_dirs(op: &Op, d: Span) -> Vec<Span> {
+pub(crate) fn cond_dirs(op: &Op, d: Span) -> Vec<Span> {
     let (text, base) = (op.text(d).as_bytes(), d.0 as usize);
     let mut out = Vec::new();
     let mut i = 0;
