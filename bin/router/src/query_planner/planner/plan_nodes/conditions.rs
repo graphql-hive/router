@@ -4,7 +4,9 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use serde::{Deserialize, Serialize};
 
-use crate::query_planner::ast::{selection_item::SelectionItem, selection_set::SelectionSet};
+use crate::query_planner::ast::{
+    fragment::FragmentDefinition, selection_item::SelectionItem, selection_set::SelectionSet,
+};
 
 /// Variables that all have to say yes: every `include_if` is `true` and no `skip_if` is. An
 /// empty group always holds. `new` keeps the names sorted, and never one in both.
@@ -120,9 +122,18 @@ pub fn run_if<'a>(
     around: &ConditionGroup,
     selection_sets: impl IntoIterator<Item = &'a SelectionSet>,
 ) -> Option<Vec<ConditionGroup>> {
+    run_if_in(around, selection_sets, &[])
+}
+
+/// `run_if` for selections of a document with `fragments`, its spreads count by what's in them.
+pub fn run_if_in<'a>(
+    around: &ConditionGroup,
+    selection_sets: impl IntoIterator<Item = &'a SelectionSet>,
+    fragments: &[FragmentDefinition],
+) -> Option<Vec<ConditionGroup>> {
     let mut groups = Vec::new();
     for selection_set in selection_sets {
-        groups.extend(asked_for_when(selection_set));
+        groups.extend(asked_for_when(selection_set, fragments));
     }
     any_of(
         groups
@@ -134,7 +145,10 @@ pub fn run_if<'a>(
 
 /// When any item is asked for, as groups. A field with no condition makes it always (an empty
 /// group), so most selection sets stop at their first field.
-fn asked_for_when(selection_set: &SelectionSet) -> Vec<ConditionGroup> {
+fn asked_for_when(
+    selection_set: &SelectionSet,
+    fragments: &[FragmentDefinition],
+) -> Vec<ConditionGroup> {
     let mut groups = Vec::new();
     for item in &selection_set.items {
         let (include_if, skip_if, inner) = match item {
@@ -144,7 +158,12 @@ fn asked_for_when(selection_set: &SelectionSet) -> Vec<ConditionGroup> {
                 &fragment.skip_if,
                 Some(&fragment.selections),
             ),
-            SelectionItem::FragmentSpread(_) => return vec![ConditionGroup::default()],
+            SelectionItem::FragmentSpread(name) => {
+                match fragments.iter().find(|fragment| fragment.name == *name) {
+                    Some(fragment) => (&None, &None, Some(&fragment.selection_set)),
+                    None => return vec![ConditionGroup::default()],
+                }
+            }
         };
         // `@include(if: $a) @skip(if: $a)` is never asked for
         let Some(own) = ConditionGroup::new(
@@ -156,7 +175,7 @@ fn asked_for_when(selection_set: &SelectionSet) -> Vec<ConditionGroup> {
         match inner {
             None => groups.push(own),
             Some(inner) => groups.extend(
-                asked_for_when(inner)
+                asked_for_when(inner, fragments)
                     .iter()
                     .filter_map(|group| own.and(group)),
             ),

@@ -7,12 +7,12 @@ use graphql_tools::parser::query as parser;
 use crate::query_planner::{
     ast::{
         document::Document, fragment::FragmentDefinition, operation::PlanningFetchOperation,
-        requires::RequiresSelectionSet, selection_set::SelectionSet,
+        requires::RequiresSelectionSet, selection_item::SelectionItem, selection_set::SelectionSet,
     },
     planner::plan_nodes::{
-        custom_scalar_paths_for_document, BatchFetchNode, EntityBatch, EntityBatchAlias, FetchId,
-        FetchIdList, FetchNode, FlattenNode, FlattenNodePath, PathSegment, PlanNode, Planning,
-        QueryPlan, TypeCondition,
+        custom_scalar_paths_for_document, run_if_in, BatchFetchNode, ConditionGroup, EntityBatch,
+        EntityBatchAlias, FetchId, FetchIdList, FetchNode, FlattenNode, FlattenNodePath,
+        PathSegment, PlanNode, Planning, QueryPlan, TypeCondition,
     },
     state::supergraph_state::{OperationKind, SupergraphState},
     utils::parsing::safe_parse_operation,
@@ -38,11 +38,13 @@ impl FastSchema {
 
     /// The plan for `query`, the client's document, `None` for what isn't covered yet.
     pub fn plan(&self, query: &str, supergraph: &SupergraphState) -> Option<QueryPlan<Planning>> {
-        // not yet: `@defer`, and the fetch conditions `@skip`/`@include` need (`run_if`)
-        if ["@defer", "@skip", "@include"]
-            .iter()
-            .any(|directive| query.contains(directive))
-        {
+        // not yet: `@defer`
+        if query.contains("@defer") {
+            return None;
+        }
+        let conditional = query.contains("@include") || query.contains("@skip");
+        // the router's AST keeps only variable conditions, `if: false` would read as always
+        if conditional && has_literal_if(query) {
             return None;
         }
         let s = &self.schema;
@@ -107,7 +109,11 @@ impl FastSchema {
             let node = if !r.entity {
                 let document = document(&r.text)?;
                 let root = supergraph.expect_root_type_name(Some(&kind(&document)));
-                let fetch = fetch_node(id(i), service_name, document, root, depends_on, supergraph);
+                let mut fetch =
+                    fetch_node(id(i), service_name, document, root, depends_on, supergraph);
+                let document = &fetch.operation.document;
+                fetch.run_if =
+                    runs_when(conditional, document, [&document.operation.selection_set])?;
                 if at_root {
                     PlanNode::Fetch(Box::new(fetch))
                 } else {
@@ -123,6 +129,8 @@ impl FastSchema {
                     fetch_node(id(i), service_name, document, "", depends_on, supergraph);
                 let requires = requires(&p, &r.aliases[0].fetches)?;
                 fetch.requires = Some(RequiresSelectionSet::from(&requires));
+                let document = &fetch.operation.document;
+                fetch.run_if = runs_when(conditional, document, entities(document, "_entities"))?;
                 PlanNode::Flatten(FlattenNode {
                     path: path(&p, first.path),
                     node: Box::new(PlanNode::Fetch(Box::new(fetch))),
@@ -151,15 +159,18 @@ impl FastSchema {
                             merge_paths.push(at);
                         }
                     }
+                    let name = format!("_e{a}");
+                    let document = &fetch.operation.document;
+                    let run_if = runs_when(conditional, document, entities(document, &name))?;
                     aliases.push(EntityBatchAlias {
-                        alias: format!("_e{a}"),
+                        alias: name,
                         representations_variable_name: format!("__batch_reps_{a}"),
                         merge_paths: merge_paths.into(),
                         requires: RequiresSelectionSet::from(&requires(&p, &alias.fetches)?),
                         input_rewrites: None,
                         output_rewrites: None,
                         context: None,
-                        run_if: None,
+                        run_if,
                         entity_reuse: None,
                     });
                 }
@@ -187,6 +198,49 @@ impl FastSchema {
             .collect::<Vec<_>>();
         let node = (!nodes.is_empty()).then(|| PlanNode::sequence(nodes));
         QueryPlan::new(node).ok()
+    }
+}
+
+/// Whether `query` has an `if:` with a literal value, `@include(if: true)`.
+fn has_literal_if(query: &str) -> bool {
+    query.match_indices("if").any(|(at, _)| {
+        let rest = query[at + 2..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            return false;
+        };
+        let rest = rest.trim_start();
+        rest.starts_with("true") || rest.starts_with("false")
+    })
+}
+
+/// The selections of the `_entities` call aliased `key` (or not aliased, `_entities`).
+fn entities<'d>(document: &'d Document, key: &'d str) -> impl Iterator<Item = &'d SelectionSet> {
+    document
+        .operation
+        .selection_set
+        .items
+        .iter()
+        .filter_map(move |item| match item {
+            SelectionItem::Field(field) if field.selection_identifier() == key => {
+                Some(&field.selections)
+            }
+            _ => None,
+        })
+}
+
+/// A fetch's `run_if`: it runs when any field of `sets` is asked for. `None` (no plan) when it
+/// would never run, the router leaves such fetches out and we don't yet.
+fn runs_when<'d>(
+    conditional: bool,
+    document: &'d Document,
+    sets: impl IntoIterator<Item = &'d SelectionSet>,
+) -> Option<Option<Vec<ConditionGroup>>> {
+    if !conditional {
+        return Some(None);
+    }
+    match run_if_in(&ConditionGroup::default(), sets, &document.fragments) {
+        Some(groups) if groups.is_empty() => None,
+        run_if => Some(run_if),
     }
 }
 
@@ -377,14 +431,25 @@ mod tests {
     use super::FastSchema;
     use crate::query_planner::tests::testkit::read_supergraph_state;
 
-    /// The bench operations plan fully, and the plans are ones the executor takes. Not the ones
-    /// with `@include`/`@skip` yet, those wait for `run_if`.
+    /// The bench operations plan fully, and the plans are ones the executor takes.
     #[test]
     fn plans_the_bench_operations() {
         let cases = [
             (
                 "fixture/wfg/supergraph.graphql",
+                "fixture/wfg/query-1.graphql",
+            ),
+            (
+                "fixture/wfg/supergraph.graphql",
                 "fixture/wfg/query-2.graphql",
+            ),
+            (
+                "fixture/wfg/supergraph.graphql",
+                "fixture/wfg/mutation-1.graphql",
+            ),
+            (
+                "fixture/bfg/supergraph.graphql",
+                "fixture/bfg/operation-2.graphql",
             ),
             (
                 "fixture/bfg/supergraph.graphql",
@@ -427,6 +492,22 @@ mod tests {
         insta::assert_snapshot!(plan(
             r#"mutation { create(name: "x") { id name } double: multiply(by: 2) }"#
         ));
+    }
+
+    /// A fetch whose fields are all under `@include`/`@skip` runs only when one of them is on,
+    /// a batch alias the same.
+    #[test]
+    fn run_if_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let state = read_supergraph_state(path);
+        let plan = fast
+            .plan(
+                "query($skip: Boolean!, $include: Boolean!) { me { name reviews { product { upc ... on Product @skip(if: $skip) @include(if: $include) { name } } } } }",
+                &state,
+            )
+            .unwrap();
+        insta::assert_snapshot!(plan.into_executable(&state).to_string());
     }
 
     #[test]
