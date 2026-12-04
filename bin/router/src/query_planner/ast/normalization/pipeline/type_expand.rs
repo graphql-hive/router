@@ -5,7 +5,9 @@ use graphql_tools::parser::query::{
     SelectionSet, Subscription, TypeCondition,
 };
 
-use super::fused::{expand, Entry};
+use super::flatten_fragments;
+use super::fused::{expand, expand_deep, Lookup};
+use super::{flatten_matching_object_fragments, merge_fields, merge_inline_fragments};
 use crate::query_planner::{
     ast::normalization::{context::NormalizationContext, error::NormalizationError},
     state::supergraph_state::{SupergraphDefinition, SupergraphObjectType, SupergraphState},
@@ -73,7 +75,14 @@ pub fn type_expand(ctx: &mut NormalizationContext) -> Result<(), NormalizationEr
             }
         })?;
 
-        handle_selection_set(supergraph, subgraph_name, root, selection_set, true, &[])?;
+        handle_selection_set(
+            supergraph,
+            subgraph_name,
+            root,
+            selection_set,
+            true,
+            Lookup::default(),
+        )?;
     }
 
     Ok(())
@@ -88,7 +97,7 @@ pub(super) fn handle_selection_set(
     type_def: &SupergraphDefinition,
     selection_set: &mut SelectionSet<'static, String>,
     into_fields: bool,
-    entries: &[Entry],
+    lookup: Lookup<'_>,
 ) -> Result<(), NormalizationError> {
     let old_items = std::mem::take(&mut selection_set.items);
     let mut new_items = Vec::with_capacity(old_items.len());
@@ -152,7 +161,7 @@ pub(super) fn handle_selection_set(
                             possible_object_types,
                             field,
                             &mut new_items,
-                            entries,
+                            lookup,
                             match into_fields {
                                 true => None,
                                 false => Some(field_def.field_type.inner_type()),
@@ -176,7 +185,7 @@ pub(super) fn handle_selection_set(
                         inner_type_def,
                         &mut field.selection_set,
                         into_fields,
-                        entries,
+                        lookup,
                     )?;
                 }
                 new_items.push(Selection::Field(field));
@@ -191,7 +200,7 @@ pub(super) fn handle_selection_set(
                             type_def,
                             &mut frag.selection_set,
                             into_fields,
-                            entries,
+                            lookup,
                         )?;
                     }
                 } else {
@@ -201,7 +210,7 @@ pub(super) fn handle_selection_set(
                         type_def,
                         &mut frag.selection_set,
                         into_fields,
-                        entries,
+                        lookup,
                     )?;
                 }
                 new_items.push(Selection::InlineFragment(frag));
@@ -330,7 +339,7 @@ fn expand_to_objects(
     possible_object_types: &[&SupergraphObjectType],
     field: Field<'static, String>,
     new_items: &mut Vec<Selection<'static, String>>,
-    entries: &[Entry],
+    lookup: Lookup<'_>,
     done_for: Option<&str>,
 ) -> Result<(), NormalizationError> {
     // a copy for each type, the last one takes the field itself
@@ -339,24 +348,44 @@ fn expand_to_objects(
         let directives = new_field.directives.clone();
         if let Some(obj_field) = obj.fields.get(&new_field.name) {
             let inner_type_name = obj_field.field_type.inner_type();
-            // done for another type: the copy gets looked at again, so it has to be spelled out
-            if done_for != Some(inner_type_name) {
-                expand(&mut new_field.selection_set, entries);
-            }
-            if !new_field.selection_set.items.is_empty() && done_for != Some(inner_type_name) {
-                let inner_type_def = state.definitions.get(inner_type_name).ok_or_else(|| {
-                    NormalizationError::SchemaTypeNotFound {
-                        type_name: inner_type_name.to_string(),
+            if done_for.is_some_and(|done_for| done_for != inner_type_name) {
+                // done for the interface's type, and this object narrows it: the copy goes
+                // through every step again for its own type, like it does in the passes one
+                // after the other
+                match lookup.raw.and_then(|raw| raw.get(&new_field.position)) {
+                    // the text it was written with, flattened for the interface's type
+                    Some(raw) => {
+                        new_field.selection_set.span = Default::default();
+                        new_field.selection_set.items = raw.clone();
+                        flatten_fragments::handle_selection_set(
+                            state,
+                            subgraph_name,
+                            &mut None,
+                            type_def_of(state, done_for.unwrap_or_default())?,
+                            &mut new_field.selection_set,
+                        )?;
                     }
-                })?;
-                handle_selection_set(
+                    None => expand_deep(&mut new_field.selection_set, lookup.entries),
+                }
+                renormalize(
                     state,
                     subgraph_name,
-                    inner_type_def,
+                    inner_type_name,
                     &mut new_field.selection_set,
-                    done_for.is_none(),
-                    entries,
                 )?;
+            } else if done_for.is_none() {
+                expand(&mut new_field.selection_set, lookup.entries);
+                if !new_field.selection_set.items.is_empty() {
+                    let inner_type_def = type_def_of(state, inner_type_name)?;
+                    handle_selection_set(
+                        state,
+                        subgraph_name,
+                        inner_type_def,
+                        &mut new_field.selection_set,
+                        true,
+                        lookup,
+                    )?;
+                }
             }
         }
         new_items.push(Selection::InlineFragment(InlineFragment {
@@ -371,4 +400,51 @@ fn expand_to_objects(
     }
 
     Ok(())
+}
+
+fn type_def_of<'s>(
+    state: &'s SupergraphState,
+    type_name: &str,
+) -> Result<&'s SupergraphDefinition, NormalizationError> {
+    state
+        .definitions
+        .get(type_name)
+        .ok_or_else(|| NormalizationError::SchemaTypeNotFound {
+            type_name: type_name.to_string(),
+        })
+}
+
+/// The steps after `flatten_fragments` on the selections of a field of `type_name`, all the
+/// way down, on selections that were normalized for another type.
+fn renormalize(
+    state: &SupergraphState,
+    subgraph_name: Option<&str>,
+    type_name: &str,
+    selection_set: &mut SelectionSet<'static, String>,
+) -> Result<(), NormalizationError> {
+    if selection_set.items.is_empty() {
+        return Ok(());
+    }
+    let type_def = type_def_of(state, type_name)?;
+    handle_selection_set(
+        state,
+        subgraph_name,
+        type_def,
+        selection_set,
+        true,
+        Lookup::default(),
+    )?;
+    merge_inline_fragments::handle_selection_set(
+        state,
+        selection_set,
+        type_def,
+        merge_inline_fragments::Merge::Anywhere,
+        false,
+        true,
+    )?;
+    flatten_matching_object_fragments::handle_selection_set(state, selection_set, type_def)?;
+    if matches!(type_def, SupergraphDefinition::Object(_)) {
+        flatten_matching_object_fragments::flatten_field_selection_set(selection_set, type_name);
+    }
+    merge_fields::handle_selection_set(selection_set)
 }

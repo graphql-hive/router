@@ -2964,3 +2964,6 @@ mod tests {
 }
 #[cfg(test)]
 mod defer_tests;
+
+#[cfg(test)]
+mod fused_tests;

@@ -34,6 +34,16 @@ pub struct Fused<'s> {
     entries: Vec<Entry>,
     /// Places with more than one field, the only ones worth keeping.
     repeated: HashSet<Pos>,
+    /// The selections as written of fields that an object implementing their interface gives
+    /// a narrower type, by place: that object's copy is normalized again from them.
+    raw: HashMap<Pos, Vec<Selection<'static, String>>>,
+}
+
+/// What `type_expand` needs to know of `Fused`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Lookup<'a> {
+    pub entries: &'a [Entry],
+    pub raw: Option<&'a HashMap<Pos, Vec<Selection<'static, String>>>>,
 }
 
 /// The normalized selections of a field, kept for every copy of it.
@@ -78,6 +88,20 @@ pub(super) fn expand(selection_set: &mut SelectionSet<'static, String>, entries:
     selection_set.items = entries[index].items.clone();
 }
 
+/// Spells out every kept field of `selection_set`, all the way down.
+pub(super) fn expand_deep(selection_set: &mut SelectionSet<'static, String>, entries: &[Entry]) {
+    expand(selection_set, entries);
+    for selection in &mut selection_set.items {
+        match selection {
+            Selection::Field(field) => expand_deep(&mut field.selection_set, entries),
+            Selection::InlineFragment(fragment) => {
+                expand_deep(&mut fragment.selection_set, entries)
+            }
+            Selection::FragmentSpread(_) => {}
+        }
+    }
+}
+
 impl<'s> Fused<'s> {
     pub fn new(state: &'s SupergraphState, subgraph_name: Option<&'s str>) -> Self {
         Self {
@@ -86,6 +110,43 @@ impl<'s> Fused<'s> {
             done: HashMap::default(),
             entries: Vec::new(),
             repeated: HashSet::default(),
+            raw: HashMap::default(),
+        }
+    }
+
+    fn lookup(&self) -> Lookup<'_> {
+        Lookup {
+            entries: &self.entries,
+            raw: Some(&self.raw),
+        }
+    }
+
+    /// Keeps the selections of `field` as written when an object implementing `parent` gives
+    /// it a narrower type than `type_def`, see `raw`.
+    pub fn keep_raw_if_narrowed(
+        &mut self,
+        parent: &SupergraphDefinition,
+        field: &Field<'static, String>,
+        type_def: &SupergraphDefinition,
+    ) {
+        if !matches!(parent, SupergraphDefinition::Interface(_))
+            || self.raw.contains_key(&field.position)
+        {
+            return;
+        }
+        let Some(objects) = self.state.all_possible_types(parent.name()) else {
+            return;
+        };
+        let narrowed = objects.iter().any(|object| {
+            self.state
+                .definitions
+                .get(object)
+                .and_then(|object| object.fields().get(&field.name))
+                .is_some_and(|object_field| object_field.field_type.inner_type() != type_def.name())
+        });
+        if narrowed {
+            self.raw
+                .insert(field.position, field.selection_set.items.clone());
         }
     }
 
@@ -119,7 +180,7 @@ impl<'s> Fused<'s> {
             type_def,
             selection_set,
             false,
-            &self.entries,
+            self.lookup(),
         )?;
         merge_inline_fragments::handle_selection_set(
             state,
@@ -229,7 +290,7 @@ pub fn normalize_selections(
             root,
             selection_set,
             false,
-            &fused.entries,
+            fused.lookup(),
         )?;
         merge_inline_fragments::handle_selection_set(
             state,
@@ -249,14 +310,7 @@ pub fn normalize_selections(
 impl Kept {
     /// Spells out every kept field of `selection_set`, all the way down.
     pub fn expand_all(&self, selection_set: &mut SelectionSet<'static, String>) {
-        expand(selection_set, &self.entries);
-        for selection in &mut selection_set.items {
-            match selection {
-                Selection::Field(field) => self.expand_all(&mut field.selection_set),
-                Selection::InlineFragment(fragment) => self.expand_all(&mut fragment.selection_set),
-                Selection::FragmentSpread(_) => {}
-            }
-        }
+        expand_deep(selection_set, &self.entries);
     }
 
     /// `items` in our AST, with a skipped `__typename` in every composite field of a known type

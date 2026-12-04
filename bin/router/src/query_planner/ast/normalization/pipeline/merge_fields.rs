@@ -60,7 +60,7 @@ fn fields_equal<'a>(a: &Field<'a, String>, b: &Field<'a, String>) -> bool {
 /// others merged into, the selections are merged already, except where the two met, so only
 /// that is looked at again, see `Done`.
 #[inline]
-fn handle_selection_set(
+pub(super) fn handle_selection_set(
     selection_set: &mut SelectionSet<'static, String>,
 ) -> Result<(), NormalizationError> {
     merge(selection_set, Done::No, &[])

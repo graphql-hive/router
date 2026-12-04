@@ -157,6 +157,7 @@ fn process_field(
     })?;
 
     if let Some(fused) = fused {
+        fused.keep_raw_if_narrowed(parent_type_def, field, inner_type_def);
         return fused.field_children(field, inner_type_def);
     }
     handle_selection_set(

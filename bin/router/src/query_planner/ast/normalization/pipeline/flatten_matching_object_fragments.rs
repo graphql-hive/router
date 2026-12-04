@@ -77,7 +77,7 @@ pub fn flatten_matching_object_fragments(
 }
 
 #[inline]
-fn handle_selection_set<'a>(
+pub(super) fn handle_selection_set<'a>(
     state: &SupergraphState,
     selection_set: &mut SelectionSet<'a, String>,
     parent_type_def: &SupergraphDefinition,
