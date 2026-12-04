@@ -111,6 +111,16 @@ impl Arena {
         &self.items[start as usize..(start + len) as usize]
     }
 
+    /// The JSON of a scalar cell as the subgraph wrote it, quotes and all. Type names and enum
+    /// values are compared this way: they never need escapes.
+    #[inline]
+    pub fn raw(&self, cell: Cell) -> Option<&[u8]> {
+        let Cell::Raw(span) = cell else {
+            return None;
+        };
+        Some(self.json(span))
+    }
+
     /// The string in a cell without its quotes, when it has no escapes. Type names and enum
     /// values never have any.
     #[inline]

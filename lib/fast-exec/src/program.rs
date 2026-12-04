@@ -888,10 +888,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             return id;
         }
         let s = self.s;
-        let mut names: Vec<Box<[u8]>> = vec![s.type_name(t).as_bytes().into()];
+        let mut names: Vec<Box<[u8]>> = vec![quoted(s.type_name(t))];
         for o in s.possible_all(t) {
             if o != t {
-                names.push(s.type_name(o).as_bytes().into());
+                names.push(quoted(s.type_name(o)));
             }
         }
         let id = self.type_sets.len() as u32;
@@ -923,10 +923,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 if out.iter().any(|o| o.types == types.as_slice().into()) {
                     continue;
                 }
-                let names = types
-                    .iter()
-                    .map(|&t| s.type_name(t).as_bytes().into())
-                    .collect();
+                let names = types.iter().map(|&t| quoted(s.type_name(t))).collect();
                 out.push(Rep {
                     names,
                     types: types.into(),
@@ -1171,7 +1168,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 if child_class != NO_CLASS {
                     for t in s.possible_all(ret) {
                         let l = self.layout(group, child_class, t);
-                        types.push((s.type_name(t).as_bytes().into(), t, l));
+                        types.push((quoted(s.type_name(t)), t, l));
                     }
                 }
                 self.children[idx as usize].types = types.into();
@@ -1184,8 +1181,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         Some(&i) => i,
                         None => {
                             let i = self.enums.len() as u32;
-                            self.enums
-                                .push(values.iter().map(|v| v.as_bytes().into()).collect());
+                            self.enums.push(values.iter().map(|v| quoted(v)).collect());
                             self.enum_ids.insert(ret, i);
                             i
                         }
@@ -1221,6 +1217,15 @@ impl Entry {
             None => &self.key[..self.key_len as usize],
         }
     }
+}
+
+/// `"name"`: type names and enum values are compared with the raw JSON string, quotes and all
+fn quoted(name: &str) -> Box<[u8]> {
+    let mut q = Vec::with_capacity(name.len() + 2);
+    q.push(b'"');
+    q.extend_from_slice(name.as_bytes());
+    q.push(b'"');
+    q.into()
 }
 
 fn key_window(key: &str) -> ([u8; KEY_WINDOW], u8, Option<Box<[u8]>>) {
