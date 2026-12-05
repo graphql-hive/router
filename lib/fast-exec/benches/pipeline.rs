@@ -297,6 +297,22 @@ fn main() {
             (b + c).as_secs_f64() * 100.0 / a.as_secs_f64()
         );
 
+        // plan memory: bytes the built program keeps
+        let o = op::parse(w.query, &s).unwrap();
+        let p = plan::plan(&s, &o);
+        let reqs = print::requests(&p);
+        LIVE.store(0, Ordering::Relaxed);
+        COUNTING.store(true, Ordering::Relaxed);
+        let kept = build(&s, &p, &reqs);
+        COUNTING.store(false, Ordering::Relaxed);
+        let reqs_bytes: usize = reqs.iter().map(|r| r.text.len()).sum();
+        println!(
+            "  plan memory: program {} bytes, of which request text {} bytes",
+            LIVE.load(Ordering::Relaxed),
+            reqs_bytes
+        );
+        drop(kept);
+
         // warm
         for _ in 0..100 {
             replay(&program, &s, w.variables, &bodies);
