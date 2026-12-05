@@ -294,6 +294,9 @@ impl<'p, 's> Run<'p, 's> {
             let mut targets = std::mem::take(&mut self.s.targets[i as usize]);
             targets.resize_with(aliases.len(), Vec::new);
             let mut any = false;
+            // the alias whose walk is in `found`: aliases of one request often walk the same
+            // paths, and nothing merges between them
+            let mut walked: Option<&Alias> = None;
             for (a, alias) in aliases.iter().enumerate() {
                 let mut t = std::mem::take(&mut targets[a]);
                 t.clear();
@@ -305,8 +308,12 @@ impl<'p, 's> Run<'p, 's> {
                 comma = true;
                 body.extend_from_slice(&alias.var_key);
                 body.push(b'[');
-                if self.holds(&alias.when) && self.collect(alias, &mut body, &mut t) > 0 {
-                    any = true;
+                if self.holds(&alias.when) {
+                    let same = walked.is_some_and(|w| w.paths == alias.paths);
+                    walked = Some(alias);
+                    if self.collect(alias, same, &mut body, &mut t) > 0 {
+                        any = true;
+                    }
                 }
                 body.push(b']');
                 targets[a] = t;
@@ -324,12 +331,21 @@ impl<'p, 's> Run<'p, 's> {
 
     /// Finds the entity targets of an alias and writes their representations into `body`,
     /// each distinct one once. Returns how many it wrote.
-    fn collect(&mut self, alias: &Alias, body: &mut Vec<u8>, targets: &mut Vec<(u32, u32)>) -> u32 {
+    /// `walked`: `found` already holds what this alias's paths lead to.
+    fn collect(
+        &mut self,
+        alias: &Alias,
+        walked: bool,
+        body: &mut Vec<u8>,
+        targets: &mut Vec<(u32, u32)>,
+    ) -> u32 {
         self.s.seen.clear();
         let mut found = std::mem::take(&mut self.s.found);
-        found.clear();
-        for path in alias.paths.iter() {
-            self.walk(path, &mut found);
+        if !walked {
+            found.clear();
+            for path in alias.paths.iter() {
+                self.walk(path, &mut found);
+            }
         }
         let mut count = 0u32;
         let typename = self.program.classes[alias.class as usize].typename;
