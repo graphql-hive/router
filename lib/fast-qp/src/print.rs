@@ -434,6 +434,32 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
     }
 }
 
+/// The leaves printed in one selection, to print each only once: where each sits in the
+/// output, by its text's hash
+#[derive(Default)]
+struct Leaves(FxMap<u64, (u32, u32)>);
+
+impl Leaves {
+    /// Whether `out[start..]` repeats a leaf printed before; remembered when it doesn't. A
+    /// hash shared by two different leaves keeps the first: the second may print twice,
+    /// which is still a valid selection.
+    fn repeated(&mut self, out: &str, start: usize) -> bool {
+        use std::hash::BuildHasher;
+        let text = &out[start..];
+        let h = std::hash::BuildHasherDefault::<crate::lex::Fx>::default().hash_one(text);
+        match self.0.entry(h) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let (s, e) = *e.get();
+                out[s as usize..e as usize] == *text
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((start as u32, out.len() as u32));
+                false
+            }
+        }
+    }
+}
+
 struct Printer<'a, 'p> {
     p: &'a Plan<'p, 'p>,
     cls: &'a Classes,
@@ -517,7 +543,7 @@ impl<'a, 'p> Printer<'a, 'p> {
     /// `{...}` for the children of `n`, at a position of type `ty`.
     fn set(&mut self, n: u32, ty: TypeId) {
         self.out.push('{');
-        let mut seen = FxMap::default();
+        let mut seen = Leaves::default();
         let mut first = true;
         self.items(n, ty, &mut seen, &mut first);
         self.out.push('}');
@@ -532,7 +558,7 @@ impl<'a, 'p> Printer<'a, 'p> {
 
     /// Prints the children of `n` into the current selection. Pieces used once
     /// are opened in place, so identical leaves from different fragments merge.
-    fn items(&mut self, n: u32, ty: TypeId, seen: &mut FxMap<String, ()>, first: &mut bool) {
+    fn items(&mut self, n: u32, ty: TypeId, seen: &mut Leaves, first: &mut bool) {
         let (p, op, s) = (self.p, self.p.op, self.p.s);
         for c in p.children(n) {
             let kind = p.nodes[c as usize].kind;
@@ -572,28 +598,33 @@ impl<'a, 'p> Printer<'a, 'p> {
             match kind {
                 PKind::Root => {}
                 PKind::Field(_) | PKind::Added(_) | PKind::Req(_) | PKind::Typed(..) => {
-                    let mut head = String::new();
+                    // written straight out; a repeated leaf is taken back below
+                    let was_first = *first;
+                    let mark = self.out.len();
+                    self.sep(first);
+                    let start = self.out.len();
+                    let head = &mut self.out;
                     let name = match kind {
                         PKind::Field(fid) | PKind::Typed(fid, _) => {
                             let f = &op.fields[fid as usize];
                             if let PKind::Typed(_, t) = kind {
-                                head.push_str(&crate::plan::typed_alias(
-                                    op.keys.name(f.key),
-                                    s.type_name(t),
-                                ));
+                                // `typed_alias`
+                                head.push_str(op.keys.name(f.key));
+                                head.push_str("__");
+                                head.push_str(s.type_name(t));
                                 head.push(':');
                             } else if let Some(a) = f.alias {
                                 head.push_str(op.text(a));
                                 head.push(':');
                             }
                             head.push_str(op.text(f.name_span));
-                            push_min(&mut head, op.text(f.args));
+                            push_min(head, op.text(f.args));
                             if !s.ctx_args.is_empty() && ty != NONE {
-                                ctx_args(p, self.sg, ty, f.name, &mut head);
+                                ctx_args(p, self.sg, ty, f.name, head);
                             }
                             if f.dirs.0 != f.dirs.1 {
                                 head.push(' ');
-                                push_min(&mut head, op.text(f.dirs));
+                                push_min(head, op.text(f.dirs));
                             }
                             f.name
                         }
@@ -604,10 +635,10 @@ impl<'a, 'p> Printer<'a, 'p> {
                         PKind::Req(i) => {
                             let (nm, args) = &p.reqf[i as usize];
                             let name = s.names.name(*nm);
-                            head.push_str(&crate::plan::req_alias(name, args));
+                            crate::plan::push_req_alias(head, name, args);
                             head.push(':');
                             head.push_str(name);
-                            push_min(&mut head, args);
+                            push_min(head, args);
                             *nm
                         }
                         _ => unreachable!(),
@@ -617,14 +648,12 @@ impl<'a, 'p> Printer<'a, 'p> {
                             self.keys.push(KeyStep::Leaf(c));
                         }
                         // same leaf twice in one selection: once is enough
-                        if seen.insert(head.clone(), ()).is_none() {
-                            self.sep(first);
-                            self.out.push_str(&head);
+                        if seen.repeated(&self.out, start) {
+                            self.out.truncate(mark);
+                            *first = was_first;
                         }
                         continue;
                     }
-                    self.sep(first);
-                    self.out.push_str(&head);
                     let child = if ty == NONE {
                         NONE
                     } else {
