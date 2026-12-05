@@ -452,26 +452,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
             })
             .collect();
+        // the builder's own maps, sized from the plan so they don't grow step by step (none of
+        // them stays in the program)
+        let nodes = p.nodes.len();
+        let sets = op.sets.len();
         let mut b = Builder {
             s,
             p,
             op,
             key_names: Vec::new(),
-            key_ids: FxMap::default(),
+            key_ids: map(op.fields.len()),
             classes: Vec::new(),
             set_lists: FxMap::default(),
             path_class: vec![NO_CLASS; p.paths.nodes.len()],
-            walked: FxMap::default(),
+            walked: map(nodes),
             final_ids: Vec::new(),
             classes_out: Vec::new(),
             vars,
             conds: vec![Box::new([])],
             cond_ids: FxMap::default(),
-            groups: FxMap::default(),
+            groups: map(sets),
             group_list: Vec::new(),
             root_group: 0,
             layouts: Vec::new(),
-            layout_ids: FxMap::default(),
+            layout_ids: map(sets),
             pos_ret: NONE,
             guards: vec![Box::new([])],
             guard_ids: FxMap::default(),
@@ -481,7 +485,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             type_list_ids: FxMap::default(),
             narrowed: FxMap::default(),
             masks: Vec::new(),
-            children_ids: FxMap::default(),
+            children_ids: map(sets),
             type_names: Vec::new(),
             type_name_ids: FxMap::default(),
             cond_types: FxMap::default(),
@@ -1396,7 +1400,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         let s = self.s;
         let mut names: Vec<Box<[u8]>> = vec![quoted(s.type_name(t))];
-        for o in s.possible_all(t) {
+        for &o in s.possible_all(t) {
             if o != t {
                 names.push(quoted(s.type_name(o)));
             }
@@ -1481,7 +1485,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     let mut of = Vec::new();
                     self.rep_fields(osub, child, nullable, &mut of);
                     let ty = s.type_of_name.get(t).copied().unwrap_or(NONE);
-                    let mut types = s.possible_all(ty);
+                    let mut types = s.possible_all(ty).to_vec();
                     types.push(ty);
                     types.sort_unstable();
                     on.push((types.into(), of.into()));
@@ -1932,6 +1936,10 @@ impl Entry {
             long_key: self.long_key.clone(),
         }
     }
+}
+
+fn map<K, V>(n: usize) -> FxMap<K, V> {
+    FxMap::with_capacity_and_hasher(n, Default::default())
 }
 
 /// Whether object type `o` is in `possible` (sorted by type)
