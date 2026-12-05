@@ -436,6 +436,9 @@ scratch! {
     layout_bufs: Vec<Box<LayoutBufs>>,
 }
 
+/// One part of a key's places: (places mask, field definition, its types)
+type Part = (u64, Option<(u32, u32)>, Vec<TypeId>);
+
 /// `layout`'s buffers, one set per nesting depth (a layout builds its children's layouts
 /// in the middle of its own)
 #[derive(Default)]
@@ -449,7 +452,7 @@ struct LayoutBufs {
     sub: Vec<(u32, u32)>,
     /// (key, place) pairs
     by_key: Vec<(u32, u32)>,
-    parts: Vec<(u64, Option<(u32, u32)>, Vec<TypeId>)>,
+    parts: Vec<Part>,
 }
 
 thread_local! {
@@ -508,6 +511,8 @@ struct Builder<'a, 's, 'o> {
     cond_types: FxMap<u32, TypeId>,
     /// per key id, a scratch index while one class groups its keys, else u32::MAX
     key_slot: Vec<u32>,
+    /// boxed: taking one and putting it back moves a pointer, not seven vectors
+    #[allow(clippy::vec_box)]
     layout_bufs: Vec<Box<LayoutBufs>>,
     children: Vec<Children>,
     enums: Vec<Box<[Box<[u8]>]>>,
@@ -1787,7 +1792,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     fn narrow_new(&mut self, tset: u32, t: TypeId) -> Option<u32> {
         let base: &[TypeId] = if tset == 0 {
-            &self.pos_types
+            self.pos_types
         } else {
             &self.guards[tset as usize]
         };
@@ -2021,16 +2026,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 self.named = named;
             }
             let mut key_dup = NO_DUP;
-            for pi in 0..parts.len() {
-                let mask = parts[pi].0;
-                let (guard, rep) =
-                    if parts[pi].2.is_empty() || parts[pi].2.len() == self.pos_types.len() {
-                        (0, self.pos_types[0])
-                    } else {
-                        let t = parts[pi].2.clone().into_boxed_slice();
-                        let rep = t[0];
-                        (self.guard(t), rep)
-                    };
+            for (mask, _, types) in parts.iter() {
+                let mask = *mask;
+                let (guard, rep) = if types.is_empty() || types.len() == self.pos_types.len() {
+                    (0, self.pos_types[0])
+                } else {
+                    let t = types.clone().into_boxed_slice();
+                    let rep = t[0];
+                    (self.guard(t), rep)
+                };
                 places.clear();
                 places.extend(
                     kg.iter()
@@ -2063,7 +2067,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 } else {
                     NO_DUP
                 };
-                let Some(template) = self.entry(rep, f.name, name, sc, child_class, &sub) else {
+                let Some(template) = self.entry(rep, f.name, name, sc, child_class, sub) else {
                     continue;
                 };
                 for &i in places.iter().take(written) {
