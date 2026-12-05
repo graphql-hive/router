@@ -1131,3 +1131,24 @@ problem, not a general one. Doing the replay once per distinct outcome and stamp
 path would cut most of it, but the outcome depends on a lot of planner state: `same_field` and
 `unit_keys` per node, typed paths (`fpath`), the filter stack, pending keys, requires providers
 already in a fetch, defer blocks.
+
+Corpus check of tonight's work (fast path, all 69,196 corpus rows, a throwaway dumper hashing
+the printed requests and a numbering-free program shape; 8bb2cbf33 vs HEAD): 69,191 plan on
+both, the other 5 are multi-operation documents both reject. Two print differently, only in
+which equal-content piece represents a fragment (`_s15` → `_s0`, same body). Five build
+differently: two only in cell order, three get one extra layout identical to an existing one
+(the parser's set ids are a bit finer than the old signature). No response shape changed.
+
+Replay once and stamp, first look. After a unit lands in a fetch, its escapes replay under a
+fresh context, so that replay is a function of (unit, subgraph, type) plus where it lands. On
+wfg/query-1 5,986 of the 19,360 `escape_at` calls are exact repeats (same parent fetch, path,
+type, conditions, unit) that end at "already here". Skipping them up front through a map of
+what's placed: +12% plan time; keying every call costs more than the repeats do. The time is in
+the ~13k distinct placements, each building per-path nodes in a per-path fetch. Cutting that
+needs the plan to say "this fetch is that one at another path": replay nested escapes once per
+distinct fetch body (59 on query-1), and give the other fetches with that body the same root
+node and copies of its child fetches with paths rebased, instead of replaying. Print already
+groups same-root fetches into one alias and the executor already takes many paths per alias.
+The hard parts are the order (bodies fill up from several replays, so nested replays would have
+to wait until a level is done), requires providers, hops, defer blocks, typed paths in the
+second pass, and keyless escapes; a first version would only stamp plain entity fetches.
