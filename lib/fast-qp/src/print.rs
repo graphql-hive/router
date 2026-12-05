@@ -437,17 +437,13 @@ struct Printer<'a, 'p> {
     keys: Vec<KeyStep>,
 }
 
-/// A planned piece referenced from several places: (root, type, name, directives).
-fn shared_piece(p: &Plan, kind: PKind) -> Option<(u32, TypeId, String, (u32, u32))> {
+/// A planned piece referenced from several places: (root, type, the kind it's named after,
+/// directives). The name itself is `piece_name`'s, made only when it's printed.
+fn shared_piece(p: &Plan, kind: PKind) -> Option<(u32, TypeId, PKind, (u32, u32))> {
     match kind {
         PKind::Spread(v, sid) => {
             let var = &p.variants[v as usize];
-            Some((
-                var.root,
-                var.ty,
-                frag_name(p, v),
-                p.op.spreads[sid as usize].dirs,
-            ))
+            Some((var.root, var.ty, kind, p.op.spreads[sid as usize].dirs))
         }
         PKind::Shared(root, ty) => {
             // a piece that's just one other piece (`{ ...U }`) prints as that piece
@@ -459,10 +455,20 @@ fn shared_piece(p: &Plan, kind: PKind) -> Option<(u32, TypeId, String, (u32, u32
                     }
                 }
             }
-            Some((root, ty, format!("_s{root}"), (0, 0)))
+            Some((root, ty, kind, (0, 0)))
         }
-        PKind::Unit(root, ty) => Some((root, ty, format!("_u{root}"), (0, 0))),
+        PKind::Unit(root, ty) => Some((root, ty, kind, (0, 0))),
         _ => None,
+    }
+}
+
+/// The fragment name of a piece named after `kind` (`shared_piece`'s third)
+fn piece_name(p: &Plan, kind: PKind) -> String {
+    match kind {
+        PKind::Spread(v, _) => frag_name(p, v),
+        PKind::Shared(root, _) => format!("_s{root}"),
+        PKind::Unit(root, _) => format!("_u{root}"),
+        _ => unreachable!(),
     }
 }
 
@@ -532,6 +538,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                 }
                 let named = self.canon || self.uses.get(&root).copied().unwrap_or(0) > 1;
                 if named {
+                    let name = piece_name(p, name);
                     self.sep(first);
                     self.out.push_str("...");
                     self.out.push_str(&name);
