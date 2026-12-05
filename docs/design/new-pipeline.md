@@ -603,8 +603,8 @@ Executor (fast-exec)
 - [x] `collect`: path walk, fingerprint dedupe, representation writing
 - [x] no request for a fetch or alias with nothing to send
 - [x] merge of root and `_entities` bodies
-- [ ] subgraph error paths remapped to entity targets
-- [ ] entity reuse copying, never in mutations or after an error
+- [x] subgraph error paths remapped to entity targets
+- [x] entity reuse copying, never in mutations or after an error
 - [ ] client layouts, lazily built per concrete type
 - [ ] field order, including the conditional first occurrence
 - [x] null bubbling with buffer rewind, error paths on unwind
@@ -625,11 +625,11 @@ Measurements
 - [ ] `pipeline_benches` ported, new references checked against the current pipeline
 - [ ] `fast_plan_benches` extended with shapes, first execution, whole cold request
 - [ ] cold budget met on the five operations (goal 1)
-- [ ] warm CPU per request vs the current pipeline (goal 2)
+- [x] warm CPU per request vs the current pipeline (goal 2)
 - [ ] warm and cold vs the indexed pipeline on `kamil/flat-ast-h1-pool`, entity reuse on,
       inbound and outbound dedupe off (goal 3)
 - [ ] warm CPU and memory at least 20% under the indexed pipeline (goal 6)
-- [ ] plan memory per entry (goal 5)
+- [x] plan memory per entry (goal 5)
 
 ## Journal
 
@@ -793,3 +793,103 @@ answers with the usual planner's alias names), `root_typename_is_answered_withou
 Disk filled up again (the worktree's target reached 109 GiB, which `mbx gc` keeps since it's in
 use). With the user's OK: `mbx clean` and `mbx gc --max-size 0GiB`, and old session scratchpads
 dropped; 136 GB free after.
+
+### 2026-12-05: entity reuse, the last gate checks, full e2e
+
+| commit | what |
+|---|---|
+| 76ccd6c4e | entity reuse, and subgraph error paths under `_entities` remapped to their targets |
+| 77e3d4539 | the gate rejects subgraph APQ and WebSocket subgraph transport (the prebuilt bodies can't do either) |
+
+Entity reuse is built only with `build_with_reuse` (the router passes `entity_reuse`), never
+for mutations. An alias reuses a fetch from its dependency closure when a position there holds
+every leaf the alias wants (same response key, name and arguments, owned by that subgraph, so
+not through `@provides`) plus the key fields of its representations. The alias's own fields
+can't sit under a condition; sources skip theirs. At run time the source objects are
+fingerprinted the same way as representations, a target that matches gets the cells copied and
+leaves the request. Off after the first error.
+
+`bench_op` with reuse on: 6 → 4 requests, warm p50 53.6 → 52.3 µs, 40 → 28 allocations, peak
+94.4 → 91.8 KB. Cold build 36.0 → 46.3 µs (55 µs before positions were memoized per fetch).
+
+Strict e2e over the doc's suites: 297 of 344. Full `cargo test_e2e` with the switch on (not
+strict): 1011 of 1042. What's left:
+
+- telemetry (13, and one `circuit_breaker` span test): the fast pipeline has no plan-cache
+  metric and no operation text in spans and logs.
+- subgraph request text (17, in `issues`, `operation_name`, `query_plan_cache`): the cases
+  listed above.
+
+`cargo test_all`: 2451 of 2451.
+
+### 2026-12-05 (morning): measured against the goals
+
+Release builds (fat LTO) of this branch and of `kamil/flat-ast-h1-pool` (7ef1ee5e9), bench
+supergraph and operation, bench subgraphs on :4210, router on :4010, entity reuse on, inbound
+and outbound dedupe off on all three. Router CPU per request (`ps` CPU time over a 20 s wrk run,
+3 runs at one worker, 2 at all workers, they agree within 2%):
+
+| | 1 worker | all workers | req/s, 1 worker | RSS, all workers |
+|---|---:|---:|---:|---:|
+| current pipeline | 241 µs | 383 µs | 4,090 | 88–99 MB |
+| fast pipeline | 172 µs | 270 µs | 5,330 | 79–81 MB |
+| indexed pipeline | 164 µs | 268 µs | 5,740 | 82–88 MB |
+
+- **Goal 2 met**: 29% under the current pipeline at one worker and at all workers.
+- **Goal 6 not met**, on par with the indexed pipeline instead of 20% under it (5% over at one
+  worker, even at all workers).
+
+In process, `bench-fast` on both sides, `bench_op` with entity reuse:
+
+| | warm p50 | allocations | peak |
+|---|---:|---:|---:|
+| indexed (`pipeline_benches`, `PIPELINE_INDEXED=1 PIPELINE_ENTITY_REUSE=1`) | 49.5 µs | 58 | 93.5 KB |
+| fast-exec (`pipeline`, `REUSE=1`), before / after e8ea45d23 | 52.3 / 51.8 µs | 28 | 91.8 KB |
+
+(The indexed branch's `requests-reuse.json` reference was stale, its planner no longer sends
+`__typename` in the accounts request; blessed in a scratch worktree, output unchanged.)
+
+The indexed bench times more than ours (the whole `execute_query_plan` with the executor map,
+body building and a tokio round trip per fetch, ~3 µs of it in the mock transport), so the core
+gap is ~10%, not 5%. Where the time goes, from samply profiles of both benches bucketed by
+function:
+
+| | fast-exec | indexed |
+|---|---:|---:|
+| parsing and merging | ~19.5 µs | ~15.7 µs |
+| finding targets, fingerprints, representations | ~14.5 µs | ~10.4 µs |
+| writing the client response | ~11 µs | ~9.3 µs |
+
+- Parsing: same parser design (ported), plus `Arena::merge_object` (entity objects are parsed
+  into their own cells and merged into the targets after; ~1.5 µs) and the class key guesses.
+- Targets: ~465 objects walked per run, 130 of them twice by two aliases of one request; e8ea45d23
+  shares that walk (−0.8 µs). Left: 260 fingerprints of one entity, the per-target type-name
+  compare, and walking sources for reuse (`index_sources`) on top of the targets.
+- Writing: about the same per key; it's 87 KB and 1,657 keys either way.
+- Router level: ~41% kernel and another ~16% hyper and the HTTP server in both, so even a free
+  executor can't make the router 20% cheaper than the indexed one on this operation. Goal 6 is
+  reachable in process only, and needs ~12 µs off `bench_op`; no single change in the profile is
+  close to that.
+
+Allocations are 52% under the indexed pipeline (28 vs 58), peak bytes 2% under. The peak is the
+bodies (80 KB received) and the output (87 KB), which both pipelines hold; 20% under it means
+not holding a body or the output whole, which neither design does.
+
+**Goal 5 met**: bytes a cached entry keeps (counting allocator; the current pipeline's
+normalized operation after partition and `shrink_memory`, projection plan, executable plan; the
+fast program from `build_with_reuse`):
+
+| operation | current | fast program |
+|---|---:|---:|
+| bench | 21.4 KB | 14.0 KB |
+| wfg/query-1 | 161 MB | 1.73 MB |
+| wfg/query-2 | 41.6 MB | 3.40 MB |
+| bfg/operation-1 | 165 KB | 104 KB |
+| bfg/operation-2 | 923 KB | 320 KB |
+
+Caveat: the router's fast path still goes through normalization (validation, variable
+coercion), so today it keeps the normalize cache entry next to the program. Dropping that for
+fast requests is what turns these numbers into router memory.
+
+**Goal 1 not met** (parked, as before): bench op cold build 43 µs and first run 53 µs against
+parse + plan + print 46.5 µs, 207% over.
