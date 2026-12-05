@@ -773,3 +773,23 @@ Disk ran full once (ENOSPC in the e2e build): `mbx gc` freed 0.7 GB, `mbx gc --m
 and `4GiB` another 6.5 GB. mbx keeps 58 GB of target directories and 25 GB of incremental state
 it won't evict (most recently used), so free space stays around 7 GB.
 
+
+Fixed after that run:
+
+| commit | what | strict e2e |
+|---|---|---|
+| ec1b81d89 | every entity alias gets its representations variable, `[]` when it's off or has nothing (the text declares them all non-null) | `batched_calls_keep_their_fragment_condition`, `entity_calls_under_other_conditions_share_one_request` |
+| a30be186e | custom scalars that are arrays written as they came; lists fingerprinted item by item (all lists hashed the same before) | `issue_966_custom_scalar_root_and_abstract_paths` |
+| a6d185743 | a missing or null `@requires` field is sent as `null`; only a missing key field leaves the entity out | `issue_1669_*` |
+
+Warm `bench_op` after all three: p50 53.0 µs, 40 allocations, 94 KB peak (unchanged).
+
+Left in `issues`, request text only: `issue_1829_*` and `issue_1309_*` (key order in
+representations), `issue_966_custom_scalar_batched_entity_fetch` (its mock wants two aliases,
+the fast planner shares one), `requires_with_argument_conflict_after_entity_hop` (its mock
+answers with the usual planner's alias names), `root_typename_is_answered_without_a_subgraph`
+(`query{…}` for `{…}`).
+
+Disk filled up again (the worktree's target reached 109 GiB, which `mbx gc` keeps since it's in
+use). With the user's OK: `mbx clean` and `mbx gc --max-size 0GiB`, and old session scratchpads
+dropped; 136 GB free after.
