@@ -1118,3 +1118,16 @@ references. Fast paths for those (leaf id 0, empty text id 0, a resolved piece a
 hashing, 0635827a9): wfg −20%, the others −3–7%. `classes` is now 319 of
 620 µs on wfg/query-1. The way to drop it for real is the planner not building 718 copies of 59
 bodies, which is a planner change, not a print one.
+
+Why wfg/query-1 has 718 entity fetches for 59 distinct bodies: entity fetches are keyed by
+(subgraph, path, parent fetch) (`entity_fetch_v`), and each one gets a thin body of its own,
+`Root → On(T) → [Cond] → Unit(u)`. The units are planned once and shared (`escape_unit`); the
+bodies are just lists of unit references. query-1 spreads fragments 286 times in a deep tree,
+so the same units land at many paths, and each landing replays the unit's escapes at that path:
+993 escapes recorded, 19,360 replayed. `replay` is 79% of planning there (~2.1 of 2.7 ms),
+`escape_at` 50% (keys 14%, `find_or_add` 9%, reps 7%). The other fixtures replay fewer
+escapes than they record (query-2 25/16, bfg-2 245/164), so this is a fragment-heavy-operation
+problem, not a general one. Doing the replay once per distinct outcome and stamping it at each
+path would cut most of it, but the outcome depends on a lot of planner state: `same_field` and
+`unit_keys` per node, typed paths (`fpath`), the filter stack, pending keys, requires providers
+already in a fetch, defer blocks.
