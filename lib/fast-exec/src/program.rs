@@ -668,14 +668,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 Sel::Field(fid) => {
                     let f = &op.fields[fid as usize];
                     let k = self.key(op.keys.name(f.key));
-                    out.push((
-                        k,
-                        if op.set(f.set).is_empty() {
-                            NONE
-                        } else {
-                            f.set
-                        },
-                    ));
+                    // sets written the same way share a class, like a fragment's
+                    let child = if op.set(f.set).is_empty() {
+                        NONE
+                    } else {
+                        self.canon(f.set)
+                    };
+                    out.push((k, child));
                 }
                 Sel::Inline(i) => self.flatten(op.inlines[i as usize].set, out),
                 Sel::Spread(sp) => {
