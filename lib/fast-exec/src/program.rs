@@ -117,8 +117,10 @@ impl Key {
     }
 
     pub fn index_in(keys: &[Key], name: &str) -> u16 {
+        // bytes, not `name()`: no UTF-8 check per key compared
+        let name = name.as_bytes();
         keys.iter()
-            .position(|k| k.name() == name)
+            .position(|k| &k.quoted_key[1..k.quoted_key.len() - 1] == name)
             .map_or(NO_FIELD, |i| i as u16)
     }
 }
@@ -771,8 +773,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 continue;
             };
             let key = p.op.keys.name(p.op.fields[fid as usize].key);
-            if let Some(at) = keys.iter().position(|k| k.name() == key) {
-                cells.push(at as u16);
+            let at = Key::index_in(keys, key);
+            if at != NO_FIELD {
+                cells.push(at);
             }
         }
         cells.into()
