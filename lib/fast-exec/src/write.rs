@@ -6,7 +6,7 @@
 use crate::program::{EntryKind, Layout, KEY_WINDOW, NO_DUP, NO_FIELD};
 use crate::run::{write_cell_raw, Run};
 use crate::store::Cell;
-use fast_qp::schema::TypeId;
+use fast_qp::schema::{TypeId, NONE};
 
 /// `{"data":…,"errors":[…]}`; returns how many errors it wrote
 pub fn response(run: &mut Run, extensions: &[u8], out: &mut Vec<u8>) -> usize {
@@ -185,10 +185,14 @@ impl Writer<'_, '_, '_> {
             Cell::Object { class, first } if e.kind == EntryKind::Object => {
                 let program = self.run.program;
                 let children = &program.children[e.child as usize];
-                let types = &program.type_lists[children.types as usize];
+                if children.ty == NONE {
+                    return null(out);
+                }
+                let schema = self.run.schema;
+                let types = schema.possible_all(children.ty);
                 let layout = children.layout;
                 let ty = if types.len() == 1 {
-                    types[0].1
+                    types[0]
                 } else {
                     let tn = program.classes[class as usize].typename;
                     let name = if tn == NO_FIELD {
@@ -196,11 +200,16 @@ impl Writer<'_, '_, '_> {
                     } else {
                         self.run
                             .arena
-                            .raw(self.run.arena.cells[(first + tn as u32) as usize])
+                            .plain_str(self.run.arena.cells[(first + tn as u32) as usize])
                     };
-                    let names = &program.type_names;
-                    match name.and_then(|n| types.iter().find(|t| &*names[t.0 as usize] == n)) {
-                        Some(t) => t.1,
+                    let found = name.and_then(|n| {
+                        types
+                            .iter()
+                            .copied()
+                            .find(|&t| schema.type_name(t).as_bytes() == n)
+                    });
+                    match found {
+                        Some(t) => t,
                         None => return null(out),
                     }
                 };
