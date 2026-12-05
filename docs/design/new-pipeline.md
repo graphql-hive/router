@@ -1031,3 +1031,26 @@ Ruled out:
 Line-level profiles work again. Run `dsymutil` from `target/` with absolute paths (the debug
 map paths are relative to it), then `llvm-symbolizer --inlining`; the `.perf/linesym.py` helper
 does the rest.
+
+### 2026-12-05 (late night): variables and set ids from upstream
+
+Two more things the build worked out again, both now taken from where they're already known:
+
+- A request's variables come from the printer (`print::Request::vars`, f7293e8cf), not from
+  scanning the request text.
+- `canon` uses the parser's hash-consed selection set id (`Op::set_sig`, e31a5f2e5) instead of
+  building and hashing its own signature per set. Build −2–8% on all six ops (wfg/query-2
+  255 → 235 µs, bfg/operation-2 168 → 156 µs). Programs have the same shape everywhere; only the
+  order conditions get their ids in changed.
+
+Tried and at parity (reverted, programs identical):
+
+- `layout`: when every place of a key is unguarded, types split by field definition depend only
+  on (field type, field name), so memoize that split per build. −2% to +2%.
+- Representations: wfg/query-1 builds 221 reps, only 74 distinct by (type, key, requires,
+  subgraph, class). Memoizing `Rep::fields` as a shared `Arc<[RepField]>`: query-1 −3%,
+  mutation-1 −2%, the rest +0–2%. Not worth a public type change.
+
+On the bench op the build is mostly fixed cost per piece: 32 layout entries and 6 requests in
+7.7 µs. `requests` is 42% of it (reps 13%, `when` 5%, paths 4%), `layout` 23%. What's left is
+spread across many small things.
