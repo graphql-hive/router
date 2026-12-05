@@ -428,12 +428,12 @@ scratch! {
     enum_ids: FxMap<TypeId, u32>,
     type_set_ids: FxMap<TypeId, u32>,
     path_steps: Vec<Option<(Step, u32)>>,
-    class_kids: Vec<Box<[u32]>>,
+    class_kids: Vec<Box<[(u32, u16)]>>,
     named: Vec<u32>,
     chain: Vec<u32>,
     added_below: Vec<u8>;
     keep
-    layout_bufs: Vec<LayoutBufs>,
+    layout_bufs: Vec<Box<LayoutBufs>>,
 }
 
 /// `layout`'s buffers, one set per nesting depth (a layout builds its children's layouts
@@ -508,7 +508,7 @@ struct Builder<'a, 's, 'o> {
     cond_types: FxMap<u32, TypeId>,
     /// per key id, a scratch index while one class groups its keys, else u32::MAX
     key_slot: Vec<u32>,
-    layout_bufs: Vec<LayoutBufs>,
+    layout_bufs: Vec<Box<LayoutBufs>>,
     children: Vec<Children>,
     enums: Vec<Box<[Box<[u8]>]>>,
     enum_ids: FxMap<TypeId, u32>,
@@ -519,8 +519,8 @@ struct Builder<'a, 's, 'o> {
     positions: Vec<Option<Positions<'a>>>,
     /// per path node, its store step and the class under it, found once
     path_steps: Vec<Option<(Step, u32)>>,
-    /// per final class, its key ids in field order
-    class_kids: Vec<Box<[u32]>>,
+    /// per final class, (key id, field) sorted by key id
+    class_kids: Vec<Box<[(u32, u16)]>>,
     named: Vec<u32>,
     chain: Vec<u32>,
     /// per plan node: 0 not known yet, 1 nothing a fetch adds below it, 2 something
@@ -936,7 +936,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 };
                 keys.push(Key::new(&self.key_names[k as usize], child));
             }
-            self.class_kids.push(kids.iter().map(|k| k.0).collect());
+            let mut by_key: Vec<(u32, u16)> = kids
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.0, i as u16))
+                .collect();
+            by_key.sort_unstable();
+            self.class_kids.push(by_key.into());
             self.classes[c as usize].kids = kids;
             self.classes_out.push(Class {
                 keys: keys.into(),
@@ -1274,10 +1280,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The field of key id `k` in final class `class`
     fn field_of(&self, class: u32, k: u32) -> u16 {
-        self.class_kids[class as usize]
-            .iter()
-            .position(|&x| x == k)
-            .map_or(NO_FIELD, |i| i as u16)
+        let kids = &self.class_kids[class as usize];
+        kids.binary_search_by_key(&k, |e| e.0)
+            .map_or(NO_FIELD, |i| kids[i].1)
     }
 
     fn final_class(&mut self, c: u32) -> u32 {
@@ -1889,7 +1894,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             sub,
             by_key,
             parts,
-        } = &mut lb;
+        } = &mut *lb;
         occ.clear();
         for i in 0..self.group_list[group as usize].len() {
             let (set, cond) = self.group_list[group as usize][i];
