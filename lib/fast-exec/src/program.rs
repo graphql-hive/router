@@ -1693,21 +1693,29 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     fn narrow_new(&mut self, tset: u32, t: TypeId) -> Option<u32> {
-        let s = self.s;
-        let fits = |o: TypeId| o == t || has_object(&s.ty(t).possible, o);
         let base: &[TypeId] = if tset == 0 {
             &self.pos_types
         } else {
             &self.guards[tset as usize]
         };
-        let n = base.iter().filter(|&&o| fits(o)).count();
-        if n == base.len() {
+        // both sorted: walk the shorter, look each up in the longer
+        let objs = self.s.possible_all(t);
+        let (short, long) = if objs.len() < base.len() {
+            (objs, base)
+        } else {
+            (base, objs)
+        };
+        let kept: Box<[TypeId]> = short
+            .iter()
+            .copied()
+            .filter(|o| long.binary_search(o).is_ok())
+            .collect();
+        if kept.len() == base.len() {
             return Some(tset);
         }
-        if n == 0 {
+        if kept.is_empty() {
             return None;
         }
-        let kept: Box<[TypeId]> = base.iter().copied().filter(|&o| fits(o)).collect();
         Some(self.guard(kept))
     }
 
@@ -2081,11 +2089,6 @@ fn map<K, V>(n: usize) -> FxMap<K, V> {
 }
 
 /// Whether object type `o` is in `possible` (sorted by type)
-fn has_object(possible: &[(TypeId, u16)], o: TypeId) -> bool {
-    let i = possible.partition_point(|&(t, _)| t < o);
-    possible.get(i).is_some_and(|&(t, _)| t == o)
-}
-
 /// `"name"`: type names and enum values are compared with the raw JSON string, quotes and all
 fn quoted(name: &str) -> Box<[u8]> {
     let mut q = Vec::with_capacity(name.len() + 2);
