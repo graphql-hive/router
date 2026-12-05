@@ -36,6 +36,8 @@ pub struct Request {
     pub text: String,
     /// `KeyStep`s of each fragment the text defines, by root node
     pub pieces: Vec<(u32, Vec<KeyStep>)>,
+    /// The operation's variables the text uses, by declaration order (index into `Op::vars`)
+    pub vars: Vec<u16>,
 }
 
 /// Root fetches are their own request; entity fetches to the same subgraph in
@@ -72,6 +74,7 @@ pub fn requests(p: &Plan) -> Vec<Request> {
                     aliases: Vec::new(),
                     text: String::new(),
                     pieces: Vec::new(),
+                    vars: Vec::new(),
                 });
                 out.last_mut().unwrap()
             }
@@ -86,9 +89,10 @@ pub fn requests(p: &Plan) -> Vec<Request> {
         }
     }
     for r in out.iter_mut() {
-        let (text, keys, pieces) = print_request(p, &cls, r);
+        let (text, keys, pieces, vars) = print_request(p, &cls, r);
         r.text = text;
         r.pieces = pieces;
+        r.vars = vars;
         for (a, k) in r.aliases.iter_mut().zip(keys) {
             a.keys = k;
         }
@@ -107,13 +111,18 @@ fn root_type(p: &Plan, f: u32) -> TypeId {
     }
 }
 
-/// The request's text, each alias's `KeyStep`s and each fragment's
+/// The request's text, each alias's `KeyStep`s, each fragment's, and the variables it uses
 #[allow(clippy::type_complexity)]
 fn print_request(
     p: &Plan,
     cls: &Classes,
     r: &Request,
-) -> (String, Vec<Vec<KeyStep>>, Vec<(u32, Vec<KeyStep>)>) {
+) -> (
+    String,
+    Vec<Vec<KeyStep>>,
+    Vec<(u32, Vec<KeyStep>)>,
+    Vec<u16>,
+) {
     let mut pr = Printer::new(p, cls, false);
     let mut keys = Vec::with_capacity(r.aliases.len());
     pr.sg = r.sg;
@@ -170,11 +179,13 @@ fn print_request(
         vars.extend((0..r.aliases.len()).map(|i| format!("$__batch_reps_{i}:[_Any!]!")));
     }
     let used = used_vars(&body, &frag_text);
-    for (name, def) in &p.op.vars {
+    let mut var_ids = Vec::new();
+    for (i, (name, def)) in p.op.vars.iter().enumerate() {
         if used.iter().any(|u| *u == p.op.text(*name)) {
             let mut d = String::new();
             push_min(&mut d, p.op.text(*def));
             vars.push(d);
+            var_ids.push(i as u16);
         }
     }
     if !p.s.ctx_args.is_empty() {
@@ -197,7 +208,7 @@ fn print_request(
     } else {
         format!("{kind}({})", vars.join(","))
     };
-    (format!("{head}{body}{frag_text}"), keys, pieces)
+    (format!("{head}{body}{frag_text}"), keys, pieces, var_ids)
 }
 
 /// Directives without `@defer(...)`: deferring is the gateway's business,

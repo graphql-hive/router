@@ -1330,7 +1330,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             head.extend_from_slice(b"{\"query\":");
             json_string(&mut head, &r.text);
             head.extend_from_slice(b",\"variables\":{");
-            let vars = used_vars(&r.text, &self.vars);
+            // declared ones only, as the printer listed them: `vars` starts with them, in order
+            let vars: Box<[u16]> = r.vars.as_slice().into();
             let root_cells = if at_root && p.op.mutation {
                 self.root_cells(r)
             } else {
@@ -2203,24 +2204,6 @@ fn key_window(key: &str) -> ([u8; KEY_WINDOW], u8, Option<Box<[u8]>>) {
     window[2..len - 2].copy_from_slice(key.as_bytes());
     window[len - 2..len].copy_from_slice(b"\":");
     (window, len as u8, None)
-}
-
-/// The variables (by id) the text uses
-fn used_vars(text: &str, vars: &[Var]) -> Box<[u16]> {
-    let mut used = Vec::new();
-    for (i, _) in text.match_indices('$') {
-        let rest = &text[i + 1..];
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        let name = &rest[..end];
-        if let Some(v) = vars.iter().position(|v| &*v.name == name) {
-            if !used.contains(&(v as u16)) {
-                used.push(v as u16);
-            }
-        }
-    }
-    used.into()
 }
 
 /// `s` as a JSON string
