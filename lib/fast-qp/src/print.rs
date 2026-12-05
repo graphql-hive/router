@@ -332,7 +332,6 @@ pub fn classes(p: &Plan) -> Classes {
         p,
         id: vec![NONE; p.nodes.len()],
         cons: FxMap::default(),
-        codes: FxMap::default(),
         stack: Vec::new(),
         strs: FxMap::default(),
         reps: FxMap::default(),
@@ -352,10 +351,8 @@ pub fn classes(p: &Plan) -> Classes {
 struct ClassBuilder<'a, 'p> {
     p: &'a Plan<'p, 'p>,
     id: Vec<u32>,
-    /// node content: its children's codes
+    /// node content: its children's codes, two words each
     cons: FxMap<Vec<u64>, u32>,
-    /// child codes: (tag, a, b)
-    codes: FxMap<(u64, u64, u64), u32>,
     /// children's codes of the nodes being classed, innermost last
     stack: Vec<u64>,
     strs: FxMap<&'a str, u32>,
@@ -372,8 +369,9 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
         let p = self.p;
         let base = self.stack.len();
         for c in p.children(n) {
-            let code = self.code(c);
-            self.stack.push(code);
+            let (a, b) = self.code(c);
+            self.stack.push(a);
+            self.stack.push(b);
         }
         let key = &self.stack[base..];
         let id = match self.cons.get(key) {
@@ -403,7 +401,8 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
         *self.strs.entry(t).or_insert(next) as u64
     }
 
-    fn code(&mut self, c: u32) -> u64 {
+    /// A child's part of its parent's key: (a, b with the kind's tag on top)
+    fn code(&mut self, c: u32) -> (u64, u64) {
         let p = self.p;
         let sub = self.class(c) as u64;
         let (tag, a, b): (u64, u64, u64) = match p.nodes[c as usize].kind {
@@ -430,9 +429,8 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
                 (6, rep << 20 ^ ty as u64, self.text(dirs))
             }
         };
-        let next = self.codes.len() as u32;
-        let k = *self.codes.entry((tag, a, b)).or_insert(next);
-        k as u64 | 1 << 40
+        // b is a node id or a text id: 32 bits
+        (a, b | tag << 56)
     }
 }
 
