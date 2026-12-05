@@ -430,7 +430,8 @@ scratch! {
     path_steps: Vec<Option<(Step, u32)>>,
     class_kids: Vec<Box<[u32]>>,
     named: Vec<u32>,
-    chain: Vec<u32>;
+    chain: Vec<u32>,
+    added_below: Vec<u8>;
     keep
     layout_bufs: Vec<LayoutBufs>,
 }
@@ -522,6 +523,8 @@ struct Builder<'a, 's, 'o> {
     class_kids: Vec<Box<[u32]>>,
     named: Vec<u32>,
     chain: Vec<u32>,
+    /// per plan node: 0 not known yet, 1 nothing a fetch adds below it, 2 something
+    added_below: Vec<u8>,
 }
 
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
@@ -552,6 +555,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut sc = SCRATCH.take().unwrap_or_default();
         sc.path_class.resize(p.paths.nodes.len(), NO_CLASS);
         sc.walked.reserve(nodes);
+        sc.added_below.resize(nodes, 0);
         sc.groups.reserve(sets);
         sc.canon_sets.resize(op.sets.len(), NONE);
         sc.canon_ids.reserve(sets);
@@ -601,6 +605,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             class_kids: sc.class_kids,
             named: sc.named,
             chain: sc.chain,
+            added_below: sc.added_below,
         };
         b.cond_ids.insert(Vec::new(), 0);
         // the op's keys first, so an op key id is its key id here too
@@ -830,7 +835,37 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         self.walk_keys(x.root, class);
     }
 
+    /// Whether a fetch adds anything under `n` (keys, `@requires` fields, `__typename`): the
+    /// client's own fields already have their keys, so `walk_keys` skips the rest
+    fn has_added(&mut self, n: u32) -> bool {
+        match self.added_below[n as usize] {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let p = self.p;
+        let mut found = false;
+        for c in p.children(n) {
+            let node = &p.nodes[c as usize];
+            found = match node.kind {
+                PKind::Added(_) | PKind::Req(_) => true,
+                PKind::Field(_) | PKind::Typed(..) => node.first != NONE && self.has_added(c),
+                PKind::Spread(v, _) => self.has_added(p.variants[v as usize].root),
+                PKind::Shared(root, _) | PKind::Unit(root, _) => self.has_added(root),
+                _ => self.has_added(c),
+            };
+            if found {
+                break;
+            }
+        }
+        self.added_below[n as usize] = if found { 2 } else { 1 };
+        found
+    }
+
     fn walk_keys(&mut self, n: u32, class: u32) {
+        if !self.has_added(n) {
+            return;
+        }
         let class = self.find(class);
         if self.walked.insert((n, class), ()).is_some() {
             return;
