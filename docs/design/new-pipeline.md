@@ -1054,3 +1054,44 @@ Tried and at parity (reverted, programs identical):
 On the bench op the build is mostly fixed cost per piece: 32 layout entries and 6 requests in
 7.7 µs. `requests` is 42% of it (reps 13%, `when` 5%, paths 4%), `layout` 23%. What's left is
 spread across many small things.
+
+### 2026-12-05 (late night): the print phase
+
+Measured on its own, `print::requests` was as big as planning: wfg/query-1 parse 0.25 ms,
+plan 2.6 ms, print 2.3 ms; the bench op 3.8 / 7.4 / 16.5 µs. What it does, in order:
+
+1. `classes`: a content id for every plan node (19.8k on wfg/query-1), hash-consed from its
+   children's codes. Pieces with the same content and type share one fragment (`rep`).
+2. Group fetches into requests (same subgraph, wave, defer block) and entity fetches into
+   aliases with the same body.
+3. `print_request` per request: `count` the uses of each shared piece, print the body (pieces
+   used once inline, twice or more as fragments), the fragments, then the variable definitions
+   (a `$` scan of the text).
+
+Three cuts, printed requests byte for byte the same on all six ops:
+
+- Fragment names only when printed (b498b0325): `shared_piece` ran `format!` for every
+  reference and the callers threw it away. −8–16%.
+- No vector per node in `classes` (1dbb9dee4): child codes in a tuple map, a node's codes on
+  one shared stack, looked up as a slice. −18–21% more.
+- Group aliases by the root's content id (fa9f3d7d1) instead of printing every fetch body in a
+  canonical form and comparing strings. wfg/query-1 printed 718 bodies to end up with 59
+  aliases. −36% more there, −1–16% elsewhere.
+
+Together: wfg/query-1 2301 → 1025 µs (−55%), query-2 −31%, mutation-1 −55%,
+bfg/operation-1 −34%, bfg/operation-2 −35%, bench op 16.5 → 10.5 µs (−36%).
+
+Where print stands now: `classes` is 696 of 1039 µs on wfg/query-1 (~35 ns a node) and ~40%
+on the others. What's left, by expected value:
+
+- `classes` is a whole pass that rediscovers sharing. The planner already shares pieces by
+  (set id, subgraph, type, provides); `classes` only adds "different written selections that
+  planned to the same thing". Ids made while the planner builds nodes, or a pass limited to
+  fetch roots and shared pieces, would drop most of it. Inside the pass: directive and
+  condition text is hashed as strings (`strs`, ~10%); the parser could give span ids.
+- `items` still allocates a `head` string per field, keeps a `FxMap<String>` of leaves per
+  selection, and runs `format!` for every `Req`/`Typed` alias (`req_alias` hashes the arguments
+  each time). Writing straight into `out`, deduping by slice, and naming `reqf` entries once
+  would remove most of that.
+- `count` is one more walk per request, and variables come from a text scan; both could ride
+  along with printing.
