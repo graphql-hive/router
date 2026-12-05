@@ -486,7 +486,7 @@ impl<'p, 's> Run<'p, 's> {
                     }
                 }
                 path.push(PathSeg::Key(
-                    &program.classes[class as usize].keys[step.field as usize].name,
+                    program.classes[class as usize].keys[step.field as usize].name(),
                 ));
                 let v = self.arena.cells[(first + step.field as u32) as usize];
                 if self.find_path(v, rest, target, path) {

@@ -39,6 +39,9 @@ pub struct Program {
     /// For an object field: the layout per concrete type of its value
     pub children: Vec<Children>,
     pub root_layout: u32,
+    pub root_ty: TypeId,
+    /// `"name"` of each type a child list names, by `ChildType`'s first item
+    pub type_names: Vec<Box<[u8]>>,
     /// The operation's variables, by id
     pub vars: Vec<Var>,
     /// Conditions as all-of atoms (variable id, wanted value); 0 always holds
@@ -71,8 +74,7 @@ pub struct Class {
 }
 
 pub struct Key {
-    pub name: Box<str>,
-    /// The key with its quotes
+    /// The key with its quotes (`name()` is the inside)
     pub quoted_key: Box<[u8]>,
     /// Length of the key with its quotes
     pub quoted: u16,
@@ -86,7 +88,7 @@ pub struct Key {
 
 impl Key {
     fn new(name: &str, child: u32) -> Key {
-        let mut quoted = Vec::with_capacity(name.len() + 3);
+        let mut quoted = Vec::with_capacity(name.len() + 2);
         quoted.push(b'"');
         quoted.extend_from_slice(name.as_bytes());
         quoted.push(b'"');
@@ -101,18 +103,22 @@ impl Key {
             key_colon = u128::from_le_bytes(kc);
         }
         Key {
-            name: name.into(),
-            quoted_key: quoted.clone().into(),
             quoted: quoted.len() as u16,
+            quoted_key: quoted.into(),
             prefix: u64::from_le_bytes(prefix),
             key_colon,
             child,
         }
     }
 
+    /// Response keys are GraphQL names: the quotes are all there is to strip
+    pub fn name(&self) -> &str {
+        std::str::from_utf8(&self.quoted_key[1..self.quoted_key.len() - 1]).unwrap_or_default()
+    }
+
     pub fn index_in(keys: &[Key], name: &str) -> u16 {
         keys.iter()
-            .position(|k| &*k.name == name)
+            .position(|k| k.name() == name)
             .map_or(NO_FIELD, |i| i as u16)
     }
 }
@@ -225,10 +231,9 @@ pub struct RepField {
     pub nullable: bool,
 }
 
-/// One object of the client response, for one concrete type.
+/// One object of the client response. Shared by every concrete type that ends up with the same
+/// entries, so the writer gets the type from the child list.
 pub struct Layout {
-    /// The concrete type, for `__typename`
-    pub ty: TypeId,
     pub entries: Box<[Entry]>,
     /// Slots of keys that may be written at more than one place (see `Entry::dup`)
     pub dups: u16,
@@ -265,8 +270,8 @@ pub enum EntryKind {
     Object,
 }
 
-/// (type name, type, layout)
-pub type ChildType = (Box<[u8]>, TypeId, u32);
+/// (type name in `Program::type_names`, type, layout)
+pub type ChildType = (u32, TypeId, u32);
 
 pub struct Children {
     /// (type name, type, layout); one entry when the field's type is an object type
@@ -314,6 +319,8 @@ fn build_inner(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool) -> Progr
         layouts: b.layouts,
         children: b.children,
         root_layout,
+        root_ty: root_type,
+        type_names: std::mem::take(&mut b.type_names),
         vars: b.vars,
         conds: b.conds,
         enums: b.enums,
@@ -370,6 +377,17 @@ struct Builder<'a, 's, 'o> {
     root_group: u32,
     layouts: Vec<Layout>,
     layout_ids: FxMap<(u32, u32, TypeId), u32>,
+    /// layouts by what they're made of, so types with the same entries share one
+    layout_shapes: FxMap<Vec<u32>, u32>,
+    shape: Vec<u32>,
+    /// child lists by (group, class, field type)
+    children_ids: FxMap<(u32, u32, TypeId), u32>,
+    type_names: Vec<Box<[u8]>>,
+    type_name_ids: FxMap<TypeId, u32>,
+    /// type of each type condition, by where it starts in the text
+    cond_types: FxMap<u32, TypeId>,
+    /// `layout`'s (key, place) pairs
+    by_key: Vec<(u32, u32)>,
     /// `layout`'s buffers, kept between calls
     occ: Vec<(u32, u32)>,
     placed: Vec<(usize, Entry)>,
@@ -425,6 +443,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             root_group: 0,
             layouts: Vec::new(),
             layout_ids: FxMap::default(),
+            layout_shapes: FxMap::default(),
+            shape: Vec::new(),
+            children_ids: FxMap::default(),
+            type_names: Vec::new(),
+            type_name_ids: FxMap::default(),
+            cond_types: FxMap::default(),
+            by_key: Vec::new(),
             occ: Vec::new(),
             placed: Vec::new(),
             sub: Vec::new(),
@@ -437,7 +462,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             positions: Vec::new(),
         };
         b.cond_ids.insert(Vec::new(), 0);
-        b.root_group = b.group(vec![(op.root, 0)]);
+        b.root_group = b.group(&[(op.root, 0)]);
         b
     }
 
@@ -657,14 +682,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         for c in p.children(n) {
             let node = p.nodes[c as usize];
             let object = node.first != NONE;
-            let name: Option<String> = match node.kind {
+            let name: Option<std::borrow::Cow<str>> = match node.kind {
                 PKind::Field(fid) | PKind::Typed(fid, _) => {
-                    Some(op.keys.name(op.fields[fid as usize].key).to_string())
+                    Some(op.keys.name(op.fields[fid as usize].key).into())
                 }
-                PKind::Added(nm) => Some(s.names.name(nm).to_string()),
+                PKind::Added(nm) => Some(s.names.name(nm).into()),
                 PKind::Req(i) => {
                     let (nm, args) = &p.reqf[i as usize];
-                    Some(req_alias(s.names.name(*nm), args))
+                    Some(req_alias(s.names.name(*nm), args).into())
                 }
                 _ => None,
             };
@@ -746,7 +771,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 continue;
             };
             let key = p.op.keys.name(p.op.fields[fid as usize].key);
-            if let Some(at) = keys.iter().position(|k| &*k.name == key) {
+            if let Some(at) = keys.iter().position(|k| k.name() == key) {
                 cells.push(at as u16);
             }
         }
@@ -1388,10 +1413,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         for (i, (n, sub)) in sel.fields.iter().enumerate() {
             let name = s.names.name(*n);
             let args = sel.fargs.get(i).map_or("", |a| a.as_str());
-            let key = if !args.is_empty() || p.is_alias(*n) {
-                p.added_key(*n, args)
+            let key: std::borrow::Cow<str> = if !args.is_empty() || p.is_alias(*n) {
+                p.added_key(*n, args).into()
             } else {
-                name.to_string()
+                name.into()
             };
             let field = Key::index_in(&self.classes_out[fc as usize].keys, &key);
             let mut out_key = Vec::new();
@@ -1435,22 +1460,45 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     // ---- client layouts ---------------------------------------------------------------------
 
-    fn group(&mut self, mut g: Vec<(u32, u32)>) -> u32 {
-        g.dedup();
-        if let Some(&id) = self.groups.get(&g) {
+    /// `g` deduped already
+    fn group(&mut self, g: &[(u32, u32)]) -> u32 {
+        if let Some(&id) = self.groups.get(g) {
             return id;
         }
         let id = self.group_list.len() as u32;
-        self.groups.insert(g.clone(), id);
-        self.group_list.push(g);
+        self.groups.insert(g.to_vec(), id);
+        self.group_list.push(g.to_vec());
         id
     }
 
-    fn applies(&self, cond: Span, ty: TypeId) -> bool {
-        let Some(t) = self.s.type_by_name(self.op.text(cond)) else {
-            return false;
+    fn type_name_id(&mut self, t: TypeId) -> u32 {
+        if let Some(&id) = self.type_name_ids.get(&t) {
+            return id;
+        }
+        let id = self.type_names.len() as u32;
+        self.type_names.push(quoted(self.s.type_name(t)));
+        self.type_name_ids.insert(t, id);
+        id
+    }
+
+    /// Whether a type condition holds for `ty`. The condition's type is looked up once per
+    /// place in the text: the same fragment is asked about once per concrete type.
+    fn applies(&mut self, cond: Span, ty: TypeId) -> bool {
+        let t = match self.cond_types.get(&cond.0) {
+            Some(&t) => t,
+            None => {
+                let t = self.s.type_by_name(self.op.text(cond)).unwrap_or(NONE);
+                self.cond_types.insert(cond.0, t);
+                t
+            }
         };
-        t == ty || self.s.ty(t).possible.iter().any(|&(o, _)| o == ty)
+        if t == NONE {
+            return false;
+        }
+        // `possible` is sorted by type
+        let possible = &self.s.ty(t).possible;
+        let i = possible.partition_point(|&(o, _)| o < ty);
+        t == ty || possible.get(i).is_some_and(|&(o, _)| o == ty)
     }
 
     /// The fields of `group` that apply to `ty`, in document order: (field, condition).
@@ -1497,32 +1545,66 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if let Some(&id) = self.layout_ids.get(&(group, class, ty)) {
             return id;
         }
-        let id = self.layouts.len() as u32;
-        self.layout_ids.insert((group, class, ty), id);
         let op = self.op;
-        self.layouts.push(Layout {
-            ty,
-            entries: Box::new([]),
-            dups: 0,
-        });
+        let s = self.s;
         let mut occ = std::mem::take(&mut self.occ);
-        let mut placed = std::mem::take(&mut self.placed);
-        let mut sub = std::mem::take(&mut self.sub);
         occ.clear();
-        placed.clear();
         for i in 0..self.group_list[group as usize].len() {
             let (set, cond) = self.group_list[group as usize][i];
             self.collect(set, cond, ty, &mut occ);
         }
-        let key = |o: &(u32, u32)| op.fields[o.0 as usize].key;
-        let mut dups = 0u16;
-        for first in 0..occ.len() {
-            // each key once, at its first place, with all its places
-            let k = key(&occ[first]);
-            if occ[..first].iter().any(|o| key(o) == k) {
-                continue;
+        // what the entries are made of: the fields, their conditions and their definitions on
+        // `ty`. Two types with the same shape get the same layout.
+        let mut shape = std::mem::take(&mut self.shape);
+        shape.clear();
+        shape.push(class);
+        for &(fid, cond) in &occ {
+            let name = op.fields[fid as usize].name;
+            shape.extend([fid, cond]);
+            match s.field(ty, name) {
+                Some(f) => {
+                    let fd = &s.fields[f as usize];
+                    shape.extend([fd.ret, fd.flags as u32, fd.non_null as u32]);
+                }
+                None => shape.extend([NONE, 0, 0]),
             }
-            let places = || (first..occ.len()).filter(|&i| key(&occ[i]) == k);
+        }
+        if let Some(&id) = self.layout_shapes.get(&shape) {
+            self.layout_ids.insert((group, class, ty), id);
+            self.occ = occ;
+            self.shape = shape;
+            return id;
+        }
+        let id = self.layouts.len() as u32;
+        self.layout_ids.insert((group, class, ty), id);
+        self.layout_shapes.insert(shape.clone(), id);
+        self.shape = shape;
+        self.layouts.push(Layout {
+            entries: Box::new([]),
+            dups: 0,
+        });
+        let mut placed = std::mem::take(&mut self.placed);
+        let mut sub = std::mem::take(&mut self.sub);
+        placed.clear();
+        // each key once, with all its places in document order: (key, place) sorted. Entries
+        // are put back in place order at the end, so the keys' order here doesn't matter.
+        let mut by_key = std::mem::take(&mut self.by_key);
+        by_key.clear();
+        by_key.extend(
+            occ.iter()
+                .enumerate()
+                .map(|(i, o)| (op.fields[o.0 as usize].key, i as u32)),
+        );
+        by_key.sort_unstable();
+        let mut dups = 0u16;
+        let mut g = 0;
+        while g < by_key.len() {
+            let k = by_key[g].0;
+            let end = g + by_key[g..].iter().take_while(|e| e.0 == k).count();
+            let group = &by_key[g..end];
+            g = end;
+            let first = group[0].1 as usize;
+            let places = || group.iter().map(|e| e.1 as usize);
             let name = op.keys.name(k);
             let f = &op.fields[occ[first].0 as usize];
             // the sub-selections of every place, each under its own condition
@@ -1532,6 +1614,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     .map(|i| (op.fields[occ[i].0 as usize].set, occ[i].1))
                     .filter(|&(set, _)| !op.set(set).is_empty()),
             );
+            sub.dedup();
             // a key whose first place may not hold is written at each place until one that
             // always does, at the first that holds
             let written = places()
@@ -1559,6 +1642,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 placed.push((i, e));
             }
         }
+        self.by_key = by_key;
         placed.sort_by_key(|(i, _)| *i);
         let l = &mut self.layouts[id as usize];
         l.entries = placed.drain(..).map(|(_, e)| e).collect();
@@ -1609,8 +1693,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         match s.ty(ret).kind {
             Kind::Object | Kind::Interface | Kind::Union => {
                 e.kind = EntryKind::Object;
-                let group = self.group(sub.to_vec());
+                let group = self.group(sub);
+                if let Some(&idx) = self.children_ids.get(&(group, child_class, ret)) {
+                    e.child = idx;
+                    return Some(e);
+                }
                 let idx = self.children.len() as u32;
+                self.children_ids.insert((group, child_class, ret), idx);
                 self.children.push(Children {
                     types: Box::new([]),
                 });
@@ -1618,7 +1707,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 if child_class != NO_CLASS {
                     for t in s.possible_all(ret) {
                         let l = self.layout(group, child_class, t);
-                        types.push((quoted(s.type_name(t)), t, l));
+                        types.push((self.type_name_id(t), t, l));
                     }
                 }
                 self.children[idx as usize].types = types.into();
@@ -1673,14 +1762,16 @@ fn quoted(name: &str) -> Box<[u8]> {
 fn key_window(key: &str) -> ([u8; KEY_WINDOW], u8, Option<Box<[u8]>>) {
     let mut window = [0u8; KEY_WINDOW];
     let len = key.len() + 4;
-    let mut quoted = Vec::with_capacity(len);
-    quoted.extend_from_slice(b",\"");
-    quoted.extend_from_slice(key.as_bytes());
-    quoted.extend_from_slice(b"\":");
     if len > KEY_WINDOW {
+        let mut quoted = Vec::with_capacity(len);
+        quoted.extend_from_slice(b",\"");
+        quoted.extend_from_slice(key.as_bytes());
+        quoted.extend_from_slice(b"\":");
         return (window, 0, Some(quoted.into()));
     }
-    window[..len].copy_from_slice(&quoted);
+    window[..2].copy_from_slice(b",\"");
+    window[2..len - 2].copy_from_slice(key.as_bytes());
+    window[len - 2..len].copy_from_slice(b"\":");
     (window, len as u8, None)
 }
 

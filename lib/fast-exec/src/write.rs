@@ -6,6 +6,7 @@
 use crate::program::{EntryKind, Layout, KEY_WINDOW, NO_DUP, NO_FIELD};
 use crate::run::{write_cell_raw, Run};
 use crate::store::Cell;
+use fast_qp::schema::TypeId;
 
 /// `{"data":…,"errors":[…]}`; returns how many errors it wrote
 pub fn response(run: &mut Run, extensions: &[u8], out: &mut Vec<u8>) -> usize {
@@ -16,9 +17,10 @@ pub fn response(run: &mut Run, extensions: &[u8], out: &mut Vec<u8>) -> usize {
     };
     let root = w.run.root;
     let layout = w.run.program.root_layout;
+    let ty = w.run.program.root_ty;
     match root {
         Cell::Object { first, .. } => {
-            if w.object(layout, first, out).is_err() {
+            if w.object(layout, ty, first, out).is_err() {
                 out.extend_from_slice(b"null");
             }
         }
@@ -83,7 +85,7 @@ struct Writer<'r, 'p, 's> {
 struct Null;
 
 impl Writer<'_, '_, '_> {
-    fn object(&mut self, layout: u32, first: u32, out: &mut Vec<u8>) -> Result<(), Null> {
+    fn object(&mut self, layout: u32, ty: TypeId, first: u32, out: &mut Vec<u8>) -> Result<(), Null> {
         let program = self.run.program;
         let l: &Layout = &program.layouts[layout as usize];
         let mark = out.len();
@@ -106,7 +108,7 @@ impl Writer<'_, '_, '_> {
             }
             if e.kind == EntryKind::Typename {
                 out.push(b'"');
-                out.extend_from_slice(self.run.schema.type_name(l.ty).as_bytes());
+                out.extend_from_slice(self.run.schema.type_name(ty).as_bytes());
                 out.push(b'"');
                 continue;
             }
@@ -174,8 +176,8 @@ impl Writer<'_, '_, '_> {
             Cell::Object { class, first } if e.kind == EntryKind::Object => {
                 let program = self.run.program;
                 let children = &program.children[e.child as usize];
-                let layout = if children.types.len() == 1 {
-                    children.types[0].2
+                let (ty, layout) = if children.types.len() == 1 {
+                    (children.types[0].1, children.types[0].2)
                 } else {
                     let tn = program.classes[class as usize].typename;
                     let name = if tn == NO_FIELD {
@@ -185,13 +187,16 @@ impl Writer<'_, '_, '_> {
                             .arena
                             .raw(self.run.arena.cells[(first + tn as u32) as usize])
                     };
-                    match name.and_then(|n| children.types.iter().find(|t| &*t.0 == n)) {
-                        Some(t) => t.2,
+                    let names = &program.type_names;
+                    match name.and_then(|n| {
+                        children.types.iter().find(|t| &*names[t.0 as usize] == n)
+                    }) {
+                        Some(t) => (t.1, t.2),
                         None => return null(out),
                     }
                 };
                 let mark = out.len();
-                match self.object(layout, first, out) {
+                match self.object(layout, ty, first, out) {
                     Ok(()) => Ok(()),
                     Err(Null) => {
                         out.truncate(mark);
