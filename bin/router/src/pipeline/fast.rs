@@ -25,7 +25,9 @@ use crate::executor::headers::request::modify_subgraph_request_headers;
 use crate::executor::headers::response::{
     apply_subgraph_response_headers, ResponseHeaderAggregator, ResponseHeaderSink,
 };
-use crate::executor::response::graphql_error::GraphQLError;
+use crate::executor::response::graphql_error::{
+    GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment,
+};
 use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::value::Value;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
@@ -120,10 +122,6 @@ fn decide<'a>(
     if exposes_plan {
         return Err("a query plan asked for");
     }
-    // ponytail: not yet, the planner has to emit entity reuse sources first
-    if options.entity_reuse {
-        return Err("entity reuse");
-    }
     if options.max_aliases_per_request.is_some()
         || !options.subgraph_max_aliases_per_request.is_empty()
     {
@@ -135,7 +133,7 @@ fn decide<'a>(
         .name
         .as_deref()
         .map(|name| (name, &*supergraph.runtime.operation_name_forward_config));
-    let program = fast.program(query, operation_name, forwarded)?;
+    let program = fast.program(query, operation_name, forwarded, options.entity_reuse)?;
     Ok(Ready { fast, program })
 }
 
@@ -268,7 +266,7 @@ pub async fn execute(
                     &bytes[a as usize..b as usize],
                     sg,
                     affected,
-                    entity,
+                    entity.then_some(request),
                     masking,
                 );
             }
@@ -321,16 +319,16 @@ fn subgraph_errors(
     errors: &[u8],
     sg: &str,
     affected: Option<&str>,
-    entity: bool,
+    entity: Option<u32>,
     masking: Option<&ErrorMaskingRuntime>,
 ) {
     let Ok(errors) = sonic_rs::from_slice::<Vec<GraphQLError>>(errors) else {
         return;
     };
     for mut error in errors {
-        // ponytail: entity error paths are dropped, remap them to the entity targets' paths
-        if entity {
-            error.path = None;
+        // `_entities.<i>.…` points at the entity target it's for
+        if let Some(request) = entity {
+            error.path = error.path.take().and_then(|p| target_path(run, request, p));
         }
         error = error.add_subgraph_name(sg);
         if let Some(path) = affected {
@@ -359,4 +357,27 @@ fn merged_extensions(plan: &ExtensionsPlan, bodies: &[(Bytes, u32, u32)]) -> Vec
         return Vec::new();
     }
     sonic_rs::to_vec(&merged).unwrap_or_default()
+}
+
+/// An entity error's path, `["_entities", i, …]`, as the place in the response entity `i` went
+fn target_path(
+    run: &fast_exec::Run,
+    request: u32,
+    path: GraphQLErrorPath,
+) -> Option<GraphQLErrorPath> {
+    let [GraphQLErrorPathSegment::String(alias), GraphQLErrorPathSegment::Index(i), rest @ ..] =
+        path.segments.as_slice()
+    else {
+        return None;
+    };
+    let target = run.entity_target_path(request, alias, *i as u32)?;
+    let mut segments: Vec<GraphQLErrorPathSegment> = target
+        .into_iter()
+        .map(|s| match s {
+            fast_exec::PathSeg::Key(k) => GraphQLErrorPathSegment::String(k.to_string()),
+            fast_exec::PathSeg::Index(i) => GraphQLErrorPathSegment::Index(i),
+        })
+        .collect();
+    segments.extend_from_slice(rest);
+    Some(GraphQLErrorPath { segments })
 }
