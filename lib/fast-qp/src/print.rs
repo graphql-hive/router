@@ -338,7 +338,10 @@ pub fn classes(p: &Plan) -> Classes {
         rep: vec![NONE; p.nodes.len()],
         kind: FxMap::default(),
     };
-    for n in 0..p.nodes.len() as u32 {
+    // only what the fetches print: nodes no fetch reaches never need an id
+    let mut roots: Vec<u32> = p.fetches.iter().map(|x| x.root).collect();
+    roots.sort_unstable();
+    for n in roots {
         b.class(n);
     }
     Classes {
