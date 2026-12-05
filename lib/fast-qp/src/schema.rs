@@ -105,6 +105,8 @@ pub struct Schema<'a> {
     pub ctx_of: FxMap<TypeId, Vec<u32>>,
     /// enum type -> its values
     pub enums: FxMap<TypeId, Vec<&'a str>>,
+    /// the object types each type can be, see `possible_all`
+    objects: Vec<Box<[TypeId]>>,
 }
 
 impl<'a> Schema<'a> {
@@ -150,18 +152,9 @@ impl<'a> Schema<'a> {
         }
     }
     /// All object types of an abstract type, any subgraph.
-    pub fn possible_all(&self, t: TypeId) -> Vec<TypeId> {
-        if self.is_object(t) {
-            return vec![t];
-        }
-        let mut v: Vec<TypeId> = self.types[t as usize]
-            .possible
-            .iter()
-            .map(|p| p.0)
-            .filter(|&o| self.is_object(o))
-            .collect();
-        v.dedup();
-        v
+    /// The object types `t` can be: itself for an object type
+    pub fn possible_all(&self, t: TypeId) -> &[TypeId] {
+        &self.objects[t as usize]
     }
 }
 
@@ -275,6 +268,7 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         ctx_args: FxMap::default(),
         ctx_of: FxMap::default(),
         enums: FxMap::default(),
+        objects: Vec::new(),
     };
     s.typename = s.names.intern("__typename");
     for b in ["ID", "String", "Int", "Float", "Boolean"] {
@@ -418,6 +412,21 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         }
     }
     finish(&mut s, p, qname, mname, sname)?;
+    s.objects = (0..s.types.len() as TypeId)
+        .map(|t| {
+            if s.is_object(t) {
+                return Box::new([t]) as Box<[TypeId]>;
+            }
+            let mut v: Vec<TypeId> = s.types[t as usize]
+                .possible
+                .iter()
+                .map(|p| p.0)
+                .filter(|&o| s.is_object(o))
+                .collect();
+            v.dedup();
+            v.into()
+        })
+        .collect();
     mark_same(&mut s);
     Ok(s)
 }
