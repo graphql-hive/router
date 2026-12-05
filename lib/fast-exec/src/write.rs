@@ -85,13 +85,22 @@ struct Writer<'r, 'p, 's> {
 struct Null;
 
 impl Writer<'_, '_, '_> {
-    fn object(&mut self, layout: u32, ty: TypeId, first: u32, out: &mut Vec<u8>) -> Result<(), Null> {
+    fn object(
+        &mut self,
+        layout: u32,
+        ty: TypeId,
+        first: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Null> {
         let program = self.run.program;
         let l: &Layout = &program.layouts[layout as usize];
         let mark = out.len();
         let mut dups = 0u64;
         for e in l.entries.iter() {
             if e.cond != 0 && !self.run.s.cond_ok[e.cond as usize] {
+                continue;
+            }
+            if e.types != 0 && program.guards[e.types as usize].binary_search(&ty).is_err() {
                 continue;
             }
             if e.dup != NO_DUP {
@@ -188,9 +197,9 @@ impl Writer<'_, '_, '_> {
                             .raw(self.run.arena.cells[(first + tn as u32) as usize])
                     };
                     let names = &program.type_names;
-                    match name.and_then(|n| {
-                        children.types.iter().find(|t| &*names[t.0 as usize] == n)
-                    }) {
+                    match name
+                        .and_then(|n| children.types.iter().find(|t| &*names[t.0 as usize] == n))
+                    {
                         Some(t) => (t.1, t.2),
                         None => return null(out),
                     }

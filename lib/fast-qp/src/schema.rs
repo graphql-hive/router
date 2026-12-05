@@ -54,6 +54,9 @@ pub struct TypeDef {
 pub const F_LIST: u8 = 1;
 pub const F_REQUIRES: u8 = 2;
 pub const F_PROVIDES: u8 = 4;
+/// On an interface's field: every object type it can be has the field with the same type, list
+/// shape and nullability
+pub const F_SAME: u8 = 8;
 /// The high bits of a field's flags: how many lists deep its type is.
 pub const LIST_SHIFT: u8 = 4;
 
@@ -415,7 +418,34 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         }
     }
     finish(&mut s, p, qname, mname, sname)?;
+    mark_same(&mut s);
     Ok(s)
+}
+
+/// Sets `F_SAME` on interface fields
+fn mark_same(s: &mut Schema) {
+    let iface: Vec<(TypeId, u32, u32)> = s
+        .field_map
+        .iter()
+        .filter(|((t, _), _)| s.types[*t as usize].kind == Kind::Interface)
+        .map(|(&(t, n), &f)| (t, n, f))
+        .collect();
+    for (t, name, f) in iface {
+        let sig = |o: TypeId| {
+            s.field(o, name).map(|g| {
+                let g = &s.fields[g as usize];
+                (g.ret, g.flags >> LIST_SHIFT, g.non_null)
+            })
+        };
+        let objs = s.possible_all(t);
+        let first = objs.first().map(|&o| sig(o));
+        let same = objs
+            .iter()
+            .all(|&o| Some(sig(o)) == first && sig(o).is_some());
+        if same {
+            s.fields[f as usize].flags |= F_SAME;
+        }
+    }
 }
 
 /// The values of an enum, `{` next.
