@@ -427,7 +427,7 @@ scratch! {
     groups: FxMap<Vec<(u32, u32)>, u32>,
     group_list: Vec<Vec<(u32, u32)>>,
     canon_sets: Vec<u32>,
-    canon_ids: FxMap<Box<[u32]>, u32>,
+    canon_ids: FxMap<u32, u32>,
     layout_ids: FxMap<(u32, u32, TypeId), u32>,
     guard_ids: FxMap<Box<[TypeId]>, u32>,
     narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
@@ -499,7 +499,7 @@ struct Builder<'a, 's, 'o> {
     group_list: Vec<Vec<(u32, u32)>>,
     /// per selection set, the first set written the same way (`canon`)
     canon_sets: Vec<u32>,
-    canon_ids: FxMap<Box<[u32]>, u32>,
+    canon_ids: FxMap<u32, u32>,
     root_group: u32,
     layouts: Vec<Layout>,
     /// layouts by (group, class, field type): one per place in the response, shared by every
@@ -1738,26 +1738,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if known != NONE {
             return known;
         }
-        let op = self.op;
-        let mut sig = Vec::with_capacity(op.set(set).len() * 2);
-        for &sel in op.set(set) {
-            match sel {
-                Sel::Field(fid) => sig.extend([0, op.fields[fid as usize].full]),
-                Sel::Inline(i) => {
-                    let inl = &op.inlines[i as usize];
-                    let t = inl.cond.map_or(NONE, |tc| self.cond_type(tc));
-                    let d = self.dirs(inl.dirs);
-                    let c = self.canon(inl.set);
-                    sig.extend([1, t, d, c]);
-                }
-                Sel::Spread(sp) => {
-                    let spread = &op.spreads[sp as usize];
-                    let d = self.dirs(spread.dirs);
-                    sig.extend([2, spread.frag, d]);
-                }
-            }
-        }
-        let c = *self.canon_ids.entry(sig.into()).or_insert(set);
+        // the parser's content id: same fields, fragments and conditions as written
+        let sig = self.op.set_sig[set as usize];
+        let c = *self.canon_ids.entry(sig).or_insert(set);
         self.canon_sets[set as usize] = c;
         c
     }
