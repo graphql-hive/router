@@ -893,3 +893,71 @@ fast requests is what turns these numbers into router memory.
 
 **Goal 1 not met** (parked, as before): bench op cold build 43 µs and first run 53 µs against
 parse + plan + print 46.5 µs, 207% over.
+
+### 2026-12-05 (afternoon): program build, 36–69% off
+
+Goal 1, the program build part (`build_with_reuse`). Measured with `bin/router/examples`'
+cold-compare harness: mimalloc, `bench-fast`, best of N builds, binaries run interleaved, best of
+two rounds. The share is build over parse + plan + print in the same harness. The 15% budget is
+for everything outside planning, so the build alone should be well under it.
+
+| op | build, morning | build, now | parse + plan + print | share, morning → now |
+|---|---:|---:|---:|---:|
+| wfg/query-1 | 3,746 µs | 1,417 µs | 5,204 µs | 72% → 27% |
+| wfg/query-2 | 1,113 µs | 314 µs | 796 µs | 140% → 39% |
+| wfg/mutation-1 | 4,607 µs | 1,527 µs | 5,173 µs | 89% → 30% |
+| bfg/operation-1 | 173 µs | 97 µs | 244 µs | 71% → 40% |
+| bfg/operation-2 | 642 µs | 238 µs | 514 µs | 125% → 46% |
+| bench op | 21.7 µs | 12.6 µs | 28.2 µs | 77% → 45% |
+
+Plans got smaller too. wfg/query-1 client layout entries: 8,812 → 4,314. wfg/mutation-1: 16,471
+(after b043f7cbd) → 9,747. Warm runs are unchanged: pipeline bench p50 51.7 µs before and after,
+same allocation count and peak.
+
+What landed, each commit with its own before/after:
+
+- One layout per place instead of one per concrete type. Entries carry a type guard
+  (b043f7cbd). Child lists share their type list (d347d966b), then read the schema's object
+  lists directly (1660ed6b9).
+- Selections written the same way (the op's per-field `full` ids) share their layouts
+  (2f079e77f) and their store class (d52cfd859). This was the biggest single win, −15% to −33%
+  depending on the op.
+- Op key ids are the builder's key ids (a9e17525d, 889a17bda), so class fields are found by
+  integer compare, not by memcmp on names (e26d58aae). Client classes group keys through a slot
+  per key id, no longer quadratic on wide classes (42fc8d302).
+- Entity reuse builds a position's leaves only once the position passes the type check, and
+  once (d7e4b1504). Store paths are built once per path node (d7d11ff5b).
+- Smaller cuts:
+  - `possible_all` returns a slice kept with the schema (76ebe5c68)
+  - entity aliases are built without `format!` (b2d70c888)
+  - narrowing uses a sorted intersection (a956a22cc)
+  - sparse place masks walk only the types they name (c4020e849)
+  - `json_string` scans 8 bytes at a time (4e266ebda)
+
+Tried and dropped (numbers in the session, all interleaved runs):
+
+- Lazy layouts: +1.8 µs on every warm request, even with pointer slots.
+- The writer walking the op instead of layouts: 13× slower writes.
+- Fusing layouts into the planner walk: a ceiling of 3–22%, not worth the coupling.
+- The prototype's schema-free store: slower on every part.
+- Key-id lookup through a string hash, before key ids were the op's: query-2 −6% but bfg
+  +3–4%.
+- A cache of per-type field signatures: query-2 +26%, because it computed every type even for
+  sparse keys.
+- Grouping places by key without the sort; `narrow`'s early return for the field's own type;
+  caching directive conditions; shared `Key` prototypes; flat entry storage for all layouts.
+  All at parity.
+- Layout templates per (group, field type), filled per class: parity. The copies cost what the
+  shared work saved.
+- A cache of built representations: −2% on wfg but +4% on the bench op.
+
+Where the time goes now:
+
+- wfg ops: `layout` is ~65% of the build. It's spread thin: collecting fields (~15–24% of
+  `layout`), partitioning keys by type, building entries, sorting places. That's about 100 ns per
+  entry.
+- Small ops: `requests` is half the bench op's build. Allocation is ~35% of it: 507 allocations
+  per build, down from 782.
+
+No single function is above ~10%, so the remaining 2–3× needs a different approach, not more
+cuts to the same walk.
