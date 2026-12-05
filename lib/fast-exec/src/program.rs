@@ -430,6 +430,8 @@ struct Builder<'a, 's, 'o> {
     cond_types: FxMap<u32, TypeId>,
     /// `layout`'s (key, place) pairs
     by_key: Vec<(u32, u32)>,
+    /// per key id, a scratch index while one class groups its keys, else u32::MAX
+    key_slot: Vec<u32>,
     /// `layout`'s buffers, kept between calls
     /// (field, condition, type set) per place
     occ: Vec<(u32, u32, u32)>,
@@ -514,6 +516,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             type_name_ids: FxMap::default(),
             cond_types: FxMap::default(),
             by_key: Vec::new(),
+            key_slot: Vec::new(),
             occ: Vec::new(),
             ents: Vec::new(),
             placed: Vec::new(),
@@ -635,17 +638,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             // key -> its child sets, in the order seen
             let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
+            self.key_slot.resize(self.key_names.len(), u32::MAX);
             for &(k, child) in &flat {
-                let i = match groups.iter().position(|g| g.0 == k) {
-                    Some(i) => i,
-                    None => {
-                        groups.push((k, Vec::new()));
-                        groups.len() - 1
-                    }
-                };
-                if child != NONE && !groups[i].1.contains(&child) {
-                    groups[i].1.push(child);
+                let slot = &mut self.key_slot[k as usize];
+                if *slot == u32::MAX {
+                    *slot = groups.len() as u32;
+                    groups.push((k, Vec::new()));
                 }
+                let g = &mut groups[*slot as usize].1;
+                if child != NONE && !g.contains(&child) {
+                    g.push(child);
+                }
+            }
+            for g in &groups {
+                self.key_slot[g.0 as usize] = u32::MAX;
             }
             for (k, mut child_sets) in groups {
                 if child_sets.is_empty() {
