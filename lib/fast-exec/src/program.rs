@@ -452,6 +452,7 @@ struct Builder<'a, 's, 'o> {
     path_steps: Vec<Option<(Step, u32)>>,
     /// per final class, its key ids in field order
     class_kids: Vec<Box<[u32]>>,
+    named: Vec<u32>,
     chain: Vec<u32>,
 }
 
@@ -531,6 +532,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             positions: Vec::new(),
             path_steps: vec![None; p.paths.nodes.len()],
             class_kids: Vec::new(),
+            named: Vec::new(),
             chain: Vec::new(),
         };
         b.cond_ids.insert(Vec::new(), 0);
@@ -1875,6 +1877,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                 }
                 masks.resize(n, all);
+                // the types a guarded place names; without unguarded places, the only ones
+                // that get any
+                let mut named = std::mem::take(&mut self.named);
+                named.clear();
                 for (b, e) in kg.iter().enumerate() {
                     let ts = occ[e.1 as usize].2;
                     if ts == 0 {
@@ -1882,15 +1888,22 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                     for &t in self.guards[ts as usize].iter() {
                         if let Ok(x) = self.pos_types.binary_search(&t) {
+                            if masks[x] == 0 {
+                                named.push(x as u32);
+                            }
                             masks[x] |= 1 << b;
                         }
                     }
                 }
-                for x in 0..n {
+                if all == 0 {
+                    named.sort_unstable();
+                } else {
+                    named.clear();
+                    named.extend(0..n as u32);
+                }
+                for &x in named.iter() {
+                    let x = x as usize;
                     let mask = masks[x];
-                    if mask == 0 {
-                        continue;
-                    }
                     let t = self.pos_types[x];
                     let dsig = if same_def {
                         None
@@ -1918,6 +1931,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                 }
                 self.masks = masks;
+                self.named = named;
             }
             let mut key_dup = NO_DUP;
             for pi in 0..parts.len() {
