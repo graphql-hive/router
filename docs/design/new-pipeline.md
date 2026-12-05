@@ -1095,3 +1095,16 @@ on the others. What's left, by expected value:
   would remove most of that.
 - `count` is one more walk per request, and variables come from a text scan; both could ride
   along with printing.
+
+Three more, printed requests still byte for byte the same:
+
+- Child codes go straight into the parent's key instead of through their own map
+  (d988ea666): one map operation per node fewer. wfg −10–11%, small ops −0–5%.
+- Fields written straight into the request text (a1b6b9d89): no `head` string per field,
+  leaves deduped by hash and position, aliases written in place. −3–10%.
+- Content ids only for nodes under fetch roots (e4d8a1575), roots in node order so pieces keep
+  the same representative. wfg −12%, small ops −1–4%.
+
+Print from the start of the evening: wfg/query-1 2301 → 789 µs (−66%), query-2 282 → 163,
+bfg/operation-2 231 → 131, bench op 16.5 → 9.5 µs. `classes` is still 484 of 789 µs on
+wfg/query-1 and ~40% elsewhere: making ids while the planner builds nodes is the next big one.
