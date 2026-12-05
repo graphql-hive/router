@@ -333,6 +333,8 @@ pub fn classes(p: &Plan) -> Classes {
         p,
         id: vec![NONE; p.nodes.len()],
         cons: FxMap::default(),
+        codes: FxMap::default(),
+        stack: Vec::new(),
         strs: FxMap::default(),
         reps: FxMap::default(),
         rep: vec![NONE; p.nodes.len()],
@@ -350,7 +352,12 @@ pub fn classes(p: &Plan) -> Classes {
 struct ClassBuilder<'a, 'p> {
     p: &'a Plan<'p, 'p>,
     id: Vec<u32>,
+    /// node content: its children's codes
     cons: FxMap<Vec<u64>, u32>,
+    /// child codes: (tag, a, b)
+    codes: FxMap<(u64, u64, u64), u32>,
+    /// children's codes of the nodes being classed, innermost last
+    stack: Vec<u64>,
     strs: FxMap<&'a str, u32>,
     reps: FxMap<(u32, TypeId), u32>,
     rep: Vec<u32>,
@@ -362,13 +369,22 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
         if self.id[n as usize] != NONE {
             return self.id[n as usize];
         }
-        let kids: Vec<u32> = self.p.children(n).collect();
-        let mut key = Vec::with_capacity(kids.len());
-        for c in kids {
-            key.push(self.code(c));
+        let p = self.p;
+        let base = self.stack.len();
+        for c in p.children(n) {
+            let code = self.code(c);
+            self.stack.push(code);
         }
-        let next = self.cons.len() as u32;
-        let id = *self.cons.entry(key).or_insert(next);
+        let key = &self.stack[base..];
+        let id = match self.cons.get(key) {
+            Some(&id) => id,
+            None => {
+                let id = self.cons.len() as u32;
+                self.cons.insert(key.to_vec(), id);
+                id
+            }
+        };
+        self.stack.truncate(base);
         self.id[n as usize] = id;
         id
     }
@@ -414,8 +430,8 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
                 (6, rep << 20 ^ ty as u64, self.text(dirs))
             }
         };
-        let next = self.cons.len() as u32;
-        let k = *self.cons.entry(vec![tag, a, b]).or_insert(next);
+        let next = self.codes.len() as u32;
+        let k = *self.codes.entry((tag, a, b)).or_insert(next);
         k as u64 | 1 << 40
     }
 }
