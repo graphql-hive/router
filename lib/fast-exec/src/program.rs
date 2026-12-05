@@ -1229,27 +1229,37 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 let mut aliases = Vec::with_capacity(r.aliases.len());
                 let single = r.aliases.len() == 1;
                 let mut data_keys = Vec::with_capacity(r.aliases.len());
+                // what the request's dependencies fetch, the same for every alias
+                let sources: Vec<u32> = if self.reuse {
+                    (0..p.fetches.len() as u32)
+                        .filter(|&f| closure[owner[f as usize] as usize])
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut name = String::new();
+                let mut var_key = Vec::new();
                 for (a, alias) in r.aliases.iter().enumerate() {
                     let class = self.final_class(entity_classes[i][a]);
-                    let name = if single {
-                        "_entities".to_string()
+                    name.clear();
+                    var_key.clear();
+                    if single {
+                        name.push_str("_entities");
+                        var_key.extend_from_slice(b"\"representations\":");
                     } else {
-                        format!("_e{a}")
-                    };
-                    let var = if single {
-                        "representations".to_string()
-                    } else {
-                        format!("__batch_reps_{a}")
-                    };
+                        let n = a.to_string();
+                        name.push_str("_e");
+                        name.push_str(&n);
+                        var_key.extend_from_slice(b"\"__batch_reps_");
+                        var_key.extend_from_slice(n.as_bytes());
+                        var_key.extend_from_slice(b"\":");
+                    }
                     let reps = self.reps(&alias.fetches, class);
                     let mut paths: Vec<Path> = Vec::new();
                     for &f in &alias.fetches {
                         paths.push(self.path(p.fetches[f as usize].path));
                     }
                     let reuse = if self.reuse {
-                        let sources: Vec<u32> = (0..p.fetches.len() as u32)
-                            .filter(|&f| closure[owner[f as usize] as usize])
-                            .collect();
                         self.reuse(&alias.fetches, class, &reps, &sources)
                     } else {
                         None
@@ -1257,7 +1267,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     data_keys.push(Key::new(&name, class));
                     aliases.push(Alias {
                         reuse,
-                        var_key: format!("\"{var}\":").into_bytes().into(),
+                        var_key: var_key.as_slice().into(),
                         field: a as u16,
                         when: self.when(&alias.fetches),
                         paths: paths.into(),
@@ -1583,8 +1593,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     // ---- client layouts ---------------------------------------------------------------------
 
-    /// `g` deduped already
-    /// Sets as written, not where: a selection repeated in the document shares its layouts
+    /// `g` deduped already. Sets as written, not where: a selection repeated in the document
+    /// shares its layouts.
     fn group(&mut self, g: &[(u32, u32)]) -> u32 {
         let g: Vec<(u32, u32)> = g.iter().map(|&(set, c)| (self.canon(set), c)).collect();
         if let Some(&id) = self.groups.get(&g) {
