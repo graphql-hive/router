@@ -448,6 +448,8 @@ struct Builder<'a, 's, 'o> {
     positions: Vec<Option<Positions<'a>>>,
     /// per path node, its store step and the class under it, found once
     path_steps: Vec<Option<(Step, u32)>>,
+    /// per final class, its key ids in field order
+    class_kids: Vec<Box<[u32]>>,
     chain: Vec<u32>,
 }
 
@@ -525,6 +527,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             reuse: false,
             positions: Vec::new(),
             path_steps: vec![None; p.paths.nodes.len()],
+            class_kids: Vec::new(),
             chain: Vec::new(),
         };
         b.cond_ids.insert(Vec::new(), 0);
@@ -818,6 +821,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 };
                 keys.push(Key::new(&self.key_names[k as usize], child));
             }
+            self.class_kids.push(kids.iter().map(|k| k.0).collect());
             self.classes[c as usize].kids = kids;
             self.classes_out.push(Class {
                 keys: keys.into(),
@@ -1156,6 +1160,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         Some((steps.into(), class))
     }
 
+    /// The field of key id `k` in final class `class`
+    fn field_of(&self, class: u32, k: u32) -> u16 {
+        self.class_kids[class as usize]
+            .iter()
+            .position(|&x| x == k)
+            .map_or(NO_FIELD, |i| i as u16)
+    }
+
     fn final_class(&mut self, c: u32) -> u32 {
         let r = self.find(c);
         self.final_ids[r as usize]
@@ -1454,7 +1466,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             self.type_set(on)
         };
         let keys = &self.classes_out[class as usize].keys;
-        let field = Key::index_in(keys, self.p.key_name(key));
+        let field = if (key as usize) < self.op.keys.names.len() {
+            self.field_of(class, key)
+        } else {
+            Key::index_in(keys, self.p.key_name(key))
+        };
         let next = if field == NO_FIELD {
             NO_CLASS
         } else {
@@ -1808,7 +1824,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             g = end;
             let name = op.keys.name(k);
             let fname = op.fields[occ[kg[0].1 as usize].0 as usize].name;
-            let sc = Key::index_in(&self.classes_out[class as usize].keys, name);
+            let sc = self.field_of(class, k);
             let child_class = if sc == NO_FIELD {
                 NO_CLASS
             } else {
