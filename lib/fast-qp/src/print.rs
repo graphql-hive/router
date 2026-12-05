@@ -336,8 +336,12 @@ pub fn classes(p: &Plan) -> Classes {
         strs: FxMap::default(),
         reps: FxMap::default(),
         rep: vec![NONE; p.nodes.len()],
+        rep_ty: vec![NONE; p.nodes.len()],
         kind: FxMap::default(),
     };
+    // id 0: no children; text id 0: no text. Both are most of what's asked.
+    b.cons.insert(Vec::new(), 0);
+    b.strs.insert("", 0);
     // only what the fetches print: nodes no fetch reaches never need an id
     let mut roots: Vec<u32> = p.fetches.iter().map(|x| x.root).collect();
     roots.sort_unstable();
@@ -361,6 +365,8 @@ struct ClassBuilder<'a, 'p> {
     strs: FxMap<&'a str, u32>,
     reps: FxMap<(u32, TypeId), u32>,
     rep: Vec<u32>,
+    /// the type `rep` was found for
+    rep_ty: Vec<TypeId>,
     kind: FxMap<u32, PKind>,
 }
 
@@ -370,6 +376,10 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
             return self.id[n as usize];
         }
         let p = self.p;
+        if p.nodes[n as usize].first == NONE {
+            self.id[n as usize] = 0;
+            return 0;
+        }
         let base = self.stack.len();
         for c in p.children(n) {
             let (a, b) = self.code(c);
@@ -391,6 +401,11 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
     }
 
     fn piece(&mut self, root: u32, ty: TypeId, kind: PKind) -> u32 {
+        // a piece referenced again: the same answer
+        if self.rep[root as usize] != NONE && self.rep_ty[root as usize] == ty {
+            return self.rep[root as usize];
+        }
+        self.rep_ty[root as usize] = ty;
         let id = self.class(root);
         let rep = *self.reps.entry((id, ty)).or_insert(root);
         self.kind.entry(rep).or_insert(kind);
@@ -399,6 +414,9 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
     }
 
     fn text(&mut self, d: (u32, u32)) -> u64 {
+        if d.0 == d.1 {
+            return 0;
+        }
         let t = self.p.op.text(d);
         let next = self.strs.len() as u32;
         *self.strs.entry(t).or_insert(next) as u64
