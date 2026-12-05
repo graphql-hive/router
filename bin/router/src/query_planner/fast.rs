@@ -57,20 +57,23 @@ impl FastSchema {
         query: &str,
         operation_name: Option<&str>,
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
+        reuse: bool,
     ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
         use std::hash::Hash;
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
         query.hash(&mut hasher);
         operation_name.hash(&mut hasher);
+        reuse.hash(&mut hasher);
         let key = hasher.digest128();
         self.programs
-            .get_with(key, || self.build_program(query, forwarded))
+            .get_with(key, || self.build_program(query, forwarded, reuse))
     }
 
     fn build_program(
         &self,
         query: &str,
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
+        reuse: bool,
     ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
         if query.contains("@defer") {
             return Err("@defer");
@@ -94,7 +97,11 @@ impl FastSchema {
             return Err("@fromContext or interface objects");
         }
         let requests = print::requests(&p);
-        let mut program = fast_exec::build(s, &p, &requests);
+        let mut program = if reuse {
+            fast_exec::build_with_reuse(s, &p, &requests)
+        } else {
+            fast_exec::build(s, &p, &requests)
+        };
         if let Some((name, config)) = forwarded {
             name_requests(&mut program, name, config);
         }

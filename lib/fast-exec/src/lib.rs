@@ -7,5 +7,5 @@ pub mod run;
 pub mod store;
 pub mod write;
 
-pub use program::{build, Program};
-pub use run::{Completion, Outgoing, Run};
+pub use program::{build, build_with_reuse, Program};
+pub use run::{Completion, Outgoing, PathSeg, Run};

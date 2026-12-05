@@ -27,6 +27,13 @@ enum State {
     Skipped,
 }
 
+/// A segment of a response path
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSeg<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
 /// What a subgraph body turned out to be
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Completion {
@@ -70,6 +77,9 @@ pub struct Scratch {
     /// How many errors `errors` has
     pub(crate) error_count: usize,
     seen: FxMap<u64, u32>,
+    /// Entity reuse: source objects by representation fingerprint, (source << 32) | first
+    sources: FxMap<u64, u64>,
+    reuse_found: Vec<Cell>,
     found: Vec<Cell>,
     frontier: Vec<Cell>,
     next: Vec<Cell>,
@@ -323,6 +333,11 @@ impl<'p, 's> Run<'p, 's> {
         }
         let mut count = 0u32;
         let typename = self.program.classes[alias.class as usize].typename;
+        // never once something failed: what's in the response may be missing or partial
+        let reuse = alias.reuse.as_deref().filter(|_| self.s.error_count == 0);
+        if let Some(reuse) = reuse {
+            self.index_sources(alias, reuse);
+        }
         for &cell in &found {
             let Cell::Object { first, .. } = cell else {
                 continue;
@@ -349,6 +364,17 @@ impl<'p, 's> Run<'p, 's> {
             else {
                 continue;
             };
+            if let Some(reuse) = reuse {
+                if let Some(&at) = self.s.sources.get(&h) {
+                    let source = &reuse.sources[(at >> 32) as usize];
+                    let from = at as u32;
+                    for (&to, &cell) in reuse.copy.iter().zip(source.copy.iter()) {
+                        self.arena.cells[(first + to as u32) as usize] =
+                            self.arena.cells[(from + cell as u32) as usize];
+                    }
+                    continue;
+                }
+            }
             if let Some(&idx) = self.s.seen.get(&h) {
                 targets.push((first, idx));
                 continue;
@@ -380,6 +406,126 @@ impl<'p, 's> Run<'p, 's> {
         }
         self.s.found = found;
         count
+    }
+
+    /// Where entity `index` of an entity request's alias (`_entities`, or `_e<n>` when there are
+    /// several) landed in the response: keys and list indexes from the root. For errors only,
+    /// it walks the alias's paths again.
+    pub fn entity_target_path(
+        &self,
+        request: u32,
+        alias: &str,
+        index: u32,
+    ) -> Option<Vec<PathSeg<'p>>> {
+        let RequestKind::Entities(aliases) = &self.program.requests[request as usize].kind else {
+            return None;
+        };
+        let a = match alias.strip_prefix("_e") {
+            Some(n) if aliases.len() > 1 => n.parse::<usize>().ok()?,
+            _ if alias == "_entities" => 0,
+            _ => return None,
+        };
+        let targets = self.s.targets.get(request as usize)?.get(a)?;
+        let &(first, _) = targets.iter().find(|t| t.1 == index)?;
+        let mut path = Vec::new();
+        for steps in aliases.get(a)?.paths.iter() {
+            if self.find_path(self.root, steps, first, &mut path) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn find_path(
+        &self,
+        cell: Cell,
+        steps: &[crate::program::Step],
+        target: u32,
+        path: &mut Vec<PathSeg<'p>>,
+    ) -> bool {
+        match cell {
+            Cell::List { start, len } => {
+                for i in 0..len {
+                    path.push(PathSeg::Index(i as usize));
+                    if self.find_path(self.arena.items[(start + i) as usize], steps, target, path) {
+                        return true;
+                    }
+                    path.pop();
+                }
+                false
+            }
+            Cell::Object { class, first } => {
+                let Some((step, rest)) = steps.split_first() else {
+                    return first == target;
+                };
+                if step.field == NO_FIELD {
+                    return false;
+                }
+                let program = self.program;
+                if step.on != NO_SET {
+                    let tn = self.typename(first, program.classes[class as usize].typename);
+                    let names = &program.type_sets[step.on as usize];
+                    if !tn.is_some_and(|n| names.iter().any(|t| &**t == n)) {
+                        return false;
+                    }
+                }
+                path.push(PathSeg::Key(
+                    &program.classes[class as usize].keys[step.field as usize].name,
+                ));
+                let v = self.arena.cells[(first + step.field as u32) as usize];
+                if self.find_path(v, rest, target, path) {
+                    return true;
+                }
+                path.pop();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Indexes the objects at the alias's reuse sources by the fingerprint its targets get. An
+    /// object missing a copied field (a condition was off) isn't a source.
+    fn index_sources(&mut self, alias: &Alias, reuse: &crate::program::Reuse) {
+        self.s.sources.clear();
+        let mut found = std::mem::take(&mut self.s.reuse_found);
+        for (si, source) in reuse.sources.iter().enumerate() {
+            found.clear();
+            self.walk(&source.path, &mut found);
+            for &cell in &found {
+                let Cell::Object { first, .. } = cell else {
+                    continue;
+                };
+                let complete = source
+                    .copy
+                    .iter()
+                    .all(|&c| self.arena.cells[(first + c as u32) as usize] != Cell::Missing);
+                if !complete {
+                    continue;
+                }
+                let name = self.typename(first, source.typename);
+                let r = match name {
+                    Some(n) => alias
+                        .reps
+                        .iter()
+                        .position(|r| r.names.iter().any(|t| &**t == n)),
+                    None => None,
+                };
+                let Some(r) = r else {
+                    continue;
+                };
+                let tn = self.arena.cells[(first + source.typename as u32) as usize];
+                let Some(h) =
+                    self.fingerprint(&source.reps[r], first, mix_cell(&self.arena, r as u64, tn))
+                else {
+                    continue;
+                };
+                self.s
+                    .sources
+                    .entry(h)
+                    .or_insert(((si as u64) << 32) | first as u64);
+            }
+        }
+        self.s.reuse_found = found;
     }
 
     /// Writes `,"name":value` for each field; `false` when one is missing or null.

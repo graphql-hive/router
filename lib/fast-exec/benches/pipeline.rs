@@ -171,7 +171,7 @@ fn main() {
         let o = op::parse(w.query, &s).unwrap();
         let p = plan::plan(&s, &o);
         let reqs = print::requests(&p);
-        let program = fast_exec::build(&s, &p, &reqs);
+        let program = build(&s, &p, &reqs);
         // `PROFILE_BUILD=N`: only build the program N times, for a profiler
         if let Some(n) = std::env::var("PROFILE_BUILD")
             .ok()
@@ -180,7 +180,7 @@ fn main() {
             ALLOCS.store(0, Ordering::Relaxed);
             COUNTING.store(true, Ordering::Relaxed);
             TRACING.store(std::env::var("TRACE_ALLOCS").is_ok(), Ordering::Relaxed);
-            std::hint::black_box(fast_exec::build(&s, &p, &reqs));
+            std::hint::black_box(build(&s, &p, &reqs));
             COUNTING.store(false, Ordering::Relaxed);
             TRACING.store(false, Ordering::Relaxed);
             println!(
@@ -191,7 +191,7 @@ fn main() {
             print_traces();
             let t = Instant::now();
             for _ in 0..n {
-                std::hint::black_box(fast_exec::build(&s, &p, &reqs));
+                std::hint::black_box(build(&s, &p, &reqs));
             }
             println!("{}: build {:?}", w.name, t.elapsed() / n as u32);
             continue;
@@ -280,7 +280,7 @@ fn main() {
             let p = plan::plan(&s, &o);
             let reqs = print::requests(&p);
             let t1 = Instant::now();
-            let program = fast_exec::build(&s, &p, &reqs);
+            let program = build(&s, &p, &reqs);
             let t2 = Instant::now();
             let out = replay(&program, &s, w.variables, &bodies);
             let t3 = Instant::now();
@@ -385,4 +385,17 @@ fn replay(
     let out = run.finish().0;
     FINISH_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
     out
+}
+
+/// `REUSE=1` builds with entity reuse on
+fn build(
+    s: &fast_qp::schema::Schema,
+    p: &fast_qp::plan::Plan,
+    reqs: &[fast_qp::print::Request],
+) -> fast_exec::Program {
+    if std::env::var("REUSE").is_ok_and(|v| v == "1") {
+        fast_exec::build_with_reuse(s, p, reqs)
+    } else {
+        fast_exec::build(s, p, reqs)
+    }
 }
