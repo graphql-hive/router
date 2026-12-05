@@ -377,8 +377,8 @@ struct Builder<'a, 's, 'o> {
     p: &'a Plan<'s, 'o>,
     op: &'a Op<'o>,
     /// response key names, by key id
-    key_names: Vec<Box<str>>,
-    key_ids: FxMap<Box<str>, u32>,
+    key_names: Vec<std::borrow::Cow<'a, str>>,
+    key_ids: FxMap<std::borrow::Cow<'a, str>, u32>,
     classes: Vec<ClassB>,
     set_lists: FxMap<Vec<u32>, u32>,
     /// class of each path node, NO_CLASS until asked
@@ -518,8 +518,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         };
         b.cond_ids.insert(Vec::new(), 0);
         // the op's keys first, so an op key id is its key id here too
+        // borrowed: no copy of the names
         for &name in &op.keys.names {
-            b.key(name);
+            b.new_key(std::borrow::Cow::Borrowed(name));
         }
         b.root_group = b.group(&[(op.root, 0)]);
         b
@@ -529,9 +530,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if let Some(&k) = self.key_ids.get(name) {
             return k;
         }
+        self.new_key(std::borrow::Cow::Owned(name.to_string()))
+    }
+
+    fn new_key(&mut self, name: std::borrow::Cow<'a, str>) -> u32 {
         let k = self.key_names.len() as u32;
-        self.key_names.push(name.into());
-        self.key_ids.insert(name.into(), k);
+        self.key_names.push(name.clone());
+        self.key_ids.insert(name, k);
         k
     }
 
