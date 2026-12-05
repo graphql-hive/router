@@ -7,6 +7,23 @@ use crate::schema::{KeySel, Sg, TypeId, NONE};
 pub struct Alias {
     pub fetches: Vec<u32>,
     pub body: String,
+    /// The keys its fetches write, as printed (`KeyStep`)
+    pub keys: Vec<KeyStep>,
+}
+
+/// What the executor needs from a printed body to find the keys a fetch writes that the
+/// client didn't ask for: the object fields it enters and the keys the planner added, in
+/// print order. An enter right before its exit is dropped, so a part with nothing added
+/// leaves nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyStep {
+    /// into the object field at this node
+    Enter(u32),
+    /// a planner-added leaf (`Added`, `Req`) at this node
+    Leaf(u32),
+    Exit,
+    /// a fragment of the request, by root node (`Request::pieces`)
+    Piece(u32),
 }
 
 pub struct Request {
@@ -17,6 +34,8 @@ pub struct Request {
     pub entity: bool,
     pub aliases: Vec<Alias>,
     pub text: String,
+    /// `KeyStep`s of each fragment the text defines, by root node
+    pub pieces: Vec<(u32, Vec<KeyStep>)>,
 }
 
 /// Root fetches are their own request; entity fetches to the same subgraph in
@@ -52,6 +71,7 @@ pub fn requests(p: &Plan) -> Vec<Request> {
                     entity: x.is_entity(),
                     aliases: Vec::new(),
                     text: String::new(),
+                    pieces: Vec::new(),
                 });
                 out.last_mut().unwrap()
             }
@@ -61,11 +81,17 @@ pub fn requests(p: &Plan) -> Vec<Request> {
             None => req.aliases.push(Alias {
                 fetches: vec![f],
                 body,
+                keys: Vec::new(),
             }),
         }
     }
     for r in out.iter_mut() {
-        r.text = print_request(p, &cls, r);
+        let (text, keys, pieces) = print_request(p, &cls, r);
+        r.text = text;
+        r.pieces = pieces;
+        for (a, k) in r.aliases.iter_mut().zip(keys) {
+            a.keys = k;
+        }
     }
     out
 }
@@ -81,8 +107,15 @@ fn root_type(p: &Plan, f: u32) -> TypeId {
     }
 }
 
-fn print_request(p: &Plan, cls: &Classes, r: &Request) -> String {
+/// The request's text, each alias's `KeyStep`s and each fragment's
+#[allow(clippy::type_complexity)]
+fn print_request(
+    p: &Plan,
+    cls: &Classes,
+    r: &Request,
+) -> (String, Vec<Vec<KeyStep>>, Vec<(u32, Vec<KeyStep>)>) {
     let mut pr = Printer::new(p, cls, false);
+    let mut keys = Vec::with_capacity(r.aliases.len());
     pr.sg = r.sg;
     // a shared piece used once is printed in place, twice or more as a fragment
     for a in &r.aliases {
@@ -93,12 +126,14 @@ fn print_request(p: &Plan, cls: &Classes, r: &Request) -> String {
         let f = r.aliases[0].fetches[0];
         pr.set(p.fetches[f as usize].root, root_type(p, f));
         body = std::mem::take(&mut pr.out);
+        keys.push(std::mem::take(&mut pr.keys));
     } else {
         let single = r.aliases.len() == 1;
         body.push('{');
         for (i, a) in r.aliases.iter().enumerate() {
             pr.out.clear();
             pr.set(p.fetches[a.fetches[0] as usize].root, NONE);
+            keys.push(std::mem::take(&mut pr.keys));
             if i > 0 {
                 body.push(' ');
             }
@@ -114,11 +149,13 @@ fn print_request(p: &Plan, cls: &Classes, r: &Request) -> String {
         body.push('}');
     }
     let mut frag_text = String::new();
+    let mut pieces = Vec::new();
     let mut i = 0;
     while i < pr.defs.len() {
         let (root, ty, ref name) = pr.defs[i].clone();
         pr.out.clear();
         pr.set(root, ty);
+        pieces.push((root, std::mem::take(&mut pr.keys)));
         frag_text.push_str(&format!(
             " fragment {name} on {}{}",
             p.s.type_name(ty),
@@ -160,7 +197,7 @@ fn print_request(p: &Plan, cls: &Classes, r: &Request) -> String {
     } else {
         format!("{kind}({})", vars.join(","))
     };
-    format!("{head}{body}{frag_text}")
+    (format!("{head}{body}{frag_text}"), keys, pieces)
 }
 
 /// Directives without `@defer(...)`: deferring is the gateway's business,
@@ -385,6 +422,8 @@ struct Printer<'a, 'p> {
     defined: FxMap<u32, ()>,
     /// subgraph of the request (for @fromContext arguments)
     sg: Sg,
+    /// `KeyStep`s of what's printed, not for `canon`
+    keys: Vec<KeyStep>,
 }
 
 /// A planned piece referenced from several places: (root, type, name, directives).
@@ -427,6 +466,7 @@ impl<'a, 'p> Printer<'a, 'p> {
             defs: Vec::new(),
             defined: FxMap::default(),
             sg: 0,
+            keys: Vec::new(),
         }
     }
 
@@ -485,8 +525,11 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.out.push_str("...");
                     self.out.push_str(&name);
                     self.dirs(dirs);
-                    if !self.canon && self.defined.insert(root, ()).is_none() {
-                        self.defs.push((root, fty, name));
+                    if !self.canon {
+                        self.keys.push(KeyStep::Piece(root));
+                        if self.defined.insert(root, ()).is_none() {
+                            self.defs.push((root, fty, name));
+                        }
                     }
                 } else if dirs.0 == dirs.1 && fty == ty {
                     self.items(root, ty, seen, first);
@@ -543,6 +586,9 @@ impl<'a, 'p> Printer<'a, 'p> {
                         _ => unreachable!(),
                     };
                     if p.nodes[c as usize].first == NONE {
+                        if !self.canon && matches!(kind, PKind::Added(_) | PKind::Req(_)) {
+                            self.keys.push(KeyStep::Leaf(c));
+                        }
                         // same leaf twice in one selection: once is enough
                         if seen.insert(head.clone(), ()).is_none() {
                             self.sep(first);
@@ -557,7 +603,19 @@ impl<'a, 'p> Printer<'a, 'p> {
                     } else {
                         s.field(ty, name).map_or(NONE, |f| s.fields[f as usize].ret)
                     };
+                    if self.canon {
+                        self.set(c, child);
+                        continue;
+                    }
+                    self.keys.push(KeyStep::Enter(c));
                     self.set(c, child);
+                    // a client field with nothing added inside: no need to go in
+                    let client = matches!(kind, PKind::Field(_) | PKind::Typed(..));
+                    if client && self.keys.last() == Some(&KeyStep::Enter(c)) {
+                        self.keys.pop();
+                    } else {
+                        self.keys.push(KeyStep::Exit);
+                    }
                 }
                 PKind::Inline(iid) => {
                     let inl = &op.inlines[iid as usize];

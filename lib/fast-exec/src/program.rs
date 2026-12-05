@@ -16,7 +16,7 @@ use fast_qp::cond::{self, Atom};
 use fast_qp::lex::FxMap;
 use fast_qp::op::{Op, Sel, Span};
 use fast_qp::plan::{req_alias, PKind, Plan};
-use fast_qp::print::Request as Printed;
+use fast_qp::print::{KeyStep, Request as Printed};
 use fast_qp::schema::{KeySel, Kind, Schema, TypeId, NONE};
 
 pub const NO_FIELD: u16 = u16::MAX;
@@ -300,8 +300,18 @@ fn build_inner(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool) -> Progr
     b.reuse = reuse && !p.op.mutation;
     b.client_classes();
     let entity_classes = b.request_classes(requests);
-    for f in 0..p.fetches.len() {
-        b.fetch_keys(f as u32);
+    // each fetch's keys as its alias printed them, fetches in plan order
+    let mut printed = vec![(0u32, 0u32); p.fetches.len()];
+    for (ri, r) in requests.iter().enumerate() {
+        for (ai, a) in r.aliases.iter().enumerate() {
+            for &f in &a.fetches {
+                printed[f as usize] = (ri as u32, ai as u32);
+            }
+        }
+    }
+    for (f, &(ri, ai)) in printed.iter().enumerate() {
+        let r = &requests[ri as usize];
+        b.fetch_keys(f as u32, &r.aliases[ai as usize].keys, &r.pieces);
     }
     b.finish_classes();
     let reqs = b.requests(requests, &entity_classes);
@@ -431,7 +441,7 @@ scratch! {
     class_kids: Vec<Box<[(u32, u16)]>>,
     named: Vec<u32>,
     chain: Vec<u32>,
-    added_below: Vec<u8>;
+    key_stack: Vec<u32>;
     keep
     layout_bufs: Vec<Box<LayoutBufs>>,
 }
@@ -528,8 +538,8 @@ struct Builder<'a, 's, 'o> {
     class_kids: Vec<Box<[(u32, u16)]>>,
     named: Vec<u32>,
     chain: Vec<u32>,
-    /// per plan node: 0 not known yet, 1 nothing a fetch adds below it, 2 something
-    added_below: Vec<u8>,
+    /// `replay_keys`' class stack
+    key_stack: Vec<u32>,
 }
 
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
@@ -560,7 +570,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut sc = SCRATCH.take().unwrap_or_default();
         sc.path_class.resize(p.paths.nodes.len(), NO_CLASS);
         sc.walked.reserve(nodes);
-        sc.added_below.resize(nodes, 0);
         sc.groups.reserve(sets);
         sc.canon_sets.resize(op.sets.len(), NONE);
         sc.canon_ids.reserve(sets);
@@ -610,7 +619,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             class_kids: sc.class_kids,
             named: sc.named,
             chain: sc.chain,
-            added_below: sc.added_below,
+            key_stack: sc.key_stack,
         };
         b.cond_ids.insert(Vec::new(), 0);
         // the op's keys first, so an op key id is its key id here too
@@ -829,85 +838,62 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// Adds the keys fetch `f` writes that the client didn't ask for (keys, `@requires` fields,
-    /// `__typename`).
-    fn fetch_keys(&mut self, f: u32) {
+    /// `__typename`), from the steps its printed body left (`KeyStep`).
+    fn fetch_keys(&mut self, f: u32, steps: &[KeyStep], pieces: &[(u32, Vec<KeyStep>)]) {
         let x = &self.p.fetches[f as usize];
         let class = if x.parent == NONE {
             self.find(0)
         } else {
             self.path_class(x.path)
         };
-        self.walk_keys(x.root, class);
+        self.replay_keys(steps, class, pieces);
     }
 
-    /// Whether a fetch adds anything under `n` (keys, `@requires` fields, `__typename`): the
-    /// client's own fields already have their keys, so `walk_keys` skips the rest
-    fn has_added(&mut self, n: u32) -> bool {
-        match self.added_below[n as usize] {
-            1 => return false,
-            2 => return true,
-            _ => {}
-        }
-        let p = self.p;
-        let mut found = false;
-        for c in p.children(n) {
-            let node = &p.nodes[c as usize];
-            found = match node.kind {
-                PKind::Added(_) | PKind::Req(_) => true,
-                PKind::Field(_) | PKind::Typed(..) => node.first != NONE && self.has_added(c),
-                PKind::Spread(v, _) => self.has_added(p.variants[v as usize].root),
-                PKind::Shared(root, _) | PKind::Unit(root, _) => self.has_added(root),
-                _ => self.has_added(c),
-            };
-            if found {
-                break;
-            }
-        }
-        self.added_below[n as usize] = if found { 2 } else { 1 };
-        found
-    }
-
-    fn walk_keys(&mut self, n: u32, class: u32) {
-        if !self.has_added(n) {
-            return;
-        }
-        let class = self.find(class);
-        if self.walked.insert((n, class), ()).is_some() {
-            return;
-        }
-        let (p, op, s) = (self.p, self.op, self.s);
-        for c in p.children(n) {
-            let node = p.nodes[c as usize];
-            let object = node.first != NONE;
-            let name: Option<std::borrow::Cow<str>> = match node.kind {
-                PKind::Field(fid) | PKind::Typed(fid, _) => {
-                    let k = op.fields[fid as usize].key;
-                    let kid = self.kid(class, k, object);
-                    if object {
-                        self.walk_keys(c, kid);
+    fn replay_keys(&mut self, steps: &[KeyStep], class: u32, pieces: &[(u32, Vec<KeyStep>)]) {
+        let mut stack = std::mem::take(&mut self.key_stack);
+        let base = stack.len();
+        let mut cur = self.find(class);
+        for &step in steps {
+            match step {
+                KeyStep::Enter(n) => {
+                    let k = self.node_key(n);
+                    let kid = self.kid(cur, k, true);
+                    stack.push(cur);
+                    cur = self.find(kid);
+                }
+                KeyStep::Leaf(n) => {
+                    let k = self.node_key(n);
+                    self.kid(cur, k, false);
+                }
+                KeyStep::Exit => cur = stack.pop().unwrap_or(cur),
+                KeyStep::Piece(root) => {
+                    // a fragment once per class it's under
+                    if self.walked.insert((root, cur), ()).is_some() {
+                        continue;
                     }
-                    continue;
+                    if let Some((_, sub)) = pieces.iter().find(|p| p.0 == root) {
+                        self.key_stack = stack;
+                        self.replay_keys(sub, cur, pieces);
+                        stack = std::mem::take(&mut self.key_stack);
+                    }
                 }
-                PKind::Added(nm) => Some(s.names.name(nm).into()),
-                PKind::Req(i) => {
-                    let (nm, args) = &p.reqf[i as usize];
-                    Some(req_alias(s.names.name(*nm), args).into())
-                }
-                _ => None,
-            };
-            if let Some(name) = name {
-                let k = self.key(&name);
-                let kid = self.kid(class, k, object);
-                if object {
-                    self.walk_keys(c, kid);
-                }
-                continue;
             }
-            match node.kind {
-                PKind::Spread(v, _) => self.walk_keys(p.variants[v as usize].root, class),
-                PKind::Shared(root, _) | PKind::Unit(root, _) => self.walk_keys(root, class),
-                _ => self.walk_keys(c, class),
+        }
+        stack.truncate(base);
+        self.key_stack = stack;
+    }
+
+    /// The response key of a field node
+    fn node_key(&mut self, n: u32) -> u32 {
+        let (p, op, s) = (self.p, self.op, self.s);
+        match p.nodes[n as usize].kind {
+            PKind::Field(fid) | PKind::Typed(fid, _) => op.fields[fid as usize].key,
+            PKind::Added(nm) => self.key(s.names.name(nm)),
+            PKind::Req(i) => {
+                let (nm, args) = &p.reqf[i as usize];
+                self.key(&req_alias(s.names.name(*nm), args))
             }
+            _ => unreachable!("a key step on a node that isn't a field"),
         }
     }
 
