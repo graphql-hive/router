@@ -34,11 +34,23 @@ pub fn typed_alias(key: &str, ty: &str) -> String {
 /// Response key of a planner-added field with arguments: its name and a hash
 /// of the arguments, so two of them (or a written one) never clash.
 pub fn req_alias(name: &str, args: &str) -> String {
+    let mut out = String::new();
+    push_req_alias(&mut out, name, args);
+    out
+}
+
+/// `req_alias` written onto `out`
+pub fn push_req_alias(out: &mut String, name: &str, args: &str) {
+    use std::fmt::Write;
     let mut h: u32 = 0x811c9dc5;
-    for b in bare_args(args).bytes() {
-        h = (h ^ b as u32).wrapping_mul(0x01000193);
+    let mut buf = [0u8; 4];
+    // the bytes of `bare_args(args)`, without building it
+    for c in args.chars().filter(|c| !c.is_whitespace() && *c != ',') {
+        for &b in c.encode_utf8(&mut buf).as_bytes() {
+            h = (h ^ b as u32).wrapping_mul(0x01000193);
+        }
     }
-    format!("{name}_{h:08x}")
+    let _ = write!(out, "{name}_{h:08x}");
 }
 
 /// Arguments without whitespace and commas (outside of what we compare, they don't matter).
