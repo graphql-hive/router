@@ -528,6 +528,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             chain: Vec::new(),
         };
         b.cond_ids.insert(Vec::new(), 0);
+        // the op's keys first, so an op key id is its key id here too
+        for &name in &op.keys.names {
+            b.key(name);
+        }
         b.root_group = b.group(&[(op.root, 0)]);
         b
     }
@@ -667,7 +671,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             match sel {
                 Sel::Field(fid) => {
                     let f = &op.fields[fid as usize];
-                    let k = self.key(op.keys.name(f.key));
+                    let k = f.key;
                     // sets written the same way share a class, like a fragment's
                     let child = if op.set(f.set).is_empty() {
                         NONE
@@ -695,7 +699,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         let (parent, key, _, _) = self.p.paths.nodes[path as usize];
         let pc = self.path_class(parent);
-        let k = self.key(self.p.key_name(key));
+        // past the op's keys: one the plan added
+        let k = if key as usize >= self.op.keys.names.len() {
+            self.key(self.p.key_name(key))
+        } else {
+            key
+        };
         let c = self.kid(pc, k, true);
         self.path_class[path as usize] = c;
         c
@@ -749,7 +758,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let object = node.first != NONE;
             let name: Option<std::borrow::Cow<str>> = match node.kind {
                 PKind::Field(fid) | PKind::Typed(fid, _) => {
-                    Some(op.keys.name(op.fields[fid as usize].key).into())
+                    let k = op.fields[fid as usize].key;
+                    let kid = self.kid(class, k, object);
+                    if object {
+                        self.walk_keys(c, kid);
+                    }
+                    continue;
                 }
                 PKind::Added(nm) => Some(s.names.name(nm).into()),
                 PKind::Req(i) => {
