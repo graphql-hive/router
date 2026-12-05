@@ -1000,3 +1000,34 @@ On the default path, wfg/query-1 spends ~49% of the build in `layout` (4,314 ent
 each), ~23% in `requests` and ~17% in `walk_keys`. No function stands out. Getting to 15% means
 not doing one of those walks at all, for example the printer handing over each fetch's keys
 while it prints, not cutting them further.
+
+### 2026-12-05 (night): fetch keys from the printer
+
+More cuts, each measured interleaved on the default path (no entity reuse):
+
+- `walk_keys` skips subtrees where fetches add nothing (6ff70135b): query-2 −10%, the others
+  −1–2%.
+- `field_of` by binary search over a sorted copy of each class's keys, and the per-depth layout
+  buffers boxed (faf306efe): query-2 −6%, the others flat.
+- The printer records what the build needs to find each fetch's added keys while it prints
+  (`print::KeyStep`, c5a8d605a). The build replays those steps instead of walking the plan again.
+  Build is 4–5% faster on five of six ops, and parse + plan + print doesn't move. Programs are
+  identical on every fixture: the comparison checks a fingerprint of class keys and layout
+  entries.
+
+Build as a share of parse + plan + print, default path: wfg/query-1 17%, query-2 32%,
+mutation-1 26%, bfg/operation-1 29%, bfg/operation-2 34%, bench op 30%.
+
+Ruled out:
+
+- Allocation. A comparison binary with an allocator that only bumps a pointer and never frees
+  saves 1–7%. The Mac profile shows ~20% in malloc, but most of that is macOS thread-local
+  lookups, so flattening the program's storage isn't worth doing.
+- A linear `has_added` pass over all plan nodes: +16% on wfg. The plan holds many nodes no
+  fetch uses.
+- Parity, and not kept: per-key type parts as flat lists; `Arc`-shared rep type sets;
+  `used_vars` through a map; `rep_fields` by key id.
+
+Line-level profiles work again. Run `dsymutil` from `target/` with absolute paths (the debug
+map paths are relative to it), then `llvm-symbolizer --inlining`; the `.perf/linesym.py` helper
+does the rest.
