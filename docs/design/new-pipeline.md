@@ -1108,3 +1108,13 @@ Three more, printed requests still byte for byte the same:
 Print from the start of the evening: wfg/query-1 2301 → 789 µs (−66%), query-2 282 → 163,
 bfg/operation-2 231 → 131, bench op 16.5 → 9.5 µs. `classes` is still 484 of 789 µs on
 wfg/query-1 and ~40% elsewhere: making ids while the planner builds nodes is the next big one.
+
+Content ids from the planner: not as-is. Nodes keep getting children until planning ends
+(keys added to existing nodes, condition wrappers, escapes), so an id made at creation goes
+stale, and keeping it current means touching every ancestor and every piece that refers to the
+node. What `classes` sees on wfg/query-1 instead: 18k reached nodes, 827 distinct contents,
+12.6k leaves. The 718 entity fetch bodies are only 59 distinct, mostly `On` nodes full of `Unit`
+references. Fast paths for those (leaf id 0, empty text id 0, a resolved piece answered without
+hashing, 0635827a9): wfg −20%, the others −3–7%. `classes` is now 319 of
+620 µs on wfg/query-1. The way to drop it for real is the planner not building 718 copies of 59
+bodies, which is a planner change, not a print one.
