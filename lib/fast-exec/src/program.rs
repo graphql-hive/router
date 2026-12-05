@@ -388,6 +388,7 @@ struct Builder<'a, 's, 'o> {
     type_name_ids: FxMap<TypeId, u32>,
     /// type of each type condition, by where it starts in the text
     cond_types: FxMap<u32, TypeId>,
+    stack: Vec<u32>,
     /// `layout`'s (key, place) pairs
     by_key: Vec<(u32, u32)>,
     /// `layout`'s buffers, kept between calls
@@ -451,6 +452,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             type_names: Vec::new(),
             type_name_ids: FxMap::default(),
             cond_types: FxMap::default(),
+            stack: Vec::new(),
             by_key: Vec::new(),
             occ: Vec::new(),
             placed: Vec::new(),
@@ -1487,14 +1489,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// Whether a type condition holds for `ty`. The condition's type is looked up once per
     /// place in the text: the same fragment is asked about once per concrete type.
     fn applies(&mut self, cond: Span, ty: TypeId) -> bool {
-        let t = match self.cond_types.get(&cond.0) {
-            Some(&t) => t,
-            None => {
-                let t = self.s.type_by_name(self.op.text(cond)).unwrap_or(NONE);
-                self.cond_types.insert(cond.0, t);
-                t
-            }
-        };
+        let t = self.cond_type(cond);
         if t == NONE {
             return false;
         }
@@ -1541,6 +1536,71 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
             }
         }
+    }
+
+    /// Whether `group` collects the same fields for every type of `ret`: no type condition
+    /// other than `ret` itself at its level
+    fn type_free(&mut self, group: u32, ret: TypeId) -> bool {
+        let op = self.op;
+        let mut stack = std::mem::take(&mut self.stack);
+        stack.clear();
+        stack.extend(self.group_list[group as usize].iter().map(|g| g.0));
+        let mut free = true;
+        'walk: while let Some(set) = stack.pop() {
+            for &sel in op.set(set) {
+                let (cond, inner) = match sel {
+                    Sel::Field(_) => continue,
+                    Sel::Inline(i) => {
+                        let inl = &op.inlines[i as usize];
+                        (inl.cond, inl.set)
+                    }
+                    Sel::Spread(sp) => {
+                        let frag = &op.frags[op.spreads[sp as usize].frag as usize];
+                        (Some(frag.cond), frag.set)
+                    }
+                };
+                if cond.is_some_and(|c| self.cond_type(c) != ret) {
+                    free = false;
+                    break 'walk;
+                }
+                stack.push(inner);
+            }
+        }
+        self.stack = stack;
+        free
+    }
+
+    /// Whether every type in `possible` defines the fields `group` collects the same way
+    fn same_fields(&mut self, group: u32, possible: &[TypeId]) -> bool {
+        let (op, s) = (self.op, self.s);
+        let mut occ = std::mem::take(&mut self.occ);
+        occ.clear();
+        for i in 0..self.group_list[group as usize].len() {
+            let (set, cond) = self.group_list[group as usize][i];
+            self.collect(set, cond, possible[0], &mut occ);
+        }
+        let sig = |t: TypeId, name: u32| {
+            s.field(t, name).map(|f| {
+                let fd = &s.fields[f as usize];
+                (fd.ret, fd.flags, fd.non_null)
+            })
+        };
+        let same = occ.iter().all(|&(fid, _)| {
+            let name = op.fields[fid as usize].name;
+            let first = sig(possible[0], name);
+            possible[1..].iter().all(|&t| sig(t, name) == first)
+        });
+        self.occ = occ;
+        same
+    }
+
+    fn cond_type(&mut self, cond: Span) -> TypeId {
+        if let Some(&t) = self.cond_types.get(&cond.0) {
+            return t;
+        }
+        let t = self.s.type_by_name(self.op.text(cond)).unwrap_or(NONE);
+        self.cond_types.insert(cond.0, t);
+        t
     }
 
     /// The client layout of `group` read from objects of `class` of type `ty`.
@@ -1708,8 +1768,18 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 });
                 let mut types = Vec::new();
                 if child_class != NO_CLASS {
-                    for t in s.possible_all(ret) {
-                        let l = self.layout(group, child_class, t);
+                    let possible = s.possible_all(ret);
+                    // one layout for every type when no type condition or field definition
+                    // can tell them apart: built once, not per type
+                    let shared = (possible.len() > 1
+                        && self.type_free(group, ret)
+                        && self.same_fields(group, &possible))
+                    .then(|| self.layout(group, child_class, possible[0]));
+                    for t in possible {
+                        let l = match shared {
+                            Some(l) => l,
+                            None => self.layout(group, child_class, t),
+                        };
                         types.push((self.type_name_id(t), t, l));
                     }
                 }
