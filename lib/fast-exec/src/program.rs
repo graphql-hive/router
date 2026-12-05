@@ -400,6 +400,9 @@ struct Builder<'a, 's, 'o> {
     cond_ids: FxMap<Vec<(u16, bool)>, u32>,
     groups: FxMap<Vec<(u32, u32)>, u32>,
     group_list: Vec<Vec<(u32, u32)>>,
+    /// per selection set, the first set written the same way (`canon`)
+    canon_sets: Vec<u32>,
+    canon_ids: FxMap<Box<[u32]>, u32>,
     root_group: u32,
     layouts: Vec<Layout>,
     /// layouts by (group, class, field type): one per place in the response, shared by every
@@ -490,6 +493,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             cond_ids: FxMap::default(),
             groups: map(sets),
             group_list: Vec::new(),
+            canon_sets: vec![NONE; op.sets.len()],
+            canon_ids: map(op.sets.len()),
             root_group: 0,
             layouts: Vec::new(),
             layout_ids: map(sets),
@@ -1566,14 +1571,47 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     // ---- client layouts ---------------------------------------------------------------------
 
     /// `g` deduped already
+    /// Sets as written, not where: a selection repeated in the document shares its layouts
     fn group(&mut self, g: &[(u32, u32)]) -> u32 {
-        if let Some(&id) = self.groups.get(g) {
+        let g: Vec<(u32, u32)> = g.iter().map(|&(set, c)| (self.canon(set), c)).collect();
+        if let Some(&id) = self.groups.get(&g) {
             return id;
         }
         let id = self.group_list.len() as u32;
-        self.groups.insert(g.to_vec(), id);
-        self.group_list.push(g.to_vec());
+        self.groups.insert(g.clone(), id);
+        self.group_list.push(g);
         id
+    }
+
+    /// The first set with the same selections as `set`: same fields (with their whole
+    /// sub-selections), fragments and conditions
+    fn canon(&mut self, set: u32) -> u32 {
+        let known = self.canon_sets[set as usize];
+        if known != NONE {
+            return known;
+        }
+        let op = self.op;
+        let mut sig = Vec::with_capacity(op.set(set).len() * 2);
+        for &sel in op.set(set) {
+            match sel {
+                Sel::Field(fid) => sig.extend([0, op.fields[fid as usize].full]),
+                Sel::Inline(i) => {
+                    let inl = &op.inlines[i as usize];
+                    let t = inl.cond.map_or(NONE, |tc| self.cond_type(tc));
+                    let d = self.dirs(inl.dirs);
+                    let c = self.canon(inl.set);
+                    sig.extend([1, t, d, c]);
+                }
+                Sel::Spread(sp) => {
+                    let spread = &op.spreads[sp as usize];
+                    let d = self.dirs(spread.dirs);
+                    sig.extend([2, spread.frag, d]);
+                }
+            }
+        }
+        let c = *self.canon_ids.entry(sig.into()).or_insert(set);
+        self.canon_sets[set as usize] = c;
+        c
     }
 
     /// The concrete types a field of type `ret` may hold, as a `type_lists` id
