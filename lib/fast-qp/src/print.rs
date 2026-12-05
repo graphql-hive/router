@@ -6,7 +6,8 @@ use crate::schema::{KeySel, Sg, TypeId, NONE};
 
 pub struct Alias {
     pub fetches: Vec<u32>,
-    pub body: String,
+    /// content id of the body (`Classes`)
+    pub body: u32,
     /// The keys its fetches write, as printed (`KeyStep`)
     pub keys: Vec<KeyStep>,
 }
@@ -52,14 +53,10 @@ pub fn requests(p: &Plan) -> Vec<Request> {
     });
     let mut out: Vec<Request> = Vec::new();
     let cls = classes(p);
-    let mut pr = Printer::new(p, &cls, true);
     for f in order {
         let x = &p.fetches[f as usize];
-        // structural body: every shared piece by name, good enough to compare
-        pr.out.clear();
-        pr.sg = x.sg;
-        pr.set(x.root, root_type(p, f));
-        let body = std::mem::take(&mut pr.out);
+        // same content id = same body
+        let body = cls.id[x.root as usize];
         let same = out.last_mut().filter(|r| {
             x.is_entity() && r.entity && r.sg == x.sg && r.wave == x.wave && r.defer == x.defer
         });
@@ -123,7 +120,7 @@ fn print_request(
     Vec<(u32, Vec<KeyStep>)>,
     Vec<u16>,
 ) {
-    let mut pr = Printer::new(p, cls, false);
+    let mut pr = Printer::new(p, cls);
     let mut keys = Vec::with_capacity(r.aliases.len());
     pr.sg = r.sg;
     // a shared piece used once is printed in place, twice or more as a fragment
@@ -323,6 +320,8 @@ fn used_vars<'t>(a: &'t str, b: &'t str) -> Vec<&'t str> {
 /// whose whole sub-selection escaped, leaving only the keys) share one
 /// fragment. `rep[root]` is the first root seen with that content and type.
 pub struct Classes {
+    /// content id per node
+    id: Vec<u32>,
     rep: Vec<u32>,
     /// the node kind that first referenced each representative root, for its name
     kind: FxMap<u32, PKind>,
@@ -344,6 +343,7 @@ pub fn classes(p: &Plan) -> Classes {
         b.class(n);
     }
     Classes {
+        id: b.id,
         rep: b.rep,
         kind: b.kind,
     }
@@ -440,8 +440,6 @@ struct Printer<'a, 'p> {
     p: &'a Plan<'p, 'p>,
     cls: &'a Classes,
     out: String,
-    /// print every shared piece by name (for comparing bodies)
-    canon: bool,
     /// uses of each shared piece (by root node) in this request
     uses: FxMap<u32, u32>,
     /// fragments to define: (root, type, name)
@@ -449,7 +447,7 @@ struct Printer<'a, 'p> {
     defined: FxMap<u32, ()>,
     /// subgraph of the request (for @fromContext arguments)
     sg: Sg,
-    /// `KeyStep`s of what's printed, not for `canon`
+    /// `KeyStep`s of what's printed
     keys: Vec<KeyStep>,
 }
 
@@ -489,12 +487,11 @@ fn piece_name(p: &Plan, kind: PKind) -> String {
 }
 
 impl<'a, 'p> Printer<'a, 'p> {
-    fn new(p: &'a Plan<'p, 'p>, cls: &'a Classes, canon: bool) -> Self {
+    fn new(p: &'a Plan<'p, 'p>, cls: &'a Classes) -> Self {
         Printer {
             p,
             cls,
             out: String::new(),
-            canon,
             uses: FxMap::default(),
             defs: Vec::new(),
             defined: FxMap::default(),
@@ -552,18 +549,16 @@ impl<'a, 'p> Printer<'a, 'p> {
                 if p.nodes[root as usize].first == NONE {
                     continue; // nothing in it was needed
                 }
-                let named = self.canon || self.uses.get(&root).copied().unwrap_or(0) > 1;
+                let named = self.uses.get(&root).copied().unwrap_or(0) > 1;
                 if named {
                     let name = piece_name(p, name);
                     self.sep(first);
                     self.out.push_str("...");
                     self.out.push_str(&name);
                     self.dirs(dirs);
-                    if !self.canon {
-                        self.keys.push(KeyStep::Piece(root));
-                        if self.defined.insert(root, ()).is_none() {
-                            self.defs.push((root, fty, name));
-                        }
+                    self.keys.push(KeyStep::Piece(root));
+                    if self.defined.insert(root, ()).is_none() {
+                        self.defs.push((root, fty, name));
                     }
                 } else if dirs.0 == dirs.1 && fty == ty {
                     self.items(root, ty, seen, first);
@@ -620,7 +615,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                         _ => unreachable!(),
                     };
                     if p.nodes[c as usize].first == NONE {
-                        if !self.canon && matches!(kind, PKind::Added(_) | PKind::Req(_)) {
+                        if matches!(kind, PKind::Added(_) | PKind::Req(_)) {
                             self.keys.push(KeyStep::Leaf(c));
                         }
                         // same leaf twice in one selection: once is enough
@@ -637,10 +632,6 @@ impl<'a, 'p> Printer<'a, 'p> {
                     } else {
                         s.field(ty, name).map_or(NONE, |f| s.fields[f as usize].ret)
                     };
-                    if self.canon {
-                        self.set(c, child);
-                        continue;
-                    }
                     self.keys.push(KeyStep::Enter(c));
                     self.set(c, child);
                     // a client field with nothing added inside: no need to go in
