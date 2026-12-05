@@ -12,6 +12,8 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use http::{HeaderMap, StatusCode};
 
 use crate::config::query_planner::FastPipelineMode;
+use crate::config::subscriptions::SubscriptionProtocol;
+use crate::config::traffic_shaping::WebSocketExecuteMode;
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::error::{IntoPlanExecutionError, LazyPlanContext};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
@@ -134,6 +136,26 @@ fn decide<'a>(
         .as_deref()
         .map(|name| (name, &*supergraph.runtime.operation_name_forward_config));
     let program = fast.program(query, operation_name, forwarded, options.entity_reuse)?;
+    // the fast pipeline sends prebuilt bodies over HTTP
+    let all = &supergraph.snapshot.options;
+    for r in program.requests.iter() {
+        let sg = &*r.sg_name;
+        let apq = all
+            .traffic_shaping
+            .subgraphs
+            .get(sg)
+            .and_then(|c| c.automatic_persisted_queries)
+            .unwrap_or(all.traffic_shaping.all.automatic_persisted_queries);
+        if apq {
+            return Err("subgraph APQ");
+        }
+        let websocket = all.subscriptions.get_protocol_for_subgraph(sg)
+            == SubscriptionProtocol::WebSocket
+            && all.traffic_shaping.websocket_execute_mode(sg) != WebSocketExecuteMode::Http;
+        if websocket {
+            return Err("queries over WebSocket");
+        }
+    }
     Ok(Ready { fast, program })
 }
 

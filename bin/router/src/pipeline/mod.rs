@@ -450,6 +450,13 @@ pub async fn execute_planned_request<'exec>(
     };
 
     if let Some(ready) = fast {
+        // the multipart protocol for subscriptions can't carry a query response
+        if matches!(
+            response_mode,
+            ResponseMode::StreamOnly(StreamContentType::ApolloMultipartHTTP)
+        ) {
+            return Err(ClientPipelineError::NotAcceptable.into());
+        }
         // the coerced values, defaults included
         let variables = match &variable_payload.variables_map {
             Some(map) => sonic_rs::to_vec(map).unwrap_or_default(),
