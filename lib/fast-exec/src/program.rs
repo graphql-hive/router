@@ -347,8 +347,10 @@ struct Leaf<'a> {
 
 /// Objects a fetch fills: where, of which types, with which leaf fields
 struct Position<'a> {
-    /// range into `Positions::segs`
-    segs: (u32, u32),
+    /// the position it's under, `NONE` for the fetch's own path (`Positions::segs`)
+    parent: u32,
+    /// its own step: response key and type condition
+    seg: (&'a str, TypeId),
     possible: &'a [TypeId],
     /// the selection's first node and type, for its leaves when asked
     first: u32,
@@ -362,8 +364,23 @@ struct Position<'a> {
 #[derive(Default)]
 struct Positions<'a> {
     at: Vec<Position<'a>>,
+    /// the fetch's own path, above every position
     segs: Vec<(&'a str, TypeId)>,
     leaves: Vec<Leaf<'a>>,
+}
+
+impl<'a> Positions<'a> {
+    /// The response path to position `i`: the fetch's path, then each position down to it
+    fn path(&self, mut i: usize) -> Box<[(&'a str, TypeId)]> {
+        let mut path = Vec::new();
+        while i != NONE as usize {
+            path.push(self.at[i].seg);
+            i = self.at[i].parent as usize;
+        }
+        path.extend(self.segs.iter().rev());
+        path.reverse();
+        path.into()
+    }
 }
 
 macro_rules! scratch {
@@ -1019,7 +1036,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         r
                     }
                 };
-                let at = &positions.at[i];
                 let leaves = &positions.leaves[start as usize..end as usize];
                 let holds = wanted.iter().all(|w| {
                     leaves
@@ -1029,7 +1045,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     *k == "__typename" || leaves.iter().any(|l| l.key == *k && l.args.is_empty())
                 });
                 if holds {
-                    found.push(positions.segs[at.segs.0 as usize..at.segs.1 as usize].into());
+                    found.push(positions.path(i));
                 }
             }
             self.positions[f as usize] = Some(positions);
@@ -1075,20 +1091,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         let p = self.p;
         let x = &p.fetches[f as usize];
-        let mut segs: Vec<(&'a str, TypeId)> = p
-            .paths
-            .segments(x.path)
-            .into_iter()
-            .map(|(k, _, on)| (p.key_name(k), on))
-            .collect();
         let ty = if x.parent == NONE { p.root_ty() } else { NONE };
         let mut out = Positions::default();
+        out.segs.extend(
+            p.paths
+                .segments(x.path)
+                .into_iter()
+                .map(|(k, _, on)| (p.key_name(k), on)),
+        );
         self.find_positions(
             p.nodes[x.root as usize].first,
             ty,
             NONE,
             x.sg,
-            &mut segs,
+            NONE,
             &mut out,
         );
         self.positions[f as usize] = Some(out);
@@ -1157,40 +1173,38 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         ty: TypeId,
         on: TypeId,
         sg: u16,
-        segs: &mut Vec<(&'a str, TypeId)>,
+        parent: u32,
         out: &mut Positions<'a>,
     ) {
         let (p, s, op) = (self.p, self.s, self.op);
         while n != NONE {
             let node = &p.nodes[n as usize];
             match node.kind {
-                PKind::On(t) => self.find_positions(node.first, t, t, sg, segs, out),
+                PKind::On(t) => self.find_positions(node.first, t, t, sg, parent, out),
                 PKind::Unit(root, _) | PKind::Shared(root, _) => {
                     let first = p.nodes[root as usize].first;
-                    self.find_positions(first, ty, on, sg, segs, out);
+                    self.find_positions(first, ty, on, sg, parent, out);
                 }
                 PKind::Spread(variant, _) => {
                     let first = p.nodes[p.variants[variant as usize].root as usize].first;
-                    self.find_positions(first, ty, on, sg, segs, out);
+                    self.find_positions(first, ty, on, sg, parent, out);
                 }
                 PKind::Field(fid) if node.first != NONE && ty != NONE => {
                     let f = &op.fields[fid as usize];
                     if let Some(fd) = s.field(ty, f.name) {
                         let ret = s.fields[fd as usize].ret;
-                        segs.push((op.keys.name(f.key), on));
                         // objects without leaves never match: no need to skip them here
-                        let at = out.segs.len() as u32;
-                        out.segs.extend_from_slice(segs);
+                        let at = out.at.len() as u32;
                         out.at.push(Position {
-                            segs: (at, out.segs.len() as u32),
+                            parent,
+                            seg: (op.keys.name(f.key), on),
                             possible: s.possible_all(ret),
                             first: node.first,
                             ret,
                             sg,
                             leaves: None,
                         });
-                        self.find_positions(node.first, ret, NONE, sg, segs, out);
-                        segs.pop();
+                        self.find_positions(node.first, ret, NONE, sg, at, out);
                     }
                 }
                 _ => {}
