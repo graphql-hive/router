@@ -40,10 +40,6 @@ pub struct Program {
     pub children: Vec<Children>,
     pub root_layout: u32,
     pub root_ty: TypeId,
-    /// The concrete types of a field's type, by `Children::types`; 0 none
-    pub type_lists: Vec<Box<[ChildType]>>,
-    /// `"name"` of each type a child list names, by `ChildType`'s first item
-    pub type_names: Vec<Box<[u8]>>,
     /// The operation's variables, by id
     pub vars: Vec<Var>,
     /// Conditions as all-of atoms (variable id, wanted value); 0 always holds
@@ -278,14 +274,12 @@ pub enum EntryKind {
     Object,
 }
 
-/// (type name in `Program::type_names`, type, layout)
-pub type ChildType = (u32, TypeId);
-
 pub struct Children {
     /// The layout, one for every concrete type
     pub layout: u32,
-    /// The concrete types the value may be (`Program::type_lists`), each a (type name, type)
-    pub types: u32,
+    /// The field's type: the value is one of its `Schema::possible_all`. `NONE` where the
+    /// store keeps no objects.
+    pub ty: TypeId,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -330,8 +324,6 @@ fn build_inner(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool) -> Progr
         children: b.children,
         root_layout,
         root_ty: root_type,
-        type_names: std::mem::take(&mut b.type_names),
-        type_lists: std::mem::take(&mut b.type_lists),
         vars: b.vars,
         conds: b.conds,
         enums: b.enums,
@@ -414,18 +406,12 @@ struct Builder<'a, 's, 'o> {
     guards: Vec<Box<[TypeId]>>,
     guard_ids: FxMap<Box<[TypeId]>, u32>,
     /// the object types of the layout being built
-    pos_types: std::rc::Rc<[TypeId]>,
-    /// concrete types per field type: lists of (type name, type), and just the types
-    type_lists: Vec<Box<[ChildType]>>,
-    list_types: Vec<std::rc::Rc<[TypeId]>>,
-    type_list_ids: FxMap<TypeId, u32>,
+    pos_types: &'a [TypeId],
     /// `narrow`'s answers by (field type, type set, type condition)
     narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
     masks: Vec<u64>,
     /// child lists by (group, class, field type)
     children_ids: FxMap<(u32, u32, TypeId), u32>,
-    type_names: Vec<Box<[u8]>>,
-    type_name_ids: FxMap<TypeId, u32>,
     /// type of each type condition, by where it starts in the text
     cond_types: FxMap<u32, TypeId>,
     /// `layout`'s (key, place) pairs
@@ -506,15 +492,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             pos_ret: NONE,
             guards: vec![Box::new([])],
             guard_ids: FxMap::default(),
-            pos_types: std::rc::Rc::new([]),
-            type_lists: vec![Box::new([])],
-            list_types: vec![std::rc::Rc::new([])],
-            type_list_ids: FxMap::default(),
+            pos_types: &[],
             narrowed: FxMap::default(),
             masks: Vec::new(),
             children_ids: map(sets),
-            type_names: Vec::new(),
-            type_name_ids: FxMap::default(),
             cond_types: FxMap::default(),
             by_key: Vec::new(),
             key_slot: Vec::new(),
@@ -1661,30 +1642,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         c
     }
 
-    /// The concrete types a field of type `ret` may hold, as a `type_lists` id
-    fn type_list(&mut self, ret: TypeId) -> u32 {
-        if let Some(&id) = self.type_list_ids.get(&ret) {
-            return id;
-        }
-        let types = self.s.possible_all(ret);
-        let list: Box<[ChildType]> = types.iter().map(|&t| (self.type_name_id(t), t)).collect();
-        let id = self.type_lists.len() as u32;
-        self.type_lists.push(list);
-        self.list_types.push(types.into());
-        self.type_list_ids.insert(ret, id);
-        id
-    }
-
-    fn type_name_id(&mut self, t: TypeId) -> u32 {
-        if let Some(&id) = self.type_name_ids.get(&t) {
-            return id;
-        }
-        let id = self.type_names.len() as u32;
-        self.type_names.push(quoted(self.s.type_name(t)));
-        self.type_name_ids.insert(t, id);
-        id
-    }
-
     /// The type set `t` (a type condition) leaves of `tset`, `None` when it leaves nothing
     fn narrow(&mut self, tset: u32, cond: Span) -> Option<u32> {
         let t = self.cond_type(cond);
@@ -1797,8 +1754,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         let op = self.op;
         let s = self.s;
-        let list = self.type_list(ret);
-        let types = self.list_types[list as usize].clone();
+        let types = s.possible_all(ret);
         let saved_types = std::mem::replace(&mut self.pos_types, types);
         let saved_ret = std::mem::replace(&mut self.pos_ret, ret);
         let mut occ = std::mem::take(&mut self.occ);
@@ -2057,12 +2013,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 self.children_ids.insert((group, child_class, ret), idx);
                 self.children.push(Children {
                     layout: 0,
-                    types: 0,
+                    ty: NONE,
                 });
                 if child_class != NO_CLASS {
                     let layout = self.layout(group, child_class, ret);
-                    let types = self.type_list(ret);
-                    self.children[idx as usize] = Children { layout, types };
+                    self.children[idx as usize] = Children { layout, ty: ret };
                 }
                 e.child = idx;
             }
