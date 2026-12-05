@@ -40,6 +40,8 @@ pub struct Program {
     pub children: Vec<Children>,
     pub root_layout: u32,
     pub root_ty: TypeId,
+    /// The concrete types of a field's type, by `Children::types`; 0 none
+    pub type_lists: Vec<Box<[ChildType]>>,
     /// `"name"` of each type a child list names, by `ChildType`'s first item
     pub type_names: Vec<Box<[u8]>>,
     /// The operation's variables, by id
@@ -277,11 +279,13 @@ pub enum EntryKind {
 }
 
 /// (type name in `Program::type_names`, type, layout)
-pub type ChildType = (u32, TypeId, u32);
+pub type ChildType = (u32, TypeId);
 
 pub struct Children {
-    /// (type name, type, layout); one entry when the field's type is an object type
-    pub types: Box<[ChildType]>,
+    /// The layout, one for every concrete type
+    pub layout: u32,
+    /// The concrete types the value may be (`Program::type_lists`), each a (type name, type)
+    pub types: u32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -327,6 +331,7 @@ fn build_inner(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool) -> Progr
         root_layout,
         root_ty: root_type,
         type_names: std::mem::take(&mut b.type_names),
+        type_lists: std::mem::take(&mut b.type_lists),
         vars: b.vars,
         conds: b.conds,
         enums: b.enums,
@@ -386,11 +391,19 @@ struct Builder<'a, 's, 'o> {
     /// layouts by (group, class, field type): one per place in the response, shared by every
     /// concrete type there
     layout_ids: FxMap<(u32, u32, TypeId), u32>,
+    /// the field type of the layout being built
+    pos_ret: TypeId,
     /// type sets entries are kept to (`Entry::types`), 0 for none
     guards: Vec<Box<[TypeId]>>,
     guard_ids: FxMap<Box<[TypeId]>, u32>,
     /// the object types of the layout being built
-    pos_types: Vec<TypeId>,
+    pos_types: std::rc::Rc<[TypeId]>,
+    /// concrete types per field type: lists of (type name, type), and just the types
+    type_lists: Vec<Box<[ChildType]>>,
+    list_types: Vec<std::rc::Rc<[TypeId]>>,
+    type_list_ids: FxMap<TypeId, u32>,
+    /// `narrow`'s answers by (field type, type set, type condition)
+    narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
     masks: Vec<u64>,
     /// child lists by (group, class, field type)
     children_ids: FxMap<(u32, u32, TypeId), u32>,
@@ -459,9 +472,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             root_group: 0,
             layouts: Vec::new(),
             layout_ids: FxMap::default(),
+            pos_ret: NONE,
             guards: vec![Box::new([])],
             guard_ids: FxMap::default(),
-            pos_types: Vec::new(),
+            pos_types: std::rc::Rc::new([]),
+            type_lists: vec![Box::new([])],
+            list_types: vec![std::rc::Rc::new([])],
+            type_list_ids: FxMap::default(),
+            narrowed: FxMap::default(),
             masks: Vec::new(),
             children_ids: FxMap::default(),
             type_names: Vec::new(),
@@ -1493,6 +1511,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         id
     }
 
+    /// The concrete types a field of type `ret` may hold, as a `type_lists` id
+    fn type_list(&mut self, ret: TypeId) -> u32 {
+        if let Some(&id) = self.type_list_ids.get(&ret) {
+            return id;
+        }
+        let types = self.s.possible_all(ret);
+        let list: Box<[ChildType]> = types.iter().map(|&t| (self.type_name_id(t), t)).collect();
+        let id = self.type_lists.len() as u32;
+        self.type_lists.push(list);
+        self.list_types.push(types.into());
+        self.type_list_ids.insert(ret, id);
+        id
+    }
+
     fn type_name_id(&mut self, t: TypeId) -> u32 {
         if let Some(&id) = self.type_name_ids.get(&t) {
             return id;
@@ -1509,6 +1541,16 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if t == NONE {
             return None;
         }
+        let ret = self.pos_ret;
+        if let Some(&n) = self.narrowed.get(&(ret, tset, t)) {
+            return n;
+        }
+        let n = self.narrow_new(tset, t);
+        self.narrowed.insert((ret, tset, t), n);
+        n
+    }
+
+    fn narrow_new(&mut self, tset: u32, t: TypeId) -> Option<u32> {
         let s = self.s;
         let fits = |o: TypeId| o == t || has_object(&s.ty(t).possible, o);
         let base: &[TypeId] = if tset == 0 {
@@ -1597,8 +1639,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         let op = self.op;
         let s = self.s;
-        let types = s.possible_all(ret);
+        let list = self.type_list(ret);
+        let types = self.list_types[list as usize].clone();
         let saved_types = std::mem::replace(&mut self.pos_types, types);
+        let saved_ret = std::mem::replace(&mut self.pos_ret, ret);
         let mut occ = std::mem::take(&mut self.occ);
         occ.clear();
         for i in 0..self.group_list[group as usize].len() {
@@ -1789,6 +1833,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         self.places = places;
         self.sub = sub;
         self.pos_types = saved_types;
+        self.pos_ret = saved_ret;
         id
     }
 
@@ -1841,16 +1886,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 let idx = self.children.len() as u32;
                 self.children_ids.insert((group, child_class, ret), idx);
                 self.children.push(Children {
-                    types: Box::new([]),
+                    layout: 0,
+                    types: 0,
                 });
-                let mut types = Vec::new();
                 if child_class != NO_CLASS {
-                    let l = self.layout(group, child_class, ret);
-                    for t in s.possible_all(ret) {
-                        types.push((self.type_name_id(t), t, l));
-                    }
+                    let layout = self.layout(group, child_class, ret);
+                    let types = self.type_list(ret);
+                    self.children[idx as usize] = Children { layout, types };
                 }
-                self.children[idx as usize].types = types.into();
                 e.child = idx;
             }
             Kind::Other => match s.enums.get(&ret) {

@@ -185,8 +185,10 @@ impl Writer<'_, '_, '_> {
             Cell::Object { class, first } if e.kind == EntryKind::Object => {
                 let program = self.run.program;
                 let children = &program.children[e.child as usize];
-                let (ty, layout) = if children.types.len() == 1 {
-                    (children.types[0].1, children.types[0].2)
+                let types = &program.type_lists[children.types as usize];
+                let layout = children.layout;
+                let ty = if types.len() == 1 {
+                    types[0].1
                 } else {
                     let tn = program.classes[class as usize].typename;
                     let name = if tn == NO_FIELD {
@@ -197,10 +199,8 @@ impl Writer<'_, '_, '_> {
                             .raw(self.run.arena.cells[(first + tn as u32) as usize])
                     };
                     let names = &program.type_names;
-                    match name
-                        .and_then(|n| children.types.iter().find(|t| &*names[t.0 as usize] == n))
-                    {
-                        Some(t) => (t.1, t.2),
+                    match name.and_then(|n| types.iter().find(|t| &*names[t.0 as usize] == n)) {
+                        Some(t) => t.1,
                         None => return null(out),
                     }
                 };
