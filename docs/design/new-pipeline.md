@@ -1152,3 +1152,28 @@ groups same-root fetches into one alias and the executor already takes many path
 The hard parts are the order (bodies fill up from several replays, so nested replays would have
 to wait until a level is done), requires providers, hops, defer blocks, typed paths in the
 second pass, and keyless escapes; a first version would only stamp plain entity fetches.
+
+Stamping, prototyped (not committed; patch kept locally as `.perf/stamp-prototype.patch`):
+
+- A unit's own escapes replay from a queue, breadth first, instead of right where the unit
+  lands. Plans stay the same: on all 69,191 corpus operations an order-free form of the plan
+  (every fetch by subgraph, path and parent, with wave, reps and body, children sorted, fields
+  by their written signature) matches HEAD, and request and alias counts don't move. It costs
+  +1.3% plan time on wfg/query-1.
+- On top, the queue drains in rounds. A fetch's body is complete by its round, so each one gets
+  a signature (subgraph, kind, reps, body with pieces by id) before its replays run. A later
+  fetch with a known signature holds its replays. At the end it takes the first one's root and
+  a copy of its child fetches, paths rebased, deepest first. Anything but plain entity escapes
+  (requires, hops, root queries, defer, multi-owner fields, keyless lifts, clashes,
+  @fromContext) turns stamping off and the held replays run after all. Plans again match HEAD
+  on the whole corpus.
+- It barely engages: 1,040 of 69,191 operations stamp anything (3,287 fetches in all). Not
+  wfg/query-1: it has a field clash, which needs the second pass (typed paths), and the clash
+  turns stamping off. There it costs +8% (2.70 → 2.92 ms), most of it in signatures computed
+  every round until the clash shows up.
+
+Making it pay on query-1 means stamping through a clash. Copies would need their own `placed`
+entries and clashed paths, rebased onto the instance's typed path, before the second pass. That
+path carries type conditions from the instance's own context, which the copy doesn't know.
+Or an instance could replay only when its copy would touch a clashed path, deciding before the
+second pass, recursively through instances inside the subtree it copies.
