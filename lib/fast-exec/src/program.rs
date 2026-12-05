@@ -443,6 +443,9 @@ struct Builder<'a, 's, 'o> {
     reuse: bool,
     /// per fetch, the object positions it fills (entity reuse), found when first asked
     positions: Vec<Option<Positions<'a>>>,
+    /// per path node, its store step and the class under it, found once
+    path_steps: Vec<Option<(Step, u32)>>,
+    chain: Vec<u32>,
 }
 
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
@@ -516,6 +519,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             type_set_ids: FxMap::default(),
             reuse: false,
             positions: Vec::new(),
+            path_steps: vec![None; p.paths.nodes.len()],
+            chain: Vec::new(),
         };
         b.cond_ids.insert(Vec::new(), 0);
         b.root_group = b.group(&[(op.root, 0)]);
@@ -1382,28 +1387,52 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// A path program: the cells from the root to the objects at `path` (final classes).
     fn path(&mut self, path: u32) -> Path {
-        let segs = self.p.paths.segments(path);
-        let mut steps = Vec::with_capacity(segs.len());
+        let nodes = &self.p.paths.nodes;
+        let mut chain = std::mem::take(&mut self.chain);
+        chain.clear();
+        let mut n = path;
+        while n != 0 {
+            chain.push(n);
+            n = nodes[n as usize].0;
+        }
+        let mut steps = Vec::with_capacity(chain.len());
         let mut class = self.final_class(0);
-        for (key, _, on) in segs {
-            let on = if on == NONE {
-                NO_SET
-            } else {
-                self.type_set(on)
+        for &n in chain.iter().rev() {
+            // a node's prefix always ends at the same class, so its step is the same too
+            let (step, next) = match self.path_steps[n as usize] {
+                Some(x) => x,
+                None => {
+                    let x = self.path_step(n, class);
+                    self.path_steps[n as usize] = Some(x);
+                    x
+                }
             };
-            let keys = &self.classes_out[class as usize].keys;
-            let field = Key::index_in(keys, self.p.key_name(key));
-            steps.push(Step { on, field });
-            class = if field == NO_FIELD {
-                NO_CLASS
-            } else {
-                keys[field as usize].child
-            };
+            steps.push(step);
+            class = next;
             if class == NO_CLASS {
                 break;
             }
         }
+        self.chain = chain;
         steps.into()
+    }
+
+    /// The step of path node `n` from objects of `class`, and the class under it
+    fn path_step(&mut self, n: u32, class: u32) -> (Step, u32) {
+        let (_, key, _, on) = self.p.paths.nodes[n as usize];
+        let on = if on == NONE {
+            NO_SET
+        } else {
+            self.type_set(on)
+        };
+        let keys = &self.classes_out[class as usize].keys;
+        let field = Key::index_in(keys, self.p.key_name(key));
+        let next = if field == NO_FIELD {
+            NO_CLASS
+        } else {
+            keys[field as usize].child
+        };
+        (Step { on, field }, next)
     }
 
     /// `users.@.reviews`, a type condition as `|[T].` before its field
