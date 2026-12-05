@@ -2108,15 +2108,34 @@ fn used_vars(text: &str, vars: &[Var]) -> Box<[u16]> {
 }
 
 /// `s` as a JSON string
+/// Where the first byte that needs a JSON escape is: 8 bytes at a time while none of them
+/// can be, then byte by byte.
+fn next_escape(b: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    // a byte of `v` is 0 => its high bit in the result (bytes above it may be false hits)
+    let zero = |v: u64| v.wrapping_sub(LO) & !v & HI;
+    let mut i = 0;
+    while let Some(chunk) = b.get(i..i + 8) {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap_or_default());
+        let control = v.wrapping_sub(LO * 0x20) & !v & HI;
+        if control | zero(v ^ (LO * b'"' as u64)) | zero(v ^ (LO * b'\\' as u64)) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    b[i..]
+        .iter()
+        .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+        .map(|p| p + i)
+}
+
 pub fn json_string(out: &mut Vec<u8>, s: &str) {
     out.reserve(s.len() + 2);
     out.push(b'"');
     let mut rest = s.as_bytes();
     // copy runs between the bytes that need an escape, not byte by byte
-    while let Some(i) = rest
-        .iter()
-        .position(|&b| b == b'"' || b == b'\\' || b < 0x20)
-    {
+    while let Some(i) = next_escape(rest) {
         out.extend_from_slice(&rest[..i]);
         match rest[i] {
             b'"' => out.extend_from_slice(b"\\\""),
@@ -2142,5 +2161,12 @@ mod tests {
         out.clear();
         super::json_string(&mut out, "plain");
         assert_eq!(out, b"\"plain\"");
+        // escapes past the first 8-byte chunks, and a tail shorter than a chunk
+        out.clear();
+        super::json_string(&mut out, "query { a(x: \"long value\") \\ }\t é");
+        assert_eq!(
+            out,
+            "\"query { a(x: \\\"long value\\\") \\\\ }\\t é\"".as_bytes()
+        );
     }
 }
