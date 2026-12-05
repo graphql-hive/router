@@ -354,9 +354,23 @@ struct Leaf<'a> {
 
 /// Objects a fetch fills: where, of which types, with which leaf fields
 struct Position<'a> {
-    segs: Box<[(&'a str, TypeId)]>,
-    possible: Box<[TypeId]>,
-    leaves: Box<[Leaf<'a>]>,
+    /// range into `Positions::segs`
+    segs: (u32, u32),
+    possible: &'a [TypeId],
+    /// the selection's first node and type, for its leaves when asked
+    first: u32,
+    ret: TypeId,
+    sg: u16,
+    /// range into `Positions::leaves`, once asked
+    leaves: Option<(u32, u32)>,
+}
+
+/// A fetch's positions, their paths and leaves in shared lists
+#[derive(Default)]
+struct Positions<'a> {
+    at: Vec<Position<'a>>,
+    segs: Vec<(&'a str, TypeId)>,
+    leaves: Vec<Leaf<'a>>,
 }
 
 struct ClassB {
@@ -428,7 +442,7 @@ struct Builder<'a, 's, 'o> {
     type_set_ids: FxMap<TypeId, u32>,
     reuse: bool,
     /// per fetch, the object positions it fills (entity reuse), found when first asked
-    positions: Vec<Option<Box<[Position<'a>]>>>,
+    positions: Vec<Option<Positions<'a>>>,
 }
 
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
@@ -891,24 +905,44 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut found: Vec<Box<[(&'a str, TypeId)]>> = Vec::new();
         for &f in from {
             self.positions_of(f);
-            let Some(positions) = &self.positions[f as usize] else {
+            // taken out while its leaves fill in, put back below
+            let Some(mut positions) = self.positions[f as usize].take() else {
                 continue;
             };
-            for at in positions.iter() {
-                let holds = types.iter().all(|t| at.possible.contains(t))
-                    && wanted.iter().all(|w| {
-                        at.leaves.iter().any(|l| {
-                            l.owned && l.key == w.key && l.name == w.name && l.args == w.args
-                        })
-                    })
-                    && rep_keys.iter().all(|k| {
-                        *k == "__typename"
-                            || at.leaves.iter().any(|l| l.key == *k && l.args.is_empty())
-                    });
+            for i in 0..positions.at.len() {
+                let at = &positions.at[i];
+                if !types.iter().all(|t| at.possible.contains(t)) {
+                    continue;
+                }
+                let (start, end) = match at.leaves {
+                    Some(r) => r,
+                    None => {
+                        let (first, ret, sg) = (at.first, at.ret, at.sg);
+                        nodes.clear();
+                        let _ = self.children_through_on(first, false, &mut nodes);
+                        let start = positions.leaves.len() as u32;
+                        positions
+                            .leaves
+                            .extend(nodes.iter().filter_map(|&c| self.leaf(c, ret, sg)));
+                        let r = (start, positions.leaves.len() as u32);
+                        positions.at[i].leaves = Some(r);
+                        r
+                    }
+                };
+                let at = &positions.at[i];
+                let leaves = &positions.leaves[start as usize..end as usize];
+                let holds = wanted.iter().all(|w| {
+                    leaves
+                        .iter()
+                        .any(|l| l.owned && l.key == w.key && l.name == w.name && l.args == w.args)
+                }) && rep_keys.iter().all(|k| {
+                    *k == "__typename" || leaves.iter().any(|l| l.key == *k && l.args.is_empty())
+                });
                 if holds {
-                    found.push(at.segs.clone());
+                    found.push(positions.segs[at.segs.0 as usize..at.segs.1 as usize].into());
                 }
             }
+            self.positions[f as usize] = Some(positions);
         }
         let mut sources = Vec::new();
         for segs in found {
@@ -958,7 +992,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .map(|(k, _, on)| (p.key_name(k), on))
             .collect();
         let ty = if x.parent == NONE { p.root_ty() } else { NONE };
-        let mut out = Vec::new();
+        let mut out = Positions::default();
         self.find_positions(
             p.nodes[x.root as usize].first,
             ty,
@@ -967,7 +1001,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             &mut segs,
             &mut out,
         );
-        self.positions[f as usize] = Some(out.into());
+        self.positions[f as usize] = Some(out);
     }
 
     /// The nodes from `n` on, with `... on T` wrappers and selections planned once opened.
@@ -1034,7 +1068,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         on: TypeId,
         sg: u16,
         segs: &mut Vec<(&'a str, TypeId)>,
-        out: &mut Vec<Position<'a>>,
+        out: &mut Positions<'a>,
     ) {
         let (p, s, op) = (self.p, self.s, self.op);
         while n != NONE {
@@ -1054,19 +1088,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     if let Some(fd) = s.field(ty, f.name) {
                         let ret = s.fields[fd as usize].ret;
                         segs.push((op.keys.name(f.key), on));
-                        let mut nodes = Vec::new();
-                        let _ = self.children_through_on(node.first, false, &mut nodes);
-                        let leaves: Vec<Leaf<'a>> = nodes
-                            .iter()
-                            .filter_map(|&c| self.leaf(c, ret, sg))
-                            .collect();
-                        if !leaves.is_empty() {
-                            out.push(Position {
-                                segs: segs.as_slice().into(),
-                                possible: s.possible_all(ret).into(),
-                                leaves: leaves.into(),
-                            });
-                        }
+                        // objects without leaves never match: no need to skip them here
+                        let at = out.segs.len() as u32;
+                        out.segs.extend_from_slice(segs);
+                        out.at.push(Position {
+                            segs: (at, out.segs.len() as u32),
+                            possible: s.possible_all(ret),
+                            first: node.first,
+                            ret,
+                            sg,
+                            leaves: None,
+                        });
                         self.find_positions(node.first, ret, NONE, sg, segs, out);
                         segs.pop();
                     }
