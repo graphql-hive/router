@@ -308,6 +308,7 @@ fn build_inner(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool) -> Progr
     let root_type = p.root_ty();
     let root_class = b.final_class(0);
     let root_layout = b.layout(b.root_group, root_class, root_type);
+    b.put_back();
     let mut classes = std::mem::take(&mut b.classes_out);
     let mut guesses = 0;
     for c in classes.iter_mut() {
@@ -365,6 +366,79 @@ struct Positions<'a> {
     leaves: Vec<Leaf<'a>>,
 }
 
+macro_rules! scratch {
+    ($($f:ident: $t:ty),* $(,)?; keep $($k:ident: $kt:ty),* $(,)?) => {
+        /// The builder's own containers (none of them ends up in the program), kept per thread
+        /// between builds so a build doesn't allocate them again
+        #[derive(Default)]
+        struct Scratch {
+            $($f: $t,)*
+            $($k: $kt,)*
+        }
+
+        impl Builder<'_, '_, '_> {
+            /// hands the scratch containers back, empty, for the next build on this thread
+            fn put_back(&mut self) {
+                let mut sc = Scratch {
+                    $($f: std::mem::take(&mut self.$f),)*
+                    $($k: std::mem::take(&mut self.$k),)*
+                };
+                $(sc.$f.clear();)*
+                SCRATCH.set(Some(Box::new(sc)));
+            }
+        }
+    };
+}
+
+scratch! {
+    classes: Vec<ClassB>,
+    set_lists: FxMap<Vec<u32>, u32>,
+    path_class: Vec<u32>,
+    walked: FxMap<(u32, u32), ()>,
+    final_ids: Vec<u32>,
+    cond_ids: FxMap<Vec<(u16, bool)>, u32>,
+    groups: FxMap<Vec<(u32, u32)>, u32>,
+    group_list: Vec<Vec<(u32, u32)>>,
+    canon_sets: Vec<u32>,
+    canon_ids: FxMap<Box<[u32]>, u32>,
+    layout_ids: FxMap<(u32, u32, TypeId), u32>,
+    guard_ids: FxMap<Box<[TypeId]>, u32>,
+    narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
+    masks: Vec<u64>,
+    children_ids: FxMap<(u32, u32, TypeId), u32>,
+    cond_types: FxMap<u32, TypeId>,
+    key_slot: Vec<u32>,
+    enum_ids: FxMap<TypeId, u32>,
+    type_set_ids: FxMap<TypeId, u32>,
+    path_steps: Vec<Option<(Step, u32)>>,
+    class_kids: Vec<Box<[u32]>>,
+    named: Vec<u32>,
+    chain: Vec<u32>;
+    keep
+    layout_bufs: Vec<LayoutBufs>,
+}
+
+/// `layout`'s buffers, one set per nesting depth (a layout builds its children's layouts
+/// in the middle of its own)
+#[derive(Default)]
+struct LayoutBufs {
+    /// (field, condition, type set) per place
+    occ: Vec<(u32, u32, u32)>,
+    /// entries, and (place, entry) to put them in place order
+    ents: Vec<Option<Entry>>,
+    placed: Vec<(u32, u32)>,
+    places: Vec<usize>,
+    sub: Vec<(u32, u32)>,
+    /// (key, place) pairs
+    by_key: Vec<(u32, u32)>,
+    parts: Vec<(u64, Option<(u32, u32)>, Vec<TypeId>)>,
+}
+
+thread_local! {
+    // keeps the biggest build's capacity per thread: memory traded for build time
+    static SCRATCH: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
+}
+
 struct ClassB {
     /// union-find parent (itself for a root)
     parent: u32,
@@ -414,18 +488,9 @@ struct Builder<'a, 's, 'o> {
     children_ids: FxMap<(u32, u32, TypeId), u32>,
     /// type of each type condition, by where it starts in the text
     cond_types: FxMap<u32, TypeId>,
-    /// `layout`'s (key, place) pairs
-    by_key: Vec<(u32, u32)>,
     /// per key id, a scratch index while one class groups its keys, else u32::MAX
     key_slot: Vec<u32>,
-    /// `layout`'s buffers, kept between calls
-    /// (field, condition, type set) per place
-    occ: Vec<(u32, u32, u32)>,
-    /// `layout`'s entries, and (place, entry) to put them in place order
-    ents: Vec<Option<Entry>>,
-    placed: Vec<(u32, u32)>,
-    places: Vec<usize>,
-    sub: Vec<(u32, u32)>,
+    layout_bufs: Vec<LayoutBufs>,
     children: Vec<Children>,
     enums: Vec<Box<[Box<[u8]>]>>,
     enum_ids: FxMap<TypeId, u32>,
@@ -467,54 +532,58 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         // them stays in the program)
         let nodes = p.nodes.len();
         let sets = op.sets.len();
+        let mut sc = SCRATCH.take().unwrap_or_default();
+        sc.path_class.resize(p.paths.nodes.len(), NO_CLASS);
+        sc.walked.reserve(nodes);
+        sc.groups.reserve(sets);
+        sc.canon_sets.resize(op.sets.len(), NONE);
+        sc.canon_ids.reserve(sets);
+        sc.layout_ids.reserve(sets);
+        sc.children_ids.reserve(sets);
+        sc.path_steps.resize(p.paths.nodes.len(), None);
         let mut b = Builder {
             s,
             p,
             op,
             key_names: Vec::new(),
             key_ids: map(op.fields.len()),
-            classes: Vec::new(),
-            set_lists: FxMap::default(),
-            path_class: vec![NO_CLASS; p.paths.nodes.len()],
-            walked: map(nodes),
-            final_ids: Vec::new(),
+            classes: sc.classes,
+            set_lists: sc.set_lists,
+            path_class: sc.path_class,
+            walked: sc.walked,
+            final_ids: sc.final_ids,
             classes_out: Vec::new(),
             vars,
             conds: vec![Box::new([])],
-            cond_ids: FxMap::default(),
-            groups: map(sets),
-            group_list: Vec::new(),
-            canon_sets: vec![NONE; op.sets.len()],
-            canon_ids: map(op.sets.len()),
+            cond_ids: sc.cond_ids,
+            groups: sc.groups,
+            group_list: sc.group_list,
+            canon_sets: sc.canon_sets,
+            canon_ids: sc.canon_ids,
             root_group: 0,
             layouts: Vec::new(),
-            layout_ids: map(sets),
+            layout_ids: sc.layout_ids,
             pos_ret: NONE,
             guards: vec![Box::new([])],
-            guard_ids: FxMap::default(),
+            guard_ids: sc.guard_ids,
             pos_types: &[],
-            narrowed: FxMap::default(),
-            masks: Vec::new(),
-            children_ids: map(sets),
-            cond_types: FxMap::default(),
-            by_key: Vec::new(),
-            key_slot: Vec::new(),
-            occ: Vec::new(),
-            ents: Vec::new(),
-            placed: Vec::new(),
-            places: Vec::new(),
-            sub: Vec::new(),
+            narrowed: sc.narrowed,
+            masks: sc.masks,
+            children_ids: sc.children_ids,
+            cond_types: sc.cond_types,
+            key_slot: sc.key_slot,
+            layout_bufs: sc.layout_bufs,
             children: Vec::new(),
             enums: Vec::new(),
-            enum_ids: FxMap::default(),
+            enum_ids: sc.enum_ids,
             type_sets: Vec::new(),
-            type_set_ids: FxMap::default(),
+            type_set_ids: sc.type_set_ids,
             reuse: false,
             positions: Vec::new(),
-            path_steps: vec![None; p.paths.nodes.len()],
-            class_kids: Vec::new(),
-            named: Vec::new(),
-            chain: Vec::new(),
+            path_steps: sc.path_steps,
+            class_kids: sc.class_kids,
+            named: sc.named,
+            chain: sc.chain,
         };
         b.cond_ids.insert(Vec::new(), 0);
         // the op's keys first, so an op key id is its key id here too
@@ -1762,11 +1831,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let types = s.possible_all(ret);
         let saved_types = std::mem::replace(&mut self.pos_types, types);
         let saved_ret = std::mem::replace(&mut self.pos_ret, ret);
-        let mut occ = std::mem::take(&mut self.occ);
+        let mut lb = self.layout_bufs.pop().unwrap_or_default();
+        let LayoutBufs {
+            occ,
+            ents,
+            placed,
+            places,
+            sub,
+            by_key,
+            parts,
+        } = &mut lb;
         occ.clear();
         for i in 0..self.group_list[group as usize].len() {
             let (set, cond) = self.group_list[group as usize][i];
-            self.collect(set, cond, 0, &mut occ);
+            self.collect(set, cond, 0, occ);
         }
         let id = self.layouts.len() as u32;
         self.layout_ids.insert((group, class, ret), id);
@@ -1774,15 +1852,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             entries: Box::new([]),
             dups: 0,
         });
-        let mut placed = std::mem::take(&mut self.placed);
-        let mut ents = std::mem::take(&mut self.ents);
-        let mut places = std::mem::take(&mut self.places);
         ents.clear();
-        let mut sub = std::mem::take(&mut self.sub);
         placed.clear();
         // each key once, with all its places in document order: (key, place) sorted. Entries
         // are put back in place order at the end, so the keys' order here doesn't matter.
-        let mut by_key = std::mem::take(&mut self.by_key);
         by_key.clear();
         by_key.extend(
             occ.iter()
@@ -1793,7 +1866,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut dups = 0u16;
         let mut g = 0;
         // per key: groups of types that get the same places and the same field definition
-        let mut parts: Vec<(u64, Option<(u32, u32)>, Vec<TypeId>)> = Vec::new();
         while g < by_key.len() {
             let k = by_key[g].0;
             let end = g + by_key[g..].iter().take_while(|e| e.0 == k).count();
@@ -1950,7 +2022,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
             }
         }
-        self.by_key = by_key;
         placed.sort_unstable();
         let l = &mut self.layouts[id as usize];
         l.entries = placed
@@ -1958,11 +2029,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .map(|&(_, x)| ents[x as usize].take().unwrap())
             .collect();
         l.dups = dups;
-        self.occ = occ;
-        self.placed = placed;
-        self.ents = ents;
-        self.places = places;
-        self.sub = sub;
+        self.layout_bufs.push(lb);
         self.pos_types = saved_types;
         self.pos_ret = saved_ret;
         id
