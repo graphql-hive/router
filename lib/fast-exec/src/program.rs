@@ -190,7 +190,7 @@ pub struct ReuseSource {
 
 pub type Path = Box<[Step]>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Step {
     /// Keep only objects whose type is in this set first (`Program::type_sets`), `NO_SET`: all
     pub on: u32,
