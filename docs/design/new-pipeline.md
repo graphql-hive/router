@@ -961,3 +961,42 @@ Where the time goes now:
 
 No single function is above ~10%, so the remaining 2–3× needs a different approach, not more
 cuts to the same walk.
+
+### 2026-12-05 (evening): builder scratch, and where the default path stands
+
+Two more cuts landed, both measured interleaved (best of 2, bench-fast, mimalloc):
+
+- The builder's own maps and vectors stay per thread between builds, and `layout` keeps one
+  buffer set per nesting depth (5cfe4daa1). Nested layouts used to start from empty vectors
+  every time. Builds are 5–11% faster on every op. Each thread keeps its biggest build's
+  capacity: memory for build time, on purpose.
+- Entity reuse positions keep their parent and their own step instead of a copy of the whole
+  path (bc3e78e92). The copies were quadratic in depth. wfg/query-1 is 7% faster; the others
+  are flat.
+
+`entity_reuse` is off by default, but `cold_compare` always built with it. Build as a share of
+parse + plan + print, with reuse and on the default path:
+
+| op | with reuse | default |
+| --- | --- | --- |
+| wfg/query-1 | 24% | 19% |
+| wfg/query-2 | 36% | 35% |
+| wfg/mutation-1 | 28% | 28% |
+| bfg/operation-1 | 36% | 32% |
+| bfg/operation-2 | 41% | 37% |
+| bench op | 42% | 32% |
+
+Tried and dropped, all at parity or worse:
+
+- A pool for the per-class `kids` lists.
+- No quoted type names in `Rep`: the run compares against the schema's names instead.
+- A first-class fast path in front of `walk_keys`' visited set.
+- `field_of` by binary search over a sorted (key, field) copy per class.
+- `group()` looked up from a reused buffer, allocating only for a new group.
+- `Schema::field` by binary search over per-type sorted fields instead of the hash map: +2–3%
+  on wfg. The map isn't the cache problem it looked like.
+
+On the default path, wfg/query-1 spends ~49% of the build in `layout` (4,314 entries, ~110 ns
+each), ~23% in `requests` and ~17% in `walk_keys`. No function stands out. Getting to 15% means
+not doing one of those walks at all, for example the printer handing over each fetch's keys
+while it prints, not cutting them further.
