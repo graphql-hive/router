@@ -168,6 +168,7 @@ pub(crate) async fn execute_operation<'exec>(
         schema_state,
         shared_state,
         &parser_payload,
+        graphql_params.query.as_deref().unwrap_or_default(),
         &plugin_req_state,
     )
     .await?

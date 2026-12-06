@@ -65,6 +65,9 @@ pub struct SupergraphOptions {
     /// Cache limits for this supergraph.
     /// Anything left unset inherits the router config's `cache.supergraph` value.
     pub cache: SupergraphCacheOverrides,
+    /// Validate operations with fast-validate instead of graphql-tools. The router turns it on
+    /// only when no plugins are registered, since plugin hooks take graphql-tools types.
+    pub fast_validation: bool,
 }
 
 impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
@@ -112,6 +115,7 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
             hive_target,
             // configured supergraph inherits `cache.supergraph` by default
             cache: Default::default(),
+            fast_validation: false,
         })
     }
 }
@@ -139,6 +143,8 @@ pub struct SupergraphData {
     pub public_schema: PublicSchema,
     /// The fast planner's view of the supergraph, when it's on.
     pub fast_planner: Option<FastSchema>,
+    /// The consumer schema the way fast-validate reads it, see `SupergraphOptions::fast_validation`.
+    pub fast_validation: Option<fast_validate::Schema>,
 }
 
 /// A cheap, read-only snapshot of a [`Supergraph`] owner: the schema-derived data plus a clone
@@ -251,6 +257,10 @@ impl Supergraph {
                     .ok()
             });
 
+        let fast_validation = options
+            .fast_validation
+            .then(|| fast_validate::Schema::new(&planner.consumer_schema.document));
+
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("supergraph id space exhausted");
@@ -263,6 +273,7 @@ impl Supergraph {
             supergraph_schema: Arc::new(document),
             public_schema,
             fast_planner,
+            fast_validation,
         };
 
         Ok(Self {

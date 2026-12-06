@@ -15,6 +15,8 @@ use crate::shared_state::RouterSharedState;
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::GraphQLValidateSpan;
 use crate::SchemaState;
+use graphql_tools::parser::Pos;
+use graphql_tools::validation::utils::ValidationError;
 use graphql_tools::validation::validate::validate;
 use tracing::{debug, warn, Instrument};
 use xxhash_rust::xxh3::Xxh3;
@@ -31,6 +33,7 @@ pub async fn validate_operation_with_cache(
     schema_state: &SchemaState,
     app_state: &RouterSharedState,
     parser_payload: &GraphQLParserPayload,
+    query: &str,
     plugin_req_state: &Option<PluginRequestState<'_>>,
 ) -> Result<Option<ntex::http::Response>, PipelineError> {
     let validate_span = GraphQLValidateSpan::new();
@@ -100,11 +103,18 @@ pub async fn validate_operation_with_cache(
                     .validate_cache
                     .entry(cache_key)
                     .or_insert_with(async {
-                        let res = validate(
-                            &validation_schema.document,
-                            &validation_operation,
-                            &validation_plan,
-                        );
+                        // same errors either way, so both share the cache
+                        let fast = plugin_req_state
+                            .is_none()
+                            .then(|| fast_validation(supergraph, app_state, query))
+                            .flatten();
+                        let res = fast.unwrap_or_else(|| {
+                            validate(
+                                &validation_schema.document,
+                                &validation_operation,
+                                &validation_plan,
+                            )
+                        });
                         Arc::new(res)
                     })
                     .await
@@ -163,4 +173,46 @@ pub async fn validate_operation_with_cache(
     }
     .instrument(validate_span.clone())
     .await
+}
+
+/// fast-validate's errors, the same ones graphql-tools gives. `None` when it can't run here: no
+/// fast schema (plugins are registered), an option it doesn't do, or a document only
+/// graphql-tools' parser takes.
+fn fast_validation(
+    supergraph: &SelectedSupergraph,
+    app_state: &RouterSharedState,
+    query: &str,
+) -> Option<Vec<ValidationError>> {
+    let schema = supergraph.snapshot.fast_validation.as_ref()?;
+    let config = app_state.router_config;
+    if config.validation.disable_unknown_input_fields_validation {
+        return None;
+    }
+    let doc = fast_validate::parse(query).ok()?;
+    let limits = &config.limits;
+    let options = fast_validate::Options {
+        disable_int_value_range_validation: config.validation.disable_int_value_range_validation,
+        max_depth: limits.max_depth.as_ref().map(|c| fast_validate::MaxDepth {
+            n: c.n,
+            ignore_introspection: c.ignore_introspection,
+            flatten_fragments: c.flatten_fragments,
+        }),
+        max_directives: limits.max_directives.as_ref().map(|c| c.n),
+        defer: config.defer.enabled,
+        max_defers: limits.max_defers.as_ref().map(|c| c.n),
+        max_aliases: limits.max_aliases.as_ref().map(|c| c.n),
+    };
+    let errors = fast_validate::validate(schema, &doc, &options)
+        .into_iter()
+        .map(|e| ValidationError {
+            locations: e
+                .locations
+                .into_iter()
+                .map(|(line, column)| Pos { line, column })
+                .collect(),
+            message: e.message,
+            error_code: e.code,
+        })
+        .collect();
+    Some(errors)
 }
