@@ -57,8 +57,16 @@ pub fn requests(p: &Plan) -> Vec<Request> {
         let x = &p.fetches[f as usize];
         // same content id = same body
         let body = cls.id[x.root as usize];
+        // ponytail: a fetch with @fromContext values goes alone, so the executor can send one
+        // request per group of values. Batch them (an alias per group) if it shows up.
         let same = out.last_mut().filter(|r| {
-            x.is_entity() && r.entity && r.sg == x.sg && r.wave == x.wave && r.defer == x.defer
+            x.is_entity()
+                && x.ctx.is_empty()
+                && r.entity
+                && r.sg == x.sg
+                && r.wave == x.wave
+                && r.defer == x.defer
+                && p.fetches[r.aliases[0].fetches[0] as usize].ctx.is_empty()
         });
         let req = match same {
             Some(r) => r,

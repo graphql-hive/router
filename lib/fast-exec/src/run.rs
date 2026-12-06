@@ -8,9 +8,22 @@ use fast_qp::schema::{Schema, TypeId, NONE};
 
 use crate::parse::{self, parse_body};
 use crate::program::{
-    Alias, Path, Program, RepField, RequestKind, When, NO_CLASS, NO_FIELD, NO_SET,
+    Alias, CtxVar, Path, Program, RepField, RequestKind, Step, When, NO_CLASS, NO_FIELD, NO_SET,
 };
 use crate::store::{Arena, Cell};
+
+/// One group of @fromContext values of a request sent in parts
+#[derive(Default)]
+struct Part {
+    /// `,"name":value` per variable
+    values: Vec<u8>,
+    /// the representations, comma-separated
+    reps: Vec<u8>,
+    count: u32,
+    seen: FxMap<u64, u32>,
+    /// (target block, entity index)
+    targets: Vec<(u32, u32)>,
+}
 
 /// A subgraph request to send
 pub struct Outgoing {
@@ -80,6 +93,11 @@ pub struct Scratch {
     /// Entity reuse: source objects by representation fingerprint, (source << 32) | first
     sources: FxMap<u64, u64>,
     reuse_found: Vec<Cell>,
+    /// Requests sent in parts (one per group of @fromContext values): (request, group) of
+    /// each ticket past the requests, see `request_of`
+    parts: Vec<(u32, u32)>,
+    /// parts not back yet, per request
+    parts_left: Vec<u32>,
     found: Vec<Cell>,
     frontier: Vec<Cell>,
     next: Vec<Cell>,
@@ -99,6 +117,8 @@ impl Scratch {
         self.errors.clear();
         self.error_count = 0;
         self.seen.clear();
+        self.parts.clear();
+        self.parts_left.clear();
         self.found.clear();
         self.frontier.clear();
         self.next.clear();
@@ -122,6 +142,7 @@ impl<'p, 's> Run<'p, 's> {
         s.var_spans.resize(program.vars.len(), None);
         s.cond_ok.resize(program.conds.len(), true);
         s.state.resize(n, State::Waiting);
+        s.parts_left.resize(n, 1);
         s.waiting_on
             .extend(program.requests.iter().map(|r| r.deps.len() as u32));
         if s.targets.len() < n {
@@ -199,6 +220,16 @@ impl<'p, 's> Run<'p, 's> {
                 if self.data_is_null() {
                     self.s.stopped = true;
                 }
+            }
+            if !self.s.stopped && self.in_parts(i) {
+                if self.prepare_parts(i as u32, out) {
+                    self.s.state[i] = State::Sent;
+                    i += 1;
+                } else {
+                    self.finish_request(i as u32);
+                    i = 0;
+                }
+                continue;
             }
             let body = if self.s.stopped {
                 None
@@ -432,10 +463,11 @@ impl<'p, 's> Run<'p, 's> {
     /// it walks the alias's paths again.
     pub fn entity_target_path(
         &self,
-        request: u32,
+        ticket: u32,
         alias: &str,
         index: u32,
     ) -> Option<Vec<PathSeg<'p>>> {
+        let (request, group) = self.part_of(ticket);
         let RequestKind::Entities(aliases) = &self.program.requests[request as usize].kind else {
             return None;
         };
@@ -444,7 +476,12 @@ impl<'p, 's> Run<'p, 's> {
             _ if alias == "_entities" => 0,
             _ => return None,
         };
-        let targets = self.s.targets.get(request as usize)?.get(a)?;
+        let at = if aliases[0].ctx.is_empty() {
+            a
+        } else {
+            group as usize
+        };
+        let targets = self.s.targets.get(request as usize)?.get(at)?;
         let &(first, _) = targets.iter().find(|t| t.1 == index)?;
         let mut path = Vec::new();
         for steps in aliases.get(a)?.paths.iter() {
@@ -765,8 +802,9 @@ impl<'p, 's> Run<'p, 's> {
     /// Hands back the body of request `i`.
     /// Hands back the body of request `i`. Its errors are the caller's to add (it knows how
     /// the client wants them), see `Completion`.
-    pub fn complete(&mut self, i: u32, body: Bytes) -> Completion {
+    pub fn complete(&mut self, ticket: u32, body: Bytes) -> Completion {
         let program = self.program;
+        let (i, group) = self.part_of(ticket);
         let r = &program.requests[i as usize];
         let done = match parse_body(&mut self.arena, &program.classes, r.class, &body) {
             // no data and no errors isn't a GraphQL response
@@ -776,7 +814,7 @@ impl<'p, 's> Run<'p, 's> {
                 Completion::Invalid
             }
             Some(parsed) => {
-                self.merge(i, parsed.data);
+                self.merge(i, group, parsed.data);
                 Completion::Done {
                     errors: parsed.errors,
                     extensions: parsed.extensions,
@@ -784,20 +822,328 @@ impl<'p, 's> Run<'p, 's> {
             }
             None => Completion::Invalid,
         };
-        self.finish_request(i);
+        self.finish_part(i);
         done
     }
 
-    /// Request `i` failed without a body.
-    pub fn fail(&mut self, i: u32, message: &str) {
+    /// Request `ticket` failed without a body.
+    pub fn fail(&mut self, ticket: u32, message: &str) {
+        let (i, _) = self.part_of(ticket);
         self.add_error(i, message);
-        self.finish_request(i);
+        self.finish_part(i);
     }
 
-    /// Request `i` failed with this error, a JSON object the caller wrote.
-    pub fn fail_with(&mut self, i: u32, error: &[u8]) {
+    /// Request `ticket` failed with this error, a JSON object the caller wrote.
+    pub fn fail_with(&mut self, ticket: u32, error: &[u8]) {
+        let (i, _) = self.part_of(ticket);
         self.error(error);
-        self.finish_request(i);
+        self.finish_part(i);
+    }
+
+    /// The request an `Outgoing::request` ticket is for. Requests sent in parts (one per
+    /// group of @fromContext values) get one ticket per part.
+    pub fn request_of(&self, ticket: u32) -> u32 {
+        self.part_of(ticket).0
+    }
+
+    fn part_of(&self, ticket: u32) -> (u32, u32) {
+        let n = self.program.requests.len() as u32;
+        if ticket < n {
+            return (ticket, 0);
+        }
+        self.s.parts[(ticket - n) as usize]
+    }
+
+    fn finish_part(&mut self, i: u32) {
+        let left = &mut self.s.parts_left[i as usize];
+        *left -= 1;
+        if *left == 0 {
+            self.finish_request(i);
+        }
+    }
+
+    /// Whether request `i` has @fromContext values: sent in parts, see `prepare_parts`
+    #[inline]
+    fn in_parts(&self, i: usize) -> bool {
+        match &self.program.requests[i].kind {
+            RequestKind::Entities(aliases) => !aliases[0].ctx.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Sends request `i` once per distinct set of @fromContext values of its entities, each
+    /// with those values and its own entities. `false` when there's nothing to send.
+    /// ponytail: one request per group; an alias per group in one request saves round trips
+    #[cold]
+    #[inline(never)]
+    fn prepare_parts(&mut self, i: u32, out: &mut Vec<Outgoing>) -> bool {
+        let program = self.program;
+        let r = &program.requests[i as usize];
+        let RequestKind::Entities(aliases) = &r.kind else {
+            return false;
+        };
+        let alias = &aliases[0];
+        if !self.holds(&r.when) || !self.holds(&alias.when) {
+            return false;
+        }
+        // the entities with their ancestors
+        let mut found: Vec<(u32, u32, u32)> = Vec::new();
+        let mut ancs: Vec<Cell> = Vec::new();
+        let mut chain: Vec<Cell> = Vec::new();
+        for (pi, path) in alias.paths.iter().enumerate() {
+            let vars = &alias.ctx[pi];
+            self.walk_anc(
+                self.root, path, 0, &mut chain, vars, pi as u32, &mut found, &mut ancs,
+            );
+        }
+        // grouped by their values
+        let typename = program.classes[alias.class as usize].typename;
+        let mut by_values: FxMap<Vec<u8>, usize> = FxMap::default();
+        let mut groups: Vec<Part> = Vec::new();
+        let mut values = Vec::new();
+        for &(first, pi, start) in &found {
+            values.clear();
+            for (v, var) in alias.ctx[pi as usize].iter().enumerate() {
+                values.push(b',');
+                values.extend_from_slice(&var.json_key);
+                let anc = ancs[start as usize + v];
+                if !var
+                    .sources
+                    .iter()
+                    .any(|s| self.ctx_value(anc, s, &mut values))
+                {
+                    values.extend_from_slice(b"null");
+                }
+            }
+            let g = match by_values.get(&values) {
+                Some(&g) => g,
+                None => {
+                    by_values.insert(values.clone(), groups.len());
+                    groups.push(Part {
+                        values: values.clone(),
+                        ..Part::default()
+                    });
+                    groups.len() - 1
+                }
+            };
+            let part = &mut groups[g];
+            let at = self.part_rep(
+                alias,
+                typename,
+                first,
+                &mut part.reps,
+                part.count,
+                &mut part.seen,
+            );
+            if let Some(idx) = at {
+                if idx == part.count {
+                    part.count += 1;
+                }
+                part.targets.push((first, idx));
+            }
+        }
+        groups.retain(|g| g.count > 0);
+        if groups.is_empty() {
+            return false;
+        }
+        // the client's variables, the same in every part
+        let mut head = r.head.to_vec();
+        let mut comma = false;
+        for &v in r.vars.iter() {
+            let Some((a, b)) = self.s.var_spans[v as usize] else {
+                continue;
+            };
+            if comma {
+                head.push(b',');
+            }
+            comma = true;
+            head.extend_from_slice(&program.vars[v as usize].json_key);
+            head.extend_from_slice(&self.variables[a as usize..b as usize]);
+        }
+        let n = program.requests.len() as u32;
+        let mut all = std::mem::take(&mut self.s.targets[i as usize]);
+        all.clear();
+        self.s.parts_left[i as usize] = groups.len() as u32;
+        for (g, part) in groups.into_iter().enumerate() {
+            let (vals, reps, targets) = (part.values, part.reps, part.targets);
+            let mut body = head.clone();
+            // the values start with a comma
+            body.extend_from_slice(if comma || vals.is_empty() {
+                &vals
+            } else {
+                &vals[1..]
+            });
+            if comma || !vals.is_empty() {
+                body.push(b',');
+            }
+            body.extend_from_slice(&alias.var_key);
+            body.push(b'[');
+            body.extend_from_slice(&reps);
+            body.extend_from_slice(b"]}}");
+            let request = if g == 0 {
+                i
+            } else {
+                self.s.parts.push((i, g as u32));
+                n + self.s.parts.len() as u32 - 1
+            };
+            out.push(Outgoing { request, body });
+            all.push(targets);
+        }
+        self.s.targets[i as usize] = all;
+        true
+    }
+
+    /// `collect`'s work for one entity of a request sent in parts: writes its representation
+    /// into `reps` unless the same one is there. Its index there, `None` when it can't be sent.
+    /// ponytail: the same as `collect`'s loop body (without entity reuse), apart so that one
+    /// stays as it is
+    fn part_rep(
+        &mut self,
+        alias: &Alias,
+        typename: u16,
+        first: u32,
+        reps: &mut Vec<u8>,
+        count: u32,
+        seen: &mut FxMap<u64, u32>,
+    ) -> Option<u32> {
+        let name = self.typename(first, typename);
+        let r = match name {
+            Some(n) => alias
+                .reps
+                .iter()
+                .position(|r| r.names.iter().any(|t| &**t == n)),
+            None if alias.reps.len() == 1 => Some(0),
+            None => None,
+        }?;
+        let rep = &alias.reps[r];
+        if !self.holds(&rep.when) {
+            return None;
+        }
+        let tn = match typename {
+            NO_FIELD => Cell::Missing,
+            t => self.arena.cells[(first + t as u32) as usize],
+        };
+        let h = self.fingerprint(&rep.fields, first, mix_cell(&self.arena, r as u64, tn))?;
+        if let Some(&idx) = seen.get(&h) {
+            return Some(idx);
+        }
+        let start = reps.len();
+        if count > 0 {
+            reps.push(b',');
+        }
+        reps.extend_from_slice(b"{\"__typename\":");
+        if tn != Cell::Missing {
+            write_cell_raw(&self.arena, tn, reps);
+        } else if rep.types.len() == 1 {
+            crate::program::json_string(reps, self.schema.type_name(rep.types[0]));
+        } else {
+            reps.truncate(start);
+            return None;
+        }
+        if !self.write_fields(&rep.fields, first, reps, true) {
+            reps.truncate(start);
+            return None;
+        }
+        reps.push(b'}');
+        seen.insert(h, count);
+        Some(count)
+    }
+
+    /// `walk`, keeping for each entity the ancestors `vars` read from: pushes
+    /// (entity, `pi`, where its ancestors start in `ancs`).
+    #[allow(clippy::too_many_arguments)]
+    fn walk_anc(
+        &self,
+        cell: Cell,
+        path: &[Step],
+        k: usize,
+        chain: &mut Vec<Cell>,
+        vars: &[CtxVar],
+        pi: u32,
+        found: &mut Vec<(u32, u32, u32)>,
+        ancs: &mut Vec<Cell>,
+    ) {
+        match cell {
+            Cell::List { start, len } => {
+                for j in 0..len {
+                    let item = self.arena.items[(start + j) as usize];
+                    self.walk_anc(item, path, k, chain, vars, pi, found, ancs);
+                }
+            }
+            Cell::Object { class, first } => {
+                chain.truncate(k);
+                chain.push(cell);
+                if k == path.len() {
+                    found.push((first, pi, ancs.len() as u32));
+                    for v in vars {
+                        ancs.push(
+                            chain
+                                .get(v.depth as usize)
+                                .copied()
+                                .unwrap_or(Cell::Missing),
+                        );
+                    }
+                    return;
+                }
+                let step = path[k];
+                if step.field == NO_FIELD || !self.is_in(class, first, step.on) {
+                    return;
+                }
+                let next = self.arena.cells[(first + step.field as u32) as usize];
+                self.walk_anc(next, path, k + 1, chain, vars, pi, found, ancs);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the object is of a type in set `on` (`NO_SET`: any)
+    fn is_in(&self, class: u32, first: u32, on: u32) -> bool {
+        if on == NO_SET {
+            return true;
+        }
+        let tn = self.typename(first, self.program.classes[class as usize].typename);
+        let names = &self.program.type_sets[on as usize];
+        tn.is_some_and(|n| names.iter().any(|t| &**t == n))
+    }
+
+    /// Writes the value at `steps` from `cell` (lists element by element). `false` when it
+    /// doesn't lead anywhere (missing field, another type).
+    /// ponytail: an object value is written as null; the selections seen end at leaves
+    fn ctx_value(&self, cell: Cell, steps: &[Step], out: &mut Vec<u8>) -> bool {
+        match cell {
+            Cell::Missing => false,
+            Cell::Null => {
+                out.extend_from_slice(b"null");
+                true
+            }
+            Cell::List { start, len } if !steps.is_empty() => {
+                out.push(b'[');
+                for j in 0..len {
+                    if j > 0 {
+                        out.push(b',');
+                    }
+                    let item = self.arena.items[(start + j) as usize];
+                    if !self.ctx_value(item, steps, out) {
+                        out.extend_from_slice(b"null");
+                    }
+                }
+                out.push(b']');
+                true
+            }
+            _ if steps.is_empty() => {
+                write_cell_raw(&self.arena, cell, out);
+                true
+            }
+            Cell::Object { class, first } => {
+                let step = steps[0];
+                if step.field == NO_FIELD || !self.is_in(class, first, step.on) {
+                    return false;
+                }
+                let next = self.arena.cells[(first + step.field as u32) as usize];
+                self.ctx_value(next, &steps[1..], out)
+            }
+            _ => false,
+        }
     }
 
     /// Adds an error, a JSON object the caller wrote.
@@ -809,7 +1155,7 @@ impl<'p, 's> Run<'p, 's> {
         self.s.error_count += 1;
     }
 
-    fn merge(&mut self, i: u32, data: Cell) {
+    fn merge(&mut self, i: u32, group: u32, data: Cell) {
         let program = self.program;
         let r = &program.requests[i as usize];
         let Cell::Object {
@@ -836,8 +1182,11 @@ impl<'p, 's> Run<'p, 's> {
                 self.s.found = found;
             }
             RequestKind::Entities(aliases) => {
+                // sent in parts: one alias, the targets are per part
+                let parts = !aliases[0].ctx.is_empty();
                 for (a, alias) in aliases.iter().enumerate() {
-                    let Some(targets) = self.s.targets[i as usize].get(a) else {
+                    let at = if parts { group as usize } else { a };
+                    let Some(targets) = self.s.targets[i as usize].get(at) else {
                         continue;
                     };
                     let list = self.arena.cells[(data_first + alias.field as u32) as usize];

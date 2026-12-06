@@ -679,6 +679,25 @@ fn from_context() {
 }
 
 #[test]
+fn from_context_only_at_the_nearest_ancestor() {
+    // `org` sets the context too, but `price` reads the nearer `parent`: no keys for `org`
+    let sdl = CTX.replace(
+        "items: [Item]",
+        "parent: Org @join__field(graph: A)\n  items: [Item]",
+    );
+    let out = run(
+        Box::leak(sdl.into_boxed_str()),
+        "{ org { parent { items { price } } } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    assert_eq!(
+        out.ops[0].2,
+        "query{org{parent{items{__typename id} __typename id}}}"
+    );
+}
+
+#[test]
 fn display() {
     let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
     let s = schema::load(src).unwrap();

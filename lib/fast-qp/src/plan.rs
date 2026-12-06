@@ -486,6 +486,9 @@ pub struct Plan<'s, 'o> {
     /// (context, selection) of the @fromContext arguments the operation may
     /// use: selected wherever a type sets that context
     ctx_sels: Vec<(u32, &'s KeySel)>,
+    /// by op selection set: a @fromContext reader below reads its context here (the nearest
+    /// position that sets it), so `ctx_select` goes in. Empty without `ctx_sels`
+    ctx_sets: Vec<bool>,
     /// names the operation uses as a response key for something else:
     /// planner-added fields of that name go under an alias (`added_key`)
     alias_bits: Vec<u64>,
@@ -528,6 +531,7 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         } else {
             ctx_sels(s, op)
         },
+        ctx_sets: Vec::new(),
         typed_exact: FxMap::default(),
         clashed_exact: FxMap::default(),
         fetch_canon: Vec::new(),
@@ -594,6 +598,9 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         apart_at: Vec::new(),
         apart_owner: NONE,
     };
+    if !p.ctx_sels.is_empty() {
+        p.mark_ctx_sets();
+    }
     p.plan_root();
     if !p.clashed.is_empty() {
         p.again();
@@ -3288,7 +3295,14 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     fn set_piece(&mut self, set: u32, sg: Sg, ty: TypeId, prov: u32) -> (u32, (u32, u32)) {
         let on = NONE;
-        let key = (self.op.set_sig[set as usize], sg, ty, prov);
+        let ctx = !self.ctx_sets.is_empty() && self.ctx_sets[set as usize];
+        // the same written content can be a context position in one place and not another
+        let key = (
+            self.op.set_sig[set as usize] | (ctx as u32) << 31,
+            sg,
+            ty,
+            prov,
+        );
         if let Some(&p) = self.piece_memo.get(&key) {
             self.stats.pieces_reused += 1;
             return p;
@@ -3310,7 +3324,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             defer: NONE,
         };
         self.walk_set(c, set);
-        if !self.ctx_sels.is_empty() {
+        if ctx {
             self.ctx_select(root, ty, sg);
         }
         // whoever reads the response needs the object type at an abstract position
@@ -4785,6 +4799,86 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.ctx_link(c, e, fd, rf);
         }
         rf
+    }
+
+    /// Marks the selection sets @fromContext readers read from: for each reader, the nearest
+    /// position above its object whose type sets the context (what `ctx_anc` picks).
+    /// Farther ones that set it too get nothing selected.
+    #[cold]
+    #[inline(never)]
+    fn mark_ctx_sets(&mut self) {
+        self.ctx_sets = vec![false; self.op.sets.len()];
+        let mut cxs: Vec<u32> = self.ctx_sels.iter().map(|x| x.0).collect();
+        cxs.sort_unstable();
+        cxs.dedup();
+        let ty = self.root_ty();
+        let above = vec![NONE; cxs.len()];
+        self.mark_ctx_in(self.op.root, self.op.root, ty, ty, &cxs, &above);
+    }
+
+    /// `set` is (part of) position `pos` of type `pos_ty`, read as `ty`; `above` has, per
+    /// context, the nearest position strictly above `pos` that sets it.
+    fn mark_ctx_in(
+        &mut self,
+        set: u32,
+        pos: u32,
+        pos_ty: TypeId,
+        ty: TypeId,
+        cxs: &[u32],
+        above: &[u32],
+    ) {
+        // ponytail: walks the operation as written, fragments expanded at every spread
+        let s = self.s;
+        let op = self.op;
+        // what children of `pos` see above them
+        let here: Vec<u32> = cxs
+            .iter()
+            .zip(above)
+            .map(|(&cx, &a)| {
+                if self.ctx_objs(pos_ty, cx).is_empty() {
+                    a
+                } else {
+                    pos
+                }
+            })
+            .collect();
+        for item in op.set(set) {
+            match *item {
+                Sel::Field(fid) => {
+                    let f = &op.fields[fid as usize];
+                    let Some(fd) = s.field(ty, f.name) else {
+                        continue;
+                    };
+                    for ((_, _), args) in s.ctx_args.iter().filter(|((d, _), _)| *d == fd) {
+                        for a in args {
+                            let Ok(k) = cxs.binary_search(&a.ctx) else {
+                                continue;
+                            };
+                            if above[k] != NONE {
+                                self.ctx_sets[above[k] as usize] = true;
+                            }
+                        }
+                    }
+                    if f.set != NONE {
+                        let ret = s.fields[fd as usize].ret;
+                        self.mark_ctx_in(f.set, f.set, ret, ret, cxs, &here);
+                    }
+                }
+                Sel::Inline(iid) => {
+                    let inl = &op.inlines[iid as usize];
+                    let t = inl
+                        .cond
+                        .and_then(|c| s.type_by_name(op.text(c)))
+                        .unwrap_or(ty);
+                    self.mark_ctx_in(inl.set, pos, pos_ty, t, cxs, above);
+                }
+                Sel::Spread(sid) => {
+                    let fr = &op.frags[op.spreads[sid as usize].frag as usize];
+                    let t = s.type_by_name(op.text(fr.cond)).unwrap_or(ty);
+                    self.mark_ctx_in(fr.set, pos, pos_ty, t, cxs, above);
+                }
+            }
+        }
     }
 
     /// A type that sets a context the operation reads: its selection goes

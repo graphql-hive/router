@@ -173,6 +173,20 @@ pub struct Alias {
     pub reps: Box<[Rep]>,
     /// Entities already in the response the alias copies instead of asking for
     pub reuse: Option<Box<Reuse>>,
+    /// @fromContext values, per path (empty when there are none): the entities are sent in
+    /// one request per distinct set of values
+    pub ctx: Box<[Box<[CtxVar]>]>,
+}
+
+/// A @fromContext argument's variable: read at an ancestor of each entity
+pub struct CtxVar {
+    /// `"name":`
+    pub json_key: Box<[u8]>,
+    /// The ancestor: after this many steps of the alias's path (the path's length: the entity)
+    pub depth: u16,
+    /// Steps from the ancestor to the value, one list per way to it (`... on` parts): the first
+    /// that leads somewhere wins, null when none does
+    pub sources: Box<[Path]>,
 }
 
 /// An entity target whose representation matches an object at one of the sources is the same
@@ -1432,7 +1446,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         None
                     };
                     data_keys.push(Key::new(&name, class));
+                    let ctx = self.ctx_vars(&alias.fetches);
                     aliases.push(Alias {
+                        ctx,
                         reuse,
                         var_key: var_key.as_slice().into(),
                         field: a as u16,
@@ -1475,6 +1491,85 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             out[i].dependents = dependents.into();
         }
         out
+    }
+
+    /// The @fromContext variables of each fetch, empty when none has any.
+    fn ctx_vars(&mut self, fetches: &[u32]) -> Box<[Box<[CtxVar]>]> {
+        let p = self.p;
+        if fetches
+            .iter()
+            .all(|&f| p.fetches[f as usize].ctx.is_empty())
+        {
+            return Box::default();
+        }
+        fetches.iter().map(|&f| self.ctx_of(f)).collect()
+    }
+
+    #[cold]
+    fn ctx_of(&mut self, f: u32) -> Box<[CtxVar]> {
+        let (p, s) = (self.p, self.s);
+        let x = &p.fetches[f as usize];
+        let mut out = Vec::new();
+        for &(fd, j, anc) in &x.ctx {
+            let a = &s.ctx_args[&(fd, x.sg)][j as usize];
+            let mut depth = 0u16;
+            let mut n = anc;
+            while n != 0 {
+                depth += 1;
+                n = p.paths.nodes[n as usize].0;
+            }
+            let class = self.path_class(anc);
+            let class = self.final_class(class);
+            let mut sources = Vec::new();
+            self.ctx_sources(&a.sel, class, NO_SET, &mut Vec::new(), &mut sources);
+            let mut json_key = Vec::new();
+            json_string(&mut json_key, &fast_qp::print::ctx_var(fd, j as usize));
+            json_key.push(b':');
+            out.push(CtxVar {
+                json_key: json_key.into(),
+                depth,
+                sources: sources.into(),
+            });
+        }
+        out.into()
+    }
+
+    /// The steps to each leaf of a context selection, from objects of `class`.
+    fn ctx_sources(
+        &mut self,
+        sel: &KeySel,
+        class: u32,
+        on: u32,
+        prefix: &mut Vec<Step>,
+        out: &mut Vec<Path>,
+    ) {
+        let s = self.s;
+        if class == NO_CLASS {
+            return;
+        }
+        for (n, sub) in &sel.fields {
+            let keys = &self.classes_out[class as usize].keys;
+            let field = Key::index_in(keys, s.names.name(*n));
+            if field == NO_FIELD {
+                continue;
+            }
+            let child = keys[field as usize].child;
+            prefix.push(Step { on, field });
+            if sub.fields.is_empty() && sub.on.is_empty() {
+                out.push(prefix.as_slice().into());
+            } else {
+                self.ctx_sources(sub, child, NO_SET, prefix, out);
+            }
+            prefix.pop();
+        }
+        for (t, sub) in &sel.on {
+            let ty = s.type_of_name.get(t).copied().unwrap_or(NONE);
+            if ty == NONE {
+                continue;
+            }
+            let set = self.type_set(ty);
+            self.ctx_sources(sub, class, set, prefix, out);
+        }
     }
 
     /// When the fetches run, as condition ids.

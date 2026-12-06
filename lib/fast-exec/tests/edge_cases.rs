@@ -229,3 +229,68 @@ type B implements I @join__implements(graph: A, interface: "I") @join__type(grap
     assert!(entities.contains(r#""id":"2""#), "{entities}");
     assert_eq!(out, r#"{"data":{"all":[{},{"y":"b"}]}}"#);
 }
+
+#[test]
+fn from_context_values_go_one_request_per_value() {
+    // `price` reads `currency` of the `P` above it: the items of each P go with its value
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { ps: [P] @join__field(graph: A) }
+type P @join__type(graph: A, key: "id") @context(name: "c") {
+  id: ID!
+  currency: String @join__field(graph: A)
+  items: [I] @join__field(graph: A)
+}
+type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: String @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
+}
+"#;
+    let s = schema::load(SDL).unwrap();
+    let o = op::parse("{ ps { items { price } } }", &s).unwrap();
+    let p = plan::plan(&s, &o);
+    assert!(
+        p.spots.is_empty(),
+        "{:?}",
+        p.spots.iter().map(|x| x.kind).collect::<Vec<_>>()
+    );
+    let reqs = print::requests(&p);
+    let program = fast_exec::build(&s, &p, &reqs);
+    let mut run = Run::new(&program, &s, b"{}");
+    let (mut out, mut sent) = (Vec::new(), Vec::new());
+    while !run.is_done() {
+        out.clear();
+        run.ready(&mut out);
+        for Outgoing { request, body } in out.drain(..) {
+            let body = String::from_utf8(body).unwrap();
+            let answer = match () {
+                _ if !body.contains("_entities") => {
+                    r#"{"data":{"ps":[{"id":"1","currency":"EUR","items":[{"__typename":"I","id":"a"},{"__typename":"I","id":"b"}]},{"id":"2","currency":"USD","items":[{"__typename":"I","id":"c"}]}]}}"#
+                }
+                _ if body.contains(r#""EUR""#) => {
+                    r#"{"data":{"_entities":[{"price":"1 EUR"},{"price":"2 EUR"}]}}"#
+                }
+                _ => r#"{"data":{"_entities":[{"price":"3 USD"}]}}"#,
+            };
+            sent.push(body);
+            run.complete(request, Bytes::from(answer));
+        }
+    }
+    let entities: Vec<&String> = sent.iter().filter(|b| b.contains("_entities")).collect();
+    assert_eq!(entities.len(), 2, "{entities:?}");
+    let eur = entities.iter().find(|b| b.contains("EUR")).unwrap();
+    assert!(eur.contains(r#"":"EUR","representations":"#), "{eur}");
+    assert!(
+        eur.contains(r#""id":"a""#) && eur.contains(r#""id":"b""#) && !eur.contains(r#""id":"c""#),
+        "{eur}"
+    );
+    let out = String::from_utf8(run.finish().0).unwrap();
+    assert_eq!(
+        out,
+        r#"{"data":{"ps":[{"items":[{"price":"1 EUR"},{"price":"2 EUR"}]},{"items":[{"price":"3 USD"}]}]}}"#
+    );
+}

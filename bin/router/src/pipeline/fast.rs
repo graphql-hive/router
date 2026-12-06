@@ -185,7 +185,7 @@ pub async fn execute(
     loop {
         run.ready(&mut outgoing);
         for fast_exec::Outgoing { request, body } in outgoing.drain(..) {
-            let sg = &*program.requests[request as usize].sg_name;
+            let sg = &*program.requests[run.request_of(request) as usize].sg_name;
             let mut headers = HeaderMap::new();
             modify_subgraph_request_headers(headers_plan, sg, client_request, &mut headers)
                 .with_plan_context(LazyPlanContext {
@@ -222,7 +222,9 @@ pub async fn execute(
         let Some((request, sg, response)) = inflight.next().await else {
             break;
         };
-        let affected = program.requests[request as usize].affected_path.as_deref();
+        // `request` is a ticket: a request sent in parts has one per part
+        let index = run.request_of(request) as usize;
+        let affected = program.requests[index].affected_path.as_deref();
         let context = || LazyPlanContext {
             subgraph_name: || Some(sg.to_string()),
             affected_path: || affected.map(str::to_string),
@@ -278,9 +280,9 @@ pub async fn execute(
                 errors: Some((a, b)),
                 ..
             } => {
-                let entity = program.requests[request as usize].affected_path.is_some()
+                let entity = program.requests[index].affected_path.is_some()
                     && matches!(
-                        program.requests[request as usize].kind,
+                        program.requests[index].kind,
                         fast_exec::program::RequestKind::Entities(_)
                     );
                 subgraph_errors(

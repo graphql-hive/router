@@ -88,13 +88,12 @@ impl FastSchema {
             return Err("a plan the fast pipeline doesn't run yet");
         }
         let unsupported = p.fetches.iter().any(|x| {
-            !x.ctx.is_empty()
-                || x.reps
-                    .iter()
-                    .any(|r| !r.objs.is_empty() || s.is_iobj(r.ty, x.sg))
+            x.reps
+                .iter()
+                .any(|r| !r.objs.is_empty() || s.is_iobj(r.ty, x.sg))
         });
         if unsupported {
-            return Err("@fromContext or interface objects");
+            return Err("interface objects");
         }
         let requests = print::requests(&p);
         let mut program = if reuse {
