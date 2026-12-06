@@ -225,7 +225,8 @@ pub async fn plan_operation_with_cache(
                 }
 
                 let fast_plan = fast.and_then(|(fast, query)| {
-                    fast.plan(query, supergraph.snapshot.planner.supergraph())
+                    let labels = fast.labels_on(request_override_context);
+                    fast.plan(query, supergraph.snapshot.planner.supergraph(), labels)
                 });
                 match fast_plan {
                     Some(plan) => Ok(PlannedQuery {

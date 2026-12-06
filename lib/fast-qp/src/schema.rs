@@ -110,6 +110,8 @@ pub struct Schema<'a> {
     /// bit per field name: object types of one interface or union type it differently
     /// (`Int!` here, `Int` there), see `typed_apart`
     typed_apart: Vec<u64>,
+    /// every progressive override label the supergraph has, sorted
+    pub override_labels: Vec<&'a str>,
 }
 
 impl<'a> Schema<'a> {
@@ -282,6 +284,7 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         enums: FxMap::default(),
         objects: Vec::new(),
         typed_apart: Vec::new(),
+        override_labels: Vec::new(),
     };
     s.typename = s.names.intern("__typename");
     for b in ["ID", "String", "Int", "Float", "Boolean"] {
@@ -442,6 +445,7 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         .collect();
     mark_same(&mut s);
     mark_typed_apart(&mut s);
+    s.override_labels.sort_unstable();
     Ok(s)
 }
 
@@ -640,6 +644,11 @@ fn parse_fields<'a>(
             }
             // with a label: the overriding subgraph (the one with `override:`)
             // owns it when the label is on, the overridden one when it's off
+            if let Some(l) = d.args.label {
+                if !s.override_labels.contains(&l) {
+                    s.override_labels.push(l);
+                }
+            }
             let owns = match d.args.label {
                 Some(l) => p.labels.contains(&l) == d.args.overrides,
                 None => !d.args.used_overridden,

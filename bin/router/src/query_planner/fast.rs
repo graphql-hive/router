@@ -7,11 +7,14 @@ use std::collections::HashMap;
 use fast_qp::{cond, op, plan, print, schema};
 use graphql_tools::parser::query as parser;
 
+use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::query_planner::{
     ast::{
         document::Document, fragment::FragmentDefinition, operation::PlanningFetchOperation,
         requires::RequiresSelectionSet, selection_set::SelectionSet,
     },
+    federation_spec::join_field::JoinFieldDirective,
+    graph::edge::OverrideLabel,
     planner::plan_nodes::{
         any_of, custom_scalar_paths_for_document, BatchFetchNode, ConditionGroup, EntityBatch,
         EntityBatchAlias, FetchId, FetchIdList, FetchNode, FlattenNode, FlattenNodePath,
@@ -25,7 +28,13 @@ use crate::query_planner::{
 pub struct FastSchema {
     /// Fast pipeline programs by (client text, operation name), or why it can't run one
     programs: moka::sync::Cache<u128, Result<std::sync::Arc<fast_exec::Program>, &'static str>>,
-    // declared before the SDL, so it's dropped before the SDL it points into
+    /// the schema per set of progressive override labels that are on (bit i: label i of
+    /// `schema.override_labels`), loaded the first time a request has that set
+    variants: moka::sync::Cache<u64, std::sync::Arc<schema::Schema<'static>>>,
+    /// `schema.override_labels` as the router reads them
+    labels: Vec<OverrideLabel>,
+    // declared before the SDL, so they're dropped before the SDL they point into.
+    // `schema` has every label off
     schema: schema::Schema<'static>,
     _sdl: Box<str>,
 }
@@ -35,11 +44,57 @@ impl FastSchema {
         let sdl = sdl.into_boxed_str();
         // SAFETY: the box's contents never move and outlive `schema`, see the field order
         let text: &'static str = unsafe { &*(sdl.as_ref() as *const str) };
+        let schema = schema::load(text)?;
+        if schema.override_labels.len() > 64 {
+            return Err("more than 64 progressive override labels".into());
+        }
+        let labels = schema
+            .override_labels
+            .iter()
+            .map(|l| JoinFieldDirective::parse_override_label(l))
+            .collect();
         Ok(Self {
             // ponytail: a fixed size, take the plan cache's setting once it matters
             programs: moka::sync::Cache::new(10_000),
-            schema: schema::load(text)?,
+            variants: moka::sync::Cache::new(64),
+            labels,
+            schema,
             _sdl: sdl,
+        })
+    }
+
+    /// Does the supergraph have progressive override labels?
+    pub fn has_labels(&self) -> bool {
+        !self.labels.is_empty()
+    }
+
+    /// The labels on for this request, as bits (see `variants`). Same rules as the router's
+    /// planner: a flag when it's active, a percentage when the request's value is below it.
+    pub fn labels_on(&self, overrides: &RequestOverrideContext) -> u64 {
+        let mut on = 0;
+        for (i, l) in self.labels.iter().enumerate() {
+            let yes = match l {
+                OverrideLabel::Custom(flag) => overrides.active_flags.contains(flag),
+                OverrideLabel::Percentage(p) => overrides.percentage_value < *p,
+            };
+            on |= (yes as u64) << i;
+        }
+        on
+    }
+
+    /// The schema with labels `on`, None when it can't load (it loaded with all of them off,
+    /// so it shouldn't happen).
+    fn schema_on(&self, on: u64) -> Option<std::sync::Arc<schema::Schema<'static>>> {
+        self.variants.optionally_get_with(on, || {
+            // SAFETY: as in `new`, the SDL outlives every schema loaded from it
+            let text: &'static str = unsafe { &*(self._sdl.as_ref() as *const str) };
+            let labels = (0..self.labels.len())
+                .filter(|i| on & (1 << i) != 0)
+                .map(|i| self.schema.override_labels[i])
+                .collect();
+            schema::load_with(text, labels)
+                .ok()
+                .map(std::sync::Arc::new)
         })
     }
 
@@ -58,15 +113,17 @@ impl FastSchema {
         operation_name: Option<&str>,
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
         reuse: bool,
+        labels: u64,
     ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
         use std::hash::Hash;
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
         query.hash(&mut hasher);
         operation_name.hash(&mut hasher);
         reuse.hash(&mut hasher);
+        labels.hash(&mut hasher);
         let key = hasher.digest128();
         self.programs
-            .get_with(key, || self.build_program(query, forwarded, reuse))
+            .get_with(key, || self.build_program(query, forwarded, reuse, labels))
     }
 
     fn build_program(
@@ -74,11 +131,20 @@ impl FastSchema {
         query: &str,
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
         reuse: bool,
+        labels: u64,
     ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
         if query.contains("@defer") {
             return Err("@defer");
         }
-        let s = &self.schema;
+        let held;
+        let s = if labels == 0 {
+            &self.schema
+        } else {
+            held = self
+                .schema_on(labels)
+                .ok_or("the fast planner can't load the supergraph for these override labels")?;
+            &*held
+        };
         let op = op::parse(query, s).map_err(|_| "the fast planner can't read the operation")?;
         if op.subscription {
             return Err("a subscription");
@@ -108,7 +174,12 @@ impl FastSchema {
     }
 
     /// The plan for `query`, the client's document, `None` for what isn't covered yet.
-    pub fn plan(&self, query: &str, supergraph: &SupergraphState) -> Option<QueryPlan<Planning>> {
+    pub fn plan(
+        &self,
+        query: &str,
+        supergraph: &SupergraphState,
+        labels: u64,
+    ) -> Option<QueryPlan<Planning>> {
         // not yet: `@defer`
         if query.contains("@defer") {
             return None;
@@ -118,7 +189,13 @@ impl FastSchema {
         if conditional && has_literal_if(query) {
             return None;
         }
-        let s = &self.schema;
+        let held;
+        let s = if labels == 0 {
+            &self.schema
+        } else {
+            held = self.schema_on(labels)?;
+            &*held
+        };
         let op = op::parse(query, s).ok()?;
         if op.subscription {
             return None;
@@ -603,7 +680,7 @@ mod tests {
             let fast = FastSchema::new(sdl).unwrap();
             let query = std::fs::read_to_string(operation).unwrap();
             let plan = fast
-                .plan(&query, &state)
+                .plan(&query, &state, 0)
                 .unwrap_or_else(|| panic!("{operation} isn't planned"));
             let plan = plan.into_executable(&state);
             assert!(plan.schedule().fetch_count() > 0, "{operation}");
@@ -618,7 +695,7 @@ mod tests {
         let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
         let state = read_supergraph_state(path);
         let plan = |query| {
-            fast.plan(query, &state)
+            fast.plan(query, &state, 0)
                 .unwrap()
                 .into_executable(&state)
                 .to_string()
@@ -642,6 +719,7 @@ mod tests {
             .plan(
                 "query($skip: Boolean!, $include: Boolean!) { me { name reviews { product { upc ... on Product @skip(if: $skip) @include(if: $include) { name } } } } }",
                 &state,
+                 0,
             )
             .unwrap();
         insta::assert_snapshot!(plan.into_executable(&state).to_string());
@@ -656,6 +734,7 @@ mod tests {
             .plan(
                 "query($n: Int) { topProducts(first: $n) { upc name reviews { body author { name } } } }",
                 &state,
+                 0,
             )
             .unwrap();
         insta::assert_snapshot!(plan.into_executable(&state).to_string());
