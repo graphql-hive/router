@@ -128,12 +128,22 @@ fn run_sent(
     root: &str,
     entities: &str,
 ) -> (Vec<String>, String) {
+    run_sent_with(sdl, query, b"{}", root, entities)
+}
+
+fn run_sent_with(
+    sdl: &'static str,
+    query: &'static str,
+    vars: &[u8],
+    root: &str,
+    entities: &str,
+) -> (Vec<String>, String) {
     let s = schema::load(sdl).unwrap();
     let o = op::parse(query, &s).unwrap();
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
     let program = fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, b"{}");
+    let mut run = Run::new(&program, &s, vars);
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
         out.clear();
@@ -185,4 +195,37 @@ type Other implements Node @join__implements(graph: A, interface: "Node") @join_
     let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
     assert!(entities.contains(r#""deep":"d""#), "{entities}");
     assert_eq!(out, r#"{"data":{"t":{"x":"ok"}}}"#);
+}
+
+#[test]
+fn entities_of_a_type_whose_part_is_switched_off_arent_sent() {
+    // `... on A @include(if: $v) { x }` with `$v` false: only the B goes to `_entities`
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { all: [I] @join__field(graph: A) }
+interface I @join__type(graph: A) { id: ID! }
+type A implements I @join__implements(graph: A, interface: "I") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  x: String @join__field(graph: B)
+}
+type B implements I @join__implements(graph: A, interface: "I") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  y: String @join__field(graph: B)
+}
+"#;
+    let (sent, out) = run_sent_with(
+        SDL,
+        "query($v: Boolean!) { all { ... on A @include(if: $v) { x } ... on B { y } } }",
+        br#"{"v":false}"#,
+        r#"{"data":{"all":[{"__typename":"A","id":"1"},{"__typename":"B","id":"2"}]}}"#,
+        r#"{"data":{"_entities":[{"y":"b"}]}}"#,
+    );
+    let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
+    assert!(!entities.contains(r#""id":"1""#), "{entities}");
+    assert!(entities.contains(r#""id":"2""#), "{entities}");
+    assert_eq!(out, r#"{"data":{"all":[{},{"y":"b"}]}}"#);
 }

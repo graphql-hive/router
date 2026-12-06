@@ -212,6 +212,8 @@ pub struct Rep {
     /// Their names
     pub names: Box<[Box<[u8]>]>,
     pub fields: Box<[RepField]>,
+    /// When its entities are asked anything (its types' parts can be switched off)
+    pub when: When,
 }
 
 /// `... on T` fields in a key: the types and their fields
@@ -1478,7 +1480,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// When the fetches run, as condition ids.
     fn when(&mut self, fetches: &[u32]) -> When {
         let p = self.p;
-        let w = cond::any_of(p, fetches.iter().map(|&f| p.fetches[f as usize].root))?;
+        self.when_of(fetches.iter().map(|&f| p.fetches[f as usize].root))
+    }
+
+    /// When entities of `types` are asked anything: the `... on T` parts of the fetches
+    /// that match them.
+    fn rep_when(&mut self, fetches: &[u32], types: &[TypeId]) -> When {
+        let (p, s) = (self.p, self.s);
+        let mut parts = Vec::new();
+        for &f in fetches {
+            for c in p.children(p.fetches[f as usize].root) {
+                let PKind::On(t) = p.nodes[c as usize].kind else {
+                    return None; // not split by type: the fetch's own condition covers it
+                };
+                let hit = |t: &TypeId| types.binary_search(t).is_ok();
+                if hit(&t) || s.possible_all(t).iter().any(hit) {
+                    parts.push(c);
+                }
+            }
+        }
+        self.when_of(parts)
+    }
+
+    fn when_of(&mut self, nodes: impl IntoIterator<Item = u32>) -> When {
+        let w = cond::any_of(self.p, nodes)?;
         let mut ids: Vec<u32> = Vec::with_capacity(w.len());
         for chain in w {
             let id = self.cond_of(&chain);
@@ -1699,10 +1724,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     self.rep_fields(sel, class, true, &mut fields);
                 }
                 let names = types.iter().map(|&t| quoted(s.type_name(t))).collect();
+                let when = self.rep_when(fetches, &types);
                 out.push(Rep {
                     names,
                     types: types.into(),
                     fields: fields.into(),
+                    when,
                 });
             }
         }
