@@ -107,6 +107,9 @@ pub struct Schema<'a> {
     pub enums: FxMap<TypeId, Vec<&'a str>>,
     /// the object types each type can be, see `possible_all`
     objects: Vec<Box<[TypeId]>>,
+    /// bit per field name: object types of one interface or union type it differently
+    /// (`Int!` here, `Int` there), see `typed_apart`
+    typed_apart: Vec<u64>,
 }
 
 impl<'a> Schema<'a> {
@@ -155,6 +158,15 @@ impl<'a> Schema<'a> {
     /// The object types `t` can be: itself for an object type
     pub fn possible_all(&self, t: TypeId) -> &[TypeId] {
         &self.objects[t as usize]
+    }
+
+    /// Do object types that can sit side by side give field `name` different types? Two
+    /// of them in one selection set need an alias then.
+    #[inline]
+    pub fn typed_apart(&self, name: u32) -> bool {
+        self.typed_apart
+            .get(name as usize / 64)
+            .is_some_and(|w| w & 1 << (name % 64) != 0)
     }
 }
 
@@ -269,6 +281,7 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         ctx_of: FxMap::default(),
         enums: FxMap::default(),
         objects: Vec::new(),
+        typed_apart: Vec::new(),
     };
     s.typename = s.names.intern("__typename");
     for b in ["ID", "String", "Int", "Float", "Boolean"] {
@@ -428,7 +441,38 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         })
         .collect();
     mark_same(&mut s);
+    mark_typed_apart(&mut s);
     Ok(s)
+}
+
+#[cold]
+fn mark_typed_apart(s: &mut Schema) {
+    let mut by_ty: Vec<Vec<(u32, u32)>> = vec![Vec::new(); s.types.len()];
+    for (&(t, n), &f) in &s.field_map {
+        by_ty[t as usize].push((n, f));
+    }
+    let mut seen: FxMap<u32, (TypeId, u16, u8)> = FxMap::default();
+    let mut bits: Vec<u64> = Vec::new();
+    for t in 0..s.types.len() as TypeId {
+        if s.is_object(t) || s.objects[t as usize].len() < 2 {
+            continue;
+        }
+        seen.clear();
+        for &o in s.objects[t as usize].iter() {
+            for &(n, f) in &by_ty[o as usize] {
+                let fd = &s.fields[f as usize];
+                let sig = (fd.ret, fd.non_null, fd.flags & F_LIST);
+                if *seen.entry(n).or_insert(sig) != sig {
+                    let w = n as usize / 64;
+                    if bits.len() <= w {
+                        bits.resize(w + 1, 0);
+                    }
+                    bits[w] |= 1 << (n % 64);
+                }
+            }
+        }
+    }
+    s.typed_apart = bits;
 }
 
 /// Sets `F_SAME` on interface fields
