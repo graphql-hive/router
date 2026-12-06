@@ -704,3 +704,26 @@ fn display() {
 "
     );
 }
+
+#[test]
+fn required_fields_follow_the_condition_of_what_needs_them() {
+    // `t4` needs `t3`; with `t4` under @include, `t3` is fetched under it too
+    const REQ: &str = r#"
+type Query @join__type(graph: A) { t: T @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+  id: ID!
+  t2: String @join__field(graph: B)
+  t3: String @join__field(graph: B) @join__field(graph: C, external: true)
+  t4: String @join__field(graph: C, requires: "t3")
+}
+"#;
+    let out = run(
+        REQ,
+        "query($c: Boolean!) { t { t2 ... @include(if: $c) { t4 } } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let b = &out.ops.iter().find(|o| o.0 == "b").unwrap().2;
+    assert!(b.contains("@include(if:$c){t3}"), "{b}");
+    assert!(!b.contains("t2 t3") && !b.contains("t3 t2"), "{b}");
+}
