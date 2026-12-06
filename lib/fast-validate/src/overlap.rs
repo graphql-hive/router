@@ -7,12 +7,18 @@ use crate::fmt::same_value;
 use crate::schema::{FieldDef, Schema, TypeDef, NONE};
 use crate::validate::V;
 use fast_qp::lex::FxMap;
+use std::rc::Rc;
 
 #[derive(Default)]
-pub struct Overlap<'a> {
+pub struct Overlap<'x, 'a> {
     /// (a, b) -> mutually exclusive, both ways
     compared: FxMap<(&'a str, &'a str), bool>,
+    /// fields and spreads of a selection set seen from a parent type, they never change during
+    /// a walk and the same sets get compared over and over
+    collected: FxMap<(u32, Range), Rc<Collected<'a, 'x>>>,
 }
+
+type Collected<'a, 'x> = (FieldMap<'a, 'x>, Vec<&'a str>);
 
 enum Reason {
     Message(String),
@@ -51,12 +57,13 @@ struct Cx<'v, 'x, 'a> {
     v: &'v V<'x, 'a>,
 }
 
-impl<'a> Overlap<'a> {
-    pub fn within<'x>(&mut self, v: &mut V<'x, 'a>, parent: u32, r: Range) {
+impl<'x, 'a> Overlap<'x, 'a> {
+    pub fn within(&mut self, v: &mut V<'x, 'a>, parent: u32, r: Range) {
         let mut visited = Vec::new();
         let conflicts = {
             let cx = Cx { s: v.s, v };
-            let (map, names) = cx.fields_and_fragments(parent, r);
+            let collected = self.fields(&cx, parent, r);
+            let (map, names) = &*collected;
             let mut out = Vec::new();
             // (A) within the fields of this set
             for (name, fields) in &map.list {
@@ -70,7 +77,7 @@ impl<'a> Overlap<'a> {
             }
             // (B) and (C), against each fragment spread here and between them
             for (i, f1) in names.iter().enumerate() {
-                self.fields_and_fragment(&cx, &mut out, &map, f1, false, &mut visited);
+                self.fields_and_fragment(&cx, &mut out, map, f1, false, &mut visited);
                 for f2 in &names[i + 1..] {
                     self.between_fragments(&cx, &mut out, f1, f2, false, &mut visited);
                 }
@@ -89,7 +96,7 @@ impl<'a> Overlap<'a> {
         }
     }
 
-    fn find_conflict<'x>(
+    fn find_conflict(
         &mut self,
         cx: &Cx<'_, 'x, 'a>,
         name: &str,
@@ -165,7 +172,7 @@ impl<'a> Overlap<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn between_sub_sets<'x>(
+    fn between_sub_sets(
         &mut self,
         cx: &Cx<'_, 'x, 'a>,
         exclusive: bool,
@@ -176,27 +183,28 @@ impl<'a> Overlap<'a> {
         visited: &mut Vec<&'a str>,
     ) -> Vec<Conflict> {
         let mut out = Vec::new();
-        let (m1, n1) = cx.fields_and_fragments(p1, r1);
-        let (m2, n2) = cx.fields_and_fragments(p2, r2);
+        let c1 = self.fields(cx, p1, r1);
+        let c2 = self.fields(cx, p2, r2);
+        let ((m1, n1), (m2, n2)) = (&*c1, &*c2);
         // (H)
-        self.between(cx, &mut out, exclusive, &m1, &m2, visited);
+        self.between(cx, &mut out, exclusive, m1, m2, visited);
         // (I)
-        for f in &n2 {
-            self.fields_and_fragment(cx, &mut out, &m1, f, exclusive, visited);
+        for f in n2 {
+            self.fields_and_fragment(cx, &mut out, m1, f, exclusive, visited);
         }
-        for f in &n1 {
-            self.fields_and_fragment(cx, &mut out, &m2, f, exclusive, visited);
+        for f in n1 {
+            self.fields_and_fragment(cx, &mut out, m2, f, exclusive, visited);
         }
         // (J)
-        for a in &n1 {
-            for b in &n2 {
+        for a in n1 {
+            for b in n2 {
                 self.between_fragments(cx, &mut out, a, b, exclusive, visited);
             }
         }
         out
     }
 
-    fn fields_and_fragment<'x>(
+    fn fields_and_fragment(
         &mut self,
         cx: &Cx<'_, 'x, 'a>,
         out: &mut Vec<Conflict>,
@@ -208,12 +216,13 @@ impl<'a> Overlap<'a> {
         let Some(&fi) = cx.v.frags.get(name) else {
             return;
         };
-        let (m2, n2) = cx.fragment_fields(fi);
+        let c2 = self.fragment_fields(cx, fi);
+        let (m2, n2) = &*c2;
         if n2.contains(&name) {
             return;
         }
-        self.between(cx, out, exclusive, map, &m2, visited);
-        for f in n2 {
+        self.between(cx, out, exclusive, map, m2, visited);
+        for &f in n2 {
             // graphql-tools stops at the first visited one, not skips it
             if visited.contains(&f) {
                 return;
@@ -223,7 +232,7 @@ impl<'a> Overlap<'a> {
         }
     }
 
-    fn between_fragments<'x>(
+    fn between_fragments(
         &mut self,
         cx: &Cx<'_, 'x, 'a>,
         out: &mut Vec<Conflict>,
@@ -245,20 +254,21 @@ impl<'a> Overlap<'a> {
         let (Some(&fa), Some(&fb)) = (cx.v.frags.get(a), cx.v.frags.get(b)) else {
             return;
         };
-        let (m1, n1) = cx.fragment_fields(fa);
-        let (m2, n2) = cx.fragment_fields(fb);
+        let c1 = self.fragment_fields(cx, fa);
+        let c2 = self.fragment_fields(cx, fb);
+        let ((m1, n1), (m2, n2)) = (&*c1, &*c2);
         // (F)
-        self.between(cx, out, exclusive, &m1, &m2, visited);
+        self.between(cx, out, exclusive, m1, m2, visited);
         // (G)
-        for f in n2 {
+        for &f in n2 {
             self.between_fragments(cx, out, a, f, exclusive, visited);
         }
-        for f in n1 {
+        for &f in n1 {
             self.between_fragments(cx, out, f, b, exclusive, visited);
         }
     }
 
-    fn between<'x>(
+    fn between(
         &mut self,
         cx: &Cx<'_, 'x, 'a>,
         out: &mut Vec<Conflict>,
@@ -282,19 +292,26 @@ impl<'a> Overlap<'a> {
     }
 }
 
+impl<'x, 'a> Overlap<'x, 'a> {
+    fn fragment_fields(&mut self, cx: &Cx<'_, 'x, 'a>, fi: u32) -> Rc<Collected<'a, 'x>> {
+        let f = &cx.v.d.frags[fi as usize];
+        self.fields(cx, cx.s.type_id(f.cond), f.set)
+    }
+
+    fn fields(&mut self, cx: &Cx<'_, 'x, 'a>, parent: u32, r: Range) -> Rc<Collected<'a, 'x>> {
+        self.collected
+            .entry((parent, r))
+            .or_insert_with(|| {
+                let mut map = FieldMap::default();
+                let mut names = Vec::new();
+                cx.collect(parent, r, &mut map, &mut names);
+                Rc::new((map, names))
+            })
+            .clone()
+    }
+}
+
 impl<'x, 'a> Cx<'_, 'x, 'a> {
-    fn fragment_fields(&self, fi: u32) -> (FieldMap<'a, 'x>, Vec<&'a str>) {
-        let f = &self.v.d.frags[fi as usize];
-        self.fields_and_fragments(self.s.type_id(f.cond), f.set)
-    }
-
-    fn fields_and_fragments(&self, parent: u32, r: Range) -> (FieldMap<'a, 'x>, Vec<&'a str>) {
-        let mut map = FieldMap::default();
-        let mut names = Vec::new();
-        self.collect(parent, r, &mut map, &mut names);
-        (map, names)
-    }
-
     fn collect(&self, parent: u32, r: Range, map: &mut FieldMap<'a, 'x>, names: &mut Vec<&'a str>) {
         let d = self.v.d;
         let pt: Option<&'x TypeDef> = self.s.ty(parent);
