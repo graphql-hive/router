@@ -421,17 +421,6 @@ pub async fn execute_planned_request<'exec>(
 
     let exposes_plan = shared_state.router_config.query_planner.allow_expose
         && headers.contains_key(&execution::EXPOSE_QUERY_PLAN_HEADER);
-    let fast = fast::gate(
-        supergraph,
-        shared_state,
-        normalize_payload,
-        graphql_params.query.as_deref(),
-        graphql_params.operation_name.as_deref(),
-        plugin_req_state.is_some(),
-        defer.is_some(),
-        exposes_plan,
-    )?;
-
     let client_request_details = MutableClientRequestDetails {
         method,
         url,
@@ -448,6 +437,34 @@ pub async fn execute_planned_request<'exec>(
         jwt: jwt_request_details.into(),
         path_params,
     };
+    // the progressive override labels on for this request pick the fast plan, worked out only
+    // when the supergraph has some and the fast pipeline may run
+    let labels = match &supergraph.snapshot.fast_planner {
+        Some(f)
+            if f.has_labels()
+                && supergraph.snapshot.options.query_planner.fast_pipeline
+                    != Default::default() =>
+        {
+            let overrides = RequestOverrideContext::new(
+                &supergraph.runtime.override_labels_evaluator,
+                &client_request_details,
+                request_context,
+            )?;
+            f.labels_on(&overrides)
+        }
+        _ => 0,
+    };
+    let fast = fast::gate(
+        supergraph,
+        shared_state,
+        normalize_payload,
+        graphql_params.query.as_deref(),
+        graphql_params.operation_name.as_deref(),
+        plugin_req_state.is_some(),
+        defer.is_some(),
+        exposes_plan,
+        labels,
+    )?;
 
     if let Some(ready) = fast {
         // the multipart protocol for subscriptions can't carry a query response

@@ -137,8 +137,7 @@ pub struct SupergraphData {
     pub planner: Planner,
     pub supergraph_schema: Arc<Document>,
     pub public_schema: PublicSchema,
-    /// The fast planner's view of the supergraph, when it's on. Never with progressive
-    /// overrides, it doesn't plan those yet.
+    /// The fast planner's view of the supergraph, when it's on.
     pub fast_planner: Option<FastSchema>,
 }
 
@@ -240,19 +239,17 @@ impl Supergraph {
             sdl: Arc::<str>::from(planner.consumer_schema.document.to_string()),
         };
 
-        let overrides = &planner.supergraph().progressive_overrides;
         let fast_wanted = options.query_planner.fast_planner
             || options.query_planner.fast_pipeline != Default::default();
-        let fast_planner =
-            (fast_wanted && overrides.flags.is_empty() && overrides.percentages.is_empty())
-                .then(|| FastSchema::new(document.to_string()))
-                .and_then(|loaded| {
-                    loaded
-                        .inspect_err(|error| {
-                            tracing::warn!(error, "the fast planner can't load the supergraph")
-                        })
-                        .ok()
-                });
+        let fast_planner = fast_wanted
+            .then(|| FastSchema::new(document.to_string()))
+            .and_then(|loaded| {
+                loaded
+                    .inspect_err(|error| {
+                        tracing::warn!(error, "the fast planner can't load the supergraph")
+                    })
+                    .ok()
+            });
 
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))

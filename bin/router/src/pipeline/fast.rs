@@ -55,6 +55,7 @@ pub fn gate<'a>(
     has_plugins: bool,
     deferred: bool,
     exposes_plan: bool,
+    labels: u64,
 ) -> Result<Option<Ready<'a>>, PipelineError> {
     let options = &supergraph.snapshot.options.query_planner;
     let mode = options.fast_pipeline;
@@ -70,6 +71,7 @@ pub fn gate<'a>(
         has_plugins,
         deferred,
         exposes_plan,
+        labels,
     );
     match decided {
         Ok(ready) => Ok(Some(ready)),
@@ -90,6 +92,7 @@ fn decide<'a>(
     has_plugins: bool,
     deferred: bool,
     exposes_plan: bool,
+    labels: u64,
 ) -> Result<Ready<'a>, &'static str> {
     let options = &supergraph.snapshot.options.query_planner;
     let Some(fast) = supergraph.snapshot.fast_planner.as_ref() else {
@@ -135,7 +138,13 @@ fn decide<'a>(
         .name
         .as_deref()
         .map(|name| (name, &*supergraph.runtime.operation_name_forward_config));
-    let program = fast.program(query, operation_name, forwarded, options.entity_reuse)?;
+    let program = fast.program(
+        query,
+        operation_name,
+        forwarded,
+        options.entity_reuse,
+        labels,
+    )?;
     // the fast pipeline sends prebuilt bodies over HTTP
     let all = &supergraph.snapshot.options;
     for r in program.requests.iter() {

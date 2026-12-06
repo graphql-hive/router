@@ -295,12 +295,13 @@ fn skip_normalization(
     graphql_params: &GraphQLParams,
     parser_payload: &GraphQLParserPayload,
 ) -> Option<GraphQLNormalizationPayload> {
-    let fast = fast_planner(supergraph)?;
+    // the override labels aren't known yet, and the plan depends on them
+    let fast = fast_planner(supergraph).filter(|f| !f.has_labels())?;
     let query = graphql_params.query.as_deref()?;
     let document = client_document(&parser_payload.parsed_operation)?;
     // ponytail: plans here only to know it can, the plan cache plans it again. pass the plan
     // along if the second plan ever shows up in a profile
-    fast.plan(query, supergraph.planner.supergraph())?;
+    fast.plan(query, supergraph.planner.supergraph(), 0)?;
 
     let (root_type_name, projection_plan) =
         ProjectionPlan::from_document(&document, &supergraph.metadata);

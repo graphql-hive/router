@@ -50,7 +50,7 @@ impl Default for JoinFieldDirective {
 impl JoinFieldDirective {
     pub const NAME: &str = "join__field";
 
-    fn parse_override_label(label: &str) -> OverrideLabel {
+    pub(crate) fn parse_override_label(label: &str) -> OverrideLabel {
         if let Some(value_str) = label
             .strip_prefix("percent(")
             .and_then(|s| s.strip_suffix(')'))
