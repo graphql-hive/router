@@ -169,7 +169,7 @@ pub(crate) struct V<'x, 'a> {
     cur_frag: Option<&'a str>,
     cur_frag_spreads: Vec<&'a str>,
     frag_spreads: FxMap<&'a str, Vec<&'a str>>,
-    overlap: Overlap<'a>,
+    overlap: Overlap<'x, 'a>,
     // NoFragmentsCycle
     cycle_visited: HashSet<&'a str>,
     // NoUnusedVariables and NoUndefinedVariables gather the same things
