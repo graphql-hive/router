@@ -492,6 +492,8 @@ pub struct Plan<'s, 'o> {
     /// names the operation uses as a response key for something else:
     /// planner-added fields of that name go under an alias (`added_key`)
     alias_bits: Vec<u64>,
+    /// by field: it has @include/@skip and its response key is written elsewhere too
+    cond_twins: Vec<bool>,
     /// where planner-added fields went whose names some sibling types type differently: see
     /// `check_apart`
     apart_at: Vec<u32>,
@@ -595,6 +597,7 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         max_wave: 0,
         mut_keys: Vec::new(),
         alias_bits: alias_bits(s, op),
+        cond_twins: cond_twins(op),
         apart_at: Vec::new(),
         apart_owner: NONE,
     };
@@ -655,6 +658,23 @@ fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
         out[w] |= 1 << (n % 64);
     }
     out
+}
+
+/// Fields with @include/@skip whose response key another written field takes too.
+fn cond_twins(op: &Op) -> Vec<bool> {
+    if op.fields.iter().all(|f| f.dirs.0 == f.dirs.1) {
+        return Vec::new();
+    }
+    // key -> its first sig, and whether another sig takes it too
+    let mut by_key: FxMap<u32, (u32, bool)> = FxMap::default();
+    for f in &op.fields {
+        let e = by_key.entry(f.key).or_insert((f.sig, false));
+        e.1 |= e.0 != f.sig;
+    }
+    op.fields
+        .iter()
+        .map(|f| f.dirs.0 != f.dirs.1 && by_key[&f.key].1)
+        .collect()
 }
 
 /// The `@include` / `@skip` directives in `d`, one span each.
@@ -2696,6 +2716,14 @@ impl<'s, 'o> Plan<'s, 'o> {
         {
             return; // same piece at the same node: escapes already planned
         }
+        // fetches below go under the field's own @include/@skip too when the same path can be
+        // there without them (another `t { u }`): they mustn't run then. Otherwise nothing's
+        // there to fetch for anyway
+        let c = if !self.cond_twins.is_empty() && self.cond_twins[fid as usize] {
+            self.under_dirs(c, self.op.fields[fid as usize].dirs)
+        } else {
+            c
+        };
         if !self.stashed.is_empty() {
             if let Some(sp) = self.stashed.remove(&root) {
                 self.spots.extend(sp);
@@ -3840,7 +3868,8 @@ impl<'s, 'o> Plan<'s, 'o> {
             defer: NONE,
         };
         let prev = std::mem::replace(&mut self.cur_unit, unit);
-        self.replay_one(ec, (a, b), e.rel, NONE, (e.ty, e.ty), NONE);
+        // escapes below keep the conditions this one is under
+        self.replay_one(ec, (a, b), e.rel, e.conds, (e.ty, e.ty), NONE);
         self.cur_unit = prev;
     }
 
@@ -5898,6 +5927,16 @@ impl<'s, 'o> Plan<'s, 'o> {
         let u = (root, (start, self.escapes.len() as u32));
         self.unit_memo.insert((full, sg, ty), u);
         u
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn under_dirs(&mut self, c: Ctx, dirs: Span) -> Ctx {
+        let mut conds = c.conds;
+        for span in cond_dirs(self.op, dirs) {
+            conds = self.push_cond(span, conds);
+        }
+        Ctx { conds, ..c }
     }
 
     fn find_cond(&mut self, parent: u32, span: Span) -> u32 {
