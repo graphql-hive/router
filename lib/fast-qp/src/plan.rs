@@ -413,6 +413,9 @@ pub struct Plan<'s, 'o> {
     /// and what the parent's @provides gives there: provided required
     /// fields are selected in the parent instead (`select_sel`)
     req_prov: u32,
+    /// `@include`/`@skip` over the field a requires fetch is for: what's fetched only for
+    /// it (its providers) goes under them too, so nothing's fetched when it's off
+    req_conds: u32,
     /// escapes recorded with no key: lifted onto their parent field (`lift`)
     keyless: usize,
     /// `split_deep`: a dry pass records each deep escape that could move
@@ -542,6 +545,7 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         stashed: FxMap::default(),
         req_at: NONE,
         req_prov: NONE,
+        req_conds: NONE,
         keyless: 0,
         deep_dry: false,
         deep_other: false,
@@ -4467,10 +4471,12 @@ impl<'s, 'o> Plan<'s, 'o> {
             };
             self.req_prov = p.prov;
         }
+        self.req_conds = e.conds;
         let mut deps = self.providers(c, e.ty, e.rel, fd, e.sg, &mut seen);
         self.req_at = NONE;
         self.req_prov = NONE;
         self.below_parent(c, e, &s.requires[&(fd, e.sg)], &mut deps);
+        self.req_conds = NONE;
         if e.hop {
             // keyed by a hop key: its fields from their providers too
             let sel = &s.ty(e.ty).keys[e.key as usize].sel;
@@ -5077,6 +5083,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.add_rep(hf, ty, k, NONE, obj);
             }
             let on = self.find_or_add(self.fetches[hf as usize].root, PKind::On(ty));
+            let on = self.under_req_conds(on);
             // the provider fetch resolves it (its own requirements come in the representation)
             if !self.req_split(hf, h, on, rel, ty, *n, &sel.fargs[i], sub, &mut deps) {
                 self.req_here(hf, h, on, rel, nfd, *n, &sel.fargs[i], sub, &mut deps);
@@ -5414,6 +5421,17 @@ impl<'s, 'o> Plan<'s, 'o> {
             c = self.nodes[c as usize].next;
         }
         self.add(parent, PKind::Cond(span))
+    }
+
+    /// `node`, under the conditions of the field required fields are fetched for
+    fn under_req_conds(&mut self, mut node: u32) -> u32 {
+        if self.req_conds == NONE {
+            return node;
+        }
+        for span in self.cond_list(self.req_conds) {
+            node = self.find_cond(node, span);
+        }
+        node
     }
 
     fn push_cond(&mut self, span: Span, parent: u32) -> u32 {
