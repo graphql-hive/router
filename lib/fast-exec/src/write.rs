@@ -96,6 +96,12 @@ impl Writer<'_, '_, '_> {
         let l: &Layout = &program.layouts[layout as usize];
         let mark = out.len();
         let mut dups = 0u64;
+        // more than 64 repeated keys: a bit per key in a vector (rare, so it allocates)
+        let mut wide = if l.dups > 64 {
+            vec![0u64; (l.dups as usize).div_ceil(64)]
+        } else {
+            Vec::new()
+        };
         for e in l.entries.iter() {
             if e.cond != 0 && !self.run.s.cond_ok[e.cond as usize] {
                 continue;
@@ -104,12 +110,16 @@ impl Writer<'_, '_, '_> {
                 continue;
             }
             if e.dup != NO_DUP {
-                // ponytail: 64 repeated conditional keys per object at most
                 let bit = 1u64 << (e.dup & 63);
-                if dups & bit != 0 {
+                let word = if wide.is_empty() {
+                    &mut dups
+                } else {
+                    &mut wide[e.dup as usize / 64]
+                };
+                if *word & bit != 0 {
                     continue;
                 }
-                dups |= bit;
+                *word |= bit;
             }
             match &e.long_key {
                 Some(k) => out.extend_from_slice(k),
