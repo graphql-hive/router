@@ -89,3 +89,51 @@ interface Thing @join__type(graph: A) { id: ID }
     );
     assert_eq!(out, r#"{"data":{"thing":null}}"#);
 }
+
+#[test]
+fn a_requires_under_a_key_field_is_sent_too() {
+    // key `list { id }` and @requires `list { extra }`: both go under the one `list`
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) { t: T @join__field(graph: A) }
+type T @join__type(graph: A, key: "list { id }") @join__type(graph: B, key: "list { id }") {
+  list: [Item!]!
+  x: String @join__field(graph: B, requires: "list { extra }")
+}
+type Item @join__type(graph: A) @join__type(graph: B) {
+  id: ID!
+  extra: String @join__field(graph: A) @join__field(graph: B, external: true)
+}
+"#;
+    let s = schema::load(SDL).unwrap();
+    let o = op::parse("{ t { x } }", &s).unwrap();
+    let p = plan::plan(&s, &o);
+    let reqs = print::requests(&p);
+    let program = fast_exec::build(&s, &p, &reqs);
+    let mut run = Run::new(&program, &s, b"{}");
+    let (mut out, mut sent) = (Vec::new(), Vec::new());
+    while !run.is_done() {
+        out.clear();
+        run.ready(&mut out);
+        for Outgoing { request, body } in out.drain(..) {
+            let body = String::from_utf8(body).unwrap();
+            let answer = if body.contains("_entities") {
+                r#"{"data":{"_entities":[{"x":"ok"}]}}"#
+            } else {
+                r#"{"data":{"t":{"__typename":"T","list":[{"id":"1","extra":"e"}]}}}"#
+            };
+            sent.push(body);
+            run.complete(request, Bytes::from(answer));
+        }
+    }
+    let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
+    assert!(entities.contains(r#""extra":"e""#), "{entities}");
+    assert_eq!(
+        String::from_utf8(run.finish().0).unwrap(),
+        r#"{"data":{"t":{"x":"ok"}}}"#
+    );
+}
