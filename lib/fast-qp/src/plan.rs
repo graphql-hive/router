@@ -8,7 +8,7 @@
 
 use crate::lex::FxMap;
 use crate::op::{Op, Sel, Span};
-use crate::schema::{KeySel, Schema, Sg, TypeId, F_REQUIRES, LIST_SHIFT, NONE};
+use crate::schema::{KeySel, Schema, Sg, TypeId, F_LIST, F_REQUIRES, LIST_SHIFT, NONE};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PKind {
@@ -489,6 +489,11 @@ pub struct Plan<'s, 'o> {
     /// names the operation uses as a response key for something else:
     /// planner-added fields of that name go under an alias (`added_key`)
     alias_bits: Vec<u64>,
+    /// where planner-added fields went whose names some sibling types type differently: see
+    /// `check_apart`
+    apart_at: Vec<u32>,
+    /// the selection set the fields being added go in, through `... on` (NONE: where they go)
+    apart_owner: u32,
     pub defers: Vec<Defer>,
     /// (inline fragment, plain path) -> block; (block, subgraph, path) -> fetch
     defer_ids: FxMap<(u32, u32), u32>,
@@ -586,12 +591,17 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         max_wave: 0,
         mut_keys: Vec::new(),
         alias_bits: alias_bits(s, op),
+        apart_at: Vec::new(),
+        apart_owner: NONE,
     };
     p.plan_root();
     if !p.clashed.is_empty() {
         p.again();
     }
     p.split_branches();
+    if !p.apart_at.is_empty() {
+        p.check_apart();
+    }
     p.compute_waves();
     p.delay_to_batch();
     p
@@ -4728,12 +4738,17 @@ impl<'s, 'o> Plan<'s, 'o> {
             };
             self.req_prov = p.prov;
         }
+        let outer = self.apart_owner;
+        if e.pend != NONE && !e.multi {
+            self.apart_owner = self.pends[e.pend as usize].node;
+        }
         self.req_conds = e.conds;
         self.req_dirs = self.op.fields[e.field as usize].dirs;
         let mut deps = self.providers(c, e.ty, e.rel, fd, e.sg, &mut seen);
         self.req_at = NONE;
         self.req_prov = NONE;
         self.below_parent(c, e, &s.requires[&(fd, e.sg)], &mut deps);
+        self.apart_owner = outer;
         self.req_conds = NONE;
         self.req_dirs = (0, 0);
         if e.hop {
@@ -5579,19 +5594,126 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// A planner-added field object types side by side type differently: may need an
     /// alias next to its sibling, which it doesn't get, so the plan isn't run
     #[inline]
-    fn typed_apart(&mut self, name: u32) {
+    fn typed_apart(&mut self, name: u32, node: u32) {
         if self.s.typed_apart(name) {
-            self.spot(
-                "planner-added field typed differently by sibling types",
-                NONE,
-                name,
-            );
+            let owner = if self.apart_owner != NONE {
+                self.apart_owner
+            } else {
+                node
+            };
+            self.apart_at.push(owner);
+        }
+    }
+
+    /// A planner-added field merging with a same-named one of another type in its selection
+    /// set (`n: Int!` under `... on A`, `n: Int` under `... on B`) makes an invalid operation.
+    /// Reported, the router runs those the usual way.
+    #[cold]
+    #[inline(never)]
+    fn check_apart(&mut self) {
+        let mut owners = std::mem::take(&mut self.apart_at);
+        owners.sort_unstable();
+        owners.dedup();
+        for n in owners.iter_mut() {
+            // up through `... on` and conditions, to what holds the selection set
+            while matches!(
+                self.nodes[*n as usize].kind,
+                PKind::On(_) | PKind::Cond(_) | PKind::Not(_) | PKind::Inline(_)
+            ) {
+                let Some(up) = self.parent_of(*n) else { break };
+                *n = up;
+            }
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        for n in owners {
+            self.apart_level(n, NONE, &mut Vec::new());
+        }
+    }
+
+    /// `n`'s parent: made before it, with `n` among its children (which are in id order).
+    /// ponytail: a scan back, short since a parent is usually made just before; keep parents
+    /// if this shows up
+    fn parent_of(&self, n: u32) -> Option<u32> {
+        (0..n).rev().find(|&m| {
+            let x = &self.nodes[m as usize];
+            if x.first == NONE || x.first > n || x.last < n {
+                return false;
+            }
+            let mut c = x.first;
+            while c != NONE && c < n {
+                c = self.nodes[c as usize].next;
+            }
+            c == n
+        })
+    }
+
+    /// The fields at `n`'s level, through `... on`, conditions and pieces: (name, type, added).
+    fn apart_level(&mut self, n: u32, ty: TypeId, seen: &mut Vec<(u32, (TypeId, u16, u8), bool)>) {
+        let (s, op) = (self.s, self.op);
+        let mut c = self.nodes[n as usize].first;
+        while c != NONE {
+            let (name, added) = match self.nodes[c as usize].kind {
+                PKind::Field(fid) | PKind::Typed(fid, _) => {
+                    let f = &op.fields[fid as usize];
+                    // an aliased one has its own response key
+                    let name = if f.alias.is_none() { f.name } else { NONE };
+                    (name, false)
+                }
+                PKind::Added(name) => (name, true),
+                PKind::Req(_) => (NONE, false),
+                PKind::On(t) => {
+                    self.apart_level(c, t, seen);
+                    (NONE, false)
+                }
+                PKind::Inline(iid) => {
+                    let t = op.inlines[iid as usize]
+                        .cond
+                        .and_then(|cs| s.type_by_name(op.text(cs)))
+                        .unwrap_or(ty);
+                    self.apart_level(c, t, seen);
+                    (NONE, false)
+                }
+                PKind::Cond(_) | PKind::Not(_) => {
+                    self.apart_level(c, ty, seen);
+                    (NONE, false)
+                }
+                PKind::Spread(v, _) => {
+                    let (root, t) = (self.variants[v as usize].root, self.variants[v as usize].ty);
+                    self.apart_level(root, t, seen);
+                    (NONE, false)
+                }
+                PKind::Shared(root, t) | PKind::Unit(root, t) => {
+                    self.apart_level(root, t, seen);
+                    (NONE, false)
+                }
+                PKind::Root => (NONE, false),
+            };
+            // only names some sibling types type differently can clash
+            if name != NONE && ty != NONE && s.typed_apart(name) {
+                if let Some(fd) = s.field(ty, name) {
+                    let x = &s.fields[fd as usize];
+                    let sig = (x.ret, x.non_null, x.flags & F_LIST);
+                    let clash = seen
+                        .iter()
+                        .any(|&(m, g, a)| m == name && g != sig && (a || added));
+                    if clash {
+                        self.spot(
+                            "planner-added field typed differently by sibling types",
+                            ty,
+                            name,
+                        );
+                    }
+                    seen.push((name, sig, added));
+                }
+            }
+            c = self.nodes[c as usize].next;
         }
     }
 
     /// The node for planner-added field `n(args)` under `node`.
     fn field_here(&mut self, node: u32, n: u32, args: &str) -> u32 {
-        self.typed_apart(n);
+        self.typed_apart(n, node);
         if !args.is_empty() || self.is_alias(n) {
             let id = self.req_id(n, args);
             return self.find_or_add(node, PKind::Req(id));
@@ -5811,6 +5933,12 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     fn add_keys(&mut self, p: Pend) {
+        let outer = std::mem::replace(&mut self.apart_owner, p.node);
+        self.add_keys_in(p);
+        self.apart_owner = outer;
+    }
+
+    fn add_keys_in(&mut self, p: Pend) {
         let s = self.s;
         {
             let mut target = if p.node_ty == p.o {
@@ -5951,7 +6079,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             c = self.nodes[c as usize].next;
         }
         if c == NONE {
-            self.typed_apart(name);
+            self.typed_apart(name, node);
             c = self.add(node, PKind::Added(name));
         }
         self.ensure_sub(c, sub);
@@ -5967,7 +6095,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     fn ensure_aliased(&mut self, node: u32, name: u32, args: &str, sub: &KeySel) {
-        self.typed_apart(name);
+        self.typed_apart(name, node);
         let id = self.req_id(name, args);
         let c = self.find_or_add(node, PKind::Req(id));
         self.ensure_sub(c, sub);
