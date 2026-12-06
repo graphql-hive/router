@@ -1735,10 +1735,16 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 .iter()
                 .position(|f| f.out.as_ref() == out_key.as_slice())
             {
-                if child != NO_CLASS && !sub.fields.is_empty() {
+                if child != NO_CLASS {
                     let mut fields = std::mem::take(&mut out[i].fields).into_vec();
                     self.rep_fields(sub, child, nullable, &mut fields);
                     out[i].fields = fields.into();
+                    if !sub.on.is_empty() {
+                        let mut on = std::mem::take(&mut out[i].on).into_vec();
+                        self.rep_on(sub, None, child, nullable, &mut on);
+                        out[i].on = on.into();
+                        out[i].typename = true;
+                    }
                 }
                 continue;
             }
@@ -1746,15 +1752,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let mut on = Vec::new();
             if child != NO_CLASS && (!sub.fields.is_empty() || !sub.on.is_empty()) {
                 self.rep_fields(sub, child, nullable, &mut fields);
-                for (t, osub) in &sub.on {
-                    let mut of = Vec::new();
-                    self.rep_fields(osub, child, nullable, &mut of);
-                    let ty = s.type_of_name.get(t).copied().unwrap_or(NONE);
-                    let mut types = s.possible_all(ty).to_vec();
-                    types.push(ty);
-                    types.sort_unstable();
-                    on.push((types.into(), of.into()));
-                }
+                self.rep_on(sub, None, child, nullable, &mut on);
             }
             out.push(RepField {
                 out: out_key.into(),
@@ -1764,6 +1762,34 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 typename: !sub.on.is_empty(),
                 nullable,
             });
+        }
+    }
+
+    /// The `... on T` parts of `sel`, nested ones flattened: `... on A { ... on B { x } }`
+    /// writes `x` for types both in A and B. `within`: the types the parent parts allow.
+    fn rep_on(
+        &mut self,
+        sel: &KeySel,
+        within: Option<&[TypeId]>,
+        class: u32,
+        nullable: bool,
+        on: &mut Vec<OnType>,
+    ) {
+        let s = self.s;
+        for (t, osub) in &sel.on {
+            let ty = s.type_of_name.get(t).copied().unwrap_or(NONE);
+            let mut types = s.possible_all(ty).to_vec();
+            types.push(ty);
+            if let Some(w) = within {
+                types.retain(|t| w.binary_search(t).is_ok());
+            }
+            types.sort_unstable();
+            let mut of = Vec::new();
+            self.rep_fields(osub, class, nullable, &mut of);
+            if !osub.on.is_empty() {
+                self.rep_on(osub, Some(&types), class, nullable, on);
+            }
+            on.push((types.into(), of.into()));
         }
     }
 

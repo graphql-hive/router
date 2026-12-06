@@ -109,8 +109,27 @@ type Item @join__type(graph: A) @join__type(graph: B) {
   extra: String @join__field(graph: A) @join__field(graph: B, external: true)
 }
 "#;
-    let s = schema::load(SDL).unwrap();
-    let o = op::parse("{ t { x } }", &s).unwrap();
+    let (sent, out) = run_sent(
+        SDL,
+        "{ t { x } }",
+        r#"{"data":{"t":{"__typename":"T","list":[{"id":"1","extra":"e"}]}}}"#,
+        r#"{"data":{"_entities":[{"x":"ok"}]}}"#,
+    );
+    let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
+    assert!(entities.contains(r#""extra":"e""#), "{entities}");
+    assert_eq!(out, r#"{"data":{"t":{"x":"ok"}}}"#);
+}
+
+/// Runs `query`, answering entity calls with `entities` and the rest with `root`. The
+/// request bodies and the client response.
+fn run_sent(
+    sdl: &'static str,
+    query: &'static str,
+    root: &str,
+    entities: &str,
+) -> (Vec<String>, String) {
+    let s = schema::load(sdl).unwrap();
+    let o = op::parse(query, &s).unwrap();
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
     let program = fast_exec::build(&s, &p, &reqs);
@@ -122,18 +141,48 @@ type Item @join__type(graph: A) @join__type(graph: B) {
         for Outgoing { request, body } in out.drain(..) {
             let body = String::from_utf8(body).unwrap();
             let answer = if body.contains("_entities") {
-                r#"{"data":{"_entities":[{"x":"ok"}]}}"#
+                entities
             } else {
-                r#"{"data":{"t":{"__typename":"T","list":[{"id":"1","extra":"e"}]}}}"#
+                root
             };
             sent.push(body);
-            run.complete(request, Bytes::from(answer));
+            run.complete(request, Bytes::from(answer.to_string()));
         }
     }
-    let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
-    assert!(entities.contains(r#""extra":"e""#), "{entities}");
-    assert_eq!(
-        String::from_utf8(run.finish().0).unwrap(),
-        r#"{"data":{"t":{"x":"ok"}}}"#
+    (sent, String::from_utf8(run.finish().0).unwrap())
+}
+
+#[test]
+fn a_requires_with_nested_type_conditions_is_sent_whole() {
+    // `... on Node { ... on Leaf { deep } }`: `deep` goes in for a Leaf
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { t: T @join__field(graph: A) }
+type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  item: Node @join__field(graph: A) @join__field(graph: B, external: true)
+  x: String @join__field(graph: B, requires: "item { ... on Node { name ... on Leaf { deep } } }")
+}
+interface Node @join__type(graph: A) @join__type(graph: B) { name: String }
+type Leaf implements Node @join__implements(graph: A, interface: "Node") @join__implements(graph: B, interface: "Node") @join__type(graph: A) @join__type(graph: B) {
+  name: String @join__field(graph: A) @join__field(graph: B, external: true)
+  deep: String @join__field(graph: A) @join__field(graph: B, external: true)
+}
+type Other implements Node @join__implements(graph: A, interface: "Node") @join__implements(graph: B, interface: "Node") @join__type(graph: A) @join__type(graph: B) {
+  name: String @join__field(graph: A) @join__field(graph: B, external: true)
+}
+"#;
+    let (sent, out) = run_sent(
+        SDL,
+        "{ t { x } }",
+        r#"{"data":{"t":{"__typename":"T","id":"1","item":{"__typename":"Leaf","name":"n","deep":"d"}}}}"#,
+        r#"{"data":{"_entities":[{"x":"ok"}]}}"#,
     );
+    let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
+    assert!(entities.contains(r#""deep":"d""#), "{entities}");
+    assert_eq!(out, r#"{"data":{"t":{"x":"ok"}}}"#);
 }
