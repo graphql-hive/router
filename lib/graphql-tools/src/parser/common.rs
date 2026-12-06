@@ -100,6 +100,12 @@ impl Number {
     }
 }
 
+impl From<i64> for Number {
+    fn from(i: i64) -> Self {
+        Number(i)
+    }
+}
+
 impl From<i32> for Number {
     fn from(i: i32) -> Self {
         Number(i as i64)

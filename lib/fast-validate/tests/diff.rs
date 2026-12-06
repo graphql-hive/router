@@ -160,6 +160,16 @@ fn check(
             return;
         }
     };
+    // the converted doc is what graphql-tools parsed, positions included, brace spans aside
+    let mut converted = fast_validate::to_graphql_tools(&doc);
+    let mut parsed = gt_doc.clone();
+    clear_spans(&mut converted);
+    clear_spans(&mut parsed);
+    if converted != parsed {
+        report.failures.push(format!(
+            "{label}: converted doc differs\n{op}\n--- graphql-tools:\n{parsed:?}\n--- converted:\n{converted:?}"
+        ));
+    }
     let want: Vec<Err> = validate(&s.gt, &gt_doc, plan)
         .into_iter()
         .map(|e| {
@@ -186,6 +196,33 @@ fn check(
                 .collect::<Vec<_>>()
                 .join("\n"),
         ));
+    }
+}
+
+fn clear_spans(doc: &mut graphql_tools::static_graphql::query::Document) {
+    use graphql_tools::static_graphql::query::{
+        Definition, OperationDefinition, Selection, SelectionSet,
+    };
+    fn set(s: &mut SelectionSet) {
+        s.span = Default::default();
+        for item in &mut s.items {
+            match item {
+                Selection::Field(f) => set(&mut f.selection_set),
+                Selection::InlineFragment(f) => set(&mut f.selection_set),
+                Selection::FragmentSpread(_) => {}
+            }
+        }
+    }
+    for def in &mut doc.definitions {
+        match def {
+            Definition::Fragment(f) => set(&mut f.selection_set),
+            Definition::Operation(OperationDefinition::SelectionSet(s)) => set(s),
+            Definition::Operation(OperationDefinition::Query(o)) => set(&mut o.selection_set),
+            Definition::Operation(OperationDefinition::Mutation(o)) => set(&mut o.selection_set),
+            Definition::Operation(OperationDefinition::Subscription(o)) => {
+                set(&mut o.selection_set)
+            }
+        }
     }
 }
 
