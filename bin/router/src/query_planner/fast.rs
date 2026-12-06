@@ -153,14 +153,6 @@ impl FastSchema {
         if !p.spots.is_empty() || !p.defers.is_empty() || !p.renames.is_empty() {
             return Err("a plan the fast pipeline doesn't run yet");
         }
-        let unsupported = p.fetches.iter().any(|x| {
-            x.reps
-                .iter()
-                .any(|r| !r.objs.is_empty() || s.is_iobj(r.ty, x.sg))
-        });
-        if unsupported {
-            return Err("interface objects");
-        }
         let requests = print::requests(&p);
         let mut program = if reuse {
             fast_exec::build_with_reuse(s, &p, &requests)

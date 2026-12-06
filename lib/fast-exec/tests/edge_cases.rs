@@ -294,3 +294,53 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         r#"{"data":{"ps":[{"items":[{"price":"1 EUR"},{"price":"2 EUR"}]},{"items":[{"price":"3 USD"}]}]}}"#
     );
 }
+
+#[test]
+fn interface_object_gets_the_interface_as_typename() {
+    // B has `Node` as an interface object: it can't resolve a `User`, only a `Node`
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) { users: [Node] @join__field(graph: A) }
+interface Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", isInterfaceObject: true) {
+  id: ID!
+  nick: String @join__field(graph: B)
+}
+type User implements Node @join__implements(graph: A, interface: "Node") @join__type(graph: A, key: "id") {
+  id: ID!
+  nick: String @join__field
+}
+"#;
+    let s = schema::load(SDL).unwrap();
+    let o = op::parse("{ users { nick } }", &s).unwrap();
+    let p = plan::plan(&s, &o);
+    assert!(p.spots.is_empty());
+    let reqs = print::requests(&p);
+    let program = fast_exec::build(&s, &p, &reqs);
+    let mut run = Run::new(&program, &s, b"{}");
+    let (mut out, mut sent) = (Vec::new(), Vec::new());
+    while !run.is_done() {
+        out.clear();
+        run.ready(&mut out);
+        for Outgoing { request, body } in out.drain(..) {
+            let body = String::from_utf8(body).unwrap();
+            let answer = if body.contains("_entities") {
+                r#"{"data":{"_entities":[{"nick":"n1"}]}}"#
+            } else {
+                r#"{"data":{"users":[{"__typename":"User","id":"1"}]}}"#
+            };
+            sent.push(body);
+            run.complete(request, Bytes::from(answer));
+        }
+    }
+    let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
+    assert!(
+        entities.contains(r#"[{"__typename":"Node","id":"1"}]"#),
+        "{entities}"
+    );
+    let out = String::from_utf8(run.finish().0).unwrap();
+    assert_eq!(out, r#"{"data":{"users":[{"nick":"n1"}]}}"#);
+}
