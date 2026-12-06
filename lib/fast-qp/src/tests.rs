@@ -760,3 +760,47 @@ type B implements I @join__implements(graph: A, interface: "I") @join__type(grap
     let ok = run(APART, "{ t { id } }");
     assert_eq!(ok.spots, 0);
 }
+
+#[test]
+fn required_fields_follow_the_fields_own_condition() {
+    // `x @include(if: $c)` needs `n` from the parent fetch: `n` and the key only under it
+    const REQ: &str = r#"
+type Query @join__type(graph: A) { t: T @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  n: Int @join__field(graph: A) @join__field(graph: B, external: true)
+  x: Int @join__field(graph: B, requires: "n")
+}
+"#;
+    let out = run(REQ, "query($c: Boolean!) { t { x @include(if: $c) } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let a = &out.ops.iter().find(|o| o.0 == "a").unwrap().2;
+    assert!(
+        a.contains("t{__typename ...on T @include(if:$c){__typename id n}}"),
+        "{a}"
+    );
+}
+
+#[test]
+fn nested_escapes_keep_the_condition_of_their_fragment() {
+    // `n` is fetched in both branches, so `p` and `q` only go under their own condition
+    const NESTED: &str = r#"
+type Query @join__type(graph: A) { t: T @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+type T @join__type(graph: A) { n: N @join__field(graph: A) }
+type N @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  p: String @join__field(graph: B)
+  q: String @join__field(graph: B)
+}
+"#;
+    let out = run(
+        NESTED,
+        "query($v: Boolean!) { t { ... @include(if: $v) { n { p } } ... @skip(if: $v) { n { q } } } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let b = &out.ops.iter().find(|o| o.0 == "b").unwrap().2;
+    assert!(b.contains("@include(if:$v){p}"), "{b}");
+    assert!(b.contains("@skip(if:$v){q}"), "{b}");
+}

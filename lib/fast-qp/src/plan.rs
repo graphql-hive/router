@@ -329,6 +329,8 @@ struct Pend {
     /// the key's fields come from other subgraphs first (with `req` a field
     /// of the target: required fields too)
     hop: bool,
+    /// the field's own directives: its `@include`/`@skip` go over required fields
+    dirs: Span,
 }
 
 pub struct Spot {
@@ -417,6 +419,8 @@ pub struct Plan<'s, 'o> {
     /// `@include`/`@skip` over the field a requires fetch is for: what's fetched only for
     /// it (its providers) goes under them too, so nothing's fetched when it's off
     req_conds: u32,
+    /// the directives of that field itself
+    req_dirs: Span,
     /// escapes recorded with no key: lifted onto their parent field (`lift`)
     keyless: usize,
     /// `split_deep`: a dry pass records each deep escape that could move
@@ -560,6 +564,7 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         req_at: NONE,
         req_prov: NONE,
         req_conds: NONE,
+        req_dirs: (0, 0),
         keyless: 0,
         deep_dry: false,
         deep_other: false,
@@ -2424,11 +2429,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             let e = self.escapes[i as usize];
             let at_root = e.rel == 0;
             let path = self.paths.concat_on(base, e.rel, on);
-            let econds = if at_root {
-                self.chain_onto(e.conds, conds)
-            } else {
-                e.conds
-            };
+            let econds = self.chain_onto(e.conds, conds);
             // drop escapes for types that can't show up here: at the root by
             // their own type, deeper by the branch's root object type
             let probe = if at_root { e.at } else { e.root_obj };
@@ -2699,7 +2700,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 ty,
                 sg: c.sg,
                 field: NONE,
-                conds: NONE,
+                conds: c.conds,
                 key: fid,
                 outer: ty,
                 range,
@@ -2721,13 +2722,12 @@ impl<'s, 'o> Plan<'s, 'o> {
             node,
             ty,
             path,
-            conds: NONE,
             outer: ty,
             prov,
             on: NONE,
             ..c
         };
-        self.replay_one(pc, range, path, NONE, (ty, ty), NONE);
+        self.replay_one(pc, range, path, c.conds, (ty, ty), NONE);
     }
 
     /// Children of `fid` that would be fetched by a key from inside it: when
@@ -3433,6 +3433,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 from: c.sg,
                 prov: c.prov,
                 hop: true,
+                dirs: self.op.fields[fid as usize].dirs,
             };
             let at = if s.is_object(o) { o } else { NONE };
             let mut e = Escape {
@@ -3530,6 +3531,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             from: c.sg,
             prov: c.prov,
             hop: false,
+            dirs: self.op.fields[fid as usize].dirs,
         };
         // in a `... @defer` fragment it's leaving this fetch anyway: no owner is preferred
         let multi = !req
@@ -3653,6 +3655,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             from: c.sg,
             prov: NONE,
             hop: false,
+            dirs: (0, 0),
         };
         let root_obj = if c.path == 0 { NONE } else { c.root_obj };
         let mut e = Escape {
@@ -3913,6 +3916,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 from: c.sg,
                 prov: NONE,
                 hop: false,
+                dirs: (0, 0),
             };
             if c.fetch == NONE {
                 self.pends.push(pend);
@@ -3980,6 +3984,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 from: c.sg,
                 prov: NONE,
                 hop: false,
+                dirs: (0, 0),
             };
             self.pends.push(pend);
             self.rec.push(Escape {
@@ -4133,6 +4138,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             from: e.sg,
             prov: NONE,
             hop: false,
+            dirs: (0, 0),
         });
         let ci = if child.field & CHN != 0 {
             child.field & !CHN
@@ -4723,11 +4729,13 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.req_prov = p.prov;
         }
         self.req_conds = e.conds;
+        self.req_dirs = self.op.fields[e.field as usize].dirs;
         let mut deps = self.providers(c, e.ty, e.rel, fd, e.sg, &mut seen);
         self.req_at = NONE;
         self.req_prov = NONE;
         self.below_parent(c, e, &s.requires[&(fd, e.sg)], &mut deps);
         self.req_conds = NONE;
+        self.req_dirs = (0, 0);
         if e.hop {
             // keyed by a hop key: its fields from their providers too
             let sel = &s.ty(e.ty).keys[e.key as usize].sel;
@@ -5426,6 +5434,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             self.add_rep(ef, t, k, if chained { fd } else { NONE }, obj);
             let on = self.find_or_add(self.fetches[ef as usize].root, PKind::On(t));
+            let on = self.under_req_conds(on);
             self.req_here(ef, g, on, path, fd, n, args, sub, deps);
             deps.push(ef);
             return;
@@ -5466,6 +5475,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.add_deps(ef, kdeps.clone());
         self.add_rep(ef, t, k, NONE, NONE);
         let on = self.find_or_add(self.fetches[ef as usize].root, PKind::On(t));
+        let on = self.under_req_conds(on);
         self.req_here(ef, g, on, path, fd, n, args, sub, deps);
         deps.extend(kdeps);
         deps.push(ef);
@@ -5690,11 +5700,13 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// `node`, under the conditions of the field required fields are fetched for
     fn under_req_conds(&mut self, mut node: u32) -> u32 {
-        if self.req_conds == NONE {
-            return node;
-        }
         for span in self.cond_list(self.req_conds) {
             node = self.find_cond(node, span);
+        }
+        if self.req_dirs.0 != self.req_dirs.1 {
+            for span in cond_dirs(self.op, self.req_dirs) {
+                node = self.find_cond(node, span);
+            }
         }
         node
     }
@@ -5801,11 +5813,17 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn add_keys(&mut self, p: Pend) {
         let s = self.s;
         {
-            let target = if p.node_ty == p.o {
+            let mut target = if p.node_ty == p.o {
                 p.node
             } else {
                 self.find_or_add(p.node, PKind::On(p.o))
             };
+            if p.req != NONE && p.req != HOP {
+                // for @requires: only fetched when the field that needs them is
+                for sp in cond_dirs(self.op, p.dirs) {
+                    target = self.find_cond(target, sp);
+                }
+            }
             self.ensure(target, s.typename, &KeySel::default());
             if p.hop {
                 // what's here, and keys of whoever has the rest
