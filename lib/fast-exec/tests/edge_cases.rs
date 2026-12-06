@@ -344,3 +344,60 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
     let out = String::from_utf8(run.finish().0).unwrap();
     assert_eq!(out, r#"{"data":{"users":[{"nick":"n1"}]}}"#);
 }
+
+#[test]
+fn field_aliased_per_type_goes_back_under_its_name() {
+    // `n` is `Int!` on A and `Int` on B: fetched as an alias per type, sent as `n`
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { t: [I] @join__field(graph: A) }
+interface I @join__type(graph: A) { id: ID! }
+type A implements I @join__implements(graph: A, interface: "I") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  n: Int! @join__field(graph: A) @join__field(graph: B, external: true)
+  x: Int @join__field(graph: B, requires: "n")
+}
+type B implements I @join__implements(graph: A, interface: "I") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  n: Int @join__field(graph: A) @join__field(graph: B, external: true)
+  x: Int @join__field(graph: B, requires: "n")
+}
+"#;
+    let s = schema::load(SDL).unwrap();
+    let o = op::parse("{ t { ... on A { x } ... on B { x } } }", &s).unwrap();
+    let p = plan::plan(&s, &o);
+    assert!(p.spots.is_empty());
+    let reqs = print::requests(&p);
+    let program = fast_exec::build(&s, &p, &reqs);
+    let mut run = Run::new(&program, &s, b"{}");
+    let (mut out, mut sent) = (Vec::new(), Vec::new());
+    while !run.is_done() {
+        out.clear();
+        run.ready(&mut out);
+        for Outgoing { request, body } in out.drain(..) {
+            let body = String::from_utf8(body).unwrap();
+            let answer = if body.contains("_entities") {
+                r#"{"data":{"_entities":[{"x":10},{"x":20}]}}"#
+            } else {
+                r#"{"data":{"t":[{"__typename":"A","id":"1","n_811c9dc5_1":1},{"__typename":"B","id":"2","n_811c9dc5_2":2}]}}"#
+            };
+            sent.push(body);
+            run.complete(request, Bytes::from(answer));
+        }
+    }
+    let entities = sent.iter().find(|b| b.contains("_entities")).unwrap();
+    assert!(
+        entities.contains(r#"{"__typename":"A","id":"1","n":1}"#),
+        "{entities}"
+    );
+    assert!(
+        entities.contains(r#"{"__typename":"B","id":"2","n":2}"#),
+        "{entities}"
+    );
+    let out = String::from_utf8(run.finish().0).unwrap();
+    assert_eq!(out, r#"{"data":{"t":[{"x":10},{"x":20}]}}"#);
+}

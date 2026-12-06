@@ -33,14 +33,15 @@ pub fn typed_alias(key: &str, ty: &str) -> String {
 
 /// Response key of a planner-added field with arguments: its name and a hash
 /// of the arguments, so two of them (or a written one) never clash.
-pub fn req_alias(name: &str, args: &str) -> String {
+pub fn req_alias(name: &str, args: &str, tag: u32) -> String {
     let mut out = String::new();
-    push_req_alias(&mut out, name, args);
+    push_req_alias(&mut out, name, args, tag);
     out
 }
 
-/// `req_alias` written onto `out`
-pub fn push_req_alias(out: &mut String, name: &str, args: &str) {
+/// `req_alias` written onto `out`. `tag`: which type a field typed differently by sibling
+/// types is aliased for (see `check_apart`), 0 for none
+pub fn push_req_alias(out: &mut String, name: &str, args: &str, tag: u32) {
     use std::fmt::Write;
     let mut h: u32 = 0x811c9dc5;
     let mut buf = [0u8; 4];
@@ -51,6 +52,9 @@ pub fn push_req_alias(out: &mut String, name: &str, args: &str) {
         }
     }
     let _ = write!(out, "{name}_{h:08x}");
+    if tag != 0 {
+        let _ = write!(out, "_{tag}");
+    }
 }
 
 /// Arguments without whitespace and commas (outside of what we compare, they don't matter).
@@ -392,8 +396,14 @@ pub struct Plan<'s, 'o> {
     pub stats: Stats,
     pub conds: Vec<(Span, u32)>,
     /// planner-added fields with arguments: (name, arguments as written)
-    pub reqf: Vec<(u32, String)>,
-    req_ids: FxMap<(u32, String), u32>,
+    /// (name, arguments, tag) of each `PKind::Req`, see `req_alias`
+    pub reqf: Vec<(u32, String, u32)>,
+    /// (name, tag) of planner-added fields aliased per type in a selection set where sibling
+    /// types type them differently (`check_apart`). The executor reads their values there too
+    pub apart_tags: Vec<(u32, u32)>,
+    /// (name, type signature) per tag - 1, see `alias_apart`
+    apart_sigs: Vec<(u32, (TypeId, u16, u8))>,
+    req_ids: FxMap<(u32, String, u32), u32>,
     pub extra_keys: Vec<String>,
     /// (alias, response key) to rename back in responses (see `PKind::Typed`)
     pub renames: Vec<(String, String)>,
@@ -554,6 +564,8 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         stats: Stats::default(),
         conds: Vec::new(),
         reqf: Vec::new(),
+        apart_tags: Vec::new(),
+        apart_sigs: Vec::new(),
         req_ids: FxMap::default(),
         extra_keys: Vec::new(),
         renames: Vec::new(),
@@ -5730,7 +5742,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// A planner-added field merging with a same-named one of another type in its selection
     /// set (`n: Int!` under `... on A`, `n: Int` under `... on B`) makes an invalid operation.
-    /// Reported, the router runs those the usual way.
+    /// Those planner-added fields go under an alias per type instead (`n_<hash>_<tag>`).
     #[cold]
     #[inline(never)]
     fn check_apart(&mut self) {
@@ -5749,9 +5761,37 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         owners.sort_unstable();
         owners.dedup();
+        let mut seen = Vec::new();
+        let mut clashed = Vec::new();
         for n in owners {
-            self.apart_level(n, NONE, &mut Vec::new());
+            seen.clear();
+            clashed.clear();
+            self.apart_level(n, NONE, &mut seen, &mut clashed);
+            for &(name, sig, node) in &seen {
+                if node != NONE && clashed.contains(&name) {
+                    self.alias_apart(node, name, sig);
+                }
+            }
         }
+    }
+
+    /// Planner-added `name` at `node` gets an alias for its type's signature `sig`.
+    fn alias_apart(&mut self, node: u32, name: u32, sig: (TypeId, u16, u8)) {
+        if !matches!(self.nodes[node as usize].kind, PKind::Added(_)) {
+            return; // aliased already (a piece reached from two places)
+        }
+        let tag = match self.apart_sigs.iter().position(|&x| x == (name, sig)) {
+            Some(i) => i as u32 + 1,
+            None => {
+                self.apart_sigs.push((name, sig));
+                self.apart_sigs.len() as u32
+            }
+        };
+        if !self.apart_tags.contains(&(name, tag)) {
+            self.apart_tags.push((name, tag));
+        }
+        let id = self.req_id(name, "", tag);
+        self.nodes[node as usize].kind = PKind::Req(id);
     }
 
     /// `n`'s parent: made before it, with `n` among its children (which are in id order).
@@ -5771,8 +5811,15 @@ impl<'s, 'o> Plan<'s, 'o> {
         })
     }
 
-    /// The fields at `n`'s level, through `... on`, conditions and pieces: (name, type, added).
-    fn apart_level(&mut self, n: u32, ty: TypeId, seen: &mut Vec<(u32, (TypeId, u16, u8), bool)>) {
+    /// The fields at `n`'s level, through `... on`, conditions and pieces: (name, type, the node
+    /// when planner-added). Names an added field clashes on go to `clashed`.
+    fn apart_level(
+        &mut self,
+        n: u32,
+        ty: TypeId,
+        seen: &mut Vec<(u32, (TypeId, u16, u8), u32)>,
+        clashed: &mut Vec<u32>,
+    ) {
         let (s, op) = (self.s, self.op);
         let mut c = self.nodes[n as usize].first;
         while c != NONE {
@@ -5786,7 +5833,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 PKind::Added(name) => (name, true),
                 PKind::Req(_) => (NONE, false),
                 PKind::On(t) => {
-                    self.apart_level(c, t, seen);
+                    self.apart_level(c, t, seen, clashed);
                     (NONE, false)
                 }
                 PKind::Inline(iid) => {
@@ -5794,20 +5841,20 @@ impl<'s, 'o> Plan<'s, 'o> {
                         .cond
                         .and_then(|cs| s.type_by_name(op.text(cs)))
                         .unwrap_or(ty);
-                    self.apart_level(c, t, seen);
+                    self.apart_level(c, t, seen, clashed);
                     (NONE, false)
                 }
                 PKind::Cond(_) | PKind::Not(_) => {
-                    self.apart_level(c, ty, seen);
+                    self.apart_level(c, ty, seen, clashed);
                     (NONE, false)
                 }
                 PKind::Spread(v, _) => {
                     let (root, t) = (self.variants[v as usize].root, self.variants[v as usize].ty);
-                    self.apart_level(root, t, seen);
+                    self.apart_level(root, t, seen, clashed);
                     (NONE, false)
                 }
                 PKind::Shared(root, t) | PKind::Unit(root, t) => {
-                    self.apart_level(root, t, seen);
+                    self.apart_level(root, t, seen, clashed);
                     (NONE, false)
                 }
                 PKind::Root => (NONE, false),
@@ -5819,15 +5866,11 @@ impl<'s, 'o> Plan<'s, 'o> {
                     let sig = (x.ret, x.non_null, x.flags & F_LIST);
                     let clash = seen
                         .iter()
-                        .any(|&(m, g, a)| m == name && g != sig && (a || added));
-                    if clash {
-                        self.spot(
-                            "planner-added field typed differently by sibling types",
-                            ty,
-                            name,
-                        );
+                        .any(|&(m, g, a)| m == name && g != sig && (a != NONE || added));
+                    if clash && !clashed.contains(&name) {
+                        clashed.push(name);
                     }
-                    seen.push((name, sig, added));
+                    seen.push((name, sig, if added { c } else { NONE }));
                 }
             }
             c = self.nodes[c as usize].next;
@@ -5838,7 +5881,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn field_here(&mut self, node: u32, n: u32, args: &str) -> u32 {
         self.typed_apart(n, node);
         if !args.is_empty() || self.is_alias(n) {
-            let id = self.req_id(n, args);
+            let id = self.req_id(n, args, 0);
             return self.find_or_add(node, PKind::Req(id));
         }
         self.find_or_add(node, PKind::Added(n))
@@ -6229,17 +6272,17 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     fn ensure_aliased(&mut self, node: u32, name: u32, args: &str, sub: &KeySel) {
         self.typed_apart(name, node);
-        let id = self.req_id(name, args);
+        let id = self.req_id(name, args, 0);
         let c = self.find_or_add(node, PKind::Req(id));
         self.ensure_sub(c, sub);
     }
 
-    fn req_id(&mut self, name: u32, args: &str) -> u32 {
-        let key = (name, bare_args(args));
+    fn req_id(&mut self, name: u32, args: &str, tag: u32) -> u32 {
+        let key = (name, bare_args(args), tag);
         if let Some(&id) = self.req_ids.get(&key) {
             return id;
         }
-        self.reqf.push((name, args.to_string()));
+        self.reqf.push((name, args.to_string(), tag));
         let id = self.reqf.len() as u32 - 1;
         self.req_ids.insert(key, id);
         id
@@ -6259,7 +6302,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         if args.is_empty() && !self.is_alias(n) {
             return name.to_string();
         }
-        req_alias(name, args)
+        req_alias(name, args, 0)
     }
 
     /// The fields of `sub` under `node`, `... on T` parts included.

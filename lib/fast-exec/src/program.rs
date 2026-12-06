@@ -241,6 +241,9 @@ pub struct RepField {
     pub out: Box<[u8]>,
     /// Its cell in the object read
     pub field: u16,
+    /// More cells it may be in, read when `field` is missing: where the planner aliased it
+    /// per type (`Plan::apart_tags`)
+    pub alts: Box<[u16]>,
     /// Fields of an object value, empty for a leaf
     pub fields: Box<[RepField]>,
     /// Per type of an object value: more fields (`... on T` in a key)
@@ -953,8 +956,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             PKind::Field(fid) | PKind::Typed(fid, _) => op.fields[fid as usize].key,
             PKind::Added(nm) => self.key(s.names.name(nm)),
             PKind::Req(i) => {
-                let (nm, args) = &p.reqf[i as usize];
-                self.key(&req_alias(s.names.name(*nm), args))
+                let (nm, args, tag) = &p.reqf[i as usize];
+                self.key(&req_alias(s.names.name(*nm), args, *tag))
             }
             _ => unreachable!("a key step on a node that isn't a field"),
         }
@@ -1157,7 +1160,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             let typename = self.classes_out[c as usize].typename;
             let src_reps = self.reps(fetches, c);
-            if src_reps.len() != 1 || src_reps[0].fields.iter().any(|f| f.field == NO_FIELD) {
+            if src_reps.len() != 1
+                || src_reps[0]
+                    .fields
+                    .iter()
+                    .any(|f| f.field == NO_FIELD || !f.alts.is_empty())
+            {
                 continue;
             }
             sources.push(ReuseSource {
@@ -1851,7 +1859,22 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             } else {
                 name.into()
             };
-            let field = Key::index_in(&self.classes_out[fc as usize].keys, &key);
+            let mut field = Key::index_in(&self.classes_out[fc as usize].keys, &key);
+            let mut alts: Vec<u16> = Vec::new();
+            if args.is_empty() {
+                for &(_, tag) in p.apart_tags.iter().filter(|x| x.0 == *n) {
+                    let a = Key::index_in(
+                        &self.classes_out[fc as usize].keys,
+                        &req_alias(name, "", tag),
+                    );
+                    if a != NO_FIELD {
+                        alts.push(a);
+                    }
+                }
+            }
+            if field == NO_FIELD && !alts.is_empty() {
+                field = alts.remove(0);
+            }
             let mut out_key = Vec::new();
             json_string(&mut out_key, name);
             out_key.push(b':');
@@ -1888,6 +1911,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             out.push(RepField {
                 out: out_key.into(),
                 field,
+                alts: alts.into(),
                 fields: fields.into(),
                 on: on.into(),
                 typename: !sub.on.is_empty(),
