@@ -371,6 +371,9 @@ impl<'p, 's> Run<'p, 's> {
                 continue;
             };
             let rep = &alias.reps[r];
+            if !self.holds(&rep.when) {
+                continue; // everything its type is asked here is switched off
+            }
             // a duplicate is found by a hash of its cells, before writing anything
             let tn = match typename {
                 NO_FIELD => Cell::Missing,
