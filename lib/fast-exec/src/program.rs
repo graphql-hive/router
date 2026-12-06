@@ -228,6 +228,9 @@ pub struct Rep {
     pub fields: Box<[RepField]>,
     /// When its entities are asked anything (its types' parts can be switched off)
     pub when: When,
+    /// `"Name"` written as `__typename` instead of the object's own: the subgraph has the
+    /// type as an interface object and knows only the interface. Empty: the object's own
+    pub send_as: Box<[u8]>,
 }
 
 /// `... on T` fields in a key: the types and their fields
@@ -1820,11 +1823,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
                 let names = types.iter().map(|&t| quoted(s.type_name(t))).collect();
                 let when = self.rep_when(fetches, &types);
+                let send_as = if s.is_iobj(r.ty, x.sg) {
+                    quoted(s.type_name(r.ty))
+                } else {
+                    Box::default()
+                };
                 out.push(Rep {
                     names,
                     types: types.into(),
                     fields: fields.into(),
                     when,
+                    send_as,
                 });
             }
         }

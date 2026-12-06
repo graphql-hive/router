@@ -434,7 +434,9 @@ impl<'p, 's> Run<'p, 's> {
                 body.push(b',');
             }
             body.extend_from_slice(b"{\"__typename\":");
-            if typename != NO_FIELD
+            if !rep.send_as.is_empty() {
+                body.extend_from_slice(&rep.send_as);
+            } else if typename != NO_FIELD
                 && self.arena.cells[(first + typename as u32) as usize] != Cell::Missing
             {
                 let tn = self.arena.cells[(first + typename as u32) as usize];
@@ -1032,7 +1034,9 @@ impl<'p, 's> Run<'p, 's> {
             reps.push(b',');
         }
         reps.extend_from_slice(b"{\"__typename\":");
-        if tn != Cell::Missing {
+        if !rep.send_as.is_empty() {
+            reps.extend_from_slice(&rep.send_as);
+        } else if tn != Cell::Missing {
             write_cell_raw(&self.arena, tn, reps);
         } else if rep.types.len() == 1 {
             crate::program::json_string(reps, self.schema.type_name(rep.types[0]));
