@@ -563,17 +563,24 @@ fn branches_that_cant_merge_get_their_own_fetch() {
         assert!(out.ops[1].2.contains("_e0:") && out.ops[1].2.contains("_e1:"), "{}", out.ops[1].2);
         assert!(!out.ops[1].2.contains("y:f(a:1) y:f(a:2)"), "{}", out.ops[1].2);
     }
-    // fields that merge fine still share one fetch at the plain path
-    let fine = run(
+    // different fields per branch: each branch gets its own, nothing fetched for the other
+    let split = run(
         BRANCHES,
         "{ thing { ... on Left { x { f(a: 1) } } ... on Right { x { g } } } }",
     );
-    assert_eq!(fine.ops.len(), 2);
+    assert_eq!(split.ops.len(), 2);
+    let text = &split.ops[1].2;
     assert!(
-        fine.ops[1].2.contains("...on T{f(a:1) g}"),
-        "{}",
-        fine.ops[1].2
+        text.contains("{...on T{f(a:1)}}") && text.contains("{...on T{g}}"),
+        "{text}"
     );
+    // the same fields in both: one fetch at the plain path
+    let same = run(
+        BRANCHES,
+        "{ thing { ... on Left { x { g } } ... on Right { x { g } } } }",
+    );
+    assert_eq!(same.ops.len(), 2);
+    assert!(!same.ops[1].2.contains("_e1:"), "{}", same.ops[1].2);
 }
 
 const IOBJ: &str = r#"
