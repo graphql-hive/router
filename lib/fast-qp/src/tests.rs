@@ -228,6 +228,35 @@ fn skip_include_carried_into_entity_fetch() {
 }
 
 #[test]
+fn field_include_carried_into_fetches_below() {
+    // `t { u }` is there without the condition too: the fetches below the
+    // conditional `t` (two hops: B, then C) still go under it
+    const SDL: &str = r#"
+type Query @join__type(graph: A) { t: T @join__field(graph: A) }
+type T @join__type(graph: A, key: "k") @join__type(graph: B, key: "k") { k: ID! w: U @join__field(graph: B) }
+type U @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") { id: ID! x: Int @join__field(graph: C) }
+"#;
+    let out = run(
+        SDL,
+        "query($v: Boolean!) { t { w { id } } t @include(if: $v) { w { x } } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.ops.len(), 3, "{:?}", out.ops);
+    assert!(
+        out.ops[1]
+            .2
+            .contains("...on T @include(if:$v){w{__typename id}}"),
+        "{}",
+        out.ops[1].2
+    );
+    assert!(
+        out.ops[2].2.contains("...on U{...on U @include(if:$v){x}}"),
+        "{}",
+        out.ops[2].2
+    );
+}
+
+#[test]
 fn include_and_skip_on_one_variable_never_run() {
     let out = run(
         USERS,
