@@ -1,0 +1,604 @@
+// Document parser on fast-qp's lexer. Keeps everything validation looks at: every operation and
+// fragment, parsed argument values, directives, variable definitions with types and defaults.
+// Positions are byte offsets of the token graphql-tools reports for each node, turned into
+// line and column only when an error comes out.
+
+use fast_qp::lex::{Lex, Tk};
+use std::fmt;
+
+pub type Range = (u32, u32);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value<'a> {
+    Var(&'a str),
+    Int(i64),
+    Float(f64),
+    /// raw token, quotes and escapes included
+    Str(&'a str),
+    Bool(bool),
+    Null,
+    Enum(&'a str),
+    List(Vec<Value<'a>>),
+    Object(Vec<(&'a str, Value<'a>)>),
+}
+
+/// A type reference, owned so schema types and variable types mix freely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ty {
+    Named(Box<str>),
+    List(Box<Ty>),
+    NonNull(Box<Ty>),
+}
+
+impl Ty {
+    pub fn inner(&self) -> &str {
+        match self {
+            Ty::Named(n) => n,
+            Ty::List(t) | Ty::NonNull(t) => t.inner(),
+        }
+    }
+    pub fn is_non_null(&self) -> bool {
+        matches!(self, Ty::NonNull(_))
+    }
+    pub fn is_list(&self) -> bool {
+        matches!(self, Ty::List(_))
+    }
+    /// what's inside a list or non-null, a named type is its own
+    pub fn of(&self) -> &Ty {
+        match self {
+            Ty::List(t) | Ty::NonNull(t) => t,
+            Ty::Named(_) => self,
+        }
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Ty::Named(n) => f.write_str(n),
+            Ty::List(t) => write!(f, "[{t}]"),
+            Ty::NonNull(t) => write!(f, "{t}!"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpKind {
+    Shorthand,
+    Query,
+    Mutation,
+    Subscription,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Def {
+    Op(u32),
+    Frag(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Sel {
+    Field(u32),
+    Inline(u32),
+    Spread(u32),
+}
+
+pub struct Op<'a> {
+    pub kind: OpKind,
+    /// the `query` / `mutation` / `subscription` keyword
+    pub pos: u32,
+    pub name: Option<&'a str>,
+    pub vars: Range,
+    pub dirs: Range,
+    pub set: Range,
+}
+
+pub struct Frag<'a> {
+    pub pos: u32,
+    pub name: &'a str,
+    pub cond: &'a str,
+    pub dirs: Range,
+    pub set: Range,
+}
+
+pub struct Field<'a> {
+    pub pos: u32,
+    pub alias: Option<&'a str>,
+    pub name: &'a str,
+    pub args: Range,
+    pub dirs: Range,
+    pub set: Range,
+}
+
+pub struct Inline<'a> {
+    /// the token right after `...`
+    pub pos: u32,
+    pub cond: Option<&'a str>,
+    pub dirs: Range,
+    pub set: Range,
+}
+
+pub struct Spread<'a> {
+    /// the fragment name
+    pub pos: u32,
+    pub name: &'a str,
+    pub dirs: Range,
+}
+
+pub struct Dir<'a> {
+    /// the `@`
+    pub pos: u32,
+    pub name: &'a str,
+    pub args: Range,
+}
+
+pub struct Arg<'a> {
+    pub name: &'a str,
+    pub value: Value<'a>,
+}
+
+pub struct VarDef<'a> {
+    /// the `$`, or the description string in front of it
+    pub pos: u32,
+    pub name: &'a str,
+    pub ty: Ty,
+    pub default: Option<Value<'a>>,
+}
+
+#[derive(Default)]
+pub struct Doc<'a> {
+    pub src: &'a str,
+    pub defs: Vec<Def>,
+    pub ops: Vec<Op<'a>>,
+    pub frags: Vec<Frag<'a>>,
+    pub sels: Vec<Sel>,
+    pub fields: Vec<Field<'a>>,
+    pub inlines: Vec<Inline<'a>>,
+    pub spreads: Vec<Spread<'a>>,
+    pub dirs: Vec<Dir<'a>>,
+    pub args: Vec<Arg<'a>>,
+    pub vars: Vec<VarDef<'a>>,
+}
+
+impl<'a> Doc<'a> {
+    pub fn set(&self, r: Range) -> &[Sel] {
+        &self.sels[r.0 as usize..r.1 as usize]
+    }
+    pub fn dirs(&self, r: Range) -> &[Dir<'a>] {
+        &self.dirs[r.0 as usize..r.1 as usize]
+    }
+    pub fn args(&self, r: Range) -> &[Arg<'a>] {
+        &self.args[r.0 as usize..r.1 as usize]
+    }
+    pub fn vars(&self, r: Range) -> &[VarDef<'a>] {
+        &self.vars[r.0 as usize..r.1 as usize]
+    }
+    pub fn sel_dirs(&self, s: Sel) -> &[Dir<'a>] {
+        match s {
+            Sel::Field(i) => self.dirs(self.fields[i as usize].dirs),
+            Sel::Inline(i) => self.dirs(self.inlines[i as usize].dirs),
+            Sel::Spread(i) => self.dirs(self.spreads[i as usize].dirs),
+        }
+    }
+}
+
+// graphql-tools stops at 50 brackets open at once
+const MAX_DEPTH: u32 = 50;
+
+struct P<'a> {
+    lx: Lex<'a>,
+    doc: Doc<'a>,
+    stack: Vec<Sel>,
+    depth: u32,
+}
+
+pub fn parse(src: &str) -> Result<Doc<'_>, String> {
+    let mut p = P {
+        lx: Lex::new(src),
+        doc: Doc {
+            src,
+            ..Doc::default()
+        },
+        stack: Vec::new(),
+        depth: 0,
+    };
+    if p.lx.tk == Tk::Eof {
+        return Err("empty document".into());
+    }
+    while p.lx.tk != Tk::Eof {
+        p.definition()?;
+    }
+    Ok(p.doc)
+}
+
+impl<'a> P<'a> {
+    fn at(&self) -> u32 {
+        self.lx.start as u32
+    }
+
+    fn open(&mut self, c: u8) -> Result<(), String> {
+        self.lx.expect(c)?;
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err("recursion limit exceeded".into());
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, c: u8) -> Result<(), String> {
+        self.lx.expect(c)?;
+        self.depth = self.depth.saturating_sub(1);
+        Ok(())
+    }
+
+    fn definition(&mut self) -> Result<(), String> {
+        if self.lx.tk == Tk::P(b'{') {
+            let pos = self.at();
+            let set = self.selection_set()?;
+            return self.push_op(OpKind::Shorthand, pos, None, (0, 0), (0, 0), set);
+        }
+        let kind = match self.lx.text() {
+            _ if self.lx.tk != Tk::Name => return Err(self.lx.err("expected a definition")),
+            "query" => OpKind::Query,
+            "mutation" => OpKind::Mutation,
+            "subscription" => OpKind::Subscription,
+            "fragment" => return self.fragment(),
+            _ => return Err(self.lx.err("expected a definition")),
+        };
+        let pos = self.at();
+        self.lx.bump();
+        let name = if self.lx.tk == Tk::Name {
+            Some(self.lx.name()?)
+        } else {
+            None
+        };
+        let vars = self.var_defs()?;
+        let dirs = self.directives()?;
+        let set = self.selection_set()?;
+        self.push_op(kind, pos, name, vars, dirs, set)
+    }
+
+    fn push_op(
+        &mut self,
+        kind: OpKind,
+        pos: u32,
+        name: Option<&'a str>,
+        vars: Range,
+        dirs: Range,
+        set: Range,
+    ) -> Result<(), String> {
+        self.doc.defs.push(Def::Op(self.doc.ops.len() as u32));
+        self.doc.ops.push(Op {
+            kind,
+            pos,
+            name,
+            vars,
+            dirs,
+            set,
+        });
+        Ok(())
+    }
+
+    fn fragment(&mut self) -> Result<(), String> {
+        let pos = self.at();
+        self.lx.bump();
+        let name = self.lx.name()?;
+        if !self.lx.is("on") {
+            return Err(self.lx.err("expected 'on'"));
+        }
+        self.lx.bump();
+        let cond = self.lx.name()?;
+        let dirs = self.directives()?;
+        let set = self.selection_set()?;
+        self.doc.defs.push(Def::Frag(self.doc.frags.len() as u32));
+        self.doc.frags.push(Frag {
+            pos,
+            name,
+            cond,
+            dirs,
+            set,
+        });
+        Ok(())
+    }
+
+    fn var_defs(&mut self) -> Result<Range, String> {
+        let start = self.doc.vars.len() as u32;
+        if self.lx.tk != Tk::P(b'(') {
+            return Ok((start, start));
+        }
+        self.open(b'(')?;
+        loop {
+            let pos = self.at();
+            // a description means nothing to validation
+            if self.lx.tk == Tk::Str {
+                self.string()?;
+            }
+            self.lx.expect(b'$')?;
+            let name = self.lx.name()?;
+            self.lx.expect(b':')?;
+            let ty = self.ty()?;
+            let default = if self.lx.tk == Tk::P(b'=') {
+                self.lx.bump();
+                Some(self.value(true)?)
+            } else {
+                None
+            };
+            self.doc.vars.push(VarDef {
+                pos,
+                name,
+                ty,
+                default,
+            });
+            if self.lx.tk == Tk::P(b')') {
+                break;
+            }
+        }
+        self.close(b')')?;
+        Ok((start, self.doc.vars.len() as u32))
+    }
+
+    fn ty(&mut self) -> Result<Ty, String> {
+        let t = if self.lx.tk == Tk::P(b'[') {
+            self.open(b'[')?;
+            let t = self.ty()?;
+            self.close(b']')?;
+            Ty::List(Box::new(t))
+        } else {
+            Ty::Named(self.lx.name()?.into())
+        };
+        if self.lx.tk != Tk::P(b'!') {
+            return Ok(t);
+        }
+        self.lx.bump();
+        Ok(Ty::NonNull(Box::new(t)))
+    }
+
+    fn directives(&mut self) -> Result<Range, String> {
+        let start = self.doc.dirs.len() as u32;
+        while self.lx.tk == Tk::P(b'@') {
+            let pos = self.at();
+            self.lx.bump();
+            let name = self.lx.name()?;
+            let args = self.arguments()?;
+            self.doc.dirs.push(Dir { pos, name, args });
+        }
+        Ok((start, self.doc.dirs.len() as u32))
+    }
+
+    fn arguments(&mut self) -> Result<Range, String> {
+        let start = self.doc.args.len() as u32;
+        if self.lx.tk != Tk::P(b'(') {
+            return Ok((start, start));
+        }
+        self.open(b'(')?;
+        loop {
+            let name = self.lx.name()?;
+            self.lx.expect(b':')?;
+            let value = self.value(false)?;
+            self.doc.args.push(Arg { name, value });
+            if self.lx.tk == Tk::P(b')') {
+                break;
+            }
+        }
+        self.close(b')')?;
+        Ok((start, self.doc.args.len() as u32))
+    }
+
+    fn selection_set(&mut self) -> Result<Range, String> {
+        self.open(b'{')?;
+        let mark = self.stack.len();
+        loop {
+            self.selection()?;
+            if self.lx.tk == Tk::P(b'}') {
+                break;
+            }
+        }
+        self.close(b'}')?;
+        let start = self.doc.sels.len() as u32;
+        self.doc.sels.extend(self.stack.drain(mark..));
+        Ok((start, self.doc.sels.len() as u32))
+    }
+
+    fn selection(&mut self) -> Result<(), String> {
+        if self.lx.tk == Tk::Name {
+            return self.field();
+        }
+        if self.lx.tk != Tk::Spread {
+            return Err(self.lx.err("expected a selection"));
+        }
+        self.lx.bump();
+        let pos = self.at();
+        let cond = if self.lx.is("on") {
+            self.lx.bump();
+            Some(self.lx.name()?)
+        } else {
+            None
+        };
+        if cond.is_none() && self.lx.tk == Tk::Name {
+            let name = self.lx.name()?;
+            let dirs = self.directives()?;
+            self.stack.push(Sel::Spread(self.doc.spreads.len() as u32));
+            self.doc.spreads.push(Spread { pos, name, dirs });
+            return Ok(());
+        }
+        let dirs = self.directives()?;
+        let set = self.selection_set()?;
+        self.stack.push(Sel::Inline(self.doc.inlines.len() as u32));
+        self.doc.inlines.push(Inline {
+            pos,
+            cond,
+            dirs,
+            set,
+        });
+        Ok(())
+    }
+
+    fn field(&mut self) -> Result<(), String> {
+        let pos = self.at();
+        let first = self.lx.name()?;
+        let (alias, name) = if self.lx.tk == Tk::P(b':') {
+            self.lx.bump();
+            (Some(first), self.lx.name()?)
+        } else {
+            (None, first)
+        };
+        let args = self.arguments()?;
+        let dirs = self.directives()?;
+        let set = if self.lx.tk == Tk::P(b'{') {
+            self.selection_set()?
+        } else {
+            (0, 0)
+        };
+        self.stack.push(Sel::Field(self.doc.fields.len() as u32));
+        self.doc.fields.push(Field {
+            pos,
+            alias,
+            name,
+            args,
+            dirs,
+            set,
+        });
+        Ok(())
+    }
+
+    fn string(&mut self) -> Result<&'a str, String> {
+        let raw = &self.lx.src[self.lx.start..self.lx.end];
+        if !raw.starts_with("\"\"\"") {
+            check_string(raw).map_err(|e| self.lx.err(&e))?;
+        } else if raw.len() < 6 || !raw.ends_with("\"\"\"") {
+            return Err(self.lx.err("unterminated block string"));
+        }
+        self.lx.bump();
+        Ok(raw)
+    }
+
+    fn value(&mut self, konst: bool) -> Result<Value<'a>, String> {
+        match self.lx.tk {
+            Tk::Name => {
+                let v = match self.lx.text() {
+                    "true" => Value::Bool(true),
+                    "false" => Value::Bool(false),
+                    "null" => Value::Null,
+                    t => Value::Enum(t),
+                };
+                self.lx.bump();
+                Ok(v)
+            }
+            Tk::Num => {
+                let t = self.lx.text();
+                let v = number(t).ok_or_else(|| self.lx.err("bad number"))?;
+                self.lx.bump();
+                Ok(v)
+            }
+            Tk::Str => Ok(Value::Str(self.string()?)),
+            Tk::P(b'$') if !konst => {
+                self.lx.bump();
+                Ok(Value::Var(self.lx.name()?))
+            }
+            Tk::P(b'[') => {
+                self.open(b'[')?;
+                let mut items = Vec::new();
+                while self.lx.tk != Tk::P(b']') {
+                    if self.lx.tk == Tk::Eof {
+                        return Err(self.lx.err("expected ']'"));
+                    }
+                    items.push(self.value(konst)?);
+                }
+                self.close(b']')?;
+                Ok(Value::List(items))
+            }
+            Tk::P(b'{') => {
+                self.open(b'{')?;
+                let mut fields = Vec::new();
+                while self.lx.tk != Tk::P(b'}') {
+                    let name = self.lx.name()?;
+                    self.lx.expect(b':')?;
+                    fields.push((name, self.value(konst)?));
+                }
+                self.close(b'}')?;
+                Ok(Value::Object(fields))
+            }
+            _ => Err(self.lx.err("expected a value")),
+        }
+    }
+}
+
+// graphql-tools number checks, same acceptance
+fn number(t: &str) -> Option<Value<'_>> {
+    let real = t.find('.');
+    let exp = t.find(['e', 'E']);
+    if real.is_none() && exp.is_none() {
+        if !check_int(t) {
+            return None;
+        }
+        return t.parse().ok().map(Value::Int);
+    }
+    if !check_float(t, exp, real) {
+        return None;
+    }
+    t.parse().ok().map(Value::Float)
+}
+
+fn check_int(v: &str) -> bool {
+    v == "0"
+        || v == "-0"
+        || (!v.starts_with('0')
+            && v != "-"
+            && !v.starts_with("-0")
+            && v[1..].bytes().all(|x| x.is_ascii_digit()))
+}
+
+fn check_dec(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|x| x.is_ascii_digit())
+}
+
+fn check_exp(v: &str) -> bool {
+    let Some(first) = v.bytes().next() else {
+        return false;
+    };
+    if first != b'-' && first != b'+' && (first <= b'0' || first >= b'9') {
+        return false;
+    }
+    v[1..].bytes().all(|x| x.is_ascii_digit())
+}
+
+fn check_float(v: &str, exp: Option<usize>, real: Option<usize>) -> bool {
+    match (exp, real) {
+        (Some(e), Some(r)) if e < r => false,
+        (Some(e), Some(r)) => {
+            check_int(&v[..r]) && check_dec(&v[r + 1..e]) && check_exp(&v[e + 1..])
+        }
+        (Some(e), None) => check_int(&v[..e]) && check_exp(&v[e + 1..]),
+        (None, Some(r)) => check_int(&v[..r]) && check_dec(&v[r + 1..]),
+        (None, None) => false,
+    }
+}
+
+// The escapes graphql-tools refuses, checked without building the string.
+fn check_string(raw: &str) -> Result<(), String> {
+    if raw.len() < 2 || !raw.ends_with('"') || raw.contains('\n') {
+        return Err("unterminated string value".into());
+    }
+    let mut chars = raw[1..raw.len() - 1].chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => {}
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let ok = hex.chars().count() == 4
+                    && u32::from_str_radix(&hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .is_some();
+                if !ok {
+                    return Err("bad unicode escape".into());
+                }
+            }
+            _ => return Err("bad escaped char".into()),
+        }
+    }
+    Ok(())
+}
