@@ -165,7 +165,8 @@ impl<'a> Lex<'a> {
             match self.s[self.pos] {
                 b' ' | b'\t' | b'\n' | b'\r' | b',' | 0xEF | 0xBB | 0xBF => self.pos += 1,
                 b'#' => {
-                    while self.pos < self.s.len() && self.s[self.pos] != b'\n' {
+                    // a comment ends at either line terminator
+                    while self.pos < self.s.len() && !matches!(self.s[self.pos], b'\n' | b'\r') {
                         self.pos += 1;
                     }
                 }
