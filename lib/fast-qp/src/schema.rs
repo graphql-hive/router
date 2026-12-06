@@ -768,7 +768,7 @@ fn parse_ctx_args<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<Vec<CtxArg<'a
                 ctx: s.names.intern(ctx),
                 name,
                 ty,
-                sel: parse_key(s, t)?,
+                sel: parse_field_set(s, t)?,
             });
         }
         if lx.tk != Tk::Name {
@@ -792,6 +792,18 @@ fn parse_ctx_args<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<Vec<CtxArg<'a
 }
 
 fn parse_key<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, String> {
+    let mut sel = parse_field_set(s, text)?;
+    // representations always carry __typename: `key: "__typename"` is an empty key
+    let tn = s.names.intern("__typename");
+    if let Some(i) = sel.fields.iter().position(|(n, _)| *n == tn) {
+        sel.fields.remove(i);
+        sel.fargs.remove(i);
+    }
+    Ok(sel)
+}
+
+/// A field set as written: a @fromContext selection can be just `{ __typename }`
+fn parse_field_set<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, String> {
     // field sets are strings: undo `\n` and `\"` before reading them
     let text: &'a str = if text.contains('\\') {
         let t = text
@@ -803,14 +815,7 @@ fn parse_key<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, String> {
         text
     };
     let mut lx = Lex::new(text);
-    let mut sel = parse_key_sel(s, &mut lx)?;
-    // representations always carry __typename: `key: "__typename"` is an empty key
-    let tn = s.names.intern("__typename");
-    if let Some(i) = sel.fields.iter().position(|(n, _)| *n == tn) {
-        sel.fields.remove(i);
-        sel.fargs.remove(i);
-    }
-    Ok(sel)
+    parse_key_sel(s, &mut lx)
 }
 
 fn parse_key_sel<'a>(s: &mut Schema<'a>, lx: &mut Lex<'a>) -> Result<KeySel, String> {

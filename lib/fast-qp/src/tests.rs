@@ -701,7 +701,7 @@ fn from_context() {
     assert_eq!(out.ops[1].2, "query($representations:[_Any!]!){_entities(representations:$representations){...on Org{currency}}}");
     assert_eq!(out.ops[2].1, 2);
     assert!(
-        out.ops[2].2.contains("price(cur:$contextualArgument_"),
+        out.ops[2].2.contains("price(cur:$__context_0"),
         "{:?}",
         out.ops
     );

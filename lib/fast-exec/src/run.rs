@@ -8,8 +8,12 @@ use fast_qp::schema::{Schema, TypeId, NONE};
 
 use crate::parse::{self, parse_body};
 use crate::program::{
-    Alias, CtxVar, Path, Program, RepField, RequestKind, Step, When, NO_CLASS, NO_FIELD, NO_SET,
+    Alias, CtxVar, Path, Program, RepField, RequestKind, Step, TypeSplit, When, GROUP_WAVES,
+    NO_CLASS, NO_FIELD, NO_SET,
 };
+
+/// A part's group value: copies for several waves, starting at the wave below the bit
+const COPIES: u32 = 1 << 31;
 use crate::store::{Arena, Cell};
 
 /// One group of @fromContext values of a request sent in parts
@@ -17,6 +21,10 @@ use crate::store::{Arena, Cell};
 struct Part {
     /// `,"name":value` per variable
     values: Vec<u8>,
+    /// where each value is in `values`
+    spans: Vec<(u32, u32)>,
+    /// its entities' type, when `CtxReq::by_type` splits them by it
+    rep: u32,
     /// the representations, comma-separated
     reps: Vec<u8>,
     count: u32,
@@ -473,6 +481,14 @@ impl<'p, 's> Run<'p, 's> {
         let RequestKind::Entities(aliases) = &self.program.requests[request as usize].kind else {
             return None;
         };
+        // copies of the aliases end in `_<k>`, the wave after the part's first
+        let (alias, wave) = match group & COPIES {
+            0 => (alias, group as usize),
+            _ => {
+                let (name, k) = alias.rsplit_once('_')?;
+                (name, (group & !COPIES) as usize + k.parse::<usize>().ok()?)
+            }
+        };
         let a = match alias.strip_prefix("_e") {
             Some(n) if aliases.len() > 1 => n.parse::<usize>().ok()?,
             _ if alias == "_entities" => 0,
@@ -481,7 +497,7 @@ impl<'p, 's> Run<'p, 's> {
         let at = if aliases[0].ctx.is_empty() {
             a
         } else {
-            group as usize
+            wave * aliases.len() + a
         };
         let targets = self.s.targets.get(request as usize)?.get(at)?;
         let &(first, _) = targets.iter().find(|t| t.1 == index)?;
@@ -818,7 +834,11 @@ impl<'p, 's> Run<'p, 's> {
         let program = self.program;
         let (i, group) = self.part_of(ticket);
         let r = &program.requests[i as usize];
-        let done = match parse_body(&mut self.arena, &program.classes, r.class, &body) {
+        let class = match &r.ctx {
+            Some(ctx) if group & COPIES != 0 => ctx.class,
+            _ => r.class,
+        };
+        let done = match parse_body(&mut self.arena, &program.classes, class, &body) {
             // no data and no errors isn't a GraphQL response
             Some(parsed)
                 if parsed.errors.is_none() && matches!(parsed.data, Cell::Missing | Cell::Null) =>
@@ -883,20 +903,99 @@ impl<'p, 's> Run<'p, 's> {
         }
     }
 
-    /// Sends request `i` once per distinct set of @fromContext values of its entities, each
-    /// with those values and its own entities. `false` when there's nothing to send.
-    /// ponytail: one request per group; an alias per group in one request saves round trips
+    /// Sends request `i`, an entity request with @fromContext values (see `CtxReq`): each
+    /// alias's entities grouped by their values, a wave per group. `false` when there's
+    /// nothing to send.
     #[cold]
     #[inline(never)]
     fn prepare_parts(&mut self, i: u32, out: &mut Vec<Outgoing>) -> bool {
         let program = self.program;
         let r = &program.requests[i as usize];
-        let RequestKind::Entities(aliases) = &r.kind else {
+        let (RequestKind::Entities(aliases), Some(ctx)) = (&r.kind, &r.ctx) else {
             return false;
         };
-        let alias = &aliases[0];
-        if !self.holds(&r.when) || !self.holds(&alias.when) {
+        if !self.holds(&r.when) {
             return false;
+        }
+        let by_type = &ctx.by_type[..];
+        let per: Vec<Vec<Part>> = aliases
+            .iter()
+            .map(|a| self.ctx_groups(a, by_type))
+            .collect();
+        let waves = per.iter().map(Vec::len).max().unwrap_or(0);
+        if waves == 0 {
+            return false;
+        }
+        // the client's variables, the same in every request
+        let mut client = Vec::new();
+        for &v in r.vars.iter() {
+            let Some((a, b)) = self.s.var_spans[v as usize] else {
+                continue;
+            };
+            client.push(b',');
+            client.extend_from_slice(&program.vars[v as usize].json_key);
+            client.extend_from_slice(&self.variables[a as usize..b as usize]);
+        }
+        let n_aliases = aliases.len();
+        let mut targets = vec![Vec::new(); waves * n_aliases];
+        let mut sends: Vec<(u32, Vec<u8>)> = Vec::new();
+        let per_request = if ctx.one_per_wave { 1 } else { GROUP_WAVES };
+        let mut w0 = 0;
+        while w0 < waves {
+            let n = per_request.min(waves - w0);
+            let mut vars = client.clone();
+            let mut head = &r.head[..];
+            for w in w0..w0 + n {
+                let suffix = (n > 1).then_some(w - w0);
+                for (a, alias) in aliases.iter().enumerate() {
+                    let part = per[a].get(w);
+                    let only = match part {
+                        Some(p) if !by_type.is_empty() => {
+                            let (_, h, vars) = &by_type[p.rep as usize];
+                            head = h;
+                            Some(&vars[..])
+                        }
+                        _ => None,
+                    };
+                    write_wave_vars(&mut vars, alias, part, suffix, only);
+                }
+            }
+            let mut body = if n > 1 {
+                let mut body = b"{\"query\":".to_vec();
+                crate::program::json_string(&mut body, &ctx.text(n));
+                body.extend_from_slice(b",\"variables\":{");
+                body
+            } else {
+                head.to_vec()
+            };
+            body.extend_from_slice(vars.get(1..).unwrap_or_default());
+            body.extend_from_slice(b"}}");
+            sends.push((if n > 1 { w0 as u32 | COPIES } else { w0 as u32 }, body));
+            w0 += n;
+        }
+        for (a, groups) in per.into_iter().enumerate() {
+            for (w, part) in groups.into_iter().enumerate() {
+                targets[w * n_aliases + a] = part.targets;
+            }
+        }
+        self.s.targets[i as usize] = targets;
+        self.s.parts_left[i as usize] = sends.len() as u32;
+        let n = program.requests.len() as u32;
+        for (group, body) in sends {
+            self.s.parts.push((i, group));
+            out.push(Outgoing {
+                request: n + self.s.parts.len() as u32 - 1,
+                body,
+            });
+        }
+        true
+    }
+
+    /// The entities of `alias` grouped by their @fromContext values, in first-seen order;
+    /// none when it doesn't run.
+    fn ctx_groups(&mut self, alias: &Alias, by_type: &[TypeSplit]) -> Vec<Part> {
+        if !self.holds(&alias.when) {
+            return Vec::new();
         }
         // the entities with their ancestors
         let mut found: Vec<(u32, u32, u32)> = Vec::new();
@@ -908,16 +1007,18 @@ impl<'p, 's> Run<'p, 's> {
                 self.root, path, 0, &mut chain, vars, pi as u32, &mut found, &mut ancs,
             );
         }
-        // grouped by their values
-        let typename = program.classes[alias.class as usize].typename;
+        let typename = self.program.classes[alias.class as usize].typename;
         let mut by_values: FxMap<Vec<u8>, usize> = FxMap::default();
         let mut groups: Vec<Part> = Vec::new();
         let mut values = Vec::new();
+        let mut spans = Vec::new();
         for &(first, pi, start) in &found {
             values.clear();
+            spans.clear();
             for (v, var) in alias.ctx[pi as usize].iter().enumerate() {
                 values.push(b',');
                 values.extend_from_slice(&var.json_key);
+                let at = values.len() as u32;
                 let anc = ancs[start as usize + v];
                 if !var
                     .sources
@@ -926,13 +1027,23 @@ impl<'p, 's> Run<'p, 's> {
                 {
                     values.extend_from_slice(b"null");
                 }
+                spans.push((at, values.len() as u32));
             }
+            let rep = if !by_type.is_empty() {
+                let r = self.split_type(by_type, typename, first);
+                values.extend_from_slice(&r.to_le_bytes());
+                r
+            } else {
+                0
+            };
             let g = match by_values.get(&values) {
                 Some(&g) => g,
                 None => {
                     by_values.insert(values.clone(), groups.len());
                     groups.push(Part {
                         values: values.clone(),
+                        spans: spans.clone(),
+                        rep,
                         ..Part::default()
                     });
                     groups.len() - 1
@@ -955,54 +1066,15 @@ impl<'p, 's> Run<'p, 's> {
             }
         }
         groups.retain(|g| g.count > 0);
-        if groups.is_empty() {
-            return false;
-        }
-        // the client's variables, the same in every part
-        let mut head = r.head.to_vec();
-        let mut comma = false;
-        for &v in r.vars.iter() {
-            let Some((a, b)) = self.s.var_spans[v as usize] else {
-                continue;
-            };
-            if comma {
-                head.push(b',');
-            }
-            comma = true;
-            head.extend_from_slice(&program.vars[v as usize].json_key);
-            head.extend_from_slice(&self.variables[a as usize..b as usize]);
-        }
-        let n = program.requests.len() as u32;
-        let mut all = std::mem::take(&mut self.s.targets[i as usize]);
-        all.clear();
-        self.s.parts_left[i as usize] = groups.len() as u32;
-        for (g, part) in groups.into_iter().enumerate() {
-            let (vals, reps, targets) = (part.values, part.reps, part.targets);
-            let mut body = head.clone();
-            // the values start with a comma
-            body.extend_from_slice(if comma || vals.is_empty() {
-                &vals
-            } else {
-                &vals[1..]
-            });
-            if comma || !vals.is_empty() {
-                body.push(b',');
-            }
-            body.extend_from_slice(&alias.var_key);
-            body.push(b'[');
-            body.extend_from_slice(&reps);
-            body.extend_from_slice(b"]}}");
-            let request = if g == 0 {
-                i
-            } else {
-                self.s.parts.push((i, g as u32));
-                n + self.s.parts.len() as u32 - 1
-            };
-            out.push(Outgoing { request, body });
-            all.push(targets);
-        }
-        self.s.targets[i as usize] = all;
-        true
+        groups
+    }
+
+    /// The index in `by_type` of the entity at `first`'s type (0 when it isn't there)
+    fn split_type(&self, by_type: &[TypeSplit], typename: u16, first: u32) -> u32 {
+        let Some(n) = self.typename(first, typename) else {
+            return 0;
+        };
+        by_type.iter().position(|(t, _, _)| &**t == n).unwrap_or(0) as u32
     }
 
     /// `collect`'s work for one entity of a request sent in parts: writes its representation
@@ -1196,14 +1268,30 @@ impl<'p, 's> Run<'p, 's> {
                 self.s.found = found;
             }
             RequestKind::Entities(aliases) => {
-                // sent in parts: one alias, the targets are per part
-                let parts = !aliases[0].ctx.is_empty();
-                for (a, alias) in aliases.iter().enumerate() {
-                    let at = if parts { group as usize } else { a };
+                // with @fromContext values the targets are per wave and alias, see
+                // `prepare_parts`
+                let n = aliases.len();
+                let (w0, copies) = match r.ctx {
+                    Some(_) if group & COPIES != 0 => ((group & !COPIES) as usize, GROUP_WAVES),
+                    Some(_) => (group as usize, 1),
+                    None => (0, 1),
+                };
+                for k in 0..copies * n {
+                    let (a, alias) = (k % n, &aliases[k % n]);
+                    let at = if r.ctx.is_some() {
+                        (w0 + k / n) * n + a
+                    } else {
+                        a
+                    };
                     let Some(targets) = self.s.targets[i as usize].get(at) else {
                         continue;
                     };
-                    let list = self.arena.cells[(data_first + alias.field as u32) as usize];
+                    let field = if copies > 1 {
+                        k as u32
+                    } else {
+                        alias.field as u32
+                    };
+                    let list = self.arena.cells[(data_first + field) as usize];
                     let Cell::List { start, len } = list else {
                         continue;
                     };
@@ -1365,3 +1453,48 @@ fn hash(bytes: &[u8]) -> u64 {
 
 #[allow(dead_code)]
 const _: u32 = NO_CLASS;
+
+/// `,"name":value` of `alias`'s @fromContext variables and representations in one wave, each
+/// name with `_{suffix}` when there are copies. Without a group: null values, no entities.
+fn write_wave_vars(
+    out: &mut Vec<u8>,
+    alias: &Alias,
+    part: Option<&Part>,
+    suffix: Option<usize>,
+    only: Option<&[u16]>,
+) {
+    let key = |out: &mut Vec<u8>, json_key: &[u8]| {
+        out.push(b',');
+        match suffix {
+            // `"name":` → `"name_3":`
+            Some(w) => {
+                out.extend_from_slice(&json_key[..json_key.len() - 2]);
+                out.push(b'_');
+                out.extend_from_slice(w.to_string().as_bytes());
+                out.extend_from_slice(b"\":");
+            }
+            None => out.extend_from_slice(json_key),
+        }
+    };
+    let vars = alias.ctx.first().map_or(&[][..], |v| &v[..]);
+    for (k, var) in vars.iter().enumerate() {
+        if only.is_some_and(|o| !o.contains(&(k as u16))) {
+            continue;
+        }
+        key(out, &var.json_key);
+        match part.and_then(|p| {
+            p.spans
+                .get(k)
+                .map(|&(a, b)| &p.values[a as usize..b as usize])
+        }) {
+            Some(v) => out.extend_from_slice(v),
+            None => out.extend_from_slice(b"null"),
+        }
+    }
+    key(out, &alias.var_key);
+    out.push(b'[');
+    if let Some(p) = part {
+        out.extend_from_slice(&p.reps);
+    }
+    out.push(b']');
+}

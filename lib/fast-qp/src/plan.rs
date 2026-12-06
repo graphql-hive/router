@@ -791,6 +791,56 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.spots.push(Spot { kind, ty, field });
     }
 
+    /// Name of the variable carrying @fromContext value `k` of fetch `f`: `__context_<n>`.
+    /// One number per (field, argument, ancestor), counted over the fetches in order and
+    /// skipping names the operation already declares.
+    #[cold]
+    pub fn ctx_name(&self, f: u32, k: usize) -> String {
+        let mut keys: Vec<(u32, u32, u32)> = Vec::new();
+        for x in &self.fetches {
+            for key in &x.ctx {
+                if !keys.contains(key) {
+                    keys.push(*key);
+                }
+            }
+        }
+        let Some(at) = keys
+            .iter()
+            .position(|key| *key == self.fetches[f as usize].ctx[k])
+        else {
+            return String::new();
+        };
+        let mut c = 0usize;
+        let mut name = String::new();
+        for _ in 0..=at {
+            loop {
+                name = format!("__context_{c}");
+                c += 1;
+                if !self.op.vars.iter().any(|(v, _)| self.op.text(*v) == name) {
+                    break;
+                }
+            }
+        }
+        name
+    }
+
+    /// Name of the representations variable of alias `i` in a batched entity request:
+    /// `__batch_reps_<n>`, the `i`-th such name the operation doesn't declare itself.
+    pub fn batch_reps_name(&self, i: usize) -> String {
+        let mut left = i;
+        for c in 0.. {
+            let name = format!("__batch_reps_{c}");
+            if self.op.vars.iter().any(|(v, _)| self.op.text(*v) == name) {
+                continue;
+            }
+            if left == 0 {
+                return name;
+            }
+            left -= 1;
+        }
+        unreachable!()
+    }
+
     /// The operation's root type.
     pub fn root_ty(&self) -> TypeId {
         let s = self.s;
