@@ -586,6 +586,24 @@ impl<'p, 's> Run<'p, 's> {
         self.s.reuse_found = found;
     }
 
+    /// The value of rep field `f` in the object at `first`: its own cell, else the first of
+    /// its aliased ones that's there (`RepField::alts`).
+    #[inline]
+    fn rep_cell(&self, f: &RepField, first: u32) -> Cell {
+        if f.field == NO_FIELD {
+            return Cell::Missing;
+        }
+        let cell = self.arena.cells[(first + f.field as u32) as usize];
+        if cell != Cell::Missing || f.alts.is_empty() {
+            return cell;
+        }
+        f.alts
+            .iter()
+            .map(|&a| self.arena.cells[(first + a as u32) as usize])
+            .find(|c| *c != Cell::Missing)
+            .unwrap_or(Cell::Missing)
+    }
+
     /// Writes `,"name":value` for each field; `false` when one is missing or null.
     fn write_fields(
         &self,
@@ -596,11 +614,7 @@ impl<'p, 's> Run<'p, 's> {
     ) -> bool {
         let mut comma = comma;
         for f in fields {
-            let cell = if f.field == NO_FIELD {
-                Cell::Missing
-            } else {
-                self.arena.cells[(first + f.field as u32) as usize]
-            };
+            let cell = self.rep_cell(f, first);
             if matches!(cell, Cell::Missing | Cell::Null) && !f.nullable {
                 return false;
             }
@@ -675,11 +689,7 @@ impl<'p, 's> Run<'p, 's> {
     /// `h`. `None` where `write_fields` fails.
     fn fingerprint(&self, fields: &[RepField], first: u32, mut h: u64) -> Option<u64> {
         for f in fields {
-            let cell = if f.field == NO_FIELD {
-                Cell::Missing
-            } else {
-                self.arena.cells[(first + f.field as u32) as usize]
-            };
+            let cell = self.rep_cell(f, first);
             if matches!(cell, Cell::Missing | Cell::Null) && !f.nullable {
                 return None;
             }

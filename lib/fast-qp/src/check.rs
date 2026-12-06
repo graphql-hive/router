@@ -175,11 +175,12 @@ impl<'a> C<'a> {
                     }
                     PKind::Added(nm) => (nm, s.names.name(nm)),
                     PKind::Req(i) => {
-                        let (nm, args) = &p.reqf[i as usize];
+                        let (nm, args, tag) = &p.reqf[i as usize];
                         (
                             *nm,
                             &*Box::leak(
-                                crate::plan::req_alias(s.names.name(*nm), args).into_boxed_str(),
+                                crate::plan::req_alias(s.names.name(*nm), args, *tag)
+                                    .into_boxed_str(),
                             ),
                         )
                     }
@@ -361,10 +362,21 @@ impl<'a> C<'a> {
         at: &str,
     ) {
         let p = self.p;
+        // or under one of its aliases per type (`Plan::apart_tags`)
+        let alts: Vec<String> = p
+            .apart_tags
+            .iter()
+            .filter(|x| p.s.names.name(x.0) == key)
+            .map(|x| crate::plan::req_alias(key, "", x.1))
+            .collect();
         let has = |t: TypeId| {
-            self.planned
-                .get(&(path, t, key))
-                .is_some_and(|v| v.iter().any(|f| from.contains(f)))
+            std::iter::once(key)
+                .chain(alts.iter().map(|a| a.as_str()))
+                .any(|k| {
+                    self.planned
+                        .get(&(path, t, k))
+                        .is_some_and(|v| v.iter().any(|f| from.contains(f)))
+                })
         };
         // an interface's key: selected on the interface object, or on every object there
         let ok = has(t) || (!p.s.is_object(t) && p.s.ty(t).possible.iter().any(|&(x, _)| has(x)));

@@ -784,9 +784,9 @@ type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__
 }
 
 #[test]
-fn an_added_field_typed_differently_by_siblings_isnt_run() {
+fn an_added_field_typed_differently_by_siblings_gets_an_alias_per_type() {
     // `n` is `Int!` on A and `Int` on B: both added for @requires in one selection set
-    // would clash, so the plan reports it (the router runs it the usual way)
+    // would clash, so each goes under an alias of its own type
     const APART: &str = r#"
 type Query @join__type(graph: A) { t: I @join__field(graph: A) }
 type Mutation @join__type(graph: A) { a: Int }
@@ -803,7 +803,12 @@ type B implements I @join__implements(graph: A, interface: "I") @join__type(grap
 }
 "#;
     let out = run(APART, "{ t { ... on A { x } ... on B { x } } }");
-    assert!(out.spots > 0);
+    assert_eq!(out.spots, 0);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(
+        out.ops[0].2,
+        "query{t{...on A{__typename id n_811c9dc5_1:n} ...on B{__typename id n_811c9dc5_2:n} __typename}}"
+    );
     // nothing added with that name: planned as usual
     let ok = run(APART, "{ t { id } }");
     assert_eq!(ok.spots, 0);

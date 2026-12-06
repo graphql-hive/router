@@ -662,9 +662,9 @@ impl<'a, 'p> Printer<'a, 'p> {
                             nm
                         }
                         PKind::Req(i) => {
-                            let (nm, args) = &p.reqf[i as usize];
+                            let (nm, args, tag) = &p.reqf[i as usize];
                             let name = s.names.name(*nm);
-                            crate::plan::push_req_alias(head, name, args);
+                            crate::plan::push_req_alias(head, name, args, *tag);
                             head.push(':');
                             head.push_str(name);
                             push_min(head, args);
