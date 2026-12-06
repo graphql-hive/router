@@ -1724,19 +1724,26 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let mut out_key = Vec::new();
             json_string(&mut out_key, name);
             out_key.push(b':');
-            if out
-                .iter()
-                .any(|f: &RepField| f.out.as_ref() == out_key.as_slice())
-            {
-                continue;
-            }
-            let mut fields = Vec::new();
-            let mut on = Vec::new();
             let child = if field == NO_FIELD {
                 NO_CLASS
             } else {
                 self.classes_out[fc as usize].keys[field as usize].child
             };
+            // written already (a key and a @requires under the same field): add what's new
+            // below it, `f { a }` + `f { b }` sends `f { a b }`
+            if let Some(i) = out
+                .iter()
+                .position(|f| f.out.as_ref() == out_key.as_slice())
+            {
+                if child != NO_CLASS && !sub.fields.is_empty() {
+                    let mut fields = std::mem::take(&mut out[i].fields).into_vec();
+                    self.rep_fields(sub, child, nullable, &mut fields);
+                    out[i].fields = fields.into();
+                }
+                continue;
+            }
+            let mut fields = Vec::new();
+            let mut on = Vec::new();
             if child != NO_CLASS && (!sub.fields.is_empty() || !sub.on.is_empty()) {
                 self.rep_fields(sub, child, nullable, &mut fields);
                 for (t, osub) in &sub.on {
