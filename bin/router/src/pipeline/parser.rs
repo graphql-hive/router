@@ -144,35 +144,10 @@ pub async fn parse_operation_with_cache(
             .parse_cache
             .entry(cache_key)
             .or_try_insert_with::<_, ParserCacheError>(async {
-                let mut parsed = match app_state.router_config.limits.max_tokens.as_ref() {
-                    Some(cfg) => safe_parse_operation_with_token_limit(query_str, cfg.n),
-                    _ => safe_parse_operation(query_str),
-                }
-                .map_err(|err| {
-                    if let Some(combine::stream::easy::Error::Message(Info::Static(msg))) =
-                        err.0.errors.first()
-                    {
-                        if *msg == "Token limit exceeded" {
-                            warn!(target: targets::GRAPHQL_PARSING, "token limit exceeded");
-
-                            return ParserCacheError::ValidationErrors(
-                                vec![ValidationError {
-                                    locations: vec![err.0.position],
-                                    message: "Token limit exceeded.".to_string(),
-                                    error_code: "TOKEN_LIMIT_EXCEEDED",
-                                }]
-                                .into(),
-                            );
-                        }
-                    }
-
-                    debug!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to parse GraphQL operation");
-
-                    ParserCacheError::ParseError(Arc::new(err))
-                })?;
-
-                shrink_parsed_operation(&mut parsed);
-
+                let parsed = match fast_parse(app_state, query_str) {
+                    Some(parsed) => parsed,
+                    None => graphql_tools_parse(app_state, query_str)?,
+                };
                 let parsed_arc = Arc::new(parsed);
                 let minified_arc = Arc::new(minify_query(query_str).map_err(|err| {
                     error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify parsed GraphQL operation");
@@ -283,4 +258,48 @@ pub async fn parse_operation_with_cache(
     }
     .instrument(parse_span.clone())
     .await
+}
+
+/// The graphql-tools document from fast-qp's lexer, when no plugins are registered (their hooks
+/// take graphql-tools types) and no token limit is set (graphql-tools' parser counts the tokens).
+/// `None` sends the text to graphql-tools, which gives the parse error.
+fn fast_parse(app_state: &RouterSharedState, query: &str) -> Option<Document<'static, String>> {
+    if app_state.plugins.is_some() || app_state.router_config.limits.max_tokens.is_some() {
+        return None;
+    }
+    let doc = fast_validate::parse(query).ok()?;
+    Some(fast_validate::to_graphql_tools(&doc))
+}
+
+fn graphql_tools_parse(
+    app_state: &RouterSharedState,
+    query_str: &str,
+) -> Result<Document<'static, String>, ParserCacheError> {
+    let mut parsed = match app_state.router_config.limits.max_tokens.as_ref() {
+        Some(cfg) => safe_parse_operation_with_token_limit(query_str, cfg.n),
+        _ => safe_parse_operation(query_str),
+    }
+    .map_err(|err| {
+        if let Some(combine::stream::easy::Error::Message(Info::Static(msg))) = err.0.errors.first()
+        {
+            if *msg == "Token limit exceeded" {
+                warn!(target: targets::GRAPHQL_PARSING, "token limit exceeded");
+
+                return ParserCacheError::ValidationErrors(
+                    vec![ValidationError {
+                        locations: vec![err.0.position],
+                        message: "Token limit exceeded.".to_string(),
+                        error_code: "TOKEN_LIMIT_EXCEEDED",
+                    }]
+                    .into(),
+                );
+            }
+        }
+
+        debug!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to parse GraphQL operation");
+
+        ParserCacheError::ParseError(Arc::new(err))
+    })?;
+    shrink_parsed_operation(&mut parsed);
+    Ok(parsed)
 }
