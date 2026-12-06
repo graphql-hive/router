@@ -5566,8 +5566,22 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
     }
 
+    /// A planner-added field object types side by side type differently: may need an
+    /// alias next to its sibling, which it doesn't get, so the plan isn't run
+    #[inline]
+    fn typed_apart(&mut self, name: u32) {
+        if self.s.typed_apart(name) {
+            self.spot(
+                "planner-added field typed differently by sibling types",
+                NONE,
+                name,
+            );
+        }
+    }
+
     /// The node for planner-added field `n(args)` under `node`.
     fn field_here(&mut self, node: u32, n: u32, args: &str) -> u32 {
+        self.typed_apart(n);
         if !args.is_empty() || self.is_alias(n) {
             let id = self.req_id(n, args);
             return self.find_or_add(node, PKind::Req(id));
@@ -5919,6 +5933,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             c = self.nodes[c as usize].next;
         }
         if c == NONE {
+            self.typed_apart(name);
             c = self.add(node, PKind::Added(name));
         }
         self.ensure_sub(c, sub);
@@ -5934,6 +5949,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     fn ensure_aliased(&mut self, node: u32, name: u32, args: &str, sub: &KeySel) {
+        self.typed_apart(name);
         let id = self.req_id(name, args);
         let c = self.find_or_add(node, PKind::Req(id));
         self.ensure_sub(c, sub);

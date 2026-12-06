@@ -734,3 +734,29 @@ type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__
     assert!(b.contains("@include(if:$c){t3}"), "{b}");
     assert!(!b.contains("t2 t3") && !b.contains("t3 t2"), "{b}");
 }
+
+#[test]
+fn an_added_field_typed_differently_by_siblings_isnt_run() {
+    // `n` is `Int!` on A and `Int` on B: both added for @requires in one selection set
+    // would clash, so the plan reports it (the router runs it the usual way)
+    const APART: &str = r#"
+type Query @join__type(graph: A) { t: I @join__field(graph: A) }
+type Mutation @join__type(graph: A) { a: Int }
+interface I @join__type(graph: A) { id: ID! }
+type A implements I @join__implements(graph: A, interface: "I") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  n: Int! @join__field(graph: A) @join__field(graph: B, external: true)
+  x: Int @join__field(graph: B, requires: "n")
+}
+type B implements I @join__implements(graph: A, interface: "I") @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  n: Int @join__field(graph: A) @join__field(graph: B, external: true)
+  x: Int @join__field(graph: B, requires: "n")
+}
+"#;
+    let out = run(APART, "{ t { ... on A { x } ... on B { x } } }");
+    assert!(out.spots > 0);
+    // nothing added with that name: planned as usual
+    let ok = run(APART, "{ t { id } }");
+    assert_eq!(ok.spots, 0);
+}
