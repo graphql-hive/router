@@ -98,6 +98,7 @@ pub struct Defer {
     pub parent: u32,
 }
 
+#[derive(Clone)]
 pub struct Rep {
     pub ty: TypeId,
     /// key index in the schema
@@ -465,6 +466,15 @@ pub struct Plan<'s, 'o> {
     /// nested replay skipped as already done, so `again` can redo the part
     /// under clashed paths without walking everything again
     placed: Vec<(u32, Ctx, Escape)>,
+    /// plain escapes into entity fetches: (fetch, typed path, response key, unit, type,
+    /// conditions), what `split_branches` rebuilds a fetch from
+    unit_at: Vec<(u32, u32, u32, u32, TypeId, u32)>,
+    /// entity fetches with more than units in them: never split
+    unsplit: FxMap<u32, ()>,
+    /// unit whose escapes are being replayed, and (fetch, parent fetch, unit) for each
+    /// fetch placed from one: a split moves the fetch under the branch holding the unit
+    cur_unit: u32,
+    from_unit: Vec<(u32, u32, u32)>,
     skipped: Vec<(Ctx, Escape, u32, u32)>,
     /// replay filters, as a stack (see `replay`)
     filters: Vec<(TypeId, TypeId)>,
@@ -513,6 +523,10 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         clashed_exact: FxMap::default(),
         fetch_canon: Vec::new(),
         placed: Vec::new(),
+        unit_at: Vec::new(),
+        unsplit: FxMap::default(),
+        cur_unit: NONE,
+        from_unit: Vec::new(),
         skipped: Vec::new(),
         s,
         op,
@@ -572,6 +586,7 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
     if !p.clashed.is_empty() {
         p.again();
     }
+    p.split_branches();
     p.compute_waves();
     p.delay_to_batch();
     p
@@ -1155,6 +1170,211 @@ impl<'s, 'o> Plan<'s, 'o> {
             .sum()
     }
 
+    /// An entity fetch merged from branches under different type conditions that want
+    /// different fields asks every entity for all of them. Each branch gets a fetch of its
+    /// own instead, keyed by its typed path, with only its units (aliases of one request,
+    /// no more waves). Done in place, from what the first pass placed: no second walk.
+    fn split_branches(&mut self) {
+        // only needed here
+        let from_unit = std::mem::take(&mut self.from_unit);
+        let unsplit = std::mem::take(&mut self.unsplit);
+        if self.unit_at.len() < 2 {
+            self.unit_at = Vec::new();
+            return;
+        }
+        let at = std::mem::take(&mut self.unit_at);
+        // bucketed by fetch (counting sort), then only fetches with branches sorted
+        let n = self.fetches.len();
+        let mut start = vec![0u32; n + 1];
+        for x in &at {
+            start[x.0 as usize + 1] += 1;
+        }
+        for i in 0..n {
+            start[i + 1] += start[i];
+        }
+        let mut fill = start.clone();
+        let mut by = vec![(0, 0, 0, 0, NONE, 0); at.len()];
+        for x in &at {
+            let i = &mut fill[x.0 as usize];
+            by[*i as usize] = *x;
+            *i += 1;
+        }
+        drop(at);
+        let mut made: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut held: FxMap<(u32, u32), u32> = FxMap::default();
+        for ef in 0..n {
+            let group = &mut by[start[ef] as usize..start[ef + 1] as usize];
+            let Some(first) = group.first().map(|x| x.1) else {
+                continue;
+            };
+            if group.iter().all(|x| x.1 == first) {
+                continue;
+            }
+            group.sort_unstable_by_key(|x| (x.1 as u64) << 32 | x.2 as u64);
+            let group = &*group;
+            if !unsplit.contains_key(&(ef as u32)) && self.splits(ef as u32, group) {
+                let m = self.split(ef as u32, group, &mut held);
+                made.push((ef as u32, m));
+            }
+        }
+        if made.is_empty() {
+            return;
+        }
+        // what came after a split fetch may read what any of its branches fetched
+        let mut of = vec![NONE; self.fetches.len()];
+        for (i, (ef, _)) in made.iter().enumerate() {
+            of[*ef as usize] = i as u32;
+        }
+        let mut add: Vec<u32> = Vec::new();
+        for x in 0..self.fetches.len() {
+            if of[x] != NONE {
+                continue;
+            }
+            add.clear();
+            let f = &self.fetches[x];
+            for &d in std::iter::once(&f.parent).chain(f.deps.iter()) {
+                if d == NONE || (d as usize) >= of.len() || of[d as usize] == NONE {
+                    continue;
+                }
+                let m = &made[of[d as usize] as usize].1;
+                if !m.contains(&(x as u32)) {
+                    add.extend_from_slice(m);
+                }
+            }
+            if !add.is_empty() {
+                self.fetches[x].deps.extend_from_slice(&add);
+            }
+        }
+        // a fetch planned from a unit hangs under the branch that holds it (its keys are there)
+        for &(f, p, u) in &from_unit {
+            if let Some(&b) = held.get(&(p, u)) {
+                if self.fetches[f as usize].parent == p {
+                    self.fetches[f as usize].parent = b;
+                }
+            }
+        }
+    }
+
+    /// Do the branches in `group` (sorted by typed path) want different fields, and is
+    /// `ef` nothing but their units?
+    fn splits(&self, ef: u32, group: &[(u32, u32, u32, u32, TypeId, u32)]) -> bool {
+        // sorted by typed path, then response key
+        let first = group[0].1;
+        if group[group.len() - 1].1 == first {
+            return false;
+        }
+        // each branch's keys (deduped) next to the first one's
+        let keys_of = |from: usize| {
+            let rel = group[from].1;
+            let n = group[from..].iter().take_while(|x| x.1 == rel).count();
+            (n, &group[from..from + n])
+        };
+        let same = |a: &[(u32, u32, u32, u32, TypeId, u32)],
+                    b: &[(u32, u32, u32, u32, TypeId, u32)]| {
+            let mut ka = a.iter().map(|x| x.2);
+            let mut kb = b.iter().map(|x| x.2);
+            let (mut pa, mut pb) = (NONE, NONE);
+            loop {
+                let na = ka.find(|&k| k != pa);
+                let nb = kb.find(|&k| k != pb);
+                if na != nb {
+                    return false;
+                }
+                let Some(k) = na else { return true };
+                (pa, pb) = (k, k);
+            }
+        };
+        let (n0, k0) = keys_of(0);
+        let mut at = n0;
+        let mut differ = false;
+        while at < group.len() {
+            let (n, k) = keys_of(at);
+            if !same(k0, k) {
+                differ = true;
+                break;
+            }
+            at += n;
+        }
+        if !differ {
+            return false;
+        }
+        let f = &self.fetches[ef as usize];
+        if f.req || f.query || !f.ctx.is_empty() || f.defer != NONE || !f.is_entity() {
+            return false;
+        }
+        // on / conditions / units only, and every unit one of the group's
+        let mut units = Vec::new();
+        if !self.only_units(f.root, &mut units) {
+            return false;
+        }
+        units.sort_unstable();
+        units.dedup();
+        let mut want: Vec<u32> = group.iter().map(|x| x.3).collect();
+        want.sort_unstable();
+        want.dedup();
+        units == want
+    }
+
+    fn only_units(&self, n: u32, units: &mut Vec<u32>) -> bool {
+        self.children(n).all(|c| match self.nodes[c as usize].kind {
+            PKind::Unit(u, _) => {
+                units.push(u);
+                true
+            }
+            PKind::On(_) | PKind::Cond(_) => self.only_units(c, units),
+            _ => false,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn split(
+        &mut self,
+        ef: u32,
+        group: &[(u32, u32, u32, u32, TypeId, u32)],
+        held: &mut FxMap<(u32, u32), u32>,
+    ) -> Vec<u32> {
+        let (sg, parent) = (
+            self.fetches[ef as usize].sg,
+            self.fetches[ef as usize].parent,
+        );
+        let mut made = Vec::new();
+        let mut j = 0;
+        while j < group.len() {
+            let rel = group[j].1;
+            let end = j + group[j..].iter().take_while(|x| x.1 == rel).count();
+            let f = if j == 0 {
+                let root = self.add(NONE, PKind::Root);
+                let x = &mut self.fetches[ef as usize];
+                x.root = root;
+                x.path = rel;
+                ef
+            } else {
+                let f = self.new_fetch(sg, parent, rel, false);
+                self.fetches[f as usize].reps = self.fetches[ef as usize].reps.clone();
+                self.fetches[f as usize].deps = self.fetches[ef as usize].deps.clone();
+                made.push(f);
+                f
+            };
+            for &(_, _, _, unit, ty, conds) in &group[j..end] {
+                held.entry((ef, unit)).or_insert(f);
+                let root = self.fetches[f as usize].root;
+                let mut node = self.find_or_add(root, PKind::On(ty));
+                for span in self.cond_list(conds) {
+                    node = self.find_cond(node, span);
+                }
+                if !self
+                    .children(node)
+                    .any(|c| matches!(self.nodes[c as usize].kind, PKind::Unit(u, _) if u == unit))
+                {
+                    self.add(node, PKind::Unit(unit, ty));
+                }
+            }
+            j = end;
+        }
+        made
+    }
+
     /// Second pass: the fetches again, with type conditions kept in the paths
     /// that clashed. Planned pieces, fragments and units don't depend on how
     /// fetches are keyed, so they're all reused; only the fetch walk reruns.
@@ -1212,6 +1432,22 @@ impl<'s, 'o> Plan<'s, 'o> {
                 *d = next;
                 next += 1;
             }
+        }
+        self.unit_at.retain_mut(|x| {
+            x.0 = id[x.0 as usize];
+            x.0 != NONE
+        });
+        self.from_unit.retain_mut(|x| {
+            (x.0, x.1) = (id[x.0 as usize], id[x.1 as usize]);
+            x.0 != NONE && x.1 != NONE
+        });
+        if !self.unsplit.is_empty() {
+            self.unsplit = self
+                .unsplit
+                .keys()
+                .filter(|&&f| id[f as usize] != NONE)
+                .map(|&f| (id[f as usize], ()))
+                .collect();
         }
         let mut f = 0;
         self.fetches.retain(|_| {
@@ -3481,6 +3717,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         if !self.stats.second_pass {
             self.placed.push((ef, c, e));
         }
+        if self.cur_unit != NONE && ef != c.fetch {
+            self.from_unit.push((ef, c.fetch, self.cur_unit));
+        }
         if !e.req && !e.hop && !e.query {
             self.add_rep(ef, e.ty, e.key, NONE, e.at);
         }
@@ -3501,6 +3740,16 @@ impl<'s, 'o> Plan<'s, 'o> {
         // The escaped field is planned once per (field, subgraph, type) like a
         // fragment; here we only point at it and replay its own escapes.
         let (unit, (a, b)) = self.escape_unit(e.field, e.sg, e.ty);
+        if here || e.req || e.hop || e.query || e.defer != NONE {
+            self.unsplit.insert(ef, ());
+        } else {
+            let key = if e.field & TAGS == 0 {
+                self.op.fields[e.field as usize].key
+            } else {
+                e.field
+            };
+            self.unit_at.push((ef, e.rel, key, unit, e.ty, e.conds));
+        }
         if !self.stashed.is_empty() {
             if let Some(sp) = self.stashed.remove(&unit) {
                 self.spots.extend(sp);
@@ -3563,7 +3812,9 @@ impl<'s, 'o> Plan<'s, 'o> {
             on: NONE,
             defer: NONE,
         };
+        let prev = std::mem::replace(&mut self.cur_unit, unit);
         self.replay_one(ec, (a, b), e.rel, NONE, (e.ty, e.ty), NONE);
+        self.cur_unit = prev;
     }
 
     /// Escapes right under field `fid` with no key from here: fetched with
