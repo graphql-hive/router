@@ -152,6 +152,7 @@ fn print_request(
         keys.push(std::mem::take(&mut pr.keys));
     } else {
         let single = r.aliases.len() == 1;
+        let taken = p.batch_reps_taken();
         body.push('{');
         for (i, a) in r.aliases.iter().enumerate() {
             pr.out.clear();
@@ -166,6 +167,10 @@ fn print_request(
             }
             if single {
                 body.push_str("_entities(representations:$representations)");
+            } else if !taken {
+                body.push_str(&format!(
+                    "_e{i}:_entities(representations:$__batch_reps_{i})"
+                ));
             } else {
                 body.push_str(&format!(
                     "_e{i}:_entities(representations:${})",
@@ -201,7 +206,13 @@ fn print_request(
     if r.entity && r.aliases.len() == 1 {
         vars.push("$representations:[_Any!]!".into());
     } else if r.entity {
-        vars.extend((0..r.aliases.len()).map(|i| format!("${}:[_Any!]!", p.batch_reps_name(i))));
+        if p.batch_reps_taken() {
+            vars.extend(
+                (0..r.aliases.len()).map(|i| format!("${}:[_Any!]!", p.batch_reps_name(i))),
+            );
+        } else {
+            vars.extend((0..r.aliases.len()).map(|i| format!("$__batch_reps_{i}:[_Any!]!")));
+        }
     }
     let used = used_vars(&body, &frag_text);
     let mut var_ids = Vec::new();

@@ -824,9 +824,21 @@ impl<'s, 'o> Plan<'s, 'o> {
         name
     }
 
+    /// Whether the operation declares a `__batch_reps_*` variable of its own, so the batch
+    /// names have to go around it (see `batch_reps_name`)
+    pub fn batch_reps_taken(&self) -> bool {
+        self.op
+            .vars
+            .iter()
+            .any(|v| self.op.text(v.0).starts_with("__batch_reps_"))
+    }
+
     /// Name of the representations variable of alias `i` in a batched entity request:
     /// `__batch_reps_<n>`, the `i`-th such name the operation doesn't declare itself.
     pub fn batch_reps_name(&self, i: usize) -> String {
+        if !self.batch_reps_taken() {
+            return format!("__batch_reps_{i}");
+        }
         let mut left = i;
         for c in 0.. {
             let name = format!("__batch_reps_{c}");
