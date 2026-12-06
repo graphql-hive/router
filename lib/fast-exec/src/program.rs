@@ -150,6 +150,290 @@ pub struct Request {
     /// A mutation's root request: the root cells its fields fill. The next one only goes when
     /// these didn't make `data` null.
     pub root_cells: Box<[u16]>,
+    /// An entity request with @fromContext values: how it goes out when they make several
+    /// groups of entities
+    pub ctx: Option<Box<CtxReq>>,
+}
+
+/// (quoted type name, request head, the variables it declares), see `CtxReq::by_type`
+pub type TypeSplit = (Box<[u8]>, Box<[u8]>, Box<[u16]>);
+
+/// Most waves of @fromContext groups one request carries.
+/// ponytail: a fixed cap so `CtxReq::class` is static; more waves go in more requests
+pub const GROUP_WAVES: usize = 64;
+
+/// How an entity request with @fromContext values goes out. Each alias's entities are
+/// grouped by their values; wave `w` takes every alias's group `w` (an alias out of groups
+/// sends no entities and null values). One wave is the plain request. More go in one request
+/// with a copy of the aliases, variables and fragments per wave, `_{w}` added to their names:
+/// `_entities_3:_entities(representations:$representations_3)`.
+pub struct CtxReq {
+    /// A variable is non-null, so a wave can't leave it null: one plain request per wave
+    pub one_per_wave: bool,
+    /// `data` of a request with copies: alias `a` of copy `k` at key `k * aliases + a`
+    pub class: u32,
+    /// The operation's own variable definitions, the same in every copy
+    pub shared: Box<str>,
+    /// The copied parts, `\u{1}` where the wave number goes
+    pub defs: Box<str>,
+    pub fields: Box<str>,
+    pub frags: Box<str>,
+    /// One alias with non-null variables and several types: per type (quoted name), the
+    /// request head (`{"query":…,"variables":{`) with only that type's parts, and the variables
+    /// it declares (indexes into the alias's). A null for another type's variable would fail
+    /// the request.
+    pub by_type: Box<[TypeSplit]>,
+}
+
+impl CtxReq {
+    /// The text with copies for waves `0..n`
+    pub fn text(&self, n: usize) -> String {
+        let mut s = String::with_capacity(
+            16 + n * (self.defs.len() + self.fields.len() + self.frags.len() + 8),
+        );
+        s.push_str("query(");
+        s.push_str(&self.shared);
+        for w in 0..n {
+            if !s.ends_with('(') {
+                s.push(',');
+            }
+            push_wave(&mut s, &self.defs, w);
+        }
+        s.push_str("){");
+        for w in 0..n {
+            if w > 0 {
+                s.push(' ');
+            }
+            push_wave(&mut s, &self.fields, w);
+        }
+        s.push('}');
+        for w in 0..n {
+            push_wave(&mut s, &self.frags, w);
+        }
+        s
+    }
+}
+
+fn push_wave(s: &mut String, tpl: &str, w: usize) {
+    let mut parts = tpl.split('\u{1}');
+    s.push_str(parts.next().unwrap_or(""));
+    for part in parts {
+        s.push_str(&w.to_string());
+        s.push_str(part);
+    }
+}
+
+/// The copied parts of `text`, an entity request (`query(<defs>){<fields>}<fragments>`):
+/// (shared definitions, copied ones, fields, fragments). `grouped` are the variables each copy
+/// gets its own of. `None` when the text isn't of that shape.
+fn ctx_template(text: &str, grouped: &[String]) -> Option<(String, String, String, String)> {
+    let rest = text.strip_prefix("query(")?;
+    let close = matching(rest, b'(', b')')?;
+    let (defs, rest) = (&rest[..close], rest[close + 1..].strip_prefix('{')?);
+    let close = matching(rest, b'{', b'}')?;
+    let (fields, frags) = (&rest[..close], &rest[close + 1..]);
+    let frag_names: Vec<&str> = frags
+        .match_indices("fragment ")
+        .map(|(i, _)| {
+            let s = &frags[i + 9..];
+            &s[..s
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(s.len())]
+        })
+        .collect();
+    let (mut shared, mut copied) = (Vec::new(), Vec::new());
+    for def in split_top(defs, b',') {
+        let name = def.strip_prefix('$')?.split(':').next()?;
+        if grouped.iter().any(|g| g == name) {
+            copied.push(format!("${name}_\u{1}{}", &def[1 + name.len()..]));
+        } else {
+            shared.push(def.to_string());
+        }
+    }
+    let mut out_fields = Vec::new();
+    for field in split_top(fields, b' ') {
+        // `_e3:_entities(...)` or `_entities(...)`
+        let (key, call) = match field.split_once(':') {
+            Some((k, c)) if !k.contains('(') => (k, c),
+            _ => ("_entities", field),
+        };
+        out_fields.push(format!(
+            "{key}_\u{1}:{}",
+            wave_names(call, grouped, &frag_names)
+        ));
+    }
+    Some((
+        shared.join(","),
+        copied.join(","),
+        out_fields.join(" "),
+        wave_names(frags, grouped, &frag_names),
+    ))
+}
+
+/// `text`, an entity request, without the `... on T` parts for the types of `all` other
+/// than `name` (quoted) and without definitions of the variables that leaves unused.
+fn only_types(text: &str, name: &[u8], all: &[&[u8]]) -> Option<String> {
+    const CALL: &str = "_entities(representations:$representations){";
+    let at = text.find(CALL)? + CALL.len();
+    let close = at + matching(&text[at..], b'{', b'}')?;
+    let quoted = |t: &str| format!("\"{t}\"");
+    // `...on T{…}` has a space at the top: put the pieces back together
+    let inner = &text[at..close];
+    let mut items: Vec<&str> = Vec::new();
+    let mut glue = false;
+    for piece in split_top(inner, b' ') {
+        match items.last_mut() {
+            Some(last) if glue => {
+                let start = last.as_ptr() as usize - inner.as_ptr() as usize;
+                let end = piece.as_ptr() as usize - inner.as_ptr() as usize + piece.len();
+                *last = &inner[start..end];
+            }
+            _ => items.push(piece),
+        }
+        glue = piece == "...on";
+    }
+    let kept: Vec<&str> = items
+        .into_iter()
+        .filter(|item| {
+            let Some(rest) = item.strip_prefix("...on ") else {
+                return true;
+            };
+            let ty = quoted(&rest[..rest.find(['{', ' ']).unwrap_or(rest.len())]);
+            let ty = ty.as_bytes();
+            name == ty || !all.contains(&ty)
+        })
+        .collect();
+    let body = format!("{}{}{}", &text[..at], kept.join(" "), &text[close..]);
+    // drop definitions of what's no longer used
+    let rest = body.strip_prefix("query(")?;
+    let end = matching(rest, b'(', b')')?;
+    let after = &rest[end + 1..];
+    let defs: Vec<&str> = split_top(&rest[..end], b',')
+        .into_iter()
+        .filter(|d| {
+            let n = d.trim_start_matches('$').split(':').next().unwrap_or("");
+            uses_var(after, n)
+        })
+        .collect();
+    Some(if defs.is_empty() {
+        format!("query{after}")
+    } else {
+        format!("query({}){after}", defs.join(","))
+    })
+}
+
+/// Whether `text` has `$name` (the whole name)
+fn uses_var(text: &str, name: &str) -> bool {
+    let pat = format!("${name}");
+    text.match_indices(&pat).any(|(i, _)| {
+        !text[i + pat.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Where the bracket opened before `s` closes (strings skipped)
+fn matching(s: &str, open: u8, close: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut depth, mut i) = (0usize, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => i = skip_string(b, i),
+            c if c == open => depth += 1,
+            c if c == close => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index of the closing quote of the string starting at `i` (block strings too)
+fn skip_string(b: &[u8], i: usize) -> usize {
+    if b[i..].starts_with(b"\"\"\"") {
+        let mut j = i + 3;
+        while j < b.len() && !b[j..].starts_with(b"\"\"\"") {
+            j += if b[j] == b'\\' { 2 } else { 1 };
+        }
+        return (j + 2).min(b.len());
+    }
+    let mut j = i + 1;
+    while j < b.len() && b[j] != b'"' {
+        j += if b[j] == b'\\' { 2 } else { 1 };
+    }
+    j
+}
+
+/// `s` split at `sep` outside brackets and strings
+fn split_top(s: &str, sep: u8) -> Vec<&str> {
+    let b = s.as_bytes();
+    let (mut out, mut depth, mut start, mut i) = (Vec::new(), 0i32, 0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => i = skip_string(b, i),
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth -= 1,
+            c if c == sep && depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// `s` with each `$v` of `grouped` and each fragment of `frags` (spread or defined) given
+/// the wave mark
+fn wave_names(s: &str, grouped: &[String], frags: &[&str]) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 16);
+    let (mut i, mut copied) = (0, 0);
+    let name_at = |j: usize| {
+        let end = s[j..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(s.len(), |e| j + e);
+        (&s[j..end], end)
+    };
+    while i < b.len() {
+        let mark = match b[i] {
+            b'"' => {
+                i = skip_string(b, i) + 1;
+                continue;
+            }
+            b'$' => {
+                let (n, end) = name_at(i + 1);
+                grouped.iter().any(|g| g == n).then_some(end)
+            }
+            b'.' if s[i..].starts_with("...") => {
+                let (n, end) = name_at(i + 3);
+                frags.contains(&n).then_some(end)
+            }
+            b'f' if s[i..].starts_with("fragment ") && (i == 0 || b[i - 1] == b' ') => {
+                let (n, end) = name_at(i + 9);
+                frags.contains(&n).then_some(end)
+            }
+            _ => None,
+        };
+        match mark {
+            Some(end) => {
+                out.push_str(&s[copied..end]);
+                out.push_str("_\u{1}");
+                copied = end;
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out.push_str(&s[copied..]);
+    out
 }
 
 pub enum RequestKind {
@@ -187,6 +471,8 @@ pub struct CtxVar {
     /// Steps from the ancestor to the value, one list per way to it (`... on` parts): the first
     /// that leads somewhere wins, null when none does
     pub sources: Box<[Path]>,
+    /// Its type is non-null
+    pub non_null: bool,
 }
 
 /// An entity target whose representation matches an object at one of the sources is the same
@@ -1408,6 +1694,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             } else {
                 Box::default()
             };
+            let mut ctx = None;
             let (when, class, kind) = if !r.entity {
                 let when = self.when(&r.aliases[0].fetches);
                 if at_root {
@@ -1439,12 +1726,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         name.push_str("_entities");
                         var_key.extend_from_slice(b"\"representations\":");
                     } else {
-                        let n = a.to_string();
                         name.push_str("_e");
-                        name.push_str(&n);
-                        var_key.extend_from_slice(b"\"__batch_reps_");
-                        var_key.extend_from_slice(n.as_bytes());
-                        var_key.extend_from_slice(b"\":");
+                        name.push_str(&a.to_string());
+                        json_string(&mut var_key, &p.batch_reps_name(a));
+                        var_key.push(b':');
                     }
                     let reps = self.reps(&alias.fetches, class);
                     let mut paths: Vec<Path> = Vec::new();
@@ -1469,6 +1754,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         reps: reps.into(),
                     });
                 }
+                ctx = self.ctx_req(&r.text, &aliases, &data_keys);
                 // `data` of an entity request: one key per alias
                 let class = self.classes_out.len() as u32;
                 self.classes_out.push(Class {
@@ -1492,6 +1778,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 when,
                 class,
                 kind,
+                ctx,
             });
             closures.push(closure);
         }
@@ -1502,6 +1789,74 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             out[i].dependents = dependents.into();
         }
         out
+    }
+
+    /// How an entity request with @fromContext values goes out, `None` without any
+    #[cold]
+    fn ctx_req(&mut self, text: &str, aliases: &[Alias], data_keys: &[Key]) -> Option<Box<CtxReq>> {
+        if aliases.iter().all(|a| a.ctx.is_empty()) {
+            return None;
+        }
+        let name = |k: &[u8]| String::from_utf8_lossy(&k[1..k.len() - 2]).into_owned();
+        let mut grouped = Vec::new();
+        let mut one_per_wave = false;
+        for a in aliases {
+            grouped.push(name(&a.var_key));
+            for v in a.ctx.iter().flatten() {
+                grouped.push(name(&v.json_key));
+                one_per_wave |= v.non_null;
+            }
+        }
+        let tpl = ctx_template(text, &grouped);
+        let (shared, defs, fields, frags) = tpl.unwrap_or_default();
+        let mut keys = Vec::with_capacity(GROUP_WAVES * aliases.len());
+        for k in 0..GROUP_WAVES {
+            for (a, alias) in aliases.iter().enumerate() {
+                keys.push(Key::new(
+                    &format!("{}_{k}", data_keys[a].name()),
+                    alias.class,
+                ));
+            }
+        }
+        let class = self.classes_out.len() as u32;
+        self.classes_out.push(Class {
+            keys: keys.into(),
+            typename: NO_FIELD,
+            guesses: 0,
+        });
+        let mut by_type = Vec::new();
+        let all: Vec<&[u8]> = aliases
+            .iter()
+            .flat_map(|a| a.reps.iter().flat_map(|r| r.names.iter().map(|n| &n[..])))
+            .collect();
+        if one_per_wave && aliases.len() == 1 && all.len() > 1 {
+            let alias = &aliases[0];
+            for &ty in &all {
+                let Some(text) = only_types(text, ty, &all) else {
+                    by_type.clear();
+                    break;
+                };
+                let mut head = b"{\"query\":".to_vec();
+                json_string(&mut head, &text);
+                head.extend_from_slice(b",\"variables\":{");
+                let vars: Vec<u16> = alias.ctx[0]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| uses_var(&text, &name(&v.json_key)))
+                    .map(|(k, _)| k as u16)
+                    .collect();
+                by_type.push((ty.into(), head.into(), vars.into()));
+            }
+        }
+        Some(Box::new(CtxReq {
+            by_type: by_type.into(),
+            one_per_wave: one_per_wave || fields.is_empty(),
+            class,
+            shared: shared.into(),
+            defs: defs.into(),
+            fields: fields.into(),
+            frags: frags.into(),
+        }))
     }
 
     /// The @fromContext variables of each fetch, empty when none has any.
@@ -1521,7 +1876,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let (p, s) = (self.p, self.s);
         let x = &p.fetches[f as usize];
         let mut out = Vec::new();
-        for &(fd, j, anc) in &x.ctx {
+        for (k, &(fd, j, anc)) in x.ctx.iter().enumerate() {
             let a = &s.ctx_args[&(fd, x.sg)][j as usize];
             let mut depth = 0u16;
             let mut n = anc;
@@ -1531,15 +1886,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             let class = self.path_class(anc);
             let class = self.final_class(class);
+            // only an ancestor of a type that sets the context gives a value: one above can be
+            // of another type, the value then comes from a farther one or is null
+            let sets = s
+                .ctx_of
+                .get(&p.path_type(anc))
+                .is_some_and(|c| c.contains(&a.ctx));
+            let on = if !sets
+                && class != NO_CLASS
+                && self.classes_out[class as usize].typename != NO_FIELD
+            {
+                self.ctx_type_set(a.ctx)
+            } else {
+                NO_SET
+            };
             let mut sources = Vec::new();
-            self.ctx_sources(&a.sel, class, NO_SET, &mut Vec::new(), &mut sources);
+            self.ctx_sources(&a.sel, class, on, &mut Vec::new(), &mut sources);
             let mut json_key = Vec::new();
-            json_string(&mut json_key, &fast_qp::print::ctx_var(fd, j as usize));
+            json_string(&mut json_key, &p.ctx_name(f, k));
             json_key.push(b':');
             out.push(CtxVar {
                 json_key: json_key.into(),
                 depth,
                 sources: sources.into(),
+                non_null: a.ty.ends_with('!'),
             });
         }
         out.into()
@@ -1558,9 +1928,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if class == NO_CLASS {
             return;
         }
-        for (n, sub) in &sel.fields {
+        for (i, (n, sub)) in sel.fields.iter().enumerate() {
+            // where the planner wrote it: under its own name, or aliased when a client field
+            // took the name
+            let args = sel.fargs.get(i).map_or("", |a| a.as_str());
+            let key: std::borrow::Cow<str> = if !args.is_empty() || self.p.is_alias(*n) {
+                self.p.added_key(*n, args).into()
+            } else {
+                s.names.name(*n).into()
+            };
             let keys = &self.classes_out[class as usize].keys;
-            let field = Key::index_in(keys, s.names.name(*n));
+            let mut field = Key::index_in(keys, &key);
+            if field == NO_FIELD && key == "__typename" {
+                field = self.classes_out[class as usize].typename;
+            }
             if field == NO_FIELD {
                 continue;
             }
@@ -1780,6 +2161,27 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
         }
         out.into()
+    }
+
+    /// The names of the types that set context `cx`, and of their object types
+    #[cold]
+    fn ctx_type_set(&mut self, cx: u32) -> u32 {
+        let s = self.s;
+        let mut names: Vec<Box<[u8]>> = Vec::new();
+        for (&t, cxs) in s.ctx_of.iter() {
+            if !cxs.contains(&cx) {
+                continue;
+            }
+            names.push(quoted(s.type_name(t)));
+            for &o in s.possible_all(t) {
+                names.push(quoted(s.type_name(o)));
+            }
+        }
+        names.sort();
+        names.dedup();
+        let id = self.type_sets.len() as u32;
+        self.type_sets.push(names.into());
+        id
     }
 
     /// The names of `t` and its object types

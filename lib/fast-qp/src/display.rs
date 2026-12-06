@@ -278,13 +278,13 @@ impl Out {
         let mut head = false;
         for &f in fetches {
             let x = &p.fetches[f as usize];
-            for &(fd, j, anc) in &x.ctx {
+            for (k, &(fd, j, anc)) in x.ctx.iter().enumerate() {
                 if !head {
                     let _ = writeln!(self.out, "{ind}context");
                     head = true;
                 }
                 let a = &p.s.ctx_args[&(fd, x.sg)][j as usize];
-                let _ = write!(self.out, "{inner}$contextualArgument_{fd}_{j} = ");
+                let _ = write!(self.out, "{inner}${} = ", p.ctx_name(f, k));
                 self.path(p, anc);
                 self.out.push_str(" { ");
                 push_key(&mut self.out, p, &a.sel);

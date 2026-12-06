@@ -275,11 +275,12 @@ impl FastSchema {
             } else {
                 // one alias at several paths is written as a single `_entities` call
                 let text = if r.aliases.len() == 1 {
+                    let reps = p.batch_reps_name(0);
                     r.text
-                        .replacen("$representations:", "$__batch_reps_0:", 1)
+                        .replacen("$representations:", &format!("${reps}:"), 1)
                         .replacen(
                             "_entities(representations:$representations)",
-                            "_e0:_entities(representations:$__batch_reps_0)",
+                            &format!("_e0:_entities(representations:${reps})"),
                             1,
                         )
                 } else {
@@ -300,7 +301,7 @@ impl FastSchema {
                     let run_if = run_if(&p, &alias.fetches)?;
                     aliases.push(EntityBatchAlias {
                         alias: name,
-                        representations_variable_name: format!("__batch_reps_{a}"),
+                        representations_variable_name: p.batch_reps_name(a),
                         merge_paths: merge_paths.into(),
                         requires: RequiresSelectionSet::from(&requires(&p, &alias.fetches)?),
                         input_rewrites: None,

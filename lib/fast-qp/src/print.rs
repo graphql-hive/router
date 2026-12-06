@@ -59,14 +59,14 @@ pub fn requests(p: &Plan) -> Vec<Request> {
         let body = cls.id[x.root as usize];
         // ponytail: a fetch with @fromContext values goes alone, so the executor can send one
         // request per group of values. Batch them (an alias per group) if it shows up.
+        // fetches with @fromContext values batch only with each other
         let same = out.last_mut().filter(|r| {
             x.is_entity()
-                && x.ctx.is_empty()
                 && r.entity
                 && r.sg == x.sg
                 && r.wave == x.wave
                 && r.defer == x.defer
-                && p.fetches[r.aliases[0].fetches[0] as usize].ctx.is_empty()
+                && x.ctx.is_empty() == p.fetches[r.aliases[0].fetches[0] as usize].ctx.is_empty()
         });
         let req = match same {
             Some(r) => r,
@@ -84,7 +84,12 @@ pub fn requests(p: &Plan) -> Vec<Request> {
                 out.last_mut().unwrap()
             }
         };
-        match req.aliases.iter_mut().find(|a| a.body == body) {
+        // each @fromContext fetch keeps its own alias: its own variables
+        match req
+            .aliases
+            .iter_mut()
+            .find(|a| a.body == body && x.ctx.is_empty())
+        {
             Some(a) => a.fetches.push(f),
             None => req.aliases.push(Alias {
                 fetches: vec![f],
@@ -94,6 +99,10 @@ pub fn requests(p: &Plan) -> Vec<Request> {
         }
     }
     for r in out.iter_mut() {
+        if !p.fetches[r.aliases[0].fetches[0] as usize].ctx.is_empty() {
+            // the later fetch first, the order the other planner batches them in
+            r.aliases.reverse();
+        }
         let (text, keys, pieces, vars) = print_request(p, &cls, r);
         r.text = text;
         r.pieces = pieces;
@@ -146,8 +155,12 @@ fn print_request(
         body.push('{');
         for (i, a) in r.aliases.iter().enumerate() {
             pr.out.clear();
-            pr.set(p.fetches[a.fetches[0] as usize].root, NONE);
+            let f = a.fetches[0];
+            pr.set(p.fetches[f as usize].root, NONE);
             keys.push(std::mem::take(&mut pr.keys));
+            if !p.fetches[f as usize].ctx.is_empty() {
+                pr.out = ctx_rename(p, f, &pr.out);
+            }
             if i > 0 {
                 body.push(' ');
             }
@@ -155,7 +168,8 @@ fn print_request(
                 body.push_str("_entities(representations:$representations)");
             } else {
                 body.push_str(&format!(
-                    "_e{i}:_entities(representations:$__batch_reps_{i})"
+                    "_e{i}:_entities(representations:${})",
+                    p.batch_reps_name(i)
                 ));
             }
             body.push_str(&pr.out);
@@ -177,11 +191,17 @@ fn print_request(
         ));
         i += 1;
     }
+    // ponytail: a fragment shared by @fromContext fetches gets the first one's names
+    for a in &r.aliases {
+        if !p.fetches[a.fetches[0] as usize].ctx.is_empty() {
+            frag_text = ctx_rename(p, a.fetches[0], &frag_text);
+        }
+    }
     let mut vars: Vec<String> = Vec::new();
     if r.entity && r.aliases.len() == 1 {
         vars.push("$representations:[_Any!]!".into());
     } else if r.entity {
-        vars.extend((0..r.aliases.len()).map(|i| format!("$__batch_reps_{i}:[_Any!]!")));
+        vars.extend((0..r.aliases.len()).map(|i| format!("${}:[_Any!]!", p.batch_reps_name(i))));
     }
     let used = used_vars(&body, &frag_text);
     let mut var_ids = Vec::new();
@@ -194,7 +214,7 @@ fn print_request(
         }
     }
     if !p.s.ctx_args.is_empty() {
-        ctx_vars(p, r.sg, &used, &mut vars);
+        ctx_vars(p, r, &used, &mut vars);
     }
     // a root query merged in at a path is a query whatever the operation
     let at_root = !r.entity
@@ -239,9 +259,32 @@ fn no_defer(text: &str) -> String {
     out
 }
 
-/// Name of the variable that carries @fromContext argument `j` of field `fd`.
-pub fn ctx_var(fd: u32, j: usize) -> String {
+/// Name of the variable that carries @fromContext argument `j` of field `fd` while printing;
+/// `ctx_rename` swaps it for the plan's `__context_<n>` after.
+fn ctx_var(fd: u32, j: usize) -> String {
     format!("contextualArgument_{fd}_{j}")
+}
+
+/// `text` with each `$contextualArgument_<fd>_<j>` of fetch `f` named by `Plan::ctx_name`.
+#[cold]
+fn ctx_rename(p: &Plan, f: u32, text: &str) -> String {
+    let mut out = text.to_string();
+    for (k, &(fd, j, _)) in p.fetches[f as usize].ctx.iter().enumerate() {
+        let from = format!("${}", ctx_var(fd, j as usize));
+        let to = format!("${}", p.ctx_name(f, k));
+        let mut next = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(&from) {
+            let end = i + from.len();
+            let whole = !rest[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            next.push_str(&rest[..i]);
+            next.push_str(if whole { &to } else { &from });
+            rest = &rest[end..];
+        }
+        next.push_str(rest);
+        out = next;
+    }
+    out
 }
 
 /// Adds a field's @fromContext arguments (as variables) to what's written.
@@ -271,24 +314,23 @@ fn ctx_args(p: &Plan, sg: Sg, ty: TypeId, name: u32, head: &mut String) {
 
 /// Definitions of the @fromContext variables a request uses.
 #[cold]
-fn ctx_vars(p: &Plan, sg: Sg, used: &[&str], vars: &mut Vec<String>) {
-    let mut seen: Vec<&str> = Vec::new();
-    for u in used {
-        let Some(rest) = u.strip_prefix("contextualArgument_") else {
-            continue;
-        };
-        if seen.contains(u) {
-            continue;
-        }
-        seen.push(u);
-        let Some((fd, j)) = rest.split_once('_') else {
-            continue;
-        };
-        let (Ok(fd), Ok(j)) = (fd.parse::<u32>(), j.parse::<usize>()) else {
-            continue;
-        };
-        if let Some(a) = p.s.ctx_args.get(&(fd, sg)).and_then(|v| v.get(j)) {
-            vars.push(format!("${u}:{}", a.ty));
+fn ctx_vars(p: &Plan, r: &Request, used: &[&str], vars: &mut Vec<String>) {
+    let mut seen: Vec<String> = Vec::new();
+    for a in &r.aliases {
+        let x = &p.fetches[a.fetches[0] as usize];
+        for (k, &(fd, j, _)) in x.ctx.iter().enumerate() {
+            let name = p.ctx_name(a.fetches[0], k);
+            if seen.contains(&name) || !used.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(arg) =
+                p.s.ctx_args
+                    .get(&(fd, x.sg))
+                    .and_then(|v| v.get(j as usize))
+            {
+                vars.push(format!("${name}:{}", arg.ty));
+            }
+            seen.push(name);
         }
     }
 }
@@ -873,18 +915,19 @@ pub fn push_key(out: &mut String, p: &Plan, sel: &KeySel) {
 
 /// `,"context":[{variable, path, selection}]`: the value of each variable is
 /// read at the ancestor at `path`, above each representation.
-fn ctx_json(p: &Plan, x: &crate::plan::Fetch) -> String {
+fn ctx_json(p: &Plan, f: u32, x: &crate::plan::Fetch) -> String {
     if x.ctx.is_empty() {
         return String::new();
     }
     let items: Vec<String> = x
         .ctx
         .iter()
-        .map(|&(fd, j, anc)| {
+        .enumerate()
+        .map(|(k, &(fd, j, anc))| {
             let a = &p.s.ctx_args[&(fd, x.sg)][j as usize];
             format!(
                 "{{\"variable\":{},\"path\":{},\"selection\":{}}}",
-                json_str(&ctx_var(fd, j as usize)),
+                json_str(&p.ctx_name(f, k)),
                 json_str(&path_string(p, anc)),
                 json_str(&key_string(p, &a.sel))
             )
@@ -1014,7 +1057,7 @@ pub fn render(p: &Plan, reqs: &[Request], json: bool) -> String {
             json_str(&path_string(p, x.path)),
             json_str(&reps.join(" ")),
             json_str(&keys.join(" ")),
-            ctx_json(p, x),
+            ctx_json(p, i as u32, x),
             if x.defer == NONE { String::new() } else { format!(",\"defer\":{}", x.defer) }
         ));
     }

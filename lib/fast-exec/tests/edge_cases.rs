@@ -231,7 +231,7 @@ type B implements I @join__implements(graph: A, interface: "I") @join__type(grap
 }
 
 #[test]
-fn from_context_values_go_one_request_per_value() {
+fn from_context_values_go_in_one_request_a_copy_per_value() {
     // `price` reads `currency` of the `P` above it: the items of each P go with its value
     const SDL: &str = r#"
 schema { query: Query }
@@ -271,22 +271,25 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
                 _ if !body.contains("_entities") => {
                     r#"{"data":{"ps":[{"id":"1","currency":"EUR","items":[{"__typename":"I","id":"a"},{"__typename":"I","id":"b"}]},{"id":"2","currency":"USD","items":[{"__typename":"I","id":"c"}]}]}}"#
                 }
-                _ if body.contains(r#""EUR""#) => {
-                    r#"{"data":{"_entities":[{"price":"1 EUR"},{"price":"2 EUR"}]}}"#
+                _ => {
+                    r#"{"data":{"_entities_0":[{"price":"1 EUR"},{"price":"2 EUR"}],"_entities_1":[{"price":"3 USD"}]}}"#
                 }
-                _ => r#"{"data":{"_entities":[{"price":"3 USD"}]}}"#,
             };
             sent.push(body);
             run.complete(request, Bytes::from(answer));
         }
     }
     let entities: Vec<&String> = sent.iter().filter(|b| b.contains("_entities")).collect();
-    assert_eq!(entities.len(), 2, "{entities:?}");
-    let eur = entities.iter().find(|b| b.contains("EUR")).unwrap();
-    assert!(eur.contains(r#"":"EUR","representations":"#), "{eur}");
+    assert_eq!(entities.len(), 1, "{entities:?}");
+    let body = entities[0];
     assert!(
-        eur.contains(r#""id":"a""#) && eur.contains(r#""id":"b""#) && !eur.contains(r#""id":"c""#),
-        "{eur}"
+        body.contains("_entities_1:_entities(representations:$representations_1)"),
+        "{body}"
+    );
+    assert!(body.contains(r#""__context_0_0":"EUR","representations_0":[{"__typename":"I","id":"a"},{"__typename":"I","id":"b"}]"#), "{body}");
+    assert!(
+        body.contains(r#""__context_0_1":"USD","representations_1":[{"__typename":"I","id":"c"}]"#),
+        "{body}"
     );
     let out = String::from_utf8(run.finish().0).unwrap();
     assert_eq!(
