@@ -106,6 +106,13 @@ impl CircuitBreakerMetrics {
     /// updates the cached state to `open` and emits a transition event if the
     /// state was previously `closed`.
     pub fn record_short_circuit(&self, subgraph_name: &str) {
+        self.count_short_circuit(subgraph_name);
+        self.set_state(subgraph_name, CircuitBreakerState::Open);
+    }
+
+    /// Counts a rejected request without touching the `state` gauge. Used by
+    /// connectors, where several independent breakers share one subgraph name.
+    pub fn count_short_circuit(&self, subgraph_name: &str) {
         let attributes = [KeyValue::new(
             labels::SUBGRAPH_NAME,
             subgraph_name.to_string(),
@@ -116,14 +123,19 @@ impl CircuitBreakerMetrics {
             debug_assert_attrs(names::CIRCUIT_BREAKER_SHORT_CIRCUITS_TOTAL, &attributes);
             counter.add(1, &attributes);
         }
-
-        self.set_state(subgraph_name, CircuitBreakerState::Open);
     }
 
     /// Records that the breaker permitted a call that ultimately failed
     /// (`Err::Inner`). The call was attempted, so the breaker is `closed`
     /// or `half_open` from our perspective.
     pub fn record_failure(&self, subgraph_name: &str) {
+        self.count_failure(subgraph_name);
+        self.set_state(subgraph_name, CircuitBreakerState::Closed);
+    }
+
+    /// Counts a failed call without touching the `state` gauge. Used by
+    /// connectors, where several independent breakers share one subgraph name.
+    pub fn count_failure(&self, subgraph_name: &str) {
         let attributes = [KeyValue::new(
             labels::SUBGRAPH_NAME,
             subgraph_name.to_string(),
@@ -134,8 +146,6 @@ impl CircuitBreakerMetrics {
             debug_assert_attrs(names::CIRCUIT_BREAKER_FAILURES_TOTAL, &attributes);
             counter.add(1, &attributes);
         }
-
-        self.set_state(subgraph_name, CircuitBreakerState::Closed);
     }
 
     /// Records that the breaker permitted a successful call. Marks the state
