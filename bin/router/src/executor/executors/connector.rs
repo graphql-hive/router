@@ -143,6 +143,10 @@ struct Invocation<'a> {
 }
 
 impl ConnectorExecutor {
+    pub(super) fn has_http(&self) -> bool {
+        self.connector.http.is_some()
+    }
+
     pub(super) fn operation_span(&self) -> tracing::Span {
         operation_span(
             &self.service,
