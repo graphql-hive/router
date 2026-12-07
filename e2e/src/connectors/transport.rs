@@ -209,6 +209,40 @@ traffic_shaping:
 }
 
 #[ntex::test]
+async fn connectors_resolve_request_timeout_only_for_http() {
+    let router = runtime(
+        "http://127.0.0.1:1",
+        r#"
+traffic_shaping:
+  all:
+    request_timeout:
+      expression: '.request.headers."x-upstream-timeout"'
+"#,
+    )
+    .await;
+    let http = router
+        .send_graphql_request(r#"{ plain(id: "timeout") }"#, None, None)
+        .await
+        .json_body()
+        .await;
+    let http: Value = serde_json::from_str(&http.to_string()).unwrap();
+    assert_eq!(
+        http["errors"][0]["message"],
+        "Apollo Connectors: Could not resolve connector request timeout",
+        "{http}"
+    );
+    let virtual_response = router
+        .send_graphql_request(r#"{ local(value: "virtual") }"#, None, None)
+        .await
+        .json_body()
+        .await;
+    assert_eq!(
+        virtual_response,
+        sonic_rs::json!({"data": {"local": "virtual"}})
+    );
+}
+
+#[ntex::test]
 async fn connectors_apply_source_timeout_to_the_body() {
     let mut server = mockito::Server::new_async().await;
     let router = runtime(
