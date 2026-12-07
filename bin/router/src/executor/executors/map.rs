@@ -14,9 +14,8 @@ use crate::config::{
     },
 };
 use crate::executor::executors::inflight::InFlightMap;
-use crate::query_planner::{
-    ast::operation::SubgraphFetchOperation,
-    planner::plan_nodes::{dependencies::plan_fetches, PlanNode, QueryPlan},
+use crate::query_planner::planner::plan_nodes::{
+    dependencies::plan_fetches, ParsedFetches, PlanNode, QueryPlan,
 };
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::TelemetryContext;
@@ -38,7 +37,10 @@ use crate::executor::{
     },
     executors::{
         common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
-        connector::{connector_input_objects, BudgetKey, ConnectorBuildCache, ConnectorExecutor},
+        connector::{
+            connector_input_objects, parse_operation, BudgetKey, ConnectorBuildCache,
+            ConnectorExecutor,
+        },
         error::SubgraphExecutorError,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
@@ -79,7 +81,8 @@ pub struct ConnectorBuildContext<'a> {
     pub options: &'a SupergraphOptions,
 }
 
-pub(crate) struct ConnectorOperationState {
+pub(crate) struct ConnectorOperationState<'a> {
+    pub(super) parsed_fetches: Option<&'a ParsedFetches>,
     pub(super) request_context: SharedRequestContext,
     pub(super) admitted: Mutex<HashMap<BudgetKey, (usize, bool)>>,
 }
@@ -405,11 +408,12 @@ impl SubgraphExecutorMap {
             .map(|executor| executor.operation_span())
     }
 
-    pub(crate) fn prepare_connector_operations(&self, plan: &QueryPlan) {
+    pub(crate) fn prepare_connector_operations(&self, plan: &mut QueryPlan) {
         if self.connectors.is_empty() {
             return;
         }
         if let Some(node) = plan.node() {
+            let mut parsed = ParsedFetches::new();
             for fetch in plan_fetches(node) {
                 let fetch = match fetch {
                     PlanNode::Flatten(flatten) => flatten.node.as_ref(),
@@ -421,17 +425,23 @@ impl SubgraphExecutorMap {
                     _ => continue,
                 };
                 if self.connectors.contains_key(service) {
-                    operation.parsed_document();
+                    let query = operation.document_str.as_ref();
+                    if !parsed.contains_key(query) {
+                        parsed.insert(query.into(), parse_operation(query));
+                    }
                 }
             }
+            plan.parsed_fetches = (!parsed.is_empty()).then(|| Arc::new(parsed));
         }
     }
 
-    pub(crate) fn connector_operation_state(
+    pub(crate) fn connector_operation_state<'a>(
         &self,
         request_context: SharedRequestContext,
-    ) -> Option<ConnectorOperationState> {
+        plan: &'a QueryPlan,
+    ) -> Option<ConnectorOperationState<'a>> {
         (!self.connectors.is_empty()).then(|| ConnectorOperationState {
+            parsed_fetches: plan.parsed_fetches.as_deref(),
             request_context,
             admitted: Default::default(),
         })
@@ -453,7 +463,7 @@ impl SubgraphExecutorMap {
         client_request: &ClientRequestDetails<'exec>,
         plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
         demand_control_ctx: Option<&DemandControlExecutionContext>,
-        connector: Option<(&ConnectorOperationState, &SubgraphFetchOperation)>,
+        connector_state: Option<&ConnectorOperationState<'_>>,
     ) -> Result<SubgraphResponse<'exec>, SubgraphExecutorError> {
         if let Some(demand_control_opts) = demand_control_ctx {
             if let Some(subgraph_max_cost) = demand_control_opts
@@ -509,9 +519,13 @@ impl SubgraphExecutorMap {
             };
             summary::record(|s| s.record_subgraph(&executor.service));
             let started = Instant::now();
-            let (state, operation) = connector.expect("operation has connector state");
             let result = executor
-                .execute(execution_request, operation, timeout, state, client_request)
+                .execute(
+                    execution_request,
+                    timeout,
+                    connector_state.expect("operation has connector state"),
+                    client_request,
+                )
                 .await;
             summary::record(|s| {
                 s.record_subgraph_call_duration(&executor.service, started.elapsed())
