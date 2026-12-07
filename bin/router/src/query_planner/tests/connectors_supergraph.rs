@@ -340,7 +340,6 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
     assert_eq!(http.query_params, Some(mapping("limit: $args.limit")));
     let entity = find("Query", Some("plant"));
     assert!(entity.entity);
-    assert_eq!(entity.id.as_deref(), Some("plantBySku"));
     assert_eq!(entity.source.as_deref(), Some("catalog"));
     assert_eq!(
         entity.http.as_ref().unwrap().headers[0].value,

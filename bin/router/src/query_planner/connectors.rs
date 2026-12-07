@@ -69,7 +69,6 @@ fn connector_coordinate(
 #[derive(Debug)]
 pub struct Connector {
     pub position: ConnectorPosition,
-    pub id: Option<String>,
     pub source: Option<String>,
     pub selection: Selection,
     pub entity: bool,
@@ -322,7 +321,9 @@ pub struct Errors<S = Selection> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConnectArguments {
-    id: Option<String>,
+    // accepted and type-checked, unused at runtime
+    #[serde(rename = "id")]
+    _id: Option<String>,
     source: Option<String>,
     selection: String,
     entity: Option<bool>,
@@ -678,7 +679,6 @@ impl ConnectorDefinitions {
                                 type_name: type_name.to_owned(),
                                 field_name: field_name.map(str::to_owned),
                             },
-                            id: args.id,
                             source: args.source,
                             selection: parse_selection(link.version, "selection", &args.selection)
                                 .map_err(fail)?,
