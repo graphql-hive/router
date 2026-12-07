@@ -198,19 +198,19 @@ impl ConnectorExecutor {
                 })
                 .collect()
         };
-        let vars = Variables::from([
+        let mut vars = Variables::from([
             (
                 "request".into(),
                 header_variable(&request.headers, &self.header_variables.request),
             ),
-            // apollo treats these namespaces as empty when no values are supplied.
-            ("config".into(), self.mapping_config.clone()),
             ("context".into(), Value::Object(context)),
-            ("env".into(), self.env.clone()),
             ("args".into(), json!({})),
             ("this".into(), json!({})),
             ("batch".into(), json!([])),
         ]);
+        // apollo treats these namespaces as empty when no values are supplied.
+        vars.insert_borrowed("config".into(), &self.mapping_config);
+        vars.insert_borrowed("env".into(), &self.env);
         let invocation = Invocation {
             incoming: &request.headers,
             header_context: RequestExpressionContext {
@@ -523,7 +523,7 @@ impl ConnectorExecutor {
     async fn invoke(
         &self,
         invocation: &Invocation<'_>,
-        mut vars: Variables,
+        mut vars: Variables<'_>,
     ) -> Result<Value, Box<GraphQLError>> {
         let connector = &self.connector;
         let source = self.source.as_deref();
@@ -538,7 +538,7 @@ impl ConnectorExecutor {
                     .unwrap_or(Value::Null),
             );
         };
-        let failure = |kind, context: Option<(u16, &Value, &Variables)>| {
+        let failure = |kind, context: Option<(u16, &Value, &Variables<'_>)>| {
             Box::new(response::failure(self, kind, context, &mut 0))
         };
         let mut problems = MappingProblems {
@@ -933,7 +933,7 @@ fn header_variable(headers: &HeaderMap, allowed: &HashSet<String>) -> Value {
 fn evaluate(
     selection: &Selection,
     input: &Value,
-    vars: &Variables,
+    vars: &Variables<'_>,
     count: &mut usize,
 ) -> Option<Value> {
     let (value, problems) = selection.apply(input, vars);

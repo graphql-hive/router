@@ -233,7 +233,7 @@ impl StringTemplate {
     /// empty strings. The caller must validate the assembled URL or header before using it.
     pub fn render(
         &self,
-        variables: &Variables,
+        variables: &Variables<'_>,
         mode: TemplateMode,
     ) -> Result<(String, Vec<Problem>), RenderError> {
         let mut output = String::new();
