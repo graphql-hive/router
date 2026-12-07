@@ -788,17 +788,14 @@ impl ConnectorExecutor {
             let metrics = &self.telemetry.metrics.circuit_breaker;
             match status {
                 Err(recloser::Error::Rejected) => {
-                    metrics.record_short_circuit(&self.service);
+                    metrics.count_short_circuit(&self.service);
                     Err(fail(ConnectorFailure::CircuitOpen, None))
                 }
                 Err(_) => {
-                    metrics.record_failure(&self.service);
+                    metrics.count_failure(&self.service);
                     result.expect("breaker ran the request")
                 }
-                Ok(()) => {
-                    metrics.record_success(&self.service);
-                    result.expect("breaker ran the request")
-                }
+                Ok(()) => result.expect("breaker ran the request"),
             }
         } else {
             send.await

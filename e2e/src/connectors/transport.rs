@@ -199,6 +199,13 @@ traffic_shaping:
         assert!(line.contains("subgraph_name=\"warehouse\""), "{line}");
         assert!(line.ends_with(&format!(" {value}")), "{line}");
     }
+    // independent connector breakers share the original name, so they don't report its state
+    assert!(
+        !scrape
+            .lines()
+            .any(|line| line.starts_with("hive_router_circuit_breaker_state")),
+        "{scrape}"
+    );
 }
 
 #[ntex::test]
