@@ -150,7 +150,7 @@ impl FastSchema {
             return Err("a subscription");
         }
         let p = plan::plan(s, &op);
-        if !p.spots.is_empty() || !p.defers.is_empty() || !p.renames.is_empty() {
+        if !p.spots.is_empty() || !p.defers.is_empty() {
             return Err("a plan the fast pipeline doesn't run yet");
         }
         let requests = print::requests(&p);
@@ -193,7 +193,7 @@ impl FastSchema {
             return None;
         }
         let p = plan::plan(s, &op);
-        if !p.spots.is_empty() || !p.defers.is_empty() || !p.renames.is_empty() {
+        if !p.spots.is_empty() || !p.defers.is_empty() {
             return None;
         }
         let unsupported = p.fetches.iter().any(|x| {

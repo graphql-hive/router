@@ -15,7 +15,7 @@
 use fast_qp::cond::{self, Atom};
 use fast_qp::lex::FxMap;
 use fast_qp::op::{Op, Sel, Span};
-use fast_qp::plan::{req_alias, PKind, Plan};
+use fast_qp::plan::{req_alias, typed_alias, PKind, Plan};
 use fast_qp::print::{KeyStep, Request as Printed};
 use fast_qp::schema::{KeySel, Kind, Schema, TypeId, NONE};
 
@@ -84,10 +84,13 @@ pub struct Key {
     pub key_colon: u128,
     /// The class of objects under it, `NO_CLASS` for a leaf
     pub child: u32,
+    /// Its cell: its own position, or for a field the planner aliased per type (`key__Type`)
+    /// the cell of the key it stands for
+    pub cell: u16,
 }
 
 impl Key {
-    fn new(name: &str, child: u32) -> Key {
+    fn new(name: &str, child: u32, cell: usize) -> Key {
         let mut quoted = Vec::with_capacity(name.len() + 2);
         quoted.push(b'"');
         quoted.extend_from_slice(name.as_bytes());
@@ -108,6 +111,7 @@ impl Key {
             prefix: u64::from_le_bytes(prefix),
             key_colon,
             child,
+            cell: cell as u16,
         }
     }
 
@@ -828,6 +832,8 @@ struct ClassB {
     parent: u32,
     /// (key, child class or NO_CLASS), in the order seen
     kids: Vec<(u32, u32)>,
+    /// (key, alias) of fields the planner aliased per type, see `PKind::Typed`
+    aliases: Vec<(u32, u32)>,
 }
 
 struct Builder<'a, 's, 'o> {
@@ -1009,6 +1015,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         self.classes.push(ClassB {
             parent: id,
             kids: Vec::new(),
+            aliases: Vec::new(),
         });
         id
     }
@@ -1031,6 +1038,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 continue;
             }
             self.classes[b as usize].parent = a;
+            for x in std::mem::take(&mut self.classes[b as usize].aliases) {
+                if !self.classes[a as usize].aliases.contains(&x) {
+                    self.classes[a as usize].aliases.push(x);
+                }
+            }
             let kids = std::mem::take(&mut self.classes[b as usize].kids);
             for (k, cb) in kids {
                 match self.classes[a as usize]
@@ -1214,12 +1226,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             match step {
                 KeyStep::Enter(n) => {
                     let k = self.node_key(n);
+                    self.note_alias(cur, n, k);
                     let kid = self.kid(cur, k, true);
                     stack.push(cur);
                     cur = self.find(kid);
                 }
                 KeyStep::Leaf(n) => {
                     let k = self.node_key(n);
+                    self.note_alias(cur, n, k);
                     self.kid(cur, k, false);
                 }
                 KeyStep::Exit => cur = stack.pop().unwrap_or(cur),
@@ -1238,6 +1252,22 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         stack.truncate(base);
         self.key_stack = stack;
+    }
+
+    /// A field the planner aliased per type comes back under `key__Type`: the reader puts it
+    /// in the cell of `key`
+    fn note_alias(&mut self, class: u32, n: u32, k: u32) {
+        let PKind::Typed(_, t) = self.p.nodes[n as usize].kind else {
+            return;
+        };
+        let alias = self.key(&typed_alias(
+            &self.key_names[k as usize].clone(),
+            self.s.type_name(t),
+        ));
+        let c = self.find(class);
+        if !self.classes[c as usize].aliases.contains(&(k, alias)) {
+            self.classes[c as usize].aliases.push((k, alias));
+        }
     }
 
     /// The response key of a field node
@@ -1282,7 +1312,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 } else {
                     self.final_class(child)
                 };
-                keys.push(Key::new(&self.key_names[k as usize], child));
+                keys.push(Key::new(&self.key_names[k as usize], child, keys.len()));
+            }
+            // after every key of its own, so a key's position stays its cell
+            for &(k, alias) in &self.classes[c as usize].aliases {
+                let Some(at) = kids.iter().position(|x| x.0 == k) else {
+                    continue;
+                };
+                let key = Key::new(&self.key_names[alias as usize], keys[at].child, at);
+                keys.push(key);
             }
             let mut by_key: Vec<(u32, u16)> = kids
                 .iter()
@@ -1746,7 +1784,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     } else {
                         None
                     };
-                    data_keys.push(Key::new(&name, class));
+                    data_keys.push(Key::new(&name, class, data_keys.len()));
                     let ctx = self.ctx_vars(&alias.fetches);
                     aliases.push(Alias {
                         ctx,
@@ -1817,9 +1855,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut keys = Vec::with_capacity(GROUP_WAVES * aliases.len());
         for k in 0..GROUP_WAVES {
             for (a, alias) in aliases.iter().enumerate() {
+                let cell = keys.len();
                 keys.push(Key::new(
                     &format!("{}_{k}", data_keys[a].name()),
                     alias.class,
+                    cell,
                 ));
             }
         }

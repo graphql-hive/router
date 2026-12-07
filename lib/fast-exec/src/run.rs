@@ -838,7 +838,13 @@ impl<'p, 's> Run<'p, 's> {
             Some(ctx) if group & COPIES != 0 => ctx.class,
             _ => r.class,
         };
-        let done = match parse_body(&mut self.arena, &program.classes, class, &body) {
+        let done = match parse_body(
+            &mut self.arena,
+            &program.classes,
+            &program.widths,
+            class,
+            &body,
+        ) {
             // no data and no errors isn't a GraphQL response
             Some(parsed)
                 if parsed.errors.is_none() && matches!(parsed.data, Cell::Missing | Cell::Null) =>
