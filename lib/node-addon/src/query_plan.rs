@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeSet, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashSet, sync::Arc};
 
 use graphql_tools::parser::{query, schema};
 use hive_router::{
@@ -11,26 +8,21 @@ use hive_router::{
             Condition, ConditionId, FieldRecord, Guard, ProjectionPlan, ShapeFlags, TypeGuardId,
         },
     },
-    pipeline::{
-        progressive_override::{RequestOverrideContext, StableOverrideContext},
-        query_plan::calculate_cache_key,
-    },
+    pipeline::progressive_override::{RequestOverrideContext, StableOverrideContext},
     query_planner::{
         ast::{
-            defer::{ignore_defers, DeferId},
+            defer::ignore_defers,
+            hash::Blake3Hasher,
             normalization::{error::NormalizationError, normalize_operation},
-            operation::PlanningFetchOperation,
-            requires::RequiresSelectionSet,
         },
         graph::{PlannerOverrideContext, PERCENTAGE_SCALE_FACTOR},
         planner::{
             plan_nodes::planning::{
-                CustomScalarPaths, DeferDependency, EntityBatchAlias, EntityReuse, FetchContext,
-                FetchId, FetchNode, FlattenNodePath, PlanNode, QueryPlan,
+                BatchFetchNode, DeferDependency, FetchContext, FetchId, FetchNode, FlattenNodePath,
+                PlanNode, QueryPlan,
             },
             Planner, PlannerError,
         },
-        state::supergraph_state::OperationKind,
         utils::{cancellation::CancellationToken, parsing::safe_parse_operation},
     },
 };
@@ -76,7 +68,12 @@ pub fn compute_cache_key(
         StableOverrideContext::new(planner.supergraph(), &request_override_context);
 
     let operation_hash = normalized_operation.operation.hash();
-    let cache_key = calculate_cache_key(operation_hash, &stable_override_context);
+    // the router keys its plans by the client's text now; this planner keeps the old key until
+    // it moves to the fast planner (docs/design/fast-planner/port.md, step 5)
+    let mut hasher = Blake3Hasher::default();
+    std::hash::Hash::hash(&operation_hash, &mut hasher);
+    std::hash::Hash::hash(&stable_override_context, &mut hasher);
+    let cache_key = hasher.finish_u128();
 
     Ok(cache_key.to_string())
 }
@@ -122,9 +119,8 @@ pub fn query_plan(
 /// The plan as the addon gives it to JS. Serializes like the router's own plan, but every
 /// fetch also has its `id` and `dependsOn`, and every batch fetch its `completes`, so JS can
 /// start each fetch once the fetches it depends on are done. A fetch with context variables
-/// also has its `maxContextGroups`, unless it has no limit. Eligible entity fetches and batch
-/// aliases carry `entityReuse` when requested. The router's own serialization skips these
-/// details, so the addon serializes the nodes holding fetches itself. It also has the
+/// also has its `maxContextGroups`, unless it has no limit. The router's own serialization
+/// skips them, so the addon serializes the nodes holding fetches itself. It also has the
 /// `projection` the router shapes the operation's response with.
 pub struct JsQueryPlan {
     plan: QueryPlan,
@@ -279,22 +275,6 @@ struct JsPlanNode<'a>(&'a PlanNode);
 
 struct JsPlanNodes<'a>(&'a [PlanNode]);
 
-// use the plan's path and selection serializers so reuse reads the same as flatten and requires
-#[derive(Serialize)]
-struct JsEntityReuse<'a> {
-    sources: &'a [FlattenNodePath],
-    copy: &'a RequiresSelectionSet,
-}
-
-impl<'a> From<&'a EntityReuse> for JsEntityReuse<'a> {
-    fn from(reuse: &'a EntityReuse) -> Self {
-        Self {
-            sources: &reuse.sources,
-            copy: &reuse.copy,
-        }
-    }
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsFetchNode<'a> {
@@ -304,8 +284,6 @@ struct JsFetchNode<'a> {
     depends_on: &'a [FetchId],
     #[serde(skip_serializing_if = "Option::is_none")]
     max_context_groups: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    entity_reuse: Option<JsEntityReuse<'a>>,
 }
 
 impl<'a> From<&'a FetchNode> for JsFetchNode<'a> {
@@ -318,7 +296,6 @@ impl<'a> From<&'a FetchNode> for JsFetchNode<'a> {
             max_context_groups: contextual
                 .then(|| max_context_groups(fetch.operation.operation.max_context_groups()))
                 .flatten(),
-            entity_reuse: fetch.entity_reuse.as_deref().map(JsEntityReuse::from),
         }
     }
 }
@@ -330,51 +307,16 @@ fn max_context_groups(groups: usize) -> Option<u32> {
     u32::try_from(groups).ok()
 }
 
-// the batch owns the wire shape here so each nested alias can carry its own reuse data
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsBatchFetchNode<'a> {
-    service_name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    variable_usages: Option<&'a BTreeSet<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operation_kind: Option<&'a OperationKind>,
-    operation: &'a PlanningFetchOperation,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    custom_scalar_paths: Option<&'a CustomScalarPaths>,
-    entity_batch: JsEntityBatch<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    defer: Option<DeferId>,
+    #[serde(flatten)]
+    batch: &'a BatchFetchNode,
     id: FetchId,
     depends_on: &'a [FetchId],
     completes: &'a [FetchId],
     #[serde(skip_serializing_if = "Option::is_none")]
     max_context_groups: Option<u32>,
-}
-
-#[derive(Serialize)]
-struct JsEntityBatch<'a> {
-    #[serde(serialize_with = "serialize_batch_aliases")]
-    aliases: &'a [EntityBatchAlias],
-}
-
-fn serialize_batch_aliases<S: Serializer>(
-    aliases: &[EntityBatchAlias],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(aliases.iter().map(|alias| JsEntityBatchAlias {
-        alias,
-        entity_reuse: alias.entity_reuse.as_deref().map(JsEntityReuse::from),
-    }))
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct JsEntityBatchAlias<'a> {
-    #[serde(flatten)]
-    alias: &'a EntityBatchAlias,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    entity_reuse: Option<JsEntityReuse<'a>>,
 }
 
 #[derive(Serialize)]
@@ -426,15 +368,7 @@ impl Serialize for JsPlanNode<'_> {
         match self.0 {
             PlanNode::Fetch(fetch) => JsTaggedPlanNode::Fetch(fetch.as_ref().into()),
             PlanNode::BatchFetch(batch) => JsTaggedPlanNode::BatchFetch(JsBatchFetchNode {
-                service_name: &batch.service_name,
-                variable_usages: batch.variable_usages.as_ref(),
-                operation_kind: batch.operation_kind.as_ref(),
-                operation: &batch.operation,
-                custom_scalar_paths: batch.custom_scalar_paths.as_ref(),
-                entity_batch: JsEntityBatch {
-                    aliases: &batch.entity_batch.aliases,
-                },
-                defer: batch.defer,
+                batch,
                 id: batch.id,
                 depends_on: &batch.depends_on,
                 completes: &batch.completes,

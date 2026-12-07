@@ -198,9 +198,9 @@ pub enum ClientPipelineError {
 #[derive(Debug, thiserror::Error, IntoStaticStr)]
 #[non_exhaustive]
 pub enum InternalPipelineError {
-    #[error("The fast pipeline can't run this operation: {0}")]
-    #[strum(serialize = "FAST_PIPELINE_REJECTED")]
-    FastPipelineRejected(&'static str),
+    #[error("Not ported to the new pipeline yet: {0}")]
+    #[strum(serialize = "NOT_PORTED_YET")]
+    NotPortedYet(&'static str),
 
     #[error("Failed to produce a plan: {0}")]
     #[strum(serialize = "QUERY_PLAN_BUILD_FAILED")]

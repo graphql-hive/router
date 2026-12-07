@@ -245,17 +245,11 @@ impl Supergraph {
             sdl: Arc::<str>::from(planner.consumer_schema.document.to_string()),
         };
 
-        let fast_wanted = options.query_planner.fast_planner
-            || options.query_planner.fast_pipeline != Default::default();
-        let fast_planner = fast_wanted
-            .then(|| FastSchema::new(document.to_string()))
-            .and_then(|loaded| {
-                loaded
-                    .inspect_err(|error| {
-                        tracing::warn!(error, "the fast planner can't load the supergraph")
-                    })
-                    .ok()
-            });
+        let fast_planner = FastSchema::new(document.to_string())
+            .inspect_err(|error| {
+                tracing::warn!(error, "the fast planner can't load the supergraph")
+            })
+            .ok();
 
         let fast_validation = options
             .fast_validation
