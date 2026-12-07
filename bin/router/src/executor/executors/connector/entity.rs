@@ -29,7 +29,7 @@ struct FieldCall<'a> {
 impl ConnectorExecutor {
     pub(super) async fn entities<'a>(
         &self,
-        operation: &'a Operation,
+        operation: &'a Operation<'_>,
         groups: Vec<(&'a str, Vec<&'a gql::Field>)>,
         base_vars: &Variables,
         invocation: &Invocation<'_>,
