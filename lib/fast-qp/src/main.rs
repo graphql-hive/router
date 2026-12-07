@@ -66,7 +66,7 @@ fn main() {
     match args[1].as_str() {
         "plan" => {
             let op = op::parse(src, &schema).unwrap_or_else(|e| die(&e));
-            let p = plan::plan(&schema, &op);
+            let p = plan::plan_with(&schema, &op, reuse());
             let reqs = print::requests(&p);
             print!(
                 "{}",
@@ -75,10 +75,10 @@ fn main() {
         }
         "check" => {
             let op = op::parse(src, &schema).unwrap_or_else(|e| die(&e));
-            let p = plan::plan(&schema, &op);
+            let p = plan::plan_with(&schema, &op, reuse());
             let reqs = print::requests(&p);
             let errors = check::run(&p, &reqs);
-            let again = plan::plan(&schema, &op);
+            let again = plan::plan_with(&schema, &op, reuse());
             let same = print::render(&again, &print::requests(&again), true)
                 == print::render(&p, &reqs, true);
             println!("{}", print::summary(&p));
@@ -120,7 +120,7 @@ fn bench(schema: &schema::Schema, src: &'static str, iters: usize, load: Duratio
         let t0 = Instant::now();
         let op = op::parse(src, schema).unwrap();
         let t1 = Instant::now();
-        let p = plan::plan(schema, &op);
+        let p = plan::plan_with(schema, &op, reuse());
         let t2 = Instant::now();
         peak = PEAK.load(Relaxed) - base;
         let reqs = print::requests(&p);
@@ -132,7 +132,7 @@ fn bench(schema: &schema::Schema, src: &'static str, iters: usize, load: Duratio
         print = print.min(t3 - t2);
     }
     let op = op::parse(src, schema).unwrap();
-    let p = plan::plan(schema, &op);
+    let p = plan::plan_with(schema, &op, reuse());
     let reqs = print::requests(&p);
     let fields: usize = reqs.iter().map(|r| print::count_fields(&r.text)).sum();
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
@@ -241,7 +241,7 @@ fn plan_text(schema: &schema::Schema, src: &str) -> String {
         Ok(op) => op,
         Err(e) => return format!("ERROR {e}"),
     };
-    let p = plan::plan(schema, &op);
+    let p = plan::plan_with(schema, &op, reuse());
     if !p.spots.is_empty() {
         return format!("ERROR {}", print::summary(&p).replace('\n', ";"));
     }
@@ -259,7 +259,7 @@ fn bench_once(
     let (c0, b0) = (COUNT.load(Relaxed), BYTES.load(Relaxed));
     let t = Instant::now();
     let op = op::parse(src, schema)?;
-    let p = plan::plan(schema, &op);
+    let p = plan::plan_with(schema, &op, reuse());
     let d = t.elapsed();
     let out = (
         d,
@@ -349,4 +349,9 @@ fn bench_set(cases: &str, out: &str) {
         ));
     }
     std::fs::write(out, text).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+}
+
+/// `--reuse`: plan for a router with entity reuse on
+fn reuse() -> bool {
+    std::env::args().any(|a| a == "--reuse")
 }
