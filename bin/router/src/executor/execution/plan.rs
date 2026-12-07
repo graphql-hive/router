@@ -2802,7 +2802,9 @@ impl<'exec> Executor<'exec> {
                     self.client_request,
                     self.plugin_req_state,
                     self.demand_control_context.as_deref(),
-                    self.connector_state.as_ref(),
+                    self.connector_state
+                        .as_ref()
+                        .map(|state| (state, opts.operation)),
                 )
                 .await
                 .with_plan_context(LazyPlanContext {
