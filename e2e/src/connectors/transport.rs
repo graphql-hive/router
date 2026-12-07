@@ -143,6 +143,9 @@ async fn connectors_count_oversized_responses_with_configured_failure_status() {
 limits:
   connector:
     all: { http_max_response_size: 0B }
+telemetry:
+  metrics:
+    exporters: [{ kind: prometheus, path: /metrics }]
 traffic_shaping:
   all:
     circuit_breaker:
@@ -177,6 +180,25 @@ traffic_shaping:
         );
     }
     oversized.assert_async().await;
+    let scrape = router
+        .serv()
+        .get("/metrics")
+        .send()
+        .await
+        .unwrap()
+        .string_body()
+        .await;
+    for (metric, value) in [
+        ("hive_router_circuit_breaker_failures_total", "4"),
+        ("hive_router_circuit_breaker_short_circuits_total", "1"),
+    ] {
+        let line = scrape
+            .lines()
+            .find(|line| line.starts_with(&format!("{metric}{{")))
+            .unwrap_or_else(|| panic!("missing {metric} in {scrape}"));
+        assert!(line.contains("subgraph_name=\"warehouse\""), "{line}");
+        assert!(line.ends_with(&format!(" {value}")), "{line}");
+    }
 }
 
 #[ntex::test]
