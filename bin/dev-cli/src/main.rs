@@ -5,10 +5,7 @@ use hive_router::executor::introspection::schema::SchemaWithMetadata;
 use hive_router::executor::projection::plan::ProjectionPlan;
 use hive_router::query_planner::ast::normalization::normalize_operation;
 use hive_router::query_planner::ast::operation::OperationDefinition;
-use hive_router::query_planner::connectors::{
-    expand::{expand, SupergraphDocument},
-    ConnectorDefinitions,
-};
+use hive_router::query_planner::connectors::expand::SupergraphDocument;
 use hive_router::query_planner::consumer_schema::ConsumerSchema;
 use hive_router::query_planner::graph::Graph;
 use hive_router::query_planner::graph::PlannerOverrideContext;
@@ -245,13 +242,9 @@ fn get_operation(operation_path: &str, supergraph: &SupergraphState) -> Operatio
 }
 
 fn prepare_supergraph_state(parsed_schema: &SupergraphDocument) -> SupergraphState {
-    let Some(connectors) =
-        ConnectorDefinitions::from_supergraph(parsed_schema).expect("failed to load connectors")
-    else {
-        return SupergraphState::new(parsed_schema);
-    };
-    let (expanded, _) = expand(parsed_schema, &connectors).expect("failed to expand connectors");
-    SupergraphState::new(&expanded)
+    Planner::prepare_supergraph_state(parsed_schema)
+        .expect("failed to load connectors")
+        .0
 }
 
 fn load_graph_operation(
