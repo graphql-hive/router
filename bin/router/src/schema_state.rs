@@ -167,8 +167,7 @@ impl RouterSupergraphRuntime {
         context: &RouterSupergraphRuntimeContext,
     ) -> Result<Self, RouterSupergraphRuntimeError> {
         let known_subgraphs: HashSet<_> = snapshot
-            .planner
-            .supergraph()
+            .supergraph_state
             .subgraph_endpoint_map
             .keys()
             .map(String::as_str)
@@ -223,7 +222,7 @@ impl RouterSupergraphRuntime {
         }
 
         let subgraph_executor_map = Arc::new(SubgraphExecutorMap::from_http_endpoint_map(
-            &snapshot.planner.supergraph().subgraph_endpoint_map,
+            &snapshot.supergraph_state.subgraph_endpoint_map,
             snapshot.options.traffic_shaping.clone(),
             snapshot.options.override_subgraph_urls.clone(),
             snapshot.options.subscriptions.clone(),
@@ -233,10 +232,10 @@ impl RouterSupergraphRuntime {
         )?);
         let operation_name_forward_config = Arc::new(OperationNameForwardConfig::new(
             &snapshot.options.traffic_shaping,
-            snapshot.planner.supergraph().known_subgraphs.values(),
+            snapshot.supergraph_state.known_subgraphs.values(),
         ));
         let authorization =
-            AuthorizationMetadata::build(snapshot.planner.supergraph(), &snapshot.metadata)?;
+            AuthorizationMetadata::build(&snapshot.supergraph_state, &snapshot.metadata)?;
         let demand_control_runtime = DemandControlRuntime::from_config(
             snapshot.options.demand_control.as_ref(),
             context.telemetry.metrics.clone(),

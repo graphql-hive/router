@@ -746,9 +746,10 @@ mod tests {
     use crate::executor::response::value::Value;
     use crate::query_planner::{
         ast::normalization::normalize_operation,
+        fast::FastSchema,
         planner::plan_nodes::planning::PlanNode,
         state::supergraph_state::SupergraphState,
-        tests::testkit::{build_query_plan_with_defaults, read_supergraph},
+        tests::testkit::read_supergraph,
         utils::parsing::{parse_operation, parse_schema},
     };
 
@@ -782,7 +783,10 @@ mod tests {
             &supergraph,
         );
 
-        let query_plan = build_query_plan_with_defaults(FIXTURE, parse_operation(query)).unwrap();
+        let query_plan = FastSchema::new(read_supergraph(FIXTURE))
+            .unwrap()
+            .plan(query, &supergraph, 0)
+            .unwrap();
         let Some(PlanNode::Fetch(fetch)) = query_plan.node() else {
             panic!("expected a single fetch, got {query_plan}");
         };

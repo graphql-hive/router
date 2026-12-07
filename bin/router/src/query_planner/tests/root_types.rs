@@ -32,73 +32,26 @@ fn shared_root() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/shared-root.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Parallel {
-        Fetch(service: "price") {
-          {
-            product {
-              price {
-                id
-                amount
-                currency
-              }
-            }
-          }
-        },
-        Fetch(service: "category") {
-          {
-            product {
-              category {
-                id
-                name
-              }
-              id
-            }
-          }
-        },
-        Fetch(service: "name") {
-          {
-            product {
-              name {
-                id
-                brand
-                model
-              }
-            }
-          }
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Parallel",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "price",
-            "operationKind": "query",
-            "operation": "{product{price{id amount currency}}}"
-          },
-          {
-            "kind": "Fetch",
-            "serviceName": "category",
-            "operationKind": "query",
-            "operation": "{product{category{id name} id}}"
-          },
-          {
-            "kind": "Fetch",
-            "serviceName": "name",
-            "operationKind": "query",
-            "operation": "{product{name{id brand model}}}"
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] category        -
+      [1] name            -
+      [2] price           -
+
+    [0] category
+      out
+        { product { id category { id name } } }
+
+    [1] name
+      out
+        { product { name { id brand model } } }
+
+    [2] price
+      out
+        { product { price { id amount currency } } }
+    ");
+
     Ok(())
 }
 
@@ -134,38 +87,24 @@ fn shareable_subscription_field_uses_one_stream() -> Result<(), Box<dyn Error>> 
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Subscription {
-          Fetch(service: "a") {
-            subscription {
-              orderUpdated {
-                __typename
-                total
-                id
-              }
-            }
-          },
-        },
-        Flatten(path: "orderUpdated") {
-          Fetch(service: "b") {
-            {
-              ... on Order {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                eta
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a subscription  -
+      [1] b               [0]
+
+    [0] a subscription
+      out
+        { orderUpdated { total __typename id } }
+
+    [1] b   after [0]
+      merge
+        orderUpdated
+      in
+        ... on Order { __typename id }
+      out
+        ... on Order { eta }
+    ");
 
     Ok(())
 }

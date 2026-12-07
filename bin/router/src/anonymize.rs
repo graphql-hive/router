@@ -936,10 +936,9 @@ mod tests {
     use graphql_tools::parser::{parse_query, parse_schema};
 
     use super::{is_kept_directive, is_spec, Anonymizer, Kind, KEPT_TYPES};
-    use crate::query_planner::graph::Graph;
-    use crate::query_planner::state::supergraph_state::SupergraphState;
+    use crate::query_planner::fast::FastSchema;
     use crate::query_planner::tests::testkit::build_query_plan_from_sdl;
-    use crate::query_planner::utils::parsing::{parse_operation, safe_parse_schema};
+    use crate::query_planner::utils::parsing::parse_operation;
 
     fn anonymizer(byte: u8) -> Anonymizer {
         Anonymizer::new([byte; 32])
@@ -1020,17 +1019,34 @@ mod tests {
         cases
     }
 
-    // strings differ by design, everything else (kinds, nesting, counts) has to match
-    fn shape(value: &serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::String(_) => serde_json::Value::Null,
-            serde_json::Value::Array(items) => items.iter().map(shape).collect(),
-            serde_json::Value::Object(fields) => fields
-                .iter()
-                .map(|(key, value)| (key.clone(), shape(value)))
-                .collect(),
-            other => other.clone(),
+    // names and strings differ by design, and with them where lines wrap (a wrapped list loses
+    // its commas): everything else (requests, nesting, counts) has to match
+    fn shape(plan: &str) -> String {
+        let mut out = String::with_capacity(plan.len());
+        let mut word = false;
+        let mut chars = plan.chars();
+        while let Some(c) = chars.next() {
+            // a string is one token, even an empty one (anonymous strings never are)
+            if c == '"' {
+                chars.by_ref().take_while(|&c| c != '"').for_each(drop);
+                out.push_str("\"s\"");
+                word = false;
+                continue;
+            }
+            // subgraph names can have dashes, their anonymous ones don't
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                if !word {
+                    out.push('x');
+                }
+                word = true;
+                continue;
+            }
+            word = false;
+            if !c.is_whitespace() && c != ',' {
+                out.push(c);
+            }
         }
+        out
     }
 
     #[test]
@@ -1062,8 +1078,8 @@ mod tests {
             )
             .unwrap_or_else(|err| panic!("{supergraph}\n{operation}\n{err}"));
             assert_eq!(
-                shape(&serde_json::to_value(&expected).unwrap()),
-                shape(&serde_json::to_value(&actual).unwrap()),
+                shape(&expected.to_string()),
+                shape(&actual.to_string()),
                 "{supergraph}\n{operation}\n{expected}\n{actual}"
             );
 
@@ -1097,29 +1113,20 @@ mod tests {
     }
 
     #[test]
-    fn every_fixture_builds_the_same_graph() {
+    fn every_fixture_loads_the_same() {
         let anonymizer = anonymizer(7);
         for path in supergraph_fixtures() {
             let sdl = std::fs::read_to_string(&path).unwrap();
-            let Ok(schema) = safe_parse_schema(&sdl) else {
-                continue;
-            };
-            let state = SupergraphState::new(&schema);
-            let Ok(expected) = Graph::graph_from_supergraph_state(&state) else {
+            let Ok(expected) = FastSchema::new(sdl.clone()) else {
                 continue;
             };
             let anonymous = anonymizer
                 .anonymize_supergraph(&sdl)
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-            let anonymous_state = SupergraphState::new(&safe_parse_schema(&anonymous).unwrap());
-            let actual = Graph::graph_from_supergraph_state(&anonymous_state)
+            let actual = FastSchema::new(anonymous)
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-            assert_eq!(
-                expected.to_string().lines().count(),
-                actual.to_string().lines().count(),
-                "{}",
-                path.display()
-            );
+            let size = |f: &FastSchema| (f.schema().types.len(), f.schema().fields.len());
+            assert_eq!(size(&expected), size(&actual), "{}", path.display());
         }
     }
 

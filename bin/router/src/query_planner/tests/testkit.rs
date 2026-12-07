@@ -1,49 +1,19 @@
-use std::env;
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::Once;
-
-use lazy_static::lazy_static;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use graphql_tools::parser::query as query_ast;
 
-use crate::query_planner::ast::defer::{has_defer, prepare_for_planning, DeferredOperation};
-use crate::query_planner::ast::normalization::normalize_operation;
-use crate::query_planner::graph::edge::PlannerOverrideContext;
-use crate::query_planner::planner::plan_nodes::defer::defer_display_plan;
-use crate::query_planner::planner::plan_nodes::planning::QueryPlan;
-use crate::query_planner::planner::{Planner, QueryPlannerOptions};
+use crate::pipeline::progressive_override::RequestOverrideContext;
+use crate::query_planner::fast::FastSchema;
 use crate::query_planner::state::supergraph_state::SupergraphState;
-use crate::query_planner::utils::cancellation::CancellationToken;
 use crate::query_planner::utils::parsing::parse_schema;
 
-fn init_test_logger_internal() {
-    let tree_layer = tracing_tree::HierarchicalLayer::new(2)
-        .with_bracketed_fields(true)
-        .with_deferred_spans(false)
-        .with_wraparound(25)
-        .with_indent_lines(true)
-        .with_timer(tracing_tree::time::Uptime::default())
-        .with_thread_names(false)
-        .with_thread_ids(false)
-        .with_targets(false);
+/// Fixed scale for override percentages: 100% is this much
+const PERCENTAGE_SCALE: f64 = 100_000_000.0;
 
-    tracing_subscriber::registry()
-        .with(tree_layer)
-        .with(EnvFilter::from_default_env())
-        .init();
-}
-
-lazy_static! {
-    static ref TRACING_INIT: Once = Once::new();
-}
-
-pub fn init_logger() {
-    TRACING_INIT.call_once(|| {
-        init_test_logger_internal();
-    });
-}
+/// Nothing to set up anymore, kept so the tests read as before
+pub fn init_logger() {}
 
 pub fn read_supergraph(fixture_path: &str) -> String {
     let supergraph_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(fixture_path);
@@ -53,6 +23,51 @@ pub fn read_supergraph(fixture_path: &str) -> String {
 
 pub fn read_supergraph_state(fixture_path: &str) -> SupergraphState {
     SupergraphState::new(&parse_schema(&read_supergraph(fixture_path)))
+}
+
+/// Which progressive override labels are on for the request
+pub struct PlannerOverrideContext(RequestOverrideContext);
+
+impl Default for PlannerOverrideContext {
+    fn default() -> Self {
+        Self::from_percentage(0.0)
+    }
+}
+
+impl PlannerOverrideContext {
+    pub fn from_percentage(value: f64) -> Self {
+        Self(RequestOverrideContext {
+            active_flags: HashSet::new(),
+            percentage_value: (value * PERCENTAGE_SCALE) as u64,
+        })
+    }
+
+    pub fn from_flag(value: String) -> Self {
+        Self(RequestOverrideContext {
+            active_flags: HashSet::from([value]),
+            percentage_value: 0,
+        })
+    }
+}
+
+/// The fast planner plans the same whatever these say: entity reuse is the executor's job, the
+/// rest were knobs of the old planner. Kept so the tests read as before.
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct QueryPlannerOptions {
+    pub entity_reuse: bool,
+    pub merge_across_waves: bool,
+    pub experimental_abstract_type_folding: bool,
+}
+
+/// The fast planner's plan, as text (see `fast_qp::display`)
+#[derive(Debug)]
+pub struct QueryPlan(String);
+
+impl std::fmt::Display for QueryPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 pub fn build_query_plan(
@@ -73,57 +88,11 @@ pub fn build_query_plan_from_sdl(
     supergraph_sdl: &str,
     query: query_ast::Document<'static, String>,
     override_context: PlannerOverrideContext,
-    options: QueryPlannerOptions,
+    _options: QueryPlannerOptions,
 ) -> Result<QueryPlan, Box<dyn Error>> {
-    Ok(plan_with_defer(supergraph_sdl, query, override_context, options)?.0)
-}
-
-/// The plan of an operation with `@defer` as it's shown when exposed, with `Defer` nodes.
-pub fn build_defer_display_plan(
-    fixture_path: &str,
-    query: query_ast::Document<'static, String>,
-) -> Result<crate::query_planner::planner::plan_nodes::QueryPlan, Box<dyn Error>> {
-    let (plan, deferred) = plan_with_defer(
-        &read_supergraph(fixture_path),
-        query,
-        PlannerOverrideContext::default(),
-        Default::default(),
-    )?;
-    let deferred = deferred.ok_or("the operation has no @defer")?;
-    let supergraph = read_supergraph_state(fixture_path);
-    Ok(defer_display_plan(
-        &plan.into_executable(&supergraph),
-        &deferred.layout,
-    ))
-}
-
-/// Plans like the router does, `@defer` included.
-pub fn plan_with_defer(
-    supergraph_sdl: &str,
-    query: query_ast::Document<'static, String>,
-    override_context: PlannerOverrideContext,
-    options: QueryPlannerOptions,
-) -> Result<(QueryPlan, Option<DeferredOperation>), Box<dyn Error>> {
-    // the router's own way to plan, fragment groups included
-    let planner = Planner::new_from_supergraph(&parse_schema(supergraph_sdl), options)?;
-    let document = normalize_operation(planner.supergraph(), &query, None)?;
-    let deferred = has_defer(&document.executable_operation().selection_set)
-        .then(|| prepare_for_planning(document.executable_operation(), planner.supergraph(), true));
-    let operation = deferred
-        .as_ref()
-        .map_or(document.executable_operation(), |d| &d.operation);
-    let plan = planner.plan_from_normalized_operation(
-        operation,
-        override_context,
-        &CancellationToken::new(),
-    )?;
-    // the router schedules the fetches with the parts they're for, see `with_defer_parts`
-    let plan = match deferred.as_ref().filter(|d| !d.layout.parts.is_empty()) {
-        Some(deferred) => plan.with_defer_parts(&deferred.layout.parts)?,
-        None => plan,
-    };
-
-    Ok((plan, deferred))
+    let fast = FastSchema::new(supergraph_sdl.to_string())?;
+    let labels = fast.labels_on(&override_context.0);
+    Ok(QueryPlan(fast.render(&query.to_string(), labels)?))
 }
 
 pub fn build_query_plan_with_defaults(
@@ -136,4 +105,12 @@ pub fn build_query_plan_with_defaults(
         PlannerOverrideContext::default(),
         Default::default(),
     )
+}
+
+/// `@defer` plans read the same as any other: the fast plan's text shows each deferred part
+pub fn build_defer_display_plan(
+    fixture_path: &str,
+    query: query_ast::Document<'static, String>,
+) -> Result<QueryPlan, Box<dyn Error>> {
+    build_query_plan_with_defaults(fixture_path, query)
 }

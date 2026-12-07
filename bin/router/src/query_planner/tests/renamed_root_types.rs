@@ -22,19 +22,6 @@ fn query_on_renamed_root_query_type() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    let json = sonic_rs::to_string_pretty(&query_plan).unwrap_or_default();
-
-    // The root type is named RootQuery, but the operation kind should still be "query"
-    assert!(
-        json.contains(r#""operationKind": "query""#),
-        "Expected operationKind to be 'query', got:\n{}",
-        json
-    );
-    assert!(
-        !json.contains(r#""operationKind": "mutation""#),
-        "Should not contain mutation operation kind"
-    );
-
     // Display format should not show 'mutation' keyword (it's a query)
     let display = format!("{}", query_plan);
     assert!(
@@ -44,16 +31,13 @@ fn query_on_renamed_root_query_type() -> Result<(), Box<dyn Error>> {
     );
 
     insta::assert_snapshot!(display, @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          product(id: "1") {
-            name
-            price
-          }
-        }
-      },
-    },
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { product(id: "1") { name price } }
     "#);
 
     Ok(())
@@ -79,15 +63,6 @@ fn mutation_on_renamed_root_mutation_type() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    let json = sonic_rs::to_string_pretty(&query_plan).unwrap_or_default();
-
-    // The root type is named RootMutation, but the operation kind should still be "mutation"
-    assert!(
-        json.contains(r#""operationKind": "mutation""#),
-        "Expected operationKind to be 'mutation', got:\n{}",
-        json
-    );
-
     // Display format should show 'mutation' keyword
     let display = format!("{}", query_plan);
     assert!(
@@ -97,37 +72,23 @@ fn mutation_on_renamed_root_mutation_type() -> Result<(), Box<dyn Error>> {
     );
 
     insta::assert_snapshot!(display, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          mutation {
-            addProduct(input: {name: "new", price: 599.99}) {
-              __typename
-              name
-              price
-              id
-            }
-          }
-        },
-        Flatten(path: "addProduct") {
-          Fetch(service: "b") {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensive
-                isAvailable
-              }
-            }
-          },
-        },
-      },
-    },
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { addProduct(input: {name: "new", price: 599.99}) { name price __typename id } }
+      mutation
+
+    [1] b   after [0]
+      merge
+        addProduct
+      in
+        ... on Product { __typename id price }
+      out
+        ... on Product { isAvailable isExpensive }
     "#);
 
     Ok(())

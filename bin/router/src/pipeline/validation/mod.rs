@@ -41,7 +41,7 @@ pub async fn validate_operation_with_cache(
     async {
         let mut errors = None;
         let mut on_end_callbacks = vec![];
-        let mut validation_schema = supergraph.snapshot.planner.consumer_schema.clone();
+        let mut validation_schema = supergraph.snapshot.consumer_schema.clone();
         let mut validation_operation = parser_payload.parsed_operation.clone();
         let mut validation_plan = app_state.validation_plan.clone();
 

@@ -52,43 +52,29 @@ fn client_alias_named_internal_requires() -> Result<(), Box<dyn Error>> {
     )?;
 
     insta::assert_snapshot!(format!("{query_plan}"), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "shop") {
-          {
-            things {
-              __typename
-              _internal_qp_alias_0: id
-              ... on Cat {
-                __typename
-                price(currency: "GBP")
-                id
-                _internal_qp_alias_1: price(currency: "EUR")
-              }
-              ... on Dog {
-                price(currency: "GBP")
-              }
-            }
+    fetches
+      fetch               after
+      [0] shop            -
+      [1] pricing         [0]
+
+    [0] shop
+      out
+        {
+          things {
+            _internal_qp_alias_0: id
+            price(currency: "GBP")
+            ... on Cat { __typename id price_1486c2a1: price(currency: "EUR") }
+            __typename
           }
-        },
-        Flatten(path: "things.@|[Cat]") {
-          Fetch(service: "pricing") {
-            {
-              ... on Cat {
-                __typename
-                price: _internal_qp_alias_1
-                id
-              }
-            } =>
-            {
-              ... on Cat {
-                eur
-              }
-            }
-          },
-        },
-      },
-    },
+        }
+
+    [1] pricing   after [0]
+      merge
+        things.@
+      in
+        ... on Cat { __typename id price_1486c2a1: price(currency: "EUR") }
+      out
+        ... on Cat { eur }
     "#);
     Ok(())
 }
@@ -105,33 +91,22 @@ fn client_alias_named_like_a_key_field() -> Result<(), Box<dyn Error>> {
     )?;
 
     insta::assert_snapshot!(format!("{query_plan}"), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "catalog") {
-          {
-            things {
-              __typename
-              _internal_qp_alias_0: id
-            }
-          }
-        },
-        Flatten(path: "things.@") {
-          Fetch(service: "shop") {
-            {
-              ... on Thing {
-                __typename
-                id: _internal_qp_alias_0
-              }
-            } =>
-            {
-              ... on Thing {
-                id: price(currency: "USD")
-              }
-            }
-          },
-        },
-      },
-    },
+    fetches
+      fetch               after
+      [0] catalog         -
+      [1] shop            [0]
+
+    [0] catalog
+      out
+        { things { __typename id_811c9dc5: id } }
+
+    [1] shop   after [0]
+      merge
+        things.@
+      in
+        ... on Thing { __typename id_811c9dc5: id }
+      out
+        ... on Thing { id: price(currency: "USD") }
     "#);
     Ok(())
 }
@@ -150,54 +125,48 @@ fn client_alias_named_like_a_key_field_under_a_condition() -> Result<(), Box<dyn
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{query_plan}"), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            userInA {
-              __typename
-              _internal_qp_alias_0: id
-            }
+    insta::assert_snapshot!(format!("{query_plan}"), @r"
+    variables
+      $x: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [0], [1]
+
+    [0] a
+      out
+        {
+          userInA {
+            __typename
+            id_811c9dc5: id
+            ... on User @include(if: $x) { __typename id_811c9dc5: id }
           }
-        },
-        Flatten(path: "userInA") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id: _internal_qp_alias_0
-              }
-            } =>
-            ($x:Boolean!) {
-              ... on User {
-                ... on User @include(if: $x) {
-                  name
-                }
-                id: name
-              }
-            }
-          },
-        },
-        Flatten(path: "userInA") {
-          Fetch(service: "a", if: $x) {
-            {
-              ... on User {
-                __typename
-                name
-                id: _internal_qp_alias_0
-              }
-            } =>
-            {
-              ... on User {
-                aName
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $x
+
+    [1] b   after [0]
+      merge
+        userInA
+      in
+        ... on User { __typename id_811c9dc5: id }
+      out
+        ... on User { id: name ... on User @include(if: $x) { name } }
+      vars
+        $x
+
+    [2] a   after [0], [1]
+      merge
+        userInA
+      in
+        ... on User { __typename id_811c9dc5: id name }
+      out
+        ... on User { aName @include(if: $x) }
+      vars
+        $x
+    ");
     Ok(())
 }
 
@@ -221,30 +190,16 @@ fn composite_list_shape_mismatch_gets_wire_key() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{query_plan}"), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          things {
-            __typename
-            ... on Box {
-              items {
-                ...a
-              }
-            }
-            ... on Bag {
-              _internal_qp_alias_0: items {
-                ...a
-              }
-            }
-          }
-        }
-        fragment a on Item {
-          name
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{query_plan}"), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { things { ... on Box { items { ..._s5 } } ... on Bag { items { ..._s5 } } __typename } }
+        fragment _s5 on Item { name }
+    ");
     Ok(())
 }
 
@@ -289,57 +244,30 @@ fn circular_reference_interface() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              samePriceProduct {
-                __typename
-                ... on Book {
-                  ...a
-                }
-                samePriceProduct {
-                  __typename
-                  ... on Book {
-                    ...a
-                  }
-                }
-              }
-              ... on Book {
-                __typename
-                id
-                samePriceProduct {
-                  id
-                  price
-                }
-              }
-            }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        {
+          product {
+            __typename
+            samePriceProduct { ... on Book { __typename id samePriceProduct { __typename id } } }
+            ... on Book { __typename id samePriceProduct { id price } }
           }
-          fragment a on Book {
-            id
-          }
-        },
-        Flatten(path: "product|[Book]") {
-          Fetch(service: "b") {
-            {
-              ... on Book {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Book {
-                price
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { price }
+    ");
 
     Ok(())
 }
@@ -367,55 +295,15 @@ fn conflict_list_type_in_interface() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/mismatch-mix.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r###"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          i {
-            __typename
-            ... on TypeA {
-              strField
-            }
-            ... on TypeB {
-              _internal_qp_alias_0: strField
-            }
-          }
-        }
-      },
-    },
-    "###);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "a",
-        "operationKind": "query",
-        "operation": "{i{__typename ...on TypeA{strField} ...on TypeB{_internal_qp_alias_0: strField}}}",
-        "outputRewrites": [
-          {
-            "KeyRenamer": {
-              "path": [
-                {
-                  "Key": "i"
-                },
-                {
-                  "TypenameEquals": [
-                    "TypeB"
-                  ]
-                },
-                {
-                  "Key": "_internal_qp_alias_0"
-                }
-              ],
-              "renameKeyTo": "strField"
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] a
+      out
+        { i { ... on TypeA { strField } ... on TypeB { strField } __typename } }
+    ");
 
     Ok(())
 }
@@ -442,75 +330,15 @@ fn multiple_mismtaches_same_level() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/mismatch-mix.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r###"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          i {
-            __typename
-            ... on TypeA {
-              strField
-              strField2
-            }
-            ... on TypeB {
-              _internal_qp_alias_0: strField
-              _internal_qp_alias_1: strField2
-            }
-          }
-        }
-      },
-    },
-    "###);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "a",
-        "operationKind": "query",
-        "operation": "{i{__typename ...on TypeA{strField strField2} ...on TypeB{_internal_qp_alias_0: strField _internal_qp_alias_1: strField2}}}",
-        "outputRewrites": [
-          {
-            "KeyRenamer": {
-              "path": [
-                {
-                  "Key": "i"
-                },
-                {
-                  "TypenameEquals": [
-                    "TypeB"
-                  ]
-                },
-                {
-                  "Key": "_internal_qp_alias_0"
-                }
-              ],
-              "renameKeyTo": "strField"
-            }
-          },
-          {
-            "KeyRenamer": {
-              "path": [
-                {
-                  "Key": "i"
-                },
-                {
-                  "TypenameEquals": [
-                    "TypeB"
-                  ]
-                },
-                {
-                  "Key": "_internal_qp_alias_1"
-                }
-              ],
-              "renameKeyTo": "strField2"
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] a
+      out
+        { i { ... on TypeA { strField strField2 } ... on TypeB { strField strField2 } __typename } }
+    ");
 
     Ok(())
 }
@@ -533,54 +361,33 @@ fn aliasing_both_parent_and_leaf() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/testing.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "store") {
-          {
-            allProducts: products {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "allProducts") {
-          Fetch(service: "info") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                available: isAvailable
-                uuid
-              }
-            }
-          },
-        },
-        Flatten(path: "allProducts") {
-          Fetch(service: "cost") {
-            {
-              ... on Product {
-                __typename
-                uuid
-              }
-            } =>
-            {
-              ... on Product {
-                price {
-                  pricing: amount
-                  currency
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] store           -
+      [1] info            [0]
+      [2] cost            [0], [1]
+
+    [0] store
+      out
+        { allProducts: products { __typename id } }
+
+    [1] info   after [0]
+      merge
+        allProducts
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { uuid available: isAvailable }
+
+    [2] cost   after [0], [1]
+      merge
+        allProducts
+      in
+        ... on Product { __typename uuid }
+      out
+        ... on Product { price { pricing: amount currency } }
+    ");
 
     Ok(())
 }
@@ -621,131 +428,29 @@ fn simple_mismatch_between_union_fields() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "b") {
-            {
-              accounts {
-                __typename
-                ... on User {
-                  id
-                  name
-                }
-                ... on Admin {
-                  _internal_qp_alias_0: id
-                  name
-                }
-              }
-            }
-          },
-          Fetch(service: "a") {
-            {
-              users {
-                __typename
-                id
-              }
-            }
-          },
-        },
-        Flatten(path: "users.@") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+      [2] b               [0]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Parallel",
-            "nodes": [
-              {
-                "kind": "Fetch",
-                "serviceName": "b",
-                "operationKind": "query",
-                "operation": "{accounts{__typename ...on User{id name} ...on Admin{_internal_qp_alias_0: id name}}}",
-                "outputRewrites": [
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  }
-                ]
-              },
-              {
-                "kind": "Fetch",
-                "serviceName": "a",
-                "operationKind": "query",
-                "operation": "{users{__typename id}}"
-              }
-            ]
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "users"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] a
+      out
+        { users { id __typename } }
+
+    [1] b
+      out
+        { accounts { ... on User { id__User: id name } ... on Admin { id name } __typename } }
+
+    [2] b   after [0]
+      merge
+        users.@
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+    ");
 
     Ok(())
 }
@@ -798,200 +503,40 @@ fn nested_internal_mismatch_between_fields() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "b") {
-            {
-              accounts {
-                __typename
-                ... on User {
-                  id
-                  name
-                  similarAccounts {
-                    ...a
-                  }
-                }
-                ... on Admin {
-                  _internal_qp_alias_0: id
-                  name
-                  similarAccounts {
-                    ...a
-                  }
-                }
-              }
-            }
-            fragment a on Account {
-              __typename
-              ... on User {
-                id
-                name
-              }
-              ... on Admin {
-                _internal_qp_alias_0: id
-                name
-              }
-            }
-          },
-          Fetch(service: "a") {
-            {
-              users {
-                __typename
-                id
-              }
-            }
-          },
-        },
-        Flatten(path: "users.@") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+      [2] b               [0]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Parallel",
-            "nodes": [
-              {
-                "kind": "Fetch",
-                "serviceName": "b",
-                "operationKind": "query",
-                "operation": "{accounts{__typename ...on User{id name similarAccounts{...a}} ...on Admin{_internal_qp_alias_0: id name similarAccounts{...a}}}}\n\nfragment a on Account {__typename ...on User{id name} ...on Admin{_internal_qp_alias_0: id name}}\n",
-                "outputRewrites": [
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "User"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  },
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  },
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  }
-                ]
-              },
-              {
-                "kind": "Fetch",
-                "serviceName": "a",
-                "operationKind": "query",
-                "operation": "{users{__typename id}}"
-              }
-            ]
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "users"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
+    [0] a
+      out
+        { users { id __typename } }
+
+    [1] b
+      out
+        {
+          accounts {
+            ... on User { id__User: id name similarAccounts { ..._s18 } }
+            ... on Admin { id name similarAccounts { ..._s18 } }
+            __typename
           }
-        ]
-      }
-    }
-    "#);
+        }
+        fragment _s18 on Account {
+          ... on User { id__User: id name }
+          ... on Admin { id name }
+          __typename
+        }
+
+    [2] b   after [0]
+      merge
+        users.@
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+    ");
 
     Ok(())
 }
@@ -1084,353 +629,45 @@ fn deeply_nested_internal_mismatch_between_fields() -> Result<(), Box<dyn Error>
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "b") {
-            {
-              accounts {
-                __typename
-                ... on User {
-                  id
-                  name
-                  similarAccounts {
-                    ...a
-                  }
-                }
-                ... on Admin {
-                  _internal_qp_alias_0: id
-                  name
-                  similarAccounts {
-                    ...a
-                  }
-                }
-              }
-            }
-            fragment a on Account {
-              __typename
-              ... on User {
-                id
-                name
-                similarAccounts {
-                  ...b
-                }
-              }
-              ... on Admin {
-                _internal_qp_alias_0: id
-                name
-                similarAccounts {
-                  ...b
-                }
-              }
-            }
-            fragment b on Account {
-              __typename
-              ... on User {
-                id
-                name
-              }
-              ... on Admin {
-                _internal_qp_alias_0: id
-                name
-              }
-            }
-          },
-          Fetch(service: "a") {
-            {
-              users {
-                __typename
-                id
-              }
-            }
-          },
-        },
-        Flatten(path: "users.@") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+      [2] b               [0]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Parallel",
-            "nodes": [
-              {
-                "kind": "Fetch",
-                "serviceName": "b",
-                "operationKind": "query",
-                "operation": "{accounts{__typename ...on User{id name similarAccounts{...a}} ...on Admin{_internal_qp_alias_0: id name similarAccounts{...a}}}}\n\nfragment a on Account {__typename ...on User{id name similarAccounts{...b}} ...on Admin{_internal_qp_alias_0: id name similarAccounts{...b}}}\nfragment b on Account {__typename ...on User{id name} ...on Admin{_internal_qp_alias_0: id name}}\n",
-                "outputRewrites": [
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "User"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "User"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  },
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "User"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  },
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "User"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  },
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  },
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "User"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  },
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  },
-                  {
-                    "KeyRenamer": {
-                      "path": [
-                        {
-                          "Key": "accounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "similarAccounts"
-                        },
-                        {
-                          "TypenameEquals": [
-                            "Admin"
-                          ]
-                        },
-                        {
-                          "Key": "_internal_qp_alias_0"
-                        }
-                      ],
-                      "renameKeyTo": "id"
-                    }
-                  }
-                ]
-              },
-              {
-                "kind": "Fetch",
-                "serviceName": "a",
-                "operationKind": "query",
-                "operation": "{users{__typename id}}"
-              }
-            ]
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "users"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
+    [0] a
+      out
+        { users { id __typename } }
+
+    [1] b
+      out
+        {
+          accounts {
+            ... on User { id__User: id name similarAccounts { ..._s18 } }
+            ... on Admin { id name similarAccounts { ..._s18 } }
+            __typename
           }
-        ]
-      }
-    }
-    "#);
+        }
+        fragment _s18 on Account {
+          ... on User { id__User: id name similarAccounts { ..._s23 } }
+          ... on Admin { id name similarAccounts { ..._s23 } }
+          __typename
+        }
+        fragment _s23 on Account {
+          ... on User { id__User: id name }
+          ... on Admin { id name }
+          __typename
+        }
+
+    [2] b   after [0]
+      merge
+        users.@
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+    ");
 
     Ok(())
 }
@@ -1505,65 +742,27 @@ fn deeply_nested_no_conflicts() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
         {
           accounts {
+            ... on User { name similarAccounts { ..._s6 } }
+            ... on Admin { name similarAccounts { ..._s6 } }
             __typename
-            ... on User {
-              name
-              similarAccounts {
-                ...a
-              }
-            }
-            ... on Admin {
-              name
-              similarAccounts {
-                ...a
-              }
-            }
           }
         }
-        fragment a on Account {
+        fragment _s6 on Account {
+          ... on User { name similarAccounts { ..._s10 } }
+          ... on Admin { name similarAccounts { ..._s10 } }
           __typename
-          ... on User {
-            name
-            similarAccounts {
-              ...b
-            }
-          }
-          ... on Admin {
-            name
-            similarAccounts {
-              ...b
-            }
-          }
         }
-        fragment b on Account {
-          __typename
-          ... on User {
-            name
-          }
-          ... on Admin {
-            name
-          }
-        }
-      },
-    },
-    "#);
-
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "b",
-        "operationKind": "query",
-        "operation": "{accounts{__typename ...on User{name similarAccounts{...a}} ...on Admin{name similarAccounts{...a}}}}\n\nfragment a on Account {__typename ...on User{name similarAccounts{...b}} ...on Admin{name similarAccounts{...b}}}\nfragment b on Account {__typename ...on User{name} ...on Admin{name}}\n"
-      }
-    }
-    "#);
+        fragment _s10 on Account { ... on User { name } ... on Admin { name } __typename }
+    ");
 
     Ok(())
 }
@@ -1603,48 +802,27 @@ fn multi_enum_mismatch_across_fragments() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-        QueryPlan {
-          Fetch(service: "service") {
-            {
-              getTypes {
-                __typename
-                id
-                identifier
-                code
-                metadata {
-                  value
-                  unit
-                }
-                ... on TypeA {
-                  field
-                }
-                ... on TypeB {
-                  typeBField: field
-                }
-                ... on TypeC {
-                  typeCField: field
-                }
-                ... on TypeD {
-                  typeDField: field
-                }
-              }
-            }
-          },
-        },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] service         -
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
+    [0] service
+      out
         {
-          "kind": "QueryPlan",
-          "node": {
-            "kind": "Fetch",
-            "serviceName": "service",
-            "operationKind": "query",
-            "operation": "{getTypes{__typename id identifier code metadata{value unit} ...on TypeA{field} ...on TypeB{typeBField: field} ...on TypeC{typeCField: field} ...on TypeD{typeDField: field}}}"
+          getTypes {
+            id
+            identifier
+            code
+            metadata { value unit }
+            ... on TypeA { field }
+            ... on TypeB { typeBField: field }
+            ... on TypeC { typeCField: field }
+            ... on TypeD { typeDField: field }
+            __typename
           }
         }
-    "#);
+    ");
 
     Ok(())
 }
@@ -1684,48 +862,27 @@ fn multi_scalar_mismatch_across_fragments() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-        QueryPlan {
-          Fetch(service: "service") {
-            {
-              getTypes {
-                __typename
-                id
-                identifier
-                code
-                metadata {
-                  value
-                  unit
-                }
-                ... on TypeA {
-                  isScalar
-                }
-                ... on TypeB {
-                  scalarB: isScalar
-                }
-                ... on TypeC {
-                  scalarC: isScalar
-                }
-                ... on TypeD {
-                  scalarD: isScalar
-                }
-              }
-            }
-          },
-        },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] service         -
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
+    [0] service
+      out
         {
-          "kind": "QueryPlan",
-          "node": {
-            "kind": "Fetch",
-            "serviceName": "service",
-            "operationKind": "query",
-            "operation": "{getTypes{__typename id identifier code metadata{value unit} ...on TypeA{isScalar} ...on TypeB{scalarB: isScalar} ...on TypeC{scalarC: isScalar} ...on TypeD{scalarD: isScalar}}}"
+          getTypes {
+            id
+            identifier
+            code
+            metadata { value unit }
+            ... on TypeA { isScalar }
+            ... on TypeB { scalarB: isScalar }
+            ... on TypeC { scalarC: isScalar }
+            ... on TypeD { scalarD: isScalar }
+            __typename
           }
         }
-    "#);
+    ");
 
     Ok(())
 }
@@ -1750,35 +907,21 @@ fn conflict_list_type_in_interface_preserves_client_alias() -> Result<(), Box<dy
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/mismatch-mix.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r###"
-    QueryPlan {
-      Fetch(service: "a") {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
         {
           i {
+            ... on TypeA { clientStrFieldA: strField }
+            ... on TypeB { clientStrFieldB: strField }
             __typename
-            ... on TypeA {
-              clientStrFieldA: strField
-            }
-            ... on TypeB {
-              clientStrFieldB: strField
-            }
           }
         }
-      },
-    },
-    "###);
-
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "a",
-        "operationKind": "query",
-        "operation": "{i{__typename ...on TypeA{clientStrFieldA: strField} ...on TypeB{clientStrFieldB: strField}}}"
-      }
-    }
-    "#);
+    ");
 
     Ok(())
 }
@@ -1803,35 +946,15 @@ fn conflict_list_type_in_interface_with_distinct_response_keys() -> Result<(), B
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/mismatch-mix.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r###"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          i {
-            __typename
-            ... on TypeA {
-              typeAField: strField
-            }
-            ... on TypeB {
-              typeBField: strField
-            }
-          }
-        }
-      },
-    },
-    "###);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "a",
-        "operationKind": "query",
-        "operation": "{i{__typename ...on TypeA{typeAField: strField} ...on TypeB{typeBField: strField}}}"
-      }
-    }
-    "#);
+    [0] a
+      out
+        { i { ... on TypeA { typeAField: strField } ... on TypeB { typeBField: strField } __typename } }
+    ");
 
     Ok(())
 }
@@ -1858,75 +981,22 @@ fn mismatch_aliases_unique_across_sibling_fragments() -> Result<(), Box<dyn Erro
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "service") {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] service         -
+
+    [0] service
+      out
         {
           getTypes {
+            ... on TypeA { isScalar }
+            ... on TypeB { isScalar }
+            ... on TypeC { isScalar }
             __typename
-            ... on TypeA {
-              isScalar
-            }
-            ... on TypeB {
-              _internal_qp_alias_0: isScalar
-            }
-            ... on TypeC {
-              _internal_qp_alias_1: isScalar
-            }
           }
         }
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "service",
-        "operationKind": "query",
-        "operation": "{getTypes{__typename ...on TypeA{isScalar} ...on TypeB{_internal_qp_alias_0: isScalar} ...on TypeC{_internal_qp_alias_1: isScalar}}}",
-        "outputRewrites": [
-          {
-            "KeyRenamer": {
-              "path": [
-                {
-                  "Key": "getTypes"
-                },
-                {
-                  "TypenameEquals": [
-                    "TypeB"
-                  ]
-                },
-                {
-                  "Key": "_internal_qp_alias_0"
-                }
-              ],
-              "renameKeyTo": "isScalar"
-            }
-          },
-          {
-            "KeyRenamer": {
-              "path": [
-                {
-                  "Key": "getTypes"
-                },
-                {
-                  "TypenameEquals": [
-                    "TypeC"
-                  ]
-                },
-                {
-                  "Key": "_internal_qp_alias_1"
-                }
-              ],
-              "renameKeyTo": "isScalar"
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    ");
 
     Ok(())
 }

@@ -14,74 +14,48 @@ fn overlapping_requires_chains_survive_fetch_step_merges() -> Result<(), Box<dyn
         "fixture/tests/requires_requires.supergraph.graphql",
         document,
     )?;
-    insta::assert_snapshot!(format!("{query_plan}"), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            product {
-              __typename
-              id
-              hasDiscount
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "a") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                price
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c") {
-            {
-              ... on Product {
-                __typename
-                hasDiscount
-                id
-                price
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensiveWithDiscount
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "d") {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                id
-                isExpensiveWithDiscount
-              }
-            } =>
-            {
-              ... on Product {
-                canAfford
-                requestedB: canAffordWithAndWithoutDiscount
-                canAffordWithAndWithoutDiscount
-                requestedA: canAffordWithAndWithoutDiscount
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{query_plan}"), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] c               [0], [1]
+      [3] d               [0], [2]
+
+    [0] b
+      out
+        { product { ..._s2 ..._s2 __typename id hasDiscount } }
+        fragment _s2 on Product { __typename id hasDiscount }
+
+    [1] a   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { price }
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id hasDiscount price }
+      out
+        ... on Product { isExpensiveWithDiscount isExpensive }
+
+    [3] d   after [0], [2]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensiveWithDiscount isExpensive isExpensive }
+      out
+        ... on Product {
+          requestedA: canAffordWithAndWithoutDiscount
+          canAffordWithAndWithoutDiscount
+          requestedB: canAffordWithAndWithoutDiscount
+          canAfford
+        }
+    ");
 
     Ok(())
 }
@@ -102,137 +76,34 @@ fn one() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            product {
-              __typename
-              id
-              hasDiscount
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c") {
-            {
-              ... on Product {
-                __typename
-                hasDiscount
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensiveWithDiscount
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "d") {
-            {
-              ... on Product {
-                __typename
-                isExpensiveWithDiscount
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                canAffordWithDiscount
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{product{__typename id hasDiscount}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{isExpensiveWithDiscount}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "hasDiscount"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{canAffordWithDiscount}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensiveWithDiscount"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] c               [0]
+      [2] d               [0], [1]
+
+    [0] b
+      out
+        { product { __typename id hasDiscount } }
+
+    [1] c   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id hasDiscount }
+      out
+        ... on Product { isExpensiveWithDiscount }
+
+    [2] d   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensiveWithDiscount }
+      out
+        ... on Product { canAffordWithDiscount }
+    ");
+
     Ok(())
 }
 
@@ -253,138 +124,42 @@ fn one_with_one_local() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            product {
-              __typename
-              id
-              hasDiscount
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c") {
-            {
-              ... on Product {
-                __typename
-                hasDiscount
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensiveWithDiscount
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "d") {
-            {
-              ... on Product {
-                __typename
-                id
-                isExpensiveWithDiscount
-              }
-            } =>
-            {
-              ... on Product {
-                fieldInD
-                canAffordWithDiscount
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{product{__typename id hasDiscount}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{isExpensiveWithDiscount}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "hasDiscount"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{fieldInD canAffordWithDiscount}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensiveWithDiscount"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] c               [0]
+      [2] d               [0], [1]
+
+    [0] b
+      out
+        { product { __typename id hasDiscount } }
+
+    [1] c   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id hasDiscount }
+      out
+        ... on Product { isExpensiveWithDiscount }
+
+    [2] d   after [0], [1]
+      alias _e0
+        merge
+          product
+        in
+          ... on Product { __typename id }
+        out
+          ... on Product { fieldInD }
+      alias _e1
+        merge
+          product
+        in
+          ... on Product { __typename id isExpensiveWithDiscount }
+        out
+          ... on Product { canAffordWithDiscount }
+    ");
+
     Ok(())
 }
 
@@ -405,138 +180,34 @@ fn two_fields_with_the_same_requirements() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            product {
-              __typename
-              id
-              hasDiscount
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c") {
-            {
-              ... on Product {
-                __typename
-                hasDiscount
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensiveWithDiscount
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "d") {
-            {
-              ... on Product {
-                __typename
-                isExpensiveWithDiscount
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                canAffordWithDiscount2
-                canAffordWithDiscount
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{product{__typename id hasDiscount}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{isExpensiveWithDiscount}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "hasDiscount"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{canAffordWithDiscount2 canAffordWithDiscount}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensiveWithDiscount"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] c               [0]
+      [2] d               [0], [1]
+
+    [0] b
+      out
+        { product { __typename id hasDiscount } }
+
+    [1] c   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id hasDiscount }
+      out
+        ... on Product { isExpensiveWithDiscount }
+
+    [2] d   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensiveWithDiscount isExpensiveWithDiscount }
+      out
+        ... on Product { canAffordWithDiscount canAffordWithDiscount2 }
+    ");
+
     Ok(())
 }
 
@@ -556,181 +227,43 @@ fn one_more() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            product {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "a") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                price
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c") {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "d") {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                canAfford
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{product{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{price}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{isExpensive}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "price"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{canAfford}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensive"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] c               [0], [1]
+      [3] d               [0], [2]
+
+    [0] b
+      out
+        { product { __typename id } }
+
+    [1] a   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { price }
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id price }
+      out
+        ... on Product { isExpensive }
+
+    [3] d   after [0], [2]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensive }
+      out
+        ... on Product { canAfford }
+    ");
+
     Ok(())
 }
 
@@ -751,182 +284,43 @@ fn another_two_fields_with_the_same_requirements() -> Result<(), Box<dyn Error>>
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            product {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "a") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                price
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c") {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "d") {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                canAfford2
-                canAfford
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{product{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{price}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{isExpensive}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "price"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{canAfford2 canAfford}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensive"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] c               [0], [1]
+      [3] d               [0], [2]
+
+    [0] b
+      out
+        { product { __typename id } }
+
+    [1] a   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { price }
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id price }
+      out
+        ... on Product { isExpensive }
+
+    [3] d   after [0], [2]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensive isExpensive }
+      out
+        ... on Product { canAfford canAfford2 }
+    ");
+
     Ok(())
 }
 
@@ -947,194 +341,43 @@ fn two_fields() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            product {
-              __typename
-              id
-              hasDiscount
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "a") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                price
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c") {
-            {
-              ... on Product {
-                __typename
-                hasDiscount
-                id
-                price
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensiveWithDiscount
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "d") {
-            {
-              ... on Product {
-                __typename
-                isExpensiveWithDiscount
-                id
-                isExpensive
-              }
-            } =>
-            {
-              ... on Product {
-                canAffordWithDiscount
-                canAfford
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{product{__typename id hasDiscount}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{price}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{isExpensiveWithDiscount isExpensive}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "hasDiscount"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "price"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{canAffordWithDiscount canAfford}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensiveWithDiscount"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensive"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] c               [0], [1]
+      [3] d               [0], [2]
+
+    [0] b
+      out
+        { product { __typename id hasDiscount } }
+
+    [1] a   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { price }
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id hasDiscount price }
+      out
+        ... on Product { isExpensiveWithDiscount isExpensive }
+
+    [3] d   after [0], [2]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensiveWithDiscount isExpensive }
+      out
+        ... on Product { canAffordWithDiscount canAfford }
+    ");
+
     Ok(())
 }
 
@@ -1155,194 +398,50 @@ fn two_fields_same_requirement_different_order() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            product {
-              __typename
-              id
-              hasDiscount
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "a") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                price
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c") {
-            {
-              ... on Product {
-                __typename
-                hasDiscount
-                id
-                price
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensiveWithDiscount
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "d") {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                isExpensiveWithDiscount
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                canAffordWithAndWithoutDiscount2
-                canAffordWithAndWithoutDiscount
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{product{__typename id hasDiscount}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{price}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{isExpensiveWithDiscount isExpensive}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "hasDiscount"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "price"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{canAffordWithAndWithoutDiscount2 canAffordWithAndWithoutDiscount}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensive"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensiveWithDiscount"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] c               [0], [1]
+      [3] d               [0], [2]
+
+    [0] b
+      out
+        { product { __typename id hasDiscount } }
+
+    [1] a   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { price }
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id hasDiscount price }
+      out
+        ... on Product { isExpensiveWithDiscount isExpensive }
+
+    [3] d   after [0], [2]
+      merge
+        product
+      in
+        ... on Product {
+          __typename
+          id
+          isExpensiveWithDiscount
+          isExpensive
+          isExpensive
+          isExpensiveWithDiscount
+        }
+      out
+        ... on Product { canAffordWithAndWithoutDiscount canAffordWithAndWithoutDiscount2 }
+    ");
+
     Ok(())
 }
 
@@ -1370,195 +469,57 @@ fn many() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            product {
-              __typename
-              id
-              hasDiscount
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "a") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                price
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c") {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-                hasDiscount
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensive
-                isExpensiveWithDiscount
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "d") {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                id
-                isExpensiveWithDiscount
-              }
-            } =>
-            {
-              ... on Product {
-                canAfford2
-                canAfford
-                canAffordWithDiscount2
-                canAffordWithDiscount
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{product{__typename id hasDiscount}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{price}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{isExpensive isExpensiveWithDiscount}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "price"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "hasDiscount"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{canAfford2 canAfford canAffordWithDiscount2 canAffordWithDiscount}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensive"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "isExpensiveWithDiscount"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] c               [0], [1]
+      [3] d               [0], [2]
+
+    [0] b
+      out
+        { product { id hasDiscount __typename } }
+
+    [1] a   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { price }
+
+    [2] c   after [0], [1]
+      alias _e0
+        merge
+          product
+        in
+          ... on Product { __typename id price hasDiscount }
+        out
+          ... on Product { isExpensive isExpensiveWithDiscount }
+      alias _e1
+        merge
+          product
+        in
+          ... on Product { __typename id hasDiscount }
+        out
+          ... on Product { isExpensiveWithDiscount }
+
+    [3] d   after [0], [2]
+      merge
+        product
+      in
+        ... on Product {
+          __typename
+          id
+          isExpensive
+          isExpensive
+          isExpensiveWithDiscount
+          isExpensiveWithDiscount
+        }
+      out
+        ... on Product { canAfford canAfford2 canAffordWithDiscount canAffordWithDiscount2 }
+    ");
+
     Ok(())
 }

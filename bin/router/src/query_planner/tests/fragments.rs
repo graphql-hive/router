@@ -35,16 +35,13 @@ fn multiple_inline_fragments_on_same_concrete_type_within_interface_fragment(
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          account(id: "a1") {
-            id
-            username
-          }
-        }
-      },
-    },
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { account(id: "a1") { ... on Node { ... on Account { id } ... on Account { username } } } }
     "#);
 
     Ok(())
@@ -77,19 +74,22 @@ fn nested_same_name_directives_on_abstract_and_concrete_fragments() -> Result<()
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($child:Boolean!,$parent:Boolean!) {
+    variables
+      $parent: Boolean!, $child: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           account(id: "a1") {
-            ... on Account @include(if: $parent) {
-              ... on Account @include(if: $child) {
-                username
-              }
-            }
+            ... on Node @include(if: $parent) { ... on Account @include(if: $child) { username } }
           }
         }
-      },
-    },
+      vars
+        $parent, $child
     "#);
 
     Ok(())
@@ -121,17 +121,22 @@ fn nested_same_directive_same_arg_on_abstract_and_concrete_fragments() -> Result
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($cond:Boolean!) {
+    variables
+      $cond: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           account(id: "a1") {
-            ... on Account @include(if: $cond) {
-              username
-            }
+            ... on Node @include(if: $cond) { ... on Account @include(if: $cond) { username } }
           }
         }
-      },
-    },
+      vars
+        $cond
     "#);
 
     Ok(())
@@ -172,17 +177,22 @@ fn nested_different_directives_on_abstract_and_concrete_fragments() -> Result<()
     );
 
     insta::assert_snapshot!(plan_str, @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($include:Boolean!,$skip:Boolean!) {
+    variables
+      $skip: Boolean!, $include: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           account(id: "a1") {
-            ... on Account @skip(if: $skip) @include(if: $include) {
-              username
-            }
+            ... on Node @skip(if: $skip) { ... on Account @include(if: $include) { username } }
           }
         }
-      },
-    },
+      vars
+        $skip, $include
     "#);
 
     Ok(())
@@ -212,17 +222,18 @@ fn parent_directive_only_on_abstract_fragment() -> Result<(), Box<dyn Error>> {
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($parent:Boolean!) {
-          account(id: "a1") {
-            ... on Account @include(if: $parent) {
-              username
-            }
-          }
-        }
-      },
-    },
+    variables
+      $parent: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { account(id: "a1") { ... on Node @include(if: $parent) { ... on Account { username } } } }
+      vars
+        $parent
     "#);
 
     Ok(())
@@ -254,23 +265,24 @@ fn reusable_fragment_with_mixed_include_conditions_on_concrete_parent() -> Resul
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($first:Boolean!,$second:Boolean!) {
+    variables
+      $first: Boolean!, $second: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           account(id: "a1") {
-            ... on Account @include(if: $first) {
-              ...a
-            }
-            ... on Account @include(if: $second) {
-              ...a
-            }
+            ...AccountFields @include(if: $first)
+            ...AccountFields @include(if: $second)
           }
         }
-        fragment a on Account {
-          username
-        }
-      },
-    },
+        fragment AccountFields on Account { username }
+      vars
+        $first, $second
     "#);
 
     Ok(())
@@ -304,23 +316,23 @@ fn reusable_fragment_with_mixed_include_conditions_on_abstract_parent() -> Resul
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($first:Boolean!,$second:Boolean!) {
+    variables
+      $first: Boolean!, $second: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           account(id: "a1") {
-            ... on Account @include(if: $first) {
-              ...a
-            }
-            ... on Account @include(if: $second) {
-              ...a
-            }
+            ... on Node { ...AccountFields @include(if: $first) ...AccountFields @include(if: $second) }
           }
         }
-        fragment a on Account {
-          username
-        }
-      },
-    },
+        fragment AccountFields on Account { username }
+      vars
+        $first, $second
     "#);
 
     Ok(())
@@ -346,54 +358,33 @@ fn simple_inline_fragment() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/testing.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "store") {
-          {
-            products {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "products") {
-          Fetch(service: "info") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isAvailable
-                uuid
-              }
-            }
-          },
-        },
-        Flatten(path: "products") {
-          Fetch(service: "cost") {
-            {
-              ... on Product {
-                __typename
-                uuid
-              }
-            } =>
-            {
-              ... on Product {
-                price {
-                  amount
-                  currency
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] store           -
+      [1] info            [0]
+      [2] cost            [0], [1]
+
+    [0] store
+      out
+        { products { __typename id } }
+
+    [1] info   after [0]
+      merge
+        products
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { uuid isAvailable }
+
+    [2] cost   after [0], [1]
+      merge
+        products
+      in
+        ... on Product { __typename uuid }
+      out
+        ... on Product { price { amount currency } }
+    ");
 
     Ok(())
 }
@@ -420,54 +411,33 @@ fn fragment_spread() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/testing.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "store") {
-          {
-            products {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "products") {
-          Fetch(service: "info") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isAvailable
-                uuid
-              }
-            }
-          },
-        },
-        Flatten(path: "products") {
-          Fetch(service: "cost") {
-            {
-              ... on Product {
-                __typename
-                uuid
-              }
-            } =>
-            {
-              ... on Product {
-                price {
-                  amount
-                  currency
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] store           -
+      [1] info            [0]
+      [2] cost            [0], [1]
+
+    [0] store
+      out
+        { products { __typename id } }
+
+    [1] info   after [0]
+      merge
+        products
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { uuid isAvailable }
+
+    [2] cost   after [0], [1]
+      merge
+        products
+      in
+        ... on Product { __typename uuid }
+      out
+        ... on Product { price { amount currency } }
+    ");
 
     Ok(())
 }

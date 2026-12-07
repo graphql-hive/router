@@ -1,6 +1,6 @@
 use crate::query_planner::{
-    graph::PlannerOverrideContext,
-    planner::QueryPlannerOptions,
+    tests::testkit::PlannerOverrideContext,
+    tests::testkit::QueryPlannerOptions,
     tests::testkit::{build_query_plan, build_query_plan_with_defaults, init_logger},
     utils::parsing::parse_operation,
 };
@@ -29,17 +29,20 @@ fn issue_1189_variable_skip_is_preserved_in_subgraph_operation() -> Result<(), B
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a", if: !$v) {
-        query ($v:Boolean!) {
-          product @skip(if: $v) {
-            price
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { product @skip(if: $v) { price } }
+      vars
+        $v
+    ");
 
     Ok(())
 }
@@ -74,107 +77,51 @@ fn issue_281_test() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/281.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            viewer {
-              review {
-                __typename
-                ... on AnonymousReview {
-                  __typename
-                  product {
-                    ...a
-                  }
-                }
-                ... on UserReview {
-                  __typename
-                  product {
-                    ...a
-                  }
-                }
-              }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0], [1]
+      [3] d               [0], [1]
+
+    [0] a
+      out
+        {
+          viewer {
+            review {
+              ... on AnonymousReview { __typename product { ..._s8 } }
+              ... on UserReview { __typename product { ..._s8 } }
+              __typename
             }
           }
-          fragment a on Product {
-            __typename
-            id
-          }
-        },
-        BatchFetch(service: "b") {
-          {
-            _e0 {
-              paths: [
-                "viewer.review|[UserReview].product"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "viewer.review|[AnonymousReview].product"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Product {
-                pid
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Product {
-                b
-              }
-            }
-          }
-        },
-        Parallel {
-          Flatten(path: "viewer.review|[UserReview].product") {
-            Fetch(service: "d") {
-              {
-                ... on Product {
-                  __typename
-                  pid
-                }
-              } =>
-              {
-                ... on Product {
-                  d
-                }
-              }
-            },
-          },
-          Flatten(path: "viewer.review|[UserReview].product") {
-            Fetch(service: "c") {
-              {
-                ... on Product {
-                  __typename
-                  pid
-                }
-              } =>
-              {
-                ... on Product {
-                  c
-                }
-              }
-            },
-          },
-        },
-      },
-    },
-    "#);
+        }
+        fragment _s8 on Product { __typename id }
+
+    [1] b   after [0]
+      merge
+        viewer.review.product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { b pid }
+
+    [2] c   after [0], [1]
+      merge
+        viewer.review.product
+      in
+        ... on Product { __typename pid }
+      out
+        ... on Product { c }
+
+    [3] d   after [0], [1]
+      merge
+        viewer.review.product
+      in
+        ... on Product { __typename pid }
+      out
+        ... on Product { d }
+    ");
 
     Ok(())
 }
@@ -206,24 +153,26 @@ fn issue_190_test() -> Result<(), Box<dyn Error>> {
     );
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/190.supergraph.graphql", document)?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "recommender", if: $included) {
-        query ($included:Boolean!) {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $included: Boolean!
+
+    fetches
+      fetch               after
+      [0] recommender     -
+
+    [0] recommender
+      out
+        {
           recommender @include(if: $included) {
-            __typename
             id
-            results {
-              __typename
-              ... on Product {
-                id
-              }
-            }
+            results { ... on Product { id } __typename }
+            __typename
           }
         }
-      },
-    },
-    "#);
+      vars
+        $included
+    ");
 
     // Without __typename version
     let document = parse_operation(
@@ -246,23 +195,20 @@ fn issue_190_test() -> Result<(), Box<dyn Error>> {
     );
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/190.supergraph.graphql", document)?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "recommender", if: $included) {
-        query ($included:Boolean!) {
-          recommender @include(if: $included) {
-            id
-            results {
-              __typename
-              ... on Product {
-                id
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $included: Boolean!
+
+    fetches
+      fetch               after
+      [0] recommender     -
+
+    [0] recommender
+      out
+        { recommender @include(if: $included) { id results { ... on Product { id } __typename } } }
+      vars
+        $included
+    ");
 
     // Inline fragment version
     let document = parse_operation(
@@ -283,23 +229,20 @@ fn issue_190_test() -> Result<(), Box<dyn Error>> {
     );
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/190.supergraph.graphql", document)?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "recommender", if: $included) {
-        query ($included:Boolean!) {
-          recommender @include(if: $included) {
-            id
-            results {
-              __typename
-              ... on Product {
-                id
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $included: Boolean!
+
+    fetches
+      fetch               after
+      [0] recommender     -
+
+    [0] recommender
+      out
+        { recommender @include(if: $included) { id results { ... on Product { id } __typename } } }
+      vars
+        $included
+    ");
 
     Ok(())
 }
@@ -371,45 +314,32 @@ fn issue_939_test() -> Result<(), Box<dyn Error>> {
         format!("{}", inline_fragment_plan)
     );
 
-    insta::assert_snapshot!(format!("{}", inline_fragment_plan), @r#"
-    QueryPlan {
-      Fetch(service: "content") {
-        query ($id:ID!) {
+    insta::assert_snapshot!(format!("{}", inline_fragment_plan), @r"
+    variables
+      $id: ID!
+
+    fetches
+      fetch               after
+      [0] content         -
+
+    [0] content
+      out
+        {
           node(id: $id) {
-            __typename
             ... on MyNode {
               content {
+                ... on ITextContent {
+                  fragments { contentNode { content { ... on ITextContent { id } __typename } } }
+                }
                 __typename
-                ... on TextContent {
-                  fragments {
-                    ...a
-                  }
-                }
-                ... on TextGroupContent {
-                  fragments {
-                    ...a
-                  }
-                }
               }
             }
+            __typename
           }
         }
-        fragment a on TextContentFragment {
-          contentNode {
-            content {
-              __typename
-              ... on TextContent {
-                id
-              }
-              ... on TextGroupContent {
-                id
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+      vars
+        $id
+    ");
 
     Ok(())
 }
@@ -440,28 +370,27 @@ fn experimental_abstract_type_folding_folds_object_fragments_into_interface(
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/939.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "content") {
-        query ($id:ID!) {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $id: ID!
+
+    fetches
+      fetch               after
+      [0] content         -
+
+    [0] content
+      out
+        {
           node(id: $id) {
-            __typename
             ... on MyNode {
-              content {
-                __typename
-                ... on TextContent {
-                  id
-                }
-                ... on TextGroupContent {
-                  id
-                }
-              }
+              content { ... on TextContent { id } ... on TextGroupContent { id } __typename }
             }
+            __typename
           }
         }
-      },
-    },
-    "#);
+      vars
+        $id
+    ");
 
     let document = parse_operation(
         r#"
@@ -491,25 +420,27 @@ fn experimental_abstract_type_folding_folds_object_fragments_into_interface(
         },
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "content") {
-        query ($id:ID!) {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $id: ID!
+
+    fetches
+      fetch               after
+      [0] content         -
+
+    [0] content
+      out
+        {
           node(id: $id) {
-            __typename
             ... on MyNode {
-              content {
-                __typename
-                ... on ITextContent {
-                  id
-                }
-              }
+              content { ... on TextContent { id } ... on TextGroupContent { id } __typename }
             }
+            __typename
           }
         }
-      },
-    },
-    "#);
+      vars
+        $id
+    ");
 
     Ok(())
 }
@@ -563,29 +494,23 @@ fn issue_965_test() -> Result<(), Box<dyn Error>> {
     )?;
 
     insta::assert_snapshot!(format!("{}", concrete_named_fragment_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          account(id: "a1") {
-            id
-            username
-          }
-        }
-      },
-    },
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { account(id: "a1") { ... on Node { id } username } }
     "#);
 
     insta::assert_snapshot!(format!("{}", abstract_named_fragment_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          account(id: "a1") {
-            id
-            username
-          }
-        }
-      },
-    },
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { account(id: "a1") { ... on Node { id ... on Account { username } } } }
     "#);
 
     Ok(())
@@ -652,41 +577,45 @@ fn issue_965_mixed_nested_fragments_with_directives_test() -> Result<(), Box<dyn
     )?;
 
     insta::assert_snapshot!(format!("{}", concrete_named_fragment_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($inner:Boolean!,$outer:Boolean!,$skip:Boolean!) {
+    variables
+      $outer: Boolean!, $inner: Boolean!, $skip: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           account(id: "a1") {
-            ... on Account @include(if: $outer) {
-              ... on Account @include(if: $inner) {
-                id
-              }
-            }
-            ... on Account @skip(if: $skip) {
-              username
-            }
+            ... on Account @include(if: $outer) { ... on Account @include(if: $inner) { id } }
+            ... on Account @skip(if: $skip) { username }
           }
         }
-      },
-    },
+      vars
+        $outer, $inner, $skip
     "#);
 
     insta::assert_snapshot!(format!("{}", abstract_named_fragment_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($inner:Boolean!,$outer:Boolean!,$skip:Boolean!) {
+    variables
+      $outer: Boolean!, $inner: Boolean!, $skip: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           account(id: "a1") {
-            ... on Account @include(if: $outer) {
-              ... on Account @include(if: $inner) {
-                id
-              }
-            }
-            ... on Account @skip(if: $skip) {
-              username
+            ... on Node {
+              ... on Node @include(if: $outer) { ... on Node @include(if: $inner) { id } }
+              ... on Account @skip(if: $skip) { username }
             }
           }
         }
-      },
-    },
+      vars
+        $outer, $inner, $skip
     "#);
 
     Ok(())
@@ -710,17 +639,15 @@ fn issue_interface_object_typename() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "s3") {
-        {
-          me {
-            __typename
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] s3              -
+
+    [0] s3
+      out
+        { me { __typename } }
+    ");
 
     Ok(())
 }
@@ -839,45 +766,24 @@ fn requires_self_dependency_false_positive() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "library") {
-          {
-            books {
-              __typename
-              edition {
-                book {
-                  catalogId
-                }
-                isbn
-              }
-            }
-          }
-        },
-        Flatten(path: "books.@") {
-          Fetch(service: "recommender") {
-            {
-              ... on BookListing {
-                __typename
-                edition {
-                  book {
-                    catalogId
-                  }
-                  isbn
-                }
-              }
-            } =>
-            {
-              ... on BookListing {
-                isRecommended
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] library         -
+      [1] recommender     [0]
+
+    [0] library
+      out
+        { books { edition { book { catalogId } } __typename edition { isbn book { catalogId } } } }
+
+    [1] recommender   after [0]
+      merge
+        books.@
+      in
+        ... on BookListing { __typename edition { isbn } edition { book { catalogId } } }
+      out
+        ... on BookListing { isRecommended }
+    ");
 
     Ok(())
 }
@@ -903,55 +809,33 @@ fn issue_1539_requires_after_entity_hop() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1539.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                orders {
-                  __typename
-                  id
-                  sku
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "user.orders.@") {
-          Fetch(service: "catalog") {
-            {
-              ... on Order {
-                __typename
-                sku
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+      [2] catalog         [1]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { orders { __typename id sku } }
+
+    [2] catalog   after [1]
+      merge
+        user.orders.@
+      in
+        ... on Order { __typename id sku }
+      out
+        ... on Order { name }
+    ");
 
     Ok(())
 }
@@ -975,55 +859,33 @@ fn issue_1539_requires_after_entity_hop_with_explicit_requirement() -> Result<()
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1539.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                orders {
-                  __typename
-                  sku
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "user.orders.@") {
-          Fetch(service: "catalog") {
-            {
-              ... on Order {
-                __typename
-                sku
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+      [2] catalog         [1]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { orders { sku __typename id } }
+
+    [2] catalog   after [1]
+      merge
+        user.orders.@
+      in
+        ... on Order { __typename id sku }
+      out
+        ... on Order { name }
+    ");
 
     Ok(())
 }
@@ -1046,37 +908,24 @@ fn issue_1539_requires_on_root_parent() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1539.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "orders") {
-          {
-            order {
-              __typename
-              id
-              sku
-            }
-          }
-        },
-        Flatten(path: "order") {
-          Fetch(service: "catalog") {
-            {
-              ... on Order {
-                __typename
-                sku
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] orders          -
+      [1] catalog         [0]
+
+    [0] orders
+      out
+        { order { __typename id sku } }
+
+    [1] catalog   after [0]
+      merge
+        order
+      in
+        ... on Order { __typename id sku }
+      out
+        ... on Order { name }
+    ");
 
     Ok(())
 }
@@ -1103,55 +952,33 @@ fn issue_1539_requires_on_self_referential_entity() -> Result<(), Box<dyn Error>
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            order {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "order") {
-          Fetch(service: "orders") {
-            {
-              ... on Order {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                related {
-                  __typename
-                  id
-                  sku
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "order.related") {
-          Fetch(service: "catalog") {
-            {
-              ... on Order {
-                __typename
-                sku
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+      [2] catalog         [1]
+
+    [0] users
+      out
+        { order { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        order
+      in
+        ... on Order { __typename id }
+      out
+        ... on Order { related { __typename id sku } }
+
+    [2] catalog   after [1]
+      merge
+        order.related
+      in
+        ... on Order { __typename id sku }
+      out
+        ... on Order { name }
+    ");
 
     Ok(())
 }
@@ -1205,94 +1032,66 @@ fn issue_1308_conditional_rank_keeps_concrete_requires_types() -> Result<(), Box
     );
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1308.supergraph.graphql", document)?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "catalog") {
-          {
-            cage {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $includeRank: Boolean!
+
+    fetches
+      fetch               after
+      [0] catalog         -
+      [1] search          [0]
+      [2] catalog         [1]
+      [3] ranking         [1], [2]
+
+    [0] catalog
+      out
+        { cage { __typename id } }
+
+    [1] search   after [0]
+      merge
+        cage
+      in
+        ... on Cage { __typename id }
+      out
+        ... on Cage {
+          listings {
+            __typename
+            ... on Listing @include(if: $includeRank) {
               __typename
               id
+              pet { __typename ... on Dog {  } ... on Cat {  } }
             }
+            pet { __typename ... on Dog { __typename id } ... on Cat { __typename id } }
           }
-        },
-        Flatten(path: "cage") {
-          Fetch(service: "search") {
-            {
-              ... on Cage {
-                __typename
-                id
-              }
-            } =>
-            ($includeRank:Boolean!) {
-              ... on Cage {
-                listings {
-                  __typename
-                  id
-                  ... on Listing @include(if: $includeRank) {
-                    pet {
-                      __typename
-                      id
-                    }
-                  }
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "cage.listings.@.pet") {
-          Fetch(service: "catalog", if: $includeRank) {
-            {
-              ... on Animal {
-                __typename
-                ... on Cat {
-                  id
-                }
-                ... on Dog {
-                  id
-                }
-              }
-            } =>
-            {
-              ... on Animal {
-                __typename
-                ... on Cat {
-                  whiskers
-                }
-                ... on Dog {
-                  tricks
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "cage.listings.@") {
-          Fetch(service: "ranking", if: $includeRank) {
-            {
-              ... on Listing {
-                __typename
-                pet {
-                  __typename
-                  ... on Dog {
-                    tricks
-                  }
-                  ... on Cat {
-                    whiskers
-                  }
-                }
-                id
-              }
-            } =>
-            {
-              ... on Listing {
-                rank
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $includeRank
+
+    [2] catalog   after [1]
+      merge
+        cage.listings.@.pet
+      in
+        ... on Dog { __typename id } ... on Cat { __typename id }
+      out
+        ... on Dog { ... on Dog @include(if: $includeRank) { tricks } }
+        ... on Cat { ... on Cat @include(if: $includeRank) { whiskers } }
+      vars
+        $includeRank
+
+    [3] ranking   after [1], [2]
+      merge
+        cage.listings.@
+      in
+        ... on Listing {
+          __typename
+          id
+          pet { __typename __typename ... on Dog { tricks } ... on Cat { whiskers } }
+        }
+      out
+        ... on Listing { rank @include(if: $includeRank) }
+      vars
+        $includeRank
+    ");
 
     Ok(())
 }
@@ -1315,74 +1114,43 @@ fn issue_1309_requires_through_entity_interface() -> Result<(), Box<dyn Error>> 
     );
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1309.supergraph.graphql", document)?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "search") {
-          {
-            listings {
-              __typename
-              id
-              pet {
-                __typename
-                id
-              }
-            }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] search          -
+      [1] catalog         [0]
+      [2] ranking         [0], [1]
+
+    [0] search
+      out
+        {
+          listings {
+            __typename
+            id
+            pet { __typename ... on Dog { __typename id } ... on Cat { __typename id } }
           }
-        },
-        Flatten(path: "listings.@.pet") {
-          Fetch(service: "catalog") {
-            {
-              ... on Animal {
-                __typename
-                ... on Cat {
-                  id
-                }
-                ... on Dog {
-                  id
-                }
-              }
-            } =>
-            {
-              ... on Animal {
-                __typename
-                ... on Cat {
-                  whiskers
-                }
-                ... on Dog {
-                  tricks
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "listings.@") {
-          Fetch(service: "ranking") {
-            {
-              ... on Listing {
-                __typename
-                pet {
-                  __typename
-                  ... on Dog {
-                    tricks
-                  }
-                  ... on Cat {
-                    whiskers
-                  }
-                }
-                id
-              }
-            } =>
-            {
-              ... on Listing {
-                rank
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+
+    [1] catalog   after [0]
+      merge
+        listings.@.pet
+      in
+        ... on Dog { __typename id } ... on Cat { __typename id }
+      out
+        ... on Dog { tricks } ... on Cat { whiskers }
+
+    [2] ranking   after [0], [1]
+      merge
+        listings.@
+      in
+        ... on Listing {
+          __typename
+          id
+          pet { __typename __typename ... on Dog { tricks } ... on Cat { whiskers } }
+        }
+      out
+        ... on Listing { rank }
+    ");
 
     Ok(())
 }
@@ -1485,46 +1253,35 @@ fn issue_1647_include_on_field_after_conditional_entity_call() -> Result<(), Box
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1647.supergraph.graphql", document)?;
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "accounts") {
-          query ($id:ID!="",$term:String!="",$withDetails:Boolean!) {
-            record(id: $id) @include(if: $withDetails) {
+    variables
+      $withDetails: Boolean!, $id: ID! = "", $term: String! = ""
+
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] billing         [0]
+
+    [0] accounts
+      out
+        {
+          record(id: $id) @include(if: $withDetails) { ... on User { id email __typename } __typename }
+          listed: catalog {
+            search(term: $term, kind: "item", source: "store") @include(if: $withDetails) {
+              ... on Item { id label }
               __typename
-              ... on User {
-                __typename
-                id
-                email
-              }
-            }
-            listed: catalog {
-              search(kind: "item", source: "store", term: $term) @include(if: $withDetails) {
-                __typename
-                ... on Item {
-                  id
-                  label
-                }
-              }
             }
           }
-        },
-        Flatten(path: "record|[User]") {
-          Fetch(service: "billing", if: $withDetails) {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                invoices
-              }
-            }
-          },
-        },
-      },
-    },
+        }
+      vars
+        $withDetails, $id, $term
+
+    [1] billing   after [0]
+      merge
+        record
+      in
+        ... on User { __typename id }
+      out
+        ... on User { invoices }
     "#);
 
     Ok(())
@@ -1562,48 +1319,34 @@ fn issue_1647_include_on_fragment_after_conditional_entity_call() -> Result<(), 
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1647.supergraph.graphql", document)?;
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "accounts", if: $withDetails) {
-          query ($id:ID!="",$term:String!="",$withDetails:Boolean!) {
-            record(id: $id) @include(if: $withDetails) {
-              __typename
-              ... on User {
-                __typename
-                id
-                email
-              }
-            }
-            ... on Query @include(if: $withDetails) {
-              listed: catalog {
-                search(kind: "item", source: "store", term: $term) {
-                  __typename
-                  ... on Item {
-                    id
-                    label
-                  }
-                }
-              }
+    variables
+      $withDetails: Boolean!, $id: ID! = "", $term: String! = ""
+
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] billing         [0]
+
+    [0] accounts
+      out
+        {
+          record(id: $id) @include(if: $withDetails) { ... on User { id email __typename } __typename }
+          ... on Query @include(if: $withDetails) {
+            listed: catalog {
+              search(term: $term, kind: "item", source: "store") { ... on Item { id label } __typename }
             }
           }
-        },
-        Flatten(path: "record|[User]") {
-          Fetch(service: "billing", if: $withDetails) {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                invoices
-              }
-            }
-          },
-        },
-      },
-    },
+        }
+      vars
+        $withDetails, $id, $term
+
+    [1] billing   after [0]
+      merge
+        record
+      in
+        ... on User { __typename id }
+      out
+        ... on User { invoices }
     "#);
 
     Ok(())
@@ -1631,48 +1374,24 @@ fn requires_sends_the_key_of_its_own_subgraph() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "source") {
-          {
-            list {
-              items {
-                __typename
-                group {
-                  tag
-                  id
-                }
-                tag {
-                  id
-                }
-              }
-            }
-          }
-        },
-        Flatten(path: "list.items.@") {
-          Fetch(service: "nested-field-key") {
-            {
-              ... on Item {
-                __typename
-                tag {
-                  id
-                }
-                group {
-                  tag
-                }
-              }
-            } =>
-            {
-              ... on Item {
-                valueNestedField
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch                 after
+      [0] source            -
+      [1] nested-field-key  [0]
+
+    [0] source
+      out
+        { list { items { __typename group { tag } tag { id } } } }
+
+    [1] nested-field-key   after [0]
+      merge
+        list.items.@
+      in
+        ... on Item { __typename group { tag } tag { id } }
+      out
+        ... on Item { valueNestedField }
+    ");
 
     Ok(())
 }
@@ -1697,52 +1416,33 @@ fn requires_jump_key_comes_from_the_subgraph_holding_the_objects() -> Result<(),
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "source") {
-          {
-            items {
-              __typename
-              code
-              id
-            }
-          }
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "other") {
-            {
-              ... on Item {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Item {
-                weight
-              }
-            }
-          },
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "head") {
-            {
-              ... on Item {
-                __typename
-                weight
-                code
-              }
-            } =>
-            {
-              ... on Item {
-                price
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] source          -
+      [1] other           [0]
+      [2] head            [0], [1]
+
+    [0] source
+      out
+        { items { __typename code id } }
+
+    [1] other   after [0]
+      merge
+        items.@
+      in
+        ... on Item { __typename id }
+      out
+        ... on Item { weight }
+
+    [2] head   after [0], [1]
+      merge
+        items.@
+      in
+        ... on Item { __typename code weight }
+      out
+        ... on Item { price }
+    ");
 
     Ok(())
 }
@@ -1766,67 +1466,42 @@ fn requires_jump_key_only_in_the_requiring_subgraph() -> Result<(), Box<dyn Erro
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "source") {
-          {
-            items {
-              __typename
-              code
-            }
-          }
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "head") {
-            {
-              ... on Item {
-                __typename
-                code
-              }
-            } =>
-            {
-              ... on Item {
-                __typename
-                id
-              }
-            }
-          },
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "other") {
-            {
-              ... on Item {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Item {
-                weight
-              }
-            }
-          },
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "head") {
-            {
-              ... on Item {
-                __typename
-                weight
-                code
-              }
-            } =>
-            {
-              ... on Item {
-                price
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] source          -
+      [1] head            [0]
+      [2] other           [0], [1]
+      [3] head            [0], [2]
+
+    [0] source
+      out
+        { items { __typename code } }
+
+    [1] head   after [0]
+      merge
+        items.@
+      in
+        ... on Item { __typename code }
+      out
+        ... on Item { id }
+
+    [2] other   after [0], [1]
+      merge
+        items.@
+      in
+        ... on Item { __typename id }
+      out
+        ... on Item { weight }
+
+    [3] head   after [0], [2]
+      merge
+        items.@
+      in
+        ... on Item { __typename code weight }
+      out
+        ... on Item { price }
+    ");
 
     Ok(())
 }
@@ -1842,52 +1517,33 @@ fn requires_jump_key_provided_to_the_subgraph_holding_the_objects() -> Result<()
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "source") {
-          {
-            items {
-              __typename
-              code
-              id
-            }
-          }
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "other") {
-            {
-              ... on Item {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Item {
-                weight
-              }
-            }
-          },
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "head") {
-            {
-              ... on Item {
-                __typename
-                weight
-                code
-              }
-            } =>
-            {
-              ... on Item {
-                price
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] source          -
+      [1] other           [0]
+      [2] head            [0], [1]
+
+    [0] source
+      out
+        { items { __typename code } }
+
+    [1] other   after [0]
+      merge
+        items.@
+      in
+        ... on Item { __typename id }
+      out
+        ... on Item { weight }
+
+    [2] head   after [0], [1]
+      merge
+        items.@
+      in
+        ... on Item { __typename code weight }
+      out
+        ... on Item { price }
+    ");
 
     Ok(())
 }
@@ -1908,115 +1564,71 @@ fn requires_jump_key_follows_progressive_override() -> Result<(), Box<dyn Error>
     };
 
     let query_plan = plan(PlannerOverrideContext::from_flag("id_in_source".into()))?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "source") {
-          {
-            items {
-              __typename
-              code
-              id
-            }
-          }
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "other") {
-            {
-              ... on Item {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Item {
-                weight
-              }
-            }
-          },
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "head") {
-            {
-              ... on Item {
-                __typename
-                weight
-                code
-              }
-            } =>
-            {
-              ... on Item {
-                price
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] source          -
+      [1] other           [0]
+      [2] head            [0], [1]
+
+    [0] source
+      out
+        { items { __typename code id } }
+
+    [1] other   after [0]
+      merge
+        items.@
+      in
+        ... on Item { __typename id }
+      out
+        ... on Item { weight }
+
+    [2] head   after [0], [1]
+      merge
+        items.@
+      in
+        ... on Item { __typename code weight }
+      out
+        ... on Item { price }
+    ");
 
     let query_plan = plan(PlannerOverrideContext::from_flag("different_flag".into()))?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "source") {
-          {
-            items {
-              __typename
-              code
-            }
-          }
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "head") {
-            {
-              ... on Item {
-                __typename
-                code
-              }
-            } =>
-            {
-              ... on Item {
-                __typename
-                id
-              }
-            }
-          },
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "other") {
-            {
-              ... on Item {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Item {
-                weight
-              }
-            }
-          },
-        },
-        Flatten(path: "items.@") {
-          Fetch(service: "head") {
-            {
-              ... on Item {
-                __typename
-                weight
-                code
-              }
-            } =>
-            {
-              ... on Item {
-                price
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] source          -
+      [1] head            [0]
+      [2] other           [0], [1]
+      [3] head            [0], [2]
+
+    [0] source
+      out
+        { items { __typename code } }
+
+    [1] head   after [0]
+      merge
+        items.@
+      in
+        ... on Item { __typename code }
+      out
+        ... on Item { id }
+
+    [2] other   after [0], [1]
+      merge
+        items.@
+      in
+        ... on Item { __typename id }
+      out
+        ... on Item { weight }
+
+    [3] head   after [0], [2]
+      merge
+        items.@
+      in
+        ... on Item { __typename code weight }
+      out
+        ... on Item { price }
+    ");
 
     Ok(())
 }

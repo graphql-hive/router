@@ -187,7 +187,7 @@ pub async fn normalize_request_with_cache(
                     }
                 }
                 let doc = normalize_operation(
-                    supergraph.planner.supergraph(),
+                    &supergraph.supergraph_state,
                     &parser_payload.parsed_operation,
                     graphql_params.operation_name.as_deref(),
                 )?;
@@ -218,7 +218,7 @@ pub async fn normalize_request_with_cache(
                 {
                     arguments_to_variables(
                         &mut partitioned_operation.downstream_operation,
-                        supergraph.planner.supergraph(),
+                        &supergraph.supergraph_state,
                     )
                 } else {
                     Vec::new()
@@ -291,7 +291,7 @@ fn skip_normalization(
     let document = client_document(&parser_payload.parsed_operation)?;
     // ponytail: plans here only to know it can, the plan cache plans it again. pass the plan
     // along if the second plan ever shows up in a profile
-    fast.plan(query, supergraph.planner.supergraph(), 0)?;
+    fast.plan(query, &supergraph.supergraph_state, 0)?;
 
     let (root_type_name, projection_plan) =
         ProjectionPlan::from_document(&document, &supergraph.metadata);

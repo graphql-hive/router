@@ -11,6 +11,4 @@ path = "src/main.rs"
 hive-router = { path = "../router" }
 graphql-tools =  { path = "../../lib/graphql-tools" }
 
-tracing-subscriber = { workspace = true }
-tracing-tree = { workspace = true }
 serde_json = { workspace = true }

@@ -1,11 +1,38 @@
+use std::fmt::Display;
+
 use graphql_tools::parser::schema::{Directive, Value};
 
-use crate::query_planner::{
-    graph::{edge::OverrideLabel, PERCENTAGE_SCALE_FACTOR},
-    state::supergraph_state::TypeNode,
-};
+use crate::query_planner::state::supergraph_state::TypeNode;
 
 use super::directives::FederationDirective;
+
+/// Represents a percentage value
+/// as I.F multiplied by 100_000_000
+/// Where I is a number between 0 and 100
+/// and F represents 8 fraction digits.
+/// Min 000.00000000
+/// Max 100.00000000
+///
+/// Why 8? That's the maximum precision composition allows.
+pub type Percentage = u64;
+pub const PERCENTAGE_SCALE_FACTOR: u64 = 100_000_000;
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub enum OverrideLabel {
+    Custom(String),
+    Percentage(Percentage),
+}
+
+impl Display for OverrideLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OverrideLabel::Custom(label) => write!(f, "{}", label),
+            OverrideLabel::Percentage(percentage) => {
+                write!(f, "{}%", percentage / PERCENTAGE_SCALE_FACTOR)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JoinFieldContextArgument {

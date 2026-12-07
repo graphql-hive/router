@@ -1,5 +1,5 @@
 use crate::query_planner::{
-    graph::PlannerOverrideContext,
+    tests::testkit::PlannerOverrideContext,
     tests::testkit::{build_query_plan, build_query_plan_with_defaults, init_logger},
     utils::parsing::parse_operation,
 };
@@ -21,28 +21,16 @@ fn single_simple_overrides() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
-        {
-          feed {
-            createdAt
-          }
-        }
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "b",
-        "operationKind": "query",
-        "operation": "{feed{createdAt}}"
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { feed { createdAt } }
+    ");
+
     Ok(())
 }
 
@@ -65,102 +53,30 @@ fn two_fields_simple_overrides() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "b") {
-            {
-              bFeed {
-                createdAt
-              }
-            }
-          },
-          Fetch(service: "a") {
-            {
-              aFeed {
-                __typename
-                id
-              }
-            }
-          },
-        },
-        Flatten(path: "aFeed.@") {
-          Fetch(service: "b") {
-            {
-              ... on Post {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                createdAt
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Parallel",
-            "nodes": [
-              {
-                "kind": "Fetch",
-                "serviceName": "b",
-                "operationKind": "query",
-                "operation": "{bFeed{createdAt}}"
-              },
-              {
-                "kind": "Fetch",
-                "serviceName": "a",
-                "operationKind": "query",
-                "operation": "{aFeed{__typename id}}"
-              }
-            ]
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "aFeed"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Post{createdAt}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Post",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+      [2] b               [0]
+
+    [0] a
+      out
+        { aFeed { __typename id } }
+
+    [1] b
+      out
+        { bFeed { createdAt } }
+
+    [2] b   after [0]
+      merge
+        aFeed.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post { createdAt }
+    ");
+
     Ok(())
 }
 
@@ -182,39 +98,24 @@ fn override_object_field_but_interface_is_requested() -> Result<(), Box<dyn Erro
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            feed {
-              __typename
-              id
-              ... on ImagePost {
-                __typename
-                id
-              }
-            }
-          }
-        },
-        Flatten(path: "feed.@|[ImagePost]") {
-          Fetch(service: "b") {
-            {
-              ... on ImagePost {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on ImagePost {
-                createdAt
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { feed { id __typename ... on ImagePost { __typename id } } }
+
+    [1] b   after [0]
+      merge
+        feed.@
+      in
+        ... on ImagePost { __typename id }
+      out
+        ... on ImagePost { createdAt }
+    ");
     Ok(())
 }
 
@@ -241,44 +142,29 @@ fn progressive_override_percentage_test() -> Result<(), Box<dyn Error>> {
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "b") {
-            {
-              bFeed {
-                createdAt
-              }
-            }
-          },
-          Fetch(service: "a") {
-            {
-              aFeed {
-                __typename
-                id
-              }
-            }
-          },
-        },
-        Flatten(path: "aFeed.@") {
-          Fetch(service: "b") {
-            {
-              ... on Post {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                createdAt
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+      [2] b               [0]
+
+    [0] a
+      out
+        { aFeed { __typename id } }
+
+    [1] b
+      out
+        { bFeed { createdAt } }
+
+    [2] b   after [0]
+      merge
+        aFeed.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post { createdAt }
+    ");
 
     let query_plan = build_query_plan(
         "fixture/tests/simple-progressive-overrides.supergraph.graphql",
@@ -288,44 +174,29 @@ fn progressive_override_percentage_test() -> Result<(), Box<dyn Error>> {
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "b") {
-            {
-              bFeed {
-                __typename
-                id
-              }
-            }
-          },
-          Fetch(service: "a") {
-            {
-              aFeed {
-                createdAt
-              }
-            }
-          },
-        },
-        Flatten(path: "bFeed.@") {
-          Fetch(service: "a") {
-            {
-              ... on Post {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                createdAt
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+      [2] a               [1]
+
+    [0] a
+      out
+        { aFeed { createdAt } }
+
+    [1] b
+      out
+        { bFeed { __typename id } }
+
+    [2] a   after [1]
+      merge
+        bFeed.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post { createdAt }
+    ");
     Ok(())
 }
 
@@ -349,17 +220,15 @@ fn progressive_override_flag_test() -> Result<(), Box<dyn Error>> {
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
-        {
-          feed {
-            id
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { feed { id } }
+    ");
 
     let query_plan = build_query_plan(
         "fixture/tests/simple-progressive-overrides.supergraph.graphql",
@@ -369,17 +238,15 @@ fn progressive_override_flag_test() -> Result<(), Box<dyn Error>> {
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          feed {
-            id
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { feed { id } }
+    ");
     Ok(())
 }
 
@@ -413,25 +280,15 @@ fn progressive_override_of_union_field() -> Result<(), Box<dyn Error>> {
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
-        {
-          me {
-            media {
-              __typename
-              ... on Book {
-                id
-              }
-              ... on Movie {
-                id
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { me { media { ... on Book { id } ... on Movie { id } __typename } } }
+    ");
 
     // flag off: a still owns `media`
     let query_plan = build_query_plan(
@@ -441,43 +298,24 @@ fn progressive_override_of_union_field() -> Result<(), Box<dyn Error>> {
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            me {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "me") {
-          Fetch(service: "a") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                media {
-                  __typename
-                  ... on Book {
-                    id
-                  }
-                  ... on Movie {
-                    id
-                  }
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        { me { __typename id } }
+
+    [1] a   after [0]
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { media { ... on Book { id } ... on Movie { id } __typename } }
+    ");
 
     Ok(())
 }
@@ -506,19 +344,15 @@ fn progressive_override_of_provides_field() -> Result<(), Box<dyn Error>> {
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
-        {
-          me {
-            orders {
-              sku
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { me { orders { sku } } }
+    ");
 
     // flag off: a still owns `orders`, so b's @provides path can't be used
     let query_plan = build_query_plan(
@@ -528,37 +362,24 @@ fn progressive_override_of_provides_field() -> Result<(), Box<dyn Error>> {
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            me {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "me") {
-          Fetch(service: "a") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                orders {
-                  sku
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        { me { __typename id } }
+
+    [1] a   after [0]
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { orders { sku } }
+    ");
 
     Ok(())
 }
@@ -594,25 +415,15 @@ fn progressive_override_of_provides_union_field() -> Result<(), Box<dyn Error>> 
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
-        {
-          me {
-            media {
-              __typename
-              ... on Book {
-                title
-              }
-              ... on Movie {
-                title
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { me { media { ... on Book { title } ... on Movie { title } __typename } } }
+    ");
 
     // flag off: a still owns `media`
     let query_plan = build_query_plan(
@@ -622,43 +433,24 @@ fn progressive_override_of_provides_union_field() -> Result<(), Box<dyn Error>> 
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            me {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "me") {
-          Fetch(service: "a") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                media {
-                  __typename
-                  ... on Book {
-                    title
-                  }
-                  ... on Movie {
-                    title
-                  }
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        { me { __typename id } }
+
+    [1] a   after [0]
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { media { ... on Book { title } ... on Movie { title } __typename } }
+    ");
 
     Ok(())
 }
@@ -676,41 +468,24 @@ fn override_of_interface_member_field() -> Result<(), Box<dyn Error>> {
     let document = parse_operation("{ accounts { title } }");
     let query_plan = build_query_plan_with_defaults(OVERRIDDEN_MEMBER_FIELD, document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              ... on Admin {
-                __typename
-                id
-              }
-              ... on Moderator {
-                title
-              }
-            }
-          }
-        },
-        Flatten(path: "accounts.@|[Admin]") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                title
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+
+    [0] first
+      out
+        { accounts { ... on Moderator { title } __typename ... on Admin { __typename id } } }
+
+    [1] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { title }
+    ");
 
     Ok(())
 }
@@ -728,41 +503,24 @@ fn progressive_override_of_interface_member_field() -> Result<(), Box<dyn Error>
         PlannerOverrideContext::from_percentage(0.0),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", in_range), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              ... on Admin {
-                __typename
-                id
-              }
-              ... on Moderator {
-                title
-              }
-            }
-          }
-        },
-        Flatten(path: "accounts.@|[Admin]") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                title
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", in_range), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+
+    [0] first
+      out
+        { accounts { ... on Moderator { title } __typename ... on Admin { __typename id } } }
+
+    [1] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { title }
+    ");
 
     let out_of_range = build_query_plan(
         PROGRESSIVELY_OVERRIDDEN_MEMBER_FIELD,
@@ -770,18 +528,15 @@ fn progressive_override_of_interface_member_field() -> Result<(), Box<dyn Error>
         PlannerOverrideContext::from_percentage(90.0),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", out_of_range), @r#"
-    QueryPlan {
-      Fetch(service: "first") {
-        {
-          accounts {
-            __typename
-            title
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", out_of_range), @r"
+    fetches
+      fetch               after
+      [0] first           -
+
+    [0] first
+      out
+        { accounts { title __typename } }
+    ");
 
     Ok(())
 }
@@ -798,38 +553,24 @@ fn progressive_override_of_interface_member_field_in_fragment() -> Result<(), Bo
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              ... on Admin {
-                __typename
-                id
-              }
-            }
-          }
-        },
-        Flatten(path: "accounts.@|[Admin]") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                title
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+
+    [0] first
+      out
+        { accounts { ... on Admin { __typename id } __typename } }
+
+    [1] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { title }
+    ");
 
     Ok(())
 }
@@ -845,105 +586,75 @@ fn override_of_field_that_reenters_root() -> Result<(), Box<dyn Error>> {
         fixture,
         parse_operation("{ admin { scope { version } } }"),
     )?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            admin {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "admin") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                scope {
-                  __typename
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "admin.scope") {
-          Fetch(service: "fourth") {
-            {
-              version
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+      [2] fourth          [1]
+
+    [0] first
+      out
+        { admin { __typename id } }
+
+    [1] third   after [0]
+      merge
+        admin
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { scope { __typename } }
+
+    [2] fourth   after [1]
+      merge
+        admin.scope
+      out
+        { version }
+    ");
 
     // through the interface, only the Admins' `scope` moved
     let query_plan = build_query_plan_with_defaults(
         fixture,
         parse_operation("{ accounts { scope { version } } }"),
     )?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              ... on Admin {
-                __typename
-                id
-              }
-              ... on Moderator {
-                scope {
-                  __typename
-                }
-              }
-            }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] fourth          [0]
+      [2] third           [0]
+      [3] fourth          [2]
+
+    [0] first
+      out
+        {
+          accounts {
+            ... on Moderator { scope { __typename } }
+            __typename
+            ... on Admin { __typename id }
           }
-        },
-        Parallel {
-          Flatten(path: "accounts.@|[Moderator].scope") {
-            Fetch(service: "fourth") {
-              {
-                version
-              }
-            },
-          },
-          Flatten(path: "accounts.@|[Admin]") {
-            Fetch(service: "third") {
-              {
-                ... on Admin {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Admin {
-                  scope {
-                    __typename
-                  }
-                }
-              }
-            },
-          },
-        },
-        Flatten(path: "accounts.@|[Admin].scope") {
-          Fetch(service: "fourth") {
-            {
-              version
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+
+    [1] fourth   after [0]
+      merge
+        accounts.@.scope
+      out
+        { version }
+
+    [2] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { scope { __typename } }
+
+    [3] fourth   after [2]
+      merge
+        accounts.@.scope
+      out
+        { version }
+    ");
 
     Ok(())
 }
@@ -962,44 +673,31 @@ fn progressive_override_of_field_that_reenters_root() -> Result<(), Box<dyn Erro
         PlannerOverrideContext::from_percentage(0.0),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", in_range), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            admin {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "admin") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                scope {
-                  __typename
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "admin.scope") {
-          Fetch(service: "fourth") {
-            {
-              version
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", in_range), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+      [2] fourth          [1]
+
+    [0] first
+      out
+        { admin { __typename id } }
+
+    [1] third   after [0]
+      merge
+        admin
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { scope { __typename } }
+
+    [2] fourth   after [1]
+      merge
+        admin.scope
+      out
+        { version }
+    ");
 
     let out_of_range = build_query_plan(
         fixture,
@@ -1007,28 +705,22 @@ fn progressive_override_of_field_that_reenters_root() -> Result<(), Box<dyn Erro
         PlannerOverrideContext::from_percentage(90.0),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", out_of_range), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            admin {
-              scope {
-                __typename
-              }
-            }
-          }
-        },
-        Flatten(path: "admin.scope") {
-          Fetch(service: "fourth") {
-            {
-              version
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", out_of_range), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] fourth          [0]
+
+    [0] first
+      out
+        { admin { scope { __typename } } }
+
+    [1] fourth   after [0]
+      merge
+        admin.scope
+      out
+        { version }
+    ");
 
     // through the interface, only the Admins' `scope` moved, for a request in the 50%
     let query_plan = build_query_plan(
@@ -1037,61 +729,44 @@ fn progressive_override_of_field_that_reenters_root() -> Result<(), Box<dyn Erro
         PlannerOverrideContext::from_percentage(0.0),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              ... on Admin {
-                __typename
-                id
-              }
-              ... on Moderator {
-                scope {
-                  __typename
-                }
-              }
-            }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] fourth          [0]
+      [2] third           [0]
+      [3] fourth          [2]
+
+    [0] first
+      out
+        {
+          accounts {
+            ... on Moderator { scope { __typename } }
+            __typename
+            ... on Admin { __typename id }
           }
-        },
-        Parallel {
-          Flatten(path: "accounts.@|[Moderator].scope") {
-            Fetch(service: "fourth") {
-              {
-                version
-              }
-            },
-          },
-          Flatten(path: "accounts.@|[Admin]") {
-            Fetch(service: "third") {
-              {
-                ... on Admin {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Admin {
-                  scope {
-                    __typename
-                  }
-                }
-              }
-            },
-          },
-        },
-        Flatten(path: "accounts.@|[Admin].scope") {
-          Fetch(service: "fourth") {
-            {
-              version
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+
+    [1] fourth   after [0]
+      merge
+        accounts.@.scope
+      out
+        { version }
+
+    [2] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { scope { __typename } }
+
+    [3] fourth   after [2]
+      merge
+        accounts.@.scope
+      out
+        { version }
+    ");
 
     Ok(())
 }
