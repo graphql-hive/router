@@ -2,7 +2,6 @@
 //! See `docs/design/new-pipeline.md`.
 
 pub mod program;
-pub mod run;
 
+pub use crate::executor::execution::plan::{Completion, Outgoing, PathSeg, Run};
 pub use program::{build, build_with_reuse, Program};
-pub use run::{Completion, Outgoing, PathSeg, Run};
