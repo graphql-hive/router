@@ -8,13 +8,11 @@ use hive_router::{
             Condition, ConditionId, FieldRecord, Guard, ProjectionPlan, ShapeFlags, TypeGuardId,
         },
     },
-    pipeline::{
-        progressive_override::{RequestOverrideContext, StableOverrideContext},
-        query_plan::calculate_cache_key,
-    },
+    pipeline::progressive_override::{RequestOverrideContext, StableOverrideContext},
     query_planner::{
         ast::{
             defer::ignore_defers,
+            hash::Blake3Hasher,
             normalization::{error::NormalizationError, normalize_operation},
         },
         graph::{PlannerOverrideContext, PERCENTAGE_SCALE_FACTOR},
@@ -70,7 +68,12 @@ pub fn compute_cache_key(
         StableOverrideContext::new(planner.supergraph(), &request_override_context);
 
     let operation_hash = normalized_operation.operation.hash();
-    let cache_key = calculate_cache_key(operation_hash, &stable_override_context);
+    // the router keys its plans by the client's text now; this planner keeps the old key until
+    // it moves to the fast planner (docs/design/fast-planner/port.md, step 5)
+    let mut hasher = Blake3Hasher::default();
+    std::hash::Hash::hash(&operation_hash, &mut hasher);
+    std::hash::Hash::hash(&stable_override_context, &mut hasher);
+    let cache_key = hasher.finish_u128();
 
     Ok(cache_key.to_string())
 }

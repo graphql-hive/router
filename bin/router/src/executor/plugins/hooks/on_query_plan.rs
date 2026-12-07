@@ -68,6 +68,8 @@ impl OnQueryPlanEndHookPayload {
         &self.query_plan
     }
 
+    // not ported to the new pipeline yet, see docs/design/fast-planner/port.md
+    #[allow(dead_code)]
     pub(crate) fn into_query_plan(self) -> Arc<QueryPlan> {
         self.query_plan
     }

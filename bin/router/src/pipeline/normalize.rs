@@ -27,7 +27,6 @@ use crate::executor::response::graphql_error::GraphQLError;
 use crate::pipeline::error::PipelineError;
 use crate::pipeline::nullify::rebuilder::rebuild_nulled_operation;
 use crate::pipeline::parser::GraphQLParserPayload;
-use crate::pipeline::query_plan::fast_planner;
 use crate::pipeline::trie::Trie;
 use crate::query_planner::fast::client_document;
 use crate::schema_state::{RouterSupergraphRuntime, SchemaState};
@@ -103,6 +102,8 @@ impl GraphQLNormalizationPayload {
 /// OperationFilterOutput is defined in the executor crate,
 /// so we extend it, to have a nice API to produce a new GraphQLNormalizationPayload,
 /// based on the filter output and the original payload.
+// not ported to the new pipeline yet, see docs/design/fast-planner/port.md
+#[allow(dead_code)]
 pub(crate) trait FilterOutputExt<'exec> {
     fn apply_to(
         self,
@@ -296,7 +297,10 @@ fn skip_normalization(
     parser_payload: &GraphQLParserPayload,
 ) -> Option<GraphQLNormalizationPayload> {
     // the override labels aren't known yet, and the plan depends on them
-    let fast = fast_planner(supergraph).filter(|f| !f.has_labels())?;
+    let fast = supergraph
+        .fast_planner
+        .as_ref()
+        .filter(|f| !f.has_labels())?;
     let query = graphql_params.query.as_deref()?;
     let document = client_document(&parser_payload.parsed_operation)?;
     // ponytail: plans here only to know it can, the plan cache plans it again. pass the plan

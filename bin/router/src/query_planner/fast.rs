@@ -26,8 +26,6 @@ use crate::query_planner::{
 
 /// The supergraph as the fast planner reads it. It borrows the SDL it was loaded from.
 pub struct FastSchema {
-    /// Fast pipeline programs by (client text, operation name), or why it can't run one
-    programs: moka::sync::Cache<u128, Result<std::sync::Arc<fast_exec::Program>, &'static str>>,
     /// the schema per set of progressive override labels that are on (bit i: label i of
     /// `schema.override_labels`), loaded the first time a request has that set
     variants: moka::sync::Cache<u64, std::sync::Arc<schema::Schema<'static>>>,
@@ -54,8 +52,6 @@ impl FastSchema {
             .map(|l| JoinFieldDirective::parse_override_label(l))
             .collect();
         Ok(Self {
-            // ponytail: a fixed size, take the plan cache's setting once it matters
-            programs: moka::sync::Cache::new(10_000),
             variants: moka::sync::Cache::new(64),
             labels,
             schema,
@@ -102,31 +98,12 @@ impl FastSchema {
         &self.schema
     }
 
-    /// The fast pipeline's program for `query`, built once per (text, operation name), or the
-    /// reason the fast pipeline can't run it.
+    /// The fast pipeline's program for `query`, or the reason it can't run it yet. Cached by
+    /// the plan cache, see `plan_operation_with_cache`.
     ///
     /// `forwarded` is the operation's name and which subgraphs get it, the name is part of the
     /// request text, so it's baked in here.
     pub fn program(
-        &self,
-        query: &str,
-        operation_name: Option<&str>,
-        forwarded: Option<(&str, &OperationNameForwardConfig)>,
-        reuse: bool,
-        labels: u64,
-    ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
-        use std::hash::Hash;
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        query.hash(&mut hasher);
-        operation_name.hash(&mut hasher);
-        reuse.hash(&mut hasher);
-        labels.hash(&mut hasher);
-        let key = hasher.digest128();
-        self.programs
-            .get_with(key, || self.build_program(query, forwarded, reuse, labels))
-    }
-
-    fn build_program(
         &self,
         query: &str,
         forwarded: Option<(&str, &OperationNameForwardConfig)>,

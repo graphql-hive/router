@@ -183,6 +183,8 @@ impl DemandControlRuntime {
     }
 }
 
+// not ported to the new pipeline yet, see docs/design/fast-planner/port.md
+#[allow(dead_code)]
 impl DemandControlRuntime {
     fn default_list_size_for_subgraph(&self, subgraph_name: &str) -> usize {
         let default_list_size_cfg = &self.config.default_list_size;

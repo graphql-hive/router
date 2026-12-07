@@ -1,3 +1,5 @@
+// demand control is not ported to the new pipeline yet (docs/design/fast-planner/port.md)
+#![allow(dead_code)]
 use ahash::{HashMap as AHashMap, HashMapExt, HashSet as AHashSet, HashSetExt};
 
 use crate::executor::execution::demand_control::demand_control_definition_cost;
