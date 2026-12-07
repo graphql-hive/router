@@ -546,7 +546,7 @@ const MAX_BODY_PREALLOCATION: usize = 16 * 1024 * 1024;
 /// Reads the whole response body into one buffer. A body that arrives in one chunk is copied
 /// out of hyper's read buffer. Otherwise every chunk is copied in and dropped right away, so hyper can reuse its read
 /// buffer, instead of keeping all the chunks alive until the end and copying them then.
-pub(super) async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, hyper::Error> {
+async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, hyper::Error> {
     let Some(first) = next_chunk(&mut body).await? else {
         return Ok(Bytes::new());
     };
@@ -1411,10 +1411,7 @@ pub(super) fn accept_encoding_header(config: &AcceptEncodingConfig) -> Option<He
         .and_then(|value| HeaderValue::from_str(&value).ok())
 }
 
-pub(super) fn decode_content_encoding(
-    headers: &HeaderMap,
-    body: Bytes,
-) -> Result<Bytes, &HeaderValue> {
+fn decode_content_encoding(headers: &HeaderMap, body: Bytes) -> Result<Bytes, &HeaderValue> {
     match headers.get(http::header::CONTENT_ENCODING) {
         // `identity` (RFC 9110 §8.4.1) and an empty token both mean "no encoding"
         Some(encoding) if !is_identity_or_empty_encoding(encoding) => encoding
