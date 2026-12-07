@@ -466,22 +466,27 @@ impl SubgraphExecutorMap {
 
         if let Some(executor) = self.connectors.get(subgraph_name) {
             executor.copy_request_headers(&client_request.headers, &mut execution_request.headers);
-            let timeout = resolve_timeout(&self.global_timeout, client_request, None)
-                .and_then(|default| match &executor.request_timeout {
-                    Some(timeout) => resolve_timeout(timeout, client_request, Some(default)),
-                    None => Ok(default),
-                })
-                .map_err(|_| {
-                    SubgraphExecutorError::ConnectorExecutionError(
-                        "Could not resolve connector request timeout".into(),
-                    )
-                })?;
+            let timeout = if executor.has_http() {
+                let timeout = resolve_timeout(&self.global_timeout, client_request, None)
+                    .and_then(|default| match &executor.request_timeout {
+                        Some(timeout) => resolve_timeout(timeout, client_request, Some(default)),
+                        None => Ok(default),
+                    })
+                    .map_err(|_| {
+                        SubgraphExecutorError::ConnectorExecutionError(
+                            "Could not resolve connector request timeout".into(),
+                        )
+                    })?;
+                Some(timeout)
+            } else {
+                None
+            };
             summary::record(|s| s.record_subgraph(&executor.service));
             let started = Instant::now();
             let result = executor
                 .execute(
                     execution_request,
-                    Some(timeout),
+                    timeout,
                     connector_state.expect("operation has connector state"),
                     client_request,
                 )
