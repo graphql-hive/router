@@ -6,15 +6,15 @@ use bytes::Bytes;
 use fast_qp::lex::FxMap;
 use fast_qp::schema::{Schema, TypeId, NONE};
 
-use crate::parse::{self, parse_body};
-use crate::program::{
+use crate::fast_exec::parse::{self, parse_body};
+use crate::fast_exec::program::{
     Alias, CtxVar, Path, Program, RepField, RequestKind, Step, TypeSplit, When, GROUP_WAVES,
     NO_CLASS, NO_FIELD, NO_SET,
 };
 
 /// A part's group value: copies for several waves, starting at the wave below the bit
 const COPIES: u32 = 1 << 31;
-use crate::store::{Arena, Cell};
+use crate::fast_exec::store::{Arena, Cell};
 
 /// One group of @fromContext values of a request sent in parts
 #[derive(Default)]
@@ -146,7 +146,7 @@ impl<'p, 's> Run<'p, 's> {
         let mut s = std::mem::take(&mut arena.run);
         arena
             .guesses
-            .resize(program.guesses as usize, crate::store::NO_GUESS);
+            .resize(program.guesses as usize, crate::fast_exec::store::NO_GUESS);
         s.var_spans.resize(program.vars.len(), None);
         s.cond_ok.resize(program.conds.len(), true);
         s.state.resize(n, State::Waiting);
@@ -291,7 +291,7 @@ impl<'p, 's> Run<'p, 's> {
                 .enumerate()
                 .any(|(j, r)| self.s.state[j] == State::Done && r.root_cells.contains(&cell))
         };
-        crate::write::root_is_null(self, done)
+        crate::fast_exec::write::root_is_null(self, done)
     }
 
     fn finish_request(&mut self, i: u32) {
@@ -450,7 +450,7 @@ impl<'p, 's> Run<'p, 's> {
                 let tn = self.arena.cells[(first + typename as u32) as usize];
                 write_cell_raw(&self.arena, tn, body);
             } else if rep.types.len() == 1 {
-                crate::program::json_string(body, self.schema.type_name(rep.types[0]));
+                crate::fast_exec::program::json_string(body, self.schema.type_name(rep.types[0]));
             } else {
                 body.truncate(start);
                 continue;
@@ -513,7 +513,7 @@ impl<'p, 's> Run<'p, 's> {
     fn find_path(
         &self,
         cell: Cell,
-        steps: &[crate::program::Step],
+        steps: &[crate::fast_exec::program::Step],
         target: u32,
         path: &mut Vec<PathSeg<'p>>,
     ) -> bool {
@@ -559,7 +559,7 @@ impl<'p, 's> Run<'p, 's> {
 
     /// Indexes the objects at the alias's reuse sources by the fingerprint its targets get. An
     /// object missing a copied field (a condition was off) isn't a source.
-    fn index_sources(&mut self, alias: &Alias, reuse: &crate::program::Reuse) {
+    fn index_sources(&mut self, alias: &Alias, reuse: &crate::fast_exec::program::Reuse) {
         self.s.sources.clear();
         let mut found = std::mem::take(&mut self.s.reuse_found);
         for (si, source) in reuse.sources.iter().enumerate() {
@@ -968,7 +968,7 @@ impl<'p, 's> Run<'p, 's> {
             }
             let mut body = if n > 1 {
                 let mut body = b"{\"query\":".to_vec();
-                crate::program::json_string(&mut body, &ctx.text(n));
+                crate::fast_exec::program::json_string(&mut body, &ctx.text(n));
                 body.extend_from_slice(b",\"variables\":{");
                 body
             } else {
@@ -1127,7 +1127,7 @@ impl<'p, 's> Run<'p, 's> {
         } else if tn != Cell::Missing {
             write_cell_raw(&self.arena, tn, reps);
         } else if rep.types.len() == 1 {
-            crate::program::json_string(reps, self.schema.type_name(rep.types[0]));
+            crate::fast_exec::program::json_string(reps, self.schema.type_name(rep.types[0]));
         } else {
             reps.truncate(start);
             return None;
@@ -1326,11 +1326,11 @@ impl<'p, 's> Run<'p, 's> {
         }
         self.s.error_count += 1;
         self.s.errors.extend_from_slice(b"{\"message\":");
-        crate::program::json_string(&mut self.s.errors, message);
+        crate::fast_exec::program::json_string(&mut self.s.errors, message);
         self.s.errors.extend_from_slice(
             b",\"extensions\":{\"code\":\"SUBGRAPH_REQUEST_FAILURE\",\"serviceName\":",
         );
-        crate::program::json_string(&mut self.s.errors, sg);
+        crate::fast_exec::program::json_string(&mut self.s.errors, sg);
         self.s.errors.extend_from_slice(b"}}");
     }
 
@@ -1356,7 +1356,7 @@ impl<'p, 's> Run<'p, 's> {
                 .object(self.program.widths[class as usize] as usize);
             self.root = Cell::Object { class, first };
         }
-        let error_count = crate::write::response(&mut self, extensions, &mut out);
+        let error_count = crate::fast_exec::write::response(&mut self, extensions, &mut out);
         self.program
             .output_hint
             .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1398,7 +1398,7 @@ pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
         Cell::Missing | Cell::Null => out.extend_from_slice(b"null"),
         Cell::True => out.extend_from_slice(b"true"),
         Cell::False => out.extend_from_slice(b"false"),
-        Cell::Raw(span) => crate::write::put(out, arena.json(span)),
+        Cell::Raw(span) => crate::fast_exec::write::put(out, arena.json(span)),
         // a list of scalars, or a custom scalar that's an array
         Cell::List { start, len } => {
             out.push(b'[');

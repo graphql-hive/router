@@ -13,10 +13,10 @@ use crate::telemetry::traces::spans::graphql::GraphQLPlanSpan;
 use tracing::Instrument;
 
 /// What running the operation needs: the requests to send and how to write the response, see
-/// `fast_exec::Program`.
+/// `crate::fast_exec::Program`.
 #[derive(Clone)]
 pub struct PlannedQuery {
-    pub program: Arc<fast_exec::Program>,
+    pub program: Arc<crate::fast_exec::Program>,
 }
 
 #[inline]

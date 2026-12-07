@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use fast_exec::{Outgoing, Run};
 use fast_qp::{op, plan, print, schema};
+use hive_router::fast_exec::{Outgoing, Run};
 
 struct Counting;
 static COUNTING: AtomicBool = AtomicBool::new(false);
@@ -42,7 +42,7 @@ fn trace() {
     let frame = bt
         .lines()
         .filter(|l| {
-            (l.contains("fast_exec::") || l.contains("fast_qp::"))
+            (l.contains("hive_router::fast_exec::") || l.contains("fast_qp::"))
                 && !l.contains("alloc::")
                 && !l.contains("core::")
         })
@@ -376,7 +376,7 @@ fn print_traces() {
 }
 
 fn replay(
-    program: &fast_exec::Program,
+    program: &hive_router::fast_exec::Program,
     s: &schema::Schema,
     variables: &[u8],
     bodies: &[Option<(Vec<u8>, Bytes)>],
@@ -408,10 +408,10 @@ fn build(
     s: &fast_qp::schema::Schema,
     p: &fast_qp::plan::Plan,
     reqs: &[fast_qp::print::Request],
-) -> fast_exec::Program {
+) -> hive_router::fast_exec::Program {
     if std::env::var("REUSE").is_ok_and(|v| v == "1") {
-        fast_exec::build_with_reuse(s, p, reqs)
+        hive_router::fast_exec::build_with_reuse(s, p, reqs)
     } else {
-        fast_exec::build(s, p, reqs)
+        hive_router::fast_exec::build(s, p, reqs)
     }
 }

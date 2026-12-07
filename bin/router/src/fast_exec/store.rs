@@ -53,7 +53,7 @@ pub struct Arena {
     /// (slot 0 the first key). `NO_GUESS`: the next key in the class.
     pub guesses: Vec<u16>,
     /// The run's own buffers, pooled along
-    pub run: crate::run::Scratch,
+    pub run: crate::fast_exec::run::Scratch,
 }
 
 pub const NO_GUESS: u16 = u16::MAX;

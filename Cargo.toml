@@ -4,7 +4,6 @@ members = [
   "lib/graphql-tools",
   "lib/hive-console-sdk",
   "lib/fast-qp",
-  "lib/fast-exec",
   "lib/fast-validate",
   "bin/dev-cli",
   "bin/router",

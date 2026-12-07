@@ -8,8 +8,8 @@
 
 use bytes::Bytes;
 
-use crate::program::{Class, Key, NO_CLASS};
-use crate::store::{Arena, Cell, Span, NO_GUESS};
+use crate::fast_exec::program::{Class, Key, NO_CLASS};
+use crate::fast_exec::store::{Arena, Cell, Span, NO_GUESS};
 
 /// A body deeper than this is rejected
 const MAX_DEPTH: u32 = 250;

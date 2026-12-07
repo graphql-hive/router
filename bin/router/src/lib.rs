@@ -9,6 +9,7 @@ pub mod config;
 mod consts;
 pub mod error;
 pub mod executor;
+pub mod fast_exec;
 mod http_utils;
 mod jwt;
 pub mod pipeline;

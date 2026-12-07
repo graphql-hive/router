@@ -1,8 +1,8 @@
 //! Odd shapes, answered by hand: no subgraph server.
 
 use bytes::Bytes;
-use fast_exec::{Outgoing, Run};
 use fast_qp::{op, plan, print, schema};
+use hive_router::fast_exec::{Outgoing, Run};
 
 const SDL: &str = r#"
 schema { query: Query }
@@ -26,7 +26,7 @@ fn run_on(sdl: &'static str, query: String, variables: &[u8], body: &str) -> Str
     let o = op::parse(query, &s).unwrap();
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
-    let program = fast_exec::build(&s, &p, &reqs);
+    let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let mut run = Run::new(&program, &s, variables);
     let mut out = Vec::new();
     while !run.is_done() {
@@ -142,7 +142,7 @@ fn run_sent_with(
     let o = op::parse(query, &s).unwrap();
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
-    let program = fast_exec::build(&s, &p, &reqs);
+    let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let mut run = Run::new(&program, &s, vars);
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
@@ -259,7 +259,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         p.spots.iter().map(|x| x.kind).collect::<Vec<_>>()
     );
     let reqs = print::requests(&p);
-    let program = fast_exec::build(&s, &p, &reqs);
+    let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let mut run = Run::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
@@ -322,7 +322,7 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
     let p = plan::plan(&s, &o);
     assert!(p.spots.is_empty());
     let reqs = print::requests(&p);
-    let program = fast_exec::build(&s, &p, &reqs);
+    let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let mut run = Run::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
@@ -375,7 +375,7 @@ type B implements I @join__implements(graph: A, interface: "I") @join__type(grap
     let p = plan::plan(&s, &o);
     assert!(p.spots.is_empty());
     let reqs = print::requests(&p);
-    let program = fast_exec::build(&s, &p, &reqs);
+    let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let mut run = Run::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
@@ -441,7 +441,7 @@ type Query @join__type(graph: PRICING) @join__type(graph: SHOP) {
     let o = op::parse(query, &s).unwrap();
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
-    let program = fast_exec::build(&s, &p, &reqs);
+    let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let sent = |variables: &[u8]| {
         let mut run = Run::new(&program, &s, variables);
         let (mut out, mut sent) = (Vec::new(), String::new());
@@ -529,7 +529,7 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
     let o = op::parse("{ nodes { nick } }", &s).unwrap();
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
-    let program = fast_exec::build(&s, &p, &reqs);
+    let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let mut run = Run::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
@@ -572,7 +572,7 @@ type O @join__type(graph: A) { x: Int y: Int }
     let p = plan::plan(&s, &o);
     assert!(!p.renames.is_empty(), "nothing renamed");
     let reqs = print::requests(&p);
-    let program = fast_exec::build(&s, &p, &reqs);
+    let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let mut run = Run::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
