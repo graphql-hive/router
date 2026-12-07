@@ -20,7 +20,7 @@ pub struct Alias {
 pub enum KeyStep {
     /// into the object field at this node
     Enter(u32),
-    /// a planner-added leaf (`Added`, `Req`) at this node
+    /// a planner-added leaf (`Added`, `Req`) or an aliased client leaf (`Typed`) at this node
     Leaf(u32),
     Exit,
     /// a fragment of the request, by root node (`Request::pieces`)
@@ -726,7 +726,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                         _ => unreachable!(),
                     };
                     if p.nodes[c as usize].first == NONE {
-                        if matches!(kind, PKind::Added(_) | PKind::Req(_)) {
+                        if matches!(kind, PKind::Added(_) | PKind::Req(_) | PKind::Typed(..)) {
                             self.keys.push(KeyStep::Leaf(c));
                         }
                         // same leaf twice in one selection: once is enough
@@ -743,8 +743,9 @@ impl<'a, 'p> Printer<'a, 'p> {
                     };
                     self.keys.push(KeyStep::Enter(c));
                     self.set(c, child);
-                    // a client field with nothing added inside: no need to go in
-                    let client = matches!(kind, PKind::Field(_) | PKind::Typed(..));
+                    // a client field with nothing added inside: no need to go in (an aliased one
+                    // goes in, the reader needs its alias)
+                    let client = matches!(kind, PKind::Field(_));
                     if client && self.keys.last() == Some(&KeyStep::Enter(c)) {
                         self.keys.pop();
                     } else {

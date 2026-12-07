@@ -29,6 +29,7 @@ pub struct ParsedBody {
 pub fn parse_body(
     arena: &mut Arena,
     classes: &[Class],
+    widths: &[u16],
     class: u32,
     body: &Bytes,
 ) -> Option<ParsedBody> {
@@ -40,6 +41,7 @@ pub fn parse_body(
         pos: 0,
         depth: 0,
         classes,
+        widths,
         arena,
         body: index,
     };
@@ -83,6 +85,8 @@ struct Parser<'a, 'p> {
     pos: usize,
     depth: u32,
     classes: &'p [Class],
+    /// Class widths, to merge two keys that share a cell
+    widths: &'p [u16],
     arena: &'p mut Arena,
     body: u32,
 }
@@ -259,7 +263,7 @@ impl Parser<'_, '_> {
             if let Some(key) = keys.get(next).filter(|k| self.at_key_colon(k)) {
                 self.pos += key.quoted as usize + 1;
                 slot = base + next + 1;
-                self.field(key, first + next as u32)?;
+                self.field(key, first, next)?;
             } else {
                 self.whitespace();
                 let word = word(self.input, self.pos);
@@ -274,7 +278,7 @@ impl Parser<'_, '_> {
                         slot = base + at + 1;
                         self.pos += key.quoted as usize;
                         self.expect(b':')?;
-                        self.field(key, first + at as u32)?;
+                        self.field(key, first, at)?;
                     }
                     None => {
                         // a key we didn't ask for
@@ -291,12 +295,28 @@ impl Parser<'_, '_> {
         }
     }
 
-    /// Reads a field's value, after its key, into the cell at `at`
+    /// Reads a field's value, after its key (the `index`th of the object at `first`), into
+    /// its cell
     #[inline]
-    fn field(&mut self, key: &Key, at: u32) -> Option<()> {
+    fn field(&mut self, key: &Key, first: u32, index: usize) -> Option<()> {
         let value = self.value(key.child)?;
-        self.arena.cells[at as usize] = value;
+        if key.cell as usize == index {
+            self.arena.cells[first as usize + index] = value;
+        } else {
+            self.aliased(first as usize + key.cell as usize, value);
+        }
         Some(())
+    }
+
+    /// A field aliased per type shares its plain key's cell: merges the two
+    #[cold]
+    #[inline(never)]
+    fn aliased(&mut self, at: usize, value: Cell) {
+        match self.arena.merge(self.widths, self.arena.cells[at], value) {
+            Some(v) => self.arena.cells[at] = v,
+            None if self.arena.cells[at] == Cell::Missing => self.arena.cells[at] = value,
+            None => {}
+        }
     }
 
     /// Whether the input at `pos` is the key's `"key":`
@@ -673,6 +693,7 @@ pub fn object_entries(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Optio
         pos: 0,
         depth: 0,
         classes: &[],
+        widths: &[],
         arena: &mut arena,
         body: 0,
     };
@@ -703,6 +724,7 @@ pub fn array_items(input: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
         pos: 0,
         depth: 0,
         classes: &[],
+        widths: &[],
         arena: &mut arena,
         body: 0,
     };

@@ -544,3 +544,50 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
     let out = String::from_utf8(run.finish().0).unwrap();
     assert_eq!(out, r#"{"data":{"nodes":[{"nick":"n1"}]}}"#, "{sent:?}");
 }
+
+#[test]
+fn a_field_the_subgraph_types_differently_comes_back_under_its_key() {
+    // `v` is `Int` here but `Int!` in A's subgraph: fetched as `v__A: v` and renamed back
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+}
+type Query @join__type(graph: A) { t: [I] @join__field(graph: A) }
+interface I @join__type(graph: A) { v: Int }
+type A implements I @join__implements(graph: A, interface: "I") @join__type(graph: A) {
+  v: Int @join__field(graph: A, type: "Int!")
+  o: O @join__field(graph: A, type: "O!")
+}
+type B implements I @join__implements(graph: A, interface: "I") @join__type(graph: A) {
+  v: Int
+  o: O
+}
+type O @join__type(graph: A) { x: Int y: Int }
+"#;
+    let q =
+        "{ t { ... on A { v o { x } } ... on B { v o { x } } } t2: t { ... on A { o { y } } } }";
+    let s = schema::load(SDL).unwrap();
+    let o = op::parse(q, &s).unwrap();
+    let p = plan::plan(&s, &o);
+    assert!(!p.renames.is_empty(), "nothing renamed");
+    let reqs = print::requests(&p);
+    let program = fast_exec::build(&s, &p, &reqs);
+    let mut run = Run::new(&program, &s, b"{}");
+    let (mut out, mut sent) = (Vec::new(), Vec::new());
+    while !run.is_done() {
+        out.clear();
+        run.ready(&mut out);
+        for Outgoing { request, body } in out.drain(..) {
+            sent.push(String::from_utf8(body).unwrap());
+            let answer = r#"{"data":{"t":[{"__typename":"A","v__A":1,"o__A":{"x":2}},{"__typename":"B","v":3,"o":{"x":4}}],"t2":[{"__typename":"A","o__A":{"y":5}}]}}"#;
+            run.complete(request, Bytes::from(answer));
+        }
+    }
+    assert!(sent[0].contains("v__A:v"), "{sent:?}");
+    let out = String::from_utf8(run.finish().0).unwrap();
+    assert_eq!(
+        out, r#"{"data":{"t":[{"v":1,"o":{"x":2}},{"v":3,"o":{"x":4}}],"t2":[{"o":{"y":5}}]}}"#,
+        "{sent:?}"
+    );
+}
