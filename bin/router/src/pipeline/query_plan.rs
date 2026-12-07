@@ -151,6 +151,10 @@ pub async fn plan_operation_with_cache(
                     };
                     let demand_control = compile_demand_control(&plan);
                     let plan = plan.into_executable(supergraph.snapshot.planner.supergraph());
+                    supergraph
+                        .runtime
+                        .subgraph_executor_map
+                        .prepare_connector_operations(&plan);
                     Ok(PlannedQuery {
                         defer: defer.map(Arc::new),
                         plan: Arc::new(plan),
