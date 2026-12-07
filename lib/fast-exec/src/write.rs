@@ -212,11 +212,18 @@ impl Writer<'_, '_, '_> {
                             .arena
                             .plain_str(self.run.arena.cells[(first + tn as u32) as usize])
                     };
+                    // an interface object subgraph names the interface itself: write what
+                    // doesn't hang on the object type. An interface nothing implements never has a
+                    // value, so it stays null
                     let found = name.and_then(|n| {
                         types
                             .iter()
                             .copied()
                             .find(|&t| schema.type_name(t).as_bytes() == n)
+                            .or_else(|| {
+                                (!types.is_empty() && schema.type_name(children.ty).as_bytes() == n)
+                                    .then_some(children.ty)
+                            })
                     });
                     match found {
                         Some(t) => t,

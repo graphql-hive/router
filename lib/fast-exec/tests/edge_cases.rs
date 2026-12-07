@@ -471,3 +471,76 @@ type Query @join__type(graph: PRICING) @join__type(graph: SHOP) {
     assert!(!cats.contains(r#""id":"d1""#), "{cats}");
     assert_eq!(sent(br#"{"x":false,"y":false}"#), "");
 }
+
+#[test]
+fn an_inaccessible_enum_value_is_nulled() {
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+}
+type Query @join__type(graph: A) { color: Color @join__field(graph: A) }
+enum Color @join__type(graph: A) {
+  RED @join__enumValue(graph: A)
+  SECRET @inaccessible @join__enumValue(graph: A)
+}
+"#;
+    let ok = run_on(
+        SDL,
+        "{ color }".into(),
+        b"{}",
+        r#"{"data":{"color":"RED"}}"#,
+    );
+    assert_eq!(ok, r#"{"data":{"color":"RED"}}"#);
+    let hidden = run_on(
+        SDL,
+        "{ color }".into(),
+        b"{}",
+        r#"{"data":{"color":"SECRET"}}"#,
+    );
+    assert!(hidden.contains(r#""color":null"#), "{hidden}");
+    assert!(hidden.contains("not a valid enum value"), "{hidden}");
+}
+
+#[test]
+fn a_root_field_on_an_interface_object_keeps_its_items() {
+    // B has `Node` as an interface object and answers with the interface as typename
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) { nodes: [Node] @join__field(graph: B) }
+interface Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", isInterfaceObject: true) {
+  id: ID!
+  nick: String! @join__field(graph: B)
+}
+type Bot implements Node @join__implements(graph: A, interface: "Node") @join__type(graph: A, key: "id") {
+  id: ID!
+  nick: String @join__field
+}
+type User implements Node @join__implements(graph: A, interface: "Node") @join__type(graph: A, key: "id") {
+  id: ID!
+  nick: String @join__field
+}
+"#;
+    let s = schema::load(SDL).unwrap();
+    let o = op::parse("{ nodes { nick } }", &s).unwrap();
+    let p = plan::plan(&s, &o);
+    let reqs = print::requests(&p);
+    let program = fast_exec::build(&s, &p, &reqs);
+    let mut run = Run::new(&program, &s, b"{}");
+    let (mut out, mut sent) = (Vec::new(), Vec::new());
+    while !run.is_done() {
+        out.clear();
+        run.ready(&mut out);
+        for Outgoing { request, body } in out.drain(..) {
+            sent.push(String::from_utf8(body).unwrap());
+            let answer = r#"{"data":{"nodes":[{"__typename":"Node","id":"1","nick":"n1"}]}}"#;
+            run.complete(request, Bytes::from(answer));
+        }
+    }
+    let out = String::from_utf8(run.finish().0).unwrap();
+    assert_eq!(out, r#"{"data":{"nodes":[{"nick":"n1"}]}}"#, "{sent:?}");
+}

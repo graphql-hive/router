@@ -516,8 +516,12 @@ fn enum_values<'a>(lx: &mut Lex<'a>, dirs: &mut Vec<Dir<'a>>) -> Result<Vec<&'a 
         if lx.tk != Tk::Name {
             break;
         }
-        values.push(lx.name()?);
+        let v = lx.name()?;
         parse_dirs(lx, dirs);
+        // clients never see an inaccessible value, so the run nulls it like any unknown one
+        if !dirs.iter().any(|d| d.name == "inaccessible") {
+            values.push(v);
+        }
     }
     lx.expect(b'}')?;
     Ok(values)
