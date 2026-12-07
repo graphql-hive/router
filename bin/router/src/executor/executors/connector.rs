@@ -12,7 +12,10 @@ use std::{
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures::future::join_all;
-use graphql_tools::static_graphql::schema;
+use graphql_tools::{
+    parser::parse_query,
+    static_graphql::{query as gql, schema},
+};
 use http::{
     header, response::Parts, HeaderMap, HeaderName, HeaderValue as HttpHeaderValue, Request, Uri,
 };
@@ -37,13 +40,10 @@ use crate::{
             subgraph_response::SubgraphResponse,
         },
     },
-    query_planner::{
-        ast::operation::SubgraphFetchOperation,
-        connectors::{
-            expand::SyntheticSubgraph,
-            mapping::{Selection, Variables},
-            Connector, ConnectorGraph, Header, HeaderValue, Source,
-        },
+    query_planner::connectors::{
+        expand::SyntheticSubgraph,
+        mapping::{Selection, Variables},
+        Connector, ConnectorGraph, Header, HeaderValue, Source,
     },
     telemetry::{
         logging::targets,
@@ -128,6 +128,12 @@ pub(super) fn connector_input_objects(document: &schema::Document) -> InputObjec
         .collect()
 }
 
+pub(super) fn parse_operation(query: &str) -> Option<gql::Document> {
+    parse_query::<String>(query)
+        .ok()
+        .map(|document| document.into_static())
+}
+
 fn connector_error(message: &str) -> SubgraphExecutorError {
     SubgraphExecutorError::ConnectorExecutionError(message.to_owned())
 }
@@ -142,7 +148,7 @@ struct Invocation<'a> {
     incoming: &'a HeaderMap,
     header_context: RequestExpressionContext<'a>,
     timeout: Option<Duration>,
-    operation: &'a ConnectorOperationState,
+    operation: &'a ConnectorOperationState<'a>,
 }
 
 impl ConnectorExecutor {
@@ -161,14 +167,22 @@ impl ConnectorExecutor {
     pub(super) async fn execute(
         &self,
         request: SubgraphExecutionRequest<'_>,
-        fetch: &SubgraphFetchOperation,
         timeout: Option<Duration>,
-        state: &ConnectorOperationState,
+        state: &ConnectorOperationState<'_>,
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
-        let document = fetch
-            .parsed_document()
-            .ok_or_else(|| connector_error("Invalid connector operation"))?;
+        let parsed;
+        let document = match state
+            .parsed_fetches
+            .and_then(|fetches| fetches.get(request.query))
+        {
+            Some(document) => document.as_ref(),
+            None => {
+                parsed = parse_operation(request.query);
+                parsed.as_ref()
+            }
+        }
+        .ok_or_else(|| connector_error("Invalid connector operation"))?;
         let operation = operation::Operation::new(document, &request)
             .map_err(|_| connector_error("Invalid connector operation"))?;
         let (mutation, selections, _) = operation
