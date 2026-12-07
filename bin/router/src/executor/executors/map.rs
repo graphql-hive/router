@@ -1216,6 +1216,10 @@ impl SubgraphExecutorMap {
             return Ok(());
         }
         if let Some(breaker) = self.build_circuit_breaker(subgraph_name, true)? {
+            self.telemetry_context
+                .metrics
+                .circuit_breaker
+                .register_subgraph(subgraph_name);
             self.circuit_breakers_by_subgraph
                 .insert(subgraph_name.to_string(), breaker);
         }
@@ -1292,10 +1296,6 @@ impl SubgraphExecutorMap {
                 .map(|codes| Arc::new(codes.clone()))
                 .unwrap_or_else(|| DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES.clone());
 
-            self.telemetry_context
-                .metrics
-                .circuit_breaker
-                .register_subgraph(subgraph_name);
             return Ok(Some(SubgraphCircuitBreaker {
                 recloser,
                 error_status_codes,
