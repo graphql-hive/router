@@ -225,9 +225,10 @@ impl Writer<'_, '_, '_> {
                                     .then_some(children.ty)
                             })
                     });
+                    // an @inaccessible type is never shown to clients: null, like an unknown one
                     match found {
-                        Some(t) => t,
-                        None => return null(out),
+                        Some(t) if !schema.types[t as usize].hidden => t,
+                        _ => return null(out),
                     }
                 };
                 let mark = out.len();
