@@ -2,7 +2,6 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
     hash::{Hash, Hasher},
-    sync::{Arc, OnceLock},
 };
 
 use crate::executor::executors::common::QueryHash;
@@ -12,7 +11,7 @@ use crate::query_planner::{
     planner::plan_nodes::{hash_minified_query, CustomScalarPaths},
     state::supergraph_state::{SupergraphState, TypeNode},
 };
-use graphql_tools::{parser::query as parser, static_graphql::query as gql};
+use graphql_tools::parser::query as parser;
 use serde::{Deserialize, Serialize};
 
 use crate::query_planner::{
@@ -74,8 +73,6 @@ pub struct SubgraphFetchOperation {
     pub response_shape: Option<Box<ResponseShape>>,
     #[serde(skip)]
     query_hash: QueryHash,
-    #[serde(skip)]
-    parsed_document: OnceLock<Option<Arc<gql::Document>>>,
 }
 
 /// An entity fetch operation cut into the parts every group of contextual argument values
@@ -168,7 +165,6 @@ impl ContextAliasTemplate {
             context_template: None,
             response_shape: None,
             query_hash: QueryHash::default(),
-            parsed_document: OnceLock::new(),
         }
     }
 
@@ -206,18 +202,6 @@ pub(crate) fn split_group(name: &str) -> Option<(&str, usize)> {
 }
 
 impl SubgraphFetchOperation {
-    /// Parses the final wire operation on first use. The executor can prime this cache when it
-    /// prepares the plan; request-generated operations have their own cache.
-    pub(crate) fn parsed_document(&self) -> Option<&gql::Document> {
-        self.parsed_document
-            .get_or_init(|| {
-                parser::parse_query::<String>(&self.document_str)
-                    .ok()
-                    .map(|document| Arc::new(document.into_static()))
-            })
-            .as_deref()
-    }
-
     /// Lets up to `max_groups` groups of contextual argument values go in one request, each with
     /// its own copy of `group_variables`, by compiling a [`ContextAliasTemplate`]. Called by the
     /// planner once the operation is final, with the fetch's `custom_scalar_paths`. A `max_groups`
@@ -632,7 +616,6 @@ impl PlanningFetchOperation {
                 context_template: None,
                 response_shape: None,
                 query_hash: QueryHash::default(),
-                parsed_document: OnceLock::new(),
             },
         }
     }
@@ -660,7 +643,6 @@ impl PlanningFetchOperation {
                 context_template: None,
                 response_shape: None,
                 query_hash: QueryHash::default(),
-                parsed_document: OnceLock::new(),
             },
         }
     }

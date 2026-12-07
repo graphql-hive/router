@@ -788,7 +788,7 @@ fn execute_deferred(
             dedupe_subgraph_requests: operation_kind.is_query(),
             demand_control_context: demand_control_context.clone(),
             plugin_req_state: plugin_state.as_ref(),
-            connector_state: executors.connector_operation_state(request_context),
+            connector_state: executors.connector_operation_state(request_context, &defer.query_plan),
             operation_name_factory: &operation_name_factory,
             connection_fingerprint,
             aliased_requests: &aliased_requests,
@@ -1200,7 +1200,7 @@ async fn execute_query_plan_with_data<'exec>(
         plugin_req_state: opts.plugin_req_state.as_ref(),
         connector_state: opts
             .executors
-            .connector_operation_state(opts.request_context),
+            .connector_operation_state(opts.request_context, opts.query_plan),
         operation_name_factory: &opts.operation_name_factory,
         connection_fingerprint: opts.connection_fingerprint,
         aliased_requests: &aliased_requests,
@@ -1354,7 +1354,7 @@ pub struct Executor<'exec> {
     pub dedupe_subgraph_requests: bool,
     pub demand_control_context: Option<Arc<DemandControlExecutionContext>>,
     pub plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
-    connector_state: Option<ConnectorOperationState>,
+    connector_state: Option<ConnectorOperationState<'exec>>,
     pub operation_name_factory: &'exec OperationNameFactory,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
     pub aliased_requests: &'exec AliasedRequests,
@@ -2802,9 +2802,7 @@ impl<'exec> Executor<'exec> {
                     self.client_request,
                     self.plugin_req_state,
                     self.demand_control_context.as_deref(),
-                    self.connector_state
-                        .as_ref()
-                        .map(|state| (state, opts.operation)),
+                    self.connector_state.as_ref(),
                 )
                 .await
                 .with_plan_context(LazyPlanContext {

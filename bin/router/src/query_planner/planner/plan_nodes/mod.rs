@@ -19,6 +19,7 @@ use crate::query_planner::{
     state::supergraph_state::{OperationKind, SupergraphState, TypeNode},
     utils::pretty_display::{get_indent, PrettyDisplay},
 };
+use graphql_tools::static_graphql::query as gql;
 use serde::{Deserialize, Serialize};
 
 mod state;
@@ -74,11 +75,14 @@ use crate::query_planner::ast::defer::{DeferId, DeferPart};
 pub(crate) use conditions::RunsWhen;
 pub use conditions::{display_run_if, ConditionGroup};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::{Display, Formatter as FmtFormatter, Result as FmtResult},
     hash::{Hash, Hasher},
+    sync::Arc,
 };
 use xxhash_rust::xxh3::Xxh3;
+
+pub(crate) type ParsedFetches = HashMap<Box<str>, Option<gql::Document>>;
 
 // Only serialized, to show it. A plan read back from JSON wouldn't have its schedule.
 #[derive(Serialize, Debug, Clone)]
@@ -99,6 +103,9 @@ pub struct QueryPlan<S: PlanState = Executable> {
     /// response keys of the root fields it writes. Empty for any other plan.
     #[serde(skip)]
     mutation_fields: Vec<(u32, Box<[String]>)>,
+    /// The executor's parsed documents for fetches that need them, keyed by operation text.
+    #[serde(skip)]
+    pub(crate) parsed_fetches: Option<Arc<ParsedFetches>>,
 }
 
 impl QueryPlan<Planning> {
@@ -131,6 +138,7 @@ impl<S: PlanState> QueryPlan<S> {
             node,
             schedule,
             mutation_fields: Vec::new(),
+            parsed_fetches: None,
         }
     }
 
@@ -184,7 +192,8 @@ impl<S: PlanState> QueryPlan<S> {
                 nodes: nodes.to_vec(),
             })),
         };
-        let rest = Self::with_schedule(node, self.schedule.after_first_fetch());
+        let mut rest = Self::with_schedule(node, self.schedule.after_first_fetch());
+        rest.parsed_fetches.clone_from(&self.parsed_fetches);
         Some((subscription.as_ref(), rest))
     }
 }
