@@ -1,0 +1,298 @@
+//! Entity representations: what goes into an entity request's `representations`, read from
+//! the store cell by cell, each distinct entity once.
+
+use crate::executor::execution::plan::{write_cell_raw, Run};
+use crate::executor::response::storage::{Arena, Cell};
+use crate::fast_exec::program::{Alias, RepField, NO_FIELD};
+
+impl Run<'_, '_> {
+    /// Finds the entity targets of an alias and writes their representations into `body`,
+    /// each distinct one once. Returns how many it wrote.
+    /// `walked`: `found` already holds what this alias's paths lead to.
+    pub(crate) fn collect(
+        &mut self,
+        alias: &Alias,
+        walked: bool,
+        body: &mut Vec<u8>,
+        targets: &mut Vec<(u32, u32)>,
+    ) -> u32 {
+        self.s.seen.clear();
+        let mut found = std::mem::take(&mut self.s.found);
+        if !walked {
+            found.clear();
+            for path in alias.paths.iter() {
+                self.walk(path, &mut found);
+            }
+        }
+        let mut count = 0u32;
+        let typename = self.program.classes[alias.class as usize].typename;
+        // never once something failed: what's in the response may be missing or partial
+        let reuse = alias.reuse.as_deref().filter(|_| self.s.error_count == 0);
+        if let Some(reuse) = reuse {
+            self.index_sources(alias, reuse);
+        }
+        for &cell in &found {
+            let Cell::Object { first, .. } = cell else {
+                continue;
+            };
+            let name = self.typename(first, typename);
+            let r = match name {
+                Some(n) => alias
+                    .reps
+                    .iter()
+                    .position(|r| r.names.iter().any(|t| &**t == n)),
+                None if alias.reps.len() == 1 => Some(0),
+                None => None,
+            };
+            let Some(r) = r else {
+                continue;
+            };
+            let rep = &alias.reps[r];
+            if !self.holds(&rep.when) {
+                continue; // everything its type is asked here is switched off
+            }
+            // a duplicate is found by a hash of its cells, before writing anything
+            let tn = match typename {
+                NO_FIELD => Cell::Missing,
+                t => self.arena.cells[(first + t as u32) as usize],
+            };
+            let Some(h) = self.fingerprint(&rep.fields, first, mix_cell(&self.arena, r as u64, tn))
+            else {
+                continue;
+            };
+            if let Some(reuse) = reuse {
+                if let Some(&at) = self.s.sources.get(&h) {
+                    let source = &reuse.sources[(at >> 32) as usize];
+                    let from = at as u32;
+                    for (&to, &cell) in reuse.copy.iter().zip(source.copy.iter()) {
+                        self.arena.cells[(first + to as u32) as usize] =
+                            self.arena.cells[(from + cell as u32) as usize];
+                    }
+                    continue;
+                }
+            }
+            if let Some(&idx) = self.s.seen.get(&h) {
+                targets.push((first, idx));
+                continue;
+            }
+            let start = body.len();
+            if count > 0 {
+                body.push(b',');
+            }
+            body.extend_from_slice(b"{\"__typename\":");
+            if !rep.send_as.is_empty() {
+                body.extend_from_slice(&rep.send_as);
+            } else if typename != NO_FIELD
+                && self.arena.cells[(first + typename as u32) as usize] != Cell::Missing
+            {
+                let tn = self.arena.cells[(first + typename as u32) as usize];
+                write_cell_raw(&self.arena, tn, body);
+            } else if rep.types.len() == 1 {
+                crate::fast_exec::program::json_string(body, self.schema.type_name(rep.types[0]));
+            } else {
+                body.truncate(start);
+                continue;
+            }
+            if !self.write_fields(&rep.fields, first, body, true) {
+                body.truncate(start);
+                continue;
+            }
+            body.push(b'}');
+            self.s.seen.insert(h, count);
+            targets.push((first, count));
+            count += 1;
+        }
+        self.s.found = found;
+        count
+    }
+
+    /// The value of rep field `f` in the object at `first`: its own cell, else the first of
+    /// its aliased ones that's there (`RepField::alts`).
+    #[inline]
+    pub(crate) fn rep_cell(&self, f: &RepField, first: u32) -> Cell {
+        if f.field == NO_FIELD {
+            return Cell::Missing;
+        }
+        let cell = self.arena.cells[(first + f.field as u32) as usize];
+        if cell != Cell::Missing || f.alts.is_empty() {
+            return cell;
+        }
+        f.alts
+            .iter()
+            .map(|&a| self.arena.cells[(first + a as u32) as usize])
+            .find(|c| *c != Cell::Missing)
+            .unwrap_or(Cell::Missing)
+    }
+
+    /// Writes `,"name":value` for each field; `false` when one is missing or null.
+    pub(crate) fn write_fields(
+        &self,
+        fields: &[RepField],
+        first: u32,
+        body: &mut Vec<u8>,
+        comma: bool,
+    ) -> bool {
+        let mut comma = comma;
+        for f in fields {
+            let cell = self.rep_cell(f, first);
+            if matches!(cell, Cell::Missing | Cell::Null) && !f.nullable {
+                return false;
+            }
+            if comma {
+                body.push(b',');
+            }
+            comma = true;
+            body.extend_from_slice(&f.out);
+            if !self.write_rep_value(f, cell, body) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn write_rep_value(&self, f: &RepField, cell: Cell, body: &mut Vec<u8>) -> bool {
+        match cell {
+            Cell::Object { class, first } if !f.fields.is_empty() || f.typename => {
+                body.push(b'{');
+                let mut comma = false;
+                let tn_field = self.program.classes[class as usize].typename;
+                if f.typename {
+                    if tn_field == NO_FIELD {
+                        return false;
+                    }
+                    body.extend_from_slice(b"\"__typename\":");
+                    write_cell_raw(
+                        &self.arena,
+                        self.arena.cells[(first + tn_field as u32) as usize],
+                        body,
+                    );
+                    comma = true;
+                }
+                if !self.write_fields(&f.fields, first, body, comma) {
+                    return false;
+                }
+                if !f.on.is_empty() {
+                    let ty = self.type_of(first, tn_field);
+                    for (types, fields) in f.on.iter() {
+                        if types.binary_search(&ty).is_ok()
+                            && !self.write_fields(fields, first, body, true)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                body.push(b'}');
+                true
+            }
+            Cell::List { start, len } => {
+                body.push(b'[');
+                for i in 0..len {
+                    if i > 0 {
+                        body.push(b',');
+                    }
+                    let item = self.arena.items[(start + i) as usize];
+                    if !self.write_rep_value(f, item, body) {
+                        return false;
+                    }
+                }
+                body.push(b']');
+                true
+            }
+            cell => {
+                write_cell_raw(&self.arena, cell, body);
+                true
+            }
+        }
+    }
+
+    /// A hash of what `write_fields` writes for these fields, without writing it, mixed into
+    /// `h`. `None` where `write_fields` fails.
+    pub(crate) fn fingerprint(&self, fields: &[RepField], first: u32, mut h: u64) -> Option<u64> {
+        for f in fields {
+            let cell = self.rep_cell(f, first);
+            if matches!(cell, Cell::Missing | Cell::Null) && !f.nullable {
+                return None;
+            }
+            h = self.fingerprint_value(f, cell, h)?;
+        }
+        Some(h)
+    }
+
+    /// `fingerprint` of what `write_rep_value` writes
+    pub(crate) fn fingerprint_value(&self, f: &RepField, cell: Cell, h: u64) -> Option<u64> {
+        match cell {
+            Cell::Object { class, first } if !f.fields.is_empty() || f.typename => {
+                let tn_field = self.program.classes[class as usize].typename;
+                let mut h = mix(h, 1);
+                if f.typename {
+                    if tn_field == NO_FIELD {
+                        return None;
+                    }
+                    let tn = self.arena.cells[(first + tn_field as u32) as usize];
+                    h = mix_cell(&self.arena, h, tn);
+                }
+                h = self.fingerprint(&f.fields, first, h)?;
+                if !f.on.is_empty() {
+                    let ty = self.type_of(first, tn_field);
+                    for (types, fields) in f.on.iter() {
+                        if types.binary_search(&ty).is_ok() {
+                            h = self.fingerprint(fields, first, h)?;
+                        }
+                    }
+                }
+                Some(mix(h, 2))
+            }
+            Cell::List { start, len } => {
+                let mut h = mix(h, 3 + len as u64);
+                for i in 0..len {
+                    let item = self.arena.items[(start + i) as usize];
+                    h = self.fingerprint_value(f, item, h)?;
+                }
+                Some(h)
+            }
+            cell => Some(mix_cell(&self.arena, h, cell)),
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^ (x >> 29)
+}
+
+/// Mixes in what `write_cell_raw` writes for `cell`
+#[inline]
+pub(crate) fn mix_cell(arena: &Arena, h: u64, cell: Cell) -> u64 {
+    match cell {
+        Cell::Raw(span) => mix(h, hash(arena.json(span))),
+        Cell::True => mix(h, 5),
+        Cell::False => mix(h, 6),
+        Cell::List { start, len } => mix_list(arena, h, start, len),
+        _ => mix(h, 7),
+    }
+}
+
+/// Lists in keys are rare: kept out of `mix_cell` so that one stays inlined
+#[cold]
+#[inline(never)]
+pub(crate) fn mix_list(arena: &Arena, h: u64, start: u32, len: u32) -> u64 {
+    let mut h = mix(h, 8 + len as u64);
+    for i in 0..len {
+        h = mix_cell(arena, h, arena.items[(start + i) as usize]);
+    }
+    h
+}
+
+/// FNV-1a over 8 byte words
+pub(crate) fn hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for c in chunks {
+        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(0x100000001b3);
+    }
+    for &b in rest {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    h ^ bytes.len() as u64
+}
