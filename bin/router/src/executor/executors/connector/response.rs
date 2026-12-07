@@ -12,9 +12,7 @@ use crate::{
     query_planner::connectors::mapping::Variables,
 };
 
-use super::super::http::{
-    decode_content_encoding, is_identity_or_empty_encoding, next_chunk, read_body, until,
-};
+use super::super::http::{is_identity_or_empty_encoding, next_chunk, until};
 use super::{evaluate, ConnectorExecutor, ConnectorFailure};
 
 enum ContentKind {
@@ -29,12 +27,8 @@ pub(super) async fn read_http_body(
     limit: Option<usize>,
     deadline: Option<Instant>,
 ) -> Result<(Bytes, u64), ConnectorFailure> {
+    let limit = limit.unwrap_or(usize::MAX);
     let bytes = until(deadline, async {
-        let Some(limit) = limit else {
-            return read_body(body)
-                .await
-                .map_err(|_| ConnectorFailure::Response);
-        };
         let mut bytes = BytesMut::new();
         while let Some(chunk) = next_chunk(&mut body)
             .await
@@ -50,15 +44,6 @@ pub(super) async fn read_http_body(
     .await
     .map_err(|_| ConnectorFailure::Timeout)??;
     let encoded_size = bytes.len() as u64;
-    let Some(limit) = limit else {
-        let bytes =
-            decode_content_encoding(headers, bytes).map_err(|_| ConnectorFailure::Response)?;
-        return if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            Err(ConnectorFailure::Timeout)
-        } else {
-            Ok((bytes, encoded_size))
-        };
-    };
     let Some(encoding) = headers
         .get(header::CONTENT_ENCODING)
         .filter(|value| !is_identity_or_empty_encoding(value))
