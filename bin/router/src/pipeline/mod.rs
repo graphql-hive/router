@@ -1,7 +1,7 @@
 use crate::executor::projection::defer::IncrementalFormat;
 use crate::http_utils::body::read_body_stream;
 use crate::pipeline::request_decompression::negotiate_request_encoding;
-use crate::query_planner::state::supergraph_state::OperationKind;
+use crate::query_planner::{ast::defer::has_defer, state::supergraph_state::OperationKind};
 use crate::telemetry::{
     logging::{summary, targets},
     request_scope::RequestTaskScope,
@@ -393,15 +393,14 @@ pub async fn execute_planned_request<'exec>(
 
     // decided before anything runs, so a client that can't take the parts costs no subgraph calls
     // the format goes with the plans it's for
-    let defer = match &normalize_payload.defer_plans {
-        Some(plans) if plans.has_active(&variable_payload.variables_map) => {
-            let format = response_mode
-                .stream_content_type()
-                .and_then(StreamContentType::defer_format)
-                .ok_or(ClientPipelineError::DeferTransportNotSupported)?;
-            Some((format, deadline))
-        }
-        _ => None,
+    let defer = if has_defer(&normalize_payload.operation_for_plan.selection_set) {
+        let format = response_mode
+            .stream_content_type()
+            .and_then(StreamContentType::defer_format)
+            .ok_or(ClientPipelineError::DeferTransportNotSupported)?;
+        Some((format, deadline))
+    } else {
+        None
     };
 
     let client_request_details = MutableClientRequestDetails {

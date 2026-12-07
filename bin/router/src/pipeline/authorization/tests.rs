@@ -162,7 +162,6 @@ impl SupergraphTestData {
             root_type_name,
             operation_kind,
             projection_plan: Arc::new(projection_plan),
-            defer_plans: None,
             operation_for_plan,
             operation_for_plan_hash: hashes.operation_for_plan_hash,
             operation_for_introspection,
