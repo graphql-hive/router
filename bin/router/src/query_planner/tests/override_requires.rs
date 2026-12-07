@@ -35,296 +35,58 @@ fn override_with_requires_many() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "c") {
-            {
-              userInC {
-                __typename
-                id
-              }
-            }
-          },
-          Fetch(service: "b") {
-            {
-              userInB {
-                __typename
-                id
-                name
-              }
-            }
-          },
-          Fetch(service: "a") {
-            {
-              userInA {
-                __typename
-                id
-              }
-            }
-          },
-        },
-        BatchFetch(service: "b") {
-          {
-            _e0 {
-              paths: [
-                "userInC"
-                "userInA"
-              ]
-              {
-                ... on User {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on User {
-                name
-              }
-            }
-          }
-        },
-        Parallel {
-          BatchFetch(service: "a") {
-            {
-              _e0 {
-                paths: [
-                  "userInC"
-                  "userInA"
-                  "userInB"
-                ]
-                {
-                  ... on User {
-                    __typename
-                    name
-                    id
-                  }
-                }
-              }
-            }
-            {
-              _e0: _entities(representations: $__batch_reps_0) {
-                ... on User {
-                  aName
-                }
-              }
-            }
-          },
-          BatchFetch(service: "c") {
-            {
-              _e0 {
-                paths: [
-                  "userInC"
-                  "userInA"
-                  "userInB"
-                ]
-                {
-                  ... on User {
-                    __typename
-                    name
-                    id
-                  }
-                }
-              }
-            }
-            {
-              _e0: _entities(representations: $__batch_reps_0) {
-                ... on User {
-                  cName
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Parallel",
-            "nodes": [
-              {
-                "kind": "Fetch",
-                "serviceName": "c",
-                "operationKind": "query",
-                "operation": "{userInC{__typename id}}"
-              },
-              {
-                "kind": "Fetch",
-                "serviceName": "b",
-                "operationKind": "query",
-                "operation": "{userInB{__typename id name}}"
-              },
-              {
-                "kind": "Fetch",
-                "serviceName": "a",
-                "operationKind": "query",
-                "operation": "{userInA{__typename id}}"
-              }
-            ]
-          },
-          {
-            "kind": "BatchFetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on User{name}}}",
-            "entityBatch": {
-              "aliases": [
-                {
-                  "alias": "_e0",
-                  "representationsVariableName": "__batch_reps_0",
-                  "paths": [
-                    [
-                      {
-                        "Field": "userInC"
-                      }
-                    ],
-                    [
-                      {
-                        "Field": "userInA"
-                      }
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "User",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "id"
-                        }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Parallel",
-            "nodes": [
-              {
-                "kind": "BatchFetch",
-                "serviceName": "a",
-                "operationKind": "query",
-                "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on User{aName}}}",
-                "entityBatch": {
-                  "aliases": [
-                    {
-                      "alias": "_e0",
-                      "representationsVariableName": "__batch_reps_0",
-                      "paths": [
-                        [
-                          {
-                            "Field": "userInC"
-                          }
-                        ],
-                        [
-                          {
-                            "Field": "userInA"
-                          }
-                        ],
-                        [
-                          {
-                            "Field": "userInB"
-                          }
-                        ]
-                      ],
-                      "requires": [
-                        {
-                          "kind": "InlineFragment",
-                          "typeCondition": "User",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "__typename"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "name"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "id"
-                            }
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                }
-              },
-              {
-                "kind": "BatchFetch",
-                "serviceName": "c",
-                "operationKind": "query",
-                "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on User{cName}}}",
-                "entityBatch": {
-                  "aliases": [
-                    {
-                      "alias": "_e0",
-                      "representationsVariableName": "__batch_reps_0",
-                      "paths": [
-                        [
-                          {
-                            "Field": "userInC"
-                          }
-                        ],
-                        [
-                          {
-                            "Field": "userInA"
-                          }
-                        ],
-                        [
-                          {
-                            "Field": "userInB"
-                          }
-                        ]
-                      ],
-                      "requires": [
-                        {
-                          "kind": "InlineFragment",
-                          "typeCondition": "User",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "__typename"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "name"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "id"
-                            }
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                }
-              }
-            ]
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+      [2] c               -
+      [3] b               [0], [2]
+      [4] a               [0], [1], [2], [3]
+      [5] c               [0], [1], [2], [3]
+
+    [0] a
+      out
+        { userInA { id __typename } }
+
+    [1] b
+      out
+        { userInB { id name __typename } }
+
+    [2] c
+      out
+        { userInC { id __typename } }
+
+    [3] b   after [0], [2]
+      merge
+        userInA
+        userInC
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+
+    [4] a   after [0], [1], [2], [3]
+      merge
+        userInA
+        userInB
+        userInC
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { aName }
+
+    [5] c   after [0], [1], [2], [3]
+      merge
+        userInA
+        userInB
+        userInC
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { cName }
+    ");
+
     Ok(())
 }
 
@@ -344,131 +106,34 @@ fn override_with_requires_cname_in_c() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "c") {
-          {
-            userInC {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "userInC") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-        Flatten(path: "userInC") {
-          Fetch(service: "c") {
-            {
-              ... on User {
-                __typename
-                name
-                id
-              }
-            } =>
-            {
-              ... on User {
-                cName
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "c",
-            "operationKind": "query",
-            "operation": "{userInC{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "userInC"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "userInC"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{cName}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "name"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] c               -
+      [1] b               [0]
+      [2] c               [0], [1]
+
+    [0] c
+      out
+        { userInC { __typename id } }
+
+    [1] b   after [0]
+      merge
+        userInC
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+
+    [2] c   after [0], [1]
+      merge
+        userInC
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { cName }
+    ");
+
     Ok(())
 }
 
@@ -488,131 +153,34 @@ fn override_with_requires_cname_in_a() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            userInA {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "userInA") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-        Flatten(path: "userInA") {
-          Fetch(service: "c") {
-            {
-              ... on User {
-                __typename
-                name
-                id
-              }
-            } =>
-            {
-              ... on User {
-                cName
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "{userInA{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "userInA"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "userInA"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{cName}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "name"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0], [1]
+
+    [0] a
+      out
+        { userInA { __typename id } }
+
+    [1] b   after [0]
+      merge
+        userInA
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+
+    [2] c   after [0], [1]
+      merge
+        userInA
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { cName }
+    ");
+
     Ok(())
 }
 
@@ -632,130 +200,33 @@ fn override_with_requires_aname_in_a() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            userInA {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "userInA") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-        Flatten(path: "userInA") {
-          Fetch(service: "a") {
-            {
-              ... on User {
-                __typename
-                name
-                id
-              }
-            } =>
-            {
-              ... on User {
-                aName
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "{userInA{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "userInA"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "userInA"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{aName}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "name"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [0], [1]
+
+    [0] a
+      out
+        { userInA { __typename id } }
+
+    [1] b   after [0]
+      merge
+        userInA
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+
+    [2] a   after [0], [1]
+      merge
+        userInA
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { aName }
+    ");
+
     Ok(())
 }

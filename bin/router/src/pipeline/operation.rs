@@ -183,11 +183,7 @@ pub(crate) async fn execute_operation<'exec>(
         );
 
         // Set initial state for progressive overrides in request context
-        let progressive_overrides = &supergraph
-            .snapshot
-            .planner
-            .supergraph()
-            .progressive_overrides;
+        let progressive_overrides = &supergraph.snapshot.supergraph_state.progressive_overrides;
         if !progressive_overrides.flags.is_empty() {
             ctx.progressive_override.unresolved_labels = Some(progressive_overrides.flags.clone());
         }

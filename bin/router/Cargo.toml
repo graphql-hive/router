@@ -43,10 +43,6 @@ name = "qp_benches"
 harness = false
 
 [[bench]]
-name = "graph_benches"
-harness = false
-
-[[bench]]
 name = "pipeline"
 harness = false
 
@@ -153,7 +149,6 @@ bytes = { workspace = true }
 object_store = { workspace = true }
 
 # query-planner
-petgraph = "0.8.2"
 bitflags = "2.12.1"
 rustc-hash = "2.1.1"
 
@@ -228,8 +223,6 @@ libc = "0.2.189"
 criterion = { workspace = true }
 insta = { workspace = true }
 mockito = { workspace = true }
-tracing-tree = { workspace = true }
 subgraphs = { path = "../../bench/subgraphs" }
-graphql-differential = { path = "../differential" }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

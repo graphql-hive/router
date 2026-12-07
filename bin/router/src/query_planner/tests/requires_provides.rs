@@ -29,143 +29,34 @@ fn simple_requires_provides() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "accounts") {
-          {
-            me {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "me") {
-          Fetch(service: "reviews") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                reviews {
-                  id
-                  author {
-                    id
-                    username
-                  }
-                  product {
-                    __typename
-                    upc
-                  }
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "me.reviews.@.product") {
-          Fetch(service: "inventory") {
-            {
-              ... on Product {
-                __typename
-                upc
-              }
-            } =>
-            {
-              ... on Product {
-                inStock
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "accounts",
-            "operationKind": "query",
-            "operation": "{me{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "me"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "reviews",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id author{id username} product{__typename upc}}}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "me"
-              },
-              {
-                "Field": "reviews"
-              },
-              "@",
-              {
-                "Field": "product"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "inventory",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{inStock}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "upc"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] reviews         [0]
+      [2] inventory       [1]
+
+    [0] accounts
+      out
+        { me { __typename id } }
+
+    [1] reviews   after [0]
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { reviews { id author { id username } product { __typename upc } } }
+
+    [2] inventory   after [1]
+      merge
+        me.reviews.@.product
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { inStock }
+    ");
+
     Ok(())
 }
 
@@ -189,54 +80,33 @@ fn provides_fieldset_with_typename_and_requires() -> Result<(), Box<dyn Error>> 
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "reviews") {
-          {
-            review {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "review") {
-          Fetch(service: "secrets") {
-            {
-              ... on Review {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Review {
-                secret
-              }
-            }
-          },
-        },
-        Flatten(path: "review") {
-          Fetch(service: "reviews") {
-            {
-              ... on Review {
-                __typename
-                secret
-                id
-              }
-            } =>
-            {
-              ... on Review {
-                author {
-                  __typename
-                  username
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] reviews         -
+      [1] secrets         [0]
+      [2] reviews         [0], [1]
+
+    [0] reviews
+      out
+        { review { __typename id } }
+
+    [1] secrets   after [0]
+      merge
+        review
+      in
+        ... on Review { __typename id }
+      out
+        ... on Review { secret }
+
+    [2] reviews   after [0], [1]
+      merge
+        review
+      in
+        ... on Review { __typename id secret }
+      out
+        ... on Review { author { username __typename } }
+    ");
     Ok(())
 }
 
@@ -261,69 +131,42 @@ fn requires_on_same_type_nested_in_entity_call() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "social") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                other {
-                  __typename
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "user.other") {
-          Fetch(service: "names") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-        Flatten(path: "user.other") {
-          Fetch(service: "social") {
-            {
-              ... on User {
-                __typename
-                name
-                id
-              }
-            } =>
-            {
-              ... on User {
-                label
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] social          [0]
+      [2] names           [1]
+      [3] social          [1], [2]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] social   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { other { __typename id } }
+
+    [2] names   after [1]
+      merge
+        user.other
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+
+    [3] social   after [1], [2]
+      merge
+        user.other
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { label }
+    ");
 
     Ok(())
 }
@@ -351,71 +194,42 @@ fn requires_on_same_type_nested_under_provides() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "social") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                related {
-                  other {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "user.related.other") {
-          Fetch(service: "names") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-        Flatten(path: "user.related.other") {
-          Fetch(service: "social") {
-            {
-              ... on User {
-                __typename
-                name
-                id
-              }
-            } =>
-            {
-              ... on User {
-                label
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] social          [0]
+      [2] names           [1]
+      [3] social          [1], [2]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] social   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { related { other { __typename id } } }
+
+    [2] names   after [1]
+      merge
+        user.related.other
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+
+    [3] social   after [1], [2]
+      merge
+        user.related.other
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { label }
+    ");
 
     Ok(())
 }
@@ -451,62 +265,35 @@ fn provided_union_keeps_members_that_are_not_provided() -> Result<(), Box<dyn Er
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                orders {
-                  item {
-                    __typename
-                    ... on Book {
-                      isbn
-                      stock
-                    }
-                    ... on Movie {
-                      __typename
-                      id
-                    }
-                  }
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "user.orders.@.item|[Movie]") {
-          Fetch(service: "catalog") {
-            {
-              ... on Movie {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Movie {
-                title
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+      [2] catalog         [1]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User {
+          orders { item { ... on Book { isbn stock } ... on Movie { __typename id } __typename } }
+        }
+
+    [2] catalog   after [1]
+      merge
+        user.orders.@.item
+      in
+        ... on Movie { __typename id }
+      out
+        ... on Movie { title }
+    ");
 
     Ok(())
 }
@@ -534,54 +321,33 @@ fn provides_does_not_leak_to_another_parent() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "catalog") {
-          {
-            store {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "store") {
-          Fetch(service: "orders") {
-            {
-              ... on Store {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Store {
-                orders {
-                  __typename
-                  id
-                  weight
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "store.orders.@") {
-          Fetch(service: "catalog") {
-            {
-              ... on Order {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                sku
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] catalog         -
+      [1] orders          [0]
+      [2] catalog         [1]
+
+    [0] catalog
+      out
+        { store { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        store
+      in
+        ... on Store { __typename id }
+      out
+        ... on Store { orders { weight __typename id } }
+
+    [2] catalog   after [1]
+      merge
+        store.orders.@
+      in
+        ... on Order { __typename id }
+      out
+        ... on Order { sku }
+    ");
 
     Ok(())
 }
@@ -606,53 +372,33 @@ fn provides_does_not_apply_to_another_field() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                pastOrders {
-                  __typename
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "user.pastOrders.@") {
-          Fetch(service: "catalog") {
-            {
-              ... on Order {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                sku
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+      [2] catalog         [1]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { pastOrders { __typename id } }
+
+    [2] catalog   after [1]
+      merge
+        user.pastOrders.@
+      in
+        ... on Order { __typename id }
+      out
+        ... on Order { sku }
+    ");
 
     Ok(())
 }
@@ -682,40 +428,24 @@ fn provides_reaches_copies_made_earlier() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                orders {
-                  sku
-                  product {
-                    name
-                  }
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { orders { sku product { name } } }
+    ");
 
     Ok(())
 }
@@ -745,38 +475,24 @@ fn requires_provided_after_entity_hop() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                orders {
-                  sku
-                  name
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { orders { sku name } }
+    ");
 
     Ok(())
 }
@@ -808,71 +524,51 @@ fn requires_partly_provided_after_entity_hop() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            ($x:Boolean!) {
-              ... on User {
-                orders {
-                  __typename
-                  id
-                  sku @include(if: $x)
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "user.orders.@") {
-          Fetch(service: "catalog", if: $x) {
-            {
-              ... on Order {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                weight
-              }
-            }
-          },
-        },
-        Flatten(path: "user.orders.@") {
-          Fetch(service: "orders", if: $x) {
-            {
-              ... on Order {
-                __typename
-                sku
-                weight
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $x: Boolean!
+
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+      [2] catalog         [1]
+      [3] orders          [1], [2]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { orders { __typename ... on Order @include(if: $x) { __typename id sku } } }
+      vars
+        $x
+
+    [2] catalog   after [1]
+      merge
+        user.orders.@
+      in
+        ... on Order { __typename id }
+      out
+        ... on Order { ... on Order @include(if: $x) { weight } }
+      vars
+        $x
+
+    [3] orders   after [1], [2]
+      merge
+        user.orders.@
+      in
+        ... on Order { __typename id sku weight }
+      out
+        ... on Order { name @include(if: $x) }
+      vars
+        $x
+    ");
 
     Ok(())
 }
@@ -900,43 +596,24 @@ fn requires_provided_through_type_condition() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                orders {
-                  item {
-                    __typename
-                    ... on Book {
-                      isbn
-                    }
-                  }
-                  label
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { orders { item { __typename ... on Book { isbn } } label } }
+    ");
 
     Ok(())
 }
@@ -963,43 +640,24 @@ fn requires_provided_through_interface_condition() -> Result<(), Box<dyn Error>>
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                orders {
-                  media {
-                    __typename
-                    ... on Book {
-                      isbn
-                    }
-                  }
-                  mediaLabel
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { orders { media { __typename ... on Book { isbn } } mediaLabel } }
+    ");
 
     Ok(())
 }
@@ -1029,59 +687,41 @@ fn provides_on_field_returning_its_own_type() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "names") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-        Flatten(path: "user") {
-          Fetch(service: "social") {
-            {
-              ... on User {
-                __typename
-                id
-                name
-              }
-            } =>
-            {
-              ... on User {
-                related {
-                  name
-                  label
-                  related {
-                    name
-                    label
-                  }
-                }
-                label
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] users           -
+      [1] names           [0]
+      [2] social          [0], [1]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] names   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+
+    [2] social   after [0], [1]
+      alias _e0
+        merge
+          user
+        in
+          ... on User { __typename id }
+        out
+          ... on User { related { name label related { name label } } }
+      alias _e1
+        merge
+          user
+        in
+          ... on User { __typename id name }
+        out
+          ... on User { label }
+    ");
 
     Ok(())
 }

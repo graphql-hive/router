@@ -26,20 +26,15 @@ fn union_member_resolvable() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Book { title } __typename } }
+    ");
 
     Ok(())
 }
@@ -64,17 +59,15 @@ fn union_member_unresolvable() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { media { ... on Movie { title } __typename } }
+    ");
 
     Ok(())
 }
@@ -100,20 +93,15 @@ fn union_member_mix() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { __typename ... on Book { title } } }
+    ");
 
     Ok(())
 }
@@ -141,40 +129,24 @@ fn union_member_entity_call() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            aMedia {
-              __typename
-              ... on Book {
-                __typename
-                title
-                aTitle
-                id
-              }
-            }
-          }
-        },
-        Flatten(path: "aMedia|[Book]") {
-          Fetch(service: "b") {
-            {
-              ... on Book {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Book {
-                bTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { aMedia { __typename ... on Book { title aTitle __typename id } } }
+
+    [1] b   after [0]
+      merge
+        aMedia
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { bTitle }
+    ");
 
     Ok(())
 }
@@ -212,46 +184,28 @@ fn union_member_entity_call_many_local() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            viewer {
-              song {
-                __typename
-                ... on Song {
-                  title
-                  aTitle
-                }
-                ... on Book {
-                  __typename
-                  title
-                  aTitle
-                  id
-                }
-              }
-            }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        {
+          viewer {
+            song { __typename ... on Song { title aTitle } ... on Book { title aTitle __typename id } }
           }
-        },
-        Flatten(path: "viewer.song|[Book]") {
-          Fetch(service: "b") {
-            {
-              ... on Book {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Book {
-                bTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+
+    [1] b   after [0]
+      merge
+        viewer.song
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { bTitle }
+    ");
 
     Ok(())
 }
@@ -321,82 +275,31 @@ fn union_member_entity_call_many() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "b") {
-            {
-              viewer {
-                media {
-                  ...a
-                }
-                book {
-                  ...a
-                }
-              }
-            }
-            fragment a on ViewerMedia {
-              __typename
-              ... on Book {
-                bTitle
-              }
-            }
-          },
-          Fetch(service: "a") {
-            {
-              viewer {
-                media {
-                  __typename
-                  ... on Book {
-                    ...a
-                  }
-                }
-                book {
-                  __typename
-                  ... on Book {
-                    ...a
-                  }
-                }
-                song {
-                  __typename
-                  ... on Song {
-                    title
-                    aTitle
-                  }
-                  ... on Book {
-                    __typename
-                    title
-                    aTitle
-                    id
-                  }
-                }
-              }
-            }
-            fragment a on Book {
-              aTitle
-              title
-            }
-          },
-        },
-        Flatten(path: "viewer.song|[Book]") {
-          Fetch(service: "b") {
-            {
-              ... on Book {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Book {
-                bTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { viewer { media { ..._s2 } book { ..._s2 } song { ..._s2 } } }
+        fragment _s2 on ViewerMedia {
+          __typename
+          ... on Song { title aTitle }
+          ... on Book { title aTitle __typename id }
+        }
+
+    [1] b   after [0]
+      merge
+        viewer.media
+        viewer.book
+        viewer.song
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { bTitle }
+    ");
 
     Ok(())
 }
@@ -435,33 +338,25 @@ fn partial_union_member_only_in_one_subgraph() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/partial-union.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
         {
           getResponse {
             message
             actions {
               __typename
-              ... on Alpha {
-                id
-                value
-              }
-              ... on Beta {
-                id
-                name
-                details
-              }
-              ... on Gamma {
-                id
-                label
-              }
+              ... on Alpha { id value }
+              ... on Beta { id name details }
+              ... on Gamma { id label }
             }
           }
         }
-      },
-    },
-    "#);
+    ");
 
     Ok(())
 }
@@ -491,25 +386,15 @@ fn partial_union_members_missing_from_other_subgraph_only() -> Result<(), Box<dy
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/partial-union.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          getResponse {
-            actions {
-              __typename
-              ... on Beta {
-                name
-              }
-              ... on Gamma {
-                label
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { getResponse { actions { __typename ... on Beta { name } ... on Gamma { label } } } }
+    ");
 
     Ok(())
 }
@@ -546,24 +431,15 @@ fn nested_partial_union_entity_representable_a_path_keeps_only_common_members(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          rootA {
-            wrapper {
-              actions {
-                __typename
-                ... on Common {
-                  label
-                }
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { rootA { wrapper { actions { __typename ... on Common { label } ... on OnlyA { a } } } } }
+    ");
 
     Ok(())
 }
@@ -600,24 +476,15 @@ fn nested_partial_union_entity_representable_b_path_keeps_only_common_members(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
-        {
-          rootB {
-            wrapper {
-              actions {
-                __typename
-                ... on Common {
-                  label
-                }
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { rootB { wrapper { actions { __typename ... on Common { label } ... on OnlyB { b } } } } }
+    ");
 
     Ok(())
 }
@@ -648,21 +515,15 @@ fn nested_partial_union_missing_member_from_pinned_path_falls_back_to_typename(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          rootA {
-            wrapper {
-              actions {
-                __typename
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { rootA { wrapper { actions { __typename } } } }
+    ");
 
     Ok(())
 }
@@ -699,24 +560,15 @@ fn nested_partial_union_ambiguous_shareable_path_keeps_only_common_members(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          shared {
-            wrapper {
-              actions {
-                __typename
-                ... on Common {
-                  label
-                }
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { shared { wrapper { actions { __typename ... on Common { label } ... on OnlyA { a } } } } }
+    ");
 
     Ok(())
 }
@@ -759,45 +611,26 @@ fn nested_partial_union_uses_members_from_subgraph_reached_by_entity_move(
     assert!(query_plan.contains("... on OnlyB"));
     assert!(!query_plan.contains("... on OnlyA"));
 
-    insta::assert_snapshot!(query_plan, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            rootA {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "rootA") {
-          Fetch(service: "b") {
-            {
-              ... on Container {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Container {
-                bWrapper {
-                  actions {
-                    __typename
-                    ... on Common {
-                      label
-                    }
-                    ... on OnlyB {
-                      b
-                    }
-                  }
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(query_plan, @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { rootA { __typename id } }
+
+    [1] b   after [0]
+      merge
+        rootA
+      in
+        ... on Container { __typename id }
+      out
+        ... on Container {
+          bWrapper { actions { __typename ... on Common { label } ... on OnlyB { b } } }
+        }
+    ");
 
     Ok(())
 }
@@ -830,80 +663,49 @@ fn union_overfetching_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            review {
-              __typename
-              ... on AnonymousReview {
-                product {
-                  ...a
-                }
-              }
-              ... on UserReview {
-                product {
-                  ...a
-                }
-              }
-            }
-          }
-          fragment a on Product {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0]
+      [3] d               [0]
+
+    [0] a
+      out
+        {
+          review {
+            ... on AnonymousReview { product { ..._s5 } }
+            ... on UserReview { product { ..._s5 } }
             __typename
-            id
           }
-        },
-        Parallel {
-          Flatten(path: "review|[UserReview].product") {
-            Fetch(service: "d") {
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Product {
-                  d
-                }
-              }
-            },
-          },
-          Flatten(path: "review|[UserReview].product") {
-            Fetch(service: "c") {
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Product {
-                  c
-                }
-              }
-            },
-          },
-          Flatten(path: "review|[AnonymousReview].product") {
-            Fetch(service: "b") {
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Product {
-                  b
-                }
-              }
-            },
-          },
-        },
-      },
-    },
-    "#);
+        }
+        fragment _s5 on Product { __typename id }
+
+    [1] b   after [0]
+      merge
+        review.product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { b }
+
+    [2] c   after [0]
+      merge
+        review.product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { c }
+
+    [3] d   after [0]
+      merge
+        review.product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { d }
+    ");
 
     Ok(())
 }
@@ -944,57 +746,39 @@ fn union_list_test() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/tests/union-list.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            orders {
-              __typename
-              ... on OrdersPageConnections {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        {
+          orders {
+            ... on OrdersPageConnections {
+              items {
+                id
                 items {
-                  id
-                  items {
-                    __typename
-                    ... on DigitalBook {
-                      product {
-                        ...a
-                      }
-                    }
-                    ... on PaperBook {
-                      product {
-                        ...a
-                      }
-                    }
-                  }
+                  ... on PaperBook { product { ..._s11 } }
+                  ... on DigitalBook { product { ..._s11 } }
+                  __typename
                 }
               }
             }
-          }
-          fragment a on Product {
             __typename
-            id
           }
-        },
-        Flatten(path: "orders|[OrdersPageConnections].items.@.items.@.product") {
-          Fetch(service: "b") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                name
-                slug
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+        fragment _s11 on Product { id __typename }
+
+    [1] b   after [0]
+      merge
+        orders.items.@.items.@.product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { name slug }
+    ");
 
     Ok(())
 }
@@ -1026,75 +810,51 @@ fn conditional_union_type_condition_on_its_own_field_include_mixed_members(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "card") {
-          query ($v:Boolean!) {
-            card {
-              components {
-                ... on Component @include(if: $v) {
-                  __typename
-                  ... on ComponentA {
-                    product {
-                      ...a
-                    }
-                  }
-                  ... on ComponentC {
-                    product {
-                      ...a
-                    }
-                  }
-                }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] card            -
+      [1] product         [0]
+
+    [0] card
+      out
+        {
+          card {
+            components {
+              ... on Component @include(if: $v) {
+                __typename
+                ... on ComponentA { product { ..._s9 } }
+                ... on ComponentC { product { ..._s9 } }
               }
+              __typename
             }
           }
-          fragment a on Product {
-            __typename
-            id
-          }
-        },
-        BatchFetch(service: "product") {
-          {
-            _e0(if: $v) {
-              paths: [
-                "card.components.@|[Component]|[ComponentC].product"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              }
-            }
-            _e1(if: $v) {
-              paths: [
-                "card.components.@|[Component]|[ComponentA].product"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Product {
-                c
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Product {
-                a
-              }
-            }
-          }
-        },
-      },
-    },
-    "#);
+        }
+        fragment _s9 on Product { id __typename }
+      vars
+        $v
+
+    [1] product   after [0]
+      alias _e0
+        merge
+          card.components.@|[ComponentA].product
+        in
+          ... on Product { __typename id }
+        out
+          ... on Product { ... on Product @include(if: $v) { a } }
+      alias _e1
+        merge
+          card.components.@|[ComponentC].product
+        in
+          ... on Product { __typename id }
+        out
+          ... on Product { ... on Product @include(if: $v) { c } }
+      vars
+        $v
+    ");
 
     Ok(())
 }
@@ -1126,52 +886,43 @@ fn conditional_union_type_condition_on_its_own_field_include_grouped_members(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "card") {
-          query ($v:Boolean!) {
-            card {
-              components {
-                ... on Component @include(if: $v) {
-                  __typename
-                  ... on ComponentA {
-                    product {
-                      ...a
-                    }
-                  }
-                  ... on ComponentC {
-                    product {
-                      ...a
-                    }
-                  }
-                }
-              }
-            }
-          }
-          fragment a on Product {
-            __typename
-            id
-          }
-        },
-        Flatten(path: "card.components.@|[Component]|[ComponentA|ComponentC].product") {
-          Fetch(service: "product", if: $v) {
-            {
-              ... on Product {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] card            -
+      [1] product         [0]
+
+    [0] card
+      out
+        {
+          card {
+            components {
+              ... on Component @include(if: $v) {
                 __typename
-                id
+                ... on ComponentA { product { ..._s9 } }
+                ... on ComponentC { product { ..._s9 } }
               }
-            } =>
-            {
-              ... on Product {
-                a
-              }
+              __typename
             }
-          },
-        },
-      },
-    },
-    "#);
+          }
+        }
+        fragment _s9 on Product { id __typename }
+      vars
+        $v
+
+    [1] product   after [0]
+      merge
+        card.components.@.product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { ... on Product @include(if: $v) { a } }
+      vars
+        $v
+    ");
 
     Ok(())
 }
@@ -1200,44 +951,40 @@ fn conditional_member_inside_a_conditional_union_type_condition() -> Result<(), 
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "card") {
-          query ($a:Boolean!,$b:Boolean!) {
-            card {
-              components {
-                ... on Component @skip(if: $a) {
-                  __typename
-                  ... on ComponentC {
-                    product @skip(if: $b) {
-                      __typename
-                      id
-                    }
-                  }
-                }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $a: Boolean!, $b: Boolean!
+
+    fetches
+      fetch               after
+      [0] card            -
+      [1] product         [0]
+
+    [0] card
+      out
+        {
+          card {
+            components {
+              ... on Component @skip(if: $a) {
+                ... on ComponentC @skip(if: $b) { product { __typename id } }
               }
+              __typename
             }
           }
-        },
-        Flatten(path: "card.components.@|[Component]|[ComponentC].product") {
-          Fetch(service: "product", if: !$a && !$b) {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                b
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $a, $b
+
+    [1] product   after [0]
+      merge
+        card.components.@.product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { ... on Product @skip(if: $a) { ... on Product @skip(if: $b) { b } } }
+      vars
+        $a, $b
+    ");
 
     Ok(())
 }
@@ -1275,26 +1022,29 @@ fn conditional_union_type_condition_keeps_only_common_members() -> Result<(), Bo
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($v:Boolean!) {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           rootA {
             wrapper {
               actions {
-                ... on Action @skip(if: $v) {
-                  __typename
-                  ... on Common {
-                    label
-                  }
-                }
+                ... on Action @skip(if: $v) { __typename ... on Common { label } ... on OnlyA { a } }
+                __typename
               }
             }
           }
         }
-      },
-    },
-    "#);
+      vars
+        $v
+    ");
 
     Ok(())
 }
@@ -1323,94 +1073,49 @@ fn union_members_ask_only_for_their_own_entity_fields() -> Result<(), Box<dyn Er
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "card") {
-          {
-            card {
-              components {
-                __typename
-                ... on ComponentA {
-                  product {
-                    ...a
-                  }
-                }
-                ... on ComponentB {
-                  product {
-                    ...a
-                  }
-                }
-                ... on ComponentC {
-                  product {
-                    ...a
-                  }
-                }
-              }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] card            -
+      [1] product         [0]
+
+    [0] card
+      out
+        {
+          card {
+            components {
+              __typename
+              ... on ComponentA { product { ..._s8 } }
+              ... on ComponentB { product { ..._s8 } }
+              ... on ComponentC { product { ..._s8 } }
             }
           }
-          fragment a on Product {
-            __typename
-            id
-          }
-        },
-        BatchFetch(service: "product") {
-          {
-            _e0 {
-              paths: [
-                "card.components.@|[ComponentC].product"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "card.components.@|[ComponentB].product"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              }
-            }
-            _e2 {
-              paths: [
-                "card.components.@|[ComponentA].product"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Product {
-                c
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Product {
-                b
-              }
-            }
-            _e2: _entities(representations: $__batch_reps_2) {
-              ... on Product {
-                a
-              }
-            }
-          }
-        },
-      },
-    },
-    "#);
+        }
+        fragment _s8 on Product { id __typename }
+
+    [1] product   after [0]
+      alias _e0
+        merge
+          card.components.@|[ComponentA].product
+        in
+          ... on Product { __typename id }
+        out
+          ... on Product { a }
+      alias _e1
+        merge
+          card.components.@|[ComponentB].product
+        in
+          ... on Product { __typename id }
+        out
+          ... on Product { b }
+      alias _e2
+        merge
+          card.components.@|[ComponentC].product
+        in
+          ... on Product { __typename id }
+        out
+          ... on Product { c }
+    ");
 
     Ok(())
 }
@@ -1426,59 +1131,33 @@ fn fragments_on_types_resolvable_in_other_subgraphs_stay_apart() -> Result<(), B
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            media {
-              __typename
-              ... on Book {
-                __typename
-                id
-              }
-              ... on Movie {
-                __typename
-                id
-              }
-            }
-          }
-        },
-        Parallel {
-          Flatten(path: "media.@|[Movie]") {
-            Fetch(service: "c") {
-              {
-                ... on Movie {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Movie {
-                  title
-                }
-              }
-            },
-          },
-          Flatten(path: "media.@|[Book]") {
-            Fetch(service: "b") {
-              {
-                ... on Book {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Book {
-                  title
-                }
-              }
-            },
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0]
+
+    [0] a
+      out
+        { media { ... on Book { __typename id } ... on Movie { __typename id } __typename } }
+
+    [1] b   after [0]
+      merge
+        media.@
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { title }
+
+    [2] c   after [0]
+      merge
+        media.@
+      in
+        ... on Movie { __typename id }
+      out
+        ... on Movie { title }
+    ");
 
     Ok(())
 }
@@ -1495,89 +1174,39 @@ fn fragments_on_types_that_get_their_key_another_way_stay_apart() -> Result<(), 
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "s") {
-          {
-            media {
-              __typename
-              ... on Book {
-                __typename
-                details {
-                  code
-                }
-              }
-              ... on Movie {
-                __typename
-                details {
-                  __typename
-                  id
-                }
-              }
-            }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] s               -
+      [1] o               [0]
+      [2] t               [0], [1]
+
+    [0] s
+      out
+        {
+          media {
+            ... on Book { __typename details { __typename id } }
+            ... on Movie { __typename details { __typename id } }
+            __typename
           }
-        },
-        Flatten(path: "media.@|[Movie].details") {
-          Fetch(service: "o") {
-            {
-              ... on Details {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Details {
-                code
-              }
-            }
-          },
-        },
-        BatchFetch(service: "t") {
-          {
-            _e0 {
-              paths: [
-                "media.@|[Movie]"
-              ]
-              {
-                ... on Movie {
-                  __typename
-                  details {
-                    code
-                  }
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "media.@|[Book]"
-              ]
-              {
-                ... on Book {
-                  __typename
-                  details {
-                    code
-                  }
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Movie {
-                title
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Book {
-                title
-              }
-            }
-          }
-        },
-      },
-    },
-    "#);
+        }
+
+    [1] o   after [0]
+      merge
+        media.@.details
+      in
+        ... on Details { __typename id }
+      out
+        ... on Details { code }
+
+    [2] t   after [0], [1]
+      merge
+        media.@
+      in
+        ... on Book { __typename details { code } } ... on Movie { __typename details { code } }
+      out
+        ... on Book { title } ... on Movie { title }
+    ");
 
     Ok(())
 }
@@ -1616,20 +1245,15 @@ fn fragment_planned_for_several_types_keeps_them_on_a_path_at_its_type(
         Default::default(),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { media { ... on Book { title } ... on Movie { title } __typename } }
+    ");
 
     // the same with one object, not a list: a's `media` is a `Book`
     let query_plan = crate::query_planner::tests::testkit::build_query_plan_from_sdl(
@@ -1641,20 +1265,15 @@ fn fragment_planned_for_several_types_keeps_them_on_a_path_at_its_type(
         Default::default(),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { media { ... on Book { title } ... on Movie { title } __typename } }
+    ");
 
     // `Movie` written first: the fragment is planned for `Movie`, with `Book` too, and no
     // path leads to `Movie`. Each still takes `Book`, a's is at it already.
@@ -1664,20 +1283,15 @@ fn fragment_planned_for_several_types_keeps_them_on_a_path_at_its_type(
         Default::default(),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { media { ... on Movie { title } ... on Book { title } __typename } }
+    ");
 
     let query_plan = crate::query_planner::tests::testkit::build_query_plan_from_sdl(
         supergraph,
@@ -1685,21 +1299,15 @@ fn fragment_planned_for_several_types_keeps_them_on_a_path_at_its_type(
         Default::default(),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-              pages
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { media { ... on Movie { title length } ... on Book { title pages } __typename } }
+    ");
 
     Ok(())
 }
@@ -1738,96 +1346,47 @@ fn several_type_condition_kept_when_the_field_type_differs_per_type() -> Result<
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            a {
-              __typename
-              ... on T1 {
-                r {
-                  __typename
-                  ... on X {
-                    ...a
-                  }
-                  ... on Y {
-                    ...c
-                  }
-                }
-              }
-              ... on T2 {
-                r {
-                  __typename
-                  ... on X {
-                    ...a
-                  }
-                  ... on Y {
-                    ...c
-                  }
-                  ... on Z {
-                    child {
-                      ...b
-                    }
-                  }
-                }
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        {
+          a {
+            ... on T1 { r { ... on X { child { ..._s8 } } ... on Y { child { ..._s8 } } __typename } }
+            ... on T2 {
+              r {
+                ... on X { child { ..._s8 } }
+                ... on Y { child { ..._s8 } }
+                ... on Z { child { ..._s8 } }
+                __typename
               }
             }
-          }
-          fragment a on X {
-            child {
-              ...b
-            }
-          }
-          fragment b on Child {
             __typename
-            id
           }
-          fragment c on Y {
-            child {
-              ...b
-            }
-          }
-        },
-        BatchFetch(service: "b") {
-          {
-            _e0 {
-              paths: [
-                "a.@|[T2].r.@|[Z].child"
-              ]
-              {
-                ... on Child {
-                  __typename
-                  id
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "a.@|[T1|T2].r.@|[X|Y].child"
-              ]
-              {
-                ... on Child {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Child {
-                price(currency: "EUR")
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Child {
-                price(currency: "USD")
-              }
-            }
-          }
-        },
-      },
-    },
+        }
+        fragment _s8 on Child { __typename id }
+
+    [1] b   after [0]
+      alias _e0
+        merge
+          a.@|[T1].r.@|[X].child
+          a.@|[T1].r.@|[Y].child
+          a.@|[T2].r.@|[X].child
+          a.@|[T2].r.@|[Y].child
+        in
+          ... on Child { __typename id }
+        out
+          ... on Child { price(currency: "USD") }
+      alias _e1
+        merge
+          a.@|[T2].r.@|[Z].child
+        in
+          ... on Child { __typename id }
+        out
+          ... on Child { price(currency: "EUR") }
     "#);
 
     Ok(())
@@ -1854,65 +1413,43 @@ fn union_field_narrowed_in_a_subgraph_keeps_the_shared_member_in_any_order(
         Ok(format!("{operation}\n{query_plan}"))
     })
     .collect::<Result<_, Box<dyn Error>>>()?;
-    insta::assert_snapshot!(plans.join("\n"), @r#"
+    insta::assert_snapshot!(plans.join("\n"), @r"
     { media { ... on Book { title } ... on Movie { title } } }
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-            }
-          }
-        }
-      },
-    },
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Book { title } ... on Movie { title } __typename } }
 
     { media { ... on Movie { title } ... on Book { title } } }
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-            }
-          }
-        }
-      },
-    },
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Movie { title } ... on Book { title } __typename } }
 
     { media { ... on Book { title pages } ... on Movie { title length } } }
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-              pages
-            }
-          }
-        }
-      },
-    },
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Book { title pages } ... on Movie { title length } __typename } }
 
     { media { ... on Movie { title length } ... on Book { title pages } } }
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          media {
-            __typename
-            ... on Book {
-              title
-              pages
-            }
-          }
-        }
-      },
-    },
-    "#);
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { media { ... on Movie { title length } ... on Book { title pages } __typename } }
+    ");
     Ok(())
 }
 
@@ -1935,44 +1472,46 @@ fn conditional_fragment_on_a_union_in_a_subgraph_without_it() -> Result<(), Box<
         "union-field-narrowed-wide-first",
         &["query($v: Boolean!) { media { ... on Media @include(if: $v) { __typename ... on Book { id title } ... on Movie { id title } } } }"],
     )?);
-    insta::assert_snapshot!(plans.join("\n"), @r#"
+    insta::assert_snapshot!(plans.join("\n"), @r"
     # narrowed-union-entity
     query($v: Boolean!) { shelf { media { ... on Media @include(if: $v) { __typename ... on Book { id title } ... on Movie { id title } } } } }
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($v:Boolean!) {
-          shelf {
-            media {
-              __typename
-              ... on Book {
-                __typename @include(if: $v)
-                id @include(if: $v)
-                title @include(if: $v)
-              }
-            }
-          }
-        }
-      },
-    },
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { shelf { media { ... on Media @include(if: $v) { __typename } __typename } } }
+      vars
+        $v
 
     # union-field-narrowed-wide-first
     query($v: Boolean!) { media { ... on Media @include(if: $v) { __typename ... on Book { id title } ... on Movie { id title } } } }
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($v:Boolean!) {
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           media {
             ... on Media @include(if: $v) {
               __typename
-              ... on Book {
-                id
-                title
-              }
+              ... on Book { id title }
+              ... on Movie { id title }
             }
+            __typename
           }
         }
-      },
-    },
-    "#);
+      vars
+        $v
+    ");
 
     Ok(())
 }

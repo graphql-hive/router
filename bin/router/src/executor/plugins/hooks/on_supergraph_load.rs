@@ -9,10 +9,10 @@ use crate::config::{
     persisted_documents::PersistedDocumentsConfig, subscriptions::SupergraphSubscriptionsConfig,
     traffic_shaping::SupergraphTrafficShapingConfig, HiveRouterConfig,
 };
+use crate::query_planner::consumer_schema::ConsumerSchema;
 use crate::query_planner::fast::FastSchema;
-use crate::query_planner::planner::{
-    Planner, PlannerError, QueryPlannerOptions, MERGE_ACROSS_WAVES,
-};
+use crate::query_planner::planner::QueryPlannerOptions;
+use crate::query_planner::state::supergraph_state::SupergraphState;
 use crate::query_planner::utils::parsing::safe_parse_schema;
 use crate::telemetry::{error::TelemetryError, utils::resolve_value_or_expression};
 use graphql_tools::static_graphql::schema::Document;
@@ -36,8 +36,6 @@ pub struct PublicSchema {
 pub enum SupergraphBuildError {
     #[error("Failed to parse supergraph SDL: {0}")]
     ParseError(#[from] graphql_tools::parser::schema::ParseError),
-    #[error("Failed to build query planner: {0}")]
-    PlannerBuilderError(#[from] PlannerError),
 }
 
 /// Monotonically increasing id allocated to each constructed supergraph.
@@ -84,13 +82,7 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
 
         Ok(Self {
             query_planner: QueryPlannerOptions {
-                experimental_abstract_type_folding: config
-                    .query_planner
-                    .experimental_abstract_type_folding,
-                merge_across_waves: MERGE_ACROSS_WAVES,
                 arguments_to_variables: config.query_planner.arguments_to_variables,
-                fast_planner: config.query_planner.experimental_fast_planner,
-                fast_pipeline: config.query_planner.experimental_fast_pipeline,
                 entity_reuse: config.traffic_shaping.entity_reuse,
                 defer: config.defer.enabled,
                 allow_expose: config.query_planner.allow_expose,
@@ -138,7 +130,10 @@ pub struct SupergraphData {
     pub cache_id: u64,
     pub options: SupergraphOptions,
     pub metadata: Arc<SchemaMetadata>,
-    pub planner: Planner,
+    /// The supergraph's types, subgraphs and keys, as normalization and the executor read them
+    pub supergraph_state: Arc<SupergraphState>,
+    /// What clients see of the supergraph
+    pub consumer_schema: Arc<ConsumerSchema>,
     pub supergraph_schema: Arc<Document>,
     pub public_schema: PublicSchema,
     /// The fast planner's view of the supergraph, when it's on.
@@ -234,15 +229,19 @@ impl Supergraph {
         document: Document,
         options: SupergraphOptions,
     ) -> Result<Self, SupergraphBuildError> {
-        let planner = Planner::new_from_supergraph(&document, options.query_planner.clone())?;
+        let supergraph_state = Arc::new(SupergraphState::new(&document));
+        let consumer_schema = Arc::new(ConsumerSchema::new_from_supergraph(
+            &document,
+            options.query_planner.defer,
+        ));
         let metadata = Arc::new(SchemaMetadata {
-            entity_keys: Arc::clone(&planner.supergraph().entity_keys),
-            ..planner.consumer_schema.schema_metadata()
+            entity_keys: Arc::clone(&supergraph_state.entity_keys),
+            ..consumer_schema.schema_metadata()
         });
 
         let public_schema = PublicSchema {
-            document: planner.consumer_schema.document.clone(),
-            sdl: Arc::<str>::from(planner.consumer_schema.document.to_string()),
+            document: consumer_schema.document.clone(),
+            sdl: Arc::<str>::from(consumer_schema.document.to_string()),
         };
 
         let fast_planner = FastSchema::new(document.to_string())
@@ -253,7 +252,7 @@ impl Supergraph {
 
         let fast_validation = options
             .fast_validation
-            .then(|| fast_validate::Schema::new(&planner.consumer_schema.document));
+            .then(|| fast_validate::Schema::new(&consumer_schema.document));
 
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -263,7 +262,8 @@ impl Supergraph {
             cache_id,
             options,
             metadata,
-            planner,
+            supergraph_state,
+            consumer_schema,
             supergraph_schema: Arc::new(document),
             public_schema,
             fast_planner,

@@ -327,7 +327,9 @@ mod tests {
     use crate::executor::projection::plan::ProjectionPlan;
     use crate::query_planner::ast::normalization::normalize_operation;
     use crate::query_planner::utils::parsing::{parse_operation, parse_schema};
-    use crate::query_planner::{planner::Planner, state::supergraph_state::SupergraphState};
+    use crate::query_planner::{
+        consumer_schema::ConsumerSchema, state::supergraph_state::SupergraphState,
+    };
 
     #[test]
     fn child_scopes_covering_all_outputs_are_pruned() {
@@ -341,7 +343,7 @@ mod tests {
             "#,
         );
         let supergraph = SupergraphState::new(&schema);
-        let planner = Planner::new_from_supergraph(&schema, Default::default()).unwrap();
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&schema, false);
         let operation = parse_operation(
             r#"
             query Example {
@@ -353,7 +355,7 @@ mod tests {
             "#,
         );
         let normalized = normalize_operation(&supergraph, &operation, None).unwrap();
-        let schema_metadata = planner.consumer_schema.schema_metadata();
+        let schema_metadata = consumer_schema.schema_metadata();
         let (_, plan) =
             ProjectionPlan::from_operation(normalized.executable_operation(), &schema_metadata);
 
@@ -366,8 +368,8 @@ mod tests {
 
     fn plan(schema: &str, query: &str) -> String {
         let supergraph = parse_schema(schema);
-        let planner = Planner::new_from_supergraph(&supergraph, Default::default()).unwrap();
-        let schema_metadata = planner.consumer_schema.schema_metadata();
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let schema_metadata = consumer_schema.schema_metadata();
 
         let operation = parse_operation(query);
         let supergraph_state = SupergraphState::new(&supergraph);

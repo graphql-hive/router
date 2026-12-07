@@ -35,35 +35,24 @@ fn same_subgraph_defer_under_a_value_type() -> Result<(), Box<dyn Error>> {
               }
             }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { v { a } } }:
-          Sequence {
-            Fetch(service: "Subgraph1", id: 2) {
-              {t{__typename id}}
-            },
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph2", id: 3) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v{a b}}}}
-              },
-            },
-          },
-        }, [
-          Deferred(depends: [], path: "t.v") {
-            { b }:
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph2       [0]
+
+    [0] Subgraph1
+      out
+        { t { __typename id } }
+
+    [1] Subgraph2   after [0]
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v { a b } }
+    ");
     Ok(())
 }
 
@@ -79,35 +68,24 @@ fn same_subgraph_defer_before_a_field() -> Result<(), Box<dyn Error>> {
               }
             }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { v2 } }:
-          Sequence {
-            Fetch(service: "Subgraph1", id: 2) {
-              {t{__typename v1 id}}
-            },
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph2", id: 3) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v2}}}
-              },
-            },
-          },
-        }, [
-          Deferred(depends: [], path: "t") {
-            { v1 }:
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph2       [0]
+
+    [0] Subgraph1
+      out
+        { t { v1 __typename id } }
+
+    [1] Subgraph2   after [0]
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v2 }
+    ");
     Ok(())
 }
 
@@ -123,33 +101,26 @@ fn defer_resuming_in_the_same_subgraph() -> Result<(), Box<dyn Error>> {
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { v0 } }:
-          Fetch(service: "Subgraph1", id: 2) {
-            {t{__typename v0 id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "t") {
-            { v1 }:
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph1", id: 3) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v1}}}
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph1       [0]
+
+    [0] Subgraph1
+      out
+        { t { v0 __typename id } }
+
+    [1] Subgraph1   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v1 }
+    ");
     Ok(())
 }
 
@@ -167,57 +138,48 @@ fn defer_multiple_fields_in_different_subgraphs() -> Result<(), Box<dyn Error>> 
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { v0 } }:
-          Fetch(service: "Subgraph1", id: 2) {
-            {t{__typename v0 id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "t") {
-            { v1 v2 v3 }:
-            Parallel {
-              Flatten(path: "t") {
-                Fetch(service: "Subgraph3", id: 5) {
-                  {
-                    ... on T {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v3}}}
-                },
-              },
-              Flatten(path: "t") {
-                Fetch(service: "Subgraph2", id: 4) {
-                  {
-                    ... on T {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v2}}}
-                },
-              },
-              Flatten(path: "t") {
-                Fetch(service: "Subgraph1", id: 3) {
-                  {
-                    ... on T {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v1}}}
-                },
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph1       [0]
+      [2] Subgraph2       [0]
+      [3] Subgraph3       [0]
+
+    [0] Subgraph1
+      out
+        { t { v0 __typename id } }
+
+    [1] Subgraph1   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v1 }
+
+    [2] Subgraph2   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v2 }
+
+    [3] Subgraph3   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v3 }
+    ");
     Ok(())
 }
 
@@ -242,85 +204,66 @@ fn multiple_non_nested_defer_plus_label_handling() -> Result<(), Box<dyn Error>>
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { v0 v3 { x } } }:
-          Sequence {
-            Fetch(service: "Subgraph1", id: 2) {
-              {t{__typename v0 id}}
-            },
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph2", id: 5) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v3{__typename id}}}}
-              },
-            },
-            Flatten(path: "t.v3") {
-              Fetch(service: "Subgraph3", id: 6) {
-                {
-                  ... on U {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on U{x}}}
-              },
-            },
-          },
-        }, [
-          Deferred(depends: [2], path: "t", label: "defer_v1") {
-            { v1 }:
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph1", id: 3) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v1}}}
-              },
-            },
-          },
-          Deferred(depends: [2], path: "t") {
-            { v2 }:
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph2", id: 4) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v2}}}
-              },
-            },
-          },
-          Deferred(depends: [5], path: "t.v3", label: "defer_in_v3") {
-            { y }:
-            Flatten(path: "t.v3") {
-              Fetch(service: "Subgraph3", id: 7) {
-                {
-                  ... on U {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on U{y}}}
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph1       [0]
+      [2] Subgraph2       [0]
+      [3] Subgraph2       [0]
+      [4] Subgraph3       [3]
+      [5] Subgraph3       [3]
+
+    [0] Subgraph1
+      out
+        { t { v0 __typename id } }
+
+    [1] Subgraph1   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v1 }
+
+    [2] Subgraph2   after [0]
+      defer
+        [1] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v2 }
+
+    [3] Subgraph2   after [0]
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v3 { __typename id } }
+
+    [4] Subgraph3   after [3]
+      defer
+        [2] at t.v3
+      merge
+        t.v3
+      in
+        ... on U { __typename id }
+      out
+        ... on U { y }
+
+    [5] Subgraph3   after [3]
+      merge
+        t.v3
+      in
+        ... on U { __typename id }
+      out
+        ... on U { x }
+    ");
     Ok(())
 }
 
@@ -341,39 +284,26 @@ fn defer_on_value_types() -> Result<(), Box<dyn Error>> {
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          Fetch(service: "Subgraph1", id: 2) {
-            {me{__typename id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "me") {
-            Defer {
-              Primary {
-                Flatten(path: "me") {
-                  Fetch(service: "Subgraph2", id: 3) {
-                    {
-                      ... on User {
-                        __typename
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on User{messages{body{lines}}}}}
-                  },
-                },
-              }, [
-                Deferred(depends: [], path: "me.messages.@") {
-                  { body { lines } }:
-                },
-              ]
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph2       [0]
+
+    [0] Subgraph1
+      out
+        { me { __typename id } }
+
+    [1] Subgraph2   after [0]
+      defer
+        [0] at me
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { messages { body { lines } } }
+    ");
     Ok(())
 }
 
@@ -392,52 +322,37 @@ fn direct_nesting_on_entity() -> Result<(), Box<dyn Error>> {
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { me { name } }:
-          Fetch(service: "Subgraph1", id: 2) {
-            {me{__typename name id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "me") {
-            Defer {
-              Primary {
-                { age }:
-                Flatten(path: "me") {
-                  Fetch(service: "Subgraph2", id: 3) {
-                    {
-                      ... on User {
-                        __typename
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on User{age}}}
-                  },
-                },
-              }, [
-                Deferred(depends: [2], path: "me") {
-                  { address }:
-                  Flatten(path: "me") {
-                    Fetch(service: "Subgraph2", id: 4) {
-                      {
-                        ... on User {
-                          __typename
-                          id
-                        }
-                      } =>
-                      query($representations:[_Any!]!){_entities(representations: $representations){...on User{address}}}
-                    },
-                  },
-                },
-              ]
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph2       [0]
+      [2] Subgraph2       [0]
+
+    [0] Subgraph1
+      out
+        { me { name __typename id } }
+
+    [1] Subgraph2   after [0]
+      defer
+        [0] at me
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { age }
+
+    [2] Subgraph2   after [0]
+      defer
+        [1] at me
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { address }
+    ");
     Ok(())
 }
 
@@ -455,29 +370,15 @@ fn defer_on_entity_with_an_unused_key() -> Result<(), Box<dyn Error>> {
               }
             }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          Fetch(service: "Subgraph1", id: 2) {
-            {t{a b}}
-          },
-        }, [
-          Deferred(depends: [], path: "t") {
-            Defer {
-              Primary {
-                { a }:
-              }, [
-                Deferred(depends: [], path: "t") {
-                  { b }:
-                },
-              ]
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+
+    [0] Subgraph1
+      out
+        { t { a b } }
+    ");
     Ok(())
 }
 
@@ -500,60 +401,55 @@ fn defer_on_mutation_in_same_subgraph() -> Result<(), Box<dyn Error>> {
               }
             }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { update1 { v0 } update2 { v1 } }:
-          Fetch(service: "Subgraph1", id: 2) {
-            mutation{update1{__typename v0 id} update2{__typename v1 id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "update1") {
-            { v1 }:
-            Flatten(path: "update1") {
-              Fetch(service: "Subgraph1", id: 3) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v1}}}
-              },
-            },
-          },
-          Deferred(depends: [2], path: "update2") {
-            { v0 v2 }:
-            Parallel {
-              Flatten(path: "update2") {
-                Fetch(service: "Subgraph1", id: 5) {
-                  {
-                    ... on T {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v0}}}
-                },
-              },
-              Flatten(path: "update2") {
-                Fetch(service: "Subgraph2", id: 6) {
-                  {
-                    ... on T {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v2}}}
-                },
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph1       [0]
+      [2] Subgraph1       -
+      [3] Subgraph1       [2]
+      [4] Subgraph2       [2]
+
+    [0] Subgraph1
+      out
+        { update1 { v0 __typename id } }
+      mutation
+
+    [1] Subgraph1   after [0]
+      defer
+        [0] at update1
+      merge
+        update1
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v1 }
+
+    [2] Subgraph1
+      out
+        { update2 { v1 __typename id } }
+      mutation
+
+    [3] Subgraph1   after [2]
+      defer
+        [1] at update2
+      merge
+        update2
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v0 }
+
+    [4] Subgraph2   after [2]
+      defer
+        [1] at update2
+      merge
+        update2
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v2 }
+    ");
     Ok(())
 }
 
@@ -576,76 +472,64 @@ fn defer_on_mutation_on_different_subgraphs() -> Result<(), Box<dyn Error>> {
               }
             }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { update1 { v0 } update2 { v1 } }:
-          Sequence {
-            Fetch(service: "Subgraph1", id: 2) {
-              mutation{update1{__typename v0 id}}
-            },
-            Fetch(service: "Subgraph2", id: 4) {
-              mutation{update2{__typename id}}
-            },
-            Flatten(path: "update2") {
-              Fetch(service: "Subgraph1", id: 5) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v1}}}
-              },
-            },
-          },
-        }, [
-          Deferred(depends: [2], path: "update1") {
-            { v1 }:
-            Flatten(path: "update1") {
-              Fetch(service: "Subgraph1", id: 3) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v1}}}
-              },
-            },
-          },
-          Deferred(depends: [4], path: "update2") {
-            { v0 v2 }:
-            Parallel {
-              Flatten(path: "update2") {
-                Fetch(service: "Subgraph2", id: 7) {
-                  {
-                    ... on T {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v2}}}
-                },
-              },
-              Flatten(path: "update2") {
-                Fetch(service: "Subgraph1", id: 6) {
-                  {
-                    ... on T {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v0}}}
-                },
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph1       [0]
+      [2] Subgraph2       -
+      [3] Subgraph1       [2]
+      [4] Subgraph2       [2]
+      [5] Subgraph1       [2]
+
+    [0] Subgraph1
+      out
+        { update1 { v0 __typename id } }
+      mutation
+
+    [1] Subgraph1   after [0]
+      defer
+        [0] at update1
+      merge
+        update1
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v1 }
+
+    [2] Subgraph2
+      out
+        { update2 { __typename id } }
+      mutation
+
+    [3] Subgraph1   after [2]
+      defer
+        [1] at update2
+      merge
+        update2
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v0 }
+
+    [4] Subgraph2   after [2]
+      defer
+        [1] at update2
+      merge
+        update2
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v2 }
+
+    [5] Subgraph1   after [2]
+      merge
+        update2
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v1 }
+    ");
     Ok(())
 }
 
@@ -663,86 +547,66 @@ fn defer_on_multi_dependency_deferred_section() -> Result<(), Box<dyn Error>> {
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { v1 v2 v3 } }:
-          Sequence {
-            Fetch(service: "Subgraph1", id: 2) {
-              {t{__typename v1 id0}}
-            },
-            Parallel {
-              Flatten(path: "t") {
-                Fetch(service: "Subgraph3", id: 4) {
-                  {
-                    ... on T {
-                      __typename
-                      id0
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v3}}}
-                },
-              },
-              Flatten(path: "t") {
-                Fetch(service: "Subgraph2", id: 3) {
-                  {
-                    ... on T {
-                      __typename
-                      id0
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v2}}}
-                },
-              },
-            },
-          },
-        }, [
-          Deferred(depends: [2], path: "t") {
-            { v4 }:
-            Sequence {
-              Parallel {
-                Flatten(path: "t") {
-                  Fetch(service: "Subgraph3", id: 7) {
-                    {
-                      ... on T {
-                        __typename
-                        id0
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on T{id2}}}
-                  },
-                },
-                Flatten(path: "t") {
-                  Fetch(service: "Subgraph2", id: 6) {
-                    {
-                      ... on T {
-                        __typename
-                        id0
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on T{id1}}}
-                  },
-                },
-              },
-              Flatten(path: "t") {
-                Fetch(service: "Subgraph4", id: 5) {
-                  {
-                    ... on T {
-                      __typename
-                      id1
-                      id2
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v4}}}
-                },
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph2       [0]
+      [2] Subgraph3       [0]
+      [3] Subgraph2       [0]
+      [4] Subgraph3       [0]
+      [5] Subgraph4       [0], [1], [2]
+
+    [0] Subgraph1
+      out
+        { t { v1 __typename id0 } }
+
+    [1] Subgraph2   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id0 }
+      out
+        ... on T { id1 }
+
+    [2] Subgraph3   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id0 }
+      out
+        ... on T { id2 }
+
+    [3] Subgraph2   after [0]
+      merge
+        t
+      in
+        ... on T { __typename id0 }
+      out
+        ... on T { v2 }
+
+    [4] Subgraph3   after [0]
+      merge
+        t
+      in
+        ... on T { __typename id0 }
+      out
+        ... on T { v3 }
+
+    [5] Subgraph4   after [0], [1], [2]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id1 id2 }
+      out
+        ... on T { v4 }
+    ");
     Ok(())
 }
 
@@ -758,47 +622,37 @@ fn requirements_of_deferred_fields_are_deferred() -> Result<(), Box<dyn Error>> 
               }
             }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { v1 } }:
-          Fetch(service: "Subgraph1", id: 2) {
-            {t{__typename v1 id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "t") {
-            { v2 }:
-            Sequence {
-              Flatten(path: "t") {
-                Fetch(service: "Subgraph3", id: 5) {
-                  {
-                    ... on T {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v3}}}
-                },
-              },
-              Flatten(path: "t") {
-                Fetch(service: "Subgraph2", id: 4) {
-                  {
-                    ... on T {
-                      __typename
-                      v3
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{v2}}}
-                },
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph3       [0]
+      [2] Subgraph2       [0], [1]
+
+    [0] Subgraph1
+      out
+        { t { v1 __typename id } }
+
+    [1] Subgraph3   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v3 }
+
+    [2] Subgraph2   after [0], [1]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id v3 }
+      out
+        ... on T { v2 }
+    ");
     Ok(())
 }
 
@@ -814,22 +668,15 @@ fn provides_are_ignored_for_deferred_fields() -> Result<(), Box<dyn Error>> {
               }
             }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { v1 } }:
-          Fetch(service: "Subgraph1", id: 2) {
-            {t{v1 v2}}
-          },
-        }, [
-          Deferred(depends: [], path: "t") {
-            { v2 }:
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+
+    [0] Subgraph1
+      out
+        { t { v1 v2 } }
+    ");
     Ok(())
 }
 
@@ -853,126 +700,48 @@ fn defer_with_multiple_conditions_and_labels() -> Result<(), Box<dyn Error>> {
               }
             }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { x ... on T @skip(if: $cond1) { y } ... on T @skip(if: $cond2) { u { a ... on U @skip(if: $cond1) { b } } } } }:
-          Sequence {
-            Fetch(service: "Subgraph1", id: 2) {
-              query($_d0:Boolean!, $_d1:Boolean!){t{x ...on T @skip(if: $_d0){...a} ...on T @include(if: $_d0){...a} ...on T @skip(if: $_d1){u{a ...on U @skip(if: $_d0){...b} ...on U @include(if: $_d0){...b}}} ...on T @include(if: $_d1){...a}}}
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph2       [0]
+      [2] Subgraph1       [0]
+      [3] Subgraph3       [2]
 
-    fragment a on T {__typename id}
-    fragment b on U {__typename id}
+    [0] Subgraph1
+      out
+        { t { x __typename id } }
 
-            },
-            Parallel {
-              Flatten(path: "t|[T].u|[U]") {
-                Fetch(service: "Subgraph3", id: 5, if: !$_d0 && !$_d1) {
-                  {
-                    ... on U {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on U{b}}}
-                },
-              },
-              Flatten(path: "t|[T]") {
-                Fetch(service: "Subgraph2", id: 3, if: !$_d0) {
-                  {
-                    ... on T {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on T{y}}}
-                },
-              },
-            },
-          },
-        }, [
-          Deferred(depends: [2], path: "t", label: "foo") {
-            { ... on T @include(if: $cond1) { y } }:
-            Flatten(path: "t|[T]") {
-              Fetch(service: "Subgraph2", id: 4, if: $_d0) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{y}}}
-              },
-            },
-          },
-          Deferred(depends: [2], path: "t.u") {
-            { ... on U @include(if: $cond1) { b } }:
-            Flatten(path: "t|[T].u|[U]") {
-              Fetch(service: "Subgraph3", id: 6, if: $_d0 && !$_d1) {
-                {
-                  ... on U {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on U{b}}}
-              },
-            },
-          },
-          Deferred(depends: [2], path: "t", label: "bar") {
-            Defer {
-              Primary {
-                { ... on T @include(if: $cond2) { u { a ... on U @skip(if: $cond1) { b } } } }:
-                Sequence {
-                  Flatten(path: "t|[T]") {
-                    Fetch(service: "Subgraph1", id: 7, if: $_d1) {
-                      {
-                        ... on T {
-                          __typename
-                          id
-                        }
-                      } =>
-                      query($representations:[_Any!]!, $_d0:Boolean!){_entities(representations: $representations){...on T{u{a ...on U @skip(if: $_d0){...a} ...on U @include(if: $_d0){...a}}}}}
+    [1] Subgraph2   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { y }
 
-    fragment a on U {__typename id}
+    [2] Subgraph1   after [0]
+      defer
+        [1] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { u { a __typename id } }
 
-                    },
-                  },
-                  Flatten(path: "t|[T].u|[U]") {
-                    Fetch(service: "Subgraph3", id: 8, if: $_d1 && !$_d0) {
-                      {
-                        ... on U {
-                          __typename
-                          id
-                        }
-                      } =>
-                      query($representations:[_Any!]!){_entities(representations: $representations){...on U{b}}}
-                    },
-                  },
-                },
-              }, [
-                Deferred(depends: [7], path: "t.u") {
-                  { ... on U @include(if: $cond1) { b } }:
-                  Flatten(path: "t|[T].u|[U]") {
-                    Fetch(service: "Subgraph3", id: 9, if: $_d0 && $_d1) {
-                      {
-                        ... on U {
-                          __typename
-                          id
-                        }
-                      } =>
-                      query($representations:[_Any!]!){_entities(representations: $representations){...on U{b}}}
-                    },
-                  },
-                },
-              ]
-            },
-          },
-        ]
-      },
-    },
-    "#);
+    [3] Subgraph3   after [2]
+      defer
+        [2] at t.u
+      merge
+        t.u
+      in
+        ... on U { __typename id }
+      out
+        ... on U { b }
+    ");
     Ok(())
 }
 
@@ -989,47 +758,24 @@ fn interface_has_different_definitions_between_subgraphs() -> Result<(), Box<dyn
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { i { ... on T { a b } } }:
-          Sequence {
-            Fetch(service: "Subgraph1", id: 2) {
-              {i{__typename ...on T{__typename a id}}}
-            },
-            Flatten(path: "i|[T]") {
-              Fetch(service: "Subgraph2", id: 4) {
-                {
-                  ... on T {
-                    __typename
-                    a
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{b}}}
-              },
-            },
-          },
-        }, [
-          Deferred(depends: [2], path: "i") {
-            { ... on T { c } }:
-            Flatten(path: "i|[T]") {
-              Fetch(service: "Subgraph1", id: 6) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{c}}}
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph2       [0]
+
+    [0] Subgraph1
+      out
+        { i { a c __typename ... on T { __typename id a } } }
+
+    [1] Subgraph2   after [0]
+      merge
+        i
+      in
+        ... on T { __typename id a }
+      out
+        ... on T { b }
+    ");
     Ok(())
 }
 
@@ -1053,46 +799,35 @@ fn fragments_expand_into_same_field_regardless_of_defer() -> Result<(), Box<dyn 
               z
             }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { x y } }:
-          Sequence {
-            Fetch(service: "Subgraph1", id: 2) {
-              {t{__typename id}}
-            },
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph2", id: 3) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{x y}}}
-              },
-            },
-          },
-        }, [
-          Deferred(depends: [2], path: "t") {
-            { y z }:
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph2", id: 4) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{z}}}
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph2       [0]
+      [2] Subgraph2       [0]
+
+    [0] Subgraph1
+      out
+        { t { __typename id } }
+
+    [1] Subgraph2   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { y z }
+
+    [2] Subgraph2   after [0]
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { x y }
+    ");
     Ok(())
 }
 
@@ -1111,47 +846,37 @@ fn do_not_merge_query_branches_with_defer() -> Result<(), Box<dyn Error>> {
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { a } }:
-          Fetch(service: "Subgraph1", id: 2) {
-            {t{__typename a id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "t") {
-            { b }:
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph1", id: 3) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{b}}}
-              },
-            },
-          },
-          Deferred(depends: [2], path: "t") {
-            { c }:
-            Flatten(path: "t") {
-              Fetch(service: "Subgraph2", id: 4) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{c}}}
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph1       [0]
+      [2] Subgraph2       [0]
+
+    [0] Subgraph1
+      out
+        { t { a __typename id } }
+
+    [1] Subgraph1   after [0]
+      defer
+        [0] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { b }
+
+    [2] Subgraph2   after [0]
+      defer
+        [1] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { c }
+    ");
     Ok(())
 }
 
@@ -1167,22 +892,15 @@ fn defer_only_the_key_of_an_entity() -> Result<(), Box<dyn Error>> {
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { t { v0 } }:
-          Fetch(service: "Subgraph1", id: 2) {
-            {t{__typename v0 id}}
-          },
-        }, [
-          Deferred(depends: [], path: "t") {
-            { id }:
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+
+    [0] Subgraph1
+      out
+        { t { v0 id } }
+    ");
     Ok(())
 }
 
@@ -1202,33 +920,26 @@ fn the_path_in_defer_includes_traversed_fragments() -> Result<(), Box<dyn Error>
             }
           }
 
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { i { ... on A { t { v1 } } } }:
-          Fetch(service: "Subgraph1", id: 2) {
-            {i{__typename ...on A{t{__typename v1 id}}}}
-          },
-        }, [
-          Deferred(depends: [2], path: "i.t") {
-            { v2 }:
-            Flatten(path: "i|[A].t") {
-              Fetch(service: "Subgraph1", id: 3) {
-                {
-                  ... on T {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on T{v2}}}
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] Subgraph1       -
+      [1] Subgraph1       [0]
+
+    [0] Subgraph1
+      out
+        { i { ... on A { t { v1 __typename id } } __typename } }
+
+    [1] Subgraph1   after [0]
+      defer
+        [0] at i|[A].t
+      merge
+        i.t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { v2 }
+    ");
     Ok(())
 }
 
@@ -1242,52 +953,13 @@ fn sibling_defers_on_an_interface_from_the_same_subgraph() -> Result<(), Box<dyn
             }
           }
 "#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          Fetch(service: "catalog", id: 2) {
-            {node(id: "b1"){__typename id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "node") {
-            { ... on Book { title } ... on Movie { title } }:
-            Flatten(path: "node") {
-              Fetch(service: "catalog", id: 3) {
-                {
-                  ... on Book {
-                    __typename
-                    id
-                  }
-                  ... on Movie {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on Book{title} ...on Movie{title}}}
-              },
-            },
-          },
-          Deferred(depends: [2], path: "node") {
-            { ... on Book { title } ... on Movie { title } }:
-            Flatten(path: "node") {
-              Fetch(service: "catalog", id: 4) {
-                {
-                  ... on Book {
-                    __typename
-                    id
-                  }
-                  ... on Movie {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on Book{title} ...on Movie{title}}}
-              },
-            },
-          },
-        ]
-      },
-    },
+    fetches
+      fetch               after
+      [0] catalog         -
+
+    [0] catalog
+      out
+        { node(id: "b1") { title __typename } }
     "#);
     Ok(())
 }
@@ -1301,34 +973,13 @@ fn defer_on_an_interface_from_the_same_subgraph() -> Result<(), Box<dyn Error>> 
             }
           }
 "#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          Fetch(service: "catalog", id: 2) {
-            {node(id: "b1"){__typename id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "node") {
-            { ... on Book { title } ... on Movie { title } }:
-            Flatten(path: "node") {
-              Fetch(service: "catalog", id: 3) {
-                {
-                  ... on Book {
-                    __typename
-                    id
-                  }
-                  ... on Movie {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on Book{title} ...on Movie{title}}}
-              },
-            },
-          },
-        ]
-      },
-    },
+    fetches
+      fetch               after
+      [0] catalog         -
+
+    [0] catalog
+      out
+        { node(id: "b1") { title __typename } }
     "#);
     Ok(())
 }
@@ -1345,59 +996,53 @@ fn sibling_defers_both_reading_from_a_subgraph_with_a_conditional_field(
               }
             }
           }
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          Fetch(service: "catalog", id: 2) {
-            {shelf{items{__typename ...on Book{__typename id}}}}
-          },
-        }, [
-          Deferred(depends: [2], path: "shelf.items.@") {
-            { ... on Book { reviews { by @include(if: $v) { name } } } }:
-            Sequence {
-              Flatten(path: "shelf.items.@|[Book]") {
-                Fetch(service: "reviews", id: 4) {
-                  {
-                    ... on Book {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!, $v:Boolean!){_entities(representations: $representations){...on Book{reviews{by @include(if: $v){__typename id}}}}}
-                },
-              },
-              Flatten(path: "shelf.items.@|[Book].reviews.@.by") {
-                Fetch(service: "catalog", id: 5, if: $v) {
-                  {
-                    ... on Person {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on Person{name}}}
-                },
-              },
-            },
-          },
-          Deferred(depends: [2], path: "shelf.items.@") {
-            { ... on Book { rating } }:
-            Flatten(path: "shelf.items.@|[Book]") {
-              Fetch(service: "reviews", id: 3) {
-                {
-                  ... on Book {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on Book{rating}}}
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] catalog         -
+      [1] reviews         [0]
+      [2] reviews         [0]
+      [3] catalog         [1]
+
+    [0] catalog
+      out
+        { shelf { items { ... on Book { __typename id } ... on Book { __typename id } __typename } } }
+
+    [1] reviews   after [0]
+      defer
+        [0] at shelf.items.@
+      merge
+        shelf.items.@
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { reviews { by @include(if: $v) { __typename id } } }
+      vars
+        $v
+
+    [2] reviews   after [0]
+      defer
+        [1] at shelf.items.@
+      merge
+        shelf.items.@
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { rating }
+
+    [3] catalog   after [1]
+      defer
+        [0] at shelf.items.@
+      merge
+        shelf.items.@.reviews.@.by
+      in
+        ... on Person { __typename id }
+      out
+        ... on Person { name }
+    ");
     Ok(())
 }
 
@@ -1410,126 +1055,64 @@ fn sibling_defers_with_the_same_field_one_under_a_skip() -> Result<(), Box<dyn E
               ... on Book @defer { summary reviews { by { email @skip(if: $v) } } }
             }
           }
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          Fetch(service: "catalog", id: 2) {
-            {nodes{__typename ...on Book{__typename id}}}
-          },
-        }, [
-          Deferred(depends: [2], path: "nodes.@") {
-            { ... on Book { summary reviews { by { email } } } }:
-            Sequence {
-              Parallel {
-                Flatten(path: "nodes.@|[Book]") {
-                  Fetch(service: "catalog", id: 5) {
-                    {
-                      ... on Book {
-                        __typename
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on Book{title}}}
-                  },
-                },
-                Flatten(path: "nodes.@|[Book]") {
-                  Fetch(service: "reviews", id: 3) {
-                    {
-                      ... on Book {
-                        __typename
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on Book{reviews{by{__typename id}}}}}
-                  },
-                },
-              },
-              Parallel {
-                Flatten(path: "nodes.@|[Book]") {
-                  Fetch(service: "reviews", id: 4) {
-                    {
-                      ... on Book {
-                        __typename
-                        title
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on Book{summary}}}
-                  },
-                },
-                Flatten(path: "nodes.@|[Book].reviews.@.by") {
-                  Fetch(service: "people", id: 6) {
-                    {
-                      ... on Person {
-                        __typename
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on Person{email}}}
-                  },
-                },
-              },
-            },
-          },
-          Deferred(depends: [2], path: "nodes.@") {
-            { ... on Book { summary reviews { by { email @skip(if: $v) } } } }:
-            Sequence {
-              Parallel {
-                Flatten(path: "nodes.@|[Book]") {
-                  Fetch(service: "catalog", id: 9) {
-                    {
-                      ... on Book {
-                        __typename
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on Book{title}}}
-                  },
-                },
-                Flatten(path: "nodes.@|[Book]") {
-                  Fetch(service: "reviews", id: 7) {
-                    {
-                      ... on Book {
-                        __typename
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on Book{reviews{by{__typename id}}}}}
-                  },
-                },
-              },
-              Parallel {
-                Flatten(path: "nodes.@|[Book]") {
-                  Fetch(service: "reviews", id: 8) {
-                    {
-                      ... on Book {
-                        __typename
-                        title
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on Book{summary}}}
-                  },
-                },
-                Flatten(path: "nodes.@|[Book].reviews.@.by") {
-                  Fetch(service: "people", id: 10, if: !$v) {
-                    {
-                      ... on Person {
-                        __typename
-                        id
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on Person{email}}}
-                  },
-                },
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] catalog         -
+      [1] reviews         [0]
+      [2] reviews         [0]
+      [3] people          [1]
+      [4] people          [2]
+
+    [0] catalog
+      out
+        { nodes { ... on Book { __typename id title } ... on Book { __typename id title } __typename } }
+
+    [1] reviews   after [0]
+      defer
+        [0] at nodes.@
+      merge
+        nodes.@
+      in
+        ... on Book { __typename id title }
+      out
+        ... on Book { reviews { by { __typename id } } summary }
+
+    [2] reviews   after [0]
+      defer
+        [1] at nodes.@
+      merge
+        nodes.@
+      in
+        ... on Book { __typename id title }
+      out
+        ... on Book { reviews { by { __typename id } } summary }
+
+    [3] people   after [1]
+      defer
+        [0] at nodes.@
+      merge
+        nodes.@.reviews.@.by
+      in
+        ... on Person { __typename id }
+      out
+        ... on Person { email }
+
+    [4] people   after [2]
+      defer
+        [1] at nodes.@
+      merge
+        nodes.@.reviews.@.by
+      in
+        ... on Person { __typename id }
+      out
+        ... on Person { email @skip(if: $v) }
+      vars
+        $v
+    ");
     Ok(())
 }
 
@@ -1540,46 +1123,28 @@ fn entity_call_of_the_primary_part_and_a_deferred_root_field() -> Result<(), Box
             nodes { ... on Movie { rating } id }
             ... @defer { nodes { ... on Movie { rating } } }
           }
-"#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { nodes { ... on Movie { rating } id } }:
-          Sequence {
-            Fetch(service: "catalog", id: 2) {
-              {nodes{__typename ...on Movie{__typename id} id}}
-            },
-            Flatten(path: "nodes.@|[Movie]") {
-              Fetch(service: "reviews", id: 3) {
-                {
-                  ... on Movie {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on Movie{rating}}}
-              },
-            },
-          },
-        }, [
-          Deferred(depends: [2], path: "") {
-            { nodes { ... on Movie { rating } } }:
-            Flatten(path: "nodes.@|[Movie]") {
-              Fetch(service: "reviews", id: 4) {
-                {
-                  ... on Movie {
-                    __typename
-                    id
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on Movie{rating}}}
-              },
-            },
-          },
-        ]
-      },
-    },
-    "#);
+"#)?, @r"
+    fetches
+      fetch               after
+      [0] catalog         -
+      [1] reviews         [0]
+
+    [0] catalog
+      out
+        {
+          nodes { ... on Movie { __typename id } id __typename }
+          ... on Query { nodes { ... on Movie { __typename id } __typename } }
+        }
+
+    [1] reviews   after [0]
+      merge
+        nodes.@
+      in
+        ... on Movie { __typename id }
+      out
+        ... on Movie { ..._u11 ... on Movie { ..._u11 } }
+        fragment _u11 on Movie { rating }
+    ");
     Ok(())
 }
 
@@ -1592,44 +1157,29 @@ fn key_field_also_asked_for_under_a_skip() -> Result<(), Box<dyn Error>> {
             }
           }
 "#)?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          Fetch(service: "catalog", id: 2) {
-            {book(id: "b2"){__typename id}}
-          },
-        }, [
-          Deferred(depends: [2], path: "book") {
-            { id @skip(if: $v) summary __typename }:
-            Sequence {
-              Flatten(path: "book") {
-                Fetch(service: "catalog", id: 6) {
-                  {
-                    ... on Book {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!, $v:Boolean!){_entities(representations: $representations){...on Book{__typename title id @skip(if: $v)}}}
-                },
-              },
-              Flatten(path: "book") {
-                Fetch(service: "reviews", id: 5) {
-                  {
-                    ... on Book {
-                      __typename
-                      title
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on Book{summary}}}
-                },
-              },
-            },
-          },
-        ]
-      },
-    },
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] catalog         -
+      [1] reviews         [0]
+
+    [0] catalog
+      out
+        { book(id: "b2") { id @skip(if: $v) __typename id title } }
+      vars
+        $v
+
+    [1] reviews   after [0]
+      defer
+        [0] at book
+      merge
+        book
+      in
+        ... on Book { __typename id title }
+      out
+        ... on Book { summary }
     "#);
     Ok(())
 }

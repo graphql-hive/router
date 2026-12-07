@@ -35,36 +35,24 @@ fn interface_object_field_local() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            anotherUsers {
-              __typename
-              id
-              username
-            }
-          }
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "a") {
-            {
-              ... on NodeWithName {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        { anotherUsers { id username __typename } }
+
+    [1] a   after [0]
+      merge
+        anotherUsers.@
+      in
+        ... on NodeWithName { __typename id }
+      out
+        ... on NodeWithName { name }
+    ");
 
     Ok(())
 }
@@ -91,36 +79,24 @@ fn interface_object_field_remote() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            users {
-              __typename
-              id
-              name
-            }
-          }
-        },
-        Flatten(path: "users.@") {
-          Fetch(service: "b") {
-            {
-              ... on NodeWithName {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                username
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { users { id name __typename } }
+
+    [1] b   after [0]
+      merge
+        users.@
+      in
+        ... on NodeWithName { __typename id }
+      out
+        ... on NodeWithName { username }
+    ");
 
     Ok(())
 }
@@ -155,38 +131,24 @@ fn interface_object_field_local_object_type() -> Result<(), Box<dyn Error>> {
     // In this case it needs to resolve the key field,
     // and perform an entity call to the entity interface type,
     // and simply pass the query there.
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            anotherUsers {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "a") {
-            {
-              ... on NodeWithName {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                __typename
-                ... on User {
-                  age
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        { anotherUsers { __typename id } }
+
+    [1] a   after [0]
+      merge
+        anotherUsers.@
+      in
+        ... on NodeWithName { __typename id }
+      out
+        ... on NodeWithName { ... on User { age } __typename }
+    ");
 
     Ok(())
 }
@@ -215,20 +177,15 @@ fn interface_to_object_type_locally() -> Result<(), Box<dyn Error>> {
     // that is an entity interface (has @key).
     // Because it's an interface, and not a fake inteface defined as type @interfaceObject,
     // we're able to resolve the object types implementing it.
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          users {
-            __typename
-            ... on User {
-              age
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { users { ... on User { age } __typename } }
+    ");
 
     Ok(())
 }
@@ -259,50 +216,33 @@ fn interface_object_with_inline_fragment_resolving_remote_interface_field_simple
     // as it's fake interface, an true object type.
     // To resolve the User part, we need to confirm correct __typename.
     // To resolve `User.username`, we need to call the NodeWithName interfaceObject,
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            anotherUsers {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "a") {
-            {
-              ... on NodeWithName {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                __typename
-              }
-            }
-          },
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                username
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] b               [1]
+
+    [0] b
+      out
+        { anotherUsers { __typename id } }
+
+    [1] a   after [0]
+      merge
+        anotherUsers.@
+      in
+        ... on NodeWithName { __typename id }
+      out
+        ... on NodeWithName { ... on User { __typename id } __typename }
+
+    [2] b   after [1]
+      merge
+        anotherUsers.@
+      in
+        ... on User { __typename id }
+      out
+        ... on NodeWithName { username }
+    ");
 
     Ok(())
 }
@@ -343,169 +283,33 @@ fn interface_object_with_inline_fragment_resolving_remote_interface_field(
     // To resolve the User part, we need, we need to make an entity call to the interface entity.
     //
     // To resolve `User.username`, we need to call the NodeWithName interfaceObject,
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            anotherUsers {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "a") {
-            {
-              ... on NodeWithName {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                __typename
-                ... on User {
-                  age
-                  name
-                  id
-                }
-                name
-              }
-            }
-          },
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                username
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] b               [1]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{anotherUsers{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "anotherUsers"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{__typename ...on User{age name id} name}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "NodeWithName",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "inputRewrites": [
-                {
-                  "ValueSetter": {
-                    "path": [
-                      {
-                        "TypenameEquals": [
-                          "NodeWithName"
-                        ]
-                      },
-                      {
-                        "Key": "__typename"
-                      }
-                    ],
-                    "setValueTo": "NodeWithName"
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "anotherUsers"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{username}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "User",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "inputRewrites": [
-                {
-                  "ValueSetter": {
-                    "path": [
-                      {
-                        "TypenameEquals": [
-                          "NodeWithName"
-                        ]
-                      },
-                      {
-                        "Key": "__typename"
-                      }
-                    ],
-                    "setValueTo": "NodeWithName"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] b
+      out
+        { anotherUsers { id __typename } }
+
+    [1] a   after [0]
+      merge
+        anotherUsers.@
+      in
+        ... on NodeWithName { __typename id }
+      out
+        ... on NodeWithName { ... on User { age id name __typename } __typename name }
+
+    [2] b   after [1]
+      merge
+        anotherUsers.@
+      in
+        ... on User { __typename id }
+      out
+        ... on NodeWithName { username }
+    ");
 
     Ok(())
 }
@@ -540,42 +344,24 @@ fn interface_field_with_inline_fragment_resolving_remote_interface_object_field(
     // That's why we can resolve the `User` part within the `Query.users` selection set.
     // The `NodeWithName.name` and `NodeWithName.id` can also be resolved locally.
     // To resolve the `User.username` we need to call the interfaceObject in another subgraph.
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            users {
-              __typename
-              ... on User {
-                __typename
-                age
-                name
-                id
-              }
-              id
-              name
-            }
-          }
-        },
-        Flatten(path: "users.@|[User]") {
-          Fetch(service: "b") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                username
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { users { ... on User { age id name __typename } id name __typename } }
+
+    [1] b   after [0]
+      merge
+        users.@
+      in
+        ... on User { __typename id }
+      out
+        ... on NodeWithName { username }
+    ");
 
     Ok(())
 }
@@ -602,17 +388,15 @@ fn interface_object_field_local_direct_resolution() -> Result<(), Box<dyn Error>
     // The interfaceObject resolves `name`.
     // Because there are no type conditions, we can resolve `Account.name` directly,
     // with no extra hops.
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
-        {
-          accounts {
-            name
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { accounts { name __typename } }
+    ");
 
     Ok(())
 }
@@ -646,50 +430,33 @@ fn interface_object_field_with_inline_fragment_requiring_typename_check(
     // and resolve the `__typename`.
     // If the `__typename` equals to `Admin`, then we're able to call the interfaceObject,
     // and resolve the `name`.
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            accounts {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "a") {
-            {
-              ... on Account {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                __typename
-              }
-            }
-          },
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "b") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] b               [1]
+
+    [0] b
+      out
+        { accounts { __typename id } }
+
+    [1] a   after [0]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id }
+      out
+        ... on Account { ... on Admin { __typename id } __typename }
+
+    [2] b   after [1]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Account { name }
+    ");
 
     Ok(())
 }
@@ -720,36 +487,24 @@ fn interface_object_field_local_with_remote_typename() -> Result<(), Box<dyn Err
     // It needs to represent an object type implementing the `Account` interface.
     // Because it's a fake interface type (actually object type),
     // we need to resolve it via entity call to the Accounts entity interface.
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            accounts {
-              __typename
-              name
-              id
-            }
-          }
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "a") {
-            {
-              ... on Account {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                __typename
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        { accounts { name __typename id } }
+
+    [1] a   after [0]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id }
+      out
+        ... on Account { __typename }
+    ");
 
     Ok(())
 }
@@ -782,38 +537,24 @@ fn interface_object_inline_fragment_with_remote_typename() -> Result<(), Box<dyn
     // to resolve the `__typename` there, as it's an interface,
     // and it needs to have all object types implementing Account,
     // next to it, within the subgraph.
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            accounts {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "a") {
-            {
-              ... on Account {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                __typename
-                ... on Admin {
-                  __typename
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        { accounts { __typename id } }
+
+    [1] a   after [0]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id }
+      out
+        ... on Account { ... on Admin { __typename } __typename }
+    ");
 
     Ok(())
 }
@@ -840,35 +581,24 @@ fn interface_object_local_id_remote_field() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            accounts {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "c") {
-            {
-              ... on Account {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                isActive
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] c               [0]
+
+    [0] b
+      out
+        { accounts { id __typename } }
+
+    [1] c   after [0]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id }
+      out
+        ... on Account { isActive }
+    ");
 
     Ok(())
 }
@@ -900,38 +630,24 @@ fn interface_object_local_id_remote_field_with_inline_fragment() -> Result<(), B
     // It can resolve `id`, but `isActive` lives in some other subgraph.
     // To collect it, we perform an entity call to the interface entity,
     // and also make sure `isActive` belongs to `Admin` type.
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            accounts {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "a") {
-            {
-              ... on Account {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                __typename
-                ... on Admin {
-                  isActive
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        { accounts { id __typename } }
+
+    [1] a   after [0]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id }
+      out
+        ... on Account { ... on Admin { isActive } __typename }
+    ");
 
     Ok(())
 }
@@ -965,41 +681,24 @@ fn interface_object_list_field_with_type_condition() -> Result<(), Box<dyn Error
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "social") {
-          {
-            me {
-              friends {
-                __typename
-                id
-                credits
-              }
-            }
-          }
-        },
-        Flatten(path: "me.friends.@") {
-          Fetch(service: "users") {
-            {
-              ... on Account {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                __typename
-                ... on User {
-                  name
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] social          -
+      [1] users           [0]
+
+    [0] social
+      out
+        { me { friends { credits __typename id } __typename } }
+
+    [1] users   after [0]
+      merge
+        me.friends.@
+      in
+        ... on Account { __typename id }
+      out
+        ... on Account { ... on User { name } __typename }
+    ");
 
     Ok(())
 }
@@ -1024,38 +723,24 @@ fn interface_object_type_condition_on_root_field() -> Result<(), Box<dyn Error>>
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "social") {
-          {
-            me {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "me") {
-          Fetch(service: "users") {
-            {
-              ... on Account {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                __typename
-                ... on User {
-                  name
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] social          -
+      [1] users           [0]
+
+    [0] social
+      out
+        { me { __typename id } }
+
+    [1] users   after [0]
+      merge
+        me
+      in
+        ... on Account { __typename id }
+      out
+        ... on Account { ... on User { name } __typename }
+    ");
 
     Ok(())
 }
@@ -1085,22 +770,20 @@ fn conditional_same_type_fragment_under_a_type_condition_on_an_interface_object(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($v:Boolean!) {
-          users {
-            __typename
-            ... on User {
-              ... on User @skip(if: $v) {
-                age
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { users { ... on User { ... on User @skip(if: $v) { age } } __typename } }
+      vars
+        $v
+    ");
 
     Ok(())
 }
@@ -1128,22 +811,20 @@ fn included_same_type_fragment_under_a_type_condition_on_an_interface_object(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($v:Boolean!) {
-          users {
-            __typename
-            ... on User {
-              ... on User @include(if: $v) {
-                age
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { users { ... on User { ... on User @include(if: $v) { age } } __typename } }
+      vars
+        $v
+    ");
 
     Ok(())
 }

@@ -22,53 +22,42 @@ fn include_basic_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b", if: $bool) {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c", if: $bool) {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                neverCalledInclude
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0], [1]
+
+    [0] a
+      out
+        { product { price ... on Product @include(if: $bool) { __typename id price } } }
+      vars
+        $bool
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price }
+      out
+        ... on Product { ... on Product @include(if: $bool) { isExpensive } }
+      vars
+        $bool
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensive }
+      out
+        ... on Product { neverCalledInclude @include(if: $bool) }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -93,56 +82,42 @@ fn include_fragment_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          query ($bool:Boolean) {
-            product {
-              price
-              ... on Product @include(if: $bool) {
-                __typename
-                id
-                price
-              }
-            }
-          }
-        },
-        Flatten(path: "product|[Product]") {
-          Fetch(service: "b", if: $bool) {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product|[Product]") {
-          Fetch(service: "c", if: $bool) {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                neverCalledInclude
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0], [1]
+
+    [0] a
+      out
+        { product { price ... on Product @include(if: $bool) { __typename id price } } }
+      vars
+        $bool
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price }
+      out
+        ... on Product { ... on Product @include(if: $bool) { isExpensive } }
+      vars
+        $bool
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensive }
+      out
+        ... on Product { ... on Product @include(if: $bool) { neverCalledInclude } }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -165,53 +140,42 @@ fn skip_basic_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b", if: !$bool) {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c", if: !$bool) {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                skip
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean = false
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0], [1]
+
+    [0] a
+      out
+        { product { price ... on Product @skip(if: $bool) { __typename id price } } }
+      vars
+        $bool
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price }
+      out
+        ... on Product { ... on Product @skip(if: $bool) { isExpensive } }
+      vars
+        $bool
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensive }
+      out
+        ... on Product { skip @skip(if: $bool) }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -234,53 +198,51 @@ fn skip_and_include_field_condition_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $skip: Boolean = false, $include: Boolean = true
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0], [1]
+
+    [0] a
+      out
+        {
+          product {
+            price
+            ... on Product @skip(if: $skip) {
+              ... on Product @include(if: $include) { __typename id price }
             }
           }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b", if: $include && !$skip) {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product") {
-          Fetch(service: "c", if: $include && !$skip) {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                neverCalledInclude
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $skip, $include
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price }
+      out
+        ... on Product {
+          ... on Product @skip(if: $skip) { ... on Product @include(if: $include) { isExpensive } }
+        }
+      vars
+        $skip, $include
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensive }
+      out
+        ... on Product { neverCalledInclude @skip(if: $skip) @include(if: $include) }
+      vars
+        $skip, $include
+    ");
 
     Ok(())
 }
@@ -305,56 +267,47 @@ fn skip_and_include_fragment_condition_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          query ($include:Boolean=true,$skip:Boolean=false) {
-            product {
-              price
-              ... on Product @skip(if: $skip) @include(if: $include) {
-                __typename
-                id
-                price
-              }
-            }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $skip: Boolean = false, $include: Boolean = true
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0], [1]
+
+    [0] a
+      out
+        {
+          product {
+            price
+            ... on Product @skip(if: $skip) @include(if: $include) { __typename id price }
           }
-        },
-        Flatten(path: "product|[Product]") {
-          Fetch(service: "b", if: $include && !$skip) {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                isExpensive
-              }
-            }
-          },
-        },
-        Flatten(path: "product|[Product]") {
-          Fetch(service: "c", if: $include && !$skip) {
-            {
-              ... on Product {
-                __typename
-                isExpensive
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                neverCalledInclude
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $skip, $include
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price }
+      out
+        ... on Product { ... on Product @skip(if: $skip) @include(if: $include) { isExpensive } }
+      vars
+        $skip, $include
+
+    [2] c   after [0], [1]
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensive }
+      out
+        ... on Product { ... on Product @skip(if: $skip) @include(if: $include) { neverCalledInclude } }
+      vars
+        $skip, $include
+    ");
 
     Ok(())
 }
@@ -377,18 +330,20 @@ fn include_at_root_fetch_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($bool:Boolean) {
-          product {
-            id
-            price @include(if: $bool)
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { product { id price @include(if: $bool) } }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -413,20 +368,20 @@ fn include_fragment_at_root_fetch_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($bool:Boolean) {
-          product {
-            id
-            ... on Product @include(if: $bool) {
-              price
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { product { id ... on Product @include(if: $bool) { price } } }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -449,18 +404,20 @@ fn include_interface_at_root_fetch_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
-        query ($bool:Boolean) {
-          accounts {
-            id
-            name @include(if: $bool)
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { accounts { id name @include(if: $bool) __typename } }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -485,20 +442,20 @@ fn include_interface_fragment_at_root_fetch_test() -> Result<(), Box<dyn Error>>
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "b") {
-        query ($bool:Boolean) {
-          accounts {
-            id
-            ... on Account @include(if: $bool) {
-              name
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { accounts { id ... on Account @include(if: $bool) { name } __typename } }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -529,30 +486,27 @@ fn include_union_fragment_at_root_fetch_test() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($bool:Boolean) {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        {
           review {
+            ... on UserReview @include(if: $bool) { product { ..._s5 } }
+            ... on AnonymousReview @include(if: $bool) { product { ..._s5 } }
             __typename
-            ... on AnonymousReview {
-              product @include(if: $bool) {
-                ...a
-              }
-            }
-            ... on UserReview {
-              product @include(if: $bool) {
-                ...a
-              }
-            }
           }
         }
-        fragment a on Product {
-          id
-        }
-      },
-    },
-    "#);
+        fragment _s5 on Product { id }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -740,40 +694,31 @@ fn qp_include_field_level() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b") {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            ($bool:Boolean) {
-              ... on Product {
-                isCheap
-                ... on Product @include(if: $bool) {
-                  name
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { product { price ... on Product @include(if: $bool) { __typename id price } __typename id } }
+      vars
+        $bool
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price price }
+      out
+        ... on Product { name @include(if: $bool) isCheap }
+      vars
+        $bool
+    ");
     Ok(())
 }
 
@@ -798,40 +743,31 @@ fn qp_include_field_level_unconditional_before_conditional() -> Result<(), Box<d
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b") {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            ($bool:Boolean) {
-              ... on Product {
-                ... on Product @include(if: $bool) {
-                  name
-                }
-                isCheap
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { product { price __typename id ... on Product @include(if: $bool) { __typename id price } } }
+      vars
+        $bool
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price price }
+      out
+        ... on Product { isCheap name @include(if: $bool) }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -857,38 +793,31 @@ fn qp_include_field_level_all_merged_fields_conditional() -> Result<(), Box<dyn 
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b", if: $bool) {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                name
-                isCheap
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { product { price ... on Product @include(if: $bool) { __typename id price } } }
+      vars
+        $bool
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price price }
+      out
+        ... on Product { name @include(if: $bool) isCheap @include(if: $bool) }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -912,40 +841,31 @@ fn qp_skip_field_level() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b") {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            ($bool:Boolean) {
-              ... on Product {
-                isCheap
-                ... on Product @skip(if: $bool) {
-                  name
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { product { price ... on Product @skip(if: $bool) { __typename id price } __typename id } }
+      vars
+        $bool
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price price }
+      out
+        ... on Product { name @skip(if: $bool) isCheap }
+      vars
+        $bool
+    ");
     Ok(())
 }
 
@@ -970,40 +890,31 @@ fn qp_skip_field_level_unconditional_before_conditional() -> Result<(), Box<dyn 
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b") {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            ($bool:Boolean) {
-              ... on Product {
-                ... on Product @skip(if: $bool) {
-                  name
-                }
-                isCheap
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { product { price __typename id ... on Product @skip(if: $bool) { __typename id price } } }
+      vars
+        $bool
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price price }
+      out
+        ... on Product { isCheap name @skip(if: $bool) }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -1030,38 +941,31 @@ fn qp_skip_field_level_all_merged_fields_conditional() -> Result<(), Box<dyn Err
     )?;
     let printed = format!("{}", query_plan);
 
-    insta::assert_snapshot!(printed, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
-            }
-          }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b", if: !$bool) {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                name
-                isCheap
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(printed, @r"
+    variables
+      $bool: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        { product { price ... on Product @skip(if: $bool) { __typename id price } } }
+      vars
+        $bool
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price price }
+      out
+        ... on Product { name @skip(if: $bool) isCheap @skip(if: $bool) }
+      vars
+        $bool
+    ");
 
     Ok(())
 }
@@ -1088,38 +992,41 @@ fn qp_skip_and_include_field_level_all_merged_fields_conditional() -> Result<(),
     )?;
     let printed = format!("{}", query_plan);
 
-    insta::assert_snapshot!(printed, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
+    insta::assert_snapshot!(printed, @r"
+    variables
+      $skip: Boolean, $include: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        {
+          product {
+            price
+            ... on Product @skip(if: $skip) {
+              ... on Product @include(if: $include) { __typename id price }
             }
           }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b", if: $include && !$skip) {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                name
-                isCheap
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $skip, $include
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price price }
+      out
+        ... on Product {
+          name @skip(if: $skip) @include(if: $include)
+          isCheap @skip(if: $skip) @include(if: $include)
+        }
+      vars
+        $skip, $include
+    ");
 
     Ok(())
 }
@@ -1146,42 +1053,37 @@ fn qp_mixed_include_skip_field_level_keeps_conditions_scoped() -> Result<(), Box
     )?;
     let printed = format!("{}", query_plan);
 
-    insta::assert_snapshot!(printed, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            product {
-              __typename
-              price
-              id
-            }
+    insta::assert_snapshot!(printed, @r"
+    variables
+      $include: Boolean, $skip: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        {
+          product {
+            price
+            ... on Product @include(if: $include) { __typename id price }
+            ... on Product @skip(if: $skip) { __typename id price }
           }
-        },
-        Flatten(path: "product") {
-          Fetch(service: "b", if: !$skip || $include) {
-            {
-              ... on Product {
-                __typename
-                price
-                id
-              }
-            } =>
-            ($include:Boolean,$skip:Boolean) {
-              ... on Product {
-                ... on Product @skip(if: $skip) {
-                  isCheap
-                }
-                ... on Product @include(if: $include) {
-                  name
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $include, $skip
+
+    [1] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id price price }
+      out
+        ... on Product { name @include(if: $include) isCheap @skip(if: $skip) }
+      vars
+        $include, $skip
+    ");
 
     Ok(())
 }
@@ -1217,100 +1119,82 @@ fn qp_nested_include_skip_conditions_in_complex_products_query() -> Result<(), B
         build_query_plan_with_defaults("fixture/products-example.supergraph.graphql", document)?;
     let printed = format!("{}", query_plan);
 
-    insta::assert_snapshot!(printed, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          {
-            topProducts {
+    insta::assert_snapshot!(printed, @r"
+    variables
+      $reviews: Boolean, $skipAuthor: Boolean, $nestedReviews: Boolean, $product: Boolean
+
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
+      [2] accounts        [1]
+      [3] products        [1]
+      [4] inventory       [1], [3]
+
+    [0] products
+      out
+        { topProducts { name __typename upc } }
+
+    [1] reviews   after [0]
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product {
+          reviews @include(if: $reviews) {
+            body
+            author @skip(if: $skipAuthor) {
+              reviews @include(if: $nestedReviews) {
+                body
+                product @include(if: $product) { __typename upc }
+              }
               __typename
-              name
-              upc
+              id
             }
           }
-        },
-        Flatten(path: "topProducts.@") {
-          Fetch(service: "reviews", if: $reviews) {
-            {
-              ... on Product {
-                __typename
-                upc
-              }
-            } =>
-            ($nestedReviews:Boolean,$product:Boolean,$skipAuthor:Boolean) {
-              ... on Product {
-                reviews {
-                  body
-                  author @skip(if: $skipAuthor) {
-                    __typename
-                    id
-                    reviews @include(if: $nestedReviews) {
-                      body
-                      product @include(if: $product) {
-                        __typename
-                        upc
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-        },
-        Parallel {
-          Flatten(path: "topProducts.@.reviews.@.author.reviews.@.product") {
-            Fetch(service: "products", if: $nestedReviews && $product && $reviews && !$skipAuthor) {
-              {
-                ... on Product {
-                  __typename
-                  upc
-                }
-              } =>
-              {
-                ... on Product {
-                  price
-                  weight
-                  name
-                }
-              }
-            },
-          },
-          Flatten(path: "topProducts.@.reviews.@.author") {
-            Fetch(service: "accounts", if: $reviews && !$skipAuthor) {
-              {
-                ... on User {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on User {
-                  name
-                }
-              }
-            },
-          },
-        },
-        Flatten(path: "topProducts.@.reviews.@.author.reviews.@.product") {
-          Fetch(service: "inventory", if: $nestedReviews && $product && $reviews && !$skipAuthor) {
-            {
-              ... on Product {
-                __typename
-                price
-                weight
-                upc
-              }
-            } =>
-            {
-              ... on Product {
-                shippingEstimate
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $reviews, $skipAuthor, $nestedReviews, $product
+
+    [2] accounts   after [1]
+      merge
+        topProducts.@.reviews.@.author
+      in
+        ... on User { __typename id }
+      out
+        ... on User { ... on User @include(if: $reviews) { name } }
+      vars
+        $reviews
+
+    [3] products   after [1]
+      merge
+        topProducts.@.reviews.@.author.reviews.@.product
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product {
+          ... on Product @include(if: $reviews) {
+            ... on Product @include(if: $nestedReviews) { name price weight }
+          }
+        }
+      vars
+        $reviews, $nestedReviews
+
+    [4] inventory   after [1], [3]
+      merge
+        topProducts.@.reviews.@.author.reviews.@.product
+      in
+        ... on Product { __typename upc price weight }
+      out
+        ... on Product {
+          ... on Product @include(if: $reviews) {
+            ... on Product @include(if: $nestedReviews) { shippingEstimate }
+          }
+        }
+      vars
+        $reviews, $nestedReviews
+    ");
 
     Ok(())
 }
@@ -1343,75 +1227,64 @@ fn qp_abstract_interface_mixed_conditions_stay_scoped() -> Result<(), Box<dyn Er
     )?;
     let printed = format!("{}", query_plan);
 
-    insta::assert_snapshot!(printed, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          query ($hideSku:Boolean) {
-            products {
-              __typename
-              id
-              sku @skip(if: $hideSku)
-            }
+    insta::assert_snapshot!(printed, @r"
+    variables
+      $showReviews: Boolean, $hideSku: Boolean
+
+    fetches
+      fetch               after
+      [0] products        -
+      [1] books           [0]
+      [2] magazines       [0]
+      [3] reviews         [0]
+
+    [0] products
+      out
+        {
+          products {
+            id
+            sku @skip(if: $hideSku)
+            ... on Book @include(if: $showReviews) { __typename id }
+            ... on Magazine @skip(if: $hideSku) { __typename id }
+            __typename
+            ... on Book { __typename id }
+            ... on Magazine { __typename id }
           }
-        },
-        Parallel {
-          Flatten(path: "products.@|[Book]") {
-            Fetch(service: "books", if: $showReviews) {
-              {
-                ... on Book {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Book {
-                  title
-                }
-              }
-            },
-          },
-          Flatten(path: "products.@") {
-            Fetch(service: "reviews", if: $showReviews) {
-              {
-                ... on Book {
-                  __typename
-                  id
-                }
-                ... on Magazine {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Book {
-                  reviewsCount
-                }
-                ... on Magazine {
-                  reviewsCount
-                }
-              }
-            },
-          },
-          Flatten(path: "products.@|[Magazine]") {
-            Fetch(service: "magazines", if: !$hideSku) {
-              {
-                ... on Magazine {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Magazine {
-                  title
-                }
-              }
-            },
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $showReviews, $hideSku
+
+    [1] books   after [0]
+      merge
+        products.@
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { ... on Book @include(if: $showReviews) { title } }
+      vars
+        $showReviews
+
+    [2] magazines   after [0]
+      merge
+        products.@
+      in
+        ... on Magazine { __typename id }
+      out
+        ... on Magazine { ... on Magazine @skip(if: $hideSku) { title } }
+      vars
+        $hideSku
+
+    [3] reviews   after [0]
+      merge
+        products.@
+      in
+        ... on Book { __typename id } ... on Magazine { __typename id }
+      out
+        ... on Book { reviewsCount @include(if: $showReviews) }
+        ... on Magazine { reviewsCount @include(if: $showReviews) }
+      vars
+        $showReviews
+    ");
 
     Ok(())
 }
@@ -1438,44 +1311,33 @@ fn qp_abstract_interface_shared_condition_can_skip_remote_fetch() -> Result<(), 
     )?;
     let printed = format!("{}", query_plan);
 
-    insta::assert_snapshot!(printed, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          {
-            products {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "products.@") {
-          Fetch(service: "reviews", if: $showReviews) {
-            {
-              ... on Book {
-                __typename
-                id
-              }
-              ... on Magazine {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Book {
-                reviewsCount
-                reviewsScore
-              }
-              ... on Magazine {
-                reviewsCount
-                reviewsScore
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(printed, @r"
+    variables
+      $showReviews: Boolean
+
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
+
+    [0] products
+      out
+        { products { id __typename ... on Book { __typename id } ... on Magazine { __typename id } } }
+
+    [1] reviews   after [0]
+      merge
+        products.@
+      in
+        ... on Book { __typename id } ... on Magazine { __typename id }
+      out
+        ... on Book { reviewsCount @include(if: $showReviews) reviewsScore @include(if: $showReviews) }
+        ... on Magazine {
+          reviewsCount @include(if: $showReviews)
+          reviewsScore @include(if: $showReviews)
+        }
+      vars
+        $showReviews
+    ");
 
     Ok(())
 }
@@ -1509,65 +1371,49 @@ fn qp_abstract_union_member_conditions_stay_scoped() -> Result<(), Box<dyn Error
     )?;
     let printed = format!("{}", query_plan);
 
-    insta::assert_snapshot!(printed, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          query ($hideAnonymousReview:Boolean,$showUserReview:Boolean) {
-            review {
-              __typename
-              ... on UserReview {
-                product @include(if: $showUserReview) {
-                  ...a
-                }
-              }
-              ... on AnonymousReview {
-                product @skip(if: $hideAnonymousReview) {
-                  ...a
-                }
-              }
-            }
-          }
-          fragment a on Product {
+    insta::assert_snapshot!(printed, @r"
+    variables
+      $showUserReview: Boolean, $hideAnonymousReview: Boolean
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0]
+
+    [0] a
+      out
+        {
+          review {
+            ... on UserReview @include(if: $showUserReview) { product { ..._s5 } }
+            ... on AnonymousReview @skip(if: $hideAnonymousReview) { product { ..._s5 } }
             __typename
-            id
           }
-        },
-        Parallel {
-          Flatten(path: "review|[AnonymousReview].product") {
-            Fetch(service: "c", if: !$hideAnonymousReview) {
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Product {
-                  c
-                }
-              }
-            },
-          },
-          Flatten(path: "review|[UserReview].product") {
-            Fetch(service: "b", if: $showUserReview) {
-              {
-                ... on Product {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Product {
-                  b
-                }
-              }
-            },
-          },
-        },
-      },
-    },
-    "#);
+        }
+        fragment _s5 on Product { __typename id }
+      vars
+        $showUserReview, $hideAnonymousReview
+
+    [1] b   after [0]
+      merge
+        review.product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { ... on Product @include(if: $showUserReview) { b } }
+      vars
+        $showUserReview
+
+    [2] c   after [0]
+      merge
+        review.product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { ... on Product @skip(if: $hideAnonymousReview) { c } }
+      vars
+        $hideAnonymousReview
+    ");
 
     Ok(())
 }
@@ -1597,61 +1443,42 @@ fn conditional_root_fragment_survives_merges() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b", if: $x) {
-          query ($x:Boolean!) {
-            ... on Query @include(if: $x) {
-              userInB {
-                __typename
-                id
-                ... on User @include(if: $x) {
-                  __typename
-                  name
-                  id
-                }
-              }
-            }
-          }
-        },
-        Parallel {
-          Flatten(path: "|[Query].userInB") {
-            Fetch(service: "a", if: $x) {
-              {
-                ... on User {
-                  __typename
-                  name
-                  id
-                }
-              } =>
-              {
-                ... on User {
-                  aName
-                }
-              }
-            },
-          },
-          Flatten(path: "|[Query].userInB") {
-            Fetch(service: "c", if: $x) {
-              {
-                ... on User {
-                  __typename
-                  name
-                  id
-                }
-              } =>
-              {
-                ... on User {
-                  cName
-                }
-              }
-            },
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $x: Boolean!
+
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] c               [0]
+
+    [0] b
+      out
+        { ... on Query @include(if: $x) { userInB { __typename id name } } }
+      vars
+        $x
+
+    [1] a   after [0]
+      merge
+        userInB
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { ... on User @include(if: $x) { aName } }
+      vars
+        $x
+
+    [2] c   after [0]
+      merge
+        userInB
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { ... on User @include(if: $x) { cName } }
+      vars
+        $x
+    ");
 
     Ok(())
 }
@@ -1680,40 +1507,33 @@ fn entity_call_under_nested_conditional_fragments() -> Result<(), Box<dyn Error>
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{query_plan}"), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          query ($a:Boolean!,$b:Boolean!) {
-            userInA {
-              id
-              ... on User @include(if: $a) {
-                ... on User @include(if: $b) {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-        },
-        Flatten(path: "userInA|[User]|[User]") {
-          Fetch(service: "b", if: $a && $b) {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{query_plan}"), @r"
+    variables
+      $a: Boolean!, $b: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+
+    [0] a
+      out
+        {
+          userInA { id ... on User @include(if: $a) { ... on User @include(if: $b) { __typename id } } }
+        }
+      vars
+        $a, $b
+
+    [1] b   after [0]
+      merge
+        userInA
+      in
+        ... on User { __typename id }
+      out
+        ... on User { ... on User @include(if: $a) { ... on User @include(if: $b) { name } } }
+      vars
+        $a, $b
+    ");
 
     Ok(())
 }
@@ -1743,63 +1563,40 @@ fn batched_entity_calls_keep_the_condition_of_their_fragment() -> Result<(), Box
     );
     let query_plan = build_query_plan_with_defaults("../../bench/supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{query_plan}"), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "accounts") {
-          {
-            users {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "users.@") {
-          Fetch(service: "reviews") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            ($a:Boolean!) {
-              ... on User {
-                reviews {
-                  product {
-                    upc
-                    ... on Product @include(if: $a) {
-                      __typename
-                      upc
-                    }
-                  }
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "users.@.reviews.@.product|[Product]") {
-          Fetch(service: "products", if: $a) {
-            {
-              ... on Product {
-                __typename
-                upc
-              }
-            } =>
-            ($a:Boolean!,$b:Boolean!) {
-              ... on Product {
-                ... on Product @include(if: $b) {
-                  price
-                }
-                ... on Product @include(if: $a) {
-                  notes
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{query_plan}"), @r"
+    variables
+      $a: Boolean!, $b: Boolean!
+
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] reviews         [0]
+      [2] products        [1]
+
+    [0] accounts
+      out
+        { users { __typename id } }
+
+    [1] reviews   after [0]
+      merge
+        users.@
+      in
+        ... on User { __typename id }
+      out
+        ... on User { reviews { product { upc ... on Product @include(if: $a) { __typename upc } } } }
+      vars
+        $a
+
+    [2] products   after [1]
+      merge
+        users.@.reviews.@.product
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { ... on Product @include(if: $a) { notes price @include(if: $b) } }
+      vars
+        $a, $b
+    ");
 
     Ok(())
 }
@@ -1833,129 +1630,59 @@ fn condition_kept_when_another_branch_fetches_the_same_field() -> Result<(), Box
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          query ($c:Boolean!) {
-            user {
-              __typename
-              id
-              ... on User @skip(if: $c) {
-                __typename
-                id
-              }
-            }
-          }
-        },
-        BatchFetch(service: "orders") {
-          {
-            _e0(if: !$c) {
-              paths: [
-                "user|[User]"
-              ]
-              {
-                ... on User {
-                  __typename
-                  id
-                }
-              }
-            }
-            _e1(if: $a) {
-              paths: [
-                "user"
-              ]
-              {
-                ... on User {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          ($b:Boolean!) {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on User {
-                orders {
-                  __typename
-                  id
-                }
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on User {
-                orders {
-                  ... on Order @include(if: $b) {
-                    __typename
-                    id
-                    sku
-                  }
-                }
-              }
-            }
-          }
-        },
-        BatchFetch(service: "catalog") {
-          {
-            _e0(if: !$c) {
-              paths: [
-                "user|[User].orders.@"
-              ]
-              {
-                ... on Order {
-                  __typename
-                  id
-                }
-              }
-            }
-            _e1(if: $a && $b) {
-              paths: [
-                "user.orders.@|[Order]"
-              ]
-              {
-                ... on Order {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Order {
-                ...a
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Order {
-                ...a
-              }
-            }
-          }
-          fragment a on Order {
-            weight
-          }
-        },
-        Flatten(path: "user.orders.@|[Order]") {
-          Fetch(service: "orders", if: $a && $b) {
-            {
-              ... on Order {
-                __typename
-                sku
-                weight
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $a: Boolean!, $b: Boolean!, $c: Boolean!
+
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+      [2] catalog         [1]
+      [3] orders          [1], [2]
+
+    [0] users
+      out
+        { user { ... on User @skip(if: $c) { __typename id } __typename id } }
+      vars
+        $c
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User {
+          orders @include(if: $a) { ... on Order @include(if: $b) { __typename id sku } }
+          ... on User @skip(if: $c) { orders { __typename id } }
+        }
+      vars
+        $a, $b, $c
+
+    [2] catalog   after [1]
+      merge
+        user.orders.@
+      in
+        ... on Order { __typename id }
+      out
+        ... on Order {
+          ... on Order @include(if: $a) { ... on Order @include(if: $b) { weight } }
+          ... on Order @skip(if: $c) { weight }
+        }
+      vars
+        $a, $b, $c
+
+    [3] orders   after [1], [2]
+      merge
+        user.orders.@
+      in
+        ... on Order { __typename id sku weight }
+      out
+        ... on Order { ... on Order @include(if: $a) { ... on Order @include(if: $b) { name } } }
+      vars
+        $a, $b
+    ");
 
     Ok(())
 }
@@ -1986,78 +1713,54 @@ fn field_condition_kept_when_the_field_is_also_unconditional() -> Result<(), Box
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            ($a:Boolean!,$b:Boolean!) {
-              ... on User {
-                ... on User @include(if: $a) {
-                  orders {
-                    ... on Order @include(if: $b) {
-                      __typename
-                      id
-                      sku
-                    }
-                  }
-                }
-                orders {
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "user.orders.@|[Order]") {
-          Fetch(service: "catalog", if: $a && $b) {
-            {
-              ... on Order {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                weight
-              }
-            }
-          },
-        },
-        Flatten(path: "user.orders.@|[Order]") {
-          Fetch(service: "orders", if: $a && $b) {
-            {
-              ... on Order {
-                __typename
-                sku
-                weight
-                id
-              }
-            } =>
-            {
-              ... on Order {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $a: Boolean!, $b: Boolean!
+
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+      [2] catalog         [1]
+      [3] orders          [1], [2]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User {
+          orders { id }
+          orders @include(if: $a) { ... on Order @include(if: $b) { __typename id sku } }
+        }
+      vars
+        $a, $b
+
+    [2] catalog   after [1]
+      merge
+        user.orders.@
+      in
+        ... on Order { __typename id }
+      out
+        ... on Order { ... on Order @include(if: $a) { ... on Order @include(if: $b) { weight } } }
+      vars
+        $a, $b
+
+    [3] orders   after [1], [2]
+      merge
+        user.orders.@
+      in
+        ... on Order { __typename id sku weight }
+      out
+        ... on Order { ... on Order @include(if: $a) { ... on Order @include(if: $b) { name } } }
+      vars
+        $a, $b
+    ");
     Ok(())
 }
 
@@ -2084,40 +1787,42 @@ fn condition_with_no_spot_on_the_path_still_wraps_the_fetch() -> Result<(), Box<
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b", if: !$a) {
-          query ($a:Boolean!) {
-            anotherUsers @skip(if: $a) {
-              __typename
-              id
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $a: Boolean!, $b: Boolean!, $c: Boolean!, $d: Boolean!
+
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        {
+          anotherUsers @skip(if: $a) {
+            ... on NodeWithName @skip(if: $b) {
+              ... on NodeWithName @skip(if: $c) @include(if: $d) { __typename id }
             }
+            __typename
           }
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "a", if: !$a && !$b) {
-            {
-              ... on NodeWithName {
-                __typename
-                id
-              }
-            } =>
-            ($c:Boolean!,$d:Boolean!) {
-              ... on NodeWithName {
-                __typename
-                ... on User {
-                  ... on User @skip(if: $c) @include(if: $d) {
-                    __typename
-                  }
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $a, $b, $c, $d
+
+    [1] a   after [0]
+      merge
+        anotherUsers.@
+      in
+        ... on NodeWithName { __typename id }
+      out
+        ... on NodeWithName {
+          ... on NodeWithName @skip(if: $b) {
+            ... on NodeWithName @skip(if: $c) @include(if: $d) { __typename }
+          }
+        }
+      vars
+        $b, $c, $d
+    ");
 
     Ok(())
 }
@@ -2147,42 +1852,38 @@ fn spread_condition_kept_around_same_type_fragment_with_its_own() -> Result<(), 
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1309.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "search") {
-          query ($x:Boolean!,$y:Boolean!) {
-            listings {
-              pet {
-                __typename
-                ... on Dog @include(if: $x) {
-                  ... on Dog @skip(if: $y) {
-                    __typename
-                    id
-                  }
-                }
-              }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $x: Boolean!, $y: Boolean!
+
+    fetches
+      fetch               after
+      [0] search          -
+      [1] catalog         [0]
+
+    [0] search
+      out
+        {
+          listings {
+            pet {
+              ... on Dog @include(if: $x) { ... on Dog @skip(if: $y) { __typename id } }
+              __typename
             }
           }
-        },
-        Flatten(path: "listings.@.pet|[Dog]|[Dog]") {
-          Fetch(service: "catalog", if: $x && !$y) {
-            {
-              ... on Dog {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Dog {
-                tricks
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $x, $y
+
+    [1] catalog   after [0]
+      merge
+        listings.@.pet
+      in
+        ... on Dog { __typename id }
+      out
+        ... on Dog { ... on Dog @include(if: $x) { ... on Dog @skip(if: $y) { tricks } } }
+      vars
+        $x, $y
+    ");
 
     // The same with a field: `name` has `$y` and needs `$x` too
     let document = parse_operation(
@@ -2201,40 +1902,31 @@ fn spread_condition_kept_around_same_type_fragment_with_its_own() -> Result<(), 
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1309.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "search") {
-          query ($x:Boolean!) {
-            listings {
-              pet {
-                __typename
-                ... on Dog @include(if: $x) {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-        },
-        Flatten(path: "listings.@.pet|[Dog]") {
-          Fetch(service: "catalog", if: $x && !$y) {
-            {
-              ... on Dog {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Dog {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $x: Boolean!, $y: Boolean!
+
+    fetches
+      fetch               after
+      [0] search          -
+      [1] catalog         [0]
+
+    [0] search
+      out
+        { listings { pet { ... on Dog @include(if: $x) { __typename id } __typename } } }
+      vars
+        $x
+
+    [1] catalog   after [0]
+      merge
+        listings.@.pet
+      in
+        ... on Dog { __typename id }
+      out
+        ... on Dog { ... on Dog @include(if: $x) { name @skip(if: $y) } }
+      vars
+        $x, $y
+    ");
     Ok(())
 }
 
@@ -2261,42 +1953,38 @@ fn entity_call_under_nested_fragments_needs_every_condition() -> Result<(), Box<
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1309.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "search") {
-          query ($x:Boolean!,$z:Boolean!) {
-            listings {
-              pet {
-                __typename
-                ... on Dog @include(if: $x) {
-                  ... on Dog @include(if: $z) {
-                    __typename
-                    id
-                  }
-                }
-              }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $x: Boolean!, $z: Boolean!
+
+    fetches
+      fetch               after
+      [0] search          -
+      [1] catalog         [0]
+
+    [0] search
+      out
+        {
+          listings {
+            pet {
+              ... on Dog @include(if: $x) { ... on Dog @include(if: $z) { __typename id } }
+              __typename
             }
           }
-        },
-        Flatten(path: "listings.@.pet|[Dog]|[Dog]") {
-          Fetch(service: "catalog", if: $x && $z) {
-            {
-              ... on Dog {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Dog {
-                tricks
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $x, $z
+
+    [1] catalog   after [0]
+      merge
+        listings.@.pet
+      in
+        ... on Dog { __typename id }
+      out
+        ... on Dog { ... on Dog @include(if: $x) { ... on Dog @include(if: $z) { tricks } } }
+      vars
+        $x, $z
+    ");
 
     let document = parse_operation(
         r#"
@@ -2318,42 +2006,44 @@ fn entity_call_under_nested_fragments_needs_every_condition() -> Result<(), Box<
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1309.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "search") {
-          query ($x:Boolean!,$y:Boolean!,$z:Boolean!) {
-            listings {
-              pet {
-                __typename
-                ... on Dog @include(if: $x) {
-                  ... on Dog @skip(if: $y) @include(if: $z) {
-                    __typename
-                    id
-                  }
-                }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $x: Boolean!, $y: Boolean!, $z: Boolean!
+
+    fetches
+      fetch               after
+      [0] search          -
+      [1] catalog         [0]
+
+    [0] search
+      out
+        {
+          listings {
+            pet {
+              ... on Dog @include(if: $x) {
+                ... on Dog @skip(if: $y) { ... on Dog @include(if: $z) { __typename id } }
               }
+              __typename
             }
           }
-        },
-        Flatten(path: "listings.@.pet|[Dog]|[Dog]") {
-          Fetch(service: "catalog", if: $x && $z && !$y) {
-            {
-              ... on Dog {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Dog {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $x, $y, $z
+
+    [1] catalog   after [0]
+      merge
+        listings.@.pet
+      in
+        ... on Dog { __typename id }
+      out
+        ... on Dog {
+          ... on Dog @include(if: $x) {
+            ... on Dog @skip(if: $y) { ... on Dog @include(if: $z) { name } }
+          }
+        }
+      vars
+        $x, $y, $z
+    ");
     Ok(())
 }
 
@@ -2384,117 +2074,57 @@ fn condition_kept_on_every_type_of_a_batched_call_under_a_type_condition(
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          {
-            similar(id: "x") {
-              __typename
-              id
-            }
+    variables
+      $a: Boolean!
+
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
+      [2] products        [1]
+      [3] inventory       [1], [2]
+
+    [0] products
+      out
+        {
+          similar(id: "x") {
+            __typename
+            ... on Book { __typename id }
+            ... on Magazine { __typename id }
           }
-        },
-        Flatten(path: "similar.@") {
-          Fetch(service: "reviews", if: $a) {
-            {
-              ... on Book {
-                __typename
-                id
-              }
-              ... on Magazine {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Book {
-                reviews {
-                  ...a
-                }
-              }
-              ... on Magazine {
-                reviews {
-                  ...a
-                }
-              }
-            }
-            fragment a on Review {
-              product {
-                __typename
-                id
-              }
-            }
-          },
-        },
-        Flatten(path: "similar.@.reviews.@.product") {
-          Fetch(service: "products", if: $a) {
-            {
-              ... on Book {
-                __typename
-                id
-              }
-              ... on Magazine {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Book {
-                dimensions {
-                  ...a
-                }
-              }
-              ... on Magazine {
-                dimensions {
-                  ...a
-                }
-              }
-            }
-            fragment a on ProductDimension {
-              weight
-              size
-            }
-          },
-        },
-        Flatten(path: "similar.@.reviews.@.product") {
-          Fetch(service: "inventory", if: $a) {
-            {
-              ... on Book {
-                __typename
-                dimensions {
-                  size
-                  weight
-                }
-                id
-              }
-              ... on Magazine {
-                __typename
-                dimensions {
-                  size
-                  weight
-                }
-                id
-              }
-            } =>
-            {
-              ... on Book {
-                delivery {
-                  ...a
-                }
-              }
-              ... on Magazine {
-                delivery {
-                  ...a
-                }
-              }
-            }
-            fragment a on DeliveryEstimates {
-              fastestDelivery
-            }
-          },
-        },
-      },
-    },
+        }
+
+    [1] reviews   after [0]
+      merge
+        similar.@
+      in
+        ... on Book { __typename id } ... on Magazine { __typename id }
+      out
+        ... on Book { reviews @include(if: $a) { ..._s12 } }
+        ... on Magazine { reviews @include(if: $a) { ..._s12 } }
+        fragment _s12 on Review {
+          product { __typename ... on Book { __typename id } ... on Magazine { __typename id } }
+        }
+      vars
+        $a
+
+    [2] products   after [1]
+      merge
+        similar.@.reviews.@.product
+      in
+        ... on Book { __typename id } ... on Magazine { __typename id }
+      out
+        ... on Book { dimensions { size weight } } ... on Magazine { dimensions { size weight } }
+
+    [3] inventory   after [1], [2]
+      merge
+        similar.@.reviews.@.product
+      in
+        ... on Book { __typename id dimensions { size weight } }
+        ... on Magazine { __typename id dimensions { size weight } }
+      out
+        ... on Book { delivery { ..._s31 } } ... on Magazine { delivery { ..._s31 } }
+        fragment _s31 on DeliveryEstimates { fastestDelivery }
     "#);
 
     Ok(())
@@ -2526,43 +2156,39 @@ fn condition_on_a_fragment_of_the_same_type_goes_to_its_fragments() -> Result<()
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/1309.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "search") {
-          {
-            listings {
-              pet {
-                __typename
-                ... on Dog {
-                  __typename
-                  id
-                }
-              }
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $x: Boolean!
+
+    fetches
+      fetch               after
+      [0] search          -
+      [1] catalog         [0]
+
+    [0] search
+      out
+        {
+          listings {
+            pet {
+              ... on Animal @include(if: $x) { ... on Dog { __typename id } }
+              ... on Dog { __typename id }
+              __typename
             }
           }
-        },
-        Flatten(path: "listings.@.pet|[Dog]") {
-          Fetch(service: "catalog") {
-            {
-              ... on Dog {
-                __typename
-                id
-              }
-            } =>
-            ($x:Boolean!) {
-              ... on Dog {
-                name
-                ... on Dog @include(if: $x) {
-                  tricks
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+        }
+      vars
+        $x
+
+    [1] catalog   after [0]
+      merge
+        listings.@.pet
+      in
+        ... on Dog { __typename id }
+      out
+        ... on Dog { ... on Dog @include(if: $x) { tricks } name }
+      vars
+        $x
+    ");
 
     Ok(())
 }
@@ -2589,21 +2215,31 @@ fn fetch_that_never_runs_is_left_out() -> Result<(), Box<dyn Error>> {
     );
     let query_plan = build_query_plan_with_defaults("../../bench/supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{query_plan}"), @r#"
-    QueryPlan {
-      Fetch(service: "accounts") {
-        query ($a:Boolean!) {
-          me {
-            name
-            ... on User @skip(if: $a) @include(if: $a) {
-              __typename
-              id
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{query_plan}"), @r"
+    variables
+      $a: Boolean!
+
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] reviews         [0]
+
+    [0] accounts
+      out
+        { me { name ... on User @skip(if: $a) { ... on User @include(if: $a) { __typename id } } } }
+      vars
+        $a
+
+    [1] reviews   after [0]
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { ... on User @skip(if: $a) { ... on User @include(if: $a) { reviews { body } } } }
+      vars
+        $a
+    ");
 
     Ok(())
 }
@@ -2623,9 +2259,8 @@ fn plan_is_empty_when_no_fetch_ever_runs() -> Result<(), Box<dyn Error>> {
     let query_plan = build_query_plan_with_defaults("../../bench/supergraph.graphql", document)?;
 
     insta::assert_snapshot!(format!("{query_plan}"), @r"
-    QueryPlan {
-      None,
-    },
+    fetches
+      none
     ");
 
     Ok(())
@@ -2653,29 +2288,27 @@ fn abstract_field_selected_again_under_a_condition_asks_for_its_typename(
     let query_plan =
         build_query_plan_with_defaults("fixture/issues/190.supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "recommender", if: $c) {
-        query ($a:Boolean!,$b:Boolean!,$c:Boolean!) {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $a: Boolean!, $b: Boolean!, $c: Boolean!
+
+    fetches
+      fetch               after
+      [0] recommender     -
+
+    [0] recommender
+      out
+        {
           recommender @include(if: $c) {
-            results @include(if: $b) {
-              id
-            }
-            results {
-              __typename
-              id
-            }
-            results @include(if: $a) {
-              __typename
-              ... on Product {
-                id
-              }
-            }
+            results @include(if: $b) { ..._s4 }
+            results { ..._s4 }
+            results @include(if: $a) { ... on Product { id } __typename }
           }
         }
-      },
-    },
-    "#);
+        fragment _s4 on Recommendable { id __typename }
+      vars
+        $a, $b, $c
+    ");
 
     Ok(())
 }
@@ -2699,50 +2332,32 @@ fn abstract_field_selected_again_under_a_condition_in_an_entity_call_asks_for_it
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "books") {
-          {
-            books {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "books.@") {
-          Fetch(service: "reviews") {
-            {
-              ... on Book {
-                __typename
-                id
-              }
-            } =>
-            ($a:Boolean!) {
-              ... on Book {
-                ... on Book @include(if: $a) {
-                  reviews {
-                    product {
-                      __typename
-                      ... on Book {
-                        id
-                      }
-                    }
-                  }
-                }
-                reviews {
-                  product {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $a: Boolean!
+
+    fetches
+      fetch               after
+      [0] books           -
+      [1] reviews         [0]
+
+    [0] books
+      out
+        { books { __typename id } }
+
+    [1] reviews   after [0]
+      merge
+        books.@
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book {
+          reviews { product { id __typename } }
+          reviews @include(if: $a) { product { ... on Book { id } __typename } }
+        }
+      vars
+        $a
+    ");
 
     Ok(())
 }
@@ -2768,115 +2383,62 @@ fn merged_entity_call_keeps_the_condition_above_it() -> Result<(), Box<dyn Error
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          {
-            topProducts {
-              __typename
-              products {
-                __typename
-                id
-              }
-            }
-          }
-        },
-        Flatten(path: "topProducts.products.@") {
-          Fetch(service: "link") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                pid
-              }
-            }
-          },
-        },
-        Flatten(path: "topProducts") {
-          Fetch(service: "list") {
-            {
-              ... on ProductList {
-                __typename
-                products {
-                  id
-                  pid
-                }
-              }
-            } =>
-            ($skip:Boolean!) {
-              ... on ProductList {
-                ... on ProductList @skip(if: $skip) {
-                  first {
-                    ...a
-                  }
-                }
-                first {
-                  ...a
-                }
-              }
-            }
-            fragment a on Product {
-              __typename
-              id
-              pid
-            }
-          },
-        },
-        Flatten(path: "topProducts.first") {
-          Fetch(service: "products") {
-            {
-              ... on Product {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Product {
-                category {
-                  tag
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "topProducts.first") {
-          Fetch(service: "price") {
-            {
-              ... on Product {
-                __typename
-                id
-                pid
-                category {
-                  id
-                  tag
-                }
-              }
-            } =>
-            ($include:Boolean!,$skip:Boolean!) {
-              ... on Product {
-                price {
-                  price
-                }
-                ... on Product @skip(if: $skip) {
-                  ... on Product @include(if: $include) {
-                    price {
-                      a: price
-                    }
-                  }
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $skip: Boolean!, $include: Boolean!
+
+    fetches
+      fetch               after
+      [0] products        -
+      [1] link            [0]
+      [2] list            [0], [1]
+      [3] products        [2]
+      [4] price           [2], [3]
+
+    [0] products
+      out
+        { topProducts { __typename products { id __typename } } }
+
+    [1] link   after [0]
+      merge
+        topProducts.products.@
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { pid }
+
+    [2] list   after [0], [1]
+      merge
+        topProducts
+      in
+        ... on ProductList { __typename products { id pid } }
+      out
+        ... on ProductList { first { ..._s15 } first @skip(if: $skip) { ..._s15 } }
+        fragment _s15 on Product { __typename id pid }
+      vars
+        $skip
+
+    [3] products   after [2]
+      merge
+        topProducts.first
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { category { id tag } }
+
+    [4] price   after [2], [3]
+      merge
+        topProducts.first
+      in
+        ... on Product { __typename id pid category { id tag } }
+      out
+        ... on Product {
+          price { price }
+          ... on Product @skip(if: $skip) { price @include(if: $include) { a: price } }
+        }
+      vars
+        $skip, $include
+    ");
 
     Ok(())
 }
@@ -2902,94 +2464,62 @@ fn merged_entity_call_reads_only_what_both_sides_have() -> Result<(), Box<dyn Er
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            t {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "t") {
-          Fetch(service: "l") {
-            {
-              ... on T {
-                __typename
-                id
-              }
-            } =>
-            ($skip:Boolean!) {
-              ... on T {
-                ... on T @skip(if: $skip) {
-                  u {
-                    ...a
-                  }
-                }
-                u {
-                  ...a
-                }
-              }
-            }
-            fragment a on U {
-              __typename
-              id
-            }
-          },
-        },
-        Parallel {
-          Flatten(path: "t.u") {
-            Fetch(service: "b", if: $include) {
-              {
-                ... on U {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on U {
-                  x
-                }
-              }
-            },
-          },
-          Flatten(path: "t.u") {
-            Fetch(service: "c", if: $include && !$skip) {
-              {
-                ... on U {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on U {
-                  w
-                }
-              }
-            },
-          },
-        },
-        Flatten(path: "t.u") {
-          Fetch(service: "b", if: $include && !$skip) {
-            {
-              ... on U {
-                __typename
-                w
-                id
-              }
-            } =>
-            {
-              ... on U {
-                y
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $skip: Boolean!, $include: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] l               [0]
+      [2] c               [1]
+      [3] b               [1], [2]
+
+    [0] a
+      out
+        { t { __typename id } }
+
+    [1] l   after [0]
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T {
+          u { __typename id }
+          u @skip(if: $skip) { __typename ... on U @include(if: $include) { __typename id } }
+        }
+      vars
+        $skip, $include
+
+    [2] c   after [1]
+      merge
+        t.u
+      in
+        ... on U { __typename id }
+      out
+        ... on U { ... on U @skip(if: $skip) { ... on U @include(if: $include) { w } } }
+      vars
+        $skip, $include
+
+    [3] b   after [1], [2]
+      alias _e0
+        merge
+          t.u
+        in
+          ... on U { __typename id }
+        out
+          ... on U { x @include(if: $include) }
+      alias _e1
+        merge
+          t.u
+        in
+          ... on U { __typename id w }
+        out
+          ... on U { ... on U @skip(if: $skip) { y @include(if: $include) } }
+      vars
+        $skip, $include
+    ");
 
     Ok(())
 }

@@ -14,7 +14,7 @@ use crate::query_planner::{
         requires::RequiresSelectionSet, selection_set::SelectionSet,
     },
     federation_spec::join_field::JoinFieldDirective,
-    graph::edge::OverrideLabel,
+    federation_spec::join_field::OverrideLabel,
     planner::plan_nodes::{
         any_of, custom_scalar_paths_for_document, BatchFetchNode, ConditionGroup, EntityBatch,
         EntityBatchAlias, FetchId, FetchIdList, FetchNode, FlattenNode, FlattenNodePath,
@@ -96,6 +96,23 @@ impl FastSchema {
 
     pub fn schema(&self) -> &schema::Schema<'static> {
         &self.schema
+    }
+
+    /// The plan for `query` as text (see `fast_qp::display`), with override labels `on` (see
+    /// `labels_on`). For people and snapshots: dev-cli and the planner tests.
+    pub fn render(&self, query: &str, on: u64) -> Result<String, String> {
+        let held;
+        let s = if on == 0 {
+            &self.schema
+        } else {
+            held = self
+                .schema_on(on)
+                .ok_or("can't load the supergraph for these override labels")?;
+            &*held
+        };
+        let op = op::parse(query, s)?;
+        let p = plan::plan(s, &op);
+        Ok(fast_qp::display::render(&p, &print::requests(&p)))
     }
 
     /// The fast pipeline's program for `query`, or the reason it can't run it yet. Cached by

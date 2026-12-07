@@ -15,14 +15,13 @@ use hive_router::{
             hash::Blake3Hasher,
             normalization::{error::NormalizationError, normalize_operation},
         },
-        graph::{PlannerOverrideContext, PERCENTAGE_SCALE_FACTOR},
-        planner::{
-            plan_nodes::planning::{
-                BatchFetchNode, DeferDependency, FetchContext, FetchId, FetchNode, FlattenNodePath,
-                PlanNode, QueryPlan,
-            },
-            Planner, PlannerError,
+        fast::FastSchema,
+        federation_spec::join_field::PERCENTAGE_SCALE_FACTOR,
+        planner::plan_nodes::planning::{
+            BatchFetchNode, DeferDependency, FetchContext, FetchId, FetchNode, FlattenNodePath,
+            PlanNode, QueryPlan,
         },
+        state::supergraph_state::SupergraphState,
         utils::{cancellation::CancellationToken, parsing::safe_parse_operation},
     },
 };
@@ -37,8 +36,22 @@ pub enum QueryPlanError {
     QueryParse(#[from] query::ParseError),
     #[error("Failed to normalize operation: {0}")]
     Normalization(#[from] NormalizationError),
-    #[error("Failed to plan query: {0}")]
-    Planner(#[from] PlannerError),
+    #[error("Failed to plan query: the planner doesn't cover this operation yet (@defer, @fromContext, interface objects, a literal `if:` on @skip/@include, or more than one operation in the document)")]
+    NotCovered,
+    #[error("Failed to plan query: cancelled")]
+    Cancelled,
+}
+
+/// The supergraph as the planner reads it, and as normalization reads it
+pub struct Planner {
+    pub fast: FastSchema,
+    pub supergraph: SupergraphState,
+}
+
+impl Planner {
+    pub fn supergraph(&self) -> &SupergraphState {
+        &self.supergraph
+    }
 }
 
 impl From<QueryPlanError> for napi::Error {
@@ -68,8 +81,7 @@ pub fn compute_cache_key(
         StableOverrideContext::new(planner.supergraph(), &request_override_context);
 
     let operation_hash = normalized_operation.operation.hash();
-    // the router keys its plans by the client's text now; this planner keeps the old key until
-    // it moves to the fast planner (docs/design/fast-planner/port.md, step 5)
+    // the addon's own key: the router keys its plans by the client's text
     let mut hasher = Blake3Hasher::default();
     std::hash::Hash::hash(&operation_hash, &mut hasher);
     std::hash::Hash::hash(&stable_override_context, &mut hasher);
@@ -94,16 +106,19 @@ pub fn query_plan(
     // planned and projected with the rest
     ignore_defers(&mut normalized_operation.operation);
 
-    let request_override_context = PlannerOverrideContext::new(
-        active_labels,
-        (percentage_value * (PERCENTAGE_SCALE_FACTOR as f64)) as u64,
-    );
+    let request_override_context = RequestOverrideContext {
+        active_flags: active_labels,
+        percentage_value: (percentage_value * (PERCENTAGE_SCALE_FACTOR as f64)) as u64,
+    };
 
-    let plan = planner.plan_from_normalized_operation(
-        &normalized_operation.operation,
-        request_override_context,
-        cancellation_token,
-    )?;
+    if cancellation_token.bail_if_cancelled().is_err() {
+        return Err(QueryPlanError::Cancelled);
+    }
+    let labels = planner.fast.labels_on(&request_override_context);
+    let plan = planner
+        .fast
+        .plan(query, planner.supergraph(), labels)
+        .ok_or(QueryPlanError::NotCovered)?;
 
     // after planning, it fails for an operation without a root type, `from_operation` panics
     let (root_type, projection) =

@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use crate::query_planner::{
-    ast::operation::OperationDefinition,
-    planner::{plan_nodes::QueryPlan, Planner},
+    ast::operation::OperationDefinition, fast::FastSchema, planner::plan_nodes::QueryPlan,
     utils::cancellation::CancellationToken,
 };
 
@@ -36,8 +35,8 @@ pub struct OnQueryPlanStartHookPayload<'exec> {
     pub filtered_operation_for_plan: &'exec OperationDefinition,
     /// The cancellation token that can be used to check if the request has been cancelled by the client or not.
     pub cancellation_token: &'exec CancellationToken,
-    /// The query planner instance that will be used to generate the query plan for the incoming GraphQL request.
-    pub planner: &'exec Planner,
+    /// The query planner that will plan the incoming GraphQL request.
+    pub planner: &'exec FastSchema,
 }
 
 impl<'exec> StartHookPayload<OnQueryPlanEndHookPayload, PlanExecutionOutput>

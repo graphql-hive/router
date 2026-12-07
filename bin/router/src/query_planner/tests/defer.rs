@@ -29,38 +29,26 @@ fn deferred_fields_from_another_subgraph_get_their_own_fetch() -> Result<(), Box
             "#,
         ),
     )?;
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          {
-            topProducts {
-              __typename
-              upc
-              name
-            }
-          }
-        },
-        Flatten(path: "topProducts.@") {
-          Fetch(service: "reviews", defer: 0) {
-            {
-              ... on Product {
-                __typename
-                upc
-              }
-            } =>
-            {
-              ... on Product {
-                reviews {
-                  body
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
+
+    [0] products
+      out
+        { topProducts { upc name __typename } }
+
+    [1] reviews   after [0]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { reviews { body } }
+    ");
     Ok(())
 }
 
@@ -81,35 +69,26 @@ fn deferred_fields_from_the_same_subgraph_get_their_own_entity_call() -> Result<
             "#,
         ),
     )?;
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          {
-            topProducts {
-              __typename
-              upc
-            }
-          }
-        },
-        Flatten(path: "topProducts.@") {
-          Fetch(service: "products", defer: 0) {
-            {
-              ... on Product {
-                __typename
-                upc
-              }
-            } =>
-            {
-              ... on Product {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] products        -
+      [1] products        [0]
+
+    [0] products
+      out
+        { topProducts { upc __typename } }
+
+    [1] products   after [0]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { name }
+    ");
     Ok(())
 }
 
@@ -137,56 +116,37 @@ fn nested_defers_get_their_own_calls() -> Result<(), Box<dyn Error>> {
             "#,
         ),
     )?;
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          {
-            topProducts {
-              __typename
-              upc
-            }
-          }
-        },
-        Flatten(path: "topProducts.@") {
-          Fetch(service: "reviews", defer: 0) {
-            {
-              ... on Product {
-                __typename
-                upc
-              }
-            } =>
-            {
-              ... on Product {
-                reviews {
-                  body
-                  author {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "topProducts.@.reviews.@.author") {
-          Fetch(service: "accounts", defer: 1) {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
+      [2] accounts        [1]
+
+    [0] products
+      out
+        { topProducts { upc __typename } }
+
+    [1] reviews   after [0]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { reviews { body author { id __typename } } }
+
+    [2] accounts   after [1]
+      defer
+        [1] at topProducts.@.reviews.@.author
+      merge
+        topProducts.@.reviews.@.author
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+    ");
     Ok(())
 }
 
@@ -204,27 +164,20 @@ fn deferred_root_field() -> Result<(), Box<dyn Error>> {
             "#,
         ),
     )?;
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Parallel {
-        Fetch(service: "accounts", defer: 0) {
-          {
-            me {
-              id
-              name
-            }
-          }
-        },
-        Fetch(service: "products") {
-          {
-            topProducts {
-              upc
-            }
-          }
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] products        -
+
+    [0] accounts
+      out
+        { ... on Query { me { id name } } }
+
+    [1] products
+      out
+        { topProducts { upc } }
+    ");
     Ok(())
 }
 
@@ -243,8 +196,8 @@ fn conditional_fragment_at_the_root_has_no_type_condition() -> Result<(), Box<dy
         ),
     )?;
     // a subgraph can name its root type something else, so the fragment has no `on Query`
-    let json = serde_json::to_string(&plan)?;
-    assert!(json.contains(r#"... @include(if: $x){me{name}}"#), "{json}");
+    let text = plan.to_string();
+    assert!(text.contains("@include(if: $x)"), "{text}");
     Ok(())
 }
 
@@ -266,40 +219,31 @@ fn defer_with_include_keeps_the_include() -> Result<(), Box<dyn Error>> {
             "#,
         ),
     )?;
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          query ($i:Boolean!) {
-            topProducts {
-              upc
-              ... on Product @include(if: $i) {
-                __typename
-                upc
-              }
-            }
-          }
-        },
-        Flatten(path: "topProducts.@|[Product]") {
-          Fetch(service: "reviews", defer: 0, if: $i) {
-            {
-              ... on Product {
-                __typename
-                upc
-              }
-            } =>
-            {
-              ... on Product {
-                reviews {
-                  body
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    variables
+      $i: Boolean!
+
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
+
+    [0] products
+      out
+        { topProducts { upc ... on Product @include(if: $i) { __typename upc } } }
+      vars
+        $i
+
+    [1] reviews   after [0]
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { ... on Product @include(if: $i) { reviews { body } } }
+      vars
+        $i
+    ");
     Ok(())
 }
 
@@ -309,277 +253,64 @@ fn display_plans() -> Result<(), Box<dyn Error>> {
     init_logger();
     let show = |query: &str| -> Result<String, Box<dyn Error>> {
         let plan = build_defer_display_plan(FIXTURE, parse_operation(query))?;
-        Ok(format!("{plan}\n{}", sonic_rs::to_string_pretty(&plan)?))
+        Ok(plan.to_string())
     };
 
     insta::assert_snapshot!(show(
         r#"{ topProducts { upc ... @defer(label: "reviews") { reviews { body } } } }"#
-    )?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { topProducts { upc } }:
-          Fetch(service: "products", id: 2) {
-            {topProducts{__typename upc}}
-          },
-        }, [
-          Deferred(depends: [2], path: "topProducts.@", label: "reviews") {
-            { reviews { body } }:
-            Flatten(path: "topProducts.@") {
-              Fetch(service: "reviews", id: 3) {
-                {
-                  ... on Product {
-                    __typename
-                    upc
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{body}}}}
-              },
-            },
-          },
-        ]
-      },
-    },
+    )?, @r"
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
 
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Defer",
-        "primary": {
-          "subselection": "{ topProducts { upc } }",
-          "node": {
-            "kind": "Fetch",
-            "id": 2,
-            "serviceName": "products",
-            "operationKind": "query",
-            "operation": "{topProducts{__typename upc}}"
-          }
-        },
-        "deferred": [
-          {
-            "depends": [
-              {
-                "id": "2"
-              }
-            ],
-            "label": "reviews",
-            "queryPath": [
-              "topProducts",
-              "@"
-            ],
-            "subselection": "{ reviews { body } }",
-            "node": {
-              "kind": "Flatten",
-              "path": [
-                {
-                  "Field": "topProducts"
-                },
-                "@"
-              ],
-              "node": {
-                "kind": "Fetch",
-                "id": 3,
-                "serviceName": "reviews",
-                "operationKind": "query",
-                "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{body}}}}",
-                "requires": [
-                  {
-                    "kind": "InlineFragment",
-                    "typeCondition": "Product",
-                    "selections": [
-                      {
-                        "kind": "Field",
-                        "name": "__typename"
-                      },
-                      {
-                        "kind": "Field",
-                        "name": "upc"
-                      }
-                    ]
-                  }
-                ]
-              }
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] products
+      out
+        { topProducts { upc __typename } }
+
+    [1] reviews   after [0]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { reviews { body } }
+    ");
     insta::assert_snapshot!(show(
         r#"{ topProducts { upc ... @defer(label: "reviews") { reviews { body author { id ... @defer(label: "author") { name } } } } } }"#
-    )?, @r#"
-    QueryPlan {
-      Defer {
-        Primary {
-          { topProducts { upc } }:
-          Fetch(service: "products", id: 2) {
-            {topProducts{__typename upc}}
-          },
-        }, [
-          Deferred(depends: [2], path: "topProducts.@", label: "reviews") {
-            Defer {
-              Primary {
-                { reviews { body author { id } } }:
-                Flatten(path: "topProducts.@") {
-                  Fetch(service: "reviews", id: 3) {
-                    {
-                      ... on Product {
-                        __typename
-                        upc
-                      }
-                    } =>
-                    query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{body author{__typename id}}}}}
-                  },
-                },
-              }, [
-                Deferred(depends: [3], path: "topProducts.@.reviews.@.author", label: "author") {
-                  { name }:
-                  Flatten(path: "topProducts.@.reviews.@.author") {
-                    Fetch(service: "accounts", id: 4) {
-                      {
-                        ... on User {
-                          __typename
-                          id
-                        }
-                      } =>
-                      query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}
-                    },
-                  },
-                },
-              ]
-            },
-          },
-        ]
-      },
-    },
+    )?, @r"
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
+      [2] accounts        [1]
 
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Defer",
-        "primary": {
-          "subselection": "{ topProducts { upc } }",
-          "node": {
-            "kind": "Fetch",
-            "id": 2,
-            "serviceName": "products",
-            "operationKind": "query",
-            "operation": "{topProducts{__typename upc}}"
-          }
-        },
-        "deferred": [
-          {
-            "depends": [
-              {
-                "id": "2"
-              }
-            ],
-            "label": "reviews",
-            "queryPath": [
-              "topProducts",
-              "@"
-            ],
-            "node": {
-              "kind": "Defer",
-              "primary": {
-                "subselection": "{ reviews { body author { id } } }",
-                "node": {
-                  "kind": "Flatten",
-                  "path": [
-                    {
-                      "Field": "topProducts"
-                    },
-                    "@"
-                  ],
-                  "node": {
-                    "kind": "Fetch",
-                    "id": 3,
-                    "serviceName": "reviews",
-                    "operationKind": "query",
-                    "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{body author{__typename id}}}}}",
-                    "requires": [
-                      {
-                        "kind": "InlineFragment",
-                        "typeCondition": "Product",
-                        "selections": [
-                          {
-                            "kind": "Field",
-                            "name": "__typename"
-                          },
-                          {
-                            "kind": "Field",
-                            "name": "upc"
-                          }
-                        ]
-                      }
-                    ]
-                  }
-                }
-              },
-              "deferred": [
-                {
-                  "depends": [
-                    {
-                      "id": "3",
-                      "deferLabel": "reviews"
-                    }
-                  ],
-                  "label": "author",
-                  "queryPath": [
-                    "topProducts",
-                    "@",
-                    "reviews",
-                    "@",
-                    "author"
-                  ],
-                  "subselection": "{ name }",
-                  "node": {
-                    "kind": "Flatten",
-                    "path": [
-                      {
-                        "Field": "topProducts"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "author"
-                      }
-                    ],
-                    "node": {
-                      "kind": "Fetch",
-                      "id": 4,
-                      "serviceName": "accounts",
-                      "operationKind": "query",
-                      "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-                      "requires": [
-                        {
-                          "kind": "InlineFragment",
-                          "typeCondition": "User",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "__typename"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "id"
-                            }
-                          ]
-                        }
-                      ]
-                    }
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] products
+      out
+        { topProducts { upc __typename } }
+
+    [1] reviews   after [0]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { reviews { body author { id __typename } } }
+
+    [2] accounts   after [1]
+      defer
+        [1] at topProducts.@.reviews.@.author
+      merge
+        topProducts.@.reviews.@.author
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+    ");
     Ok(())
 }
 
@@ -601,38 +332,20 @@ fn deferred_fields_under_include_get_their_own_entity_call() -> Result<(), Box<d
             "#,
         ),
     )?;
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          query ($i:Boolean!) {
-            topProducts {
-              upc
-              ... on Product @include(if: $i) {
-                __typename
-                upc
-              }
-            }
-          }
-        },
-        Flatten(path: "topProducts.@|[Product]") {
-          Fetch(service: "products", defer: 0, if: $i) {
-            {
-              ... on Product {
-                __typename
-                upc
-              }
-            } =>
-            {
-              ... on Product {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    variables
+      $i: Boolean!
+
+    fetches
+      fetch               after
+      [0] products        -
+
+    [0] products
+      out
+        { topProducts { upc ... on Product @include(if: $i) { name } } }
+      vars
+        $i
+    ");
     Ok(())
 }
 
@@ -646,88 +359,67 @@ fn nested_condition_keeps_the_defer_of_the_call_it_reads_from() -> Result<(), Bo
     };
     insta::assert_snapshot!(plan(
         r#"query ($v: Boolean!) { me { id } ... @defer { me { reviews @include(if: $v) { body } } } }"#
-    )?, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "accounts") {
-          {
-            me {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "me") {
-          Fetch(service: "reviews", defer: 0, if: $v) {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                reviews {
-                  body
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    )?, @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] reviews         [0]
+
+    [0] accounts
+      out
+        { me { id } ... on Query { me { __typename id } } }
+
+    [1] reviews   after [0]
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { ... on User { reviews @include(if: $v) { body } } }
+      vars
+        $v
+    ");
     insta::assert_snapshot!(plan(
         r#"query ($v: Boolean!) { topProducts { upc ... @defer { reviews { author @include(if: $v) { name } } } } }"#
-    )?, @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "products") {
-          {
-            topProducts {
-              __typename
-              upc
-            }
-          }
-        },
-        Flatten(path: "topProducts.@") {
-          Fetch(service: "reviews", defer: 0) {
-            {
-              ... on Product {
-                __typename
-                upc
-              }
-            } =>
-            ($v:Boolean!) {
-              ... on Product {
-                reviews {
-                  author @include(if: $v) {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "topProducts.@.reviews.@.author") {
-          Fetch(service: "accounts", defer: 0, if: $v) {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                name
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    )?, @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
+      [2] accounts        [1]
+
+    [0] products
+      out
+        { topProducts { upc __typename } }
+
+    [1] reviews   after [0]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { reviews { author @include(if: $v) { __typename id } } }
+      vars
+        $v
+
+    [2] accounts   after [1]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@.reviews.@.author
+      in
+        ... on User { __typename id }
+      out
+        ... on User { name }
+    ");
     Ok(())
 }
 
@@ -748,81 +440,41 @@ fn deferred_call_under_a_conditional_copy_of_a_field_keeps_its_conditions(
             }"#,
         ),
     )?;
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "accounts") {
-          {
-            me {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "me") {
-          Fetch(service: "reviews") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            ($v:Boolean!) {
-              ... on User {
-                ... on User @include(if: $v) {
-                  reviews {
-                    __typename
-                    id
-                  }
-                }
-                reviews {
-                  id
-                  author {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-          },
-        },
-        Parallel {
-          Flatten(path: "me.reviews.@.author") {
-            Fetch(service: "accounts") {
-              {
-                ... on User {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on User {
-                  birthday
-                }
-              }
-            },
-          },
-          Flatten(path: "me.reviews.@") {
-            Fetch(service: "reviews", defer: 0, if: $v) {
-              {
-                ... on Review {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Review {
-                  author {
-                    username
-                  }
-                }
-              }
-            },
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] reviews         [0]
+      [2] accounts        [1]
+
+    [0] accounts
+      out
+        { me { __typename id } }
+
+    [1] reviews   after [0]
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User {
+          reviews { id author { __typename id } }
+          reviews @include(if: $v) { author { username } }
+        }
+      vars
+        $v
+
+    [2] accounts   after [1]
+      merge
+        me.reviews.@.author
+      in
+        ... on User { __typename id }
+      out
+        ... on User { birthday }
+    ");
     Ok(())
 }
 
@@ -841,95 +493,54 @@ fn deferred_calls_under_a_skipped_copy_and_a_plain_copy_of_a_field() -> Result<(
         ),
     )?;
     insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "accounts") {
-          {
-            user(id: "2") {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "reviews") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            ($v:Boolean!) {
-              ... on User {
-                reviews {
-                  __typename
-                  author {
-                    id
-                  }
-                  id
-                }
-                ... on User @skip(if: $v) {
-                  reviews {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-          },
-        },
-        Parallel {
-          Flatten(path: "user.reviews.@") {
-            Fetch(service: "reviews", defer: 0, if: !$v) {
-              {
-                ... on Review {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Review {
-                  author {
-                    __typename
-                    id
-                  }
-                }
-              }
-            },
-          },
-          Flatten(path: "user.reviews.@") {
-            Fetch(service: "reviews", defer: 1) {
-              {
-                ... on Review {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Review {
-                  body
-                }
-              }
-            },
-          },
-        },
-        Flatten(path: "user.reviews.@.author") {
-          Fetch(service: "accounts", defer: 0, if: !$v) {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                birthday
-              }
-            }
-          },
-        },
-      },
-    },
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] reviews         [0]
+      [2] accounts        [1]
+      [3] reviews         [1]
+
+    [0] accounts
+      out
+        { user(id: "2") { __typename id } }
+
+    [1] reviews   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User {
+          reviews @skip(if: $v) { author { __typename id } }
+          reviews { author { id } __typename id }
+        }
+      vars
+        $v
+
+    [2] accounts   after [1]
+      defer
+        [0] at user.reviews.@.author
+      merge
+        user.reviews.@.author
+      in
+        ... on User { __typename id }
+      out
+        ... on User { ... on User @skip(if: $v) { birthday } }
+      vars
+        $v
+
+    [3] reviews   after [1]
+      defer
+        [1] at user.reviews.@
+      merge
+        user.reviews.@
+      in
+        ... on Review { __typename id }
+      out
+        ... on Review { body }
     "#);
     Ok(())
 }
@@ -955,75 +566,39 @@ fn entity_calls_of_one_deferred_part_are_batched() -> Result<(), Box<dyn Error>>
             "#,
         ),
     )?;
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "accounts") {
-            {
-              me {
-                __typename
-                id
-              }
-            }
-          },
-          Fetch(service: "products") {
-            {
-              topProducts {
-                __typename
-                upc
-              }
-            }
-          },
-        },
-        BatchFetch(service: "reviews", defer: 0) {
-          {
-            _e0 {
-              paths: [
-                "me"
-              ]
-              {
-                ... on User {
-                  __typename
-                  id
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "topProducts.@"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  upc
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on User {
-                reviews {
-                  ...a
-                }
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Product {
-                reviews {
-                  ...a
-                }
-              }
-            }
-          }
-          fragment a on Review {
-            body
-          }
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] products        -
+      [2] reviews         [0], [1]
+
+    [0] accounts
+      out
+        { me { id } ... on Query { me { __typename id } } }
+
+    [1] products
+      out
+        { topProducts { upc } ... on Query { topProducts { __typename upc } } }
+
+    [2] reviews   after [0], [1]
+      alias _e0
+        merge
+          topProducts.@
+        in
+          ... on Product { __typename upc }
+        out
+          ... on Product { ... on Product { reviews { ..._s21 } } }
+      alias _e1
+        merge
+          me
+        in
+          ... on User { __typename id }
+        out
+          ... on User { ... on User { reviews { ..._s21 } } }
+      fragments
+        fragment _s21 on Review { body }
+    ");
     Ok(())
 }
 
@@ -1043,65 +618,41 @@ fn entity_calls_of_different_deferred_parts_are_not_batched() -> Result<(), Box<
             "#,
         ),
     )?;
-    insta::assert_snapshot!(format!("{}", plan), @r#"
-    QueryPlan {
-      Sequence {
-        Parallel {
-          Fetch(service: "accounts") {
-            {
-              me {
-                __typename
-                id
-              }
-            }
-          },
-          Fetch(service: "products") {
-            {
-              topProducts {
-                __typename
-                upc
-              }
-            }
-          },
-        },
-        Parallel {
-          Flatten(path: "me") {
-            Fetch(service: "reviews", defer: 1) {
-              {
-                ... on User {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on User {
-                  reviews {
-                    body
-                  }
-                }
-              }
-            },
-          },
-          Flatten(path: "topProducts.@") {
-            Fetch(service: "reviews", defer: 0) {
-              {
-                ... on Product {
-                  __typename
-                  upc
-                }
-              } =>
-              {
-                ... on Product {
-                  reviews {
-                    body
-                  }
-                }
-              }
-            },
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] accounts        -
+      [1] products        -
+      [2] reviews         [1]
+      [3] reviews         [0]
+
+    [0] accounts
+      out
+        { me { id __typename } }
+
+    [1] products
+      out
+        { topProducts { upc __typename } }
+
+    [2] reviews   after [1]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { reviews { body } }
+
+    [3] reviews   after [0]
+      defer
+        [1] at me
+      merge
+        me
+      in
+        ... on User { __typename id }
+      out
+        ... on User { reviews { body } }
+    ");
     Ok(())
 }

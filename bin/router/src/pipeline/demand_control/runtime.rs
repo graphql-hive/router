@@ -104,7 +104,7 @@ impl DemandControlRuntime {
 
         let evaluation = evaluate_formula_plan(
             compiled_plan,
-            supergraph.planner.supergraph(),
+            &supergraph.supergraph_state,
             variable_payload,
         )?;
 
@@ -167,7 +167,7 @@ impl DemandControlRuntime {
             actual: DemandControlExecutionActualCostContext {
                 cost_mode: self.config.actual_cost_mode,
                 cost_plan: compiled_plan.actual_cost_plan.clone(),
-                supergraph: supergraph.planner.supergraph().clone(),
+                supergraph: supergraph.supergraph_state.clone(),
             },
             operation: DemandControlExecutionOperationContext {
                 operation_max_cost: max_cost,

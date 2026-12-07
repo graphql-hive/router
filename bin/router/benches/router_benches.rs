@@ -17,7 +17,7 @@ use hive_router::pipeline::{
 use hive_router::query_planner::state::supergraph_state::OperationKind;
 use hive_router::query_planner::{
     ast::normalization::normalize_operation,
-    planner::Planner,
+    consumer_schema::ConsumerSchema,
     state::supergraph_state::SupergraphState,
     utils::parsing::{parse_schema, safe_parse_operation},
 };
@@ -34,9 +34,9 @@ fn authorization_benchmark(c: &mut Criterion) {
     let supergraph_sdl = get_supergraph_sdl();
     let parsed_supergraph_sdl = parse_schema(supergraph_sdl);
     let supergraph_state = SupergraphState::new(&parsed_supergraph_sdl);
-    let planner = Planner::new_from_supergraph(&parsed_supergraph_sdl, Default::default()).unwrap();
-    let metadata = planner.consumer_schema.schema_metadata();
-    let authorization = AuthorizationMetadata::build(planner.supergraph(), &metadata).unwrap();
+    let consumer_schema = ConsumerSchema::new_from_supergraph(&parsed_supergraph_sdl, false);
+    let metadata = consumer_schema.schema_metadata();
+    let authorization = AuthorizationMetadata::build(&supergraph_state, &metadata).unwrap();
 
     fn prepare<'a>(
         supergraph: &SupergraphState,

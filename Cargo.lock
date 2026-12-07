@@ -2866,7 +2866,6 @@ dependencies = [
  "futures",
  "futures-timer",
  "futures-util",
- "graphql-differential",
  "graphql-tools",
  "headers-accept",
  "hive-console-sdk",
@@ -2925,7 +2924,6 @@ dependencies = [
  "opentelemetry-zipkin",
  "opentelemetry_sdk",
  "percent-encoding",
- "petgraph 0.8.3",
  "prometheus",
  "rand 0.10.4",
  "recloser",
@@ -2956,7 +2954,6 @@ dependencies = [
  "tracing-appender",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "tracing-tree",
  "ulid",
  "url",
  "uuid",
@@ -3772,7 +3769,7 @@ dependencies = [
  "ena",
  "itertools 0.14.0",
  "lalrpop-util",
- "petgraph 0.7.1",
+ "petgraph",
  "regex",
  "regex-syntax",
  "sha3",
@@ -5780,18 +5777,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "petgraph"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
-dependencies = [
- "fixedbitset",
- "hashbrown 0.15.5",
- "indexmap 2.14.2",
- "serde",
-]
-
-[[package]]
 name = "phf"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6233,8 +6218,6 @@ dependencies = [
  "graphql-tools",
  "hive-router",
  "serde_json",
- "tracing-subscriber",
- "tracing-tree",
 ]
 
 [[package]]
@@ -8510,18 +8493,6 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-serde",
-]
-
-[[package]]
-name = "tracing-tree"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac87aa03b6a4d5a7e4810d1a80c19601dbe0f8a837e9177f23af721c7ba7beec"
-dependencies = [
- "nu-ansi-term",
- "tracing-core",
- "tracing-log",
- "tracing-subscriber",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
 use crate::query_planner::{
+    federation_spec::join_field::{OverrideLabel, Percentage},
     federation_spec::{
         demand_control::{CostDirective, ListSizeDirective},
         directives::{
@@ -20,7 +21,6 @@ use crate::query_planner::{
             RequiresScopesDirective,
         },
     },
-    graph::edge::{OverrideLabel, Percentage},
 };
 
 use super::{
