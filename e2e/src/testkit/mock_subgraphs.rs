@@ -195,7 +195,13 @@ impl SubgraphMock {
             Selection::Field(field) => {
                 let key = field.alias.clone().unwrap_or_else(|| field.name.clone());
                 let value = self.resolve_field(field, parent, variables, fragments);
-                out.insert(key, value);
+                // a key selected twice is one field with both selections, like a real subgraph
+                match out.get_mut(&key) {
+                    Some(existing) => merge_json(existing, value),
+                    None => {
+                        out.insert(key, value);
+                    }
+                }
             }
             Selection::InlineFragment(frag) => {
                 for sel in &frag.selection_set.items {
@@ -297,6 +303,29 @@ impl SubgraphMock {
                 .iter()
                 .all(|(k, v)| entity_obj.get(k).is_some_and(|ev| is_a_match(ev, v)))
         })
+    }
+}
+
+/// Merges the value of a key's second selection into its first: objects key by key, lists
+/// item by item, anything else is the same value twice.
+fn merge_json(into: &mut JsonValue, from: JsonValue) {
+    match (into, from) {
+        (JsonValue::Object(a), JsonValue::Object(b)) => {
+            for (k, v) in b {
+                match a.get_mut(&k) {
+                    Some(existing) => merge_json(existing, v),
+                    None => {
+                        a.insert(k, v);
+                    }
+                }
+            }
+        }
+        (JsonValue::Array(a), JsonValue::Array(b)) => {
+            for (x, y) in a.iter_mut().zip(b) {
+                merge_json(x, y);
+            }
+        }
+        _ => {}
     }
 }
 
