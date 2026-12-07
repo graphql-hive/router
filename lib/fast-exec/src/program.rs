@@ -522,6 +522,7 @@ pub struct Rep {
 /// `... on T` fields in a key: the types and their fields
 pub type OnType = (Box<[TypeId]>, Box<[RepField]>);
 
+#[derive(Clone)]
 pub struct RepField {
     /// `"name":`, as written into the representation
     pub out: Box<[u8]>,
@@ -866,6 +867,9 @@ struct Builder<'a, 's, 'o> {
     pos_types: &'a [TypeId],
     /// `narrow`'s answers by (field type, type set, type condition)
     narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
+    /// Some escaped field is asked for only on some object types (`Plan::unit_objs`): reps
+    /// may need splitting per object type
+    objs_narrowed: bool,
     masks: Vec<u64>,
     /// child lists by (group, class, field type)
     children_ids: FxMap<(u32, u32, TypeId), u32>,
@@ -955,6 +959,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             guard_ids: sc.guard_ids,
             pos_types: &[],
             narrowed: sc.narrowed,
+            objs_narrowed: p.unit_objs.values().any(|o| !o.is_empty()),
             masks: sc.masks,
             children_ids: sc.children_ids,
             cond_types: sc.cond_types,
@@ -1973,6 +1978,21 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// When entities of `types` are asked anything: the `... on T` parts of the fetches
     /// that match them.
     fn rep_when(&mut self, fetches: &[u32], types: &[TypeId]) -> When {
+        let parts = self.rep_parts(fetches, types)?;
+        self.when_of(parts)
+    }
+
+    /// `rep_when` for entities of one object type: escaped fields asked for only on other
+    /// object types don't count.
+    fn obj_when(&mut self, fetches: &[u32], obj: TypeId) -> When {
+        let parts = self.rep_parts(fetches, &[obj])?;
+        let w = cond::any_of_for(self.p, parts, &[obj]);
+        self.when_from(w)
+    }
+
+    /// The `... on T` parts of the fetches that match `types`, `None` when a fetch isn't split
+    /// by type (its own condition covers it).
+    fn rep_parts(&self, fetches: &[u32], types: &[TypeId]) -> Option<Vec<u32>> {
         let (p, s) = (self.p, self.s);
         let mut parts = Vec::new();
         for &f in fetches {
@@ -1986,11 +2006,16 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 }
             }
         }
-        self.when_of(parts)
+        Some(parts)
     }
 
     fn when_of(&mut self, nodes: impl IntoIterator<Item = u32>) -> When {
-        let w = cond::any_of(self.p, nodes)?;
+        let w = cond::any_of(self.p, nodes);
+        self.when_from(w)
+    }
+
+    fn when_from(&mut self, w: cond::RunsWhen) -> When {
+        let w = w?;
         let mut ids: Vec<u32> = Vec::with_capacity(w.len());
         for chain in w {
             let id = self.cond_of(&chain);
@@ -2206,6 +2231,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     fn reps(&mut self, fetches: &[u32], class: u32) -> Vec<Rep> {
         let (p, s) = (self.p, self.s);
         let mut out: Vec<Rep> = Vec::new();
+        let mut built: Vec<Vec<TypeId>> = Vec::new();
         for &f in fetches {
             let x = &p.fetches[f as usize];
             for r in &x.reps {
@@ -2217,7 +2243,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 types.sort_unstable();
                 types.dedup();
                 // the first rep of a type set wins, the rest aren't built at all
-                if out.iter().any(|o| *o.types == *types) {
+                if self.objs_narrowed {
+                    // split reps don't hold the whole set: remember it apart
+                    if built.contains(&types) {
+                        continue;
+                    }
+                    built.push(types.clone());
+                } else if out.iter().any(|o| *o.types == *types) {
                     continue;
                 }
                 let mut fields = Vec::new();
@@ -2231,23 +2263,70 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     let sel = &s.requires[&(*q, x.sg)];
                     self.rep_fields(sel, class, true, &mut fields);
                 }
-                let names = types.iter().map(|&t| quoted(s.type_name(t))).collect();
                 let when = self.rep_when(fetches, &types);
                 let send_as = if s.is_iobj(r.ty, x.sg) {
                     quoted(s.type_name(r.ty))
                 } else {
                     Box::default()
                 };
-                out.push(Rep {
-                    names,
-                    types: types.into(),
-                    fields: fields.into(),
-                    when,
-                    send_as,
-                });
+                let Some(groups) = self.split_by_when(fetches, &types, &when) else {
+                    out.push(Rep {
+                        names: types.iter().map(|&t| quoted(s.type_name(t))).collect(),
+                        types: types.into(),
+                        fields: fields.into(),
+                        when,
+                        send_as,
+                    });
+                    continue;
+                };
+                let fields: Box<[RepField]> = fields.into();
+                for (types, when) in groups {
+                    out.push(Rep {
+                        names: types.iter().map(|&t| quoted(s.type_name(t))).collect(),
+                        types: types.into(),
+                        fields: fields.clone(),
+                        when,
+                        send_as: send_as.clone(),
+                    });
+                }
             }
         }
         out
+    }
+
+    /// One rep per group of object types whose entities are asked for under the same
+    /// conditions: an object type no switched-on part asks about isn't sent. Abstract types
+    /// stay with the conditions of the whole set. `None`: one rep for all of `types`.
+    fn split_by_when(
+        &mut self,
+        fetches: &[u32],
+        types: &[TypeId],
+        when: &When,
+    ) -> Option<Vec<(Vec<TypeId>, When)>> {
+        if !self.objs_narrowed || when.is_none() {
+            return None;
+        }
+        let s = self.s;
+        let mut groups: Vec<(Vec<TypeId>, When)> = Vec::new();
+        let mut rest = Vec::new();
+        for &t in types {
+            if !s.is_object(t) {
+                rest.push(t);
+                continue;
+            }
+            let w = self.obj_when(fetches, t);
+            match groups.iter_mut().find(|g| g.1 == w) {
+                Some(g) => g.0.push(t),
+                None => groups.push((vec![t], w)),
+            }
+        }
+        if groups.len() < 2 {
+            return None;
+        }
+        if !rest.is_empty() {
+            groups.push((rest, when.clone()));
+        }
+        Some(groups)
     }
 
     fn rep_fields(&mut self, sel: &KeySel, class: u32, nullable: bool, out: &mut Vec<RepField>) {

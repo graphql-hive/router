@@ -3,7 +3,7 @@
 
 use crate::op::{Op, Span};
 use crate::plan::{cond_dirs, PKind, Plan};
-use crate::schema::NONE;
+use crate::schema::{TypeId, NONE};
 
 /// Holds when variable `var` is `want`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
@@ -23,7 +23,7 @@ pub type RunsWhen<'o> = Option<Vec<Chain<'o>>>;
 pub fn runs_when<'o>(p: &Plan<'_, 'o>, n: u32) -> RunsWhen<'o> {
     let mut out = Vec::new();
     let mut chain = Vec::new();
-    if walk(p, n, &mut chain, &mut out) {
+    if walk(p, n, &mut chain, &mut out, &all) {
         return None;
     }
     Some(tidy(out))
@@ -34,16 +34,48 @@ pub fn any_of<'o>(p: &Plan<'_, 'o>, nodes: impl IntoIterator<Item = u32>) -> Run
     let mut out = Vec::new();
     for n in nodes {
         let mut chain = Vec::new();
-        if walk(p, n, &mut chain, &mut out) {
+        if walk(p, n, &mut chain, &mut out, &all) {
             return None;
         }
     }
     Some(tidy(out))
 }
 
+/// When any of `nodes` runs for an entity of one of `objs`: an escaped field asked for only
+/// on other object types (`Plan::unit_objs`) doesn't count.
+pub fn any_of_for<'o>(
+    p: &Plan<'_, 'o>,
+    nodes: impl IntoIterator<Item = u32>,
+    objs: &[TypeId],
+) -> RunsWhen<'o> {
+    let keep = |n: u32, unit: u32| match p.unit_objs.get(&(n, unit)) {
+        Some(on) if !on.is_empty() => on.iter().any(|t| objs.contains(t)),
+        _ => true,
+    };
+    let mut out = Vec::new();
+    for n in nodes {
+        let mut chain = Vec::new();
+        if walk(p, n, &mut chain, &mut out, &keep) {
+            return None;
+        }
+    }
+    Some(tidy(out))
+}
+
+#[inline(always)]
+fn all(_: u32, _: u32) -> bool {
+    true
+}
+
 /// Pushes a chain per way a field below `n` is asked for, under `chain`.
 /// `true` as soon as one is asked for unconditionally (the whole thing always runs).
-fn walk<'o>(p: &Plan<'_, 'o>, n: u32, chain: &mut Chain<'o>, out: &mut Vec<Chain<'o>>) -> bool {
+fn walk<'o, K: Fn(u32, u32) -> bool>(
+    p: &Plan<'_, 'o>,
+    n: u32,
+    chain: &mut Chain<'o>,
+    out: &mut Vec<Chain<'o>>,
+    keep: &K,
+) -> bool {
     let op = p.op;
     for c in p.children(n) {
         let mark = chain.len();
@@ -56,17 +88,18 @@ fn walk<'o>(p: &Plan<'_, 'o>, n: u32, chain: &mut Chain<'o>, out: &mut Vec<Chain
             PKind::Added(_) | PKind::Req(_) => leaf(chain, out),
             PKind::Inline(iid) => {
                 let inl = &op.inlines[iid as usize];
-                push_dirs(op, inl.dirs, false, chain) && walk(p, c, chain, out)
+                push_dirs(op, inl.dirs, false, chain) && walk(p, c, chain, out, keep)
             }
-            PKind::On(_) => walk(p, c, chain, out),
-            PKind::Cond(span) => push_dirs(op, span, false, chain) && walk(p, c, chain, out),
-            PKind::Not(span) => push_dirs(op, span, true, chain) && walk(p, c, chain, out),
+            PKind::On(_) => walk(p, c, chain, out, keep),
+            PKind::Cond(span) => push_dirs(op, span, false, chain) && walk(p, c, chain, out, keep),
+            PKind::Not(span) => push_dirs(op, span, true, chain) && walk(p, c, chain, out, keep),
             PKind::Spread(v, sid) => {
                 let root = p.variants[v as usize].root;
                 push_dirs(op, op.spreads[sid as usize].dirs, false, chain)
-                    && piece(p, root, chain, out)
+                    && piece(p, root, chain, out, keep)
             }
-            PKind::Shared(root, _) | PKind::Unit(root, _) => piece(p, root, chain, out),
+            PKind::Shared(root, _) => piece(p, root, chain, out, keep),
+            PKind::Unit(root, _) => keep(n, root) && piece(p, root, chain, out, keep),
         };
         chain.truncate(mark);
         if ok {
@@ -76,12 +109,18 @@ fn walk<'o>(p: &Plan<'_, 'o>, n: u32, chain: &mut Chain<'o>, out: &mut Vec<Chain
     false
 }
 
-fn piece<'o>(p: &Plan<'_, 'o>, root: u32, chain: &mut Chain<'o>, out: &mut Vec<Chain<'o>>) -> bool {
+fn piece<'o, K: Fn(u32, u32) -> bool>(
+    p: &Plan<'_, 'o>,
+    root: u32,
+    chain: &mut Chain<'o>,
+    out: &mut Vec<Chain<'o>>,
+    keep: &K,
+) -> bool {
     // the printer skips a piece nothing in was needed
     if p.nodes[root as usize].first == NONE {
         return false;
     }
-    walk(p, root, chain, out)
+    walk(p, root, chain, out, keep)
 }
 
 /// A field is asked for under `chain`: `true` when that's always.

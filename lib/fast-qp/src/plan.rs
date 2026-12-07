@@ -415,6 +415,10 @@ pub struct Plan<'s, 'o> {
     query_memo: FxMap<(Sg, u32, u32), u32>,
     replayed: FxMap<(u32, u32, u32, u32, TypeId, TypeId), ()>,
     unit_memo: FxMap<(u32, Sg, TypeId), (u32, (u32, u32))>,
+    /// (node, unit) of an escaped field on an abstract entity type: the object types it was
+    /// asked for there, empty for all of them. Entities of other types don't need its
+    /// conditions to hold (see `cond::any_of_for`).
+    pub unit_objs: FxMap<(u32, u32), Vec<TypeId>>,
     /// (written parent field, keyless escape it lifts)
     chains: Vec<(u32, u32)>,
     chain_memo: FxMap<(u32, u32, Sg), u32>,
@@ -581,6 +585,7 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         same_field: map_for(op.fields.len() * 12),
         replayed: map_for(op.fields.len() * 4),
         unit_memo: FxMap::default(),
+        unit_objs: FxMap::default(),
         chains: Vec::new(),
         chain_memo: FxMap::default(),
         stashed: FxMap::default(),
@@ -3812,6 +3817,27 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.escape_at(c, e);
     }
 
+    /// Widens what object types the unit at `node` is asked for by an escape sitting on
+    /// `at` (NONE: an abstract position, all of them). Only narrowed units get an entry: one
+    /// placed here before without an entry was asked for on all types.
+    #[inline]
+    fn note_unit_objs(&mut self, node: u32, unit: u32, at: TypeId) {
+        if let Some(objs) = self.unit_objs.get_mut(&(node, unit)) {
+            if at == NONE {
+                objs.clear();
+            } else if !objs.is_empty() && !objs.contains(&at) {
+                objs.push(at);
+            }
+            return;
+        }
+        if at == NONE {
+            return;
+        }
+        let before = self.same_field.contains_key(&(node, unit | 1 << 30));
+        self.unit_objs
+            .insert((node, unit), if before { Vec::new() } else { vec![at] });
+    }
+
     /// Records the escape (inside a fragment) or plans it now (in a fetch).
     fn escape_at(&mut self, c: Ctx, e: Escape) {
         if c.fetch == NONE {
@@ -3869,6 +3895,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         // The escaped field is planned once per (field, subgraph, type) like a
         // fragment; here we only point at it and replay its own escapes.
         let (unit, (a, b)) = self.escape_unit(e.field, e.sg, e.ty);
+        if (e.at != NONE || !self.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
+            self.note_unit_objs(node, unit, e.at);
+        }
         if here || e.req || e.hop || e.query || e.defer != NONE {
             self.unsplit.insert(ef, ());
         } else {
