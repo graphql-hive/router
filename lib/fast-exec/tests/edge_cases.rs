@@ -404,3 +404,70 @@ type B implements I @join__implements(graph: A, interface: "I") @join__type(grap
     let out = String::from_utf8(run.finish().0).unwrap();
     assert_eq!(out, r#"{"data":{"t":[{"x":10},{"x":20}]}}"#);
 }
+
+#[test]
+fn an_entity_is_sent_only_for_the_parts_that_ask_about_its_type() {
+    // `eur` lives on the interface object, so the `... on Cat` narrowing can't go into the
+    // `pricing` query: the representations have to leave Dogs out when only that part is on
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  PRICING @join__graph(name: "pricing", url: "")
+  SHOP @join__graph(name: "shop", url: "")
+}
+interface Node
+  @join__type(graph: PRICING, key: "id", isInterfaceObject: true)
+  @join__type(graph: SHOP, key: "id")
+{
+  id: ID!
+  eur: Int! @join__field(graph: PRICING)
+}
+type Cat implements Node @join__implements(graph: SHOP, interface: "Node") @join__type(graph: SHOP, key: "id") {
+  id: ID!
+  eur: Int! @join__field
+}
+type Dog implements Node @join__implements(graph: SHOP, interface: "Node") @join__type(graph: SHOP, key: "id") {
+  id: ID!
+  eur: Int! @join__field
+}
+type Query @join__type(graph: PRICING) @join__type(graph: SHOP) {
+  things: [Node!]! @join__field(graph: SHOP)
+}
+"#;
+    let s = schema::load(SDL).unwrap();
+    let query = "query($x: Boolean!, $y: Boolean!) { things { id \
+        ... on Node @include(if: $x) { eur } \
+        ... on Node @include(if: $y) { ... on Cat { eur } } } }";
+    let o = op::parse(query, &s).unwrap();
+    let p = plan::plan(&s, &o);
+    let reqs = print::requests(&p);
+    let program = fast_exec::build(&s, &p, &reqs);
+    let sent = |variables: &[u8]| {
+        let mut run = Run::new(&program, &s, variables);
+        let (mut out, mut sent) = (Vec::new(), String::new());
+        while !run.is_done() {
+            out.clear();
+            run.ready(&mut out);
+            for Outgoing { request, body } in out.drain(..) {
+                let body = String::from_utf8(body).unwrap();
+                let answer = if body.contains("_entities") {
+                    sent = body;
+                    r#"{"data":{"_entities":[{"eur":1},{"eur":2}]}}"#
+                } else {
+                    r#"{"data":{"things":[{"__typename":"Cat","id":"c1"},{"__typename":"Dog","id":"d1"}]}}"#
+                };
+                run.complete(request, Bytes::from(answer));
+            }
+        }
+        sent
+    };
+    let both = sent(br#"{"x":true,"y":true}"#);
+    assert!(
+        both.contains(r#""id":"c1""#) && both.contains(r#""id":"d1""#),
+        "{both}"
+    );
+    let cats = sent(br#"{"x":false,"y":true}"#);
+    assert!(cats.contains(r#""id":"c1""#), "{cats}");
+    assert!(!cats.contains(r#""id":"d1""#), "{cats}");
+    assert_eq!(sent(br#"{"x":false,"y":false}"#), "");
+}
