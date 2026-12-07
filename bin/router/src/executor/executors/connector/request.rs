@@ -23,7 +23,7 @@ pub(super) fn build(
     connect: &ConnectHttp,
     effective_headers: &[Header],
     incoming: &HeaderMap,
-    vars: &Variables,
+    vars: &Variables<'_>,
     count: &mut usize,
     configure_headers: impl FnOnce(&mut HeaderMap) -> Result<(), &'static str>,
 ) -> Result<Request<Full<Bytes>>, String> {
@@ -73,7 +73,7 @@ pub(super) fn build(
 
 fn render(
     template: &StringTemplate,
-    vars: &Variables,
+    vars: &Variables<'_>,
     mode: TemplateMode,
     count: &mut usize,
 ) -> Result<String, RenderError> {
@@ -88,7 +88,7 @@ fn uri(
     source: Option<&SourceHttp>,
     override_url: Option<&Uri>,
     connect: &ConnectHttp,
-    vars: &Variables,
+    vars: &Variables<'_>,
     count: &mut usize,
 ) -> Result<Uri, String> {
     let connect_url = render(&connect.url, vars, TemplateMode::Url, count)
@@ -162,7 +162,7 @@ fn uri(
 fn path_segments(
     path: &mut String,
     sel: Option<&Selection>,
-    vars: &Variables,
+    vars: &Variables<'_>,
     count: &mut usize,
 ) -> Result<(), &'static str> {
     if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars, count)) {
@@ -186,7 +186,7 @@ fn query_separator(query: &mut String) {
 fn query_params(
     query: &mut String,
     sel: Option<&Selection>,
-    vars: &Variables,
+    vars: &Variables<'_>,
     count: &mut usize,
 ) -> Result<(), &'static str> {
     if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars, count)) {
