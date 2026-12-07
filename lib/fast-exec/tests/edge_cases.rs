@@ -591,3 +591,24 @@ type O @join__type(graph: A) { x: Int y: Int }
         "{sent:?}"
     );
 }
+
+#[test]
+fn an_object_of_an_inaccessible_type_is_nulled() {
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+}
+type Query @join__type(graph: A) { t: [I] @join__field(graph: A) }
+interface I @join__type(graph: A) { v: Int }
+type Shown implements I @join__implements(graph: A, interface: "I") @join__type(graph: A) { v: Int }
+type Hidden implements I @join__implements(graph: A, interface: "I") @join__type(graph: A) @inaccessible { v: Int }
+"#;
+    let out = run_on(
+        SDL,
+        "{ t { __typename v } }".into(),
+        b"{}",
+        r#"{"data":{"t":[{"__typename":"Shown","v":1},{"__typename":"Hidden","v":2}]}}"#,
+    );
+    assert_eq!(out, r#"{"data":{"t":[{"__typename":"Shown","v":1},null]}}"#);
+}

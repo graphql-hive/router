@@ -49,6 +49,8 @@ pub struct TypeDef {
     pub possible: Vec<(TypeId, Sg)>,
     /// subgraphs that see this interface as an object type (@interfaceObject)
     pub iobj: Vec<Sg>,
+    /// `@inaccessible`: clients never see an object of this type
+    pub hidden: bool,
 }
 
 pub const F_LIST: u8 = 1;
@@ -382,6 +384,8 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
                         }
                         parse_dirs(&mut lx, &mut dirs);
                         let tid = add_type(&mut s, name, kind);
+                        s.types[tid as usize].hidden =
+                            dirs.iter().any(|d| d.name == "inaccessible");
                         type_dirs(&mut s, &mut p, &graph_ids, tid, &dirs);
                         match kw {
                             "type" | "interface" => {
@@ -551,6 +555,7 @@ fn add_type<'a>(s: &mut Schema<'a>, name: &'a str, kind: Kind) -> TypeId {
         keys: Vec::new(),
         possible: Vec::new(),
         iobj: Vec::new(),
+        hidden: false,
     });
     s.type_of_name.insert(n, id);
     id
