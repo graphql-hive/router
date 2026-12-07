@@ -6,7 +6,7 @@ use bytes::Bytes;
 use fast_qp::lex::FxMap;
 use fast_qp::schema::{Schema, TypeId, NONE};
 
-use crate::fast_exec::parse::{self, parse_body};
+use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::fast_exec::program::{
     Alias, CtxVar, Path, Program, RepField, RequestKind, Step, TypeSplit, When, GROUP_WAVES,
     NO_CLASS, NO_FIELD, NO_SET,
@@ -14,7 +14,7 @@ use crate::fast_exec::program::{
 
 /// A part's group value: copies for several waves, starting at the wave below the bit
 const COPIES: u32 = 1 << 31;
-use crate::fast_exec::store::{Arena, Cell};
+use crate::executor::response::storage::{Arena, Cell};
 
 /// One group of @fromContext values of a request sent in parts
 #[derive(Default)]
@@ -144,9 +144,10 @@ impl<'p, 's> Run<'p, 's> {
         let n = program.requests.len();
         let mut arena = Arena::take();
         let mut s = std::mem::take(&mut arena.run);
-        arena
-            .guesses
-            .resize(program.guesses as usize, crate::fast_exec::store::NO_GUESS);
+        arena.guesses.resize(
+            program.guesses as usize,
+            crate::executor::response::storage::NO_GUESS,
+        );
         s.var_spans.resize(program.vars.len(), None);
         s.cond_ok.resize(program.conds.len(), true);
         s.state.resize(n, State::Waiting);
