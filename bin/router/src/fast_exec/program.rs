@@ -1356,11 +1356,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         // (fetch with the wanted fields, its position, fetch with the representation's fields
         // there); paths get built only for the ones that make it
         let mut found: Vec<(u32, usize, u32)> = Vec::new();
-        // from `earlier` only the objects at the fetch's own path: the planner keeps apart
-        // just the entity fetches a later one can copy whole from
+        // `earlier`: root fetches whole, and `n + f` for just the objects at entity fetch
+        // `f`'s own path (the planner keeps apart only entity fetches a later one copies from)
         let n = p.fetches.len() as u32;
         let all = from.iter().copied();
-        for slot in all.chain(earlier.iter().map(|&f| n + f)) {
+        for slot in all.chain(earlier.iter().copied()) {
             self.positions_of(slot);
             let Some(len) = self.positions[slot as usize].as_ref().map(|x| x.at.len()) else {
                 continue;
@@ -1761,25 +1761,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 let mut aliases = Vec::with_capacity(r.aliases.len());
                 let single = r.aliases.len() == 1;
                 let mut data_keys = Vec::with_capacity(r.aliases.len());
-                // what the request's dependencies fetch, the same for every alias, and the
-                // top entity fetches of earlier-wave requests to the same subgraph: copying from
-                // one of those makes the request wait for it too, which can't make it later
-                // than its wave
+                // what the request's dependencies fetch, the same for every alias, and some
+                // fetches of earlier-wave requests (below): copying from one of those makes the
+                // request wait for it too, which can't make it later than its wave
                 let sources: Vec<u32> = (0..p.fetches.len() as u32)
                     .filter(|&f| self.reuse && closure[owner[f as usize] as usize])
                     .collect();
+                // as `reuse` takes them: a fetch, or `n + fetch` for an entity fetch's own path
+                let n = p.fetches.len() as u32;
                 let mut earlier = Vec::new();
                 for (j, e) in requests.iter().enumerate().filter(|_| self.reuse) {
-                    let sg = p.fetches[e.aliases[0].fetches[0] as usize].sg;
-                    if closure[j] || e.wave >= r.wave || sg != first.sg {
+                    if closure[j] || e.wave >= r.wave {
                         continue;
                     }
-                    let fs = e.aliases.iter().flat_map(|a| &a.fetches);
-                    // right below a root fetch, as the planner counts sources
-                    earlier.extend(fs.filter(|&&f| {
+                    // root fetches whole, from any subgraph; entity fetches to the same
+                    // subgraph right below one (as the planner counts sources), only the
+                    // objects at their own path: see `reuse`
+                    for &f in e.aliases.iter().flat_map(|a| &a.fetches) {
                         let x = &p.fetches[f as usize];
-                        x.is_entity() && !p.fetches[x.parent as usize].is_entity()
-                    }));
+                        if !x.is_entity() {
+                            earlier.push(f);
+                        } else if x.sg == first.sg && !p.fetches[x.parent as usize].is_entity() {
+                            earlier.push(n + f);
+                        }
+                    }
                 }
                 let mut used = Vec::new();
                 let mut name = String::new();
