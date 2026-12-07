@@ -128,6 +128,17 @@ impl Planner {
         parsed_supergraph: &schema::Document<'static, String>,
         options: QueryPlannerOptions,
     ) -> Result<Self, PlannerError> {
+        let (state, connectors) = Self::prepare_supergraph_state(parsed_supergraph)?;
+        let mut planner = Self::new_from_supergraph_state(state, parsed_supergraph, options)?;
+        planner.connectors = connectors.map(Arc::new);
+        Ok(planner)
+    }
+
+    /// Loads connectors from the supergraph and returns the planning state, with each connector
+    /// expanded into its own synthetic subgraph, together with the connector metadata.
+    pub fn prepare_supergraph_state(
+        parsed_supergraph: &schema::Document<'static, String>,
+    ) -> Result<(SupergraphState, Option<ConnectorDefinitions>), PlannerError> {
         let mut connectors = ConnectorDefinitions::from_supergraph(parsed_supergraph)?;
         let state = if let Some(connectors) = connectors.as_mut() {
             let (expanded, synthetic) = expand(parsed_supergraph, connectors)?;
@@ -136,9 +147,7 @@ impl Planner {
         } else {
             SupergraphState::new(parsed_supergraph)
         };
-        let mut planner = Self::new_from_supergraph_state(state, parsed_supergraph, options)?;
-        planner.connectors = connectors.map(Arc::new);
-        Ok(planner)
+        Ok((state, connectors))
     }
 
     /// Builds the planner from prepared state, using the document only for the consumer schema.
