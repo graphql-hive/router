@@ -1,9 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use graphql_tools::{
-    parser::parse_query,
-    static_graphql::{query as gql, schema::InputValue},
-};
+use graphql_tools::static_graphql::{query as gql, schema::InputValue};
 use serde_json::{Map, Value};
 
 use crate::executor::{
@@ -12,16 +9,16 @@ use crate::executor::{
 
 use super::{ConnectorFailure, InputObjects};
 
-pub(super) struct Operation {
-    document: gql::Document,
+pub(super) struct Operation<'a> {
+    document: &'a gql::Document,
     variables: Map<String, Value>,
 }
 
-impl Operation {
-    pub(super) fn parse(request: &SubgraphExecutionRequest<'_>) -> Result<Self, ConnectorFailure> {
-        let document = parse_query::<String>(request.query)
-            .map_err(|_| ConnectorFailure::Request)?
-            .into_static();
+impl<'doc> Operation<'doc> {
+    pub(super) fn new(
+        document: &'doc gql::Document,
+        request: &SubgraphExecutionRequest<'_>,
+    ) -> Result<Self, ConnectorFailure> {
         let mut variables = Map::new();
         if let Some(values) = &request.variables {
             for (&name, value) in values {
@@ -292,7 +289,7 @@ impl Operation {
 }
 
 fn coerce(
-    operation: &Operation,
+    operation: &Operation<'_>,
     input_objects: &InputObjects,
     value: Value,
     ty: &gql::Type,
@@ -347,6 +344,7 @@ mod tests {
             utils::parsing::parse_schema,
         },
     };
+    use graphql_tools::parser::parse_query;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -356,7 +354,7 @@ mod tests {
             "type Query { result: Result } type Result { child: Child } type Child { name: String detail: String }",
         ))).schema_metadata();
         let operation = Operation {
-            document: parse_query::<String>(
+            document: &parse_query::<String>(
                 r#"
                 query ($hide: Boolean!) {
                     omitted: result @skip(if: $hide) { child { name } }
@@ -397,7 +395,7 @@ mod tests {
         )))
         .schema_metadata();
         let operation = Operation {
-            document: parse_query::<String>(
+            document: &parse_query::<String>(
                 r#"{
                 entries { id kind: __typename ... on Book { name: title } }
                 results { ... on Note { kind: __typename content: text } ...BookResult }
@@ -447,7 +445,7 @@ mod tests {
     #[test]
     fn coerces_input_object_defaults_recursively_but_preserves_explicit_null() {
         let operation = Operation {
-            document: parse_query::<String>("{ search(filter: { name: null }) }")
+            document: &parse_query::<String>("{ search(filter: { name: null }) }")
                 .unwrap()
                 .into_static(),
             variables: Map::new(),

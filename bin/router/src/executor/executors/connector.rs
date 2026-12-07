@@ -37,10 +37,13 @@ use crate::{
             subgraph_response::SubgraphResponse,
         },
     },
-    query_planner::connectors::{
-        expand::SyntheticSubgraph,
-        mapping::{Selection, Variables},
-        Connector, ConnectorGraph, Header, HeaderValue, Source,
+    query_planner::{
+        ast::operation::SubgraphFetchOperation,
+        connectors::{
+            expand::SyntheticSubgraph,
+            mapping::{Selection, Variables},
+            Connector, ConnectorGraph, Header, HeaderValue, Source,
+        },
     },
     telemetry::{
         logging::targets,
@@ -158,11 +161,15 @@ impl ConnectorExecutor {
     pub(super) async fn execute(
         &self,
         request: SubgraphExecutionRequest<'_>,
+        fetch: &SubgraphFetchOperation,
         timeout: Option<Duration>,
         state: &ConnectorOperationState,
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
-        let operation = operation::Operation::parse(&request)
+        let document = fetch
+            .parsed_document()
+            .ok_or_else(|| connector_error("Invalid connector operation"))?;
+        let operation = operation::Operation::new(document, &request)
             .map_err(|_| connector_error("Invalid connector operation"))?;
         let (mutation, selections, _) = operation
             .root()
