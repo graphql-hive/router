@@ -3,8 +3,9 @@
 //! field that ends up null cuts the output back to where its object started and nulls that
 //! object instead, up to the nearest nullable place.
 
+use crate::executor::projection::plan::layout::{EntryKind, Layout, KEY_WINDOW, NO_DUP};
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{EntryKind, Layout, KEY_WINDOW, NO_DUP, NO_FIELD};
+use crate::fast_exec::program::NO_FIELD;
 use crate::fast_exec::run::{write_cell_raw, Run};
 use fast_qp::schema::{TypeId, NONE};
 
@@ -159,7 +160,7 @@ impl Writer<'_, '_, '_> {
     /// Writes `cell` at list level `level` of entry `e`.
     fn value(
         &mut self,
-        e: &crate::fast_exec::program::Entry,
+        e: &crate::executor::projection::plan::layout::Entry,
         cell: Cell,
         level: u8,
         out: &mut Vec<u8>,

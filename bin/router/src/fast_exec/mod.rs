@@ -3,7 +3,6 @@
 
 pub mod program;
 pub mod run;
-pub mod write;
 
 pub use program::{build, build_with_reuse, Program};
 pub use run::{Completion, Outgoing, PathSeg, Run};

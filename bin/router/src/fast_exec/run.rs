@@ -292,7 +292,7 @@ impl<'p, 's> Run<'p, 's> {
                 .enumerate()
                 .any(|(j, r)| self.s.state[j] == State::Done && r.root_cells.contains(&cell))
         };
-        crate::fast_exec::write::root_is_null(self, done)
+        crate::executor::projection::response::root_is_null(self, done)
     }
 
     fn finish_request(&mut self, i: u32) {
@@ -1357,7 +1357,8 @@ impl<'p, 's> Run<'p, 's> {
                 .object(self.program.widths[class as usize] as usize);
             self.root = Cell::Object { class, first };
         }
-        let error_count = crate::fast_exec::write::response(&mut self, extensions, &mut out);
+        let error_count =
+            crate::executor::projection::response::response(&mut self, extensions, &mut out);
         self.program
             .output_hint
             .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1399,7 +1400,7 @@ pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
         Cell::Missing | Cell::Null => out.extend_from_slice(b"null"),
         Cell::True => out.extend_from_slice(b"true"),
         Cell::False => out.extend_from_slice(b"false"),
-        Cell::Raw(span) => crate::fast_exec::write::put(out, arena.json(span)),
+        Cell::Raw(span) => crate::executor::projection::response::put(out, arena.json(span)),
         // a list of scalars, or a custom scalar that's an array
         Cell::List { start, len } => {
             out.push(b'[');
