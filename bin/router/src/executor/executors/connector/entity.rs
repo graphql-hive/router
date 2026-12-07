@@ -31,7 +31,7 @@ impl ConnectorExecutor {
         &self,
         operation: &'a Operation<'_>,
         groups: Vec<(&'a str, Vec<&'a gql::Field>)>,
-        base_vars: &Variables,
+        base_vars: &Variables<'_>,
         invocation: &Invocation<'_>,
     ) -> Result<(Map<String, Value>, Vec<GraphQLError>), SubgraphExecutorError> {
         let connector = &self.connector;

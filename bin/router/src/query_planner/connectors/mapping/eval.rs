@@ -8,7 +8,34 @@ use super::{Coalesce, Expr, Head, Member, Selection, Step};
 
 /// Values supplied by the caller for named Connector variables, without their `$` prefix.
 /// Evaluation never accesses the environment or request data directly.
-pub type Variables = HashMap<String, Value>;
+#[derive(Clone, Default)]
+pub struct Variables<'a>(HashMap<String, Cow<'a, Value>>);
+
+impl<'a> Variables<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, name: String, value: Value) {
+        self.0.insert(name, Cow::Owned(value));
+    }
+
+    pub fn insert_borrowed(&mut self, name: String, value: &'a Value) {
+        self.0.insert(name, Cow::Borrowed(value));
+    }
+
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.0.get(name).map(Cow::as_ref)
+    }
+}
+
+impl<const N: usize> From<[(String, Value); N]> for Variables<'_> {
+    fn from(values: [(String, Value); N]) -> Self {
+        Self(HashMap::from(
+            values.map(|(name, value)| (name, Cow::Owned(value))),
+        ))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProblemKind {
@@ -29,7 +56,7 @@ pub struct Problem {
 
 impl Selection {
     /// Evaluates this selection. Missing output is `None`, distinct from JSON null.
-    pub fn apply(&self, input: &Value, variables: &Variables) -> (Option<Value>, Vec<Problem>) {
+    pub fn apply(&self, input: &Value, variables: &Variables<'_>) -> (Option<Value>, Vec<Problem>) {
         let mut eval = Eval {
             variables,
             locals: Vec::new(),
@@ -107,7 +134,7 @@ impl<'a> Scope<'a> {
 }
 
 pub(super) struct Eval<'a> {
-    variables: &'a Variables,
+    variables: &'a Variables<'a>,
     pub(super) locals: Vec<(String, Rc<Value>)>,
     pub(super) problems: Vec<Problem>,
 }

@@ -103,7 +103,7 @@ pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, String> 
 pub(super) fn failure(
     executor: &ConnectorExecutor,
     failure: ConnectorFailure,
-    response: Option<(u16, &Value, &Variables)>,
+    response: Option<(u16, &Value, &Variables<'_>)>,
     count: &mut usize,
 ) -> GraphQLError {
     let (message, code) = match failure {
