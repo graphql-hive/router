@@ -8,16 +8,15 @@
 //! - **Requests**: the printed texts, ready to send, their dependencies, conditions, and for
 //!   entity requests per alias the paths to the entity targets and how to write their
 //!   representations.
-//! - **Client layouts**: per (selection, store class, concrete type), the response keys in the
-//!   order the spec's field collection gives them, each with its store cell, its condition and
-//!   what kind of value it is. The writer walks these, never the data.
+//! - **Client layouts**: how to write the client response, see `executor/projection/plan/layout.rs`.
 
+use crate::executor::projection::plan::layout::{Children, Layout, LayoutBufs};
 use fast_qp::cond::{self, Atom};
 use fast_qp::lex::FxMap;
 use fast_qp::op::{Op, Sel, Span};
 use fast_qp::plan::{req_alias, typed_alias, PKind, Plan};
 use fast_qp::print::{KeyStep, Request as Printed};
-use fast_qp::schema::{KeySel, Kind, Schema, TypeId, NONE};
+use fast_qp::schema::{KeySel, Schema, TypeId, NONE};
 
 pub const NO_FIELD: u16 = u16::MAX;
 /// No type set: a step that keeps every object
@@ -25,8 +24,6 @@ pub const NO_SET: u32 = u32::MAX;
 pub const NO_CLASS: u32 = u32::MAX;
 /// A condition that never holds (`@include(if: false)`, or `$a` and `!$a`)
 pub const NEVER: u32 = u32::MAX;
-/// `"key":` padded to a fixed window, written with one fixed-size copy
-pub const KEY_WINDOW: usize = 24;
 
 pub struct Program {
     pub classes: Vec<Class>,
@@ -546,55 +543,6 @@ pub struct RepField {
     pub nullable: bool,
 }
 
-/// One object of the client response. Shared by every concrete type that ends up with the same
-/// entries, so the writer gets the type from the child list.
-pub struct Layout {
-    pub entries: Box<[Entry]>,
-    /// Slots of keys that may be written at more than one place (see `Entry::dup`)
-    pub dups: u16,
-}
-
-pub const NO_DUP: u16 = u16::MAX;
-
-pub struct Entry {
-    pub key: [u8; KEY_WINDOW],
-    /// Length of `,"key":`, 0 when it doesn't fit the window (then `long_key` has it). The
-    /// writer writes every key with its comma and turns the first one into the `{`.
-    pub key_len: u8,
-    pub kind: EntryKind,
-    /// List depth of the field's type
-    pub depth: u8,
-    /// Bit `i`: level `i` is non-null (0 the field, `depth` the items)
-    pub non_null: u16,
-    /// The cell in the store class, `NO_FIELD` when nothing writes it
-    pub field: u16,
-    /// Condition id, 0 always
-    pub cond: u32,
-    /// The object types it's written for (`Program::guards`), 0 every type
-    pub types: u32,
-    /// A key written at its first place that holds: the slot that says it's written
-    pub dup: u16,
-    /// `Children` index of an object, enum index of an enum
-    pub child: u32,
-    pub long_key: Option<Box<[u8]>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EntryKind {
-    Typename,
-    Scalar,
-    Enum,
-    Object,
-}
-
-pub struct Children {
-    /// The layout, one for every concrete type
-    pub layout: u32,
-    /// The field's type: the value is one of its `Schema::possible_all`. `NONE` where the
-    /// store keeps no objects.
-    pub ty: TypeId,
-}
-
 // ---------------------------------------------------------------------------------------------
 
 pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> Program {
@@ -759,69 +707,6 @@ scratch! {
     layout_bufs: Vec<Box<LayoutBufs>>,
 }
 
-/// One part of a key's places: (places mask, field definition, its types)
-/// A field's definition on `t`: name, and return type mixed with list shape and nullability.
-/// `None` when `t` has no such field
-#[inline]
-fn def_sig(s: &Schema, t: TypeId, nm: u32) -> Option<(u32, u32)> {
-    if nm == s.typename {
-        return Some((nm, NONE));
-    }
-    let f = &s.fields[s.field(t, nm)? as usize];
-    Some((
-        nm,
-        f.ret ^ ((f.flags >> fast_qp::schema::LIST_SHIFT) as u32) << 24 ^ (f.non_null as u32) << 16,
-    ))
-}
-
-/// The first place in `mask` whose condition always holds
-fn first_always(mask: &[u64], kg: &[(u32, u32)], occ: &[(u32, u32, u32)]) -> Option<usize> {
-    for (wi, &word) in mask.iter().enumerate() {
-        let mut bits = word;
-        while bits != 0 {
-            let b = wi * 64 + bits.trailing_zeros() as usize;
-            if occ[kg[b].1 as usize].1 == 0 {
-                return Some(b);
-            }
-            bits &= bits - 1;
-        }
-    }
-    None
-}
-
-/// Clears every bit of `mask` after bit `b`
-fn clear_after(mask: &mut [u64], b: usize) {
-    let (word, bit) = (b / 64, b % 64);
-    if bit < 63 {
-        mask[word] &= (1u64 << (bit + 1)) - 1;
-    }
-    for v in &mut mask[word + 1..] {
-        *v = 0;
-    }
-}
-
-/// (its place mask's first word, where the whole mask starts in `LayoutBufs::words`, field
-/// definition, types)
-type Part = (u64, u32, Option<(u32, u32)>, Vec<TypeId>);
-
-/// `layout`'s buffers, one set per nesting depth (a layout builds its children's layouts
-/// in the middle of its own)
-#[derive(Default)]
-struct LayoutBufs {
-    /// (field, condition, type set) per place
-    occ: Vec<(u32, u32, u32)>,
-    /// entries, and (place, entry) to put them in place order
-    ents: Vec<Option<Entry>>,
-    placed: Vec<(u32, u32)>,
-    places: Vec<usize>,
-    sub: Vec<(u32, u32)>,
-    /// (key, place) pairs
-    by_key: Vec<(u32, u32)>,
-    parts: Vec<Part>,
-    /// the parts' place masks, one bit per place of the key, 64 places a word
-    words: Vec<u64>,
-}
-
 thread_local! {
     // keeps the biggest build's capacity per thread: memory traded for build time
     static SCRATCH: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
@@ -836,10 +721,10 @@ struct ClassB {
     aliases: Vec<(u32, u32)>,
 }
 
-struct Builder<'a, 's, 'o> {
-    s: &'a Schema<'s>,
+pub(crate) struct Builder<'a, 's, 'o> {
+    pub(crate) s: &'a Schema<'s>,
     p: &'a Plan<'s, 'o>,
-    op: &'a Op<'o>,
+    pub(crate) op: &'a Op<'o>,
     /// response key names, by key id
     key_names: Vec<std::borrow::Cow<'a, str>>,
     key_ids: FxMap<std::borrow::Cow<'a, str>, u32>,
@@ -850,45 +735,45 @@ struct Builder<'a, 's, 'o> {
     walked: FxMap<(u32, u32), ()>,
     /// final class id of each root class
     final_ids: Vec<u32>,
-    classes_out: Vec<Class>,
+    pub(crate) classes_out: Vec<Class>,
     vars: Vec<Var>,
     conds: Vec<Box<[(u16, bool)]>>,
     cond_ids: FxMap<Vec<(u16, bool)>, u32>,
-    groups: FxMap<Vec<(u32, u32)>, u32>,
-    group_list: Vec<Vec<(u32, u32)>>,
+    pub(crate) groups: FxMap<Vec<(u32, u32)>, u32>,
+    pub(crate) group_list: Vec<Vec<(u32, u32)>>,
     /// per selection set, the first set written the same way (`canon`)
-    canon_sets: Vec<u32>,
-    canon_ids: FxMap<u32, u32>,
+    pub(crate) canon_sets: Vec<u32>,
+    pub(crate) canon_ids: FxMap<u32, u32>,
     root_group: u32,
-    layouts: Vec<Layout>,
+    pub(crate) layouts: Vec<Layout>,
     /// layouts by (group, class, field type): one per place in the response, shared by every
     /// concrete type there
-    layout_ids: FxMap<(u32, u32, TypeId), u32>,
+    pub(crate) layout_ids: FxMap<(u32, u32, TypeId), u32>,
     /// the field type of the layout being built
-    pos_ret: TypeId,
+    pub(crate) pos_ret: TypeId,
     /// type sets entries are kept to (`Entry::types`), 0 for none
-    guards: Vec<Box<[TypeId]>>,
-    guard_ids: FxMap<Box<[TypeId]>, u32>,
+    pub(crate) guards: Vec<Box<[TypeId]>>,
+    pub(crate) guard_ids: FxMap<Box<[TypeId]>, u32>,
     /// the object types of the layout being built
-    pos_types: &'a [TypeId],
+    pub(crate) pos_types: &'a [TypeId],
     /// `narrow`'s answers by (field type, type set, type condition)
-    narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
+    pub(crate) narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
     /// Some escaped field is asked for only on some object types (`Plan::unit_objs`): reps
     /// may need splitting per object type
     objs_narrowed: bool,
-    masks: Vec<u64>,
+    pub(crate) masks: Vec<u64>,
     /// child lists by (group, class, field type)
-    children_ids: FxMap<(u32, u32, TypeId), u32>,
+    pub(crate) children_ids: FxMap<(u32, u32, TypeId), u32>,
     /// type of each type condition, by where it starts in the text
-    cond_types: FxMap<u32, TypeId>,
+    pub(crate) cond_types: FxMap<u32, TypeId>,
     /// per key id, a scratch index while one class groups its keys, else u32::MAX
     key_slot: Vec<u32>,
     /// boxed: taking one and putting it back moves a pointer, not seven vectors
     #[allow(clippy::vec_box)]
-    layout_bufs: Vec<Box<LayoutBufs>>,
-    children: Vec<Children>,
-    enums: Vec<Box<[Box<[u8]>]>>,
-    enum_ids: FxMap<TypeId, u32>,
+    pub(crate) layout_bufs: Vec<Box<LayoutBufs>>,
+    pub(crate) children: Vec<Children>,
+    pub(crate) enums: Vec<Box<[Box<[u8]>]>>,
+    pub(crate) enum_ids: FxMap<TypeId, u32>,
     type_sets: Vec<Box<[Box<[u8]>]>>,
     type_set_ids: FxMap<TypeId, u32>,
     reuse: bool,
@@ -898,7 +783,7 @@ struct Builder<'a, 's, 'o> {
     path_steps: Vec<Option<(Step, u32)>>,
     /// per final class, (key id, field) sorted by key id
     class_kids: Vec<Box<[(u32, u16)]>>,
-    named: Vec<u32>,
+    pub(crate) named: Vec<u32>,
     chain: Vec<u32>,
     /// `replay_keys`' class stack
     key_stack: Vec<u32>,
@@ -1670,7 +1555,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// The field of key id `k` in final class `class`
-    fn field_of(&self, class: u32, k: u32) -> u16 {
+    pub(crate) fn field_of(&self, class: u32, k: u32) -> u16 {
         let kids = &self.class_kids[class as usize];
         kids.binary_search_by_key(&k, |e| e.0)
             .map_or(NO_FIELD, |i| kids[i].1)
@@ -2104,7 +1989,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// `a` and `b`
-    fn and(&mut self, a: u32, b: u32) -> u32 {
+    pub(crate) fn and(&mut self, a: u32, b: u32) -> u32 {
         if a == NEVER || b == NEVER {
             return NEVER;
         }
@@ -2123,7 +2008,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// The condition of the `@include`/`@skip` in `dirs`.
-    fn dirs(&mut self, dirs: Span) -> u32 {
+    pub(crate) fn dirs(&mut self, dirs: Span) -> u32 {
         if dirs.0 == dirs.1 {
             return 0;
         }
@@ -2468,538 +2353,6 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             on.push((types.into(), of.into()));
         }
     }
-
-    // ---- client layouts ---------------------------------------------------------------------
-
-    /// `g` deduped already. Sets as written, not where: a selection repeated in the document
-    /// shares its layouts.
-    fn group(&mut self, g: &[(u32, u32)]) -> u32 {
-        let g: Vec<(u32, u32)> = g.iter().map(|&(set, c)| (self.canon(set), c)).collect();
-        if let Some(&id) = self.groups.get(&g) {
-            return id;
-        }
-        let id = self.group_list.len() as u32;
-        self.groups.insert(g.clone(), id);
-        self.group_list.push(g);
-        id
-    }
-
-    /// The first set with the same selections as `set`: same fields (with their whole
-    /// sub-selections), fragments and conditions
-    fn canon(&mut self, set: u32) -> u32 {
-        let known = self.canon_sets[set as usize];
-        if known != NONE {
-            return known;
-        }
-        // the parser's content id: same fields, fragments and conditions as written
-        let sig = self.op.set_sig[set as usize];
-        let c = *self.canon_ids.entry(sig).or_insert(set);
-        self.canon_sets[set as usize] = c;
-        c
-    }
-
-    /// The type set `t` (a type condition) leaves of `tset`, `None` when it leaves nothing
-    fn narrow(&mut self, tset: u32, cond: Span) -> Option<u32> {
-        let t = self.cond_type(cond);
-        if t == NONE {
-            return None;
-        }
-        let ret = self.pos_ret;
-        if let Some(&n) = self.narrowed.get(&(ret, tset, t)) {
-            return n;
-        }
-        let n = self.narrow_new(tset, t);
-        self.narrowed.insert((ret, tset, t), n);
-        n
-    }
-
-    fn narrow_new(&mut self, tset: u32, t: TypeId) -> Option<u32> {
-        let base: &[TypeId] = if tset == 0 {
-            self.pos_types
-        } else {
-            &self.guards[tset as usize]
-        };
-        // both sorted: walk the shorter, look each up in the longer
-        let objs = self.s.possible_all(t);
-        let (short, long) = if objs.len() < base.len() {
-            (objs, base)
-        } else {
-            (base, objs)
-        };
-        let kept: Box<[TypeId]> = short
-            .iter()
-            .copied()
-            .filter(|o| long.binary_search(o).is_ok())
-            .collect();
-        if kept.len() == base.len() {
-            return Some(tset);
-        }
-        if kept.is_empty() {
-            return None;
-        }
-        Some(self.guard(kept))
-    }
-
-    fn guard(&mut self, types: Box<[TypeId]>) -> u32 {
-        if let Some(&id) = self.guard_ids.get(&types) {
-            return id;
-        }
-        let id = self.guards.len() as u32;
-        self.guards.push(types.clone());
-        self.guard_ids.insert(types, id);
-        id
-    }
-
-    /// The fields of `group`, in document order: (field, condition, type set).
-    fn collect(&mut self, set: u32, cond: u32, tset: u32, out: &mut Vec<(u32, u32, u32)>) {
-        let op = self.op;
-        for &sel in op.set(set) {
-            match sel {
-                Sel::Field(fid) => {
-                    let c = self.dirs(op.fields[fid as usize].dirs);
-                    let c = self.and(cond, c);
-                    if c != NEVER {
-                        out.push((fid, c, tset));
-                    }
-                }
-                Sel::Inline(i) => {
-                    let inl = &op.inlines[i as usize];
-                    let ts = match inl.cond {
-                        Some(tc) => match self.narrow(tset, tc) {
-                            Some(ts) => ts,
-                            None => continue,
-                        },
-                        None => tset,
-                    };
-                    let c = self.dirs(inl.dirs);
-                    let c = self.and(cond, c);
-                    if c != NEVER {
-                        self.collect(inl.set, c, ts, out);
-                    }
-                }
-                Sel::Spread(sp) => {
-                    let spread = &op.spreads[sp as usize];
-                    let frag = &op.frags[spread.frag as usize];
-                    let Some(ts) = self.narrow(tset, frag.cond) else {
-                        continue;
-                    };
-                    let c = self.dirs(spread.dirs);
-                    let c = self.and(cond, c);
-                    if c != NEVER {
-                        self.collect(frag.set, c, ts, out);
-                    }
-                }
-            }
-        }
-    }
-
-    fn cond_type(&mut self, cond: Span) -> TypeId {
-        if let Some(&t) = self.cond_types.get(&cond.0) {
-            return t;
-        }
-        let t = self.s.type_by_name(self.op.text(cond)).unwrap_or(NONE);
-        self.cond_types.insert(cond.0, t);
-        t
-    }
-
-    /// The client layout of `group` read from objects of `class` at a field of type `ret`: one
-    /// for every concrete type there. Entries that only some types get are kept to them.
-    fn layout(&mut self, group: u32, class: u32, ret: TypeId) -> u32 {
-        if let Some(&id) = self.layout_ids.get(&(group, class, ret)) {
-            return id;
-        }
-        let op = self.op;
-        let s = self.s;
-        let types = s.possible_all(ret);
-        let saved_types = std::mem::replace(&mut self.pos_types, types);
-        let saved_ret = std::mem::replace(&mut self.pos_ret, ret);
-        let mut lb = self.layout_bufs.pop().unwrap_or_default();
-        let LayoutBufs {
-            occ,
-            ents,
-            placed,
-            places,
-            sub,
-            by_key,
-            parts,
-            words,
-        } = &mut *lb;
-        occ.clear();
-        for i in 0..self.group_list[group as usize].len() {
-            let (set, cond) = self.group_list[group as usize][i];
-            self.collect(set, cond, 0, occ);
-        }
-        let id = self.layouts.len() as u32;
-        self.layout_ids.insert((group, class, ret), id);
-        self.layouts.push(Layout {
-            entries: Box::new([]),
-            dups: 0,
-        });
-        ents.clear();
-        placed.clear();
-        // each key once, with all its places in document order: (key, place) sorted. Entries
-        // are put back in place order at the end, so the keys' order here doesn't matter.
-        by_key.clear();
-        by_key.extend(
-            occ.iter()
-                .enumerate()
-                .map(|(i, o)| (op.fields[o.0 as usize].key, i as u32)),
-        );
-        by_key.sort_unstable();
-        // an abstract type nothing implements: no object can show up, so nothing to write
-        if self.pos_types.is_empty() {
-            by_key.clear();
-        }
-        let mut dups = 0u16;
-        let mut g = 0;
-        // per key: groups of types that get the same places and the same field definition
-        while g < by_key.len() {
-            let k = by_key[g].0;
-            let end = g + by_key[g..].iter().take_while(|e| e.0 == k).count();
-            let kg = &by_key[g..end];
-            g = end;
-            let name = op.keys.name(k);
-            let fname = op.fields[occ[kg[0].1 as usize].0 as usize].name;
-            let sc = self.field_of(class, k);
-            let child_class = if sc == NO_FIELD {
-                NO_CLASS
-            } else {
-                self.classes_out[class as usize].keys[sc as usize].child
-            };
-            parts.clear();
-            words.clear();
-            // place masks are `w` words long
-            let w = kg.len().div_ceil(64);
-            let guarded = kg.iter().any(|e| occ[e.1 as usize].2 != 0);
-            // one key may be different fields on different types (`... on A { v: a } ... on B
-            // { v: b }`)
-            let one_name = kg
-                .iter()
-                .all(|e| op.fields[occ[e.1 as usize].0 as usize].name == fname);
-            // same definition on every type: the field is the type's own (an object type),
-            // or the schema says every implementation agrees
-            let same_def = one_name
-                && (fname == s.typename
-                    || self.pos_types.len() == 1
-                    || s.field(ret, fname).is_some_and(|f| {
-                        s.fields[f as usize].flags & fast_qp::schema::F_SAME != 0
-                    }));
-            if !guarded && same_def {
-                parts.push((u64::MAX, 0, None, Vec::new()));
-                words.resize(w, u64::MAX);
-            } else if w == 1 {
-                // places per type: every type gets the unguarded ones, the guarded ones only
-                // their types
-                let n = self.pos_types.len();
-                let mut masks = std::mem::take(&mut self.masks);
-                masks.clear();
-                let mut all = 0u64;
-                for (b, e) in kg.iter().enumerate() {
-                    if occ[e.1 as usize].2 == 0 {
-                        all |= 1 << b;
-                    }
-                }
-                masks.resize(n, all);
-                // the types a guarded place names; without unguarded places, the only ones
-                // that get any
-                let mut named = std::mem::take(&mut self.named);
-                named.clear();
-                for (b, e) in kg.iter().enumerate() {
-                    let ts = occ[e.1 as usize].2;
-                    if ts == 0 {
-                        continue;
-                    }
-                    for &t in self.guards[ts as usize].iter() {
-                        if let Ok(x) = self.pos_types.binary_search(&t) {
-                            if masks[x] == 0 {
-                                named.push(x as u32);
-                            }
-                            masks[x] |= 1 << b;
-                        }
-                    }
-                }
-                if all == 0 {
-                    named.sort_unstable();
-                } else {
-                    named.clear();
-                    named.extend(0..n as u32);
-                }
-                for &x in named.iter() {
-                    let x = x as usize;
-                    let mask = masks[x];
-                    let t = self.pos_types[x];
-                    let dsig = if same_def {
-                        None
-                    } else {
-                        let first = kg[mask.trailing_zeros() as usize].1 as usize;
-                        // same definition = same name, return type, list shape and nullability
-                        let Some(d) = def_sig(s, t, op.fields[occ[first].0 as usize].name) else {
-                            continue;
-                        };
-                        Some(d)
-                    };
-                    match parts.iter_mut().find(|p| p.0 == mask && p.2 == dsig) {
-                        Some(p) => p.3.push(t),
-                        None => parts.push((mask, 0, dsig, vec![t])),
-                    }
-                }
-                self.masks = masks;
-                self.named = named;
-            } else {
-                // more than 64 places: the same, with masks of `w` words
-                let n = self.pos_types.len();
-                let mut masks = std::mem::take(&mut self.masks);
-                masks.clear();
-                masks.resize(w, 0);
-                for (b, e) in kg.iter().enumerate() {
-                    if occ[e.1 as usize].2 == 0 {
-                        masks[b / 64] |= 1 << (b % 64);
-                    }
-                }
-                let any_all = masks.iter().any(|&v| v != 0);
-                for _ in 1..n {
-                    masks.extend_from_within(0..w);
-                }
-                // the types a guarded place names; without unguarded places, the only ones
-                // that get any
-                let mut named = std::mem::take(&mut self.named);
-                named.clear();
-                for (b, e) in kg.iter().enumerate() {
-                    let ts = occ[e.1 as usize].2;
-                    if ts == 0 {
-                        continue;
-                    }
-                    for &t in self.guards[ts as usize].iter() {
-                        if let Ok(x) = self.pos_types.binary_search(&t) {
-                            let m = &mut masks[x * w..x * w + w];
-                            if m.iter().all(|&v| v == 0) {
-                                named.push(x as u32);
-                            }
-                            m[b / 64] |= 1 << (b % 64);
-                        }
-                    }
-                }
-                // a leaf is only written up to its first place that always holds, later places
-                // change nothing: dropping them lets the types that write the same entries
-                // share one part
-                let leaf = kg.iter().all(|e| {
-                    op.set(op.fields[occ[e.1 as usize].0 as usize].set)
-                        .is_empty()
-                });
-                if leaf {
-                    for x in 0..n {
-                        let m = &mut masks[x * w..x * w + w];
-                        if let Some(b) = first_always(m, kg, occ) {
-                            clear_after(m, b);
-                        }
-                    }
-                }
-                if !any_all {
-                    named.sort_unstable();
-                } else {
-                    named.clear();
-                    named.extend(0..n as u32);
-                }
-                for &x in named.iter() {
-                    let x = x as usize;
-                    let mask = &masks[x * w..x * w + w];
-                    let t = self.pos_types[x];
-                    let dsig = if same_def {
-                        None
-                    } else {
-                        let at = mask.iter().position(|&v| v != 0).unwrap_or(0);
-                        let first = kg[at * 64 + mask[at].trailing_zeros() as usize].1 as usize;
-                        // same definition = same name, return type, list shape and nullability
-                        let Some(d) = def_sig(s, t, op.fields[occ[first].0 as usize].name) else {
-                            continue;
-                        };
-                        Some(d)
-                    };
-                    let found = parts
-                        .iter_mut()
-                        .find(|p| p.2 == dsig && words[p.1 as usize..p.1 as usize + w] == *mask);
-                    match found {
-                        Some(p) => p.3.push(t),
-                        None => {
-                            parts.push((mask[0], words.len() as u32, dsig, vec![t]));
-                            words.extend_from_slice(mask);
-                        }
-                    }
-                }
-                self.masks = masks;
-                self.named = named;
-            }
-            let mut key_dup = NO_DUP;
-            for (first_word, at, _, types) in parts.iter() {
-                let mask = if w == 1 {
-                    std::slice::from_ref(first_word)
-                } else {
-                    &words[*at as usize..*at as usize + w]
-                };
-                let (guard, rep) = if types.is_empty() || types.len() == self.pos_types.len() {
-                    (0, self.pos_types[0])
-                } else {
-                    let t = types.clone().into_boxed_slice();
-                    let rep = t[0];
-                    (self.guard(t), rep)
-                };
-                places.clear();
-                for (wi, &word) in mask.iter().enumerate() {
-                    let mut bits = word;
-                    while bits != 0 {
-                        let b = wi * 64 + bits.trailing_zeros() as usize;
-                        if b >= kg.len() {
-                            break;
-                        }
-                        places.push(kg[b].1 as usize);
-                        bits &= bits - 1;
-                    }
-                }
-                let f = &op.fields[occ[places[0]].0 as usize];
-                // the sub-selections of every place, each under its own condition
-                sub.clear();
-                sub.extend(
-                    places
-                        .iter()
-                        .map(|&i| (op.fields[occ[i].0 as usize].set, occ[i].1))
-                        .filter(|&(set, _)| !op.set(set).is_empty()),
-                );
-                sub.dedup();
-                // a key whose first place may not hold is written at each place until one that
-                // always does, at the first that holds
-                let written = places
-                    .iter()
-                    .position(|&i| occ[i].1 == 0)
-                    .map_or(usize::MAX, |p| p + 1);
-                let dup = if written > 1 && places.len() > 1 {
-                    if key_dup == NO_DUP {
-                        dups += 1;
-                        key_dup = dups - 1;
-                    }
-                    key_dup
-                } else {
-                    NO_DUP
-                };
-                let Some(template) = self.entry(rep, f.name, name, sc, child_class, sub) else {
-                    continue;
-                };
-                for &i in places.iter().take(written) {
-                    let mut e = template.clone_entry();
-                    e.cond = occ[i].1;
-                    e.types = guard;
-                    e.dup = dup;
-                    placed.push((i as u32, ents.len() as u32));
-                    ents.push(Some(e));
-                }
-            }
-        }
-        placed.sort_unstable();
-        let l = &mut self.layouts[id as usize];
-        l.entries = placed
-            .iter()
-            .map(|&(_, x)| ents[x as usize].take().unwrap())
-            .collect();
-        l.dups = dups;
-        self.layout_bufs.push(lb);
-        self.pos_types = saved_types;
-        self.pos_ret = saved_ret;
-        id
-    }
-
-    /// The entry of a field `name` of `ty` with response key `key`, `None` for a field the
-    /// schema doesn't have.
-    fn entry(
-        &mut self,
-        ty: TypeId,
-        name: u32,
-        key: &str,
-        field: u16,
-        child_class: u32,
-        sub: &[(u32, u32)],
-    ) -> Option<Entry> {
-        let s = self.s;
-        let (mut window, key_len, long_key) = key_window(key);
-        let _ = &mut window;
-        let base = Entry {
-            key: window,
-            key_len,
-            kind: EntryKind::Typename,
-            depth: 0,
-            non_null: 1,
-            field,
-            cond: 0,
-            types: 0,
-            dup: NO_DUP,
-            child: 0,
-            long_key,
-        };
-        if name == s.typename {
-            return Some(base);
-        }
-        let fd = &s.fields[s.field(ty, name)? as usize];
-        let depth = fd.flags >> fast_qp::schema::LIST_SHIFT;
-        let ret = fd.ret;
-        let mut e = Entry {
-            depth,
-            non_null: fd.non_null,
-            ..base
-        };
-        match s.ty(ret).kind {
-            Kind::Object | Kind::Interface | Kind::Union => {
-                e.kind = EntryKind::Object;
-                let group = self.group(sub);
-                if let Some(&idx) = self.children_ids.get(&(group, child_class, ret)) {
-                    e.child = idx;
-                    return Some(e);
-                }
-                let idx = self.children.len() as u32;
-                self.children_ids.insert((group, child_class, ret), idx);
-                self.children.push(Children {
-                    layout: 0,
-                    ty: NONE,
-                });
-                if child_class != NO_CLASS {
-                    let layout = self.layout(group, child_class, ret);
-                    self.children[idx as usize] = Children { layout, ty: ret };
-                }
-                e.child = idx;
-            }
-            Kind::Other => match s.enums.get(&ret) {
-                Some(values) => {
-                    e.kind = EntryKind::Enum;
-                    e.child = match self.enum_ids.get(&ret) {
-                        Some(&i) => i,
-                        None => {
-                            let i = self.enums.len() as u32;
-                            self.enums.push(values.iter().map(|v| quoted(v)).collect());
-                            self.enum_ids.insert(ret, i);
-                            i
-                        }
-                    };
-                }
-                None => e.kind = EntryKind::Scalar,
-            },
-        }
-        Some(e)
-    }
-}
-
-impl Entry {
-    fn clone_entry(&self) -> Entry {
-        Entry {
-            key: self.key,
-            key_len: self.key_len,
-            kind: self.kind,
-            depth: self.depth,
-            non_null: self.non_null,
-            field: self.field,
-            cond: self.cond,
-            types: self.types,
-            dup: self.dup,
-            child: self.child,
-            long_key: self.long_key.clone(),
-        }
-    }
 }
 
 fn map<K, V>(n: usize) -> FxMap<K, V> {
@@ -3008,28 +2361,12 @@ fn map<K, V>(n: usize) -> FxMap<K, V> {
 
 /// Whether object type `o` is in `possible` (sorted by type)
 /// `"name"`: type names and enum values are compared with the raw JSON string, quotes and all
-fn quoted(name: &str) -> Box<[u8]> {
+pub(crate) fn quoted(name: &str) -> Box<[u8]> {
     let mut q = Vec::with_capacity(name.len() + 2);
     q.push(b'"');
     q.extend_from_slice(name.as_bytes());
     q.push(b'"');
     q.into()
-}
-
-fn key_window(key: &str) -> ([u8; KEY_WINDOW], u8, Option<Box<[u8]>>) {
-    let mut window = [0u8; KEY_WINDOW];
-    let len = key.len() + 4;
-    if len > KEY_WINDOW {
-        let mut quoted = Vec::with_capacity(len);
-        quoted.extend_from_slice(b",\"");
-        quoted.extend_from_slice(key.as_bytes());
-        quoted.extend_from_slice(b"\":");
-        return (window, 0, Some(quoted.into()));
-    }
-    window[..2].copy_from_slice(b",\"");
-    window[2..len - 2].copy_from_slice(key.as_bytes());
-    window[len - 2..len].copy_from_slice(b"\":");
-    (window, len as u8, None)
 }
 
 /// `s` as a JSON string

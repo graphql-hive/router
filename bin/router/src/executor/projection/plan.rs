@@ -6,6 +6,7 @@ mod collect;
 mod display;
 mod encode;
 mod ir;
+pub mod layout;
 mod merge;
 mod rewrite;
 mod tables;
