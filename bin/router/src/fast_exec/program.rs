@@ -631,6 +631,9 @@ struct Position<'a> {
     leaves: Option<(u32, u32)>,
 }
 
+/// A response path: response keys and type conditions
+type Segs<'a> = Box<[(&'a str, TypeId)]>;
+
 /// A fetch's positions, their paths and leaves in shared lists
 #[derive(Default)]
 struct Positions<'a> {
@@ -1257,14 +1260,16 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     // ---- entity reuse -------------------------------------------------------------------------
 
     /// Where an alias can copy its entities from, among what the fetches in `from` put in the
-    /// response. ponytail: leaf fields only, one representation type, no conditional selections
-    /// on the way; anything else asks the subgraph as before.
+    /// response. The fetches it copies from go in `used`. ponytail: leaf fields only, one
+    /// representation type, no conditional selections on the way; anything else asks the
+    /// subgraph as before.
     fn reuse(
         &mut self,
         fetches: &[u32],
         class: u32,
         reps: &[Rep],
         from: &[u32],
+        used: &mut Vec<u32>,
     ) -> Option<Box<Reuse>> {
         let (p, s) = (self.p, self.s);
         if reps.len() != 1 || from.is_empty() {
@@ -1321,7 +1326,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             rep_keys.extend(sel.fields.iter().map(|(n, _)| s.names.name(*n)));
         }
         let types = &reps[0].types;
-        let mut found: Vec<Box<[(&'a str, TypeId)]>> = Vec::new();
+        // (fetch with the wanted fields, path, fetch with the representation's fields there)
+        let mut found: Vec<(u32, Segs<'a>, u32)> = Vec::new();
+        // positions with the representation's fields: (fetch, path)
+        let mut keyed: Vec<(u32, Segs<'a>)> = Vec::new();
         for &f in from {
             self.positions_of(f);
             // taken out while its leaves fill in, put back below
@@ -1353,17 +1361,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     leaves
                         .iter()
                         .any(|l| l.owned && l.key == w.key && l.name == w.name && l.args == w.args)
-                }) && rep_keys.iter().all(|k| {
+                });
+                let has_keys = rep_keys.iter().all(|k| {
                     *k == "__typename" || leaves.iter().any(|l| l.key == *k && l.args.is_empty())
                 });
-                if holds {
-                    found.push(positions.path(i));
+                match (holds, has_keys) {
+                    (true, true) => found.push((f, positions.path(i), f)),
+                    (true, false) => found.push((f, positions.path(i), NONE)),
+                    (false, true) => keyed.push((f, positions.path(i))),
+                    _ => {}
                 }
             }
             self.positions[f as usize] = Some(positions);
         }
+        // the representation's fields may come from another fetch to the same objects
+        for (_, segs, k) in found.iter_mut().filter(|x| x.2 == NONE) {
+            if let Some((kf, _)) = keyed.iter().find(|(_, path)| path == segs) {
+                *k = *kf;
+            }
+        }
         let mut sources = Vec::new();
-        for segs in found {
+        for (f, segs, k) in found {
+            if k == NONE {
+                continue;
+            }
             let Some((path, c)) = self.path_of(&segs) else {
                 continue;
             };
@@ -1381,6 +1402,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     .any(|f| f.field == NO_FIELD || !f.alts.is_empty())
             {
                 continue;
+            }
+            for x in [f, k] {
+                if !used.contains(&x) {
+                    used.push(x);
+                }
             }
             sources.push(ReuseSource {
                 path,
@@ -1416,14 +1442,24 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 .into_iter()
                 .map(|(k, _, on)| (p.key_name(k), on)),
         );
-        self.find_positions(
-            p.nodes[x.root as usize].first,
-            ty,
-            NONE,
-            x.sg,
-            NONE,
-            &mut out,
-        );
+        let first = p.nodes[x.root as usize].first;
+        let mut parent = NONE;
+        // an entity fetch fills the objects at its own path too
+        if x.is_entity() && x.reps.len() == 1 {
+            if let Some(seg) = out.segs.pop() {
+                out.at.push(Position {
+                    parent: NONE,
+                    seg,
+                    possible: x.reps[0].types(),
+                    first,
+                    ret: x.reps[0].ty,
+                    sg: x.sg,
+                    leaves: None,
+                });
+                parent = 0;
+            }
+        }
+        self.find_positions(first, ty, NONE, x.sg, parent, &mut out);
         self.positions[f as usize] = Some(out);
     }
 
@@ -1636,14 +1672,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 let mut aliases = Vec::with_capacity(r.aliases.len());
                 let single = r.aliases.len() == 1;
                 let mut data_keys = Vec::with_capacity(r.aliases.len());
-                // what the request's dependencies fetch, the same for every alias
+                // what the request's dependencies fetch, the same for every alias, and what
+                // requests in earlier waves fetch: copying from one of those makes the request
+                // wait for it too, which can't make it later than its wave
                 let sources: Vec<u32> = if self.reuse {
                     (0..p.fetches.len() as u32)
-                        .filter(|&f| closure[owner[f as usize] as usize])
+                        .filter(|&f| {
+                            let o = owner[f as usize] as usize;
+                            closure[o] || requests[o].wave < r.wave
+                        })
                         .collect()
                 } else {
                     Vec::new()
                 };
+                let mut used = Vec::new();
                 let mut name = String::new();
                 let mut var_key = Vec::new();
                 for (a, alias) in r.aliases.iter().enumerate() {
@@ -1665,7 +1707,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         paths.push(self.path(p.fetches[f as usize].path));
                     }
                     let reuse = if self.reuse {
-                        self.reuse(&alias.fetches, class, &reps, &sources)
+                        self.reuse(&alias.fetches, class, &reps, &sources, &mut used)
                     } else {
                         None
                     };
@@ -1681,6 +1723,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         class,
                         reps: reps.into(),
                     });
+                }
+                for f in used {
+                    let o = owner[f as usize];
+                    if closure[o as usize] {
+                        continue;
+                    }
+                    deps.push(o);
+                    closure[o as usize] = true;
+                    for (j, &on) in closures[o as usize].iter().enumerate() {
+                        closure[j] |= on;
+                    }
                 }
                 ctx = self.ctx_req(&r.text, &aliases, &data_keys);
                 // `data` of an entity request: one key per alias

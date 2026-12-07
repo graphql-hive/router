@@ -126,7 +126,7 @@ impl FastSchema {
         if op.subscription {
             return Err("a subscription");
         }
-        let p = plan::plan(s, &op);
+        let p = plan::plan_with(s, &op, reuse);
         if !p.spots.is_empty() || !p.defers.is_empty() {
             return Err("a plan the fast pipeline doesn't run yet");
         }
