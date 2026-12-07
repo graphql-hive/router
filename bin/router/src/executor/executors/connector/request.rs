@@ -306,7 +306,6 @@ mod tests {
                 type_name: "Query".into(),
                 field_name: Some("item".into()),
             },
-            id: None,
             source: Some("api".into()),
             selection: Selection::parse("$", version).unwrap(),
             entity: false,
