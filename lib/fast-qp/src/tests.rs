@@ -20,10 +20,15 @@ struct Out {
 }
 
 fn run(sdl: &str, query: &'static str) -> Out {
+    run_with(sdl, query, false)
+}
+
+/// `run`, planned for entity reuse on or off
+fn run_with(sdl: &str, query: &'static str, entity_reuse: bool) -> Out {
     let src: &'static str = Box::leak(format!("{HEAD}{sdl}").into_boxed_str());
     let s = schema::load(src).unwrap();
     let o = op::parse(query, &s).unwrap();
-    let p = plan::plan(&s, &o);
+    let p = plan::plan_with(&s, &o, entity_reuse);
     let reqs = print::requests(&p);
     let errors = check::run(&p, &reqs);
     let ops = reqs
@@ -410,6 +415,21 @@ fn delay_to_batch_merges_requests_to_one_subgraph() {
     let c: Vec<u32> = out.ops.iter().filter(|o| o.0 == "c").map(|o| o.1).collect();
     assert_eq!(c, vec![2], "{:?}", out.ops);
     assert_eq!(out.ops.iter().map(|o| o.1).max(), Some(2));
+}
+
+#[test]
+fn delay_to_batch_keeps_a_fetch_later_ones_can_copy_from() {
+    // me.bio at wave 1 has what me.friend.bio at wave 2 asks for. With entity
+    // reuse on it keeps its own wave, so the later one can copy the users it
+    // already has; off, the two share one request.
+    let query = "{ me { bio friend { bio } } }";
+    for (reuse, waves) in [(true, vec![1, 2]), (false, vec![2])] {
+        let out = run_with(SHOP, query, reuse);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let c: Vec<u32> = out.ops.iter().filter(|o| o.0 == "c").map(|o| o.1).collect();
+        assert_eq!(c, waves, "reuse {reuse}: {:?}", out.ops);
+        assert_eq!(out.ops.iter().map(|o| o.1).max(), Some(2));
+    }
 }
 
 #[test]

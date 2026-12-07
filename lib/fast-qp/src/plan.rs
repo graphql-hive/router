@@ -315,6 +315,51 @@ impl Waiting {
     }
 }
 
+/// What an entity fetch asks for, as entity reuse compares it (`delay_to_batch`
+/// with reuse on).
+struct Copy {
+    /// the first wave it can run in
+    wave: u32,
+    sg: Sg,
+    defer: u32,
+    ty: TypeId,
+    /// a bit per field, for quick misses
+    mask: u64,
+    /// the fields, sorted
+    ids: Vec<u32>,
+    /// the first wave of a fetch it could copy from (`u32::MAX`: none)
+    first: u32,
+    /// right below a root fetch: only those count as sources
+    top: bool,
+}
+
+/// `Copy` per fetch, `None` for one without a `conflict` (or more types, object
+/// fields), then the entity fetches per (subgraph, block) of those that have one.
+struct Copies(Vec<Option<Copy>>, FxMap<(Sg, u32), Vec<u32>>);
+
+impl Copies {
+    /// Does `src` ask for everything `copier` does, on the same type?
+    fn covers(src: &Copy, copier: &Copy) -> bool {
+        src.sg == copier.sg
+            && src.defer == copier.defer
+            && src.ty == copier.ty
+            && copier.mask & !src.mask == 0
+            && copier.ids.iter().all(|f| src.ids.binary_search(f).is_ok())
+    }
+
+    /// Is the one of `a` and `b` ready first the first fetch the other could
+    /// copy from, right below a root fetch? Then they never share a request.
+    /// Fetches ready in the same wave can't copy from each other: neither is
+    /// in the response before the other goes.
+    fn conflict(&self, a: u32, b: u32) -> bool {
+        let (Some(x), Some(y)) = (&self.0[a as usize], &self.0[b as usize]) else {
+            return false;
+        };
+        let (src, copier) = if x.wave < y.wave { (x, y) } else { (y, x) };
+        src.top && src.wave < copier.wave && src.wave <= copier.first && Self::covers(src, copier)
+    }
+}
+
 /// Keys (and @requires fields) to select under `node` once its selection is walked.
 #[derive(Clone, Copy)]
 struct Pend {
@@ -530,6 +575,13 @@ pub struct Plan<'s, 'o> {
 /// selection, the operation is planned again with type conditions kept in
 /// those paths only. Costs a second pass, only for operations that need it.
 pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
+    plan_with(s, op, false)
+}
+
+/// `plan`, for a router with entity reuse on (`traffic_shaping.entity_reuse`):
+/// an entity fetch right below a root fetch isn't moved into a later request
+/// with fetches that could copy from it, so they can (`Copies::conflict`).
+pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) -> Plan<'s, 'o> {
     let mut p = Plan {
         typed: FxMap::default(),
         canon: Vec::new(),
@@ -630,7 +682,7 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
         p.check_apart();
     }
     p.compute_waves();
-    p.delay_to_batch();
+    p.delay_to_batch(entity_reuse);
     p
 }
 
@@ -4685,7 +4737,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// subgraph runs there, so the two merge. Never past the last wave, never
     /// past anything waiting on it.
     // ponytail: skipped for mutations (keeping root order is simpler that way)
-    fn delay_to_batch(&mut self) {
+    fn delay_to_batch(&mut self, entity_reuse: bool) {
         // mutation fields run one after another: nothing moves past the next one
         if self.op.mutation && self.fetches.iter().filter(|x| !x.is_entity()).count() > 1 {
             return;
@@ -4713,6 +4765,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             start,
             list: waiting,
         };
+        let copies = entity_reuse.then(|| self.copies());
         // waves with an entity request per subgraph (and deferred block: requests
         // never merge across blocks), as they were before any move
         let mut waves: Vec<(Sg, u32, u32)> = self
@@ -4739,14 +4792,228 @@ impl<'s, 'o> Plan<'s, 'o> {
             // the last wave after this one, before anything waits on it, with
             // a request to the same subgraph (they all end up in that one)
             let i = waves.partition_point(|&(g, d, w)| (g, d, w) <= (x.sg, x.defer, x.wave));
-            let to = waves[i..]
+            let mut to = waves[i..]
                 .iter()
                 .take_while(|&&(g, d, w)| g == x.sg && d == x.defer && w < limit)
-                .last();
-            let Some(&(_, _, w)) = to else { continue };
+                .last()
+                .map(|&(_, _, w)| w);
+            if let Some(c) = copies.as_ref().filter(|c| c.0[f as usize].is_some()) {
+                to = self.reuse_target(c, f, &waves[i..], limit);
+            }
+            let Some(w) = to else { continue };
             self.fetches[f as usize].wave = w;
         }
-        self.merge_groups(&waiting);
+        self.merge_groups(&waiting, copies.as_ref());
+    }
+
+    /// With entity reuse on: the last wave `f` can move to, in `waves` (those
+    /// after it, see `delay_to_batch`), that has a request to its subgraph it
+    /// can join. It stops at one with a fetch it could copy from or give to:
+    /// run apart, the later one copies what the earlier one got.
+    #[cold]
+    #[inline(never)]
+    fn reuse_target(
+        &self,
+        c: &Copies,
+        f: u32,
+        waves: &[(Sg, u32, u32)],
+        limit: u32,
+    ) -> Option<u32> {
+        let x = &self.fetches[f as usize];
+        let mut to = None;
+        for &(g, d, w) in waves {
+            if g != x.sg || d != x.defer || w >= limit {
+                break;
+            }
+            let mut there = false;
+            for &i in &c.1[&(x.sg, x.defer)] {
+                if self.fetches[i as usize].wave != w || i == f {
+                    continue;
+                }
+                if c.conflict(f, i) {
+                    return to;
+                }
+                there = true;
+            }
+            // (a wave the others moved out of is left alone)
+            if there {
+                to = Some(w);
+            }
+        }
+        to
+    }
+
+    /// With entity reuse on: whether `f` moved to wave `to` (waves by `w`)
+    /// would share a request with a fetch it conflicts with (`Copies::conflict`).
+    #[cold]
+    #[inline(never)]
+    fn clash_at(&self, c: &Copies, f: u32, to: u32, w: &[u32]) -> bool {
+        if c.0[f as usize].is_none() {
+            return false;
+        }
+        let x = &self.fetches[f as usize];
+        c.1[&(x.sg, x.defer)]
+            .iter()
+            .any(|&i| i != f && w[i as usize] == to && c.conflict(f, i))
+    }
+
+    /// `Copies` of every fetch.
+    #[cold]
+    #[inline(never)]
+    fn copies(&self) -> Copies {
+        let typename = self.s.names.get("__typename").map(|t| t | 1 << 31);
+        // groups (subgraph, block, type) where one fetch right below a root fetch
+        // is ready before another: only their fetches can have a `conflict`
+        let mut cand: Vec<(Sg, u32, TypeId, u32, bool, u32)> = Vec::new();
+        for (i, x) in self.fetches.iter().enumerate() {
+            if !x.is_entity() || x.reps.len() != 1 || !x.reps[0].objs.is_empty() {
+                continue;
+            }
+            if !x.ctx.is_empty() {
+                continue;
+            }
+            let top = !self.fetches[x.parent as usize].is_entity();
+            cand.push((x.sg, x.defer, x.reps[0].ty, x.wave, top, i as u32));
+        }
+        cand.sort_unstable();
+        let mut keep = vec![false; self.fetches.len()];
+        for run in cand.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
+            let last = run[run.len() - 1].3;
+            if run.iter().any(|c| c.4 && c.3 < last) {
+                for c in run {
+                    keep[c.5 as usize] = true;
+                }
+            }
+        }
+        let mut all: Vec<Option<Copy>> = self
+            .fetches
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                if !keep[i] {
+                    return None;
+                }
+                let mut ids = Vec::new();
+                if !self.leaves(self.nodes[x.root as usize].first, &mut ids) {
+                    return None;
+                }
+                ids.retain(|&n| Some(n) != typename);
+                ids.sort_unstable();
+                ids.dedup();
+                let mask = ids
+                    .iter()
+                    .fold(0u64, |m, &n| m | 1 << (n.wrapping_mul(2654435761) >> 26));
+                Some(Copy {
+                    wave: x.wave,
+                    sg: x.sg,
+                    defer: x.defer,
+                    ty: x.reps[0].ty,
+                    mask,
+                    ids,
+                    first: u32::MAX,
+                    top: !self.fetches[x.parent as usize].is_entity(),
+                })
+            })
+            .collect();
+        // the first source of each, among fetches of its subgraph and type right
+        // below a root fetch; only fetches with a `conflict` keep theirs, the
+        // rest move as without reuse
+        let mut idx: Vec<usize> = (0..all.len()).filter(|&i| all[i].is_some()).collect();
+        let group = |c: &Copy| (c.sg, c.defer, c.ty);
+        idx.sort_by_key(|&i| group(all[i].as_ref().unwrap()));
+        let mut linked = vec![false; all.len()];
+        let mut firsts = vec![u32::MAX; all.len()];
+        let mut tops = Vec::new();
+        for run in idx
+            .chunk_by(|&a, &b| group(all[a].as_ref().unwrap()) == group(all[b].as_ref().unwrap()))
+        {
+            tops.clear();
+            tops.extend(
+                run.iter()
+                    .copied()
+                    .filter(|&i| all[i].as_ref().unwrap().top),
+            );
+            for &g in run {
+                let copier = all[g].as_ref().unwrap();
+                let covering = |&&s: &&usize| {
+                    let src = all[s].as_ref().unwrap();
+                    src.wave < copier.wave && Copies::covers(src, copier)
+                };
+                let Some(first) = tops
+                    .iter()
+                    .filter(covering)
+                    .map(|&s| all[s].as_ref().unwrap().wave)
+                    .min()
+                else {
+                    continue;
+                };
+                linked[g] = true;
+                for &s in tops.iter().filter(covering) {
+                    if all[s].as_ref().unwrap().wave == first {
+                        linked[s] = true;
+                    }
+                }
+                firsts[g] = first;
+            }
+        }
+        for (c, first) in all.iter_mut().zip(firsts) {
+            if let Some(c) = c {
+                c.first = first;
+            }
+        }
+        let mut peers: FxMap<(Sg, u32), Vec<u32>> = FxMap::default();
+        for (c, &l) in all.iter_mut().zip(&linked) {
+            if !l {
+                *c = None;
+            } else if let Some(c) = c {
+                peers.entry((c.sg, c.defer)).or_default();
+            }
+        }
+        for (i, x) in self.fetches.iter().enumerate() {
+            if !x.is_entity() {
+                continue;
+            }
+            if let Some(v) = peers.get_mut(&(x.sg, x.defer)) {
+                v.push(i as u32);
+            }
+        }
+        Copies(all, peers)
+    }
+
+    /// The leaf fields from `n` on, through type conditions and selections
+    /// planned once: a plain field by its name (top bit set), anything else by
+    /// its signature. `false` when there's an object field or a condition.
+    fn leaves(&self, mut n: u32, out: &mut Vec<u32>) -> bool {
+        while n != NONE {
+            let node = &self.nodes[n as usize];
+            let ok = match node.kind {
+                PKind::On(_) => self.leaves(node.first, out),
+                PKind::Unit(root, _) | PKind::Shared(root, _) => {
+                    self.leaves(self.nodes[root as usize].first, out)
+                }
+                PKind::Spread(v, _) => {
+                    let root = self.variants[v as usize].root;
+                    self.leaves(self.nodes[root as usize].first, out)
+                }
+                _ if node.first != NONE => false,
+                PKind::Field(fid) => {
+                    let f = &self.op.fields[fid as usize];
+                    let plain = f.alias.is_none() && f.args.0 == f.args.1 && f.dirs.0 == f.dirs.1;
+                    out.push(if plain { f.name | 1 << 31 } else { f.sig });
+                    true
+                }
+                PKind::Added(name) => {
+                    out.push(name | 1 << 31);
+                    true
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+            n = node.next;
+        }
+        true
     }
 
     /// What `delay_to_batch` can't do one fetch at a time: move every request
@@ -4755,7 +5022,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// wave).
     #[cold]
     #[inline(never)]
-    fn merge_groups(&mut self, waiting: &Waiting) {
+    fn merge_groups(&mut self, waiting: &Waiting, copies: Option<&Copies>) {
         let n = self.fetches.len();
         let mut groups: FxMap<(Sg, u32, u32), u32> = FxMap::default();
         for x in self.fetches.iter().filter(|x| x.is_entity()) {
@@ -4790,7 +5057,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                         .collect();
                     if members
                         .iter()
-                        .all(|&f| self.push_to(f, to, waiting, &mut w, &mut gr))
+                        .all(|&f| self.push_to(f, to, waiting, &mut w, &mut gr, copies))
                     {
                         waves = w;
                         groups = gr;
@@ -4819,9 +5086,13 @@ impl<'s, 'o> Plan<'s, 'o> {
         waiting: &Waiting,
         w: &mut Vec<u32>,
         groups: &mut FxMap<(Sg, u32, u32), u32>,
+        copies: Option<&Copies>,
     ) -> bool {
         let x = &self.fetches[f as usize];
         if to > self.max_wave {
+            return false;
+        }
+        if copies.is_some_and(|c| self.clash_at(c, f, to, w)) {
             return false;
         }
         let old = (x.sg, x.defer, w[f as usize]);
@@ -4845,7 +5116,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             let t = (to + 1..=self.max_wave)
                 .find(|&t| alone || groups.contains_key(&(y.sg, y.defer, t)));
             let ok = match t {
-                Some(t) => self.push_to(d, t, waiting, w, groups),
+                Some(t) => self.push_to(d, t, waiting, w, groups, copies),
                 None => {
                     let (g, df) = (y.sg, y.defer);
                     let members: Vec<u32> = (0..self.fetches.len() as u32)
@@ -4854,9 +5125,9 @@ impl<'s, 'o> Plan<'s, 'o> {
                             x.is_entity() && x.sg == g && x.defer == df && w[f as usize] == at
                         })
                         .collect();
-                    members
-                        .into_iter()
-                        .all(|m| w[m as usize] > to || self.push_to(m, to + 1, waiting, w, groups))
+                    members.into_iter().all(|m| {
+                        w[m as usize] > to || self.push_to(m, to + 1, waiting, w, groups, copies)
+                    })
                 }
             };
             if !ok {
