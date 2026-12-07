@@ -28,10 +28,7 @@ use http::HeaderValue;
 use sonic_rs::JsonValueTrait;
 
 use crate::executor::{
-    execution::{
-        demand_control::subgraph_response_tracker::SubgraphResponseCostTracker,
-        plan::{ExecutionJob, VariablesMap},
-    },
+    execution::demand_control::subgraph_response_tracker::SubgraphResponseCostTracker,
     headers::{plan::HeaderAggregationStrategy, response::ResponseHeaderAggregator},
     response::value::Value,
 };
@@ -141,39 +138,6 @@ impl DemandControlExecutionContext {
                     &self.actual.supergraph,
                 )
             }
-        }
-    }
-
-    #[inline]
-    pub fn record_subgraph_response_cost<'exec>(
-        &self,
-        subgraph_response_tracker: &mut SubgraphResponseCostTracker<'exec>,
-        job: &ExecutionJob<'exec>,
-        variables_map: &'exec Option<VariablesMap>,
-    ) {
-        if let CompiledActualCostPlan::BySubgraph(actual_subgraph_plans_by_fetch_hash) =
-            self.actual.cost_plan.as_ref()
-        {
-            let fetch_step_hash = job.operation().hash;
-            let response_ref = job.response_ref();
-
-            let fetch_step_cost_actual = actual_subgraph_plans_by_fetch_hash
-                .get(&fetch_step_hash)
-                .map(|plan| {
-                    estimate_actual_subgraph_response_cost_with_compiled_plan(
-                        plan,
-                        &response_ref.data,
-                        variables_map,
-                        &self.actual.supergraph,
-                    )
-                })
-                .unwrap_or(0);
-
-            subgraph_response_tracker.track(
-                job.subgraph_name(),
-                fetch_step_hash,
-                fetch_step_cost_actual,
-            );
         }
     }
 

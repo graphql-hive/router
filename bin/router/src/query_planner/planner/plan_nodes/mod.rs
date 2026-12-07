@@ -135,15 +135,6 @@ impl<S: PlanState> QueryPlan<S> {
         }
     }
 
-    /// A plan for tests, with a schedule made by hand.
-    #[cfg(test)]
-    pub(crate) fn with_schedule_for_tests(
-        node: Option<PlanNode<S>>,
-        schedule: PlanSchedule,
-    ) -> Self {
-        Self::with_schedule(node, schedule)
-    }
-
     pub fn node(&self) -> Option<&PlanNode<S>> {
         self.node.as_ref()
     }
