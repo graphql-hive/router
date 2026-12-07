@@ -2,8 +2,8 @@
 
 use std::sync::OnceLock;
 
-use fast_exec::{Outgoing, Run};
 use fast_qp::{op, plan, print, schema};
+use hive_router::fast_exec::{Outgoing, Run};
 
 struct Env {
     runtime: tokio::runtime::Runtime,
@@ -49,7 +49,7 @@ fn run(query: &str, variables: &[u8]) -> (String, Vec<String>) {
     let o = op::parse(query, &s).unwrap();
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
-    let program = fast_exec::build(&s, &p, &reqs);
+    let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let mut run = Run::new(&program, &s, variables);
     let client = reqwest::Client::new();
     let mut out = Vec::new();

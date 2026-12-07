@@ -109,7 +109,7 @@ impl FastSchema {
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
         reuse: bool,
         labels: u64,
-    ) -> Result<std::sync::Arc<fast_exec::Program>, &'static str> {
+    ) -> Result<std::sync::Arc<crate::fast_exec::Program>, &'static str> {
         if query.contains("@defer") {
             return Err("@defer");
         }
@@ -132,9 +132,9 @@ impl FastSchema {
         }
         let requests = print::requests(&p);
         let mut program = if reuse {
-            fast_exec::build_with_reuse(s, &p, &requests)
+            crate::fast_exec::build_with_reuse(s, &p, &requests)
         } else {
-            fast_exec::build(s, &p, &requests)
+            crate::fast_exec::build(s, &p, &requests)
         };
         if let Some((name, config)) = forwarded {
             name_requests(&mut program, name, config);
@@ -714,7 +714,7 @@ mod tests {
 /// Names each request the forwarding config picks `<name>__<fetch id>`, in its text and as
 /// `operationName`. Fetch ids start at 2, as the usual pipeline counts them.
 fn name_requests(
-    program: &mut fast_exec::Program,
+    program: &mut crate::fast_exec::Program,
     name: &str,
     config: &OperationNameForwardConfig,
 ) {

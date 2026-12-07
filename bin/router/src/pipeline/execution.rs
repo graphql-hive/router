@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use crate::fast_exec::Completion;
 use bytes::Bytes;
-use fast_exec::Completion;
 use futures::stream::{FuturesUnordered, StreamExt};
 use http::{HeaderMap, HeaderName, StatusCode};
 use tracing::Instrument;
@@ -35,7 +35,7 @@ use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperat
 pub static EXPOSE_QUERY_PLAN_HEADER: HeaderName = HeaderName::from_static("hive-expose-query-plan");
 
 pub struct PlannedRequest<'req> {
-    pub program: Arc<fast_exec::Program>,
+    pub program: Arc<crate::fast_exec::Program>,
     pub variable_payload: Arc<CoerceVariablesPayload>,
     pub client_request_details: Arc<ClientRequestDetails<'req>>,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
@@ -99,7 +99,7 @@ pub async fn execute_plan<'exec>(
 /// writes the client response when all are done.
 #[allow(clippy::too_many_arguments)]
 async fn run_program(
-    program: &fast_exec::Program,
+    program: &crate::fast_exec::Program,
     fast: &FastSchema,
     variables: &[u8],
     supergraph: &SelectedSupergraph,
@@ -111,7 +111,7 @@ async fn run_program(
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
     let masking = supergraph.runtime.error_masking.as_ref().as_ref();
-    let mut run = fast_exec::Run::new(program, fast.schema(), variables);
+    let mut run = crate::fast_exec::Run::new(program, fast.schema(), variables);
     let mut outgoing = Vec::new();
     let mut inflight = FuturesUnordered::new();
     let mut response_headers = ResponseHeaderAggregator::default();
@@ -121,7 +121,7 @@ async fn run_program(
     let mut with_bytes = 0usize;
     loop {
         run.ready(&mut outgoing);
-        for fast_exec::Outgoing { request, body } in outgoing.drain(..) {
+        for crate::fast_exec::Outgoing { request, body } in outgoing.drain(..) {
             let sg = &*program.requests[run.request_of(request) as usize].sg_name;
             let mut headers = HeaderMap::new();
             modify_subgraph_request_headers(headers_plan, sg, client_request, &mut headers)
@@ -220,7 +220,7 @@ async fn run_program(
                 let entity = program.requests[index].affected_path.is_some()
                     && matches!(
                         program.requests[index].kind,
-                        fast_exec::program::RequestKind::Entities(_)
+                        crate::fast_exec::program::RequestKind::Entities(_)
                     );
                 subgraph_errors(
                     &mut run,
@@ -276,7 +276,7 @@ fn error_json(mut error: GraphQLError, masking: Option<&ErrorMaskingRuntime>) ->
 /// A subgraph's `errors`, as the usual pipeline reports them: its service and the path the
 /// request merged at added.
 fn subgraph_errors(
-    run: &mut fast_exec::Run,
+    run: &mut crate::fast_exec::Run,
     errors: &[u8],
     sg: &str,
     affected: Option<&str>,
@@ -322,7 +322,7 @@ fn merged_extensions(plan: &ExtensionsPlan, bodies: &[(Bytes, u32, u32)]) -> Vec
 
 /// An entity error's path, `["_entities", i, …]`, as the place in the response entity `i` went
 fn target_path(
-    run: &fast_exec::Run,
+    run: &crate::fast_exec::Run,
     request: u32,
     path: GraphQLErrorPath,
 ) -> Option<GraphQLErrorPath> {
@@ -335,8 +335,8 @@ fn target_path(
     let mut segments: Vec<GraphQLErrorPathSegment> = target
         .into_iter()
         .map(|s| match s {
-            fast_exec::PathSeg::Key(k) => GraphQLErrorPathSegment::String(k.to_string()),
-            fast_exec::PathSeg::Index(i) => GraphQLErrorPathSegment::Index(i),
+            crate::fast_exec::PathSeg::Key(k) => GraphQLErrorPathSegment::String(k.to_string()),
+            crate::fast_exec::PathSeg::Index(i) => GraphQLErrorPathSegment::Index(i),
         })
         .collect();
     segments.extend_from_slice(rest);

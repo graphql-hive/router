@@ -2263,18 +2263,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fast-exec"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "fast-qp",
- "memchr",
- "reqwest 0.12.28",
- "subgraphs",
- "tokio",
-]
-
-[[package]]
 name = "fast-qp"
 version = "0.1.0"
 
@@ -2872,7 +2860,6 @@ dependencies = [
  "datadog-opentelemetry",
  "dhat",
  "envconfig",
- "fast-exec",
  "fast-qp",
  "fast-validate",
  "flate2",

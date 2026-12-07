@@ -3,9 +3,9 @@
 //! field that ends up null cuts the output back to where its object started and nulls that
 //! object instead, up to the nearest nullable place.
 
-use crate::program::{EntryKind, Layout, KEY_WINDOW, NO_DUP, NO_FIELD};
-use crate::run::{write_cell_raw, Run};
-use crate::store::Cell;
+use crate::fast_exec::program::{EntryKind, Layout, KEY_WINDOW, NO_DUP, NO_FIELD};
+use crate::fast_exec::run::{write_cell_raw, Run};
+use crate::fast_exec::store::Cell;
 use fast_qp::schema::{TypeId, NONE};
 
 /// `{"data":…,"errors":[…]}`; returns how many errors it wrote
@@ -159,7 +159,7 @@ impl Writer<'_, '_, '_> {
     /// Writes `cell` at list level `level` of entry `e`.
     fn value(
         &mut self,
-        e: &crate::program::Entry,
+        e: &crate::fast_exec::program::Entry,
         cell: Cell,
         level: u8,
         out: &mut Vec<u8>,
