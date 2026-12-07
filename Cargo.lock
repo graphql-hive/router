@@ -4799,9 +4799,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-bytes"
-version = "1.16.2"
+version = "1.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "443f1cb21df60d5c7a380442032179004b3714b393b91caa92ae13bfced2acbb"
+checksum = "0e2983756198a4d7eb8c6a803849c1bf8a05010e7362777c5970d53ba77833af"
 dependencies = [
  "bytes",
  "serde",
@@ -4987,9 +4987,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-rt"
-version = "4.10.1"
+version = "4.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "221c6e45fb02cd8a0695590244680cdeb06e78e84ebe82a6db38dc5f372bcebe"
+checksum = "c2e1134372c1cf6bafea57072d65cd0ff46d47246908472b2f5c823ca15869a9"
 dependencies = [
  "async-channel",
  "atomic-waker",
