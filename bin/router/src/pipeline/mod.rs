@@ -1,7 +1,10 @@
 use crate::executor::projection::defer::IncrementalFormat;
 use crate::http_utils::body::read_body_stream;
 use crate::pipeline::request_decompression::negotiate_request_encoding;
-use crate::query_planner::{ast::defer::has_defer, state::supergraph_state::OperationKind};
+use crate::query_planner::{
+    ast::defer::has_defer, state::supergraph_state::OperationKind,
+    utils::cancellation::CancellationToken,
+};
 use crate::telemetry::{
     logging::{summary, targets},
     request_scope::RequestTaskScope,
@@ -63,7 +66,7 @@ use crate::{
         normalize::GraphQLNormalizationPayload,
         operation::{execute_operation, OperationOutcome, OperationRequest, Transport},
         progressive_override::RequestOverrideContext,
-        query_plan::plan_operation_with_cache,
+        query_plan::{plan_operation_with_cache, QueryPlanResult},
         request_extensions::{
             write_graphql_response_metric_status, GraphQLOperationMetricIdentity,
         },
@@ -625,7 +628,7 @@ pub async fn execute_pipeline<'exec>(
         return Err(not_ported("authorization rules"));
     }
 
-    let progressive_override_ctx = RequestOverrideContext::new(
+    let mut progressive_override_ctx = RequestOverrideContext::new(
         &supergraph.runtime.override_labels_evaluator,
         &client_request_details,
         request_context,
@@ -662,9 +665,17 @@ pub async fn execute_pipeline<'exec>(
         normalize_payload,
         graphql_params.query.as_deref(),
         graphql_params.operation_name.as_deref(),
-        &progressive_override_ctx,
+        &mut progressive_override_ctx,
+        &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
+        &plugin_req_state,
     )
     .await?;
+    let prepared_query_plan = match prepared_query_plan {
+        QueryPlanResult::QueryPlan(prepared) => prepared,
+        QueryPlanResult::EarlyResponse(response) => {
+            return Ok(QueryPlanExecutionResult::Single(response));
+        }
+    };
 
     if supergraph.runtime.demand_control_runtime.is_some() {
         return Err(not_ported("demand control"));

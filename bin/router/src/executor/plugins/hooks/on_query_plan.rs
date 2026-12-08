@@ -1,8 +1,5 @@
-use std::sync::Arc;
-
 use crate::query_planner::{
-    ast::operation::OperationDefinition, fast::FastSchema, planner::plan_nodes::QueryPlan,
-    utils::cancellation::CancellationToken,
+    ast::operation::OperationDefinition, utils::cancellation::CancellationToken,
 };
 
 use crate::executor::{
@@ -35,8 +32,6 @@ pub struct OnQueryPlanStartHookPayload<'exec> {
     pub filtered_operation_for_plan: &'exec OperationDefinition,
     /// The cancellation token that can be used to check if the request has been cancelled by the client or not.
     pub cancellation_token: &'exec CancellationToken,
-    /// The query planner that will plan the incoming GraphQL request.
-    pub planner: &'exec FastSchema,
 }
 
 impl<'exec> StartHookPayload<OnQueryPlanEndHookPayload, PlanExecutionOutput>
@@ -52,26 +47,11 @@ pub type OnQueryPlanStartHookResult<'exec> = StartHookResult<
 >;
 
 pub struct OnQueryPlanEndHookPayload {
-    /// The generated query plan for the incoming GraphQL request.
-    pub(crate) query_plan: Arc<QueryPlan>,
     /// The cache hint for the generated query plan.
     /// - If this is `CacheHint::Hit`, it means the query planning process didn't happen because the result was retrieved from the cache.
     /// - If this is `CacheHint::Miss`, it means the query planning process happened and the result was not retrieved from the cache.
     pub cache_hint: CacheHint,
     pub request_context: RequestContextApi,
-}
-
-impl OnQueryPlanEndHookPayload {
-    /// Returns the generated query plan for the incoming GraphQL request.
-    pub fn query_plan(&self) -> &QueryPlan {
-        &self.query_plan
-    }
-
-    // not ported to the new pipeline yet, see docs/design/fast-planner/port.md
-    #[allow(dead_code)]
-    pub(crate) fn into_query_plan(self) -> Arc<QueryPlan> {
-        self.query_plan
-    }
 }
 
 impl EndHookPayload<PlanExecutionOutput> for OnQueryPlanEndHookPayload {}
