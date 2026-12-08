@@ -1,5 +1,6 @@
-//! Entry lifetimes from a `@cacheControl`-like directive in the supergraph, per type and per
-//! field. Read once per supergraph, then once per fetch, kept with the plan.
+//! Entry lifetimes from the cache control spec: `@join__directive(name: "hive__cacheControl")`
+//! in the supergraph, per subgraph, per type and per field. Read once per supergraph, then
+//! once per fetch, kept with the plan.
 
 use ahash::{HashMap as AHashMap, HashSet as AHashSet};
 use graphql_tools::{
@@ -8,9 +9,18 @@ use graphql_tools::{
 };
 
 use crate::{
-    config::response_cache::CacheControlDirectiveNames,
-    executor::introspection::schema::SchemaMetadata,
+    config::response_cache::MissingMaxAge, executor::introspection::schema::SchemaMetadata,
 };
+
+use super::{
+    schema_hash::{argument, join_graphs},
+    tags::join_directives,
+};
+
+/// The spec's `@link` url, without the version.
+const SPEC_URL: &str = "https://specs.graphql-hive.com/cacheControl/";
+const SUPPORTED_VERSIONS: [&str; 1] = ["v0.1"];
+const DIRECTIVE_NAME: &str = "hive__cacheControl";
 
 /// What the directive says about some data: the lowest `maxAge`, and whether anything was
 /// `PRIVATE`. `max_age: None` means no limit.
@@ -58,57 +68,92 @@ impl HintSummary {
     }
 }
 
-/// A directive as written: its hint, and whether it says `inheritMaxAge`.
+/// A directive as written. `private` is `None` when it has no `scope`, so a field's
+/// `PUBLIC` can override its type's `PRIVATE`.
 #[derive(Clone, Copy, Debug, Default)]
 struct Annotation {
-    hint: Hint,
+    max_age: Option<u32>,
+    private: Option<bool>,
     inherit: bool,
 }
 
-/// Every type's and field's directive in the supergraph. Fields without one aren't kept.
+impl Annotation {
+    fn hint(self) -> Hint {
+        Hint {
+            max_age: self.max_age,
+            private: self.private.unwrap_or(false),
+        }
+    }
+}
+
+/// Every subgraph's hints. A subgraph missing here doesn't use the spec, and its fetches go
+/// by their `Cache-Control` header alone.
 #[derive(Debug, Default)]
 pub struct CacheControlHints {
+    subgraphs: AHashMap<Box<str>, SubgraphHints>,
+}
+
+/// One subgraph's types and fields with a directive. The rest aren't kept.
+#[derive(Debug, Default)]
+pub struct SubgraphHints {
     types: AHashMap<Box<str>, Annotation>,
     /// Parent type -> field -> annotation.
     fields: AHashMap<Box<str>, AHashMap<Box<str>, Annotation>>,
 }
 
 impl CacheControlHints {
-    /// Fails when the directive or its arguments aren't defined in the supergraph.
-    pub fn from_supergraph(
-        document: &SchemaDocument,
-        names: &CacheControlDirectiveNames,
-    ) -> Result<Self, String> {
-        check_definition(document, names)?;
+    /// `None` when the supergraph doesn't link the spec. Fails when it links a version this
+    /// router doesn't know, since the link is `for: EXECUTION`.
+    pub fn from_supergraph(document: &SchemaDocument) -> Result<Option<Self>, String> {
+        if !links_spec(document)? {
+            return Ok(None);
+        }
+        let graphs: AHashMap<String, String> = join_graphs(document).into_iter().collect();
         let mut hints = Self::default();
         for definition in &document.definitions {
             let schema::Definition::TypeDefinition(type_definition) = definition else {
                 continue;
             };
             let (type_name, directives, fields) = match type_definition {
-                TypeDefinition::Object(t) => (&t.name, &t.directives, Some(&t.fields)),
-                TypeDefinition::Interface(t) => (&t.name, &t.directives, Some(&t.fields)),
-                TypeDefinition::Union(t) => (&t.name, &t.directives, None),
+                TypeDefinition::Object(t) => (&t.name, &t.directives, &t.fields),
+                TypeDefinition::Interface(t) => (&t.name, &t.directives, &t.fields),
                 _ => continue,
             };
-            if let Some(annotation) = read_annotation(directives, names) {
-                hints.types.insert(type_name.as_str().into(), annotation);
+            for (subgraph, args) in join_directives(directives, &graphs, &[DIRECTIVE_NAME]) {
+                hints
+                    .subgraph_mut(subgraph)
+                    .types
+                    .insert(type_name.as_str().into(), read_annotation(args));
             }
-            for field in fields.into_iter().flatten() {
-                if let Some(annotation) = read_annotation(&field.directives, names) {
+            for field in fields {
+                for (subgraph, args) in
+                    join_directives(&field.directives, &graphs, &[DIRECTIVE_NAME])
+                {
                     hints
+                        .subgraph_mut(subgraph)
                         .fields
                         .entry(type_name.as_str().into())
                         .or_default()
-                        .insert(field.name.as_str().into(), annotation);
+                        .insert(field.name.as_str().into(), read_annotation(args));
                 }
             }
         }
-        Ok(hints)
+        Ok(Some(hints))
     }
 
-    pub fn type_hint(&self, type_name: &str) -> Hint {
-        self.type_annotation(type_name).hint
+    fn subgraph_mut(&mut self, subgraph: String) -> &mut SubgraphHints {
+        self.subgraphs.entry(subgraph.into()).or_default()
+    }
+
+    /// `None` when the subgraph doesn't use the spec.
+    pub fn subgraph(&self, subgraph: &str) -> Option<&SubgraphHints> {
+        self.subgraphs.get(subgraph)
+    }
+}
+
+impl SubgraphHints {
+    fn type_hint(&self, type_name: &str) -> Hint {
+        self.type_annotation(type_name).hint()
     }
 
     fn type_annotation(&self, type_name: &str) -> Annotation {
@@ -135,74 +180,55 @@ impl CacheControlHints {
             },
         }
     }
-
-    /// The hint of an entity entry of `type_name` in a fetch with `fetch`'s selections.
-    pub fn entity_hint(&self, fetch: &FetchHints, type_name: &str) -> Hint {
-        match fetch {
-            FetchHints::Entities(types) => types
-                .iter()
-                .find(|(name, _)| &**name == type_name)
-                .map(|(_, hint)| *hint)
-                .unwrap_or_else(|| self.entity_type_hint(type_name)),
-            FetchHints::Root(_) => self.entity_type_hint(type_name),
-        }
-    }
 }
 
-fn check_definition(
-    document: &SchemaDocument,
-    names: &CacheControlDirectiveNames,
-) -> Result<(), String> {
-    let definition = document
+/// Whether `schema @link(url:)` names the spec. An unknown version is an error.
+fn links_spec(document: &SchemaDocument) -> Result<bool, String> {
+    let links = document
         .definitions
         .iter()
-        .find_map(|definition| match definition {
-            schema::Definition::DirectiveDefinition(d) if d.name == names.name => Some(d),
+        .filter_map(|definition| match definition {
+            schema::Definition::SchemaDefinition(schema) => Some(&schema.directives),
             _ => None,
         })
-        .ok_or_else(|| {
-            format!(
-                "the supergraph has no @{} directive. It's kept in the supergraph only when \
-                 subgraphs link it and use @composeDirective",
-                names.name
-            )
-        })?;
-    let arguments = std::iter::once(&names.max_age_argument).chain(&names.scope_argument);
-    for argument in arguments {
-        if !definition.arguments.iter().any(|a| &a.name == argument) {
+        .flatten()
+        .filter(|directive| directive.name == "link");
+    for link in links {
+        let Some(schema::Value::String(url)) = argument(link, "url") else {
+            continue;
+        };
+        let Some(version) = url.strip_prefix(SPEC_URL) else {
+            continue;
+        };
+        if !SUPPORTED_VERSIONS.contains(&version) {
             return Err(format!(
-                "@{} in the supergraph has no '{argument}' argument",
-                names.name
+                "the supergraph links {url}, this router supports {SPEC_URL}{}",
+                SUPPORTED_VERSIONS.join(", ")
             ));
         }
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
-/// The directive, `None` when it isn't there. A `maxAge` that isn't a non-negative `Int` is
-/// left out, and so is any `maxAge` next to `inheritMaxAge: true`.
-fn read_annotation(
-    directives: &[schema::Directive],
-    names: &CacheControlDirectiveNames,
-) -> Option<Annotation> {
-    let directive = directives.iter().find(|d| d.name == names.name)?;
+/// A `maxAge` that isn't a non-negative `Int` is left out, and so is any `maxAge` next to
+/// `inheritMaxAge: true`.
+fn read_annotation(args: &[(String, schema::Value)]) -> Annotation {
     let mut annotation = Annotation::default();
-    for (name, value) in &directive.arguments {
-        if *name == names.max_age_argument {
-            if let schema::Value::Int(number) = value {
-                annotation.hint.max_age = number.as_i64().and_then(|n| u32::try_from(n).ok());
+    for (name, value) in args {
+        match (name.as_str(), value) {
+            ("maxAge", schema::Value::Int(number)) => {
+                annotation.max_age = number.as_i64().and_then(|n| u32::try_from(n).ok());
             }
-        } else if names.scope_argument.as_ref() == Some(name) {
-            annotation.hint.private =
-                matches!(value, schema::Value::Enum(scope) if scope == "PRIVATE");
-        } else if names.inherit_max_age_argument.as_ref() == Some(name) {
-            annotation.inherit = matches!(value, schema::Value::Boolean(true));
+            ("scope", schema::Value::Enum(scope)) => annotation.private = Some(scope == "PRIVATE"),
+            ("inheritMaxAge", schema::Value::Boolean(inherit)) => annotation.inherit = *inherit,
+            _ => {}
         }
     }
     if annotation.inherit {
-        annotation.hint.max_age = None;
+        annotation.max_age = None;
     }
-    Some(annotation)
+    annotation
 }
 
 /// One fetch's hints, from its selections. Kept with the plan.
@@ -210,9 +236,8 @@ fn read_annotation(
 pub enum FetchHints {
     /// Every root field and statically known type the fetch selects.
     Root(Hint),
-    /// Per concrete entity type the fetch has a fragment for: the type's own hint, plus its
-    /// fragments' fields and types. Several `_entities` fields with the same type merge, the
-    /// lowest wins.
+    /// Per entity type the fetch has a fragment for: the type's own hint, plus the fields
+    /// selected for it. Several `_entities` fields with the same type merge, the lowest wins.
     Entities(Box<[(Box<str>, Hint)]>),
 }
 
@@ -221,7 +246,8 @@ impl FetchHints {
     pub fn compile(
         operation: &str,
         metadata: &SchemaMetadata,
-        hints: &CacheControlHints,
+        hints: &SubgraphHints,
+        missing_max_age: MissingMaxAge,
     ) -> Option<Self> {
         let document = query::parse_query::<&str>(operation).ok()?;
         let mut fragments = AHashMap::default();
@@ -244,6 +270,7 @@ impl FetchHints {
         let walker = Walker {
             metadata,
             hints,
+            missing_max_age,
             fragments,
         };
         let selection_set = selection_set?;
@@ -285,22 +312,21 @@ impl FetchHints {
                     }
                     Selection::Field(_) => continue,
                 };
-                let mut hint = hints.type_hint(condition);
-                walker.walk(
-                    children,
-                    condition,
-                    false,
-                    &mut hint,
-                    &mut AHashSet::default(),
-                );
+                // an entity's `__typename` is its object type, so each one is walked as
+                // itself, with its own hints, not the interface's. With `@interfaceObject`
+                // it's the interface, which possible types include too.
                 for type_name in metadata.possible_types.get_possible_types(condition) {
+                    let mut hint = hints.entity_type_hint(&type_name);
+                    walker.walk(
+                        children,
+                        &type_name,
+                        false,
+                        &mut hint,
+                        &mut AHashSet::default(),
+                    );
                     match types.iter_mut().find(|(name, _)| **name == *type_name) {
                         Some((_, known)) => known.merge(hint),
-                        None => {
-                            let mut own = hints.entity_type_hint(&type_name);
-                            own.merge(hint);
-                            types.push((type_name.into(), own));
-                        }
+                        None => types.push((type_name.into(), hint)),
                     }
                 }
             }
@@ -314,20 +340,33 @@ impl FetchHints {
             FetchHints::Entities(_) => Hint::default(),
         }
     }
+
+    /// The hint of an entity entry by its `__typename`. A type the fetch selects nothing
+    /// for isn't known, so it's uncacheable.
+    pub fn entity(&self, type_name: &str) -> Hint {
+        match self {
+            FetchHints::Entities(types) => types
+                .iter()
+                .find(|(name, _)| &**name == type_name)
+                .map_or(Hint::UNCACHEABLE, |(_, hint)| *hint),
+            FetchHints::Root(_) => Hint::UNCACHEABLE,
+        }
+    }
 }
 
 struct Walker<'a, 'd> {
     metadata: &'a SchemaMetadata,
-    hints: &'a CacheControlHints,
+    hints: &'a SubgraphHints,
+    missing_max_age: MissingMaxAge,
     fragments: AHashMap<&'d str, (&'d str, &'d SelectionSet<'d, &'d str>)>,
 }
 
 impl<'d> Walker<'_, 'd> {
-    /// Merges the hints of every field under `parent`, and of every type known statically:
-    /// fields' return types and fragments' conditions. A field with no `maxAge`, its return
-    /// type's included, counts as uncacheable when it's a root field, or when it returns an
-    /// object, interface or union and neither it nor that type says `inheritMaxAge`. Other
-    /// fields take their parent's.
+    /// Merges the hints of every field under `parent`, and of fragments' conditions. A field's
+    /// hint is its own, with what it leaves out taken from its return type. A root field with
+    /// no `maxAge`, its return type's included, counts as uncacheable. So does a field returning an object,
+    /// interface or union, unless it or that type says `inheritMaxAge`, or
+    /// `missing_max_age` is `inherit`. Other fields take their parent's.
     fn walk(
         &self,
         selection_set: &'d SelectionSet<'d, &'d str>,
@@ -343,7 +382,6 @@ impl<'d> Walker<'_, 'd> {
                         continue;
                     }
                     let annotation = self.hints.field_annotation(parent, field.name);
-                    let mut own = annotation.hint;
                     // only composite fields have a selection set
                     let output = (!field.selection_set.items.is_empty())
                         .then(|| {
@@ -353,13 +391,21 @@ impl<'d> Walker<'_, 'd> {
                         })
                         .flatten()
                         .map(|output| output.output_type_name.as_str());
-                    let mut inherit = annotation.inherit;
-                    if let Some(output) = output {
-                        let returned = self.hints.type_annotation(output);
-                        own.merge(returned.hint);
-                        inherit |= returned.inherit;
-                    }
-                    if own.max_age.is_none() && (root || (output.is_some() && !inherit)) {
+                    // what the field says wins, what it leaves out comes from its return type.
+                    // So its `inheritMaxAge` only counts when the type has no `maxAge`.
+                    let returned = output
+                        .map(|output| self.hints.type_annotation(output))
+                        .unwrap_or_default();
+                    let mut own = Hint {
+                        max_age: annotation.max_age.or(returned.max_age),
+                        private: annotation.private.or(returned.private).unwrap_or(false),
+                    };
+                    let inherit = annotation.inherit || returned.inherit;
+                    let uncacheable = root
+                        || (output.is_some()
+                            && !inherit
+                            && self.missing_max_age == MissingMaxAge::Uncacheable);
+                    if own.max_age.is_none() && uncacheable {
                         own.max_age = Hint::UNCACHEABLE.max_age;
                     }
                     hint.merge(own);
@@ -398,16 +444,17 @@ mod tests {
     use super::*;
     use crate::executor::plugins::hooks::on_supergraph_load::{Supergraph, SupergraphOptions};
 
+    /// PRODUCTS uses the spec, REVIEWS writes other hints for `Product`, ACCOUNTS uses none.
     const SUPERGRAPH: &str = r#"
 schema
   @link(url: "https://specs.apollo.dev/link/v1.0")
-  @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION)
-  @link(url: "https://myspecs.dev/cache/v1.0", import: ["@cacheControl"])
+  @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.graphql-hive.com/cacheControl/v0.1", for: EXECUTION)
 {
   query: Query
 }
 
-directive @cacheControl(maxAge: Int, scope: CacheControlScope, inheritMaxAge: Boolean) on FIELD_DEFINITION | OBJECT | INTERFACE | UNION
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
 directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
 directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
 directive @join__graph(name: String!, url: String!) on ENUM_VALUE
@@ -416,13 +463,9 @@ directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boole
 directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
 directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
 
+scalar join__DirectiveArguments
 scalar join__FieldSet
 scalar link__Import
-
-enum CacheControlScope @join__type(graph: PRODUCTS) {
-  PUBLIC @join__enumValue(graph: PRODUCTS)
-  PRIVATE @join__enumValue(graph: PRODUCTS)
-}
 
 enum link__Purpose {
   SECURITY
@@ -430,17 +473,56 @@ enum link__Purpose {
 }
 
 enum join__Graph {
+  ACCOUNTS @join__graph(name: "accounts", url: "http://localhost:4002")
   PRODUCTS @join__graph(name: "products", url: "http://localhost:4001")
+  REVIEWS @join__graph(name: "reviews", url: "http://localhost:4003")
 }
 
-type Product @join__type(graph: PRODUCTS, key: "upc") @cacheControl(maxAge: 30) {
+interface Media
+  @join__type(graph: PRODUCTS, key: "id")
+  @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 60, scope: PRIVATE})
+{
+  id: ID!
+  title: String @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 10})
+}
+
+type Book implements Media
+  @join__implements(graph: PRODUCTS, interface: "Media")
+  @join__type(graph: PRODUCTS, key: "id")
+  @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 300})
+{
+  id: ID!
+  title: String
+}
+
+type Movie implements Media
+  @join__implements(graph: PRODUCTS, interface: "Media")
+  @join__type(graph: PRODUCTS, key: "id")
+  @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 60, scope: PRIVATE})
+{
+  id: ID!
+  title: String @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 10})
+}
+
+type Product
+  @join__type(graph: PRODUCTS, key: "upc")
+  @join__type(graph: REVIEWS, key: "upc")
+  @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 30})
+  @join__directive(graphs: [REVIEWS], name: "hive__cacheControl", args: {maxAge: 5})
+{
   upc: String!
-  name: String
-  price: Int @cacheControl(maxAge: 10)
-  seller: Seller
+  name: String @join__field(graph: PRODUCTS)
+  price: Int @join__field(graph: PRODUCTS) @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 10})
+  seller: Seller @join__field(graph: PRODUCTS)
+  publicSeller: Seller @join__field(graph: PRODUCTS) @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {scope: PUBLIC})
+  inheritedSeller: Seller @join__field(graph: PRODUCTS) @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {inheritMaxAge: true})
+  rating: Int @join__field(graph: REVIEWS)
 }
 
-type Seller @join__type(graph: PRODUCTS, key: "id") @cacheControl(maxAge: 20, scope: PRIVATE) {
+type Seller
+  @join__type(graph: PRODUCTS, key: "id")
+  @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 20, scope: PRIVATE})
+{
   id: ID!
   name: String
 }
@@ -451,7 +533,7 @@ type Shop @join__type(graph: PRODUCTS, key: "id") {
 
 type StoreHours @join__type(graph: PRODUCTS) {
   openingTimes: [OpeningTime]
-  inheritedTimes: [OpeningTime] @cacheControl(inheritMaxAge: true)
+  inheritedTimes: [OpeningTime] @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {inheritMaxAge: true})
   holidays: Holidays
 }
 
@@ -459,32 +541,34 @@ type OpeningTime @join__type(graph: PRODUCTS) {
   day: String
 }
 
-type Holidays @join__type(graph: PRODUCTS) @cacheControl(inheritMaxAge: true) {
+type Holidays
+  @join__type(graph: PRODUCTS)
+  @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {inheritMaxAge: true})
+{
   dates: [String]
 }
 
-type Query @join__type(graph: PRODUCTS) {
-  products: [Product] @cacheControl(maxAge: 60)
-  shops: [Shop]
-  storeHours: StoreHours @cacheControl(maxAge: 3600)
-  version: String
+type User @join__type(graph: ACCOUNTS, key: "id") {
+  id: ID!
+}
+
+type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
+  products: [Product] @join__field(graph: PRODUCTS) @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 60})
+  media: [Media] @join__field(graph: PRODUCTS)
+  shops: [Shop] @join__field(graph: PRODUCTS)
+  storeHours: StoreHours @join__field(graph: PRODUCTS) @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 3600})
+  version: String @join__field(graph: PRODUCTS)
+  me: User @join__field(graph: ACCOUNTS)
 }
 "#;
-
-    fn names() -> CacheControlDirectiveNames {
-        CacheControlDirectiveNames {
-            scope_argument: Some("scope".into()),
-            inherit_max_age_argument: Some("inheritMaxAge".into()),
-            ..Default::default()
-        }
-    }
 
     fn setup() -> (Supergraph, CacheControlHints) {
         let supergraph =
             Supergraph::from_sdl("test", SUPERGRAPH, SupergraphOptions::with_response_cache())
                 .unwrap();
-        let hints =
-            CacheControlHints::from_supergraph(&supergraph.supergraph_schema, &names()).unwrap();
+        let hints = CacheControlHints::from_supergraph(&supergraph.supergraph_schema)
+            .unwrap()
+            .unwrap();
         (supergraph, hints)
     }
 
@@ -495,21 +579,56 @@ type Query @join__type(graph: PRODUCTS) {
         }
     }
 
+    fn compile(
+        supergraph: &Supergraph,
+        hints: &CacheControlHints,
+        subgraph: &str,
+        missing_max_age: MissingMaxAge,
+        operation: &str,
+    ) -> FetchHints {
+        FetchHints::compile(
+            operation,
+            &supergraph.metadata,
+            hints.subgraph(subgraph).unwrap(),
+            missing_max_age,
+        )
+        .unwrap()
+    }
+
+    fn root(supergraph: &Supergraph, hints: &CacheControlHints, operation: &str) -> Hint {
+        compile(
+            supergraph,
+            hints,
+            "products",
+            MissingMaxAge::Uncacheable,
+            operation,
+        )
+        .root()
+    }
+
     #[test]
     fn root_fetches_take_the_lowest_of_fields_and_types() {
         let (supergraph, hints) = setup();
-        let root = |operation| {
-            FetchHints::compile(operation, &supergraph.metadata, &hints)
-                .unwrap()
-                .root()
-        };
-        // Query.products 60, Product 30
-        assert_eq!(root("{ products { upc name } }"), hint(30, false));
+        let root = |operation| root(&supergraph, &hints, operation);
+        // Query.products' 60 wins over Product's 30
+        assert_eq!(root("{ products { upc name } }"), hint(60, false));
         // Product.price 10
         assert_eq!(root("{ products { upc price } }"), hint(10, false));
-        // Seller 20 and PRIVATE, through a fragment
+        // a fragment's condition counts: Product's 30
         assert_eq!(
-            root("{ products { ...P } } fragment P on Product { seller { id } }"),
+            root("{ products { ...P } } fragment P on Product { name } "),
+            hint(30, false)
+        );
+        // Seller's 20 and PRIVATE, through `seller`, which says nothing
+        assert_eq!(root("{ products { seller { id } } }"), hint(20, true));
+        // a field's PUBLIC wins over its type's PRIVATE
+        assert_eq!(
+            root("{ products { publicSeller { id } } }"),
+            hint(20, false)
+        );
+        // a field's inheritMaxAge doesn't count when its type has a maxAge
+        assert_eq!(
+            root("{ products { inheritedSeller { id } } }"),
             hint(20, true)
         );
         // a root field with no maxAge is uncacheable, whatever it returns
@@ -520,11 +639,7 @@ type Query @join__type(graph: PRODUCTS) {
     #[test]
     fn fields_returning_objects_need_a_max_age_or_inherit_max_age() {
         let (supergraph, hints) = setup();
-        let root = |operation| {
-            FetchHints::compile(operation, &supergraph.metadata, &hints)
-                .unwrap()
-                .root()
-        };
+        let root = |operation| root(&supergraph, &hints, operation);
         // StoreHours and OpeningTime say nothing, and `openingTimes` returns an object
         assert_eq!(
             root("{ storeHours { openingTimes { day } } }"),
@@ -545,44 +660,122 @@ type Query @join__type(graph: PRODUCTS) {
     }
 
     #[test]
-    fn entity_fetches_get_a_hint_per_type() {
+    fn missing_max_age_inherit_takes_the_parents_except_at_the_root() {
         let (supergraph, hints) = setup();
-        let fetch = FetchHints::compile(
-            "query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name price}...on Seller{name}}}",
-            &supergraph.metadata,
+        let root = |operation| {
+            compile(
+                &supergraph,
+                &hints,
+                "products",
+                MissingMaxAge::Inherit,
+                operation,
+            )
+            .root()
+        };
+        assert_eq!(
+            root("{ storeHours { openingTimes { day } } }"),
+            hint(3600, false)
+        );
+        assert_eq!(
+            root("{ storeHours { openingTimes { day } } version }"),
+            hint(0, false)
+        );
+        assert_eq!(root("{ shops { id } }"), hint(0, false));
+        // entities have nothing above them
+        let fetch = compile(
+            &supergraph,
             &hints,
-        )
-        .unwrap();
-        assert_eq!(hints.entity_hint(&fetch, "Product"), hint(10, false));
-        assert_eq!(hints.entity_hint(&fetch, "Seller"), hint(20, true));
-        // a type the fetch has no fragment for gets its own hint only, and one with no
-        // maxAge is uncacheable
-        assert_eq!(hints.entity_hint(&fetch, "Shop"), hint(0, false));
+            "products",
+            MissingMaxAge::Inherit,
+            "query($r:[_Any!]!){_entities(representations:$r){...on Shop{id}}}",
+        );
+        assert_eq!(fetch.entity("Shop"), hint(0, false));
     }
 
     #[test]
-    fn a_missing_directive_or_argument_fails() {
-        let supergraph =
-            Supergraph::from_sdl("test", SUPERGRAPH, SupergraphOptions::with_response_cache())
-                .unwrap();
-        let error = CacheControlHints::from_supergraph(
-            &supergraph.supergraph_schema,
-            &CacheControlDirectiveNames {
-                name: "cache".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.contains("no @cache directive"), "{error}");
-        let error = CacheControlHints::from_supergraph(
-            &supergraph.supergraph_schema,
-            &CacheControlDirectiveNames {
-                scope_argument: Some("visibility".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.contains("no 'visibility' argument"), "{error}");
+    fn interface_fields_use_the_interfaces_hints() {
+        let (supergraph, hints) = setup();
+        let root = |operation| root(&supergraph, &hints, operation);
+        // Media carries Movie's 60 and PRIVATE, whichever type comes back
+        assert_eq!(root("{ media { id } }"), hint(60, true));
+        assert_eq!(root("{ media { title } }"), hint(10, true));
+    }
+
+    #[test]
+    fn entity_fetches_get_a_hint_per_type() {
+        let (supergraph, hints) = setup();
+        let fetch = compile(
+            &supergraph,
+            &hints,
+            "products",
+            MissingMaxAge::Uncacheable,
+            "query($r:[_Any!]!){_entities(representations:$r){...on Product{name price}...on Seller{name}...on Shop{id}}}",
+        );
+        assert_eq!(fetch.entity("Product"), hint(10, false));
+        assert_eq!(fetch.entity("Seller"), hint(20, true));
+        // an entity type with no maxAge is uncacheable
+        assert_eq!(fetch.entity("Shop"), hint(0, false));
+        // so is a type the fetch selects nothing for
+        assert_eq!(fetch.entity("Book"), hint(0, false));
+    }
+
+    #[test]
+    fn entities_behind_an_interface_get_their_own_types_hints() {
+        let (supergraph, hints) = setup();
+        let fetch = compile(
+            &supergraph,
+            &hints,
+            "products",
+            MissingMaxAge::Uncacheable,
+            "query($r:[_Any!]!){_entities(representations:$r){...on Media{id}}}",
+        );
+        // by `__typename`: a Book isn't held to Movie's lifetime
+        assert_eq!(fetch.entity("Book"), hint(300, false));
+        assert_eq!(fetch.entity("Movie"), hint(60, true));
+        // an @interfaceObject's `__typename` is the interface
+        assert_eq!(fetch.entity("Media"), hint(60, true));
+    }
+
+    #[test]
+    fn each_subgraph_reads_only_its_own_hints() {
+        let (supergraph, hints) = setup();
+        let operation = "query($r:[_Any!]!){_entities(representations:$r){...on Product{upc}}}";
+        let products = compile(
+            &supergraph,
+            &hints,
+            "products",
+            MissingMaxAge::Uncacheable,
+            operation,
+        );
+        let reviews = compile(
+            &supergraph,
+            &hints,
+            "reviews",
+            MissingMaxAge::Uncacheable,
+            operation,
+        );
+        assert_eq!(products.entity("Product"), hint(30, false));
+        assert_eq!(reviews.entity("Product"), hint(5, false));
+        // a subgraph with no hints doesn't use the spec, its header decides
+        assert!(hints.subgraph("accounts").is_none());
+    }
+
+    #[test]
+    fn the_spec_is_read_only_when_linked_and_known() {
+        let parse = |sdl: &str| {
+            let supergraph =
+                Supergraph::from_sdl("test", sdl, SupergraphOptions::with_response_cache())
+                    .unwrap();
+            CacheControlHints::from_supergraph(&supergraph.supergraph_schema)
+        };
+        let unlinked = SUPERGRAPH.replace(
+            "@link(url: \"https://specs.graphql-hive.com/cacheControl/v0.1\", for: EXECUTION)",
+            "",
+        );
+        assert!(parse(&unlinked).unwrap().is_none());
+        let newer = SUPERGRAPH.replace("cacheControl/v0.1", "cacheControl/v0.2");
+        let error = parse(&newer).unwrap_err();
+        assert!(error.contains("cacheControl/v0.2"), "{error}");
     }
 
     #[test]

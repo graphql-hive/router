@@ -1323,7 +1323,7 @@ response_cache:
     }
 
     #[ntex::test]
-    async fn cache_control_directive_gives_each_entity_its_own_lifetime() {
+    async fn cache_control_spec_gives_each_entity_its_own_lifetime() {
         use std::sync::{Arc, Mutex};
         fn body(request: &mockito::Request) -> serde_json::Value {
             serde_json::from_slice(request.body().unwrap()).unwrap()
@@ -1386,7 +1386,7 @@ response_cache:
                 r#"
 supergraph:
   source: file
-  path: ../bin/router/fixture/tests/cache-control-directive.supergraph.graphql
+  path: ../bin/router/fixture/tests/cache-control-spec.supergraph.graphql
 override_subgraph_urls:
   subgraphs:
     a:
@@ -1402,7 +1402,6 @@ headers:
 response_cache:
   enabled: true
   debug_header: true
-  cache_control_directive: true
 "#
             ))
             .build()
@@ -1410,7 +1409,8 @@ response_cache:
             .await;
         let selection = "{ ... on Book { title } ... on Movie { title } }";
 
-        // Book (300s) and Movie (1s) come back in one `_entities` batch, the header says 600s
+        // Book (300s) and Movie (1s) come back in one `_entities` batch, the header says 600s.
+        // `a` doesn't use the spec, so its root fetch goes by its header alone.
         let res = router
             .send_graphql_request(&format!("{{ media {selection} }}"), None, None)
             .await;

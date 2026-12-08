@@ -1079,21 +1079,34 @@ fn cache_tag_directives(
     directives: &[schema::Directive],
     graphs: &AHashMap<String, String>,
 ) -> Vec<(String, String)> {
+    join_directives(directives, graphs, &["federation__cacheTag", "cacheTag"])
+        .into_iter()
+        .filter_map(
+            |(subgraph, args)| match args.iter().find(|(name, _)| name == "format") {
+                Some((_, schema::Value::String(format))) => Some((subgraph, format.clone())),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// `(subgraph name, args)` of every `@join__directive` in `directives` with one of `names`,
+/// once per subgraph in its `graphs`.
+pub(super) fn join_directives<'d>(
+    directives: &'d [schema::Directive],
+    graphs: &AHashMap<String, String>,
+    names: &[&str],
+) -> Vec<(String, &'d [(String, schema::Value)])> {
     let mut found = Vec::new();
     for directive in directives.iter().filter(|d| d.name == "join__directive") {
-        let is_cache_tag = matches!(
+        let named = matches!(
             argument(directive, "name"),
-            Some(schema::Value::String(name)) if name == "federation__cacheTag" || name == "cacheTag"
+            Some(schema::Value::String(name)) if names.contains(&name.as_str())
         );
-        if !is_cache_tag {
+        if !named {
             continue;
         }
         let Some(schema::Value::Object(args)) = argument(directive, "args") else {
-            continue;
-        };
-        let Some((_, schema::Value::String(format))) =
-            args.iter().find(|(name, _)| name == "format")
-        else {
             continue;
         };
         let graph_ids: Vec<&str> = match argument(directive, "graphs") {
@@ -1109,7 +1122,7 @@ fn cache_tag_directives(
         };
         for id in graph_ids {
             if let Some(subgraph) = graphs.get(id) {
-                found.push((subgraph.clone(), format.clone()));
+                found.push((subgraph.clone(), args.as_slice()));
             }
         }
     }

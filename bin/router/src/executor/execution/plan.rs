@@ -2308,8 +2308,12 @@ impl<'exec> Executor<'exec> {
                 let decision = match (self.response_cache, &miss) {
                     (Some(cache), Some((had_credentials, plans))) => {
                         let had_credentials = *had_credentials;
-                        fetch_hints =
-                            cache.fetch_hints(plans, job.operation(), self.schema_metadata);
+                        fetch_hints = cache.fetch_hints(
+                            plans,
+                            subgraph_name,
+                            job.operation(),
+                            self.schema_metadata,
+                        );
                         let (hints, entries) = match &job {
                             ExecutionJob::FlattenFetch {
                                 cache: Some(JobCache::Miss(miss)),
@@ -2319,7 +2323,7 @@ impl<'exec> Executor<'exec> {
                                 cache: Some(JobCache::Miss(miss)),
                                 ..
                             } => (
-                                cache.entity_hints(fetch_hints, &miss.keys),
+                                RequestCache::entity_hints(fetch_hints, &miss.keys),
                                 miss.keys.iter().flatten().count(),
                             ),
                             _ => (RequestCache::root_hints(fetch_hints), 1),

@@ -219,7 +219,7 @@ impl ResponseCache {
 #[derive(Clone)]
 pub struct SupergraphCache {
     pub cache: Arc<ResponseCache>,
-    /// The supergraph's `@cacheControl` hints, when the directive is read.
+    /// The supergraph's `@cacheControl` hints, when it links the cache control spec.
     pub hints: Option<Arc<CacheControlHints>>,
     /// For the metrics' `supergraph.name`.
     pub supergraph_name: Arc<str>,
@@ -347,7 +347,7 @@ pub struct RequestCache<'r> {
     /// The supergraph's name, for the metrics.
     supergraph: &'r str,
     client_request: &'r ClientRequestDetails<'r>,
-    /// The supergraph's `@cacheControl` hints, `None` when the directive isn't read.
+    /// The supergraph's `@cacheControl` hints, `None` when it doesn't link the spec.
     hints: Option<&'r CacheControlHints>,
     directives: ClientDirectives,
     /// The `all` scope, filled on first use.
@@ -647,18 +647,22 @@ impl<'r> RequestCache<'r> {
         decision
     }
 
-    /// The fetch's `@cacheControl` hints, compiled once per plan. `None` when the directive
-    /// isn't read, or the operation doesn't parse.
+    /// The fetch's `@cacheControl` hints, compiled once per plan. `None` when the supergraph
+    /// doesn't link the spec, the subgraph doesn't use it, or the operation doesn't parse.
     pub fn fetch_hints<'o>(
         &self,
         plans: &'o FetchCachePlans,
+        subgraph_name: &str,
         operation: &SubgraphFetchOperation,
         metadata: &SchemaMetadata,
     ) -> Option<&'o FetchHints> {
-        let hints = self.hints?;
+        let hints = self.hints?.subgraph(subgraph_name)?;
+        let missing_max_age = self.cache.policies.get(subgraph_name).missing_max_age;
         plans
             .hints
-            .get_or_init(|| FetchHints::compile(&operation.document_str, metadata, hints))
+            .get_or_init(|| {
+                FetchHints::compile(&operation.document_str, metadata, hints, missing_max_age)
+            })
             .as_ref()
     }
 
@@ -669,23 +673,15 @@ impl<'r> RequestCache<'r> {
 
     /// An entity fetch's hints together, one per entity of `keys`, for [`Self::decide`].
     pub fn entity_hints(
-        &self,
         fetch: Option<&FetchHints>,
         keys: &[Option<CacheKeyPair>],
     ) -> Option<HintSummary> {
-        fetch?;
+        let fetch = fetch?;
         Some(HintSummary::of(
             keys.iter()
                 .flatten()
-                .map(|pair| self.entity_hint(fetch, &pair.type_name)),
+                .map(|pair| fetch.entity(&pair.type_name)),
         ))
-    }
-
-    fn entity_hint(&self, fetch: Option<&FetchHints>, type_name: &str) -> Hint {
-        match (self.hints, fetch) {
-            (Some(hints), Some(fetch)) => hints.entity_hint(fetch, type_name),
-            _ => Hint::default(),
-        }
     }
 
     /// Whether anything of this request is stored. False under the client's `no-store`.
@@ -821,7 +817,7 @@ impl<'r> RequestCache<'r> {
                 skip(ResponseCacheWrite::Errors);
                 continue;
             }
-            let hint = self.entity_hint(fetch, &pair.type_name);
+            let hint = fetch.map_or(Hint::default(), |fetch| fetch.entity(&pair.type_name));
             let Some(lifetime) = store.lifetime(hint.max_age) else {
                 skip(no_lifetime(store, hint.max_age));
                 continue;
@@ -930,9 +926,10 @@ impl<'r> RequestCache<'r> {
     }
 }
 
-/// Why a storable response gave an entry no lifetime: none to give, or its `Age` used it up.
+/// Why a storable response gave an entry no lifetime: none to give (a `maxAge` of 0
+/// included), or its `Age` used it up.
 fn no_lifetime(store: &cache_control::Storable, max_age: Option<u32>) -> ResponseCacheWrite {
-    if store.header_ttl.is_none() && max_age.is_none() {
+    if max_age == Some(0) || (store.header_ttl.is_none() && max_age.is_none()) {
         ResponseCacheWrite::NoLifetime
     } else {
         ResponseCacheWrite::Expired
@@ -1105,6 +1102,29 @@ mod tests {
     use ntex::http::header::{HeaderName, HeaderValue as NtexHeaderValue};
 
     const TEST_TTL: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_zero_max_age_is_no_lifetime_not_expired() {
+        let store = |header_ttl, age| cache_control::Storable {
+            header_ttl,
+            from_fallback: false,
+            cache_control: CacheControl::default(),
+            age,
+        };
+        let no_lifetime = ResponseCacheWrite::NoLifetime;
+        // nothing gave a lifetime
+        assert_eq!(super::no_lifetime(&store(None, 0), None), no_lifetime);
+        // @cacheControl said 0, or a field without maxAge counted as 0
+        assert_eq!(
+            super::no_lifetime(&store(Some(TEST_TTL), 0), Some(0)),
+            no_lifetime
+        );
+        // a maxAge of 5 that an Age of 10 used up
+        assert_eq!(
+            super::no_lifetime(&store(None, 10), Some(5)),
+            ResponseCacheWrite::Expired
+        );
+    }
 
     fn headers(values: &[&'static str]) -> NtexHeaderMap {
         let mut map = NtexHeaderMap::new();

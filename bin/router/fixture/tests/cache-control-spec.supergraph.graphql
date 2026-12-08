@@ -1,8 +1,8 @@
-schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) @link(url: "https://myspecs.dev/cache/v1.0", import: ["@cacheControl"]) {
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION) @link(url: "https://specs.graphql-hive.com/cacheControl/v0.1", for: EXECUTION) {
   query: Query
 }
 
-directive @cacheControl(maxAge: Int, scope: CacheControlScope, inheritMaxAge: Boolean) on FIELD_DEFINITION | OBJECT | INTERFACE | UNION
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
 
 directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
 
@@ -32,6 +32,8 @@ directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on
 
 directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
 
+scalar join__DirectiveArguments
+
 scalar join__FieldSet
 
 scalar link__Import
@@ -46,19 +48,14 @@ enum join__Graph {
   B @join__graph(name: "b", url: "http://localhost:4200/b")
 }
 
-enum CacheControlScope @join__type(graph: A) @join__type(graph: B) {
-  PUBLIC @join__enumValue(graph: A) @join__enumValue(graph: B)
-  PRIVATE @join__enumValue(graph: A) @join__enumValue(graph: B)
-}
-
 union Media @join__type(graph: A) @join__unionMember(graph: A, member: "Book") @join__unionMember(graph: A, member: "Movie") = Book | Movie
 
-type Book @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @cacheControl(maxAge: 300) {
+type Book @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__directive(graphs: [B], name: "hive__cacheControl", args: {maxAge: 300}) {
   id: ID!
   title: String @join__field(graph: B)
 }
 
-type Movie @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @cacheControl(maxAge: 1) {
+type Movie @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @join__directive(graphs: [B], name: "hive__cacheControl", args: {maxAge: 1}) {
   id: ID!
   title: String @join__field(graph: B)
 }

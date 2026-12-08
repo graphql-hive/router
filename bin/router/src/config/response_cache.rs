@@ -46,87 +46,6 @@ pub struct ResponseCacheConfig {
     /// looked up. For debugging, off by default.
     #[serde(default)]
     pub debug_header: bool,
-
-    /// Reads entry lifetimes from a `@cacheControl` directive in the supergraph, per type and
-    /// per field, on top of the subgraph's `Cache-Control`. `true` reads
-    /// `@cacheControl(maxAge:, scope:, inheritMaxAge:)`. Or set the names to read. Off when
-    /// left out. A root field, or a field returning an object, interface or union, with no
-    /// `maxAge` makes its fetch uncacheable, unless it or its type sets `inheritMaxAge`.
-    /// The directive reaches the supergraph only through `@composeDirective`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_control_directive: Option<CacheControlDirectiveConfig>,
-}
-
-/// `true`, or the directive and argument names to read.
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq)]
-#[serde(untagged)]
-pub enum CacheControlDirectiveConfig {
-    Enabled(bool),
-    Names(CacheControlDirectiveNames),
-}
-
-impl CacheControlDirectiveConfig {
-    /// The names to read, `None` when it's off.
-    pub fn names(&self) -> Option<CacheControlDirectiveNames> {
-        match self {
-            Self::Enabled(false) => None,
-            Self::Enabled(true) => Some(CacheControlDirectiveNames {
-                scope_argument: Some(default_scope_argument()),
-                inherit_max_age_argument: Some(default_inherit_max_age_argument()),
-                ..CacheControlDirectiveNames::default()
-            }),
-            Self::Names(names) => Some(names.clone()),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct CacheControlDirectiveNames {
-    /// The directive name, without `@`. Defaults to `cacheControl`.
-    #[serde(default = "default_directive_name")]
-    pub name: String,
-
-    /// The `Int` argument with the lifetime in seconds. Defaults to `maxAge`.
-    #[serde(default = "default_max_age_argument")]
-    pub max_age_argument: String,
-
-    /// The enum argument where `PRIVATE` makes the entry private, cached per scope id.
-    /// Not read when left out.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_argument: Option<String>,
-
-    /// The `Boolean` argument where `true` lets a field without a `maxAge` take its parent's,
-    /// instead of making the fetch uncacheable. Not read when left out.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inherit_max_age_argument: Option<String>,
-}
-
-impl Default for CacheControlDirectiveNames {
-    fn default() -> Self {
-        Self {
-            name: default_directive_name(),
-            max_age_argument: default_max_age_argument(),
-            scope_argument: None,
-            inherit_max_age_argument: None,
-        }
-    }
-}
-
-fn default_directive_name() -> String {
-    "cacheControl".into()
-}
-
-fn default_max_age_argument() -> String {
-    "maxAge".into()
-}
-
-fn default_scope_argument() -> String {
-    "scope".into()
-}
-
-fn default_inherit_max_age_argument() -> String {
-    "inheritMaxAge".into()
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Clone)]
@@ -188,7 +107,6 @@ impl Default for ResponseCacheConfig {
             invalidation: InvalidationConfig::default(),
             cdn: CdnConfig::default(),
             debug_header: false,
-            cache_control_directive: None,
         }
     }
 }
@@ -237,6 +155,32 @@ pub struct SubgraphCacheConfig {
     /// Which invalidation indexes writes update. A kind you never invalidate by is pure cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes: Option<IndexesConfig>,
+
+    /// How `@cacheControl` hints from the supergraph (the cache control spec) are read. Only
+    /// for subgraphs that use `@cacheControl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControlConfig>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct CacheControlConfig {
+    /// What a root field, or a field returning an object, interface or union, without a
+    /// `maxAge` counts as. Defaults to `uncacheable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_max_age: Option<MissingMaxAge>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MissingMaxAge {
+    /// `0`, so the fetch isn't cached, unless the field or its type says `inheritMaxAge`.
+    #[default]
+    Uncacheable,
+    /// The lifetime of the field above. Root fields and entities still count as `0`, since
+    /// nothing is above them.
+    Inherit,
 }
 
 /// Each flag overrides on its own. All on by default.

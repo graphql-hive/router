@@ -3,7 +3,7 @@ use std::{collections::HashMap, time::Duration};
 use http::HeaderName;
 
 use crate::{
-    config::response_cache::{ResponseCacheSubgraphsConfig, SubgraphCacheConfig},
+    config::response_cache::{MissingMaxAge, ResponseCacheSubgraphsConfig, SubgraphCacheConfig},
     vrl::expressions::{CompileExpression, VrlProgram},
 };
 
@@ -24,6 +24,7 @@ pub struct SubgraphPolicy {
     pub key_headers: Vec<HeaderName>,
     /// The invalidation indexes writes update.
     pub indexes: IndexSet,
+    pub missing_max_age: MissingMaxAge,
 }
 
 /// The invalidation indexes a subgraph's writes update. All on unless turned off.
@@ -155,12 +156,22 @@ fn resolve(
         entity: flag(|i| i.entity),
         scope: flag(|i| i.scope),
     };
+    let missing_max_age = |config: &SubgraphCacheConfig| {
+        config
+            .cache_control
+            .and_then(|cache_control| cache_control.missing_max_age)
+    };
+    let missing_max_age = overrides
+        .and_then(missing_max_age)
+        .or_else(|| missing_max_age(all))
+        .unwrap_or_default();
     Ok(SubgraphPolicy {
         enabled,
         fallback_ttl,
         scope,
         key_headers,
         indexes,
+        missing_max_age,
     })
 }
 
@@ -172,7 +183,7 @@ mod tests {
     fn overrides_replace_fields_of_all() {
         let config: ResponseCacheSubgraphsConfig = serde_json::from_value(serde_json::json!({
             "all": { "fallback_ttl": "60s", "key_headers": ["Accept-Language"], "scope": { "expression": ".request.jwt.claims.sub" } },
-            "accounts": { "enabled": false, "indexes": { "entity": false } },
+            "accounts": { "enabled": false, "indexes": { "entity": false }, "cache_control": { "missing_max_age": "inherit" } },
             "inventory": { "key_headers": [], "scope": { "expression": "\"x\"" } }
         }))
         .unwrap();
@@ -193,6 +204,8 @@ mod tests {
         assert_eq!(accounts.fallback_ttl, Some(Duration::from_secs(60)));
         assert!(!accounts.indexes.entity && accounts.indexes.subgraph);
         assert!(products.indexes.entity);
+        assert_eq!(accounts.missing_max_age, MissingMaxAge::Inherit);
+        assert_eq!(products.missing_max_age, MissingMaxAge::Uncacheable);
 
         let inventory = policies.get("inventory");
         assert!(inventory.key_headers.is_empty());

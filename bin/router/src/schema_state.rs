@@ -1,12 +1,7 @@
 use crate::background_tasks::{BackgroundTask, BackgroundTasksManager};
 use crate::cache_state::build_cache;
 use crate::config::telemetry::hive::{is_slug_target_ref, is_uuid_target_ref, HiveTelemetryConfig};
-use crate::config::{
-    cache::SupergraphCacheConfig,
-    response_cache::{CacheControlDirectiveConfig, CacheControlDirectiveNames},
-    supergraph::SupergraphSource,
-    HiveRouterConfig,
-};
+use crate::config::{cache::SupergraphCacheConfig, supergraph::SupergraphSource, HiveRouterConfig};
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
 use crate::executor::executors::http_callback::{CallbackMessage, CallbackSubscriptionsMap};
 use crate::executor::response::graphql_error::GraphQLErrorExtensions;
@@ -90,8 +85,8 @@ pub enum RouterSupergraphRuntimeError {
     PersistedDocumentsEndpoint(String),
     #[error("Hive tracing is enabled but no target was provided")]
     HiveTargetMissing,
-    #[error("response_cache.cache_control_directive: {0}")]
-    ResponseCacheDirective(String),
+    #[error("response_cache: {0}")]
+    ResponseCacheControl(String),
     #[error("Invalid Hive Tracing target format: '{0}'. It must be either in slug format '$organizationSlug/$projectSlug/$targetSlug' or UUID format 'a0f4c605-6541-4350-8cfe-b31f21a4bf80'")]
     InvalidHiveTargetFormat(String),
 }
@@ -263,13 +258,13 @@ impl RouterSupergraphRuntime {
         ));
         let authorization =
             AuthorizationMetadata::build(snapshot.planner.supergraph(), &snapshot.metadata)?;
-        let response_cache_hints = context
-            .response_cache_directive
-            .as_ref()
-            .map(|names| CacheControlHints::from_supergraph(&snapshot.supergraph_schema, names))
-            .transpose()
-            .map_err(RouterSupergraphRuntimeError::ResponseCacheDirective)?
-            .map(Arc::new);
+        let response_cache_hints = if context.response_cache {
+            CacheControlHints::from_supergraph(&snapshot.supergraph_schema)
+                .map_err(RouterSupergraphRuntimeError::ResponseCacheControl)?
+                .map(Arc::new)
+        } else {
+            None
+        };
         let demand_control_runtime = DemandControlRuntime::from_config(
             snapshot.options.demand_control.as_ref(),
             context.telemetry.metrics.clone(),
@@ -387,8 +382,6 @@ pub struct RouterSupergraphRuntimeContext {
     response_cache: bool,
     /// Subgraphs with their own `response_cache` settings, checked against each supergraph.
     response_cache_subgraphs: Vec<String>,
-    /// The `@cacheControl` names the response cache reads from each supergraph.
-    response_cache_directive: Option<CacheControlDirectiveNames>,
 }
 
 /// One selected supergraph for a request: the schema snapshot plus the router runtime built for
@@ -786,12 +779,6 @@ impl SchemaState {
             } else {
                 Vec::new()
             },
-            response_cache_directive: router_config
-                .response_cache
-                .cache_control_directive
-                .as_ref()
-                .filter(|_| router_config.response_cache.enabled)
-                .and_then(CacheControlDirectiveConfig::names),
         });
 
         // `supergraph.source: plugin` has no configured source at all... no loader, no polling
@@ -1171,7 +1158,6 @@ mod plugin_runtime_cache_tests {
             graphql_endpoint: "/graphql".to_string(),
             response_cache: false,
             response_cache_subgraphs: Vec::new(),
-            response_cache_directive: None,
         });
         SchemaState {
             configured: Arc::new(ArcSwap::from(Arc::new(None))),
@@ -1220,7 +1206,6 @@ mod plugin_runtime_cache_tests {
             graphql_endpoint: state.runtime_context.graphql_endpoint.clone(),
             response_cache: false,
             response_cache_subgraphs: Vec::new(),
-            response_cache_directive: None,
         });
         state
     }
@@ -1257,7 +1242,6 @@ mod plugin_runtime_cache_tests {
             graphql_endpoint: context.graphql_endpoint.clone(),
             response_cache: false,
             response_cache_subgraphs: Vec::new(),
-            response_cache_directive: None,
         });
         state
     }
@@ -1694,8 +1678,7 @@ mod plugin_runtime_cache_tests {
                     graphql_endpoint: "/graphql".to_string(),
                     response_cache: false,
                     response_cache_subgraphs: Vec::new(),
-                    response_cache_directive: None,
-                },
+                        },
             )
             .await
             .unwrap(),
