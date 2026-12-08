@@ -39,6 +39,8 @@ pub struct PublicSchema {
 pub enum SupergraphBuildError {
     #[error("Failed to parse supergraph SDL: {0}")]
     ParseError(#[from] graphql_tools::parser::schema::ParseError),
+    #[error("Failed to load the supergraph into the query planner: {0}")]
+    PlannerError(String),
 }
 
 /// Monotonically increasing id allocated to each constructed supergraph.
@@ -140,8 +142,8 @@ pub struct SupergraphData {
     pub consumer_schema: Arc<ConsumerSchema>,
     pub supergraph_schema: Arc<Document>,
     pub public_schema: PublicSchema,
-    /// The fast planner's view of the supergraph, when it's on.
-    pub fast_planner: Option<FastSchema>,
+    /// The query planner's view of the supergraph
+    pub fast_planner: FastSchema,
     /// The consumer schema the way `pipeline::validation::fast` reads it, see `SupergraphOptions::fast_validation`.
     pub fast_validation: Option<crate::pipeline::validation::fast::Schema>,
 }
@@ -286,11 +288,8 @@ impl Supergraph {
             sdl: Arc::<str>::from(consumer_schema.document.to_string()),
         };
 
-        let fast_planner = FastSchema::new(document.to_string())
-            .inspect_err(|error| {
-                tracing::warn!(error, "the fast planner can't load the supergraph")
-            })
-            .ok();
+        let fast_planner =
+            FastSchema::new(document.to_string()).map_err(SupergraphBuildError::PlannerError)?;
 
         let fast_validation = options
             .fast_validation

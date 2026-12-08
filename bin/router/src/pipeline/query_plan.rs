@@ -82,11 +82,7 @@ pub async fn plan_operation_with_cache(
 
         let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
         let options = &supergraph.snapshot.options.query_planner;
-        let fast = supergraph
-            .snapshot
-            .fast_planner
-            .as_ref()
-            .ok_or_else(|| not_ported("a supergraph the planner can't load"))?;
+        let fast = &supergraph.snapshot.fast_planner;
         let query = client_query.ok_or_else(|| not_ported("an operation without its text"))?;
         let labels = if fast.has_labels() {
             fast.labels_on(request_override_context)

@@ -283,10 +283,7 @@ fn skip_normalization(
     parser_payload: &GraphQLParserPayload,
 ) -> Option<GraphQLNormalizationPayload> {
     // the override labels aren't known yet, and the plan depends on them
-    let fast = supergraph
-        .fast_planner
-        .as_ref()
-        .filter(|f| !f.has_labels())?;
+    let fast = Some(&supergraph.fast_planner).filter(|f| !f.has_labels())?;
     let query = graphql_params.query.as_deref()?;
     let document = client_document(&parser_payload.parsed_operation)?;
     // ponytail: plans here only to know it can, the plan cache plans it again. pass the plan

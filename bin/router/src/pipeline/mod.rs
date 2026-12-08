@@ -822,11 +822,7 @@ pub async fn execute_pipeline<'exec>(
     let exposed_plan = match expose_mode(shared_state, &client_request_details) {
         ExposeQueryPlanMode::No => None,
         mode => {
-            let fast = supergraph
-                .snapshot
-                .fast_planner
-                .as_ref()
-                .ok_or_else(|| not_ported("a supergraph the planner can't load"))?;
+            let fast = &supergraph.snapshot.fast_planner;
             let labels = fast.labels_on(&progressive_override_ctx);
             let plan = graphql_params
                 .query

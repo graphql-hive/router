@@ -27,7 +27,7 @@ use crate::executor::projection::defer::IncrementalFormat;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::value::Value;
 use crate::executor::response_data::ResponseData;
-use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
+use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::trie::Trie;
 use crate::query_planner::ast::operation::OperationDefinition;
@@ -117,7 +117,6 @@ pub async fn execute_plan<'exec>(
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     let execute_span = GraphQLExecuteSpan::new();
     async {
-        let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
         let query_plan = planned_request.exposed_plan.as_ref().map(|p| &p.json[..]);
         if let Some(plan) = planned_request.exposed_plan.as_ref().filter(|p| p.dry_run) {
             let mut body = b"{\"extensions\":{\"queryPlan\":".to_vec();
@@ -150,11 +149,7 @@ pub async fn execute_plan<'exec>(
         } else {
             None
         };
-        let fast = supergraph
-            .snapshot
-            .fast_planner
-            .as_ref()
-            .ok_or_else(|| not_ported("a supergraph the planner can't load"))?;
+        let fast = &supergraph.snapshot.fast_planner;
 
         // the coerced values, defaults included
         let variables = match &planned_request.variable_payload.variables_map {

@@ -1815,9 +1815,7 @@ pub(crate) async fn defer_query_plan(
             jwt,
             path_params,
         };
-        let Some(fast) = d.supergraph.snapshot.fast_planner.as_ref() else {
-            return;
-        };
+        let fast = &d.supergraph.snapshot.fast_planner;
         let masking = d.supergraph.runtime.error_masking.as_ref().as_ref();
         let sink = &d.response_header_sink;
         // plugins get a copy of the request, `on_execute` starts before the run
@@ -2105,12 +2103,8 @@ where
 {
     let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
     let runtime = &sub.supergraph.runtime;
-    let fast = sub
-        .supergraph
-        .snapshot
-        .fast_planner
-        .as_ref()
-        .ok_or_else(|| not_ported("a supergraph the planner can't load"))?;
+    let fast = &sub
+        .supergraph.snapshot.fast_planner;
     // the subscription's request, as a run sends it
     let mut run = Run::new(&sub.program, fast.schema(), &sub.variables);
     let mut outgoing = Vec::new();
@@ -2182,9 +2176,7 @@ where
             }
             FailedExecutionResult { errors: vec![error] }.serialize()
         };
-        let Some(fast) = sub.supergraph.snapshot.fast_planner.as_ref() else {
-            return;
-        };
+        let fast = &sub.supergraph.snapshot.fast_planner;
         while let Some(event) = events.next().await {
             let event = match event.with_plan_context(LazyPlanContext {
                 subgraph_name: || Some(stream_sg.to_string()),
