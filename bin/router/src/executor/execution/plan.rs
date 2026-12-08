@@ -1468,6 +1468,8 @@ pub(crate) async fn run_query_plan<'p>(
     // `@defer`: called as requests finish, with the one that just did. True stops the run,
     // every part is out.
     mut progress: Option<&mut Progress<'_>>,
+    // merge identical in-flight subgraph requests (queries, unless a plugin said otherwise)
+    dedupe: bool,
 ) -> Result<Executed<'p, 'static>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
@@ -1513,7 +1515,7 @@ pub(crate) async fn run_query_plan<'p>(
             let execution_request = SubgraphExecutionRequest {
                 query: "",
                 document_name_write_pos: 0,
-                dedupe: false,
+                dedupe,
                 operation_name: None,
                 variables: None,
                 headers,
@@ -1795,6 +1797,7 @@ pub(crate) async fn defer_query_plan(
         let plugin_state = d.plugins.as_ref().map(|p| p.state.borrow());
         let mut errors = d.errors;
         let mut started = None;
+        let mut dedupe = !d.program.mutation;
         if let (Some(p), Some(state)) = (d.plugins.as_ref(), plugin_state.as_ref()) {
             let start = crate::pipeline::execution::start_payload(
                 state,
@@ -1806,6 +1809,7 @@ pub(crate) async fn defer_query_plan(
             match crate::pipeline::execution::run_start_hooks(state, start).await {
                 Ok((start, callbacks)) => {
                     errors.extend(start.errors);
+                    dedupe = start.dedupe_subgraph_requests;
                     started = Some((callbacks, start.extensions));
                 }
                 Err(response) => {
@@ -1914,6 +1918,7 @@ pub(crate) async fn defer_query_plan(
                 .map(|dc| (dc, &d.variable_payload.variables_map)),
             None,
             Some(&mut progress),
+            dedupe,
         );
         let executed = match d.deadline {
             Some(deadline) => {
@@ -2209,6 +2214,7 @@ where
                 None,
                 Some(&event),
                 None,
+                false,
             )
             .await;
             match executed {

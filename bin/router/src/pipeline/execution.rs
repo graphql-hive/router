@@ -304,6 +304,11 @@ pub async fn execute_plan<'exec>(
                 .map(|dc| (dc, &planned_request.variable_payload.variables_map)),
             None,
             None,
+            plugins
+                .as_ref()
+                .map_or(!planned_request.program.mutation, |(start, _)| {
+                    start.dedupe_subgraph_requests
+                }),
         )
         .await?;
         let mut executed = executed;
@@ -387,7 +392,7 @@ pub(crate) fn start_payload<'exec>(
         errors: Vec::new(),
         extensions: HashMap::new(),
         variable_values: &variables.variables_map,
-        dedupe_subgraph_requests: false,
+        dedupe_subgraph_requests: operation.parts().0.is_query(),
         schema: &supergraph.snapshot.metadata,
         demand_control_estimate,
     }
