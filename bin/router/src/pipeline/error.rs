@@ -202,6 +202,10 @@ pub enum InternalPipelineError {
     #[strum(serialize = "NOT_PORTED_YET")]
     NotPortedYet(&'static str),
 
+    #[error("Failed to produce a plan: {0}")]
+    #[strum(serialize = "QUERY_PLAN_BUILD_FAILED")]
+    QueryPlanBuildFailed(&'static str),
+
     #[error("Failed to minify parsed GraphQL operation: {0}")]
     #[strum(serialize = "GRAPHQL_PARSE_MINIFY_FAILED")]
     FailedToMinifyParsedOperation(String),

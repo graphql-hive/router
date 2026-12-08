@@ -273,6 +273,20 @@ fn include_and_skip_on_one_variable_never_run() {
 }
 
 #[test]
+fn several_operations_plan_the_named_one() {
+    let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let doc = "query A($v: Int) @x { users { name } } fragment F on User { name } query B { users { ...F reviews { body } } }";
+    assert!(op::parse(doc, &s).is_err());
+    let o = op::parse_named(doc, &s, Some("B")).unwrap();
+    assert!(o.vars.is_empty());
+    let p = plan::plan(&s, &o);
+    assert!(p.spots.is_empty());
+    assert_eq!(p.fetches.len(), 2);
+    assert!(op::parse_named(doc, &s, Some("C")).is_err());
+}
+
+#[test]
 fn checker_catches_a_missing_key() {
     let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
     let s = schema::load(src).unwrap();

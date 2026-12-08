@@ -127,6 +127,8 @@ impl FastSchema {
     pub fn program(
         &self,
         query: &str,
+        // which operation of the document, when it has several
+        operation_name: Option<&str>,
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
         reuse: bool,
         labels: u64,
@@ -136,24 +138,25 @@ impl FastSchema {
         denied: Option<op::Denied>,
         // `@defer` makes parts (it's on)
         defer: bool,
-    ) -> Result<std::sync::Arc<crate::fast_exec::Program>, &'static str> {
+    ) -> Result<std::sync::Arc<crate::fast_exec::Program>, ProgramError> {
         let held;
         let s = if labels == 0 {
             &self.schema
         } else {
-            held = self
-                .schema_on(labels)
-                .ok_or("the fast planner can't load the supergraph for these override labels")?;
+            held = self.schema_on(labels).ok_or(ProgramError::NotPorted(
+                "the fast planner can't load the supergraph for these override labels",
+            ))?;
             &*held
         };
-        let mut op =
-            op::parse(query, s).map_err(|_| "the fast planner can't read the operation")?;
+        let mut op = op::parse_named(query, s, operation_name)
+            .map_err(|_| ProgramError::NotPorted("the fast planner can't read the operation"))?;
         if let Some(denied) = denied {
             op.masked = op::mask_fields(s, &op, denied);
         }
         let p = plan::plan_with(s, &op, reuse);
-        if !p.spots.is_empty() {
-            return Err("a plan the fast pipeline doesn't run yet");
+        // nothing can fetch what the operation asks for there
+        if let Some(spot) = p.spots.first() {
+            return Err(ProgramError::Unplannable(spot.kind));
         }
         let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
         let mut program = crate::fast_exec::build_for(s, &p, &requests, reuse, defer);
@@ -791,4 +794,12 @@ fn name_requests(
         head.extend_from_slice(rest);
         r.head = head.into_boxed_slice();
     }
+}
+
+/// Why `FastSchema::program` has no program
+#[derive(Debug, Clone, Copy)]
+pub enum ProgramError {
+    NotPorted(&'static str),
+    /// The planner can't plan the operation: what it ran into
+    Unplannable(&'static str),
 }

@@ -15,6 +15,7 @@ use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::query_planner::ast::hash::Blake3Hasher;
+use crate::query_planner::fast::ProgramError;
 use crate::query_planner::utils::cancellation::CancellationToken;
 use crate::schema_state::{SchemaState, SelectedSupergraph};
 use crate::telemetry::traces::spans::graphql::GraphQLPlanSpan;
@@ -120,6 +121,7 @@ pub async fn plan_operation_with_cache(
                 let deny = denied.map(|d| move |ty: &str, field: Option<&str>| d.denies(ty, field));
                 let program = fast.program(
                     query,
+                    operation_name,
                     forwarded,
                     options.entity_reuse,
                     labels,
@@ -143,13 +145,18 @@ pub async fn plan_operation_with_cache(
                                 &supergraph.snapshot.supergraph_state,
                             ))
                         });
-                Ok::<_, &'static str>(PlannedQuery {
+                Ok::<_, ProgramError>(PlannedQuery {
                     program,
                     demand_control,
                 })
             })
             .await
-            .map_err(|reason| not_ported(*reason))
+            .map_err(|error| match *error {
+                ProgramError::NotPorted(what) => not_ported(what),
+                ProgramError::Unplannable(why) => {
+                    PipelineError::from(InternalPipelineError::QueryPlanBuildFailed(why))
+                }
+            })
             .into_result_with_hit_miss(|hit_miss| match hit_miss {
                 CacheHitMiss::Hit => {
                     plan_span.record_cache_hit(true);

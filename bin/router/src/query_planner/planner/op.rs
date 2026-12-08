@@ -88,6 +88,15 @@ impl<'a> Op<'a> {
 }
 
 pub fn parse<'a>(src: &'a str, schema: &Schema) -> Result<Op<'a>, String> {
+    parse_named(src, schema, None)
+}
+
+/// `parse`, for a document with several operations: the one called `name`, the others skipped
+pub fn parse_named<'a>(
+    src: &'a str,
+    schema: &Schema,
+    name: Option<&str>,
+) -> Result<Op<'a>, String> {
     let mut op = Op {
         src,
         mutation: false,
@@ -130,6 +139,10 @@ pub fn parse<'a>(src: &'a str, schema: &Schema) -> Result<Op<'a>, String> {
             op.frags.push(Frag { name, cond, set });
             continue;
         }
+        if name.is_some() && !named(&lx, name) {
+            skip_operation(&mut lx);
+            continue;
+        }
         if op.root != NONE {
             return Err("only one operation per document".into());
         }
@@ -162,6 +175,33 @@ pub fn parse<'a>(src: &'a str, schema: &Schema) -> Result<Op<'a>, String> {
         return Err("no operation".into());
     }
     Ok(op)
+}
+
+/// Is the operation `lx` is at called `name`
+fn named(lx: &Lex, name: Option<&str>) -> bool {
+    if lx.tk != Tk::Name {
+        return false; // `{ … }`, no name
+    }
+    let mut ahead = lx.clone();
+    ahead.bump();
+    ahead.tk == Tk::Name && Some(ahead.text()) == name
+}
+
+/// Past the operation `lx` is at: keyword, name, variables, directives and selection set
+fn skip_operation(lx: &mut Lex) {
+    if lx.tk == Tk::Name {
+        lx.bump();
+        if lx.tk == Tk::Name {
+            lx.bump();
+        }
+    }
+    if lx.tk == Tk::P(b'(') {
+        lx.group_span();
+    }
+    lx.skip_directives();
+    if lx.tk == Tk::P(b'{') {
+        lx.group_span();
+    }
 }
 
 fn span(lx: &Lex) -> Span {

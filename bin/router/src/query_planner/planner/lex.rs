@@ -78,6 +78,7 @@ pub enum Tk {
     Eof,
 }
 
+#[derive(Clone)]
 pub struct Lex<'a> {
     pub src: &'a str,
     s: &'a [u8],
