@@ -46,6 +46,8 @@ pub struct Limiter {
     // FIFO, so a waiter can't be overtaken by later arrivals
     sem: Semaphore,
     floor: f64,
+    // in permits, as an integer: `MAX_PERMITS as f64` rounds up past it
+    ceiling: usize,
     max_wait: Option<Duration>,
     max_queue: usize,
     reject_status: StatusCode,
@@ -171,6 +173,10 @@ impl Limiter {
         Some(Limiter {
             sem: Semaphore::new(floor),
             floor: floor as f64,
+            ceiling: config
+                .max
+                .unwrap_or(usize::MAX)
+                .clamp(floor, Semaphore::MAX_PERMITS),
             max_wait,
             max_queue,
             reject_status: config.reject_status.status_code(),
@@ -349,7 +355,9 @@ impl Limiter {
             // reading, so a burst at slow subgraphs isn't held back for seconds but one good
             // reading can't let a whole burst in
             let waiting = self.waiting.load(Ordering::Relaxed) as f64;
-            s.limit = (s.limit + waiting.max(s.limit / 4.0)).min(s.limit * 2.0);
+            s.limit = (s.limit + waiting.max(s.limit / 4.0))
+                .min(s.limit * 2.0)
+                .min(self.ceiling as f64);
         } else {
             // nobody waited: drift back toward the floor, but never below twice what runs
             // now, so steady load isn't squeezed
@@ -362,7 +370,7 @@ impl Limiter {
             }
             s.limit = target;
         }
-        Some((s.limit as usize).min(Semaphore::MAX_PERMITS))
+        Some((s.limit as usize).min(self.ceiling))
     }
 }
 
@@ -491,6 +499,17 @@ mod tests {
     fn a_huge_min_is_capped_instead_of_panicking() {
         let l = limiter(&format!(r#"{{"min": {}}}"#, usize::MAX)).unwrap();
         assert_eq!(l.limit(), Semaphore::MAX_PERMITS);
+    }
+
+    #[test]
+    fn never_grows_past_max() {
+        let l = limiter(r#"{"min": 4, "max": 10}"#).unwrap();
+        l.reading(0.001);
+        for _ in 0..10 {
+            l.blocked.store(true, Ordering::Relaxed);
+            l.reading(0.001);
+        }
+        assert_eq!(l.limit(), 10);
     }
 
     #[ntex::test]

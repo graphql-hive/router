@@ -1022,6 +1022,7 @@ fn default_router_body_read_timeout() -> Duration {
 ///   router:
 ///     concurrency_limit:
 ///       min: 64
+///       max: 1024
 ///       queue:
 ///         max_wait: 5s
 ///         max_size: 10000
@@ -1036,6 +1037,10 @@ pub struct ConcurrencyLimitConfig {
     /// arrives. 64 is a good start.
     #[serde(default)]
     pub min: usize,
+    /// The most operations that run at once; the limit never grows past this. Unset: no
+    /// bound but what latency allows. Below `min`, it counts as `min`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<usize>,
     /// What happens to an operation over the limit.
     /// Unset or `true` (default): it waits in line until `request_timeout`.
     /// `false`: it's rejected right away with `reject_status`.
@@ -1052,6 +1057,7 @@ impl Default for ConcurrencyLimitConfig {
     fn default() -> Self {
         Self {
             min: 0,
+            max: None,
             queue: default_concurrency_limit_queue(),
             reject_status: Default::default(),
         }
