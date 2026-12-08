@@ -171,6 +171,9 @@ pub const GROUP_WAVES: usize = 64;
 pub struct CtxReq {
     /// A variable is non-null, so a wave can't leave it null: one plain request per wave
     pub one_per_wave: bool,
+    /// Most waves one request carries, `GROUP_WAVES` or fewer when the subgraph limits its
+    /// aliases (each wave has a copy of every alias)
+    pub waves_per_request: usize,
     /// `data` of a request with copies: alias `a` of copy `k` at key `k * aliases + a`
     pub class: u32,
     /// The operation's own variable definitions, the same in every copy
@@ -1935,6 +1938,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         Some(Box::new(CtxReq {
             by_type: by_type.into(),
             one_per_wave: one_per_wave || fields.is_empty(),
+            waves_per_request: GROUP_WAVES,
             class,
             shared: shared.into(),
             defs: defs.into(),

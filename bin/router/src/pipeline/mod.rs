@@ -53,7 +53,7 @@ use crate::{
         coerce_variables::coerce_request_variables,
         csrf_prevention::perform_csrf_prevention,
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
-        execution::{execute_plan, PlannedRequest},
+        execution::{execute_plan, expose_mode, ExposeQueryPlanMode, ExposedPlan, PlannedRequest},
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
         introspection_policy::handle_introspection_policy,
@@ -655,11 +655,35 @@ pub async fn execute_pipeline<'exec>(
         return Err(not_ported("demand control"));
     }
 
+    let exposed_plan = match expose_mode(shared_state, &client_request_details) {
+        ExposeQueryPlanMode::No => None,
+        mode => {
+            let fast = supergraph
+                .snapshot
+                .fast_planner
+                .as_ref()
+                .ok_or_else(|| not_ported("a supergraph the planner can't load"))?;
+            let labels = fast.labels_on(&progressive_override_ctx);
+            let plan = graphql_params
+                .query
+                .as_deref()
+                .and_then(|query| fast.plan(query, &supergraph.snapshot.supergraph_state, labels))
+                .ok_or_else(|| not_ported("showing this operation's plan"))?;
+            let json = sonic_rs::to_vec(&plan)
+                .map_err(InternalPipelineError::QueryPlanSerializationFailed)?;
+            Some(ExposedPlan {
+                dry_run: matches!(mode, ExposeQueryPlanMode::DryRun),
+                json,
+            })
+        }
+    };
+
     let planned_request = PlannedRequest {
         program: prepared_query_plan.program,
         variable_payload: Arc::new(variable_payload),
         client_request_details,
         connection_fingerprint,
+        exposed_plan,
     };
 
     execute_plan(

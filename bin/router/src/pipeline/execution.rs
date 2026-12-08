@@ -5,7 +5,7 @@ use tracing::Instrument;
 
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::plan::{
-    execute_query_plan, CoerceVariablesPayload, QueryPlanExecutionResult,
+    execute_query_plan, CoerceVariablesPayload, PlanExecutionOutput, QueryPlanExecutionResult,
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::response::ResponseHeaderSink;
@@ -23,6 +23,39 @@ pub struct PlannedRequest<'req> {
     pub variable_payload: Arc<CoerceVariablesPayload>,
     pub client_request_details: Arc<ClientRequestDetails<'req>>,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
+    /// The plan the client asked to see, see `EXPOSE_QUERY_PLAN_HEADER`
+    pub exposed_plan: Option<ExposedPlan>,
+}
+
+pub enum ExposeQueryPlanMode {
+    Yes,
+    No,
+    DryRun,
+}
+
+/// A plan for `extensions.queryPlan`, as JSON
+pub struct ExposedPlan {
+    /// Only the plan, the operation doesn't run
+    pub dry_run: bool,
+    pub json: Vec<u8>,
+}
+
+/// What the client asked for with `EXPOSE_QUERY_PLAN_HEADER`, when plans can be shown
+pub fn expose_mode(
+    app_state: &RouterSharedState,
+    client_request: &ClientRequestDetails<'_>,
+) -> ExposeQueryPlanMode {
+    if !app_state.router_config.query_planner.allow_expose {
+        return ExposeQueryPlanMode::No;
+    }
+    let Some(value) = client_request.headers.get(&EXPOSE_QUERY_PLAN_HEADER) else {
+        return ExposeQueryPlanMode::No;
+    };
+    match value.to_str().unwrap_or_default().trim() {
+        "true" => ExposeQueryPlanMode::Yes,
+        "dry-run" => ExposeQueryPlanMode::DryRun,
+        _ => ExposeQueryPlanMode::No,
+    }
 }
 
 #[inline]
@@ -36,21 +69,35 @@ pub async fn execute_plan<'exec>(
     let execute_span = GraphQLExecuteSpan::new();
     async {
         let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
-        if app_state.router_config.query_planner.allow_expose
-            && planned_request
+        let query_plan = planned_request.exposed_plan.as_ref().map(|p| &p.json[..]);
+        if let Some(plan) = planned_request.exposed_plan.as_ref().filter(|p| p.dry_run) {
+            let mut body = b"{\"extensions\":{\"queryPlan\":".to_vec();
+            body.extend_from_slice(&plan.json);
+            body.extend_from_slice(b"}}");
+            return Ok(QueryPlanExecutionResult::Single(PlanExecutionOutput {
+                body,
+                ..Default::default()
+            }));
+        }
+        // the claims every subgraph request carries in `extensions`, as JSON members
+        let jwt = &app_state.router_config.jwt;
+        let request_extensions = if jwt.is_jwt_extensions_forwarding_enabled() {
+            let forward = &jwt.forward_claims_to_upstream_extensions;
+            planned_request
                 .client_request_details
-                .headers
-                .contains_key(&EXPOSE_QUERY_PLAN_HEADER)
-        {
-            return Err(not_ported("a query plan asked for"));
-        }
-        if app_state
-            .router_config
-            .jwt
-            .is_jwt_extensions_forwarding_enabled()
-        {
-            return Err(not_ported("JWT claims forwarded to subgraphs"));
-        }
+                .jwt
+                .build_forwarding_plan(&forward.field_name, forward.include_claims.as_deref())?
+                .map(|plan| {
+                    let mut members = Vec::new();
+                    crate::fast_exec::program::json_string(&mut members, &plan.extension_field_name);
+                    members.push(b':');
+                    sonic_rs::to_writer(&mut members, &plan.extension_field_value)
+                        .expect("claims are JSON values");
+                    members
+                })
+        } else {
+            None
+        };
         let fast = supergraph
             .snapshot
             .fast_planner
@@ -71,6 +118,8 @@ pub async fn execute_plan<'exec>(
             &planned_request.client_request_details,
             planned_request.connection_fingerprint,
             &response_header_sink,
+            query_plan,
+            request_extensions.as_deref(),
         )
         .await?;
         if output.error_count > 0 {

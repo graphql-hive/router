@@ -126,6 +126,8 @@ impl FastSchema {
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
         reuse: bool,
         labels: u64,
+        // the most `_entities` aliases one request to the subgraph carries
+        max_aliases: impl Fn(&str) -> usize,
     ) -> Result<std::sync::Arc<crate::fast_exec::Program>, &'static str> {
         if query.contains("@defer") {
             return Err("@defer");
@@ -147,7 +149,7 @@ impl FastSchema {
         if !p.spots.is_empty() || !p.defers.is_empty() {
             return Err("a plan the fast pipeline doesn't run yet");
         }
-        let requests = print::requests(&p);
+        let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
         let mut program = if reuse {
             crate::fast_exec::build_with_reuse(s, &p, &requests)
         } else {
@@ -155,6 +157,17 @@ impl FastSchema {
         };
         if let Some((name, config)) = forwarded {
             name_requests(&mut program, name, config);
+        }
+        for r in program.requests.iter_mut() {
+            let n = match &r.kind {
+                crate::fast_exec::program::RequestKind::Entities(aliases) => aliases.len().max(1),
+                _ => continue,
+            };
+            let max = max_aliases(&r.sg_name);
+            if let Some(ctx) = r.ctx.as_mut() {
+                ctx.waves_per_request = (max / n)
+                    .clamp(1, crate::fast_exec::program::GROUP_WAVES);
+            }
         }
         Ok(std::sync::Arc::new(program))
     }
