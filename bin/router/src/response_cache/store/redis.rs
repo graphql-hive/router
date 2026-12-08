@@ -1,7 +1,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering},
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
     },
     time::Duration,
 };
@@ -52,28 +52,45 @@ const MARKER: &str = "\0inv";
 /// How long a `pending` entry lives if its write never confirms it.
 const PENDING_LEASE_MS: i64 = 10_000;
 
+// The entry header: `[version][state][write token: u64 LE][meta length: u32 LE]`.
+const STATE_AT: usize = 1;
+const TOKEN_AT: usize = STATE_AT + 1;
+const META_LEN_AT: usize = TOKEN_AT + 8;
+const HEADER_LEN: usize = META_LEN_AT + 4;
+
 /// Confirms a pending entry this write stored: checks the write token, flips the state byte
 /// and sets the real expiry. Another write's entry under the same key is left alone.
-const CONFIRM_SCRIPT: &str = r"
-local v = redis.call('GET', KEYS[1])
-if v and string.sub(v, 3, 10) == ARGV[1] then
-  redis.call('SETRANGE', KEYS[1], 1, '\1')
+/// `GETRANGE` reads just the token, not the body. Lua strings escape bytes in decimal.
+static CONFIRM_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r"
+if redis.call('GETRANGE', KEYS[1], {TOKEN_AT}, {token_end}) == ARGV[1] then
+  redis.call('SETRANGE', KEYS[1], {STATE_AT}, '\{confirmed}')
   redis.call('PEXPIREAT', KEYS[1], ARGV[2])
   return 1
 end
 return 0
-";
+",
+        token_end = META_LEN_AT - 1,
+        confirmed = EntryState::Confirmed as u8,
+    )
+});
 
 /// Drops a pending entry this write stored, when one of its tags was invalidated.
-const DROP_SCRIPT: &str = r"
-local v = redis.call('GET', KEYS[1])
-if v and string.sub(v, 3, 10) == ARGV[1] then
+static DROP_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r"
+if redis.call('GETRANGE', KEYS[1], {TOKEN_AT}, {token_end}) == ARGV[1] then
   return redis.call('UNLINK', KEYS[1])
 end
 return 0
-";
+",
+        token_end = META_LEN_AT - 1,
+    )
+});
 
-const HEADER_LEN: usize = 1 + 1 + 8 + 4;
+/// How long `required_to_start` waits for the first connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Index members read per `ZSCAN` page on invalidation, a hint Redis may go over.
 const INVALIDATION_PAGE: u32 = 1000;
@@ -191,12 +208,13 @@ impl RedisStore {
         }
 
         let pool = Builder::from_config(fred_config)
+            // retry forever, from 100ms doubling up to 30s
             .set_policy(ReconnectPolicy::new_exponential(0, 100, 30_000, 2))
             .build_pool(config.pool_size.max(1))
             .map_err(|e| format!("failed to build the Redis pool: {e}"))?;
 
         if config.required_to_start {
-            tokio::time::timeout(Duration::from_secs(10), pool.init())
+            tokio::time::timeout(CONNECT_TIMEOUT, pool.init())
                 .await
                 .map_err(|_| "timed out connecting to Redis".to_string())?
                 .map_err(|e| format!("failed to connect to Redis: {e}"))?;
@@ -453,7 +471,7 @@ impl RedisStore {
                         if dropped {
                             self.pool
                                 .eval::<fred::types::Value, _, _, _>(
-                                    DROP_SCRIPT,
+                                    DROP_SCRIPT.as_str(),
                                     key.as_str(),
                                     vec![token],
                                 )
@@ -461,7 +479,7 @@ impl RedisStore {
                         } else {
                             self.pool
                                 .eval::<fred::types::Value, _, _, _>(
-                                    CONFIRM_SCRIPT,
+                                    CONFIRM_SCRIPT.as_str(),
                                     key.as_str(),
                                     vec![
                                         token,
@@ -607,7 +625,8 @@ pub fn entry_key(prefix: &str, hash_tag: bool, subgraph_name: &str, key: &Lookup
         "the version is written as one digit"
     );
     let mut out = String::with_capacity(
-        prefix.len() + subgraph_name.len() + key.type_name.len() + 2 * 32 + 16,
+        // the hex digest, plus the version, the separators and the rest, with room to spare
+        prefix.len() + subgraph_name.len() + key.type_name.len() + 2 * blake3::OUT_LEN + 16,
     );
     out.push_str(prefix);
     out.push(char::from(b'0' + KEY_FORMAT_VERSION));
@@ -635,8 +654,8 @@ fn resolve(value: &ValueOrExpression<String>, context: &str) -> Result<String, S
     resolve_value_or_expression(value, context).map_err(|e| e.to_string())
 }
 
-/// `[version][state][write token: u64 LE][meta length: u32 LE][meta][body]`. The state
-/// byte sits at offset 1, so a later write path can flip it with `SETRANGE`.
+/// The header, then `[meta][body]`. The state byte has a fixed offset, so the confirm
+/// script can flip it with `SETRANGE`.
 pub fn encode(state: EntryState, write_token: u64, entry: &CachedEntry) -> Bytes {
     let meta = &entry.meta;
     let meta_len = META_FIXED_LEN + meta.cache_tags.as_bytes().len();
@@ -655,11 +674,11 @@ pub fn encode(state: EntryState, write_token: u64, entry: &CachedEntry) -> Bytes
 pub fn decode(bytes: Bytes) -> Option<CachedEntry> {
     if bytes.len() < HEADER_LEN
         || bytes[0] != KEY_FORMAT_VERSION
-        || bytes[1] != EntryState::Confirmed as u8
+        || bytes[STATE_AT] != EntryState::Confirmed as u8
     {
         return None;
     }
-    let meta_len = u32::from_le_bytes(bytes[10..14].try_into().ok()?) as usize;
+    let meta_len = u32::from_le_bytes(bytes[META_LEN_AT..HEADER_LEN].try_into().ok()?) as usize;
     let meta_end = HEADER_LEN.checked_add(meta_len)?;
     if bytes.len() < meta_end {
         return None;
@@ -674,8 +693,16 @@ pub fn decode(bytes: Bytes) -> Option<CachedEntry> {
     })
 }
 
-/// stored_at, expires_at, age, flags, then the four optional `Cache-Control` numbers.
-const META_FIXED_LEN: usize = 8 + 8 + 4 + 2 + 4 * 4;
+// The meta block's fixed part: stored_at, expires_at, age, flags, then the four optional
+// `Cache-Control` numbers.
+const STORED_AT: usize = 0;
+const EXPIRES_AT: usize = STORED_AT + 8;
+const AGE_AT: usize = EXPIRES_AT + 8;
+const FLAGS_AT: usize = AGE_AT + 4;
+const NUMBERS_AT: usize = FLAGS_AT + 2;
+const META_FIXED_LEN: usize = NUMBERS_AT + 4 * 4;
+/// The flag bit saying the first number is set; the other three follow it.
+const FIRST_NUMBER_FLAG: u16 = 11;
 
 /// The flag bits: `Cache-Control`'s booleans, the entry's two, then which numbers are set.
 fn meta_flags(meta: &EntryMeta) -> u16 {
@@ -727,14 +754,16 @@ fn read_meta(bytes: &Bytes, start: usize, end: usize) -> Option<EntryMeta> {
     let fixed = &bytes[start..tags_start];
     let u64_at = |at: usize| u64::from_le_bytes(fixed[at..at + 8].try_into().unwrap());
     let u32_at = |at: usize| u32::from_le_bytes(fixed[at..at + 4].try_into().unwrap());
-    let flags = u16::from_le_bytes([fixed[20], fixed[21]]);
+    let flags = u16::from_le_bytes([fixed[FLAGS_AT], fixed[FLAGS_AT + 1]]);
     let flag = |bit: u16| flags & (1 << bit) != 0;
-    let number = |index: usize| flag(11 + index as u16).then(|| u32_at(22 + index * 4));
+    let number = |index: usize| {
+        flag(FIRST_NUMBER_FLAG + index as u16).then(|| u32_at(NUMBERS_AT + index * 4))
+    };
     let cache_tags = CacheTags::from_encoded(bytes.slice(tags_start..end))?;
     Some(EntryMeta {
-        stored_at: u64_at(0),
-        expires_at: u64_at(8),
-        age: u32_at(16),
+        stored_at: u64_at(STORED_AT),
+        expires_at: u64_at(EXPIRES_AT),
+        age: u32_at(AGE_AT),
         cache_control: CacheControl {
             no_store: flag(0),
             no_cache: flag(1),
@@ -787,6 +816,18 @@ mod tests {
         let decoded = decode(encoded).unwrap();
         assert_eq!(decoded.meta, entry().meta);
         assert_eq!(decoded.body, entry().body);
+    }
+
+    #[test]
+    fn scripts_read_the_token_and_flip_the_state_where_encode_puts_them() {
+        assert!(CONFIRM_SCRIPT.contains("'GETRANGE', KEYS[1], 2, 9"));
+        assert!(CONFIRM_SCRIPT.contains(r"'SETRANGE', KEYS[1], 1, '\1'"));
+        assert!(DROP_SCRIPT.contains("'GETRANGE', KEYS[1], 2, 9"));
+        // what the confirm script does, by hand
+        let mut pending = encode(EntryState::Pending, 42, &entry()).to_vec();
+        assert_eq!(pending[2..=9], 42u64.to_le_bytes());
+        pending[1] = 1;
+        assert!(decode(Bytes::from(pending)).is_some());
     }
 
     #[test]
