@@ -350,12 +350,9 @@ async fn entity_calls_of_one_deferred_part_are_batched() {
     assert_snapshot!(parts, @r#"
     {"data":{"topProducts":[{"upc":"1"}],"me":{"id":"1"}},"pending":[{"id":"0","path":[]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}],"me":{"reviews":[{"id":"1"},{"id":"2"}]}}}],"completed":[{"id":"0"}]}
-    accounts: {me{__typename id}}
-    products: query($_v0:Int){topProducts(first: $_v0){__typename upc}} {"_v0":1}
-    reviews: query($__batch_reps_0:[_Any!]!, $__batch_reps_1:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on User{reviews{...a}}} _e1: _entities(representations: $__batch_reps_1){...on Product{reviews{...a}}}}
-
-    fragment a on Review {id}
-     {"__batch_reps_0":[{"__typename":"User","id":"1"}],"__batch_reps_1":[{"__typename":"Product","upc":"1"}]}
+    accounts: {me{id __typename}}
+    products: {topProducts(first:1){upc __typename}}
+    reviews: query($__batch_reps_0:[_Any!]!,$__batch_reps_1:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on Product{reviews{..._s14}}} _e1:_entities(representations:$__batch_reps_1){...on User{reviews{..._s14}}}} fragment _s14 on Review{id} {"__batch_reps_0":[{"__typename":"Product","upc":"1"}],"__batch_reps_1":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -602,10 +599,10 @@ async fn a_conditional_sibling_reads_the_other_ones_root_field() {
         .await;
     assert_snapshot!(parts, @r#"
     {"data":{},"pending":[{"id":"0","path":[]},{"id":"1","path":[]}],"hasNext":true}
-    {"incremental":[{"id":"0","data":{"topProducts":[{"name":"Table"}]}},{"id":"1","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}]}}],"completed":[{"id":"0"},{"id":"1"}]}
-    products: query($_d0:Boolean!, $_v0:Int){topProducts(first: $_v0){__typename upc ...on Product @include(if: $_d0){__typename upc}}} {"_d0":true,"_v0":1}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    {"incremental":[{"id":"0","data":{"topProducts":[{"name":"Table"}]}}],"completed":[{"id":"0"}]}
+    {"incremental":[{"id":"1","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}]}}],"completed":[{"id":"1"}]}
+    products: {topProducts(first:1){name __typename upc}}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }
 
