@@ -65,40 +65,10 @@ const POOL_BUDGET: usize = 4 << 20;
 
 thread_local! {
     static POOL: RefCell<Vec<Arena>> = const { RefCell::new(Vec::new()) };
-    // arenas taken on this thread, so the idle trim can tell a quiet worker from a busy one
-    static TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static TRIM_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Once per worker thread, every 5 s, if the worker ran no request since the last tick, drops
-/// its pooled arenas and has the allocator hand this thread's free pages back to the os. The
-/// allocator only does that on its own while the thread allocates, so without this a quiet
-/// worker keeps its burst-time memory until it gets busy again.
-pub fn start_idle_trim() {
-    if TRIM_STARTED.replace(true) {
-        return;
-    }
-    ntex::rt::spawn(async {
-        let mut seen = u64::MAX;
-        loop {
-            ntex::time::sleep(ntex::time::Millis(5_000)).await;
-            let taken = TAKEN.get();
-            if taken == seen {
-                POOL.with(|pool| *pool.borrow_mut() = Vec::new());
-                unsafe extern "C" {
-                    fn mi_collect(force: bool);
-                }
-                // SAFETY: plain call into the allocator, collects only this thread's heap
-                unsafe { mi_collect(true) };
-            }
-            seen = taken;
-        }
-    });
 }
 
 impl Arena {
     pub fn take() -> Arena {
-        TAKEN.set(TAKEN.get() + 1);
         POOL.with(|pool| pool.borrow_mut().pop())
             .unwrap_or_default()
     }

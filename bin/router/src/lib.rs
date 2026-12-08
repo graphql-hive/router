@@ -716,7 +716,6 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
     let mut server = web::HttpServer::with_config(
         async move || Ok::<_, std::io::Error>(app_state.clone()),
         async move |_| {
-            crate::executor::response::storage::start_idle_trim();
             let landing_page_path = graphql_path.clone();
             let prometheus = prometheus.clone();
             let long_lived_client_limit_service = long_lived_client_limit_service.clone();
