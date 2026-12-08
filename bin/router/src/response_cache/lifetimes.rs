@@ -68,22 +68,11 @@ impl HintSummary {
     }
 }
 
-/// A directive as written. `private` is `None` when it has no `scope`, so a field's
-/// `PUBLIC` can override its type's `PRIVATE`.
+/// A directive as written: its hint, and whether it says `inheritMaxAge`.
 #[derive(Clone, Copy, Debug, Default)]
 struct Annotation {
-    max_age: Option<u32>,
-    private: Option<bool>,
+    hint: Hint,
     inherit: bool,
-}
-
-impl Annotation {
-    fn hint(self) -> Hint {
-        Hint {
-            max_age: self.max_age,
-            private: self.private.unwrap_or(false),
-        }
-    }
 }
 
 /// Every subgraph's hints. A subgraph missing here doesn't use the spec, and its fetches go
@@ -153,7 +142,7 @@ impl CacheControlHints {
 
 impl SubgraphHints {
     fn type_hint(&self, type_name: &str) -> Hint {
-        self.type_annotation(type_name).hint()
+        self.type_annotation(type_name).hint
     }
 
     fn type_annotation(&self, type_name: &str) -> Annotation {
@@ -219,15 +208,15 @@ fn read_annotation(args: &[(String, schema::Value)]) -> Annotation {
     for (name, value) in args {
         match (name.as_str(), value) {
             ("maxAge", schema::Value::Int(number)) => {
-                annotation.max_age = number.as_i64().and_then(|n| u32::try_from(n).ok());
+                annotation.hint.max_age = number.as_i64().and_then(|n| u32::try_from(n).ok());
             }
-            ("scope", schema::Value::Enum(scope)) => annotation.private = Some(scope == "PRIVATE"),
+            ("scope", schema::Value::Enum(scope)) => annotation.hint.private = scope == "PRIVATE",
             ("inheritMaxAge", schema::Value::Boolean(inherit)) => annotation.inherit = *inherit,
             _ => {}
         }
     }
     if annotation.inherit {
-        annotation.max_age = None;
+        annotation.hint.max_age = None;
     }
     annotation
 }
@@ -364,7 +353,7 @@ struct Walker<'a, 'd> {
 
 impl<'d> Walker<'_, 'd> {
     /// Merges the hints of every field under `parent`, and of fragments' conditions. A field's
-    /// hint is its own, with what it leaves out taken from its return type. Under `zero`, a
+    /// `maxAge` is its own, or its return type's, and it's private if either is. Under `zero`, a
     /// root field with no `maxAge`, its return type's included, counts as uncacheable, and so
     /// does a field returning an object, interface or union, unless it or that type says
     /// `inheritMaxAge`. Other fields, and every field under `unlimited`, take their parent's.
@@ -392,14 +381,15 @@ impl<'d> Walker<'_, 'd> {
                         })
                         .flatten()
                         .map(|output| output.output_type_name.as_str());
-                    // what the field says wins, what it leaves out comes from its return type.
-                    // So its `inheritMaxAge` only counts when the type has no `maxAge`.
+                    // the field's `maxAge` wins, and without one it's its return type's. So its
+                    // `inheritMaxAge` only counts when the type has no `maxAge`. PRIVATE on
+                    // either side wins: a field can't make a private type's data shared.
                     let returned = output
                         .map(|output| self.hints.type_annotation(output))
                         .unwrap_or_default();
                     let mut own = Hint {
-                        max_age: annotation.max_age.or(returned.max_age),
-                        private: annotation.private.or(returned.private).unwrap_or(false),
+                        max_age: annotation.hint.max_age.or(returned.hint.max_age),
+                        private: annotation.hint.private || returned.hint.private,
                     };
                     let inherit = annotation.inherit || returned.inherit;
                     let uncacheable = self.missing_max_age == MissingMaxAge::Zero
@@ -620,11 +610,8 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
         );
         // Seller's 20 and PRIVATE, through `seller`, which says nothing
         assert_eq!(root("{ products { seller { id } } }"), hint(20, true));
-        // a field's PUBLIC wins over its type's PRIVATE
-        assert_eq!(
-            root("{ products { publicSeller { id } } }"),
-            hint(20, false)
-        );
+        // a field's PUBLIC doesn't undo its type's PRIVATE
+        assert_eq!(root("{ products { publicSeller { id } } }"), hint(20, true));
         // a field's inheritMaxAge doesn't count when its type has a maxAge
         assert_eq!(
             root("{ products { inheritedSeller { id } } }"),
