@@ -550,7 +550,13 @@ impl<'p, 's> Run<'p, 's> {
                 return None;
             }
         }
-        body.extend_from_slice(b"}}");
+        // no variables: no `"variables":{}` either
+        if !comma {
+            body.truncate(body.len() - b",\"variables\":{".len());
+            body.push(b'}');
+        } else {
+            body.extend_from_slice(b"}}");
+        }
         r.body_hint
             .store(body.len() as u32, std::sync::atomic::Ordering::Relaxed);
         Some(body)

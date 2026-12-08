@@ -248,7 +248,8 @@ fn print_request(
         _ => "query",
     };
     let head = if vars.is_empty() {
-        kind.to_string()
+        // an anonymous query goes as `{…}`
+        if kind == "query" { "" } else { kind }.to_string()
     } else {
         format!("{kind}({})", vars.join(","))
     };

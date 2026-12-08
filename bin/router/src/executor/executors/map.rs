@@ -487,7 +487,7 @@ impl SubgraphExecutorMap {
         let mut execution_result = match execution_result {
             Some(execution_result) => execution_result,
             None => {
-                debug!(target: targets::EXECUTOR, operation = execution_request.query, dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "executing subgraph request");
+                debug!(target: targets::EXECUTOR, operation = %execution_request.query(), dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "executing subgraph request");
                 summary::record(|s| s.record_subgraph(subgraph_name));
                 let call_started_at = Instant::now();
 
@@ -630,7 +630,7 @@ impl SubgraphExecutorMap {
         let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
         let executor = self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
-        debug!(target: targets::EXECUTOR, operation = execution_request.query, dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "subscribing subgraph request");
+        debug!(target: targets::EXECUTOR, operation = %execution_request.query(), dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "subscribing subgraph request");
         summary::record(|s| s.record_subgraph(subgraph_name));
         let call_started_at = Instant::now();
 

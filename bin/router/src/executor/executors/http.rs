@@ -235,7 +235,9 @@ fn add_persisted_query(body: &mut Vec<u8>, hash: &str) {
         }
         None => {
             body.pop();
-            body.push(b',');
+            if body.last() != Some(&b'{') {
+                body.push(b',');
+            }
             body.extend_from_slice(EXTENSIONS_STR);
             body.extend_from_slice(&member);
             body.extend_from_slice(b"}}");
@@ -1234,10 +1236,13 @@ impl HTTPSubgraphExecutor {
         };
         // ponytail: hashed per request, a plan's hash could be kept with its request text
         let hash = sha256_hex([query.as_str()]);
-        // `{"query":"…",` dropped: what's after the query's comma
+        // `{"query":"…",` dropped: what's after the query's comma, or `{}` with nothing else
         let mut hash_only = Vec::with_capacity(body.len() + 100);
         hash_only.push(b'{');
-        hash_only.extend_from_slice(body.get(query_end + 1..).unwrap_or(b"}"));
+        match body.get(query_end) {
+            Some(b',') => hash_only.extend_from_slice(&body[query_end + 1..]),
+            _ => hash_only.push(b'}'),
+        }
         add_persisted_query(&mut hash_only, &hash);
 
         let started = Instant::now();
@@ -2100,6 +2105,12 @@ mod tests {
         let mut with_hash = body.clone();
         add_persisted_query(&mut with_hash, "h");
         let json: serde_json::Value = serde_json::from_slice(&with_hash).unwrap();
+        assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
+
+        // a body that's only the query
+        let mut bare = b"{}".to_vec();
+        add_persisted_query(&mut bare, "h");
+        let json: serde_json::Value = serde_json::from_slice(&bare).unwrap();
         assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
 
         // claims already there stay

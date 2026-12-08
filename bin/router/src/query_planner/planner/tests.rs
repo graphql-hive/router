@@ -75,7 +75,7 @@ fn entity_jump() {
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert_eq!(out.spots, 0);
     assert_eq!(out.ops.len(), 2);
-    assert_eq!(out.ops[0].2, "query{users{name __typename id}}");
+    assert_eq!(out.ops[0].2, "{users{name __typename id}}");
     assert_eq!(out.ops[1].1, 1);
     assert_eq!(out.ops[1].2, "query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{body}}}}");
 }
@@ -95,7 +95,7 @@ type User @join__type(graph: A, key: "org { id } id") @join__type(graph: B, key:
 "#;
     let out = run(sdl, "{ users { name age } }");
     assert!(out.errors.is_empty(), "{:?}", out.errors);
-    assert_eq!(out.ops[0].2, "query{users{name __typename org{id} id}}");
+    assert_eq!(out.ops[0].2, "{users{name __typename org{id} id}}");
     assert!(out.ops[1].2.contains("...on User{age}"));
 }
 
@@ -110,7 +110,7 @@ fn fragment_reused_at_two_sites() {
     // the fragment stays a fragment in A, keys are added inside it once
     assert_eq!(
         out.ops[0].2,
-        "query{me{...U} team{lead{...U}}} fragment U on User{name __typename id}"
+        "{me{...U} team{lead{...U}}} fragment U on User{name __typename id}"
     );
     // both paths go to B in the same wave: one request, one alias (same body)
     assert_eq!(out.ops.len(), 2);
@@ -162,7 +162,7 @@ type Video implements Node @join__type(graph: A, key: "id") @join__type(graph: B
     // __typename at an abstract position, so the reader can tell the object type
     assert_eq!(
         out.ops[0].2,
-        "query{nodes{id ...on Post{title} __typename ...on Video{__typename id}}}"
+        "{nodes{id ...on Post{title} __typename ...on Video{__typename id}}}"
     );
     assert!(out.ops[1].2.contains("...on Video{title}"));
 }
@@ -364,7 +364,7 @@ fn requires_from_the_parent() {
     let out = run(&sdl, "{ users { name shipping } }");
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert_eq!(out.ops.len(), 2);
-    assert_eq!(out.ops[0].2, "query{users{name __typename id weight}}");
+    assert_eq!(out.ops[0].2, "{users{name __typename id weight}}");
 }
 
 #[test]
@@ -682,7 +682,7 @@ fn interface_object_real_type() {
     let out = run(IOBJ, "{ others { __typename ... on User { age nick } } }");
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert_eq!(out.spots, 0);
-    assert_eq!(out.ops[0].2, "query{others{__typename id}}");
+    assert_eq!(out.ops[0].2, "{others{__typename id}}");
     assert!(
         out.ops[1]
             .2
@@ -704,7 +704,7 @@ fn defer_fetches_apart() {
     );
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert_eq!(out.spots, 0);
-    assert_eq!(out.ops[0].2, "query{me{id __typename}}");
+    assert_eq!(out.ops[0].2, "{me{id __typename}}");
     let texts: Vec<&str> = out.ops.iter().map(|o| o.2.as_str()).collect();
     assert!(texts.contains(&"query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}}"), "{texts:#?}");
     assert!(texts.contains(&"query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{body}}}}"), "{texts:#?}");
@@ -756,7 +756,7 @@ fn from_context_only_at_the_nearest_ancestor() {
     assert_eq!(out.spots, 0);
     assert_eq!(
         out.ops[0].2,
-        "query{org{parent{items{__typename id} __typename id}}}"
+        "{org{parent{items{__typename id} __typename id}}}"
     );
 }
 
@@ -841,7 +841,7 @@ type B implements I @join__implements(graph: A, interface: "I") @join__type(grap
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert_eq!(
         out.ops[0].2,
-        "query{t{...on A{__typename id n_811c9dc5_1:n} ...on B{__typename id n_811c9dc5_2:n} __typename}}"
+        "{t{...on A{__typename id n_811c9dc5_1:n} ...on B{__typename id n_811c9dc5_2:n} __typename}}"
     );
     // nothing added with that name: planned as usual
     let ok = run(APART, "{ t { id } }");
@@ -927,14 +927,14 @@ fn denied_fields_stay_out_of_the_requests() {
         &[("User", Some("reviews"))],
     );
     assert_eq!(out.ops.len(), 1, "{:?}", out.ops);
-    assert_eq!(out.ops[0].2, "query{users{name}}");
+    assert_eq!(out.ops[0].2, "{users{name}}");
     // a denied type: the fields of that type are out too
     let out = run_denied(
         USERS,
         "{ users { name reviews { body } } }",
         &[("Review", None)],
     );
-    assert_eq!(out.ops[0].2, "query{users{name}}");
+    assert_eq!(out.ops[0].2, "{users{name}}");
     // nothing left under `me`: no request at all
     let out = run_denied(USERS, "{ me { name } }", &[("User", Some("name"))]);
     assert!(out.ops.is_empty(), "{:?}", out.ops);
