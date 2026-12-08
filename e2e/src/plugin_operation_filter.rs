@@ -282,4 +282,68 @@ mod plugin_operation_filter_e2e_tests {
             "{body}"
         );
     }
+
+    // on_execute for an operation the router answers itself: the data as JSON, no views
+    #[derive(Default)]
+    struct LocalPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for LocalPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_local"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_execute<'exec>(
+            &'exec self,
+            mut payload: OnExecuteStartHookPayload<'exec>,
+        ) -> OnExecuteStartHookResult<'exec> {
+            payload.add_extension("started", true);
+            payload.on_end(|mut payload| {
+                assert!(payload.data.root().is_none());
+                let data: sonic_rs::Value = sonic_rs::from_slice(&payload.data.to_json()).unwrap();
+                payload.add_extension("data", data);
+                payload.with_error(GraphQLError::from("seen"));
+                payload.proceed()
+            })
+        }
+    }
+
+    #[ntex::test]
+    async fn on_execute_runs_for_introspection() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_local:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<LocalPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let body = router
+            .send_graphql_request("{ __typename __schema { queryType { name } } }", None, None)
+            .await
+            .json_body()
+            .await;
+        let data =
+            json!({ "__typename": "Query", "__schema": { "queryType": { "name": "Query" } } });
+        assert_eq!(body["data"], data, "{body}");
+        assert_eq!(body["extensions"]["started"], true, "{body}");
+        assert_eq!(body["extensions"]["data"], data, "{body}");
+        assert_eq!(body["errors"][0]["message"], "seen", "{body}");
+    }
 }

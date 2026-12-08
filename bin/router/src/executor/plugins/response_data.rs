@@ -86,15 +86,32 @@ struct Edits {
 }
 
 /// The response data, see the module docs.
+///
+/// An operation the router answers on its own (introspection and the root `__typename` only)
+/// has no views: [`root`](Self::root) is `None` and [`walk_objects`](Self::walk_objects) visits
+/// nothing. [`to_json`](Self::to_json) still gives its data.
 pub struct ResponseData<'exec> {
-    run: Run<'exec, 'static>,
+    source: Source<'exec>,
     edits: Edits,
+}
+
+enum Source<'exec> {
+    Run(Run<'exec, 'static>),
+    /// Answered without a run, as JSON
+    Local(Vec<u8>),
 }
 
 impl<'exec> ResponseData<'exec> {
     pub(crate) fn new(run: Run<'exec, 'static>) -> Self {
         Self {
-            run,
+            source: Source::Run(run),
+            edits: Edits::default(),
+        }
+    }
+
+    pub(crate) fn local(json: Vec<u8>) -> Self {
+        Self {
+            source: Source::Local(json),
             edits: Edits::default(),
         }
     }
@@ -102,19 +119,38 @@ impl<'exec> ResponseData<'exec> {
     /// The run back, with the changes for the writer and the errors plugins attached
     pub(crate) fn into_parts(self) -> (Run<'exec, 'static>, Option<Patch>, Vec<GraphQLError>) {
         let patches = tree(&self.edits.patches);
-        (self.run, patches, self.edits.errors)
+        let Source::Run(run) = self.source else {
+            unreachable!("only a run's data is taken apart");
+        };
+        (run, patches, self.edits.errors)
+    }
+
+    /// The data of an operation answered locally, as JSON
+    pub(crate) fn into_local(self) -> Vec<u8> {
+        match self.source {
+            Source::Local(json) => json,
+            Source::Run(_) => unreachable!("only local data is taken as JSON"),
+        }
+    }
+
+    fn run(&self) -> Option<&Run<'exec, 'static>> {
+        match &self.source {
+            Source::Run(run) => Some(run),
+            Source::Local(_) => None,
+        }
     }
 
     fn root_obj(&self) -> Option<Obj> {
         if change_at(&self.edits.patches, &[]).is_some() {
             return None;
         }
-        let Cell::Object { first, .. } = self.run.root else {
+        let run = self.run()?;
+        let Cell::Object { first, .. } = run.root else {
             return None;
         };
         Some(Obj {
-            layout: self.run.program.root_layout,
-            ty: self.run.program.root_ty,
+            layout: run.program.root_layout,
+            ty: run.program.root_ty,
             first,
             path: Vec::new(),
         })
@@ -124,7 +160,7 @@ impl<'exec> ResponseData<'exec> {
     pub fn root(&self) -> Option<ObjectRef<'_>> {
         let obj = self.root_obj()?;
         Some(ObjectRef {
-            run: &self.run,
+            run: self.run()?,
             patches: &self.edits.patches,
             obj,
         })
@@ -133,8 +169,11 @@ impl<'exec> ResponseData<'exec> {
     /// The root object to change, or `None` when the data is null
     pub fn root_mut(&mut self) -> Option<ObjectMut<'_>> {
         let obj = self.root_obj()?;
+        let Source::Run(run) = &self.source else {
+            return None;
+        };
         Some(ObjectMut {
-            run: &self.run,
+            run,
             edits: &mut self.edits,
             obj,
         })
@@ -161,15 +200,22 @@ impl<'exec> ResponseData<'exec> {
         let Some(root) = self.root_obj() else {
             return;
         };
-        walk(&self.run, &mut self.edits, root, &mut visit);
+        let Source::Run(run) = &self.source else {
+            return;
+        };
+        walk(run, &mut self.edits, root, &mut visit);
     }
 
     /// The data as JSON, what the client gets under `data` with the changes so far. It writes
     /// the data out to get it, so it costs as much as writing the response does.
     pub fn to_json(&self) -> Vec<u8> {
+        let run = match &self.source {
+            Source::Run(run) => run,
+            Source::Local(json) => return json.clone(),
+        };
         let mut out = Vec::new();
         let patches = tree(&self.edits.patches);
-        response::data(&self.run, None, patches.as_ref(), &mut out);
+        response::data(run, None, patches.as_ref(), &mut out);
         out
     }
 }

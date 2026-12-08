@@ -151,18 +151,12 @@ pub async fn execute_plan<'exec>(
         };
         let plugins = match &planned_request.plugin_req_state {
             Some(state) => {
-                let start = OnExecuteStartHookPayload {
-                    router_http_request: &state.router_http_request,
-                    context: &state.context,
-                    request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
-                    operation_for_plan: &planned_request.operation_for_plan,
-                    errors: Vec::new(),
-                    extensions: HashMap::new(),
-                    variable_values: &planned_request.variable_payload.variables_map,
-                    dedupe_subgraph_requests: false,
-                    schema: &supergraph.snapshot.metadata,
-                    demand_control_estimate: None,
-                };
+                let start = start_payload(
+                    state,
+                    &planned_request.operation_for_plan,
+                    &planned_request.variable_payload,
+                    supergraph,
+                );
                 match run_start_hooks(state, start).await {
                     Ok(started) => Some(started),
                     Err(response) => {
@@ -234,6 +228,26 @@ pub async fn execute_plan<'exec>(
     }
     .instrument(execute_span.span)
     .await
+}
+
+fn start_payload<'exec>(
+    state: &'exec PluginRequestState<'exec>,
+    operation: &'exec OperationDefinition,
+    variables: &'exec CoerceVariablesPayload,
+    supergraph: &'exec SelectedSupergraph,
+) -> OnExecuteStartHookPayload<'exec> {
+    OnExecuteStartHookPayload {
+        router_http_request: &state.router_http_request,
+        context: &state.context,
+        request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
+        operation_for_plan: operation,
+        errors: Vec::new(),
+        extensions: HashMap::new(),
+        variable_values: &variables.variables_map,
+        dedupe_subgraph_requests: false,
+        schema: &supergraph.snapshot.metadata,
+        demand_control_estimate: None,
+    }
 }
 
 /// An end callback a plugin's `on_execute` left.
@@ -354,19 +368,7 @@ fn finish_with_plugins<'exec>(
     }
     executed.response_headers = response_headers;
 
-    let mut status_code = http::StatusCode::OK;
-    if !errors.is_empty() {
-        (errors, status_code) = handle_graphql_errors_with_plugins(
-            state.plugins.as_ref(),
-            state.context.as_ref(),
-            &state.request_context,
-            errors,
-            status_code,
-        );
-    }
-    if let Some(masking) = masking {
-        errors.iter_mut().for_each(|error| masking.apply(error));
-    }
+    let (errors, status_code) = plugin_errors(state, masking, errors);
     // the errors and extensions as the writer writes them
     let s = &mut executed.run.s;
     s.errors.clear();
@@ -409,18 +411,105 @@ fn record_errors(
     }
 }
 
-/// The response of an operation the router answers on its own: introspection fields, resolved
-/// from the consumer schema, and the root type's `__typename`, in the client's order.
-pub fn answer_locally(
+/// The response of an operation the router answers on its own, with the plugins' `on_execute`
+/// around it. Their end hooks get the data as JSON only, see `ResponseData`.
+pub async fn answer_locally(
     payload: &GraphQLNormalizationPayload,
     supergraph: &SelectedSupergraph,
     variables: CoerceVariablesPayload,
+    state: Option<&PluginRequestState<'_>>,
+    masking: Option<&ErrorMaskingRuntime>,
+    response_header_sink: &ResponseHeaderSink,
 ) -> PlanExecutionOutput {
+    let variables = Arc::new(variables);
+    let Some(state) = state else {
+        let mut body = b"{\"data\":".to_vec();
+        body.extend_from_slice(&local_data(payload, supergraph, variables));
+        body.push(b'}');
+        return PlanExecutionOutput {
+            body,
+            ..Default::default()
+        };
+    };
+    let start = start_payload(state, &payload.operation_for_plan, &variables, supergraph);
+    let (start, callbacks) = match run_start_hooks(state, start).await {
+        Ok(started) => started,
+        Err(response) => return on_execute_output(*response, response_header_sink),
+    };
+    let data = local_data(payload, supergraph, Arc::clone(&variables));
+    let mut payload = OnExecuteEndHookPayload {
+        data: ResponseData::local(data),
+        errors: start.errors,
+        extensions: start.extensions,
+        request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
+        response_size_estimate: 0,
+        demand_control_cost: None,
+        response_headers: ResponseHeaderAggregator::default(),
+        has_next: false,
+    };
+    for callback in callbacks {
+        let result = callback(payload);
+        payload = result.payload;
+        if let EndControlFlow::EndWithResponse(response) = result.control_flow {
+            response_header_sink.store(payload.response_headers);
+            return on_execute_output(response, response_header_sink);
+        }
+    }
+    response_header_sink.store(payload.response_headers);
+    let (errors, status_code) = plugin_errors(state, masking, payload.errors);
+    let error_count = errors.len();
+    let mut body = b"{\"data\":".to_vec();
+    body.extend_from_slice(&payload.data.into_local());
+    if !errors.is_empty() {
+        body.extend_from_slice(b",\"errors\":");
+        let _ = sonic_rs::to_writer(&mut body, &errors);
+    }
+    if !payload.extensions.is_empty() {
+        body.extend_from_slice(b",\"extensions\":");
+        let _ = sonic_rs::to_writer(&mut body, &payload.extensions);
+    }
+    body.push(b'}');
+    PlanExecutionOutput {
+        body,
+        error_count,
+        status_code,
+    }
+}
+
+/// `on_graphql_error`, then masking
+fn plugin_errors(
+    state: &PluginRequestState<'_>,
+    masking: Option<&ErrorMaskingRuntime>,
+    mut errors: Vec<GraphQLError>,
+) -> (Vec<GraphQLError>, http::StatusCode) {
+    let mut status_code = http::StatusCode::OK;
+    if !errors.is_empty() {
+        (errors, status_code) = handle_graphql_errors_with_plugins(
+            state.plugins.as_ref(),
+            state.context.as_ref(),
+            &state.request_context,
+            errors,
+            status_code,
+        );
+    }
+    if let Some(masking) = masking {
+        errors.iter_mut().for_each(|error| masking.apply(error));
+    }
+    (errors, status_code)
+}
+
+/// The data of an operation the router answers on its own: introspection fields, resolved from
+/// the consumer schema, and the root type's `__typename`, in the client's order.
+fn local_data(
+    payload: &GraphQLNormalizationPayload,
+    supergraph: &SelectedSupergraph,
+    variables: Arc<CoerceVariablesPayload>,
+) -> Vec<u8> {
     let ctx = IntrospectionContext {
         query: payload.operation_for_introspection.clone(),
         schema: Arc::clone(&supergraph.snapshot.consumer_schema.document),
         metadata: Arc::clone(&supergraph.snapshot.metadata),
-        variables: Arc::new(variables),
+        variables,
     };
     let resolved = match &ctx.query {
         Some(query) => resolve_introspection(query, &ctx),
@@ -431,7 +520,7 @@ pub fn answer_locally(
         _ => &[],
     };
     let plan = &payload.projection_plan;
-    let mut body = b"{\"data\":{".to_vec();
+    let mut body = b"{".to_vec();
     let mut written: Vec<&str> = Vec::new();
     for field in plan.root_fields() {
         let key = plan.response_key(field);
@@ -455,9 +544,6 @@ pub fn answer_locally(
         body.push(b':');
         sonic_rs::to_writer(&mut body, &value).expect("introspection values are JSON values");
     }
-    body.extend_from_slice(b"}}");
-    PlanExecutionOutput {
-        body,
-        ..Default::default()
-    }
+    body.push(b'}');
+    body
 }

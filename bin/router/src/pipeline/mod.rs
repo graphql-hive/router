@@ -692,7 +692,15 @@ pub async fn execute_pipeline<'exec>(
         .selection_set
         .is_empty()
     {
-        let output = answer_locally(normalize_payload, supergraph, variable_payload);
+        let output = answer_locally(
+            normalize_payload,
+            supergraph,
+            variable_payload,
+            plugin_req_state.as_ref(),
+            supergraph.runtime.error_masking.as_ref().as_ref(),
+            &response_header_sink,
+        )
+        .await;
         return Ok(QueryPlanExecutionResult::Single(output));
     }
     if normalize_payload.operation_for_introspection.is_some() {
