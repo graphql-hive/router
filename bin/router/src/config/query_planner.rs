@@ -48,58 +48,6 @@ pub struct QueryPlannerConfig {
     /// Default: true.
     #[serde(default = "default_arguments_to_variables")]
     pub arguments_to_variables: bool,
-    /// Plans with the experimental fast planner. Operations it doesn't cover yet are planned
-    /// as before.
-    ///
-    /// Can also be set via the `QUERY_PLANNER_EXPERIMENTAL_FAST_PLANNER` environment variable.
-    ///
-    /// Default: false.
-    #[serde(default)]
-    pub experimental_fast_planner: bool,
-    /// Runs operations through the experimental fast pipeline: planned by the fast planner,
-    /// answered straight from the subgraph bodies. Operations it doesn't cover yet, and anything
-    /// that needs plugins, coprocessors, authorization or demand control, run as before.
-    /// `strict` answers those with an error naming the reason instead, for tests.
-    ///
-    /// Can also be set via the `QUERY_PLANNER_EXPERIMENTAL_FAST_PIPELINE` environment variable
-    /// (`true`, `false` or `strict`).
-    ///
-    /// Default: false.
-    #[serde(default)]
-    pub experimental_fast_pipeline: FastPipelineMode,
-}
-
-/// See `query_planner.experimental_fast_pipeline`.
-#[derive(Debug, Serialize, JsonSchema, Clone, Copy, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum FastPipelineMode {
-    #[default]
-    Off,
-    On,
-    Strict,
-}
-
-impl<'de> Deserialize<'de> for FastPipelineMode {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            Bool(bool),
-            Text(String),
-        }
-        match Raw::deserialize(d)? {
-            Raw::Bool(true) => Ok(Self::On),
-            Raw::Bool(false) => Ok(Self::Off),
-            Raw::Text(t) => match t.as_str() {
-                "true" | "on" => Ok(Self::On),
-                "false" | "off" => Ok(Self::Off),
-                "strict" => Ok(Self::Strict),
-                other => Err(serde::de::Error::custom(format!(
-                    "expected true, false or strict, got {other}"
-                ))),
-            },
-        }
-    }
 }
 
 impl Default for QueryPlannerConfig {
@@ -109,8 +57,6 @@ impl Default for QueryPlannerConfig {
             timeout: default_query_planning_timeout(),
             experimental_abstract_type_folding: default_experimental_abstract_type_folding(),
             arguments_to_variables: default_arguments_to_variables(),
-            experimental_fast_planner: false,
-            experimental_fast_pipeline: FastPipelineMode::Off,
         }
     }
 }

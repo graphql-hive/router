@@ -81,12 +81,6 @@ pub struct EnvVarOverrides {
     #[envconfig(from = "QUERY_PLANNER_EXPERIMENTAL_ABSTRACT_TYPE_FOLDING")]
     pub query_planner_experimental_abstract_type_folding: Option<bool>,
 
-    #[envconfig(from = "QUERY_PLANNER_EXPERIMENTAL_FAST_PLANNER")]
-    pub query_planner_experimental_fast_planner: Option<bool>,
-
-    #[envconfig(from = "QUERY_PLANNER_EXPERIMENTAL_FAST_PIPELINE")]
-    pub query_planner_experimental_fast_pipeline: Option<String>,
-
     // Error masking
     #[envconfig(from = "DISABLE_SUBGRAPH_ERROR_MASKING")]
     pub disable_subgraph_error_masking: Option<bool>,
@@ -293,18 +287,6 @@ impl EnvVarOverrides {
                 "query_planner.experimental_abstract_type_folding",
                 experimental_abstract_type_folding,
             )?;
-        }
-
-        if let Some(fast_planner) = self.query_planner_experimental_fast_planner.take() {
-            debug!(target: CONFIG_LOGGING_TARGET, value = fast_planner, "overriding 'experimental_fast_planner'");
-            config =
-                config.set_override("query_planner.experimental_fast_planner", fast_planner)?;
-        }
-
-        if let Some(fast_pipeline) = self.query_planner_experimental_fast_pipeline.take() {
-            debug!(target: CONFIG_LOGGING_TARGET, value = fast_pipeline, "overriding 'experimental_fast_pipeline'");
-            config =
-                config.set_override("query_planner.experimental_fast_pipeline", fast_pipeline)?;
         }
 
         if let Some(disable_subgraph_error_masking) = self.disable_subgraph_error_masking.take() {
