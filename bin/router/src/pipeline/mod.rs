@@ -415,15 +415,13 @@ pub async fn execute_planned_request<'exec>(
 
     // decided before anything runs, so a client that can't take the parts costs no subgraph calls
     // the format goes with the plans it's for
-    let defer = if has_defer(&normalize_payload.operation_for_plan.selection_set) {
+    // a client that can't take parts is refused once the variables say something is deferred
+    let defer = has_defer(&normalize_payload.operation_for_plan.selection_set).then(|| {
         let format = response_mode
             .stream_content_type()
-            .and_then(StreamContentType::defer_format)
-            .ok_or(ClientPipelineError::DeferTransportNotSupported)?;
-        Some((format, deadline))
-    } else {
-        None
-    };
+            .and_then(StreamContentType::defer_format);
+        (format, deadline)
+    });
 
     let client_request_details = MutableClientRequestDetails {
         method,
@@ -632,7 +630,7 @@ pub async fn execute_pipeline<'exec>(
     request_context: &SharedRequestContext,
     response_header_sink: ResponseHeaderSink,
     connection_fingerprint: Option<ConnectionFingerprint>,
-    defer: Option<(IncrementalFormat, Option<Instant>)>,
+    defer: Option<(Option<IncrementalFormat>, Option<Instant>)>,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
     if normalize_payload.operation_for_introspection.is_some() {
@@ -704,10 +702,6 @@ pub async fn execute_pipeline<'exec>(
             }
         }
     }
-    if defer.is_some() {
-        return Err(not_ported("@defer"));
-    }
-
     // nothing for the subgraphs: introspection and the root type's `__typename` only
     if normalize_payload
         .operation_for_plan
@@ -858,6 +852,7 @@ pub async fn execute_pipeline<'exec>(
         operation_for_plan: normalize_payload.operation_for_plan.clone(),
         rejected,
         demand_control,
+        defer,
     };
 
     execute_plan(

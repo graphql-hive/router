@@ -37,6 +37,7 @@ use crate::executor::headers::response::{
     apply_subgraph_response_headers, ResponseHeaderAggregator, ResponseHeaderSink,
 };
 use crate::executor::plugin_context::PluginRequestState;
+use crate::executor::projection::defer::{Incremental, IncrementalFormat};
 use crate::executor::projection::request::mix_cell;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::graphql_error::{GraphQLErrorPath, GraphQLErrorPathSegment};
@@ -45,8 +46,8 @@ use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::executor::response::value::Value;
 use crate::fast_exec::program::{
-    Alias, CtxVar, Path, Program, RequestKind, Step, TypeSplit, When, GROUP_WAVES, NO_CLASS,
-    NO_FIELD, NO_SET,
+    Alias, CtxVar, Path, Program, RequestKind, Step, TypeSplit, When, DEFER_ATOM, GROUP_WAVES,
+    NO_CLASS, NO_FIELD, NO_SET,
 };
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::query_planner::fast::FastSchema;
@@ -220,6 +221,11 @@ pub struct Scratch {
     var_spans: Vec<Option<(u32, u32)>>,
     values: Vec<bool>,
     pub(crate) cond_ok: Vec<bool>,
+    /// `@defer` only: per condition, whether its variables hold (blocks left out)
+    pub(crate) cond_vars: Vec<bool>,
+    /// `@defer` only: per block, the part its fields go out in (itself, or for a block not
+    /// deferred its parent's, `NONE` for the primary part)
+    pub(crate) eff: Vec<u32>,
     state: Vec<State>,
     /// A mutation field made `data` null, nothing more is sent
     stopped: bool,
@@ -250,6 +256,8 @@ impl Scratch {
         self.var_spans.clear();
         self.values.clear();
         self.cond_ok.clear();
+        self.cond_vars.clear();
+        self.eff.clear();
         self.state.clear();
         self.stopped = false;
         self.waiting_on.clear();
@@ -326,9 +334,54 @@ impl<'p, 's> Run<'p, 's> {
                     None => v.default_bool.unwrap_or(false),
                 }),
         );
+        if !self.program.blocks.is_empty() {
+            return self.read_blocks();
+        }
         for (i, atoms) in self.program.conds.iter().enumerate() {
             s.cond_ok[i] = atoms.iter().all(|&(v, want)| s.values[v as usize] == want);
         }
+    }
+
+    /// Conditions with `@defer` blocks: a block's atom holds where its fields go out in the
+    /// primary part
+    #[cold]
+    fn read_blocks(&mut self) {
+        let s = &mut self.s;
+        let variables = self.variables;
+        for (i, b) in self.program.blocks.iter().enumerate() {
+            // `if` is true unless the variable says false
+            let deferred = b.var.is_none_or(|v| match s.var_spans[v as usize] {
+                Some((a, z)) => &variables[a as usize..z as usize] != b"false",
+                None => self.program.vars[v as usize].default_bool != Some(false),
+            });
+            let eff = if deferred {
+                i as u32
+            } else if b.parent == NONE {
+                NONE
+            } else {
+                s.eff[b.parent as usize]
+            };
+            s.eff.push(eff);
+        }
+        s.cond_vars.resize(self.program.conds.len(), true);
+        for (i, atoms) in self.program.conds.iter().enumerate() {
+            let mut vars = true;
+            let mut primary = true;
+            for &(v, want) in atoms.iter() {
+                if v >= DEFER_ATOM {
+                    primary &= s.eff[(v - DEFER_ATOM) as usize] == NONE;
+                } else {
+                    vars &= s.values[v as usize] == want;
+                }
+            }
+            s.cond_vars[i] = vars;
+            s.cond_ok[i] = vars && primary;
+        }
+    }
+
+    /// Request `i` is done: answered, failed or skipped
+    pub(crate) fn finished(&self, i: u32) -> bool {
+        matches!(self.s.state[i as usize], State::Done | State::Skipped)
     }
 
     pub(crate) fn holds(&self, when: &When) -> bool {
@@ -1423,6 +1476,9 @@ pub(crate) async fn run_query_plan<'p>(
     demand_control: Option<(&DemandControlExecutionContext, &Option<VariablesMap>)>,
     // a subscription's event: the answer of its own request, which isn't sent
     mut event: Option<&SubgraphResponse<'_>>,
+    // `@defer`: called as requests finish, with the one that just did. True stops the run,
+    // every part is out.
+    mut progress: Option<&mut Progress<'_>>,
 ) -> Result<Executed<'p, 'static>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
@@ -1443,6 +1499,7 @@ pub(crate) async fn run_query_plan<'p>(
     let mut with_bytes = 0usize;
     let mut subgraph_cost = 0u64;
     let mut answered = false;
+    let mut last = None;
     loop {
         run.ready(&mut outgoing);
         for Outgoing { request, mut body } in outgoing.drain(..) {
@@ -1495,6 +1552,11 @@ pub(crate) async fn run_query_plan<'p>(
                 (request, sg, response, span)
             });
         }
+        if let Some(progress) = progress.as_deref_mut() {
+            if progress(&mut run, last.take(), &extensions, &mut response_headers) {
+                break;
+            }
+        }
         if run.is_done() {
             break;
         }
@@ -1507,6 +1569,7 @@ pub(crate) async fn run_query_plan<'p>(
         };
         // `request` is a ticket: a request sent in parts has one per part
         let index = run.request_of(request) as usize;
+        last = Some(index as u32);
         let affected = program.requests[index].affected_path.as_deref();
         let context = || LazyPlanContext {
             subgraph_name: || Some(sg.to_string()),
@@ -1620,6 +1683,212 @@ pub(crate) async fn run_query_plan<'p>(
         finalized: false,
         subgraph_cost,
     })
+}
+
+/// See `run_query_plan`'s `progress`
+/// (the run, the request that just finished, the bodies with `extensions` so far, the
+/// response headers so far)
+pub(crate) type Progress<'a> = dyn FnMut(
+        &mut Run<'_, '_>,
+        Option<u32>,
+        &[(Bytes, u32, u32)],
+        &mut ResponseHeaderAggregator,
+    ) -> bool
+    + Send
+    + 'a;
+
+/// What an incremental (`@defer`) response runs with, owned by its stream
+pub(crate) struct DeferRun {
+    pub(crate) program: Arc<Program>,
+    pub(crate) supergraph: SelectedSupergraph,
+    pub(crate) shared_state: Arc<RouterSharedState>,
+    /// The coerced variables, as JSON
+    pub(crate) variables: Vec<u8>,
+    pub(crate) connection_fingerprint: Option<ConnectionFingerprint>,
+    pub(crate) request_extensions: Option<Vec<u8>>,
+    pub(crate) query_plan: Option<Vec<u8>>,
+    pub(crate) format: IncrementalFormat,
+    /// When the request times out: the parts still pending then fail
+    pub(crate) deadline: Option<std::time::Instant>,
+    /// Errors from before the run (authorization's), masked
+    pub(crate) errors: Vec<GraphQLError>,
+    pub(crate) response_header_sink: ResponseHeaderSink,
+}
+
+/// Runs the plan, each part going out once the requests it waits for are done. The primary part
+/// is the head, the rest come from the stream.
+pub(crate) async fn defer_query_plan(
+    d: DeferRun,
+    client_request: &ClientRequestDetails<'_>,
+) -> Result<PlanPartsOutput, PipelineError> {
+    // the client request's parts, owned by the stream
+    let method = client_request.method.clone();
+    let url = client_request.url.clone();
+    let client_headers = client_request.headers.clone();
+    let name = client_request.operation.name.map(str::to_string);
+    let query = client_request.operation.query.to_string();
+    let kind = client_request.operation.kind;
+    let jwt = client_request.jwt.clone();
+    let path_params = client_request.path_params.into_owned();
+    let error_count = Arc::new(AtomicUsize::new(0));
+    let counted = error_count.clone();
+    let (tx, rx) = futures::channel::mpsc::unbounded::<Result<Vec<u8>, PipelineError>>();
+    let run = async move {
+        let client_request = ClientRequestDetails {
+            method: &method,
+            url: &url,
+            headers: client_headers,
+            operation: OperationDetails {
+                name: name.as_deref(),
+                query: &query,
+                kind,
+            },
+            jwt,
+            path_params,
+        };
+        let Some(fast) = d.supergraph.snapshot.fast_planner.as_ref() else {
+            return;
+        };
+        let masking = d.supergraph.runtime.error_masking.as_ref().as_ref();
+        let mut incremental = Incremental::new(d.format, d.program.blocks.len(), d.errors);
+        let extensions_plan = &*d.shared_state.extensions_plan;
+        let query_plan = d.query_plan.as_deref();
+        let merge = |bodies: &[(Bytes, u32, u32)], primary: bool| {
+            let mut merged = merged_extensions(extensions_plan, bodies);
+            if let Some(plan) = query_plan.filter(|_| primary) {
+                with_query_plan(&mut merged, plan);
+            }
+            merged
+        };
+        incremental.merge = Some(&merge);
+        let mut payloads = Vec::new();
+        let sink = &d.response_header_sink;
+        let mut progress = |run: &mut Run<'_, '_>,
+                            last: Option<u32>,
+                            bodies: &[(Bytes, u32, u32)],
+                            headers: &mut ResponseHeaderAggregator| {
+            incremental.take_errors(run, last);
+            incremental.take_extensions(run, last, bodies);
+            let sent = incremental.primary_sent;
+            let done = incremental.step(run, &mut payloads);
+            // the response's head goes out with the primary part, never to be cached: the
+            // parts after it aren't in it
+            if !sent && incremental.primary_sent {
+                let mut headers = std::mem::take(headers);
+                cache_control::forbid(&mut headers);
+                sink.store(headers);
+            }
+            counted.store(
+                incremental.error_count,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            for body in payloads.drain(..) {
+                let _ = tx.unbounded_send(Ok(body));
+            }
+            done
+        };
+        let executed = run_query_plan(
+            &d.program,
+            fast,
+            &d.variables,
+            &d.supergraph,
+            &d.shared_state,
+            &client_request,
+            d.connection_fingerprint,
+            None,
+            d.request_extensions.as_deref(),
+            None,
+            None,
+            None,
+            Some(&mut progress),
+        );
+        let executed = match d.deadline {
+            Some(deadline) => {
+                let timer = futures_timer::Delay::new(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                );
+                let executed = Box::pin(executed);
+                let raced = futures::future::select(timer, executed).await;
+                // the timer goes first, when both are done the deadline wins
+                let finished = settled(raced);
+                let Some(executed) = finished else {
+                    let error = crate::pipeline::error::PipelineError::from(
+                        crate::pipeline::error::ClientPipelineError::TimeoutError,
+                    );
+                    let mut error = GraphQLError::from_message_and_code(
+                        error.graphql_error_message(),
+                        error.graphql_error_code(),
+                    );
+                    if let Some(masking) = masking {
+                        masking.apply(&mut error);
+                    }
+                    let error = sonic_rs::to_string(&error).unwrap_or_default();
+                    if let Some(body) = incremental.fail_pending(&error) {
+                        counted.store(
+                            incremental.error_count,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        let _ = tx.unbounded_send(Ok(body));
+                    }
+                    return;
+                };
+                executed
+            }
+            None => executed.await,
+        };
+        if let Err(err) = executed {
+            let _ = tx.unbounded_send(Err(err));
+        }
+    };
+    // the execute span stays open until the last part's fetches are done
+    let run = run.instrument(tracing::Span::current());
+    let mut stream = futures::stream::select(
+        rx.map(Some),
+        futures::stream::once(run).map(|()| None).boxed(),
+    )
+    .filter_map(futures::future::ready);
+    let head = match stream.next().await {
+        Some(Ok(body)) => body,
+        Some(Err(err)) => return Err(err),
+        None => {
+            return Err(
+                InternalPipelineError::NotPortedYet("a supergraph the planner can't load").into(),
+            )
+        }
+    };
+    let rest = stream
+        .map(|part| match part {
+            Ok(body) => body,
+            Err(err) => FailedExecutionResult {
+                errors: vec![GraphQLError::from_message_and_code(
+                    err.graphql_error_message(),
+                    err.graphql_error_code(),
+                )],
+            }
+            .serialize(),
+        })
+        .boxed();
+    Ok(PlanPartsOutput {
+        head: PartsHead {
+            body: head,
+            status: StatusCode::OK,
+            plugin_response: false,
+        },
+        rest,
+        error_count,
+    })
+}
+
+/// What a race of the deadline and the run gave: the run's result, `None` when the deadline
+/// came first. Takes the race by value, so the run is dropped here.
+fn settled<T, R, D>(raced: futures::future::Either<(T, R), (R::Output, D)>) -> Option<R::Output>
+where
+    R: std::future::Future,
+{
+    match raced {
+        futures::future::Either::Right((output, _)) => Some(output),
+        futures::future::Either::Left(_) => None,
+    }
 }
 
 /// Request `index` is a subscription's own: the router subscribes with it, each event is its
@@ -1816,6 +2085,7 @@ where
                 None,
                 None,
                 Some(&event),
+                None,
             )
             .await;
             match executed {

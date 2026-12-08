@@ -7,8 +7,8 @@ use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{
-    run_query_plan, subscribe_query_plan, CoerceVariablesPayload, Executed, PlanExecutionOutput,
-    QueryPlanExecutionResult, SubscriptionRun,
+    defer_query_plan, run_query_plan, subscribe_query_plan, CoerceVariablesPayload, DeferRun,
+    Executed, PlanExecutionOutput, QueryPlanExecutionResult, SubscriptionRun,
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
@@ -23,10 +23,11 @@ use crate::executor::operation_filter::PathSegment;
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
+use crate::executor::projection::defer::IncrementalFormat;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::value::Value;
 use crate::executor::response_data::ResponseData;
-use crate::pipeline::error::{InternalPipelineError, PipelineError};
+use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::trie::Trie;
 use crate::query_planner::ast::operation::OperationDefinition;
@@ -54,6 +55,10 @@ pub struct PlannedRequest<'req> {
     pub rejected: Option<(Vec<Vec<RejectedSegment>>, Vec<GraphQLError>)>,
     /// The estimate, the limits and how to count the actual cost, when demand control is on
     pub demand_control: Option<Arc<DemandControlExecutionContext>>,
+    /// The operation has `@defer`: the format the parts go out in, and when the request times
+    /// out
+    /// `None` for a transport that can't carry the parts
+    pub defer: Option<(Option<IncrementalFormat>, Option<std::time::Instant>)>,
 }
 
 /// A segment of a rejected path, owned: a response key, or a fragment's type condition
@@ -182,6 +187,60 @@ pub async fn execute_plan<'exec>(
             let output = subscribe_query_plan(sub, &planned_request.client_request_details).await?;
             return Ok(QueryPlanExecutionResult::Stream(output));
         }
+        // with every fragment's `if:` false nothing is deferred, it's a regular response
+        let program = &planned_request.program;
+        let value = |v: u16| {
+            let var = &program.vars[v as usize];
+            match planned_request.variable_payload.variable(&var.name) {
+                Some(value) => sonic_rs::JsonValueTrait::as_bool(value),
+                None => var.default_bool,
+            }
+        };
+        // a fragment is deferred unless its `if:` is false, and in the response when a place
+        // it's written at is (`@skip`/`@include`)
+        let deferred = planned_request.defer.filter(|_| {
+            program.blocks.iter().any(|b| {
+                b.var.is_none_or(|v| value(v) != Some(false))
+                    && b.conds.iter().any(|&c| {
+                        program.conds[c as usize].iter().all(|&(v, want)| {
+                            v >= crate::fast_exec::program::DEFER_ATOM
+                                || value(v).unwrap_or(false) == want
+                        })
+                    })
+            })
+        });
+        if let Some((format, deadline)) = deferred {
+            let format = format.ok_or(ClientPipelineError::DeferTransportNotSupported)?;
+            if planned_request.plugin_req_state.is_some() {
+                return Err(not_ported("plugins with @defer"));
+            }
+            let d = DeferRun {
+                program: program.clone(),
+                supergraph: supergraph.clone(),
+                shared_state: app_state.clone(),
+                variables,
+                connection_fingerprint: planned_request.connection_fingerprint,
+                request_extensions,
+                query_plan: query_plan.map(<[u8]>::to_vec),
+                format,
+                deadline,
+                response_header_sink: response_header_sink.clone(),
+                errors: planned_request
+                    .rejected
+                    .iter()
+                    .flat_map(|(_, errors)| errors)
+                    .map(|error| {
+                        let mut error = error.clone();
+                        if let Some(masking) = supergraph.runtime.error_masking.as_ref().as_ref() {
+                            masking.apply(&mut error);
+                        }
+                        error
+                    })
+                    .collect(),
+            };
+            let output = defer_query_plan(d, &planned_request.client_request_details).await?;
+            return Ok(QueryPlanExecutionResult::Parts(output));
+        }
         let plugins = match &planned_request.plugin_req_state {
             Some(state) => {
                 let start = start_payload(
@@ -226,6 +285,7 @@ pub async fn execute_plan<'exec>(
                 .demand_control
                 .as_deref()
                 .map(|dc| (dc, &planned_request.variable_payload.variables_map)),
+            None,
             None,
         )
         .await?;

@@ -123,6 +123,7 @@ impl FastSchema {
     ///
     /// `forwarded` is the operation's name and which subgraphs get it, the name is part of the
     /// request text, so it's baked in here.
+    #[allow(clippy::too_many_arguments)]
     pub fn program(
         &self,
         query: &str,
@@ -133,10 +134,9 @@ impl FastSchema {
         max_aliases: impl Fn(&str) -> usize,
         // the types and fields the request may not see, see `op::mask_fields`
         denied: Option<op::Denied>,
+        // `@defer` makes parts (it's on)
+        defer: bool,
     ) -> Result<std::sync::Arc<crate::fast_exec::Program>, &'static str> {
-        if query.contains("@defer") {
-            return Err("@defer");
-        }
         let held;
         let s = if labels == 0 {
             &self.schema
@@ -152,15 +152,11 @@ impl FastSchema {
             op.masked = op::mask_fields(s, &op, denied);
         }
         let p = plan::plan_with(s, &op, reuse);
-        if !p.spots.is_empty() || !p.defers.is_empty() {
+        if !p.spots.is_empty() {
             return Err("a plan the fast pipeline doesn't run yet");
         }
         let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
-        let mut program = if reuse {
-            crate::fast_exec::build_with_reuse(s, &p, &requests)
-        } else {
-            crate::fast_exec::build(s, &p, &requests)
-        };
+        let mut program = crate::fast_exec::build_for(s, &p, &requests, reuse, defer);
         if let Some((name, config)) = forwarded {
             name_requests(&mut program, name, config);
         }

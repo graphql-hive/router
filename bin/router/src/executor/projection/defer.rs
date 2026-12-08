@@ -1,5 +1,16 @@
-//! `@defer` delivery. Not ported to the new pipeline yet (docs/design/fast-planner/port.md),
-//! only the format a client asks for is read.
+//! `@defer` parts. A deferred fragment's fields are layout entries under its block's condition
+//! atom (`Program::blocks`), so the primary part is the usual writer with those atoms off. This
+//! writer writes one part: the entries whose innermost block goes out in that part. Objects on
+//! the way that an earlier part sent are walked for what this part adds below them. Each object
+//! a fragment applies to (`Layout::anchors`) is announced as a pending part.
+
+use crate::executor::execution::plan::{write_cell_raw, Run};
+use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, NO_DUP};
+use crate::executor::projection::response::{entry_key, object_type, put, valid_enum};
+use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
+use crate::executor::response::storage::Cell;
+use crate::fast_exec::program::{json_string, DEFER_ATOM, NO_FIELD};
+use crate::query_planner::planner::schema::{TypeId, NONE};
 
 /// Which incremental delivery format the client asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -9,4 +20,885 @@ pub enum IncrementalFormat {
     Spec,
     /// `multipart/mixed;deferSpec=20220824`
     Legacy,
+}
+
+/// An object a deferred fragment applies to: one pending part
+pub(crate) struct Instance {
+    pub(crate) block: u32,
+    /// Its path, as JSON array items with a comma before each
+    pub(crate) path: Vec<u8>,
+    layout: u32,
+    ty: TypeId,
+    first: u32,
+}
+
+impl Instance {
+    /// `[…]`
+    pub(crate) fn path_json(&self, out: &mut Vec<u8>) {
+        out.push(b'[');
+        if self.path.len() > 1 {
+            out.extend_from_slice(&self.path[1..]);
+        }
+        out.push(b']');
+    }
+}
+
+/// A null where the type says non-null reached the part's own object, or an object an earlier
+/// part sent: the part has no data
+pub(crate) struct Failed;
+
+/// What a written part found: the parts it announced, and how many invalid enum values it
+/// nulled
+pub(crate) struct Written {
+    pub(crate) found: Vec<Instance>,
+    pub(crate) enum_errors: u32,
+}
+
+/// The primary part's `data`
+pub(crate) fn primary(run: &Run, out: &mut Vec<u8>) -> Written {
+    let mut w = PartWriter::new(run, NONE, Vec::new());
+    match run.root {
+        Cell::Object { first, .. } => {
+            let (layout, ty) = (run.program.root_layout, run.program.root_ty);
+            if w.object(layout, ty, first, out).is_err() {
+                out.extend_from_slice(b"null");
+            }
+        }
+        _ => out.extend_from_slice(b"null"),
+    }
+    w.done()
+}
+
+/// A deferred part's `data`, its object's fields
+pub(crate) fn part(run: &Run, at: &Instance, out: &mut Vec<u8>) -> Result<Written, Failed> {
+    let mut w = PartWriter::new(run, at.block, at.path.clone());
+    let mark = out.len();
+    if w.object(at.layout, at.ty, at.first, out).is_err() {
+        out.truncate(mark);
+        return Err(Failed);
+    }
+    Ok(w.done())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// This part writes it
+    Owned,
+    /// An earlier part wrote it: an object is walked for what this part adds under it
+    Sent,
+    Skip,
+}
+
+struct PartWriter<'r, 'p, 's> {
+    run: &'r Run<'p, 's>,
+    /// The part being written, `NONE` for the primary one
+    ctx: u32,
+    path: Vec<u8>,
+    found: Vec<Instance>,
+    /// Entries this part wrote so far
+    owned: usize,
+    enum_errors: u32,
+}
+
+impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
+    fn new(run: &'r Run<'p, 's>, ctx: u32, path: Vec<u8>) -> Self {
+        PartWriter {
+            run,
+            ctx,
+            path,
+            found: Vec::new(),
+            owned: 0,
+            enum_errors: 0,
+        }
+    }
+
+    fn done(self) -> Written {
+        Written {
+            found: self.found,
+            enum_errors: self.enum_errors,
+        }
+    }
+
+    /// Whether part `o` went out before this one: the primary part, or a part this one is
+    /// nested in
+    fn before(&self, o: u32) -> bool {
+        if self.ctx == NONE {
+            return false;
+        }
+        if o == NONE {
+            return true;
+        }
+        let blocks = &self.run.program.blocks;
+        let mut b = blocks[self.ctx as usize].parent;
+        while b != NONE {
+            if b == o {
+                return true;
+            }
+            b = blocks[b as usize].parent;
+        }
+        false
+    }
+
+    /// The part condition `cond`'s fields go out in, `None` when its variables don't hold
+    fn part_of(&self, cond: u32) -> Option<u32> {
+        if cond == 0 {
+            return Some(NONE);
+        }
+        let s = &self.run.s;
+        if !s.cond_vars[cond as usize] {
+            return None;
+        }
+        let b = self.run.program.cond_block[cond as usize];
+        Some(if b == NONE { NONE } else { s.eff[b as usize] })
+    }
+
+    fn status(&self, e: &Entry, ty: TypeId) -> Status {
+        let program = self.run.program;
+        if e.types != 0 && program.guards[e.types as usize].binary_search(&ty).is_err() {
+            return Status::Skip;
+        }
+        match self.part_of(e.cond) {
+            Some(o) if o == self.ctx => Status::Owned,
+            Some(o) if self.before(o) => Status::Sent,
+            _ => Status::Skip,
+        }
+    }
+
+    /// The fragments in `l` that make parts nested right in this one
+    fn announce(&mut self, l: &Layout, layout: u32, ty: TypeId, first: u32) {
+        let program = self.run.program;
+        let s = &self.run.s;
+        for a in l.anchors.iter() {
+            if a.types != 0 && program.guards[a.types as usize].binary_search(&ty).is_err() {
+                continue;
+            }
+            if a.cond != 0 && !s.cond_vars[a.cond as usize] {
+                continue;
+            }
+            let b = a.block;
+            if s.eff[b as usize] != b {
+                continue;
+            }
+            let parent = program.blocks[b as usize].parent;
+            let parent = if parent == NONE {
+                NONE
+            } else {
+                s.eff[parent as usize]
+            };
+            // one per object, even when the fragment shows up twice
+            let dup = self.found.iter().any(|i| {
+                i.block == b && i.first == first && i.path == self.path && i.layout == layout
+            });
+            if parent == self.ctx && !dup {
+                self.found.push(Instance {
+                    block: b,
+                    path: self.path.clone(),
+                    layout,
+                    ty,
+                    first,
+                });
+            }
+        }
+    }
+
+    fn object(&mut self, layout: u32, ty: TypeId, first: u32, out: &mut Vec<u8>) -> Result<(), ()> {
+        let program = self.run.program;
+        let l: &Layout = &program.layouts[layout as usize];
+        let mark = out.len();
+        let found_mark = self.found.len();
+        if !l.anchors.is_empty() {
+            self.announce(l, layout, ty, first);
+        }
+        // keys an earlier part wrote at some place, and keys written here
+        let mut sent = vec![false; l.dups as usize];
+        let mut written = vec![false; l.dups as usize];
+        if self.ctx != NONE && l.dups > 0 {
+            // only what an earlier part has for sure: no type condition or variable on it
+            for e in l.entries.iter().filter(|e| e.dup != NO_DUP && e.types == 0) {
+                let plain = program.conds[e.cond as usize]
+                    .iter()
+                    .all(|a| a.0 >= DEFER_ATOM);
+                if plain && self.status(e, ty) == Status::Sent {
+                    sent[e.dup as usize] = true;
+                }
+            }
+        }
+        for e in l.entries.iter() {
+            let status = self.status(e, ty);
+            if status == Status::Skip {
+                continue;
+            }
+            if e.dup != NO_DUP {
+                let d = e.dup as usize;
+                if status == Status::Owned && sent[d] || written[d] {
+                    continue;
+                }
+                written[d] = true;
+            }
+            if status == Status::Sent && e.kind != EntryKind::Object {
+                continue;
+            }
+            let key_mark = out.len();
+            let before = self.owned;
+            match &e.long_key {
+                Some(k) => out.extend_from_slice(k),
+                None => out.extend_from_slice(&e.key[..e.key_len as usize]),
+            }
+            if e.kind == EntryKind::Typename {
+                out.push(b'"');
+                out.extend_from_slice(self.run.schema.type_name(ty).as_bytes());
+                out.push(b'"');
+                self.owned += 1;
+                continue;
+            }
+            let cell = if e.field == NO_FIELD {
+                Cell::Missing
+            } else {
+                self.run.arena.cells[(first + e.field as u32) as usize]
+            };
+            let path_mark = self.path.len();
+            self.path.extend_from_slice(b",");
+            json_string(&mut self.path, entry_key(e));
+            let result = self.value(e, cell, 0, status == Status::Sent, out);
+            self.path.truncate(path_mark);
+            if result.is_err() {
+                out.truncate(mark);
+                self.found.truncate(found_mark);
+                return Err(());
+            }
+            match status {
+                Status::Owned => self.owned += 1,
+                // nothing of this part under it
+                _ if self.owned == before => out.truncate(key_mark),
+                _ => {}
+            }
+        }
+        if out.len() == mark {
+            out.push(b'{');
+        } else {
+            out[mark] = b'{';
+        }
+        out.push(b'}');
+        Ok(())
+    }
+
+    /// `sent`: an earlier part wrote this value, a null under it can't stop here
+    fn value(
+        &mut self,
+        e: &Entry,
+        cell: Cell,
+        level: u8,
+        sent: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ()> {
+        let non_null = !sent && e.non_null & (1 << level) != 0;
+        let null = |out: &mut Vec<u8>| {
+            out.extend_from_slice(b"null");
+            if non_null {
+                Err(())
+            } else {
+                Ok(())
+            }
+        };
+        match cell {
+            Cell::Missing | Cell::Null => null(out),
+            Cell::List { start, len } if level < e.depth => {
+                let mark = out.len();
+                out.push(b'[');
+                for i in 0..len {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    let item = self.run.arena.items[(start + i) as usize];
+                    let path_mark = self.path.len();
+                    self.path.push(b',');
+                    self.path.extend_from_slice(i.to_string().as_bytes());
+                    let result = self.value(e, item, level + 1, sent, out);
+                    self.path.truncate(path_mark);
+                    if result.is_err() {
+                        out.truncate(mark);
+                        if sent {
+                            return Err(());
+                        }
+                        return null(out);
+                    }
+                }
+                out.push(b']');
+                Ok(())
+            }
+            _ if level < e.depth => null(out),
+            Cell::Object { class, first } if e.kind == EntryKind::Object => {
+                let Some((layout, ty)) = object_type(self.run, e, class, first) else {
+                    return null(out);
+                };
+                let mark = out.len();
+                match self.object(layout, ty, first, out) {
+                    Ok(()) => Ok(()),
+                    Err(()) if sent => Err(()),
+                    Err(()) => {
+                        out.truncate(mark);
+                        null(out)
+                    }
+                }
+            }
+            Cell::Raw(_) if e.kind == EntryKind::Enum => {
+                if valid_enum(self.run, e, cell) {
+                    write_cell_raw(&self.run.arena, cell, out);
+                    Ok(())
+                } else {
+                    self.enum_errors += 1;
+                    null(out)
+                }
+            }
+            Cell::Raw(span) if e.kind == EntryKind::Scalar && level == e.depth => {
+                put(out, self.run.arena.json(span));
+                Ok(())
+            }
+            Cell::List { .. } if e.kind == EntryKind::Scalar => {
+                write_cell_raw(&self.run.arena, cell, out);
+                Ok(())
+            }
+            Cell::Object { .. } | Cell::List { .. } => null(out),
+            _ if e.kind == EntryKind::Object => null(out),
+            _ => {
+                write_cell_raw(&self.run.arena, cell, out);
+                Ok(())
+            }
+        }
+    }
+}
+
+const NULL_ERROR: &str = "Cannot return null for non-nullable field.";
+
+/// An announced part that hasn't gone out, with the errors that go with it
+struct Pending {
+    id: u32,
+    at: Instance,
+    errors: Vec<GraphQLError>,
+}
+
+/// A part going out: `None` data when it went null
+type Delivered = (Pending, Option<Vec<u8>>);
+
+/// An incremental response between its parts: what's announced and not out yet, and the errors
+/// waiting for their part.
+pub(crate) struct Incremental<'a> {
+    format: IncrementalFormat,
+    pub(crate) primary_sent: bool,
+    /// Merges `extensions` bodies into a part's `extensions` (true for the primary part)
+    pub(crate) merge: Option<&'a Merge<'a>>,
+    /// Bodies with `extensions` per part, and how many of the run's are taken
+    extensions: Vec<Vec<(bytes::Bytes, u32, u32)>>,
+    extensions_seen: usize,
+    pending: Vec<Pending>,
+    next_id: u32,
+    /// Errors per part they came from (the primary's first, then block `b`'s at `b + 1`)
+    errors: Vec<Vec<GraphQLError>>,
+    /// Per part, the step it was first seen ready at: parts ready at the same step go out
+    /// together
+    ready_at: Vec<u64>,
+    steps: u64,
+    /// Errors of the parts out so far
+    pub(crate) error_count: usize,
+}
+
+/// Where part `p` (a block, `NONE` for the primary part) keeps things
+fn slot(p: u32) -> usize {
+    if p == NONE {
+        0
+    } else {
+        p as usize + 1
+    }
+}
+
+pub(crate) type Merge<'a> = dyn Fn(&[(bytes::Bytes, u32, u32)], bool) -> Vec<u8> + Send + Sync + 'a;
+
+impl<'a> Incremental<'a> {
+    /// `errors`: the primary part's from before the run (authorization's)
+    pub(crate) fn new(format: IncrementalFormat, blocks: usize, errors: Vec<GraphQLError>) -> Self {
+        let mut all = vec![Vec::new(); blocks + 1];
+        all[0] = errors;
+        Incremental {
+            format,
+            merge: None,
+            extensions: vec![Vec::new(); blocks + 1],
+            extensions_seen: 0,
+            primary_sent: false,
+            pending: Vec::new(),
+            next_id: 0,
+            errors: all,
+            ready_at: vec![u64::MAX; blocks + 1],
+            steps: 0,
+            error_count: 0,
+        }
+    }
+
+    /// The part request `r`'s data goes out in
+    fn part_of_request(run: &Run, r: u32) -> u32 {
+        let program = run.program;
+        match program.block_requests.iter().find(|p| p.0 == r) {
+            Some(&(_, b)) => run.s.eff[b as usize],
+            None => NONE,
+        }
+    }
+
+    /// Takes the errors the run collected since the last call, they came with request `last`
+    pub(crate) fn take_errors(&mut self, run: &mut Run, last: Option<u32>) {
+        if run.s.errors.is_empty() {
+            return;
+        }
+        let bytes = std::mem::take(&mut run.s.errors);
+        run.s.error_count = 0;
+        let mut array = Vec::with_capacity(bytes.len() + 2);
+        array.push(b'[');
+        array.extend_from_slice(bytes.strip_prefix(b",").unwrap_or(&bytes));
+        array.push(b']');
+        let list: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
+        let part = last.map_or(NONE, |r| Self::part_of_request(run, r));
+        self.errors[slot(part)].extend(list);
+    }
+
+    /// Takes the bodies with `extensions` the run has since the last call, they came with
+    /// request `last`
+    pub(crate) fn take_extensions(
+        &mut self,
+        run: &Run,
+        last: Option<u32>,
+        bodies: &[(bytes::Bytes, u32, u32)],
+    ) {
+        if bodies.len() <= self.extensions_seen {
+            return;
+        }
+        let part = last.map_or(NONE, |r| Self::part_of_request(run, r));
+        self.extensions[slot(part)].extend_from_slice(&bodies[self.extensions_seen..]);
+        self.extensions_seen = bodies.len();
+    }
+
+    /// Part `p`'s `extensions` member, with its comma
+    fn write_extensions(&mut self, p: u32, out: &mut Vec<u8>) {
+        let bodies = std::mem::take(&mut self.extensions[slot(p)]);
+        let Some(merge) = self.merge else { return };
+        let merged = merge(&bodies, p == NONE);
+        if !merged.is_empty() {
+            out.extend_from_slice(b",\"extensions\":");
+            out.extend_from_slice(&merged);
+        }
+    }
+
+    /// Per part, whether a request it waits for isn't done
+    fn busy(run: &Run) -> Vec<bool> {
+        let program = run.program;
+        let mut busy = vec![false; program.blocks.len() + 1];
+        let mut deferred = vec![false; program.requests.len()];
+        for &(r, b) in program.block_requests.iter() {
+            deferred[r as usize] = true;
+            if !run.finished(r) {
+                busy[slot(run.s.eff[b as usize])] = true;
+            }
+        }
+        busy[0] |=
+            (0..program.requests.len() as u32).any(|r| !deferred[r as usize] && !run.finished(r));
+        busy
+    }
+
+    /// The payloads that can go out now, into `out`. True once the last one is out.
+    pub(crate) fn step(&mut self, run: &mut Run, out: &mut Vec<Vec<u8>>) -> bool {
+        let busy = Self::busy(run);
+        for (at, busy) in self.ready_at.iter_mut().zip(&busy) {
+            if !busy && *at == u64::MAX {
+                *at = self.steps;
+            }
+        }
+        self.steps += 1;
+        if !self.primary_sent {
+            if busy[0] {
+                return false;
+            }
+            run.ensure_root();
+            out.push(self.primary(run));
+            self.primary_sent = true;
+            if self.pending.is_empty() {
+                return true;
+            }
+        }
+        // the parts that got ready first, all of them in one payload
+        loop {
+            let first = self
+                .pending
+                .iter()
+                .map(|p| self.ready_at[slot(p.at.block)])
+                .min();
+            let Some(first) = first.filter(|&at| at != u64::MAX) else {
+                return false;
+            };
+            let ready: Vec<Pending> = {
+                let (ready, waiting) = std::mem::take(&mut self.pending)
+                    .into_iter()
+                    .partition(|p| self.ready_at[slot(p.at.block)] == first);
+                self.pending = waiting;
+                ready
+            };
+            out.push(self.later(run, ready));
+            if self.pending.is_empty() {
+                return true;
+            }
+        }
+    }
+
+    /// Gives the parts one written part found their ids, a fragment's objects together
+    fn announce(&mut self, mut found: Vec<Instance>) {
+        found.sort_by_key(|i| i.block);
+        for at in found {
+            self.pending.push(Pending {
+                id: self.next_id,
+                at,
+                errors: Vec::new(),
+            });
+            self.next_id += 1;
+        }
+    }
+
+    /// How much of `path` part `part`'s selection has, from the object of `layout`: its keys,
+    /// list indexes on the way counted
+    fn matched_len(run: &Run, layout: u32, part: u32, path: &[Seg]) -> usize {
+        let program = run.program;
+        let w = PartWriter::new(run, part, Vec::new());
+        let mut layout = Some(layout);
+        let mut matched = 0;
+        for (n, segment) in path.iter().enumerate() {
+            if let Seg::String(key) = segment {
+                let Some(l) = layout else { break };
+                let found = program.layouts[l as usize].entries.iter().find(|e| {
+                    entry_key(e) == key
+                        && match w.part_of(e.cond) {
+                            Some(o) if o == part => true,
+                            Some(o) => w.before(o) && e.kind == EntryKind::Object,
+                            None => false,
+                        }
+                });
+                let Some(e) = found else { break };
+                layout = (e.kind == EntryKind::Object)
+                    .then(|| &program.children[e.child as usize])
+                    .filter(|c| c.ty != NONE)
+                    .map(|c| c.layout);
+            }
+            matched = n + 1;
+        }
+        matched
+    }
+
+    /// How much of `error`'s path pending part `p` has, `None` when the path doesn't go
+    /// through its object
+    fn matched(run: &Run, p: &Instance, error: &GraphQLError) -> Option<usize> {
+        let path = error_path(error)?;
+        let own = p.path_values();
+        let same = |a: &Seg, b: &Seg| match (a, b) {
+            (Seg::String(a), Seg::String(b)) => a == b,
+            (Seg::Index(a), Seg::Index(b)) => a == b,
+            _ => false,
+        };
+        if own.len() > path.len() || own.iter().zip(path.iter()).any(|(a, b)| !same(a, b)) {
+            return None;
+        }
+        Some(own.len() + Self::matched_len(run, p.layout, p.block, &path[own.len()..]))
+    }
+
+    /// The pending part from `from` on with more of `error`'s path than `floor`
+    fn owner(
+        &self,
+        run: &Run,
+        error: &GraphQLError,
+        from: usize,
+        floor: usize,
+    ) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (n, p) in self.pending.iter().enumerate().skip(from) {
+            if let Some(m) = Self::matched(run, &p.at, error) {
+                if m > best.map_or(floor, |(_, b)| b) {
+                    best = Some((n, m));
+                }
+            }
+        }
+        best
+    }
+
+    fn primary(&mut self, run: &Run) -> Vec<u8> {
+        let mut body = b"{\"data\":".to_vec();
+        let written = primary(run, &mut body);
+        self.announce(written.found);
+        // an error on a field a part delivers goes with that part
+        let mut errors = Vec::new();
+        for mut error in std::mem::take(&mut self.errors[0]) {
+            let floor = error_path(&error).map_or(0, |path| {
+                Self::matched_len(run, run.program.root_layout, NONE, path)
+            });
+            match self.owner(run, &error, 0, floor) {
+                Some((n, m)) => {
+                    truncate_path(&mut error, m);
+                    self.pending[n].errors.push(error);
+                }
+                None => {
+                    truncate_path(&mut error, floor);
+                    errors.push(error);
+                }
+            }
+        }
+        for _ in 0..written.enum_errors {
+            errors.push(enum_error());
+        }
+        write_errors(&mut body, &errors);
+        self.error_count += errors.len();
+        self.write_extensions(NONE, &mut body);
+        if self.format == IncrementalFormat::Spec && !self.pending.is_empty() {
+            body.push(b',');
+            write_pending(run, &self.pending, &mut body);
+        }
+        // a v0.2 response that's one payload after all has no `hasNext`, the spec says so
+        if !self.pending.is_empty() || self.format == IncrementalFormat::Legacy {
+            write_has_next(&mut body, !self.pending.is_empty());
+        }
+        body.push(b'}');
+        body
+    }
+
+    /// A payload with the parts in `ready`, and the parts they announce
+    fn later(&mut self, run: &Run, ready: Vec<Pending>) -> Vec<u8> {
+        // errors from the fetches of these parts: to the one with most of the path, else the
+        // first of its fragment
+        let mut ready = ready;
+        for n in 0..ready.len() {
+            let b = ready[n].at.block;
+            for mut error in std::mem::take(&mut self.errors[slot(b)]) {
+                let mut best = (n, 0usize);
+                for (m, p) in ready.iter().enumerate().skip(n) {
+                    if p.at.block != b {
+                        continue;
+                    }
+                    if let Some(matched) = Self::matched(run, &p.at, &error) {
+                        if matched > best.1 {
+                            best = (m, matched);
+                        }
+                    }
+                }
+                truncate_path(&mut error, best.1);
+                ready[best.0].errors.push(error);
+            }
+        }
+        let from = self.pending.len();
+        let mut delivered: Vec<Delivered> = Vec::with_capacity(ready.len());
+        for mut p in ready {
+            let mut data = Vec::new();
+            match part(run, &p.at, &mut data) {
+                Ok(written) => {
+                    for _ in 0..written.enum_errors {
+                        p.errors.push(enum_error());
+                    }
+                    let first_child = self.pending.len();
+                    self.announce(written.found);
+                    // errors on what a nested part delivers go with that part
+                    let mut kept = Vec::new();
+                    for mut error in std::mem::take(&mut p.errors) {
+                        let floor = Self::matched(run, &p.at, &error).unwrap_or(0);
+                        match self.owner(run, &error, first_child, floor) {
+                            Some((c, m)) => {
+                                truncate_path(&mut error, m);
+                                self.pending[c].errors.push(error);
+                            }
+                            None => kept.push(error),
+                        }
+                    }
+                    p.errors = kept;
+                    delivered.push((p, Some(data)));
+                }
+                Err(Failed) => delivered.push((p, None)),
+            }
+        }
+        let has_next = !self.pending.is_empty();
+        let mut body = b"{".to_vec();
+        match self.format {
+            IncrementalFormat::Spec => {
+                if from < self.pending.len() {
+                    write_pending(run, &self.pending[from..], &mut body);
+                    body.push(b',');
+                }
+                let mut first = true;
+                for (p, data) in &delivered {
+                    let Some(data) = data else { continue };
+                    if p.errors.is_empty() && data == b"{}" {
+                        continue;
+                    }
+                    body.extend_from_slice(if first { b"\"incremental\":[" } else { b"," });
+                    first = false;
+                    body.extend_from_slice(format!("{{\"id\":\"{}\",\"data\":", p.id).as_bytes());
+                    body.extend_from_slice(data);
+                    write_errors(&mut body, &p.errors);
+                    body.push(b'}');
+                }
+                if !first {
+                    body.extend_from_slice(b"],");
+                }
+                body.extend_from_slice(b"\"completed\":[");
+                for (n, (p, data)) in delivered.iter().enumerate() {
+                    if n > 0 {
+                        body.push(b',');
+                    }
+                    body.extend_from_slice(format!("{{\"id\":\"{}\"", p.id).as_bytes());
+                    if data.is_none() {
+                        write_null_errors(&p.at, &p.errors, &mut body);
+                    }
+                    body.push(b'}');
+                }
+                body.push(b']');
+            }
+            IncrementalFormat::Legacy => {
+                body.extend_from_slice(b"\"incremental\":[");
+                for (n, (p, data)) in delivered.iter().enumerate() {
+                    if n > 0 {
+                        body.push(b',');
+                    }
+                    body.extend_from_slice(b"{\"data\":");
+                    body.extend_from_slice(data.as_deref().unwrap_or(b"null"));
+                    body.extend_from_slice(b",\"path\":");
+                    p.at.path_json(&mut body);
+                    write_label(run, &p.at, &mut body);
+                    if data.is_none() {
+                        write_null_errors(&p.at, &p.errors, &mut body);
+                    } else {
+                        write_errors(&mut body, &p.errors);
+                    }
+                    body.push(b'}');
+                }
+                body.push(b']');
+            }
+        }
+        for (p, data) in &delivered {
+            self.error_count += p.errors.len().max(usize::from(data.is_none()));
+        }
+        let mut blocks: Vec<u32> = delivered.iter().map(|(p, _)| p.at.block).collect();
+        blocks.dedup();
+        let mut bodies = Vec::new();
+        for b in blocks {
+            bodies.append(&mut self.extensions[slot(b)]);
+        }
+        if !bodies.is_empty() {
+            self.extensions[slot(delivered[0].0.at.block)] = bodies;
+            self.write_extensions(delivered[0].0.at.block, &mut body);
+        }
+        write_has_next(&mut body, has_next);
+        body.push(b'}');
+        body
+    }
+
+    /// The payload that ends the response early (it timed out): every announced part fails
+    /// with `error`, a JSON object
+    pub(crate) fn fail_pending(&mut self, error: &str) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let mut body = b"{".to_vec();
+        match self.format {
+            IncrementalFormat::Spec => {
+                body.extend_from_slice(b"\"completed\":[");
+                for (n, p) in pending.iter().enumerate() {
+                    if n > 0 {
+                        body.push(b',');
+                    }
+                    body.extend_from_slice(
+                        format!("{{\"id\":\"{}\",\"errors\":[{error}]}}", p.id).as_bytes(),
+                    );
+                }
+            }
+            IncrementalFormat::Legacy => {
+                body.extend_from_slice(b"\"incremental\":[");
+                for (n, p) in pending.iter().enumerate() {
+                    if n > 0 {
+                        body.push(b',');
+                    }
+                    body.extend_from_slice(b"{\"data\":null,\"path\":");
+                    p.at.path_json(&mut body);
+                    body.extend_from_slice(format!(",\"errors\":[{error}]}}").as_bytes());
+                }
+            }
+        }
+        body.push(b']');
+        self.error_count += pending.len();
+        write_has_next(&mut body, false);
+        body.push(b'}');
+        Some(body)
+    }
+}
+
+impl Instance {
+    fn path_values(&self) -> Vec<Seg> {
+        let mut json = Vec::new();
+        self.path_json(&mut json);
+        sonic_rs::from_slice(&json).unwrap_or_default()
+    }
+}
+
+fn error_path(error: &GraphQLError) -> Option<&[Seg]> {
+    error.path.as_ref().map(|p| p.segments.as_slice())
+}
+
+/// Cuts an error's path back to its first `matched` segments, none takes it out
+fn truncate_path(error: &mut GraphQLError, matched: usize) {
+    if matched == 0 {
+        error.path = None;
+    } else if let Some(path) = error.path.as_mut() {
+        path.segments.truncate(matched);
+    }
+}
+
+fn write_pending(run: &Run, pending: &[Pending], out: &mut Vec<u8>) {
+    out.extend_from_slice(b"\"pending\":[");
+    for (n, p) in pending.iter().enumerate() {
+        if n > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(format!("{{\"id\":\"{}\",\"path\":", p.id).as_bytes());
+        p.at.path_json(out);
+        write_label(run, &p.at, out);
+        out.push(b'}');
+    }
+    out.push(b']');
+}
+
+fn enum_error() -> GraphQLError {
+    GraphQLError::from("Value is not a valid enum value".to_string())
+}
+
+fn write_errors(out: &mut Vec<u8>, errors: &[GraphQLError]) {
+    if errors.is_empty() {
+        return;
+    }
+    out.extend_from_slice(b",\"errors\":");
+    let _ = sonic_rs::to_writer(&mut *out, errors);
+}
+
+/// The errors of a part that went null, a generic one when it has none of its own
+fn write_null_errors(i: &Instance, errors: &[GraphQLError], out: &mut Vec<u8>) {
+    if !errors.is_empty() {
+        return write_errors(out, errors);
+    }
+    out.extend_from_slice(b",\"errors\":[{\"message\":");
+    json_string(out, NULL_ERROR);
+    out.extend_from_slice(b",\"path\":");
+    i.path_json(out);
+    out.extend_from_slice(b"}]");
+}
+
+fn write_label(run: &Run, i: &Instance, out: &mut Vec<u8>) {
+    if let Some(label) = &run.program.blocks[i.block as usize].label {
+        out.extend_from_slice(b",\"label\":");
+        json_string(out, label);
+    }
+}
+
+fn write_has_next(out: &mut Vec<u8>, has_next: bool) {
+    out.extend_from_slice(if has_next {
+        b",\"hasNext\":true"
+    } else {
+        b",\"hasNext\":false"
+    });
 }

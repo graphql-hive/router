@@ -51,6 +51,36 @@ pub struct Program {
     pub guards: Vec<Box<[TypeId]>>,
     /// Size of the last client response, to size the next one's buffer
     pub output_hint: std::sync::atomic::AtomicU32,
+    /// The `@defer` fragments, parents before their children. Empty without `@defer`.
+    pub blocks: Vec<Block>,
+    /// Per condition, the innermost block among its atoms (`NONE` for none). Empty without
+    /// `@defer`.
+    pub cond_block: Vec<u32>,
+    /// (request, block): the requests a block's part waits for. A request in no pair is the
+    /// primary part's.
+    pub block_requests: Box<[(u32, u32)]>,
+}
+
+/// Condition atoms from this variable id up are `@defer` blocks (`id - DEFER_ATOM`): the
+/// block's fields hold in the primary part only when the block isn't deferred
+pub const DEFER_ATOM: u16 = 0x8000;
+
+/// A spread's id among `@defer` fragments, next to inline fragment ids (same as the planner's)
+pub const SPREAD: u32 = 1 << 29;
+
+/// A `@defer` fragment where it's written: the same fragment under another block is another
+/// block
+pub struct Block {
+    /// The block it's nested in, `NONE` for the primary part
+    pub parent: u32,
+    /// The inline fragment, or the spread with `SPREAD`
+    pub frag: u32,
+    pub label: Option<Box<str>>,
+    /// `if: $var`: deferred only when the variable is true
+    pub var: Option<u16>,
+    /// The conditions it sits under, one per place it's written: it's in the response when
+    /// one holds
+    pub conds: Vec<u32>,
 }
 
 pub struct Var {
@@ -549,17 +579,20 @@ pub struct RepField {
 // ---------------------------------------------------------------------------------------------
 
 pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> Program {
-    build_inner(s, p, requests, false)
+    build_for(s, p, requests, false, true)
 }
 
 /// `build`, with entity aliases copying entities the response already has
 /// (`traffic_shaping.entity_reuse`)
 pub fn build_with_reuse(s: &Schema, p: &Plan, requests: &[Printed]) -> Program {
-    build_inner(s, p, requests, true)
+    build_for(s, p, requests, true, true)
 }
 
-fn build_inner(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool) -> Program {
+/// `build` or `build_with_reuse`. `defer`: `@defer` fragments make parts; without it (`@defer`
+/// turned off) they're plain fragments.
+pub fn build_for(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool, defer: bool) -> Program {
     let mut b = Builder::new(s, p);
+    b.has_defer &= defer;
     // never in mutations: a root field may change what an earlier one returned
     b.reuse = reuse && !p.op.mutation;
     b.client_classes();
@@ -583,6 +616,11 @@ fn build_inner(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool) -> Progr
     let root_class = b.final_class(0);
     let root_layout = b.layout(b.root_group, root_class, root_type);
     b.put_back();
+    let cond_block = if b.blocks.is_empty() {
+        Vec::new()
+    } else {
+        b.conds.iter().map(|c| innermost(c)).collect()
+    };
     let mut classes = std::mem::take(&mut b.classes_out);
     let mut guesses = 0;
     for c in classes.iter_mut() {
@@ -607,7 +645,45 @@ fn build_inner(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool) -> Progr
         type_sets: std::mem::take(&mut b.type_sets),
         guards: std::mem::take(&mut b.guards),
         output_hint: Default::default(),
+        cond_block,
+        block_requests: block_requests(p, requests, &b.blocks),
+        blocks: std::mem::take(&mut b.blocks),
     }
+}
+
+/// Which blocks each deferred request is for. The planner defers fewer fragments than are
+/// written (none at the root, say), so a planned block goes to every block of its fragment
+/// under a match of its parent.
+fn block_requests(p: &Plan, requests: &[Printed], blocks: &[Block]) -> Box<[(u32, u32)]> {
+    fn matches(p: &Plan, blocks: &[Block], b: u32, d: u32) -> bool {
+        let planned = &p.defers[d as usize];
+        if blocks[b as usize].frag != planned.inline {
+            return false;
+        }
+        if planned.parent == NONE {
+            return true;
+        }
+        let mut a = blocks[b as usize].parent;
+        while a != NONE {
+            if matches(p, blocks, a, planned.parent) {
+                return true;
+            }
+            a = blocks[a as usize].parent;
+        }
+        false
+    }
+    let mut out = Vec::new();
+    for (i, r) in requests.iter().enumerate() {
+        if r.defer == NONE {
+            continue;
+        }
+        for b in 0..blocks.len() as u32 {
+            if matches(p, blocks, b, r.defer) {
+                out.push((i as u32, b));
+            }
+        }
+    }
+    out.into()
 }
 
 /// A leaf field of a selection, as matched for entity reuse: by key, name and arguments
@@ -819,6 +895,12 @@ pub(crate) struct Builder<'a, 's, 'o> {
     chain: Vec<u32>,
     /// `replay_keys`' class stack
     key_stack: Vec<u32>,
+    /// The operation has `@defer` (then sets aren't shared by content, see `canon`)
+    pub(crate) has_defer: bool,
+    pub(crate) blocks: Vec<Block>,
+    block_ids: FxMap<(u32, u32), u32>,
+    /// The anchors `collect` found for the layout being built
+    pub(crate) anchors: Vec<crate::executor::projection::plan::layout::Anchor>,
 }
 
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
@@ -900,6 +982,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             named: sc.named,
             chain: sc.chain,
             key_stack: sc.key_stack,
+            has_defer: op.src.contains("@defer"),
+            blocks: Vec::new(),
+            block_ids: FxMap::default(),
+            anchors: Vec::new(),
         };
         b.cond_ids.insert(Vec::new(), 0);
         // the op's keys first, so an op key id is its key id here too
@@ -2165,6 +2251,42 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         self.intern_cond(&mut atoms)
     }
 
+    /// `cond` with the block of the `@defer` in `dirs`, when there's one: the fragment `frag`
+    /// sits under `cond`, its fields are written in the block's part. Its anchor goes to the
+    /// layout being built.
+    pub(crate) fn defer_block(&mut self, frag: u32, dirs: Span, cond: u32, types: u32) -> u32 {
+        if dirs.0 == dirs.1 {
+            return cond;
+        }
+        let Some((label, var)) = defer_dir(self.op.text(dirs)) else {
+            return cond;
+        };
+        let parent = innermost(&self.conds[cond as usize]);
+        let block = match self.block_ids.get(&(frag, parent)) {
+            Some(&b) => b,
+            None => {
+                let var = var.map(|v| self.var_id(v));
+                let b = self.blocks.len() as u32;
+                self.blocks.push(Block {
+                    parent,
+                    frag,
+                    label,
+                    var,
+                    conds: Vec::new(),
+                });
+                self.block_ids.insert((frag, parent), b);
+                b
+            }
+        };
+        if !self.blocks[block as usize].conds.contains(&cond) {
+            self.blocks[block as usize].conds.push(cond);
+        }
+        self.anchors
+            .push(crate::executor::projection::plan::layout::Anchor { block, cond, types });
+        let atom = self.intern_cond(&mut vec![(DEFER_ATOM + block as u16, true)]);
+        self.and(cond, atom)
+    }
+
     /// The condition of the `@include`/`@skip` in `dirs`.
     pub(crate) fn dirs(&mut self, dirs: Span) -> u32 {
         if dirs.0 == dirs.1 {
@@ -2519,6 +2641,55 @@ fn map<K, V>(n: usize) -> FxMap<K, V> {
 
 /// Whether object type `o` is in `possible` (sorted by type)
 /// `"name"`: type names and enum values are compared with the raw JSON string, quotes and all
+/// The innermost block among a condition's atoms, `NONE` for none. Blocks are made after their
+/// parents and atoms are sorted, so it's the last atom.
+pub fn innermost(atoms: &[(u16, bool)]) -> u32 {
+    match atoms.last() {
+        Some(&(v, _)) if v >= DEFER_ATOM => (v - DEFER_ATOM) as u32,
+        _ => NONE,
+    }
+}
+
+/// The `@defer` in a fragment's directives: its label and `if:` variable. `None` without one,
+/// or with `if: false`.
+fn defer_dir(text: &str) -> Option<(Option<Box<str>>, Option<&str>)> {
+    let at = text.find("@defer")?;
+    let rest = &text[at + 6..];
+    if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let mut args = match rest.trim_start().strip_prefix('(') {
+        Some(r) => r[..r.find(')')?].to_string(),
+        None => String::new(),
+    };
+    // the label first, its string may hold anything
+    let mut label = None;
+    if let Some(i) = args.find("label") {
+        let value = args[i + 5..].trim_start().strip_prefix(':')?.trim_start();
+        let inner = value.strip_prefix('"')?;
+        let end = inner.find('"')?;
+        label = Some(inner[..end].into());
+        let cut = args.len() - inner.len() + end + 1;
+        args.replace_range(i..cut, "");
+    }
+    let Some(i) = args.find("if") else {
+        return Some((label, None));
+    };
+    let value = args[i + 2..].trim_start().strip_prefix(':')?.trim_start();
+    if value.starts_with("false") {
+        return None;
+    }
+    let Some(var) = value.strip_prefix('$') else {
+        return Some((label, None));
+    };
+    let end = var
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(var.len());
+    // the variable's name, back in `text`
+    let start = text.find(&format!("${}", &var[..end]))? + 1;
+    Some((label, Some(&text[start..start + end])))
+}
+
 pub(crate) fn quoted(name: &str) -> Box<[u8]> {
     let mut q = Vec::with_capacity(name.len() + 2);
     q.push(b'"');

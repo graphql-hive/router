@@ -2,7 +2,7 @@
 //! the spec's field collection gives them, each with its store cell, its condition and what
 //! kind of value it is. The writer (`projection/response.rs`) walks these, never the data.
 
-use crate::fast_exec::program::{quoted, Builder, NEVER, NO_CLASS, NO_FIELD};
+use crate::fast_exec::program::{quoted, Builder, NEVER, NO_CLASS, NO_FIELD, SPREAD};
 use crate::query_planner::planner::op::{Sel, Span};
 use crate::query_planner::planner::schema::{Kind, Schema, TypeId, NONE};
 
@@ -15,6 +15,18 @@ pub struct Layout {
     pub entries: Box<[Entry]>,
     /// Slots of keys that may be written at more than one place (see `Entry::dup`)
     pub dups: u16,
+    /// The `@defer` fragments written right in this object
+    pub anchors: Box<[Anchor]>,
+}
+
+/// A `@defer` fragment in an object: each object it applies to is one deferred part
+pub struct Anchor {
+    /// Index into `Program::blocks`
+    pub block: u32,
+    /// The condition the fragment sits under, its own block left out
+    pub cond: u32,
+    /// The object types it applies to (`Program::guards`), 0 every type
+    pub types: u32,
 }
 
 pub const NO_DUP: u16 = u16::MAX;
@@ -69,7 +81,9 @@ fn def_sig(s: &Schema, t: TypeId, nm: u32) -> Option<(u32, u32)> {
     let f = &s.fields[s.field(t, nm)? as usize];
     Some((
         nm,
-        f.ret ^ ((f.flags >> crate::query_planner::planner::schema::LIST_SHIFT) as u32) << 24 ^ (f.non_null as u32) << 16,
+        f.ret
+            ^ ((f.flags >> crate::query_planner::planner::schema::LIST_SHIFT) as u32) << 24
+            ^ (f.non_null as u32) << 16,
     ))
 }
 
@@ -138,6 +152,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// The first set with the same selections as `set`: same fields (with their whole
     /// sub-selections), fragments and conditions
     pub(crate) fn canon(&mut self, set: u32) -> u32 {
+        // `@defer` fragments are told apart by where they're written
+        if self.has_defer {
+            return set;
+        }
         let known = self.canon_sets[set as usize];
         if known != NONE {
             return known;
@@ -223,10 +241,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         None => tset,
                     };
                     let c = self.dirs(inl.dirs);
-                    let c = self.and(cond, c);
-                    if c != NEVER {
-                        self.collect(inl.set, c, ts, out);
+                    let mut c = self.and(cond, c);
+                    if c == NEVER {
+                        continue;
                     }
+                    if self.has_defer {
+                        c = self.defer_block(i, inl.dirs, c, ts);
+                    }
+                    self.collect(inl.set, c, ts, out);
                 }
                 Sel::Spread(sp) => {
                     let spread = &op.spreads[sp as usize];
@@ -234,11 +256,16 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     let Some(ts) = self.narrow(tset, frag.cond) else {
                         continue;
                     };
-                    let c = self.dirs(spread.dirs);
-                    let c = self.and(cond, c);
-                    if c != NEVER {
-                        self.collect(frag.set, c, ts, out);
+                    let dirs = spread.dirs;
+                    let c = self.dirs(dirs);
+                    let mut c = self.and(cond, c);
+                    if c == NEVER {
+                        continue;
                     }
+                    if self.has_defer {
+                        c = self.defer_block(sp | SPREAD, dirs, c, ts);
+                    }
+                    self.collect(frag.set, c, ts, out);
                 }
             }
         }
@@ -280,11 +307,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let (set, cond) = self.group_list[group as usize][i];
             self.collect(set, cond, 0, occ);
         }
+        let anchors = std::mem::take(&mut self.anchors).into_boxed_slice();
         let id = self.layouts.len() as u32;
         self.layout_ids.insert((group, class, ret), id);
         self.layouts.push(Layout {
             entries: Box::new([]),
             dups: 0,
+            anchors,
         });
         ents.clear();
         placed.clear();
@@ -333,7 +362,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 && (fname == s.typename
                     || self.pos_types.len() == 1
                     || s.field(ret, fname).is_some_and(|f| {
-                        s.fields[f as usize].flags & crate::query_planner::planner::schema::F_SAME != 0
+                        s.fields[f as usize].flags & crate::query_planner::planner::schema::F_SAME
+                            != 0
                     }));
             if !guarded && same_def {
                 parts.push((u64::MAX, 0, None, Vec::new()));
