@@ -116,14 +116,14 @@ mod operation_name_e2e_tests {
         insta::assert_snapshot!(
             to_string_pretty(&accounts_body).unwrap(),
             @r#"
-            {
-              "operationName": "GetUser__2",
-              "query": "query GetUser__2($id:ID!){user(id: $id){id name}}",
-              "variables": {
-                "id": "1"
-              }
-            }
-            "#
+        {
+          "operationName": "GetUser__2",
+          "query": "query GetUser__2($id:ID!){user(id:$id){id name}}",
+          "variables": {
+            "id": "1"
+          }
+        }
+        "#
         );
     }
 
@@ -163,14 +163,11 @@ mod operation_name_e2e_tests {
         insta::assert_snapshot!(
             to_string_pretty(&accounts_body).unwrap(),
             @r#"
-            {
-              "operationName": "Second__2",
-              "query": "query Second__2($_v0:ID!){user(id: $_v0){id}}",
-              "variables": {
-                "_v0": "1"
-              }
-            }
-            "#
+        {
+          "operationName": "Second__2",
+          "query": "query Second__2 {user(id:\"1\"){id}}"
+        }
+        "#
         );
     }
 
@@ -208,29 +205,29 @@ mod operation_name_e2e_tests {
         insta::assert_snapshot!(
             to_string_pretty(&accounts_body).unwrap(),
             @r#"
-            {
-              "operationName": "GetMeReviews__2",
-              "query": "query GetMeReviews__2 {me{__typename id}}"
-            }
-            "#
+        {
+          "operationName": "GetMeReviews__2",
+          "query": "query GetMeReviews__2 {me{id __typename}}"
+        }
+        "#
         );
 
         let reviews_body = first_request_from(&subgraphs, "reviews");
         insta::assert_snapshot!(
             to_string_pretty(&reviews_body).unwrap(),
             @r#"
-            {
-              "query": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{body}}}}",
-              "variables": {
-                "representations": [
-                  {
-                    "__typename": "User",
-                    "id": "1"
-                  }
-                ]
+        {
+          "query": "query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{body}}}}",
+          "variables": {
+            "representations": [
+              {
+                "__typename": "User",
+                "id": "1"
               }
-            }
-            "#
+            ]
+          }
+        }
+        "#
         );
     }
 
@@ -270,29 +267,29 @@ mod operation_name_e2e_tests {
         insta::assert_snapshot!(
             to_string_pretty(&accounts_body).unwrap(),
             @r#"
-            {
-              "query": "{me{__typename id}}"
-            }
-            "#
+        {
+          "query": "{me{id __typename}}"
+        }
+        "#
         );
 
         let reviews_body = first_request_from(&subgraphs, "reviews");
         insta::assert_snapshot!(
             to_string_pretty(&reviews_body).unwrap(),
             @r#"
-            {
-              "operationName": "GetMeReviews__3",
-              "query": "query GetMeReviews__3($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{body}}}}",
-              "variables": {
-                "representations": [
-                  {
-                    "__typename": "User",
-                    "id": "1"
-                  }
-                ]
+        {
+          "operationName": "GetMeReviews__3",
+          "query": "query GetMeReviews__3($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{body}}}}",
+          "variables": {
+            "representations": [
+              {
+                "__typename": "User",
+                "id": "1"
               }
-            }
-            "#
+            ]
+          }
+        }
+        "#
         );
     }
 
@@ -332,16 +329,16 @@ mod operation_name_e2e_tests {
         insta::assert_snapshot!(
             to_string_pretty(&products_body).unwrap(),
             @r#"
-            {
-              "operationName": "SaveOneof__2",
-              "query": "mutation SaveOneof__2($input:OneOfTestInput!){oneofTest(input: $input){string}}",
-              "variables": {
-                "input": {
-                  "string": "hello"
-                }
-              }
+        {
+          "operationName": "SaveOneof__2",
+          "query": "mutation SaveOneof__2($input:OneOfTestInput!){oneofTest(input:$input){string}}",
+          "variables": {
+            "input": {
+              "string": "hello"
             }
-            "#
+          }
+        }
+        "#
         );
     }
 }
