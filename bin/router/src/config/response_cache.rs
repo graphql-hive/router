@@ -49,7 +49,9 @@ pub struct ResponseCacheConfig {
 
     /// Reads entry lifetimes from a `@cacheControl` directive in the supergraph, per type and
     /// per field, on top of the subgraph's `Cache-Control`. `true` reads
-    /// `@cacheControl(maxAge:, scope:)`. Or set the names to read. Off when left out.
+    /// `@cacheControl(maxAge:, scope:, inheritMaxAge:)`. Or set the names to read. Off when
+    /// left out. A root field, or a field returning an object, interface or union, with no
+    /// `maxAge` makes its fetch uncacheable, unless it or its type sets `inheritMaxAge`.
     /// The directive reaches the supergraph only through `@composeDirective`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control_directive: Option<CacheControlDirectiveConfig>,
@@ -70,6 +72,7 @@ impl CacheControlDirectiveConfig {
             Self::Enabled(false) => None,
             Self::Enabled(true) => Some(CacheControlDirectiveNames {
                 scope_argument: Some(default_scope_argument()),
+                inherit_max_age_argument: Some(default_inherit_max_age_argument()),
                 ..CacheControlDirectiveNames::default()
             }),
             Self::Names(names) => Some(names.clone()),
@@ -92,6 +95,11 @@ pub struct CacheControlDirectiveNames {
     /// Not read when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_argument: Option<String>,
+
+    /// The `Boolean` argument where `true` lets a field without a `maxAge` take its parent's,
+    /// instead of making the fetch uncacheable. Not read when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit_max_age_argument: Option<String>,
 }
 
 impl Default for CacheControlDirectiveNames {
@@ -100,6 +108,7 @@ impl Default for CacheControlDirectiveNames {
             name: default_directive_name(),
             max_age_argument: default_max_age_argument(),
             scope_argument: None,
+            inherit_max_age_argument: None,
         }
     }
 }
@@ -114,6 +123,10 @@ fn default_max_age_argument() -> String {
 
 fn default_scope_argument() -> String {
     "scope".into()
+}
+
+fn default_inherit_max_age_argument() -> String {
+    "inheritMaxAge".into()
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Clone)]

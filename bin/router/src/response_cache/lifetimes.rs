@@ -21,6 +21,12 @@ pub struct Hint {
 }
 
 impl Hint {
+    /// What a field or entity with no `maxAge` of its own counts as: uncacheable.
+    const UNCACHEABLE: Hint = Hint {
+        max_age: Some(0),
+        private: false,
+    };
+
     fn merge(&mut self, other: Hint) {
         self.max_age = match (self.max_age, other.max_age) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -52,12 +58,19 @@ impl HintSummary {
     }
 }
 
+/// A directive as written: its hint, and whether it says `inheritMaxAge`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Annotation {
+    hint: Hint,
+    inherit: bool,
+}
+
 /// Every type's and field's directive in the supergraph. Fields without one aren't kept.
 #[derive(Debug, Default)]
 pub struct CacheControlHints {
-    types: AHashMap<Box<str>, Hint>,
-    /// Parent type -> field -> hint.
-    fields: AHashMap<Box<str>, AHashMap<Box<str>, Hint>>,
+    types: AHashMap<Box<str>, Annotation>,
+    /// Parent type -> field -> annotation.
+    fields: AHashMap<Box<str>, AHashMap<Box<str>, Annotation>>,
 }
 
 impl CacheControlHints {
@@ -78,16 +91,16 @@ impl CacheControlHints {
                 TypeDefinition::Union(t) => (&t.name, &t.directives, None),
                 _ => continue,
             };
-            if let Some(hint) = read_hint(directives, names) {
-                hints.types.insert(type_name.as_str().into(), hint);
+            if let Some(annotation) = read_annotation(directives, names) {
+                hints.types.insert(type_name.as_str().into(), annotation);
             }
             for field in fields.into_iter().flatten() {
-                if let Some(hint) = read_hint(&field.directives, names) {
+                if let Some(annotation) = read_annotation(&field.directives, names) {
                     hints
                         .fields
                         .entry(type_name.as_str().into())
                         .or_default()
-                        .insert(field.name.as_str().into(), hint);
+                        .insert(field.name.as_str().into(), annotation);
                 }
             }
         }
@@ -95,15 +108,32 @@ impl CacheControlHints {
     }
 
     pub fn type_hint(&self, type_name: &str) -> Hint {
+        self.type_annotation(type_name).hint
+    }
+
+    fn type_annotation(&self, type_name: &str) -> Annotation {
         self.types.get(type_name).copied().unwrap_or_default()
     }
 
-    fn field_hint(&self, type_name: &str, field: &str) -> Hint {
+    fn field_annotation(&self, type_name: &str, field: &str) -> Annotation {
         self.fields
             .get(type_name)
             .and_then(|fields| fields.get(field))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// An entity's own hint: its type's, uncacheable when that has no `maxAge`. Nothing
+    /// above an entity in its fetch to inherit from, so `inheritMaxAge` doesn't help.
+    fn entity_type_hint(&self, type_name: &str) -> Hint {
+        let hint = self.type_hint(type_name);
+        match hint.max_age {
+            Some(_) => hint,
+            None => Hint {
+                private: hint.private,
+                ..Hint::UNCACHEABLE
+            },
+        }
     }
 
     /// The hint of an entity entry of `type_name` in a fetch with `fetch`'s selections.
@@ -113,8 +143,8 @@ impl CacheControlHints {
                 .iter()
                 .find(|(name, _)| &**name == type_name)
                 .map(|(_, hint)| *hint)
-                .unwrap_or_else(|| self.type_hint(type_name)),
-            FetchHints::Root(_) => self.type_hint(type_name),
+                .unwrap_or_else(|| self.entity_type_hint(type_name)),
+            FetchHints::Root(_) => self.entity_type_hint(type_name),
         }
     }
 }
@@ -149,23 +179,30 @@ fn check_definition(
     Ok(())
 }
 
-/// The directive's hint, `None` when it isn't there. A `maxAge` that isn't a non-negative
-/// `Int` is left out.
-fn read_hint(directives: &[schema::Directive], names: &CacheControlDirectiveNames) -> Option<Hint> {
+/// The directive, `None` when it isn't there. A `maxAge` that isn't a non-negative `Int` is
+/// left out, and so is any `maxAge` next to `inheritMaxAge: true`.
+fn read_annotation(
+    directives: &[schema::Directive],
+    names: &CacheControlDirectiveNames,
+) -> Option<Annotation> {
     let directive = directives.iter().find(|d| d.name == names.name)?;
-    let mut hint = Hint::default();
+    let mut annotation = Annotation::default();
     for (name, value) in &directive.arguments {
         if *name == names.max_age_argument {
             if let schema::Value::Int(number) = value {
-                hint.max_age = number.as_i64().and_then(|n| u32::try_from(n).ok());
+                annotation.hint.max_age = number.as_i64().and_then(|n| u32::try_from(n).ok());
             }
         } else if names.scope_argument.as_ref() == Some(name) {
-            hint.private = matches!(value, schema::Value::Enum(scope) if scope == "PRIVATE");
+            annotation.hint.private =
+                matches!(value, schema::Value::Enum(scope) if scope == "PRIVATE");
+        } else if names.inherit_max_age_argument.as_ref() == Some(name) {
+            annotation.inherit = matches!(value, schema::Value::Boolean(true));
         }
     }
-    // ponytail: `inheritMaxAge` is ignored, a field without its own maxAge doesn't take its
-    // parent's. Read it here and skip the return type's hint when the field sets it.
-    Some(hint)
+    if annotation.inherit {
+        annotation.hint.max_age = None;
+    }
+    Some(annotation)
 }
 
 /// One fetch's hints, from its selections. Kept with the plan.
@@ -224,6 +261,7 @@ impl FetchHints {
             walker.walk(
                 selection_set,
                 query_type,
+                true,
                 &mut hint,
                 &mut AHashSet::default(),
             );
@@ -248,12 +286,18 @@ impl FetchHints {
                     Selection::Field(_) => continue,
                 };
                 let mut hint = hints.type_hint(condition);
-                walker.walk(children, condition, &mut hint, &mut AHashSet::default());
+                walker.walk(
+                    children,
+                    condition,
+                    false,
+                    &mut hint,
+                    &mut AHashSet::default(),
+                );
                 for type_name in metadata.possible_types.get_possible_types(condition) {
                     match types.iter_mut().find(|(name, _)| **name == *type_name) {
                         Some((_, known)) => known.merge(hint),
                         None => {
-                            let mut own = hints.type_hint(&type_name);
+                            let mut own = hints.entity_type_hint(&type_name);
                             own.merge(hint);
                             types.push((type_name.into(), own));
                         }
@@ -280,11 +324,15 @@ struct Walker<'a, 'd> {
 
 impl<'d> Walker<'_, 'd> {
     /// Merges the hints of every field under `parent`, and of every type known statically:
-    /// fields' return types and fragments' conditions.
+    /// fields' return types and fragments' conditions. A field with no `maxAge`, its return
+    /// type's included, counts as uncacheable when it's a root field, or when it returns an
+    /// object, interface or union and neither it nor that type says `inheritMaxAge`. Other
+    /// fields take their parent's.
     fn walk(
         &self,
         selection_set: &'d SelectionSet<'d, &'d str>,
         parent: &str,
+        root: bool,
         hint: &mut Hint,
         spread: &mut AHashSet<&'d str>,
     ) {
@@ -294,20 +342,30 @@ impl<'d> Walker<'_, 'd> {
                     if field.name.starts_with("__") {
                         continue;
                     }
-                    hint.merge(self.hints.field_hint(parent, field.name));
-                    if field.selection_set.items.is_empty() {
-                        continue;
+                    let annotation = self.hints.field_annotation(parent, field.name);
+                    let mut own = annotation.hint;
+                    // only composite fields have a selection set
+                    let output = (!field.selection_set.items.is_empty())
+                        .then(|| {
+                            self.metadata
+                                .get_type_fields(parent)
+                                .and_then(|fields| fields.get(field.name))
+                        })
+                        .flatten()
+                        .map(|output| output.output_type_name.as_str());
+                    let mut inherit = annotation.inherit;
+                    if let Some(output) = output {
+                        let returned = self.hints.type_annotation(output);
+                        own.merge(returned.hint);
+                        inherit |= returned.inherit;
                     }
-                    let Some(output) = self
-                        .metadata
-                        .get_type_fields(parent)
-                        .and_then(|fields| fields.get(field.name))
-                    else {
-                        continue;
-                    };
-                    let output = output.output_type_name.as_str();
-                    hint.merge(self.hints.type_hint(output));
-                    self.walk(&field.selection_set, output, hint, spread);
+                    if own.max_age.is_none() && (root || (output.is_some() && !inherit)) {
+                        own.max_age = Hint::UNCACHEABLE.max_age;
+                    }
+                    hint.merge(own);
+                    if let Some(output) = output {
+                        self.walk(&field.selection_set, output, false, hint, spread);
+                    }
                 }
                 Selection::InlineFragment(inline) => {
                     let condition = match &inline.type_condition {
@@ -317,7 +375,7 @@ impl<'d> Walker<'_, 'd> {
                         }
                         None => parent,
                     };
-                    self.walk(&inline.selection_set, condition, hint, spread);
+                    self.walk(&inline.selection_set, condition, root, hint, spread);
                 }
                 Selection::FragmentSpread(fragment) => {
                     // each fragment's hints count once, and a cycle can't loop
@@ -327,7 +385,7 @@ impl<'d> Walker<'_, 'd> {
                     if let Some((condition, children)) = self.fragments.get(fragment.fragment_name)
                     {
                         hint.merge(self.hints.type_hint(condition));
-                        self.walk(children, condition, hint, spread);
+                        self.walk(children, condition, root, hint, spread);
                     }
                 }
             }
@@ -391,15 +449,32 @@ type Shop @join__type(graph: PRODUCTS, key: "id") {
   id: ID!
 }
 
+type StoreHours @join__type(graph: PRODUCTS) {
+  openingTimes: [OpeningTime]
+  inheritedTimes: [OpeningTime] @cacheControl(inheritMaxAge: true)
+  holidays: Holidays
+}
+
+type OpeningTime @join__type(graph: PRODUCTS) {
+  day: String
+}
+
+type Holidays @join__type(graph: PRODUCTS) @cacheControl(inheritMaxAge: true) {
+  dates: [String]
+}
+
 type Query @join__type(graph: PRODUCTS) {
   products: [Product] @cacheControl(maxAge: 60)
   shops: [Shop]
+  storeHours: StoreHours @cacheControl(maxAge: 3600)
+  version: String
 }
 "#;
 
     fn names() -> CacheControlDirectiveNames {
         CacheControlDirectiveNames {
             scope_argument: Some("scope".into()),
+            inherit_max_age_argument: Some("inheritMaxAge".into()),
             ..Default::default()
         }
     }
@@ -437,8 +512,36 @@ type Query @join__type(graph: PRODUCTS) {
             root("{ products { ...P } } fragment P on Product { seller { id } }"),
             hint(20, true)
         );
-        // nothing says anything
-        assert_eq!(root("{ shops { id } }"), Hint::default());
+        // a root field with no maxAge is uncacheable, whatever it returns
+        assert_eq!(root("{ shops { id } }"), hint(0, false));
+        assert_eq!(root("{ version }"), hint(0, false));
+    }
+
+    #[test]
+    fn fields_returning_objects_need_a_max_age_or_inherit_max_age() {
+        let (supergraph, hints) = setup();
+        let root = |operation| {
+            FetchHints::compile(operation, &supergraph.metadata, &hints)
+                .unwrap()
+                .root()
+        };
+        // StoreHours and OpeningTime say nothing, and `openingTimes` returns an object
+        assert_eq!(
+            root("{ storeHours { openingTimes { day } } }"),
+            hint(0, false)
+        );
+        // `inheritMaxAge` on the field takes Query.storeHours' 3600
+        assert_eq!(
+            root("{ storeHours { inheritedTimes { day } } }"),
+            hint(3600, false)
+        );
+        // and on the returned type, the same
+        assert_eq!(
+            root("{ storeHours { holidays { dates } } }"),
+            hint(3600, false)
+        );
+        // scalars take their parent's
+        assert_eq!(root("{ storeHours { __typename } }"), hint(3600, false));
     }
 
     #[test]
@@ -452,8 +555,9 @@ type Query @join__type(graph: PRODUCTS) {
         .unwrap();
         assert_eq!(hints.entity_hint(&fetch, "Product"), hint(10, false));
         assert_eq!(hints.entity_hint(&fetch, "Seller"), hint(20, true));
-        // a type the fetch has no fragment for gets its own hint only
-        assert_eq!(hints.entity_hint(&fetch, "Shop"), Hint::default());
+        // a type the fetch has no fragment for gets its own hint only, and one with no
+        // maxAge is uncacheable
+        assert_eq!(hints.entity_hint(&fetch, "Shop"), hint(0, false));
     }
 
     #[test]

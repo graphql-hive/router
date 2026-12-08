@@ -25,7 +25,9 @@ response_cache:
 
 **`@cacheControl`**
 
-`cache_control_directive: true` reads `@cacheControl(maxAge:, scope:)` from the supergraph, per type and field, through `@composeDirective`. Each entity of a batch gets its own type's lifetime, the lower of it and the header's. A directive alone is enough to cache, `scope: PRIVATE` acts like `private`, and the header's `no-store` still wins.
+`cache_control_directive: true` reads `@cacheControl(maxAge:, scope:, inheritMaxAge:)` from the supergraph, per type and field, through `@composeDirective`. Each entity of a batch gets its own type's lifetime, the lower of it and the header's. A directive alone is enough to cache, `scope: PRIVATE` acts like `private`, and the header's `no-store` still wins.
+
+A root field, or a field returning an object, interface or union, with no `maxAge` on it or its type makes the fetch uncacheable, and so does an entity type with no `maxAge`. `inheritMaxAge: true` on the field or the type lets it take its parent's lifetime instead. Fields returning scalars always take their parent's.
 
 **Storage**
 
