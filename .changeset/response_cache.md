@@ -29,7 +29,7 @@ When the supergraph links `https://specs.graphql-hive.com/cacheControl/v0.1`, th
 
 Each entity of a batch gets the lifetime of its own `__typename`, the lower of it and the header's. A hint alone is enough to cache, `scope: PRIVATE` acts like `private`, and the header's `no-store` still wins.
 
-A field's own `maxAge` and `scope` win over its return type's, what it leaves out comes from the type. A root field, or a field returning an object, interface or union, with no `maxAge` on it or its type makes the fetch uncacheable, and so does an entity type with no `maxAge`. `inheritMaxAge: true` on the field or the type lets it take its parent's lifetime instead. Fields returning scalars always take their parent's. `cache_control.missing_max_age: inherit`, per subgraph, makes every field without a `maxAge` take its parent's, except root fields and entities.
+A field's own `maxAge` and `scope` win over its return type's, what it leaves out comes from the type. A root field, or a field returning an object, interface or union, with no `maxAge` on it or its type makes the fetch uncacheable, and so does an entity type with no `maxAge`. `inheritMaxAge: true` on the field or the type lets it take its parent's lifetime instead. Fields returning scalars always take their parent's. That's `cache_control.missing_max_age: zero`, the default. `unlimited`, per subgraph, makes a missing `maxAge` never limit anything, so the field above or the subgraph's `Cache-Control` header decides, for root fields and entity types too.
 
 **Storage**
 

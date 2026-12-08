@@ -166,8 +166,8 @@ pub struct SubgraphCacheConfig {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CacheControlConfig {
-    /// What a root field, or a field returning an object, interface or union, without a
-    /// `maxAge` counts as. Defaults to `uncacheable`.
+    /// What a root field, a field returning an object, interface or union, or an entity type
+    /// without a `maxAge` counts as. Defaults to `zero`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_max_age: Option<MissingMaxAge>,
 }
@@ -175,12 +175,11 @@ pub struct CacheControlConfig {
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum MissingMaxAge {
-    /// `0`, so the fetch isn't cached, unless the field or its type says `inheritMaxAge`.
+    /// `0`, so the data isn't cached, unless the field or its type says `inheritMaxAge`.
     #[default]
-    Uncacheable,
-    /// The lifetime of the field above. Root fields and entities still count as `0`, since
-    /// nothing is above them.
-    Inherit,
+    Zero,
+    /// No limit: the field above, or the subgraph's `Cache-Control` header, decides.
+    Unlimited,
 }
 
 /// Each flag overrides on its own. All on by default.

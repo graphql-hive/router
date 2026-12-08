@@ -168,12 +168,13 @@ impl SubgraphHints {
             .unwrap_or_default()
     }
 
-    /// An entity's own hint: its type's, uncacheable when that has no `maxAge`. Nothing
-    /// above an entity in its fetch to inherit from, so `inheritMaxAge` doesn't help.
-    fn entity_type_hint(&self, type_name: &str) -> Hint {
+    /// An entity's own hint: its type's, uncacheable under `zero` when that has no `maxAge`.
+    /// Nothing above an entity in its fetch to inherit from, so `inheritMaxAge` doesn't help.
+    fn entity_type_hint(&self, type_name: &str, missing_max_age: MissingMaxAge) -> Hint {
         let hint = self.type_hint(type_name);
         match hint.max_age {
             Some(_) => hint,
+            None if missing_max_age == MissingMaxAge::Unlimited => hint,
             None => Hint {
                 private: hint.private,
                 ..Hint::UNCACHEABLE
@@ -316,7 +317,7 @@ impl FetchHints {
                 // itself, with its own hints, not the interface's. With `@interfaceObject`
                 // it's the interface, which possible types include too.
                 for type_name in metadata.possible_types.get_possible_types(condition) {
-                    let mut hint = hints.entity_type_hint(&type_name);
+                    let mut hint = hints.entity_type_hint(&type_name, missing_max_age);
                     walker.walk(
                         children,
                         &type_name,
@@ -363,10 +364,10 @@ struct Walker<'a, 'd> {
 
 impl<'d> Walker<'_, 'd> {
     /// Merges the hints of every field under `parent`, and of fragments' conditions. A field's
-    /// hint is its own, with what it leaves out taken from its return type. A root field with
-    /// no `maxAge`, its return type's included, counts as uncacheable. So does a field returning an object,
-    /// interface or union, unless it or that type says `inheritMaxAge`, or
-    /// `missing_max_age` is `inherit`. Other fields take their parent's.
+    /// hint is its own, with what it leaves out taken from its return type. Under `zero`, a
+    /// root field with no `maxAge`, its return type's included, counts as uncacheable, and so
+    /// does a field returning an object, interface or union, unless it or that type says
+    /// `inheritMaxAge`. Other fields, and every field under `unlimited`, take their parent's.
     fn walk(
         &self,
         selection_set: &'d SelectionSet<'d, &'d str>,
@@ -401,10 +402,8 @@ impl<'d> Walker<'_, 'd> {
                         private: annotation.private.or(returned.private).unwrap_or(false),
                     };
                     let inherit = annotation.inherit || returned.inherit;
-                    let uncacheable = root
-                        || (output.is_some()
-                            && !inherit
-                            && self.missing_max_age == MissingMaxAge::Uncacheable);
+                    let uncacheable = self.missing_max_age == MissingMaxAge::Zero
+                        && (root || (output.is_some() && !inherit));
                     if own.max_age.is_none() && uncacheable {
                         own.max_age = Hint::UNCACHEABLE.max_age;
                     }
@@ -600,7 +599,7 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
             supergraph,
             hints,
             "products",
-            MissingMaxAge::Uncacheable,
+            MissingMaxAge::Zero,
             operation,
         )
         .root()
@@ -660,14 +659,14 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
     }
 
     #[test]
-    fn missing_max_age_inherit_takes_the_parents_except_at_the_root() {
+    fn missing_max_age_unlimited_never_limits() {
         let (supergraph, hints) = setup();
         let root = |operation| {
             compile(
                 &supergraph,
                 &hints,
                 "products",
-                MissingMaxAge::Inherit,
+                MissingMaxAge::Unlimited,
                 operation,
             )
             .root()
@@ -676,20 +675,22 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
             root("{ storeHours { openingTimes { day } } }"),
             hint(3600, false)
         );
+        // root fields without a maxAge leave it to the header
         assert_eq!(
             root("{ storeHours { openingTimes { day } } version }"),
-            hint(0, false)
+            hint(3600, false)
         );
-        assert_eq!(root("{ shops { id } }"), hint(0, false));
-        // entities have nothing above them
+        assert_eq!(root("{ shops { id } }"), Hint::default());
+        // and so do entity types without one
         let fetch = compile(
             &supergraph,
             &hints,
             "products",
-            MissingMaxAge::Inherit,
-            "query($r:[_Any!]!){_entities(representations:$r){...on Shop{id}}}",
+            MissingMaxAge::Unlimited,
+            "query($r:[_Any!]!){_entities(representations:$r){...on Shop{id}...on Seller{id}}}",
         );
-        assert_eq!(fetch.entity("Shop"), hint(0, false));
+        assert_eq!(fetch.entity("Shop"), Hint::default());
+        assert_eq!(fetch.entity("Seller"), hint(20, true));
     }
 
     #[test]
@@ -708,7 +709,7 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
             &supergraph,
             &hints,
             "products",
-            MissingMaxAge::Uncacheable,
+            MissingMaxAge::Zero,
             "query($r:[_Any!]!){_entities(representations:$r){...on Product{name price}...on Seller{name}...on Shop{id}}}",
         );
         assert_eq!(fetch.entity("Product"), hint(10, false));
@@ -726,7 +727,7 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
             &supergraph,
             &hints,
             "products",
-            MissingMaxAge::Uncacheable,
+            MissingMaxAge::Zero,
             "query($r:[_Any!]!){_entities(representations:$r){...on Media{id}}}",
         );
         // by `__typename`: a Book isn't held to Movie's lifetime
@@ -744,14 +745,14 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
             &supergraph,
             &hints,
             "products",
-            MissingMaxAge::Uncacheable,
+            MissingMaxAge::Zero,
             operation,
         );
         let reviews = compile(
             &supergraph,
             &hints,
             "reviews",
-            MissingMaxAge::Uncacheable,
+            MissingMaxAge::Zero,
             operation,
         );
         assert_eq!(products.entity("Product"), hint(30, false));

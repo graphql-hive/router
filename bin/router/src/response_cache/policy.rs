@@ -183,7 +183,7 @@ mod tests {
     fn overrides_replace_fields_of_all() {
         let config: ResponseCacheSubgraphsConfig = serde_json::from_value(serde_json::json!({
             "all": { "fallback_ttl": "60s", "key_headers": ["Accept-Language"], "scope": { "expression": ".request.jwt.claims.sub" } },
-            "accounts": { "enabled": false, "indexes": { "entity": false }, "cache_control": { "missing_max_age": "inherit" } },
+            "accounts": { "enabled": false, "indexes": { "entity": false }, "cache_control": { "missing_max_age": "unlimited" } },
             "inventory": { "key_headers": [], "scope": { "expression": "\"x\"" } }
         }))
         .unwrap();
@@ -204,8 +204,8 @@ mod tests {
         assert_eq!(accounts.fallback_ttl, Some(Duration::from_secs(60)));
         assert!(!accounts.indexes.entity && accounts.indexes.subgraph);
         assert!(products.indexes.entity);
-        assert_eq!(accounts.missing_max_age, MissingMaxAge::Inherit);
-        assert_eq!(products.missing_max_age, MissingMaxAge::Uncacheable);
+        assert_eq!(accounts.missing_max_age, MissingMaxAge::Unlimited);
+        assert_eq!(products.missing_max_age, MissingMaxAge::Zero);
 
         let inventory = policies.get("inventory");
         assert!(inventory.key_headers.is_empty());
