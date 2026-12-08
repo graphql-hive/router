@@ -161,6 +161,7 @@ pub async fn execute_plan<'exec>(
                     extensions: HashMap::new(),
                     variable_values: &planned_request.variable_payload.variables_map,
                     dedupe_subgraph_requests: false,
+                    schema: &supergraph.snapshot.metadata,
                     demand_control_estimate: None,
                 };
                 match run_start_hooks(state, start).await {

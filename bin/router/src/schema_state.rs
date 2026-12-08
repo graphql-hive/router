@@ -494,9 +494,8 @@ impl ConfiguredSupergraph {
             new_ast = start_payload.new_ast;
         }
 
-        let mut options = SupergraphOptions::try_from(router_config)
+        let options = SupergraphOptions::try_from(router_config)
             .map_err(|error| SupergraphManagerError::Configuration(error.to_string()))?;
-        options.fast_validation = plugins.is_none();
         let mut new_supergraph = new_supergraph.unwrap_or_else(|| {
             Supergraph::from_document(DEFAULT_SUPERGRAPH_NAME, new_ast, options)
                 .map_err(SupergraphManagerError::from)

@@ -18,6 +18,9 @@ use crate::telemetry::{error::TelemetryError, utils::resolve_value_or_expression
 use graphql_tools::static_graphql::schema::Document;
 use tokio_util::sync::CancellationToken;
 
+use crate::executor::schema_filter::{filter_document, SchemaElement};
+use crate::executor::schema_view::SchemaView;
+
 use crate::executor::{
     introspection::schema::{SchemaMetadata, SchemaWithMetadata},
     plugin_trait::{EndHookPayload, FromGraphQLErrorToResponse, StartHookPayload},
@@ -63,8 +66,9 @@ pub struct SupergraphOptions {
     /// Cache limits for this supergraph.
     /// Anything left unset inherits the router config's `cache.supergraph` value.
     pub cache: SupergraphCacheOverrides,
-    /// Validate operations with `pipeline::validation::fast` instead of graphql-tools. The router turns it on
-    /// only when no plugins are registered, since plugin hooks take graphql-tools types.
+    /// Validate operations with `pipeline::validation::fast` instead of graphql-tools. Requests
+    /// whose plugins change the schema, the document or the rules graphql-tools validates with
+    /// still go through graphql-tools.
     pub fast_validation: bool,
 }
 
@@ -107,7 +111,7 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
             hive_target,
             // configured supergraph inherits `cache.supergraph` by default
             cache: Default::default(),
-            fast_validation: false,
+            fast_validation: true,
         })
     }
 }
@@ -140,6 +144,44 @@ pub struct SupergraphData {
     pub fast_planner: Option<FastSchema>,
     /// The consumer schema the way `pipeline::validation::fast` reads it, see `SupergraphOptions::fast_validation`.
     pub fast_validation: Option<crate::pipeline::validation::fast::Schema>,
+}
+
+impl SupergraphData {
+    /// A new supergraph built from this one (an owner or a snapshot of one), without the types,
+    /// fields, arguments, input fields and enum values `keep` says no to, and without what
+    /// removing them leaves dangling. It builds a planner and a public schema, as costly as
+    /// loading a supergraph: cache the result. See [`SchemaElement`].
+    ///
+    /// ```ignore
+    /// let beta_off = supergraph.filter(|element| {
+    ///     element
+    ///         .directives()
+    ///         .get("feature")
+    ///         .and_then(|feature| feature.argument("name")?.as_str())
+    ///         != Some("beta")
+    /// })?;
+    /// payload.set_supergraph(Arc::new(beta_off));
+    /// ```
+    pub fn filter<F>(&self, keep: F) -> Result<Supergraph, SupergraphBuildError>
+    where
+        F: FnMut(&SchemaElement<'_>) -> bool,
+    {
+        self.filter_with(Arc::clone(&self.name), self.options.clone(), keep)
+    }
+
+    /// [`filter`](Self::filter), with a name and options of its own for the new supergraph
+    pub fn filter_with<F>(
+        &self,
+        name: impl Into<Arc<str>>,
+        options: SupergraphOptions,
+        keep: F,
+    ) -> Result<Supergraph, SupergraphBuildError>
+    where
+        F: FnMut(&SchemaElement<'_>) -> bool,
+    {
+        let document = filter_document(&self.supergraph_schema, keep);
+        Supergraph::from_document(name, document, options)
+    }
 }
 
 /// A cheap, read-only snapshot of a [`Supergraph`] owner: the schema-derived data plus a clone
@@ -301,6 +343,13 @@ pub struct OnSupergraphLoadStartHookPayload {
     /// Plugins can modify this document before planner and runtime construction. The modified
     /// document is used for the rest of the configured load process.
     pub new_ast: Document,
+}
+
+impl OnSupergraphLoadStartHookPayload {
+    /// The new supergraph's types, fields and directives, see [`SchemaView`]
+    pub fn schema(&self) -> SchemaView<'_> {
+        SchemaView::new(&self.new_ast)
+    }
 }
 
 impl StartHookPayload<OnSupergraphLoadEndHookPayload, OnSupergraphLoadResult>

@@ -8,6 +8,8 @@ use crate::executor::execution::plan::PlanExecutionOutput;
 use crate::executor::headers::plan::HeaderAggregationStrategy;
 use crate::executor::headers::response::ResponseHeaderAggregator;
 use crate::executor::headers::sanitizer::is_denied_response_header;
+use crate::executor::introspection::schema::SchemaMetadata;
+use crate::executor::operation_view::OperationView;
 use crate::executor::plugin_context::{PluginContext, RouterHttpRequest};
 use crate::executor::plugin_trait::{
     from_graphql_errors_to_bytes, EarlyHTTPResponse, EndHookPayload, EndHookResult,
@@ -100,6 +102,9 @@ pub struct OnExecuteStartHookPayload<'exec> {
 
     pub dedupe_subgraph_requests: bool,
 
+    /// The schema, for [`operation`](Self::operation)
+    pub(crate) schema: &'exec SchemaMetadata,
+
     /// The demand-control cost estimate for this operation, computed before execution.
     /// `None` when demand control is disabled. The `actual` cost is not available
     /// here — see [`OnExecuteEndHookPayload::demand_control_cost`].
@@ -107,6 +112,11 @@ pub struct OnExecuteStartHookPayload<'exec> {
 }
 
 impl<'exec> OnExecuteStartHookPayload<'exec> {
+    /// The operation the router is about to run: its variables and its fields, with their
+    /// types and arguments. See [`OperationView`].
+    pub fn operation(&self) -> OperationView<'exec> {
+        OperationView::new(self.operation_for_plan, self.schema, self.variable_values)
+    }
     /// Add a GraphQL error to the execution result. This error will be merged into the execution result errors list.
     pub fn add_error(&mut self, error: GraphQLError) {
         self.errors.push(error);
