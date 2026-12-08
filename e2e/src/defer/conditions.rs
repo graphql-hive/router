@@ -112,11 +112,11 @@ async fn if_true_defers() {
     assert_snapshot!(d, @r#"
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein","reviews":[{"id":"1","product":{"upc":"1","shippingEstimate":50}},{"id":"2","product":{"upc":"1","shippingEstimate":50}}]}}],"completed":[{"id":"0"}]}
-    accounts: query($_d0:Boolean!){me{id ...on User @skip(if: $_d0){__typename name id} ...on User @include(if: $_d0){__typename id}}} {"_d0":true}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    inventory: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{shippingEstimate}}} {"representations":[{"__typename":"Product","price":899,"weight":100,"upc":"1"}]}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{price weight}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{shippingEstimate}}} {"representations":[{"__typename":"Product","upc":"1","price":899,"weight":100}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{price weight}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -258,8 +258,8 @@ async fn if_variable_default_applies() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"],"label":"name"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein"}}],"completed":[{"id":"0"}]}
-    accounts: query($_d0:Boolean!){me{id ...on User @skip(if: $_d0){name} ...on User @include(if: $_d0){__typename id}}} {"_d0":true}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
     "#);
     // `if: false` gives a plain response, so a client that only takes multipart should still
     // get one it can read
@@ -311,6 +311,6 @@ async fn include_false_drops_the_deferred_fragment() {
     assert_snapshot!(parts, @r#"
     content-type: application/graphql-response+json
     {"data":{"user":{"name":"Ada"}}}
-    accounts: query($_v0:ID!){user(id: $_v0){name}} {"_v0":"1"}
+    accounts: {user(id:"1"){name}}
     "#);
 }

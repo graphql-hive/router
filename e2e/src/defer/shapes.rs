@@ -146,9 +146,9 @@ async fn me_defer_one_field() {
     assert_snapshot!(d.text, @r#"
     {"data":{"me":{"id":"1","name":"Uri Goldshtein","username":"urigo","reviews":[{"id":"1","product":{"upc":"1"}},{"id":"2","product":{"upc":"1"}}]}},"pending":[{"id":"0","path":["me","reviews",0,"product"]},{"id":"1","path":["me","reviews",1,"product"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Table"}},{"id":"1","data":{"name":"Table"}}],"completed":[{"id":"0"},{"id":"1"}]}
-    accounts: {me{__typename id name username}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id name username __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -160,10 +160,10 @@ async fn me_defer_between_fields() {
     assert_snapshot!(d.text, @r#"
     {"data":{"me":{"id":"1","username":"urigo","reviews":[{"id":"1","product":{"upc":"1","name":"Table"}},{"id":"2","product":{"upc":"1","name":"Table"}}]}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein"}}],"completed":[{"id":"0"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id username}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id username __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -175,10 +175,10 @@ async fn me_defer_field_group() {
     assert_snapshot!(d.text, @r#"
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein","username":"urigo","reviews":[{"id":"1","product":{"upc":"1","name":"Table"}},{"id":"2","product":{"upc":"1","name":"Table"}}]}}],"completed":[{"id":"0"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -190,9 +190,9 @@ async fn me_defer_whole_query() {
     assert_snapshot!(d.text, @r#"
     {"data":{},"pending":[{"id":"0","path":[]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"me":{"id":"1","name":"Uri Goldshtein","username":"urigo","reviews":[{"id":"1","product":{"upc":"1","name":"Table"}},{"id":"2","product":{"upc":"1","name":"Table"}}]}}}],"completed":[{"id":"0"}]}
-    accounts: {me{__typename id name username}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id name username __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -203,10 +203,10 @@ async fn me_defer_nested_group() {
     {"data":{"me":{"id":"1","username":"urigo"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"pending":[{"id":"1","path":["me"]}],"incremental":[{"id":"0","data":{"name":"Uri Goldshtein"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"reviews":[{"id":"1","product":{"upc":"1","name":"Table"}},{"id":"2","product":{"upc":"1","name":"Table"}}]}}],"completed":[{"id":"1"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id username}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id username __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -217,11 +217,10 @@ async fn me_defer_query_and_nested_fields() {
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":[]}],"hasNext":true}
     {"pending":[{"id":"1","path":["me","reviews",0]},{"id":"2","path":["me","reviews",1]}],"incremental":[{"id":"0","data":{"me":{"name":"Uri Goldshtein","username":"urigo","reviews":[{"id":"1"},{"id":"2"}]}}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"product":{"upc":"1","name":"Table"}}},{"id":"2","data":{"product":{"upc":"1","name":"Table"}}}],"completed":[{"id":"1"},{"id":"2"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on Review{product{__typename upc}}}} {"representations":[{"__typename":"Review","id":"1"},{"__typename":"Review","id":"2"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{__typename id}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -232,10 +231,10 @@ async fn me_sibling_defers() {
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"]},{"id":"1","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein","username":"urigo"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"reviews":[{"id":"1","product":{"upc":"1","name":"Table"}},{"id":"2","product":{"upc":"1","name":"Table"}}]}}],"completed":[{"id":"1"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -247,9 +246,9 @@ async fn me_defer_child_object() {
     assert_snapshot!(d.text, @r#"
     {"data":{"me":{"id":"1","name":"Uri Goldshtein","username":"urigo"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"reviews":[{"id":"1","product":{"upc":"1","name":"Table"}},{"id":"2","product":{"upc":"1","name":"Table"}}]}}],"completed":[{"id":"0"}]}
-    accounts: {me{__typename id name username}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id name username __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -262,10 +261,10 @@ async fn me_defer_duplicate_selection() {
     assert_snapshot!(d.text, @r#"
     {"data":{"me":{"id":"1","name":"Uri Goldshtein","reviews":[{"id":"1","product":{"upc":"1","name":"Table"}},{"id":"2","product":{"upc":"1","name":"Table"}}]}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"username":"urigo"}}],"completed":[{"id":"0"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{username}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id name}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id name __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -289,12 +288,12 @@ async fn me_defer_every_field() {
     {"pending":[{"id":"9","path":["me","reviews",0,"product"]},{"id":"10","path":["me","reviews",0,"product"]},{"id":"11","path":["me","reviews",1,"product"]},{"id":"12","path":["me","reviews",1,"product"]}],"incremental":[{"id":"7","data":{"product":{}}},{"id":"8","data":{"product":{}}}],"completed":[{"id":"7"},{"id":"8"}]}
     {"incremental":[{"id":"10","data":{"name":"Table"}},{"id":"12","data":{"name":"Table"}}],"completed":[{"id":"10"},{"id":"12"}]}
     {"incremental":[{"id":"9","data":{"upc":"1"}},{"id":"11","data":{"upc":"1"}}],"completed":[{"id":"9"},{"id":"11"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{username}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on Review{product{__typename upc}}}} {"representations":[{"__typename":"Review","id":"1"},{"__typename":"Review","id":"2"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{__typename id}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Review{product{upc __typename}}}} {"representations":[{"__typename":"Review","id":"1"},{"__typename":"Review","id":"2"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id __typename}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -311,10 +310,10 @@ async fn me_defer_fragment_with_nested_fragment() {
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"pending":[{"id":"1","path":["me"]}],"incremental":[{"id":"0","data":{"name":"Uri Goldshtein","username":"urigo"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"reviews":[{"id":"1","product":{"upc":"1","name":"Table"}},{"id":"2","product":{"upc":"1","name":"Table"}}]}}],"completed":[{"id":"1"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -332,10 +331,10 @@ async fn me_defer_inside_fragment() {
     {"data":{"me":{"id":"1","reviews":[{"id":"1","product":{"upc":"1"}},{"id":"2","product":{"upc":"1"}}]}},"pending":[{"id":"0","path":["me"]},{"id":"1","path":["me","reviews",0,"product"]},{"id":"2","path":["me","reviews",1,"product"]}],"hasNext":true}
     {"incremental":[{"id":"1","data":{"name":"Table"}},{"id":"2","data":{"name":"Table"}}],"completed":[{"id":"1"},{"id":"2"}]}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein","username":"urigo"}}],"completed":[{"id":"0"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -353,10 +352,10 @@ async fn me_defer_fragment_spread() {
     {"data":{"me":{"id":"1","reviews":[{"id":"1","product":{}},{"id":"2","product":{}}]}},"pending":[{"id":"0","path":["me"]},{"id":"1","path":["me","reviews",0,"product"]},{"id":"2","path":["me","reviews",1,"product"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein","username":"urigo"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"upc":"1","name":"Table"}},{"id":"2","data":{"upc":"1","name":"Table"}}],"completed":[{"id":"1"},{"id":"2"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -369,10 +368,10 @@ async fn top_sibling_defers() {
     {"data":{"topProducts":[{"upc":"1","reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]},{"upc":"2","reviews":[{"id":"5"},{"id":"6"},{"id":"7"},{"id":"8"}]}]},"pending":[{"id":"0","path":["topProducts",0]},{"id":"1","path":["topProducts",1]},{"id":"2","path":["topProducts",0]},{"id":"3","path":["topProducts",1]}],"hasNext":true}
     {"incremental":[{"id":"2","data":{"inStock":true}},{"id":"3","data":{"inStock":false}}],"completed":[{"id":"2"},{"id":"3"}]}
     {"incremental":[{"id":"0","data":{"name":"Table","price":899}},{"id":"1","data":{"name":"Couch","price":1299}}],"completed":[{"id":"0"},{"id":"1"}]}
-    inventory: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{inStock}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
-    products: query($_v0:Int){topProducts(first: $_v0){__typename upc}} {"_v0":2}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name price}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
+    inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{inStock}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name price}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
+    products: {topProducts(first:2){upc __typename}}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
     "#);
 }
 
@@ -383,10 +382,10 @@ async fn nested_sibling_defers() {
     {"data":{"topProducts":[{"upc":"1"}]},"pending":[{"id":"0","path":["topProducts",0]},{"id":"1","path":["topProducts",0]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Table"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"reviews":[{"id":"1","author":{"id":"1","name":"Uri Goldshtein","username":"urigo"}},{"id":"2","author":{"id":"1","name":"Uri Goldshtein","username":"urigo"}},{"id":"3","author":{"id":"1","name":"Uri Goldshtein","username":"urigo"}},{"id":"4","author":{"id":"1","name":"Uri Goldshtein","username":"urigo"}}]}}],"completed":[{"id":"1"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    products: query($_v0:Int){topProducts(first: $_v0){__typename upc}} {"_v0":1}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{id author{__typename id username}}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    products: {topProducts(first:1){upc __typename}}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id author{id username __typename}}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }
 
@@ -397,10 +396,9 @@ async fn requires_sibling_defers() {
     {"data":{"topProducts":[{"upc":"1","name":"Table"},{"upc":"2","name":"Couch"}]},"pending":[{"id":"0","path":["topProducts",0]},{"id":"1","path":["topProducts",1]},{"id":"2","path":["topProducts",0]},{"id":"3","path":["topProducts",1]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"inStock":true}},{"id":"1","data":{"inStock":false}}],"completed":[{"id":"0"},{"id":"1"}]}
     {"incremental":[{"id":"2","data":{"shippingEstimate":50}},{"id":"3","data":{"shippingEstimate":0}}],"completed":[{"id":"2"},{"id":"3"}]}
-    inventory: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{inStock}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
-    inventory: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{shippingEstimate}}} {"representations":[{"__typename":"Product","price":899,"weight":100,"upc":"1"},{"__typename":"Product","price":1299,"weight":1000,"upc":"2"}]}
-    products: query($_v0:Int){topProducts(first: $_v0){__typename upc name}} {"_v0":2}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{price weight}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
+    inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{inStock}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
+    inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{shippingEstimate}}} {"representations":[{"__typename":"Product","upc":"1","price":899,"weight":100},{"__typename":"Product","upc":"2","price":1299,"weight":1000}]}
+    products: {topProducts(first:2){upc name __typename price weight}}
     "#);
 }
 
@@ -411,10 +409,10 @@ async fn requires_deep_sibling_defers() {
     {"data":{"me":{"id":"1","reviews":[{"id":"1","product":{"upc":"1"}},{"id":"2","product":{"upc":"1"}}]}},"pending":[{"id":"0","path":["me","reviews",0,"product"]},{"id":"1","path":["me","reviews",1,"product"]},{"id":"2","path":["me","reviews",0,"product"]},{"id":"3","path":["me","reviews",1,"product"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Table"}},{"id":"1","data":{"name":"Table"}}],"completed":[{"id":"0"},{"id":"1"}]}
     {"incremental":[{"id":"2","data":{"shippingEstimate":50}},{"id":"3","data":{"shippingEstimate":50}}],"completed":[{"id":"2"},{"id":"3"}]}
-    accounts: {me{__typename id}}
-    inventory: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{shippingEstimate}}} {"representations":[{"__typename":"Product","price":899,"weight":100,"upc":"1"}]}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{price weight}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{id product{__typename upc}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{shippingEstimate}}} {"representations":[{"__typename":"Product","upc":"1","price":899,"weight":100}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{price weight}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
