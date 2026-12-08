@@ -5,9 +5,11 @@ use crate::cache_state::{CacheHitMiss, EntryValueHitMissExt};
 use crate::executor::hooks::on_graphql_validation::{
     OnGraphQLValidationEndHookPayload, OnGraphQLValidationStartHookPayload,
 };
+use crate::executor::operation_view::OperationView;
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
+use crate::executor::schema_view::SchemaView;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::parser::GraphQLParserPayload;
 use crate::schema_state::SelectedSupergraph;
@@ -35,6 +37,7 @@ pub async fn validate_operation_with_cache(
     app_state: &RouterSharedState,
     parser_payload: &GraphQLParserPayload,
     query: &str,
+    variables: &std::collections::HashMap<String, sonic_rs::Value>,
     plugin_req_state: &Option<PluginRequestState<'_>>,
 ) -> Result<Option<ntex::http::Response>, PipelineError> {
     let validate_span = GraphQLValidateSpan::new();
@@ -45,6 +48,9 @@ pub async fn validate_operation_with_cache(
         let mut validation_schema = supergraph.snapshot.consumer_schema.clone();
         let mut validation_operation = parser_payload.parsed_operation.clone();
         let mut validation_plan = app_state.validation_plan.clone();
+        let mut rules = Vec::new();
+        // plugins that leave graphql-tools' inputs alone get the fast validation
+        let mut untouched = true;
 
         if let Some(plugin_req_state) = plugin_req_state {
             let mut start_payload = OnGraphQLValidationStartHookPayload {
@@ -57,6 +63,10 @@ pub async fn validate_operation_with_cache(
                 document: validation_operation,
                 validation_plan,
                 errors,
+                metadata: &supergraph.snapshot.metadata,
+                operation_name: parser_payload.operation_name.as_deref(),
+                variables,
+                rules: Vec::new(),
             };
 
             for plugin in plugin_req_state.plugins.iter() {
@@ -78,10 +88,14 @@ pub async fn validate_operation_with_cache(
                 }
             }
 
+            untouched = Arc::ptr_eq(&supergraph.snapshot.consumer_schema, &start_payload.schema)
+                && Arc::ptr_eq(&parser_payload.parsed_operation, &start_payload.document)
+                && Arc::ptr_eq(&app_state.validation_plan, &start_payload.validation_plan);
             validation_schema = start_payload.schema;
             validation_operation = start_payload.document;
             validation_plan = start_payload.validation_plan;
             errors = start_payload.errors;
+            rules = start_payload.rules;
         }
 
         let cache_key = {
@@ -105,8 +119,7 @@ pub async fn validate_operation_with_cache(
                     .entry(cache_key)
                     .or_insert_with(async {
                         // same errors either way, so both share the cache
-                        let fast = plugin_req_state
-                            .is_none()
+                        let fast = untouched
                             .then(|| fast_validation(supergraph, app_state, query))
                             .flatten();
                         let res = fast.unwrap_or_else(|| {
@@ -132,6 +145,28 @@ pub async fn validate_operation_with_cache(
                     })
             }
         };
+
+        // the plugins' rules, after the router's own; not cached, they may read the request
+        let view = (!rules.is_empty() && errors.is_empty())
+            .then(|| {
+                OperationView::from_document(
+                    &validation_operation,
+                    parser_payload.operation_name.as_deref(),
+                    &supergraph.snapshot.metadata,
+                    variables,
+                )
+            })
+            .flatten();
+        if let Some(operation) = view {
+            let schema = SchemaView::new(&validation_schema.document);
+            let mut found = Vec::new();
+            for rule in &rules {
+                rule(&operation, &schema, &mut found);
+            }
+            if !found.is_empty() {
+                errors = Arc::new(found);
+            }
+        }
 
         if !on_end_callbacks.is_empty() {
             let mut end_payload = OnGraphQLValidationEndHookPayload {
@@ -193,11 +228,14 @@ fn fast_validation(
     let limits = &config.limits;
     let options = crate::pipeline::validation::fast::Options {
         disable_int_value_range_validation: config.validation.disable_int_value_range_validation,
-        max_depth: limits.max_depth.as_ref().map(|c| crate::pipeline::validation::fast::MaxDepth {
-            n: c.n,
-            ignore_introspection: c.ignore_introspection,
-            flatten_fragments: c.flatten_fragments,
-        }),
+        max_depth: limits
+            .max_depth
+            .as_ref()
+            .map(|c| crate::pipeline::validation::fast::MaxDepth {
+                n: c.n,
+                ignore_introspection: c.ignore_introspection,
+                flatten_fragments: c.flatten_fragments,
+            }),
         max_directives: limits.max_directives.as_ref().map(|c| c.n),
         defer: config.defer.enabled,
         max_defers: limits.max_defers.as_ref().map(|c| c.n),

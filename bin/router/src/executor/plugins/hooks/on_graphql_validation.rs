@@ -1,4 +1,9 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use crate::executor::introspection::schema::SchemaMetadata;
+use crate::executor::operation_view::OperationView;
+use crate::executor::schema_view::SchemaView;
 
 use crate::query_planner::consumer_schema::ConsumerSchema;
 use graphql_tools::{
@@ -54,6 +59,64 @@ pub struct OnGraphQLValidationStartHookPayload<'exec> {
     ///
     /// [Learn more about overriding the default behavior](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#overriding-default-behavior)
     pub errors: Option<Arc<Vec<ValidationError>>>,
+
+    /// For [`operation`](OnGraphQLValidationStartHookPayload::operation)
+    pub(crate) metadata: &'exec SchemaMetadata,
+    pub(crate) operation_name: Option<&'exec str>,
+    pub(crate) variables: &'exec HashMap<String, sonic_rs::Value>,
+    pub(crate) rules: Vec<ValidationRuleFn>,
+}
+
+/// A plugin's validation rule, see [`OnGraphQLValidationStartHookPayload::with_rule`]
+pub type ValidationRuleFn =
+    Box<dyn Fn(&OperationView<'_>, &SchemaView<'_>, &mut Vec<ValidationError>) + Send + Sync>;
+
+impl<'exec> OnGraphQLValidationStartHookPayload<'exec> {
+    /// The operation the request runs, as the client sent it, before validation: introspection
+    /// fields included, variables as the request sends them. `None` when the document has no
+    /// operation the request's `operationName` picks. See [`OperationView`].
+    pub fn operation(&self) -> Option<OperationView<'_>> {
+        OperationView::from_document(
+            &self.document,
+            self.operation_name,
+            self.metadata,
+            self.variables,
+        )
+    }
+
+    /// The schema the operation is validated against: the public schema, not the supergraph.
+    /// See [`SchemaView`].
+    pub fn schema(&self) -> SchemaView<'_> {
+        SchemaView::new(&self.schema.document)
+    }
+
+    /// Adds a rule that runs after the router's own, on the operation and the schema as views.
+    /// Errors it pushes fail the request like the router's own validation errors. The rule owns
+    /// its state: build it once (on supergraph load, say) and share it with an `Arc`.
+    ///
+    /// ```ignore
+    /// payload
+    ///     .with_rule(|operation, _schema, errors| {
+    ///         if operation.fields().count() > 10 {
+    ///             errors.push(ValidationError {
+    ///                 locations: vec![],
+    ///                 message: "too many root fields".into(),
+    ///                 error_code: "TOO_MANY_ROOT_FIELDS",
+    ///             });
+    ///         }
+    ///     })
+    ///     .proceed()
+    /// ```
+    pub fn with_rule(
+        mut self,
+        rule: impl Fn(&OperationView<'_>, &SchemaView<'_>, &mut Vec<ValidationError>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.rules.push(Box::new(rule));
+        self
+    }
 }
 
 impl OnGraphQLValidationStartHookPayload<'_> {
