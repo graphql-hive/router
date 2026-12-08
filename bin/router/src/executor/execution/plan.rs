@@ -37,7 +37,7 @@ use crate::executor::headers::response::{
     apply_subgraph_response_headers, ResponseHeaderAggregator, ResponseHeaderSink,
 };
 use crate::executor::plugin_context::PluginRequestState;
-use crate::executor::projection::defer::{Incremental, IncrementalFormat};
+use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat};
 use crate::executor::projection::request::mix_cell;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::graphql_error::{GraphQLErrorPath, GraphQLErrorPathSegment};
@@ -1713,6 +1713,7 @@ pub(crate) struct DeferRun {
     /// Errors from before the run (authorization's), masked
     pub(crate) errors: Vec<GraphQLError>,
     pub(crate) response_header_sink: ResponseHeaderSink,
+    pub(crate) plugins: Option<crate::pipeline::execution::DeferPlugins>,
 }
 
 /// Runs the plan, each part going out once the requests it waits for are done. The primary part
@@ -1732,7 +1733,17 @@ pub(crate) async fn defer_query_plan(
     let path_params = client_request.path_params.into_owned();
     let error_count = Arc::new(AtomicUsize::new(0));
     let counted = error_count.clone();
-    let (tx, rx) = futures::channel::mpsc::unbounded::<Result<Vec<u8>, PipelineError>>();
+    let (tx, rx) = futures::channel::mpsc::unbounded::<Result<PartsHead, PipelineError>>();
+    let part = |body| PartsHead {
+        body,
+        status: StatusCode::OK,
+        plugin_response: false,
+    };
+    let answered = |output: PlanExecutionOutput| PartsHead {
+        body: output.body,
+        status: output.status_code,
+        plugin_response: true,
+    };
     let run = async move {
         let client_request = ClientRequestDetails {
             method: &method,
@@ -1750,7 +1761,35 @@ pub(crate) async fn defer_query_plan(
             return;
         };
         let masking = d.supergraph.runtime.error_masking.as_ref().as_ref();
-        let mut incremental = Incremental::new(d.format, d.program.blocks.len(), d.errors);
+        let sink = &d.response_header_sink;
+        // plugins get a copy of the request, `on_execute` starts before the run
+        let plugin_state = d.plugins.as_ref().map(|p| p.state.borrow());
+        let mut errors = d.errors;
+        let mut started = None;
+        if let (Some(p), Some(state)) = (d.plugins.as_ref(), plugin_state.as_ref()) {
+            let start = crate::pipeline::execution::start_payload(
+                state,
+                &p.operation,
+                &p.variables,
+                &d.supergraph,
+                p.estimate,
+            );
+            match crate::pipeline::execution::run_start_hooks(state, start).await {
+                Ok((start, callbacks)) => {
+                    errors.extend(start.errors);
+                    started = Some((callbacks, start.extensions));
+                }
+                Err(response) => {
+                    let output = crate::pipeline::execution::on_execute_output(*response, sink);
+                    counted.store(output.error_count, std::sync::atomic::Ordering::Relaxed);
+                    let _ = tx.unbounded_send(Ok(answered(output)));
+                    return;
+                }
+            }
+        }
+        let mut status = StatusCode::OK;
+        let mut early = None;
+        let mut incremental = Incremental::new(d.format, d.program.blocks.len(), errors);
         let extensions_plan = &*d.shared_state.extensions_plan;
         let query_plan = d.query_plan.as_deref();
         let merge = |bodies: &[(Bytes, u32, u32)], primary: bool| {
@@ -1762,7 +1801,6 @@ pub(crate) async fn defer_query_plan(
         };
         incremental.merge = Some(&merge);
         let mut payloads = Vec::new();
-        let sink = &d.response_header_sink;
         let mut progress = |run: &mut Run<'_, '_>,
                             last: Option<u32>,
                             bodies: &[(Bytes, u32, u32)],
@@ -1770,7 +1808,43 @@ pub(crate) async fn defer_query_plan(
             incremental.take_errors(run, last);
             incremental.take_extensions(run, last, bodies);
             let sent = incremental.primary_sent;
-            let done = incremental.step(run, &mut payloads);
+            let done = match plugin_state.as_ref() {
+                Some(state) => {
+                    // end hooks once, before the primary part. `on_graphql_error` runs for
+                    // every part, only the primary part's status counts, the head goes with it
+                    let mut primary = |data: &[u8], errors, members: Vec<u8>, has_next| {
+                        let (callbacks, extensions) = started.take().unwrap_or_default();
+                        let ended = crate::pipeline::execution::defer_end_hooks(
+                            state, callbacks, extensions, masking, data, errors, &members,
+                            has_next, headers, sink,
+                        );
+                        match ended {
+                            Ok((errors, members, code)) => {
+                                status = code;
+                                Some((errors, members))
+                            }
+                            Err(output) => {
+                                early = Some(output);
+                                None
+                            }
+                        }
+                    };
+                    let mut later = |errors| {
+                        crate::pipeline::execution::plugin_errors(state, masking, errors).0
+                    };
+                    let hooks = Hooks {
+                        primary: &mut primary,
+                        errors: &mut later,
+                    };
+                    incremental.step(run, Some(hooks), &mut payloads)
+                }
+                None => incremental.step(run, None, &mut payloads),
+            };
+            if let Some(output) = early.take() {
+                counted.store(output.error_count, std::sync::atomic::Ordering::Relaxed);
+                let _ = tx.unbounded_send(Ok(answered(output)));
+                return true;
+            }
             // the response's head goes out with the primary part, never to be cached: the
             // parts after it aren't in it
             if !sent && incremental.primary_sent {
@@ -1783,7 +1857,9 @@ pub(crate) async fn defer_query_plan(
                 std::sync::atomic::Ordering::Relaxed,
             );
             for body in payloads.drain(..) {
-                let _ = tx.unbounded_send(Ok(body));
+                let mut head = part(body);
+                head.status = status;
+                let _ = tx.unbounded_send(Ok(head));
             }
             done
         };
@@ -1797,7 +1873,7 @@ pub(crate) async fn defer_query_plan(
             d.connection_fingerprint,
             None,
             d.request_extensions.as_deref(),
-            None,
+            plugin_state.as_ref(),
             None,
             None,
             Some(&mut progress),
@@ -1828,7 +1904,7 @@ pub(crate) async fn defer_query_plan(
                             incremental.error_count,
                             std::sync::atomic::Ordering::Relaxed,
                         );
-                        let _ = tx.unbounded_send(Ok(body));
+                        let _ = tx.unbounded_send(Ok(part(body)));
                     }
                     return;
                 };
@@ -1848,7 +1924,7 @@ pub(crate) async fn defer_query_plan(
     )
     .filter_map(futures::future::ready);
     let head = match stream.next().await {
-        Some(Ok(body)) => body,
+        Some(Ok(head)) => head,
         Some(Err(err)) => return Err(err),
         None => {
             return Err(
@@ -1858,7 +1934,7 @@ pub(crate) async fn defer_query_plan(
     };
     let rest = stream
         .map(|part| match part {
-            Ok(body) => body,
+            Ok(part) => part.body,
             Err(err) => FailedExecutionResult {
                 errors: vec![GraphQLError::from_message_and_code(
                     err.graphql_error_message(),
@@ -1869,11 +1945,7 @@ pub(crate) async fn defer_query_plan(
         })
         .boxed();
     Ok(PlanPartsOutput {
-        head: PartsHead {
-            body: head,
-            status: StatusCode::OK,
-            plugin_response: false,
-        },
+        head,
         rest,
         error_count,
     })

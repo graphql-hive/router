@@ -20,7 +20,7 @@ use crate::executor::hooks::on_execute::{
 use crate::executor::hooks::on_graphql_error::handle_graphql_errors_with_plugins;
 use crate::executor::introspection::resolve::{resolve_introspection, IntrospectionContext};
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::plugin_context::PluginRequestState;
+use crate::executor::plugin_context::{OwnedPluginRequestState, PluginRequestState};
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
 use crate::executor::projection::defer::IncrementalFormat;
@@ -211,9 +211,20 @@ pub async fn execute_plan<'exec>(
         });
         if let Some((format, deadline)) = deferred {
             let format = format.ok_or(ClientPipelineError::DeferTransportNotSupported)?;
-            if planned_request.plugin_req_state.is_some() {
-                return Err(not_ported("plugins with @defer"));
-            }
+            let plugins = planned_request
+                .plugin_req_state
+                .as_ref()
+                .map(|state| DeferPlugins {
+                    state: state.into(),
+                    operation: planned_request.operation_for_plan.clone(),
+                    variables: planned_request.variable_payload.clone(),
+                    estimate: planned_request.demand_control.as_deref().map(|dc| {
+                        DemandControlEstimatedCost {
+                            estimated: dc.evaluation.estimated_cost,
+                            max: dc.operation.operation_max_cost,
+                        }
+                    }),
+                });
             let d = DeferRun {
                 program: program.clone(),
                 supergraph: supergraph.clone(),
@@ -225,6 +236,7 @@ pub async fn execute_plan<'exec>(
                 format,
                 deadline,
                 response_header_sink: response_header_sink.clone(),
+                plugins,
                 errors: planned_request
                     .rejected
                     .iter()
@@ -355,7 +367,7 @@ pub async fn execute_plan<'exec>(
     .await
 }
 
-fn start_payload<'exec>(
+pub(crate) fn start_payload<'exec>(
     state: &'exec PluginRequestState<'exec>,
     operation: &'exec OperationDefinition,
     variables: &'exec CoerceVariablesPayload,
@@ -377,12 +389,12 @@ fn start_payload<'exec>(
 }
 
 /// An end callback a plugin's `on_execute` left.
-type OnExecuteEndCallback<'exec> =
+pub(crate) type OnExecuteEndCallback<'exec> =
     Box<dyn FnOnce(OnExecuteEndHookPayload<'exec>) -> OnExecuteEndHookResult<'exec> + Send + 'exec>;
 
 /// Runs every plugin's `on_execute`, in order. Gives back the payload as the last one left it
 /// and the end callbacks they registered, or the response a plugin answered with.
-async fn run_start_hooks<'exec>(
+pub(crate) async fn run_start_hooks<'exec>(
     state: &'exec PluginRequestState<'exec>,
     mut payload: OnExecuteStartHookPayload<'exec>,
 ) -> Result<
@@ -406,7 +418,7 @@ async fn run_start_hooks<'exec>(
 }
 
 /// The response a plugin answered with
-fn on_execute_output(
+pub(crate) fn on_execute_output(
     response: OnExecuteResponse,
     response_header_sink: &ResponseHeaderSink,
 ) -> PlanExecutionOutput {
@@ -425,6 +437,70 @@ fn on_execute_output(
             }
         }
     }
+}
+
+/// What the plugins of an operation with `@defer` need, owned by its stream
+pub(crate) struct DeferPlugins {
+    pub(crate) state: OwnedPluginRequestState,
+    pub(crate) operation: Arc<OperationDefinition>,
+    pub(crate) variables: Arc<CoerceVariablesPayload>,
+    pub(crate) estimate: Option<DemandControlEstimatedCost>,
+}
+
+/// The end hooks of an operation with `@defer`, once, before its primary part. They get its
+/// data as JSON only (see `ResponseData`), its errors, and its extensions with the start hooks'.
+/// Gives back the errors and extensions to write and the status, or a plugin's response.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn defer_end_hooks<'exec>(
+    state: &'exec PluginRequestState<'exec>,
+    callbacks: Vec<OnExecuteEndCallback<'exec>>,
+    mut extensions: HashMap<String, sonic_rs::Value>,
+    masking: Option<&ErrorMaskingRuntime>,
+    data: &[u8],
+    errors: Vec<GraphQLError>,
+    members: &[u8],
+    has_next: bool,
+    headers: &mut ResponseHeaderAggregator,
+    sink: &ResponseHeaderSink,
+) -> Result<(Vec<GraphQLError>, Vec<u8>, http::StatusCode), PlanExecutionOutput> {
+    if !members.is_empty() {
+        let written: HashMap<String, sonic_rs::Value> =
+            sonic_rs::from_slice(members).unwrap_or_default();
+        extensions.extend(written);
+    }
+    let mut errors = errors;
+    if !callbacks.is_empty() {
+        // ponytail: the hooks read the data as JSON, what they change in it is dropped. Patch
+        // the parts with it if a plugin needs that
+        let mut payload = OnExecuteEndHookPayload {
+            data: ResponseData::local(data.to_vec()),
+            errors,
+            extensions,
+            request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
+            response_size_estimate: data.len(),
+            demand_control_cost: None,
+            response_headers: std::mem::take(headers),
+            has_next,
+        };
+        for callback in callbacks {
+            let result = callback(payload);
+            payload = result.payload;
+            if let EndControlFlow::EndWithResponse(response) = result.control_flow {
+                sink.store(payload.response_headers);
+                return Err(on_execute_output(response, sink));
+            }
+        }
+        *headers = payload.response_headers;
+        errors = payload.errors;
+        extensions = payload.extensions;
+    }
+    let (errors, status) = plugin_errors(state, masking, errors);
+    let members = if extensions.is_empty() {
+        Vec::new()
+    } else {
+        sonic_rs::to_vec(&extensions).unwrap_or_default()
+    };
+    Ok((errors, members, status))
 }
 
 /// Rejected paths as the trie takes them
@@ -653,7 +729,7 @@ pub async fn answer_locally(
 }
 
 /// `on_graphql_error`, then masking
-fn plugin_errors(
+pub(crate) fn plugin_errors(
     state: &PluginRequestState<'_>,
     masking: Option<&ErrorMaskingRuntime>,
     mut errors: Vec<GraphQLError>,

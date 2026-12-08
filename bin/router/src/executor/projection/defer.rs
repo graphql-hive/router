@@ -411,6 +411,23 @@ fn slot(p: u32) -> usize {
     }
 }
 
+/// Where plugins get a say, see `Incremental::step`
+pub(crate) struct Hooks<'h> {
+    /// Before the primary part goes out, with its data, errors and `extensions` (empty for
+    /// none), and whether more parts come. Gives back the errors and extensions to write,
+    /// `None` when a plugin answered instead: then nothing more goes out
+    #[allow(clippy::type_complexity)]
+    pub(crate) primary: &'h mut (dyn FnMut(
+        &[u8],
+        Vec<GraphQLError>,
+        Vec<u8>,
+        bool,
+    ) -> Option<(Vec<GraphQLError>, Vec<u8>)>
+                 + Send),
+    /// A later part's errors, before they're written
+    pub(crate) errors: &'h mut (dyn FnMut(Vec<GraphQLError>) -> Vec<GraphQLError> + Send),
+}
+
 pub(crate) type Merge<'a> = dyn Fn(&[(bytes::Bytes, u32, u32)], bool) -> Vec<u8> + Send + Sync + 'a;
 
 impl<'a> Incremental<'a> {
@@ -502,7 +519,12 @@ impl<'a> Incremental<'a> {
     }
 
     /// The payloads that can go out now, into `out`. True once the last one is out.
-    pub(crate) fn step(&mut self, run: &mut Run, out: &mut Vec<Vec<u8>>) -> bool {
+    pub(crate) fn step(
+        &mut self,
+        run: &mut Run,
+        mut hooks: Option<Hooks<'_>>,
+        out: &mut Vec<Vec<u8>>,
+    ) -> bool {
         let busy = Self::busy(run);
         for (at, busy) in self.ready_at.iter_mut().zip(&busy) {
             if !busy && *at == u64::MAX {
@@ -515,7 +537,11 @@ impl<'a> Incremental<'a> {
                 return false;
             }
             run.ensure_root();
-            out.push(self.primary(run));
+            let Some(body) = self.primary(run, hooks.as_mut()) else {
+                self.pending.clear();
+                return true;
+            };
+            out.push(body);
             self.primary_sent = true;
             if self.pending.is_empty() {
                 return true;
@@ -538,7 +564,7 @@ impl<'a> Incremental<'a> {
                 self.pending = waiting;
                 ready
             };
-            out.push(self.later(run, ready));
+            out.push(self.later(run, ready, hooks.as_mut()));
             if self.pending.is_empty() {
                 return true;
             }
@@ -622,7 +648,7 @@ impl<'a> Incremental<'a> {
         best
     }
 
-    fn primary(&mut self, run: &Run) -> Vec<u8> {
+    fn primary(&mut self, run: &Run, hooks: Option<&mut Hooks<'_>>) -> Option<Vec<u8>> {
         let mut body = b"{\"data\":".to_vec();
         let written = primary(run, &mut body);
         self.announce(written.found);
@@ -646,9 +672,25 @@ impl<'a> Incremental<'a> {
         for _ in 0..written.enum_errors {
             errors.push(enum_error());
         }
+        let mut extensions = Vec::new();
+        self.write_extensions(NONE, &mut extensions);
+        if let Some(hooks) = hooks {
+            let data = &body[b"{\"data\":".len()..];
+            let members = extensions
+                .strip_prefix(b",\"extensions\":")
+                .unwrap_or_default();
+            let has_next = !self.pending.is_empty();
+            let (changed, members) = (hooks.primary)(data, errors, members.to_vec(), has_next)?;
+            errors = changed;
+            extensions.clear();
+            if !members.is_empty() {
+                extensions.extend_from_slice(b",\"extensions\":");
+                extensions.extend_from_slice(&members);
+            }
+        }
         write_errors(&mut body, &errors);
         self.error_count += errors.len();
-        self.write_extensions(NONE, &mut body);
+        body.extend_from_slice(&extensions);
         if self.format == IncrementalFormat::Spec && !self.pending.is_empty() {
             body.push(b',');
             write_pending(run, &self.pending, &mut body);
@@ -658,11 +700,11 @@ impl<'a> Incremental<'a> {
             write_has_next(&mut body, !self.pending.is_empty());
         }
         body.push(b'}');
-        body
+        Some(body)
     }
 
     /// A payload with the parts in `ready`, and the parts they announce
-    fn later(&mut self, run: &Run, ready: Vec<Pending>) -> Vec<u8> {
+    fn later(&mut self, run: &Run, ready: Vec<Pending>, hooks: Option<&mut Hooks<'_>>) -> Vec<u8> {
         // errors from the fetches of these parts: to the one with most of the path, else the
         // first of its fragment
         let mut ready = ready;
@@ -711,6 +753,11 @@ impl<'a> Incremental<'a> {
                     delivered.push((p, Some(data)));
                 }
                 Err(Failed) => delivered.push((p, None)),
+            }
+        }
+        if let Some(hooks) = hooks {
+            for (p, _) in delivered.iter_mut().filter(|(p, _)| !p.errors.is_empty()) {
+                p.errors = (hooks.errors)(std::mem::take(&mut p.errors));
             }
         }
         let has_next = !self.pending.is_empty();
