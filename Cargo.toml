@@ -3,8 +3,6 @@ members = [
   "lib/node-addon",
   "lib/graphql-tools",
   "lib/hive-console-sdk",
-  "lib/fast-qp",
-  "lib/fast-validate",
   "bin/dev-cli",
   "bin/router",
   "bin/differential",

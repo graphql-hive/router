@@ -1,8 +1,8 @@
 // Turns a plan into requests (merged per subgraph + wave) and operation text.
 
-use crate::lex::{push_min, FxMap, Lex, Tk};
-use crate::plan::{PKind, Plan};
-use crate::schema::{KeySel, Sg, TypeId, NONE};
+use super::lex::{push_min, FxMap, Lex, Tk};
+use super::plan::{PKind, Plan};
+use super::schema::{KeySel, Sg, TypeId, NONE};
 
 pub struct Alias {
     pub fetches: Vec<u32>,
@@ -528,7 +528,7 @@ impl Leaves {
     fn repeated(&mut self, out: &str, start: usize) -> bool {
         use std::hash::BuildHasher;
         let text = &out[start..];
-        let h = std::hash::BuildHasherDefault::<crate::lex::Fx>::default().hash_one(text);
+        let h = std::hash::BuildHasherDefault::<super::lex::Fx>::default().hash_one(text);
         match self.0.entry(h) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let (s, e) = *e.get();
@@ -717,7 +717,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                         PKind::Req(i) => {
                             let (nm, args, tag) = &p.reqf[i as usize];
                             let name = s.names.name(*nm);
-                            crate::plan::push_req_alias(head, name, args, *tag);
+                            super::plan::push_req_alias(head, name, args, *tag);
                             head.push(':');
                             head.push_str(name);
                             push_min(head, args);
@@ -927,7 +927,7 @@ pub fn push_key(out: &mut String, p: &Plan, sel: &KeySel) {
 
 /// `,"context":[{variable, path, selection}]`: the value of each variable is
 /// read at the ancestor at `path`, above each representation.
-fn ctx_json(p: &Plan, f: u32, x: &crate::plan::Fetch) -> String {
+fn ctx_json(p: &Plan, f: u32, x: &super::plan::Fetch) -> String {
     if x.ctx.is_empty() {
         return String::new();
     }
@@ -1023,7 +1023,7 @@ pub fn summary(p: &Plan) -> String {
 pub fn render(p: &Plan, reqs: &[Request], json: bool) -> String {
     let mut out = String::new();
     if !json {
-        return crate::display::render(p, reqs);
+        return super::display::render(p, reqs);
     }
     out.push_str(&format!(
         "{{\"status\":{},\"fetches\":[",

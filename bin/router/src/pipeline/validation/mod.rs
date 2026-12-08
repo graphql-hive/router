@@ -21,6 +21,7 @@ use graphql_tools::validation::validate::validate;
 use tracing::{debug, warn, Instrument};
 use xxhash_rust::xxh3::Xxh3;
 pub mod defer_in_subscription_rule;
+pub mod fast;
 pub mod max_aliases_rule;
 pub mod max_defers_rule;
 pub mod max_depth_rule;
@@ -175,7 +176,7 @@ pub async fn validate_operation_with_cache(
     .await
 }
 
-/// fast-validate's errors, the same ones graphql-tools gives. `None` when it can't run here: no
+/// `fast`'s errors, the same ones graphql-tools gives. `None` when it can't run here: no
 /// fast schema (plugins are registered), an option it doesn't do, or a document only
 /// graphql-tools' parser takes.
 fn fast_validation(
@@ -188,11 +189,11 @@ fn fast_validation(
     if config.validation.disable_unknown_input_fields_validation {
         return None;
     }
-    let doc = fast_validate::parse(query).ok()?;
+    let doc = crate::pipeline::validation::fast::parse(query).ok()?;
     let limits = &config.limits;
-    let options = fast_validate::Options {
+    let options = crate::pipeline::validation::fast::Options {
         disable_int_value_range_validation: config.validation.disable_int_value_range_validation,
-        max_depth: limits.max_depth.as_ref().map(|c| fast_validate::MaxDepth {
+        max_depth: limits.max_depth.as_ref().map(|c| crate::pipeline::validation::fast::MaxDepth {
             n: c.n,
             ignore_introspection: c.ignore_introspection,
             flatten_fragments: c.flatten_fragments,
@@ -202,7 +203,7 @@ fn fast_validation(
         max_defers: limits.max_defers.as_ref().map(|c| c.n),
         max_aliases: limits.max_aliases.as_ref().map(|c| c.n),
     };
-    let errors = fast_validate::validate(schema, &doc, &options)
+    let errors = crate::pipeline::validation::fast::validate(schema, &doc, &options)
         .into_iter()
         .map(|e| ValidationError {
             locations: e

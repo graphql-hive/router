@@ -1,4 +1,4 @@
-//! GraphQL operation validation on fast-qp's lexer. Gives the same errors as
+//! GraphQL operation validation on the planner's lexer. Gives the same errors as
 //! `graphql_tools::validation::validate` with the router's plan: same messages, locations and
 //! order. The schema is built once from a graphql-tools schema document, operations never touch
 //! graphql-tools types. `to_graphql_tools` gives the graphql-tools document for code that

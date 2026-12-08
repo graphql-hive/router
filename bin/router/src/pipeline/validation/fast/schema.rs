@@ -2,8 +2,8 @@
 // graphql-tools: a type or a field by name is the first one defined, the directive map the
 // validator keeps is the last one, `directive_by_name` the first.
 
-use crate::doc::Ty;
-use fast_qp::lex::FxMap;
+use super::doc::Ty;
+use crate::query_planner::planner::lex::FxMap;
 use graphql_tools::static_graphql::schema as gs;
 
 pub const NONE: u32 = u32::MAX;

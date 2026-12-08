@@ -63,7 +63,7 @@ pub struct SupergraphOptions {
     /// Cache limits for this supergraph.
     /// Anything left unset inherits the router config's `cache.supergraph` value.
     pub cache: SupergraphCacheOverrides,
-    /// Validate operations with fast-validate instead of graphql-tools. The router turns it on
+    /// Validate operations with `pipeline::validation::fast` instead of graphql-tools. The router turns it on
     /// only when no plugins are registered, since plugin hooks take graphql-tools types.
     pub fast_validation: bool,
 }
@@ -138,8 +138,8 @@ pub struct SupergraphData {
     pub public_schema: PublicSchema,
     /// The fast planner's view of the supergraph, when it's on.
     pub fast_planner: Option<FastSchema>,
-    /// The consumer schema the way fast-validate reads it, see `SupergraphOptions::fast_validation`.
-    pub fast_validation: Option<fast_validate::Schema>,
+    /// The consumer schema the way `pipeline::validation::fast` reads it, see `SupergraphOptions::fast_validation`.
+    pub fast_validation: Option<crate::pipeline::validation::fast::Schema>,
 }
 
 /// A cheap, read-only snapshot of a [`Supergraph`] owner: the schema-derived data plus a clone
@@ -252,7 +252,7 @@ impl Supergraph {
 
         let fast_validation = options
             .fast_validation
-            .then(|| fast_validate::Schema::new(&consumer_schema.document));
+            .then(|| crate::pipeline::validation::fast::Schema::new(&consumer_schema.document));
 
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))

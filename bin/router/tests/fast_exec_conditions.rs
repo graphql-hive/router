@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use fast_qp::{op, plan, print, schema};
+use hive_router::query_planner::planner::{op, plan, print, schema};
 use hive_router::fast_exec::{Outgoing, Run};
 
 struct Env {

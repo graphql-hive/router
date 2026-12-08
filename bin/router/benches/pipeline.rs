@@ -1,4 +1,4 @@
-//! The new pipeline end to end, in process: fast-qp plans, fast-exec runs, subgraph bodies are
+//! The new pipeline end to end, in process: the planner plans, fast-exec runs, subgraph bodies are
 //! recorded once from the in-process bench subgraphs and replayed.
 //!
 //! ```text
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use fast_qp::{op, plan, print, schema};
+use hive_router::query_planner::planner::{op, plan, print, schema};
 use hive_router::fast_exec::{Outgoing, Run};
 
 struct Counting;
@@ -42,7 +42,7 @@ fn trace() {
     let frame = bt
         .lines()
         .filter(|l| {
-            (l.contains("hive_router::fast_exec::") || l.contains("fast_qp::"))
+            (l.contains("hive_router::fast_exec::") || l.contains("hive_router::query_planner::planner::"))
                 && !l.contains("alloc::")
                 && !l.contains("core::")
         })
@@ -405,9 +405,9 @@ fn replay(
 
 /// `REUSE=1` builds with entity reuse on
 fn build(
-    s: &fast_qp::schema::Schema,
-    p: &fast_qp::plan::Plan,
-    reqs: &[fast_qp::print::Request],
+    s: &hive_router::query_planner::planner::schema::Schema,
+    p: &hive_router::query_planner::planner::plan::Plan,
+    reqs: &[hive_router::query_planner::planner::print::Request],
 ) -> hive_router::fast_exec::Program {
     if std::env::var("REUSE").is_ok_and(|v| v == "1") {
         hive_router::fast_exec::build_with_reuse(s, p, reqs)

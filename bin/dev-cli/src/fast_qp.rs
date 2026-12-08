@@ -1,4 +1,4 @@
-use fast_qp::{check, op, plan, print, schema};
+use hive_router::query_planner::planner::{check, op, plan, print, schema};
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

@@ -1,9 +1,9 @@
 // When a fetch runs: the `@include`/`@skip` around its fields, read off the
 // planned selection (not the printed text).
 
-use crate::op::{Op, Span};
-use crate::plan::{cond_dirs, PKind, Plan};
-use crate::schema::{TypeId, NONE};
+use super::op::{Op, Span};
+use super::plan::{cond_dirs, PKind, Plan};
+use super::schema::{TypeId, NONE};
 
 /// Holds when variable `var` is `want`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Timing table for commit messages: parse+plan (parse is the normalization
 # step), print, emitted fields and requests per operation, best of 200.
-# usage: lib/fast-qp/bench.sh [fixture dir]
+# usage: bin/dev-cli/fast-qp-bench.sh [fixture dir]
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 F=${1:-$ROOT/bin/router/fixture}
 B=$ROOT/target/release/fast-qp

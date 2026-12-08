@@ -1,12 +1,12 @@
 // Runs graphql-tools' validation (with the router's rules) and ours on the same operations and
 // wants the same errors: messages, locations, order. Operations come from graphql-tools' rule
-// tests, the router's rule tests and e2e (tests/fixtures/ops.json, made by tests/harvest.py),
+// tests, the router's rule tests and e2e (validate_diff/ops.json, made by validate_diff/harvest.py),
 // plus the bench and wfg operations.
 //
 // graphql-tools reports a few rules out of hash maps, in random order. Errors with the same
 // code next to each other are compared sorted.
 
-use fast_validate::{MaxDepth, Options, Schema};
+use hive_router::pipeline::validation::fast::{MaxDepth, Options, Schema};
 use graphql_tools::parser::{parse_query, parse_schema};
 use graphql_tools::static_graphql::schema::Document as SchemaDoc;
 use graphql_tools::validation::rules::{
@@ -145,13 +145,13 @@ fn check(
         Ok(d) => d.into_static(),
         Err(_) => {
             report.gt_parse_failed += 1;
-            if fast_validate::parse(op).is_ok() {
+            if hive_router::pipeline::validation::fast::parse(op).is_ok() {
                 report.only_fast_parsed += 1;
             }
             return;
         }
     };
-    let doc = match fast_validate::parse(op) {
+    let doc = match hive_router::pipeline::validation::fast::parse(op) {
         Ok(d) => d,
         Err(e) => {
             report.failures.push(format!(
@@ -161,7 +161,7 @@ fn check(
         }
     };
     // the converted doc is what graphql-tools parsed, positions included, brace spans aside
-    let mut converted = fast_validate::to_graphql_tools(&doc);
+    let mut converted = hive_router::pipeline::validation::fast::to_graphql_tools(&doc);
     let mut parsed = gt_doc.clone();
     clear_spans(&mut converted);
     clear_spans(&mut parsed);
@@ -177,7 +177,7 @@ fn check(
             (e.error_code.to_string(), e.message, locs)
         })
         .collect();
-    let got: Vec<Err> = fast_validate::validate(&s.fast, &doc, opts)
+    let got: Vec<Err> = hive_router::pipeline::validation::fast::validate(&s.fast, &doc, opts)
         .into_iter()
         .map(|e| (e.code.to_string(), e.message, e.locations))
         .collect();
@@ -273,7 +273,7 @@ const EDGE: &[&str] = &[
 #[test]
 fn same_errors_as_graphql_tools() {
     let fixture: serde_json::Value =
-        serde_json::from_str(&repo("lib/fast-validate/tests/fixtures/ops.json")).unwrap();
+        serde_json::from_str(&repo("bin/router/tests/validate_diff/ops.json")).unwrap();
     let schemas = fixture["schemas"].as_object().unwrap();
     let cases = fixture["cases"].as_array().unwrap();
     let supergraphs = [

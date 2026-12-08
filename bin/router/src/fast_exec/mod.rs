@@ -1,4 +1,4 @@
-//! Runs fast-qp plans: subgraph bodies to client bytes without value trees.
+//! Runs the planner's plans: subgraph bodies to client bytes without value trees.
 //! See `docs/design/new-pipeline.md`.
 
 pub mod program;

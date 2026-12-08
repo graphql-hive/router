@@ -6,9 +6,9 @@
 // local part becomes a fragment "variant" printed as a named fragment, and the
 // parts that need another subgraph ("escapes") get replayed at each spread.
 
-use crate::lex::FxMap;
-use crate::op::{Op, Sel, Span};
-use crate::schema::{KeySel, Schema, Sg, TypeId, F_LIST, F_REQUIRES, LIST_SHIFT, NONE};
+use super::lex::FxMap;
+use super::op::{Op, Sel, Span};
+use super::schema::{KeySel, Schema, Sg, TypeId, F_LIST, F_REQUIRES, LIST_SHIFT, NONE};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PKind {

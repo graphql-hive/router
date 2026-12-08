@@ -1,9 +1,20 @@
-//! Plans as the router shows them: `plan_nodes`. The fast planner (`super::fast`) makes them.
+//! The planner: plans an operation straight from its text (`plan`), and the plans as the router
+//! shows them (`plan_nodes`), made from it by `super::fast`.
 
 use std::collections::HashMap;
 
+pub mod check;
+pub mod cond;
+pub mod display;
 pub mod error;
+pub mod lex;
+pub mod op;
+pub mod plan;
 pub mod plan_nodes;
+pub mod print;
+pub mod schema;
+#[cfg(test)]
+mod tests;
 
 pub static QUERY_PLAN_KIND: &str = "QueryPlan";
 

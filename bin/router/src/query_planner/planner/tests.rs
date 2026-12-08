@@ -1,6 +1,6 @@
 // Tiny hand-written supergraphs. Every test also runs the ownership/coverage checks.
 
-use crate::{check, op, plan, print, schema};
+use super::{check, op, plan, print, schema};
 
 const HEAD: &str = r#"
 schema { query: Query mutation: Mutation }

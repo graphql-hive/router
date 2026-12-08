@@ -7,7 +7,7 @@ use crate::executor::execution::plan::{write_cell_raw, Run};
 use crate::executor::projection::plan::layout::{EntryKind, Layout, KEY_WINDOW, NO_DUP};
 use crate::executor::response::storage::Cell;
 use crate::fast_exec::program::NO_FIELD;
-use fast_qp::schema::{TypeId, NONE};
+use crate::query_planner::planner::schema::{TypeId, NONE};
 
 /// `{"data":…,"errors":[…]}`; returns how many errors it wrote
 pub fn response(run: &mut Run, extensions: &[u8], out: &mut Vec<u8>) -> usize {

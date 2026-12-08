@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use fast_qp::lex::FxMap;
-use fast_qp::schema::{Schema, TypeId, NONE};
+use crate::query_planner::planner::lex::FxMap;
+use crate::query_planner::planner::schema::{Schema, TypeId, NONE};
 use futures::stream::BoxStream;
 use futures::stream::{FuturesUnordered, StreamExt};
 use http::HeaderMap;

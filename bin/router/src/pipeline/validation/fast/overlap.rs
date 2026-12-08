@@ -2,11 +2,11 @@
 // so the conflicts and their order come out the same. Two of its quirks stay: a nested conflict
 // points at the first field twice, and only the first side's sub-field positions are kept.
 
-use crate::doc::{Range, Sel, Ty};
-use crate::fmt::same_value;
-use crate::schema::{FieldDef, Schema, TypeDef, NONE};
-use crate::validate::V;
-use fast_qp::lex::FxMap;
+use super::doc::{Range, Sel, Ty};
+use super::fmt::same_value;
+use super::schema::{FieldDef, Schema, TypeDef, NONE};
+use super::validate::V;
+use crate::query_planner::planner::lex::FxMap;
 use std::rc::Rc;
 
 #[derive(Default)]
@@ -111,8 +111,8 @@ impl<'x, 'a> Overlap<'x, 'a> {
         if !parents_exclusive {
             if let (Some(p1), Some(p2)) = (cx.s.ty(e1.parent), cx.s.ty(e2.parent)) {
                 exclusive = p1.name != p2.name
-                    && p1.kind == crate::schema::Kind::Object
-                    && p2.kind == crate::schema::Kind::Object;
+                    && p1.kind == super::schema::Kind::Object
+                    && p2.kind == super::schema::Kind::Object;
             }
         }
         let simple = |msg: String| Conflict {
