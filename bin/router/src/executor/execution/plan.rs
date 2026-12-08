@@ -1660,6 +1660,11 @@ pub(crate) async fn run_query_plan<'p>(
                     affected,
                     entity.then_some(request),
                     masking,
+                    progress.is_none()
+                        && !matches!(
+                            program.requests[index].kind,
+                            crate::fast_exec::program::RequestKind::Query(_)
+                        ),
                 );
             }
             Completion::Invalid => {
@@ -2319,6 +2324,9 @@ fn subgraph_errors(
     affected: Option<&str>,
     entity: Option<u32>,
     masking: Option<&ErrorMaskingRuntime>,
+    // a path from the root (root or entity request) in a response without `@defer`: cut back
+    // to what the operation selects. The `@defer` writer cuts per part.
+    cut: bool,
 ) {
     let Ok(errors) = sonic_rs::from_slice::<Vec<GraphQLError>>(errors) else {
         return;
@@ -2331,6 +2339,9 @@ fn subgraph_errors(
         // `_entities.<i>.…` points at the entity target it's for
         if let Some(request) = entity {
             error.path = error.path.take().and_then(|p| target_path(run, request, p));
+        }
+        if cut {
+            crate::executor::projection::defer::cut_to_selection(run, &mut error);
         }
         error = error.add_subgraph_name(sg);
         if let Some(path) = affected {

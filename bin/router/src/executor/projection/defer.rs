@@ -884,6 +884,18 @@ impl Instance {
     }
 }
 
+/// An error's path cut back to what the operation selects, none when not even its first key
+/// is (a response without `@defer`: everything's in one part)
+pub(crate) fn cut_to_selection(run: &Run, error: &mut GraphQLError) {
+    let Some(path) = error_path(error) else {
+        return;
+    };
+    let matched = Incremental::matched_len(run, run.program.root_layout, NONE, path);
+    if matched < path.len() {
+        truncate_path(error, matched);
+    }
+}
+
 fn error_path(error: &GraphQLError) -> Option<&[Seg]> {
     error.path.as_ref().map(|p| p.segments.as_slice())
 }

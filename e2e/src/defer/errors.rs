@@ -128,7 +128,7 @@ async fn invalid_error_paths_are_dropped_or_cut_back() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"warehouse":{"id":"1"}},"errors":[{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}},{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}}],"pending":[{"id":"0","path":["warehouse"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"location":null},"errors":[{"message":"Unexpected error","path":["warehouse","location"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}}]}],"completed":[{"id":"0"}]}
-    inventory: query($_v0:ID!){warehouse(id: $_v0){id location}} {"_v0":"1"}
+    inventory: {warehouse(id:"1"){id location}}
     "#);
 }
 
