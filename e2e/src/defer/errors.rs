@@ -192,7 +192,7 @@ async fn list_item_errors_go_to_their_parts() {
             ),
             (
                 "products",
-                "relatedProducts{__typename id}",
+                "relatedProducts{id __typename}",
                 json!({
                     "data": { "_entities": [{ "relatedProducts": [
                         { "__typename": "Product", "id": "1" },
@@ -230,9 +230,9 @@ async fn list_item_errors_go_to_their_parts() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"me":{"favoriteProduct":{"id":"0","relatedProducts":[{"id":"1"},{"id":"2"},{"id":"3"}]}}},"pending":[{"id":"0","path":["me","favoriteProduct","relatedProducts",0]},{"id":"1","path":["me","favoriteProduct","relatedProducts",1]},{"id":"2","path":["me","favoriteProduct","relatedProducts",2]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":null},"errors":[{"message":"Unexpected error","path":["me","favoriteProduct","relatedProducts",0,"name"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products","affectedPath":"me.favoriteProduct.relatedProducts.@"}}]},{"id":"1","data":{"name":"Chair"}},{"id":"2","data":{"name":null},"errors":[{"message":"Unexpected error","path":["me","favoriteProduct","relatedProducts",2,"name"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products","affectedPath":"me.favoriteProduct.relatedProducts.@"}}]}],"completed":[{"id":"0"},{"id":"1"},{"id":"2"}]}
-    accounts: {me{favoriteProduct{__typename id}}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","id":"1"},{"__typename":"Product","id":"2"},{"__typename":"Product","id":"3"}]}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{relatedProducts{__typename id}}}} {"representations":[{"__typename":"Product","id":"0"}]}
+    accounts: {me{favoriteProduct{id __typename}}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","id":"1"},{"__typename":"Product","id":"2"},{"__typename":"Product","id":"3"}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{relatedProducts{id __typename}}}} {"representations":[{"__typename":"Product","id":"0"}]}
     "#);
 }
 

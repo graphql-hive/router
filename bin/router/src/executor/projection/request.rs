@@ -27,7 +27,7 @@ impl Run<'_, '_> {
         let mut count = 0u32;
         let typename = self.program.classes[alias.class as usize].typename;
         // never once something failed: what's in the response may be missing or partial
-        let reuse = alias.reuse.as_deref().filter(|_| self.s.error_count == 0);
+        let reuse = alias.reuse.as_deref().filter(|_| !self.s.failed);
         if let Some(reuse) = reuse {
             self.index_sources(alias, reuse);
         }

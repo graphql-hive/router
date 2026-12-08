@@ -237,6 +237,8 @@ pub struct Scratch {
     pub(crate) errors: Vec<u8>,
     /// How many errors `errors` has
     pub(crate) error_count: usize,
+    /// Something failed in this run, even when `@defer` already sent its errors
+    pub(crate) failed: bool,
     pub(crate) seen: FxMap<u64, u32>,
     /// Entity reuse: source objects by representation fingerprint, (source << 32) | first
     pub(crate) sources: FxMap<u64, u64>,
@@ -266,6 +268,7 @@ impl Scratch {
         }
         self.errors.clear();
         self.error_count = 0;
+        self.failed = false;
         self.seen.clear();
         self.parts.clear();
         self.parts_left.clear();
@@ -1161,6 +1164,7 @@ impl<'p, 's> Run<'p, 's> {
         }
         self.s.errors.extend_from_slice(error);
         self.s.error_count += 1;
+        self.s.failed = true;
     }
 
     fn merge(&mut self, i: u32, group: u32, data: Cell) {
@@ -1241,6 +1245,7 @@ impl<'p, 's> Run<'p, 's> {
             self.s.errors.push(b',');
         }
         self.s.error_count += 1;
+        self.s.failed = true;
         self.s.errors.extend_from_slice(b"{\"message\":");
         crate::fast_exec::program::json_string(&mut self.s.errors, message);
         self.s.errors.extend_from_slice(
