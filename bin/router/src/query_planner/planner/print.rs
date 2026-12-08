@@ -66,16 +66,24 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(Sg) -> usize) -> Vec<Reque
         // ponytail: a fetch with @fromContext values goes alone, so the executor can send one
         // request per group of values. Batch them (an alias per group) if it shows up.
         // fetches with @fromContext values batch only with each other
-        let same = out.last_mut().filter(|r| {
+        let batch = |r: &Request| {
             x.is_entity()
                 && r.entity
                 && r.sg == x.sg
                 && r.wave == x.wave
                 && r.defer == x.defer
                 && x.ctx.is_empty() == p.fetches[r.aliases[0].fetches[0] as usize].ctx.is_empty()
-                && (r.aliases.len() < max_aliases(x.sg)
-                    || r.aliases.iter().any(|a| a.body == body && x.ctx.is_empty()))
-        });
+        };
+        // the requests of this batch are the last ones: one with an alias of the same body
+        // takes it whatever the cap, else the last one with room
+        let group = out.iter().rev().take_while(|r| batch(r)).count();
+        let at = out.len() - group;
+        let shared = out[at..]
+            .iter()
+            .position(|r| x.ctx.is_empty() && r.aliases.iter().any(|a| a.body == body));
+        let room = (group > 0 && out[out.len() - 1].aliases.len() < max_aliases(x.sg))
+            .then(|| group - 1);
+        let same = shared.or(room).map(|i| &mut out[at + i]);
         let req = match same {
             Some(r) => r,
             None => {
