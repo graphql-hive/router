@@ -137,7 +137,8 @@ mod supergraph_e2e_tests {
         // introspection needs no subgraph resolution, so it works against this bare
         // (subgraph-less) test schema and can be reused verbatim after the reload below - any
         // difference in its result proves the swap took effect, and the old runtime's caches
-        // being untouched proves the new runtime doesn't share (or evict from) the old one's
+        // being untouched proves the new runtime doesn't share (or evict from) the old one's.
+        // It's answered without a plan, so the normalize cache is the one to look at.
         let introspect_query = r#"{ __type(name: "Query") { fields { name } } }"#;
 
         // wait for caches to populate
@@ -157,17 +158,13 @@ mod supergraph_e2e_tests {
                 .normalize_cache
                 .run_pending_tasks()
                 .await;
-            runtime_before_reload.plan_cache.run_pending_tasks().await;
-            if runtime_before_reload.plan_cache.entry_count() >= 1
-                && runtime_before_reload.normalize_cache.entry_count() >= 1
-            {
+            if runtime_before_reload.normalize_cache.entry_count() >= 1 {
                 break;
             }
 
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for caches to populate: plan={}, normalize={}",
-                runtime_before_reload.plan_cache.entry_count(),
+                "timed out waiting for caches to populate: normalize={}",
                 runtime_before_reload.normalize_cache.entry_count()
             );
             ntex::time::sleep(Duration::from_millis(50)).await;
@@ -177,9 +174,7 @@ mod supergraph_e2e_tests {
             .schema_state()
             .configured_runtime()
             .expect("configured runtime to exist");
-        let plan_entries_before_reload = runtime_before_reload.plan_cache.entry_count();
         let normalize_entries_before_reload = runtime_before_reload.normalize_cache.entry_count();
-        assert!(plan_entries_before_reload >= 1);
         assert!(normalize_entries_before_reload >= 1);
 
         mock1.remove();
@@ -224,7 +219,6 @@ mod supergraph_e2e_tests {
             .normalize_cache
             .run_pending_tasks()
             .await;
-        runtime_after_reload.plan_cache.run_pending_tasks().await;
 
         // the reload publishes a new runtime with its own, freshly built caches - it isn't the
         // same runtime whose cache we sampled above
@@ -233,21 +227,12 @@ mod supergraph_e2e_tests {
             &runtime_after_reload
         ));
         assert!(
-            runtime_after_reload.plan_cache.entry_count() >= 1,
-            "expected the new runtime's plan cache to be populated by the request above"
-        );
-        assert!(
             runtime_after_reload.normalize_cache.entry_count() >= 1,
             "expected the new runtime's normalize cache to be populated by the request above"
         );
 
         // the old runtime (and its caches) is untouched by the reload - nothing evicted or
         // rewrote its entries just because a new supergraph is now configured
-        assert_eq!(
-            runtime_before_reload.plan_cache.entry_count(),
-            plan_entries_before_reload,
-            "expected the old runtime's plan cache to be left alone by the reload"
-        );
         assert_eq!(
             runtime_before_reload.normalize_cache.entry_count(),
             normalize_entries_before_reload,
