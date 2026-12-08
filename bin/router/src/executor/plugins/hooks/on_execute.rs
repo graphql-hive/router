@@ -17,7 +17,7 @@ use crate::executor::plugin_trait::{
 };
 use crate::executor::request_context::RequestContextPluginApi;
 use crate::executor::response::graphql_error::GraphQLError;
-use crate::executor::response::value::Value;
+use crate::executor::response_data::ResponseData;
 use http::{HeaderName, HeaderValue};
 
 type RequestContextApi = RequestContextPluginApi<super::OnExecute>;
@@ -85,9 +85,6 @@ pub struct OnExecuteStartHookPayload<'exec> {
     /// It includes the details of the operation such as its name, type (query/mutation/subscription), etc.
     pub operation_for_plan: &'exec OperationDefinition,
 
-    /// The root value of the execution
-    /// Anything here will be merged into the execution result
-    pub data: Value<'exec>,
     /// Initial set of GraphQL errors in the execution result
     /// Any error passed here will be merged into the execution result errors list
     pub errors: Vec<GraphQLError>,
@@ -188,9 +185,8 @@ pub type OnExecuteStartHookResult<'exec> = StartHookResult<
 >;
 
 pub struct OnExecuteEndHookPayload<'exec> {
-    /// The final value of the execution result. This will be sent to the client as the "data" field in the GraphQL response.
-    /// Plugins can modify this value before proceeding, and the modified value will be sent to the client.
-    pub data: Value<'exec>,
+    /// The data the client gets, to read and change. See [`ResponseData`].
+    pub data: ResponseData<'exec>,
     /// The final list of GraphQL errors in the execution result.
     /// This will be sent to the client as the "errors" field in the GraphQL response.
     /// Plugins can modify this list before proceeding, and the modified list will be sent to the client.

@@ -1183,22 +1183,11 @@ impl<'p, 's> Run<'p, 's> {
 
     /// `finish` with the response's `extensions`, a JSON object (none when empty).
     pub fn finish_with(self, extensions: &[u8]) -> (Vec<u8>, usize) {
-        self.finish_masked(extensions, None)
+        self.finish_masked(extensions, None, None)
     }
 
-    /// `finish_with`, with the fields `rejected` marks written as null
-    pub(crate) fn finish_masked(
-        mut self,
-        extensions: &[u8],
-        rejected: Option<&crate::pipeline::trie::Trie>,
-    ) -> (Vec<u8>, usize) {
-        let hint = self
-            .program
-            .output_hint
-            .load(std::sync::atomic::Ordering::Relaxed) as usize;
-        // slack for the writer's word copies past the end, so the last one doesn't double it
-        let mut out = Vec::with_capacity(hint + 64);
-        // no root data: the root fields are written as missing (null, or nothing when skipped)
+    /// No root data: the root fields are written as missing (null, or nothing when skipped)
+    pub(crate) fn ensure_root(&mut self) {
         if !matches!(self.root, Cell::Object { .. }) {
             let class = self.program.root_class;
             let first = self
@@ -1206,8 +1195,24 @@ impl<'p, 's> Run<'p, 's> {
                 .object(self.program.widths[class as usize] as usize);
             self.root = Cell::Object { class, first };
         }
+    }
+
+    /// `finish_with`, with the fields `rejected` marks written as null
+    pub(crate) fn finish_masked(
+        mut self,
+        extensions: &[u8],
+        rejected: Option<&crate::pipeline::trie::Trie>,
+        patches: Option<&crate::executor::projection::response::Patch>,
+    ) -> (Vec<u8>, usize) {
+        let hint = self
+            .program
+            .output_hint
+            .load(std::sync::atomic::Ordering::Relaxed) as usize;
+        // slack for the writer's word copies past the end, so the last one doesn't double it
+        let mut out = Vec::with_capacity(hint + 64);
+        self.ensure_root();
         let error_count = crate::executor::projection::response::response(
-            &mut self, extensions, rejected, &mut out,
+            &self, extensions, rejected, patches, &mut out,
         );
         self.program
             .output_hint
@@ -1317,26 +1322,71 @@ fn write_wave_vars(
 
 // ---- the transport around a run -------------------------------------------------------------
 
-/// Runs the request: sends each subgraph request once nothing it waits for is left, and
-/// writes the client response when all are done.
+/// A run with every subgraph answered, the response not written yet
+pub(crate) struct Executed<'p, 's> {
+    pub(crate) run: Run<'p, 's>,
+    /// The response's `extensions`, a JSON object (empty when there are none)
+    pub(crate) extensions: Vec<u8>,
+    pub(crate) response_headers: ResponseHeaderAggregator,
+    with_bytes: usize,
+    /// `cache-control` is final already (plugins saw it)
+    finalized: bool,
+}
+
+impl Executed<'_, '_> {
+    /// `cache-control` from what the subgraphs said, stricter for mutations and errors
+    pub(crate) fn finalize_headers(&mut self, errors: bool) {
+        cache_control::finalize(
+            &mut self.response_headers,
+            self.run.program.mutation || errors,
+            self.with_bytes,
+        );
+        self.finalized = true;
+    }
+
+    /// Writes the response, with what plugins changed in `patches`
+    pub(crate) fn finish(
+        mut self,
+        rejected: Option<&crate::pipeline::trie::Trie<'_>>,
+        patches: Option<&crate::executor::projection::response::Patch>,
+        response_header_sink: &ResponseHeaderSink,
+    ) -> PlanExecutionOutput {
+        let data_is_null = self.run.data_is_null();
+        let mutation = self.run.program.mutation;
+        let (body, error_count) = self.run.finish_masked(&self.extensions, rejected, patches);
+        summary::record(|s| s.set_partial_response(error_count > 0 && !data_is_null));
+        if !self.finalized {
+            cache_control::finalize(
+                &mut self.response_headers,
+                mutation || error_count > 0,
+                self.with_bytes,
+            );
+        }
+        response_header_sink.store(self.response_headers);
+        PlanExecutionOutput {
+            body,
+            error_count,
+            status_code: StatusCode::OK,
+        }
+    }
+}
+
+/// Runs the plan: sends the subgraph requests and merges what they answer
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_query_plan(
-    program: &Program,
-    fast: &FastSchema,
-    variables: &[u8],
+pub(crate) async fn run_query_plan<'p>(
+    program: &'p Program,
+    fast: &'p FastSchema,
+    variables: &'p [u8],
     supergraph: &SelectedSupergraph,
     shared_state: &RouterSharedState,
     client_request: &ClientRequestDetails<'_>,
     connection_fingerprint: Option<ConnectionFingerprint>,
-    response_header_sink: &ResponseHeaderSink,
     // the plan for `extensions.queryPlan`, as JSON
     query_plan: Option<&[u8]>,
     // members of `extensions` every subgraph request gets (forwarded JWT claims), as JSON
     request_extensions: Option<&[u8]>,
     plugin_req_state: Option<&PluginRequestState<'_>>,
-    // fields plugins took out of the operation, written as null
-    rejected: Option<&crate::pipeline::trie::Trie<'_>>,
-) -> Result<PlanExecutionOutput, PipelineError> {
+) -> Result<Executed<'p, 'static>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
     // with plugins, errors are masked after their hooks saw them
@@ -1511,19 +1561,13 @@ pub(crate) async fn execute_query_plan(
     if let Some(plan) = query_plan {
         with_query_plan(&mut extensions, plan);
     }
-    let data_is_null = run.data_is_null();
-    let (body, error_count) = run.finish_masked(&extensions, rejected);
-    summary::record(|s| s.set_partial_response(error_count > 0 && !data_is_null));
-    cache_control::finalize(
-        &mut response_headers,
-        program.mutation || error_count > 0,
+    run.ensure_root();
+    Ok(Executed {
+        run,
+        extensions,
+        response_headers,
         with_bytes,
-    );
-    response_header_sink.store(response_headers);
-    Ok(PlanExecutionOutput {
-        body,
-        error_count,
-        status_code: StatusCode::OK,
+        finalized: false,
     })
 }
 

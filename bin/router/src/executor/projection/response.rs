@@ -5,39 +5,24 @@
 
 use crate::executor::execution::plan::{write_cell_raw, Run};
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::projection::plan::layout::{EntryKind, Layout, KEY_WINDOW, NO_DUP};
+use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, KEY_WINDOW, NO_DUP};
 use crate::executor::response::storage::Cell;
 use crate::fast_exec::program::NO_FIELD;
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 
 /// `{"data":…,"errors":[…]}`; returns how many errors it wrote. The fields `rejected` marks
-/// (what plugins took out of the operation) are written as null.
+/// (what plugins took out of the operation) are written as null, `patches` (what plugins
+/// changed in the data) as they say.
 pub(crate) fn response(
-    run: &mut Run,
+    run: &Run,
     extensions: &[u8],
     rejected: Option<&Trie>,
+    patches: Option<&Patch>,
     out: &mut Vec<u8>,
 ) -> usize {
     out.extend_from_slice(b"{\"data\":");
-    let mut w = Writer {
-        run,
-        enum_errors: 0,
-        rejected,
-    };
-    let root = w.run.root;
-    let layout = w.run.program.root_layout;
-    let ty = w.run.program.root_ty;
-    let at = rejected.map(|_| PathIndex::root());
-    match root {
-        Cell::Object { first, .. } => {
-            if w.object(layout, ty, first, at, out).is_err() {
-                out.extend_from_slice(b"null");
-            }
-        }
-        _ => out.extend_from_slice(b"null"),
-    }
-    let enum_errors = w.enum_errors;
+    let enum_errors = data(run, rejected, patches, out);
     let errors = &run.s.errors;
     if !errors.is_empty() || enum_errors > 0 {
         out.extend_from_slice(b",\"errors\":[");
@@ -56,6 +41,164 @@ pub(crate) fn response(
     }
     out.push(b'}');
     run.s.error_count + enum_errors as usize
+}
+
+/// Only what goes under `data`; returns how many enum values it nulled for being invalid
+pub(crate) fn data(
+    run: &Run,
+    rejected: Option<&Trie>,
+    patches: Option<&Patch>,
+    out: &mut Vec<u8>,
+) -> u32 {
+    if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
+        out.extend_from_slice(b"null");
+        return 0;
+    }
+    let mut w = Writer {
+        run,
+        enum_errors: 0,
+        rejected,
+    };
+    let at = rejected.map(|_| PathIndex::root());
+    match run.root {
+        Cell::Object { first, .. } => {
+            let (layout, ty) = (run.program.root_layout, run.program.root_ty);
+            // without patches the writer is built without their checks
+            let written = match patches {
+                Some(_) => w.object::<true>(layout, ty, first, at, patches, out),
+                None => w.object::<false>(layout, ty, first, at, None, out),
+            };
+            if written.is_err() {
+                out.extend_from_slice(b"null");
+            }
+        }
+        _ => out.extend_from_slice(b"null"),
+    }
+    w.enum_errors
+}
+
+/// What plugins changed in the data, as a tree of response keys and list indexes. The writer
+/// follows it next to the data and writes the changes in place.
+#[derive(Default)]
+pub(crate) struct Patch {
+    pub(crate) change: Option<Change>,
+    children: Vec<(PatchKey, Patch)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum PatchKey {
+    Key(Box<str>),
+    Index(u32),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Change {
+    /// Null, bubbling up from a Non-Null place like a subgraph null does
+    Null,
+    /// A scalar or enum value, as JSON
+    Json(Box<[u8]>),
+}
+
+impl Patch {
+    /// A later change at the same path replaces the earlier one
+    pub(crate) fn insert(&mut self, path: &[PatchKey], change: Change) {
+        let mut node = self;
+        for k in path {
+            let i = match node.children.iter().position(|(c, _)| c == k) {
+                Some(i) => i,
+                None => {
+                    node.children.push((k.clone(), Patch::default()));
+                    node.children.len() - 1
+                }
+            };
+            node = &mut node.children[i].1;
+        }
+        node.change = Some(change);
+    }
+
+    fn key(&self, key: &str) -> Option<&Patch> {
+        self.children
+            .iter()
+            .find(|(k, _)| matches!(k, PatchKey::Key(k) if &**k == key))
+            .map(|(_, p)| p)
+    }
+
+    fn index(&self, i: u32) -> Option<&Patch> {
+        self.children
+            .iter()
+            .find(|(k, _)| *k == PatchKey::Index(i))
+            .map(|(_, p)| p)
+    }
+}
+
+/// The entries the writer writes for an object of type `ty` with `layout`, in order
+pub(crate) fn visible_entries<'p>(run: &Run<'p, '_>, layout: u32, ty: TypeId) -> Vec<&'p Entry> {
+    let program = run.program;
+    let l: &Layout = &program.layouts[layout as usize];
+    let mut seen = vec![false; l.dups as usize];
+    l.entries
+        .iter()
+        .filter(|e| {
+            if e.cond != 0 && !run.s.cond_ok[e.cond as usize] {
+                return false;
+            }
+            if e.types != 0 && program.guards[e.types as usize].binary_search(&ty).is_err() {
+                return false;
+            }
+            if e.dup != NO_DUP {
+                return !std::mem::replace(&mut seen[e.dup as usize], true);
+            }
+            true
+        })
+        .collect()
+}
+
+/// The layout and concrete type of the object `e` holds, `None` when it's written as null
+#[inline(always)]
+pub(crate) fn object_type(run: &Run, e: &Entry, class: u32, first: u32) -> Option<(u32, TypeId)> {
+    let program = run.program;
+    let children = &program.children[e.child as usize];
+    if children.ty == NONE {
+        return None;
+    }
+    let schema = run.schema;
+    let types = schema.possible_all(children.ty);
+    if types.len() == 1 {
+        return Some((children.layout, types[0]));
+    }
+    let tn = program.classes[class as usize].typename;
+    let name = if tn == NO_FIELD {
+        None
+    } else {
+        run.arena
+            .plain_str(run.arena.cells[(first + tn as u32) as usize])
+    };
+    // an interface object subgraph names the interface itself: write what doesn't hang on the
+    // object type. An interface nothing implements never has a value, so it stays null
+    let found = name.and_then(|n| {
+        types
+            .iter()
+            .copied()
+            .find(|&t| schema.type_name(t).as_bytes() == n)
+            .or_else(|| {
+                (!types.is_empty() && schema.type_name(children.ty).as_bytes() == n)
+                    .then_some(children.ty)
+            })
+    });
+    // an @inaccessible type is never shown to clients: null, like an unknown one
+    match found {
+        Some(t) if !schema.types[t as usize].hidden => Some((children.layout, t)),
+        _ => None,
+    }
+}
+
+/// Whether the enum value in `cell` is one `e`'s enum has; others are written as null
+#[inline(always)]
+pub(crate) fn valid_enum(run: &Run, e: &Entry, cell: Cell) -> bool {
+    let values = &run.program.enums[e.child as usize];
+    run.arena
+        .raw(cell)
+        .is_some_and(|v| values.iter().any(|a| &**a == v))
 }
 
 /// Whether the root's fields `done` picks make `data` null. Only for mutations, between their
@@ -81,7 +224,9 @@ pub fn root_is_null(run: &Run, done: impl Fn(u16) -> bool) -> bool {
             _ => Cell::Missing,
         };
         scratch.clear();
-        if w.value(e, cell, 0, None, &mut scratch).is_err() {
+        if w.value::<false>(e, cell, 0, None, None, &mut scratch)
+            .is_err()
+        {
             return true;
         }
     }
@@ -98,13 +243,15 @@ struct Writer<'r, 'p, 's> {
 struct Null;
 
 impl Writer<'_, '_, '_> {
-    fn object(
+    fn object<const PATCHED: bool>(
         &mut self,
         layout: u32,
         ty: TypeId,
         first: u32,
         // where this object is in `rejected`, `None` when nothing under it is
         at: Option<PathIndex>,
+        // what plugins changed under this object
+        patch: Option<&Patch>,
         out: &mut Vec<u8>,
     ) -> Result<(), Null> {
         let program = self.run.program;
@@ -169,12 +316,26 @@ impl Writer<'_, '_, '_> {
                     }
                 }
             }
+            let mut changed = None;
+            if let Some(p) = patch.filter(|_| PATCHED).and_then(|p| p.key(entry_key(e))) {
+                match &p.change {
+                    Some(Change::Null) => cell = Cell::Missing,
+                    Some(Change::Json(json)) => {
+                        out.extend_from_slice(json);
+                        continue;
+                    }
+                    None => changed = Some(p),
+                }
+            }
             // most entries: a scalar the subgraph sent, copied as it is
             if let (EntryKind::Scalar, 0, Cell::Raw(span)) = (e.kind, e.depth, cell) {
                 put(out, self.run.arena.json(span));
                 continue;
             }
-            if self.value(e, cell, 0, below, out).is_err() {
+            if self
+                .value::<PATCHED>(e, cell, 0, below, changed, out)
+                .is_err()
+            {
                 out.truncate(mark);
                 return Err(Null);
             }
@@ -190,12 +351,13 @@ impl Writer<'_, '_, '_> {
     }
 
     /// Writes `cell` at list level `level` of entry `e`.
-    fn value(
+    fn value<const PATCHED: bool>(
         &mut self,
-        e: &crate::executor::projection::plan::layout::Entry,
+        e: &Entry,
         cell: Cell,
         level: u8,
         at: Option<PathIndex>,
+        patch: Option<&Patch>,
         out: &mut Vec<u8>,
     ) -> Result<(), Null> {
         let non_null = e.non_null & (1 << level) != 0;
@@ -216,8 +378,22 @@ impl Writer<'_, '_, '_> {
                     if i > 0 {
                         out.push(b',');
                     }
-                    let item = self.run.arena.items[(start + i) as usize];
-                    if self.value(e, item, level + 1, at, out).is_err() {
+                    let mut item = self.run.arena.items[(start + i) as usize];
+                    let mut changed = None;
+                    if let Some(p) = patch.filter(|_| PATCHED).and_then(|p| p.index(i)) {
+                        match &p.change {
+                            Some(Change::Null) => item = Cell::Missing,
+                            Some(Change::Json(json)) => {
+                                out.extend_from_slice(json);
+                                continue;
+                            }
+                            None => changed = Some(p),
+                        }
+                    }
+                    if self
+                        .value::<PATCHED>(e, item, level + 1, at, changed, out)
+                        .is_err()
+                    {
                         out.truncate(mark);
                         return null(out);
                     }
@@ -227,46 +403,11 @@ impl Writer<'_, '_, '_> {
             }
             _ if level < e.depth => null(out),
             Cell::Object { class, first } if e.kind == EntryKind::Object => {
-                let program = self.run.program;
-                let children = &program.children[e.child as usize];
-                if children.ty == NONE {
+                let Some((layout, ty)) = object_type(self.run, e, class, first) else {
                     return null(out);
-                }
-                let schema = self.run.schema;
-                let types = schema.possible_all(children.ty);
-                let layout = children.layout;
-                let ty = if types.len() == 1 {
-                    types[0]
-                } else {
-                    let tn = program.classes[class as usize].typename;
-                    let name = if tn == NO_FIELD {
-                        None
-                    } else {
-                        self.run
-                            .arena
-                            .plain_str(self.run.arena.cells[(first + tn as u32) as usize])
-                    };
-                    // an interface object subgraph names the interface itself: write what
-                    // doesn't hang on the object type. An interface nothing implements never has a
-                    // value, so it stays null
-                    let found = name.and_then(|n| {
-                        types
-                            .iter()
-                            .copied()
-                            .find(|&t| schema.type_name(t).as_bytes() == n)
-                            .or_else(|| {
-                                (!types.is_empty() && schema.type_name(children.ty).as_bytes() == n)
-                                    .then_some(children.ty)
-                            })
-                    });
-                    // an @inaccessible type is never shown to clients: null, like an unknown one
-                    match found {
-                        Some(t) if !schema.types[t as usize].hidden => t,
-                        _ => return null(out),
-                    }
                 };
                 let mark = out.len();
-                match self.object(layout, ty, first, at, out) {
+                match self.object::<PATCHED>(layout, ty, first, at, patch, out) {
                     Ok(()) => Ok(()),
                     Err(Null) => {
                         out.truncate(mark);
@@ -275,13 +416,7 @@ impl Writer<'_, '_, '_> {
                 }
             }
             Cell::Raw(_) if e.kind == EntryKind::Enum => {
-                let values = &self.run.program.enums[e.child as usize];
-                let ok = self
-                    .run
-                    .arena
-                    .raw(cell)
-                    .is_some_and(|v| values.iter().any(|a| &**a == v));
-                if ok {
+                if valid_enum(self.run, e, cell) {
                     write_cell_raw(&self.run.arena, cell, out);
                     Ok(())
                 } else {
@@ -305,7 +440,7 @@ impl Writer<'_, '_, '_> {
 }
 
 /// An entry's response key, read back from its `,"key":`
-fn entry_key(e: &crate::executor::projection::plan::layout::Entry) -> &str {
+pub(crate) fn entry_key(e: &Entry) -> &str {
     let quoted = match &e.long_key {
         Some(k) => &k[..],
         None => &e.key[..e.key_len as usize],

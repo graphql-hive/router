@@ -6,7 +6,7 @@ use tracing::Instrument;
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{
-    execute_query_plan, CoerceVariablesPayload, PlanExecutionOutput, QueryPlanExecutionResult,
+    run_query_plan, CoerceVariablesPayload, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
@@ -21,8 +21,8 @@ use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
 use crate::executor::response::graphql_error::GraphQLError;
-use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::value::Value;
+use crate::executor::response_data::ResponseData;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::trie::Trie;
@@ -156,7 +156,6 @@ pub async fn execute_plan<'exec>(
                     context: &state.context,
                     request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
                     operation_for_plan: &planned_request.operation_for_plan,
-                    data: Value::Object(Vec::new()),
                     errors: Vec::new(),
                     extensions: HashMap::new(),
                     variable_values: &planned_request.variable_payload.variables_map,
@@ -174,11 +173,6 @@ pub async fn execute_plan<'exec>(
             }
             None => None,
         };
-        if let Some((start, _)) = &plugins {
-            if !matches!(&start.data, Value::Object(fields) if fields.is_empty()) {
-                return Err(not_ported("data set in on_execute's start"));
-            }
-        }
 
         let rejected = planned_request.rejected.as_ref().map(|(paths, _)| {
             let paths: Vec<Vec<PathSegment>> = paths
@@ -194,7 +188,7 @@ pub async fn execute_plan<'exec>(
                 .collect();
             Trie::from_paths(&paths)
         });
-        let output = execute_query_plan(
+        let executed = run_query_plan(
             &planned_request.program,
             fast,
             &variables,
@@ -202,16 +196,14 @@ pub async fn execute_plan<'exec>(
             app_state,
             &planned_request.client_request_details,
             planned_request.connection_fingerprint,
-            &response_header_sink,
             query_plan,
             request_extensions.as_deref(),
             planned_request.plugin_req_state.as_ref(),
-            rejected.as_ref(),
         )
         .await?;
         let output = match (plugins, &planned_request.plugin_req_state) {
             (Some((start, callbacks)), Some(state)) => finish_with_plugins(
-                output,
+                executed,
                 // the filters' errors come first
                 planned_request
                     .rejected
@@ -225,10 +217,10 @@ pub async fn execute_plan<'exec>(
                 callbacks,
                 state,
                 supergraph.runtime.error_masking.as_ref().as_ref(),
-                planned_request.program.mutation,
+                rejected.as_ref(),
                 &response_header_sink,
             ),
-            _ => output,
+            _ => executed.finish(rejected.as_ref(), None, &response_header_sink),
         };
         if output.error_count > 0 {
             let recorder = app_state
@@ -295,42 +287,42 @@ fn on_execute_output(
     }
 }
 
-/// The written response read back for the plugins: the start hooks' errors and extensions go
-/// in, the end hooks and `on_graphql_error` see it, then it's masked and written again.
-// ponytail: a parse and a write per request with plugins, a patch list the writer applies
-// would skip both (docs/design/fast-planner/plugin-api.md, `ResponseData`)
+/// The run's errors and extensions go to the plugins with the start hooks' ones, the end hooks
+/// read and change the data in place, `on_graphql_error` sees the errors, then they're masked
+/// and the response is written with the plugins' changes.
 #[allow(clippy::too_many_arguments)]
 fn finish_with_plugins<'exec>(
-    output: PlanExecutionOutput,
+    mut executed: Executed<'exec, 'static>,
     mut errors: Vec<GraphQLError>,
     mut extensions: HashMap<String, sonic_rs::Value>,
     callbacks: Vec<OnExecuteEndCallback<'exec>>,
     state: &'exec PluginRequestState<'exec>,
     masking: Option<&ErrorMaskingRuntime>,
-    mutation: bool,
+    rejected: Option<&Trie>,
     response_header_sink: &ResponseHeaderSink,
 ) -> PlanExecutionOutput {
-    let size = output.body.len();
-    // `data` points into these bytes, they're kept until the body is written again
-    let bytes = bytes::Bytes::from(output.body);
-    let Ok(response) = SubgraphResponse::deserialize_from_bytes(bytes.clone(), None) else {
-        return PlanExecutionOutput {
-            body: bytes.to_vec(),
-            ..output
-        };
-    };
-    errors.extend(response.errors.unwrap_or_default());
-    if let Ok(written) = sonic_rs::get(&bytes, &["extensions"]) {
+    let run_errors = &executed.run.s.errors;
+    if !run_errors.is_empty() {
+        let mut list = Vec::with_capacity(run_errors.len() + 2);
+        list.push(b'[');
+        list.extend_from_slice(run_errors);
+        list.push(b']');
+        errors.extend(sonic_rs::from_slice::<Vec<GraphQLError>>(&list).unwrap_or_default());
+    }
+    if !executed.extensions.is_empty() {
         let written: HashMap<String, sonic_rs::Value> =
-            sonic_rs::from_str(written.as_raw_str()).unwrap_or_default();
+            sonic_rs::from_slice(&executed.extensions).unwrap_or_default();
         extensions.extend(written);
     }
-    let mut data = response.data;
-    let mut response_headers = response_header_sink.take();
+    let mutation = executed.run.program.mutation;
+    executed.finalize_headers(!errors.is_empty());
+    let mut response_headers = std::mem::take(&mut executed.response_headers);
+    let mut patches = None;
 
     if !callbacks.is_empty() {
+        let size = executed.run.arena.bodies.iter().map(|b| b.len()).sum();
         let mut payload = OnExecuteEndHookPayload {
-            data,
+            data: ResponseData::new(executed.run),
             errors,
             extensions,
             request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
@@ -348,8 +340,11 @@ fn finish_with_plugins<'exec>(
                 return on_execute_output(response, response_header_sink);
             }
         }
-        data = payload.data;
+        let (run, changes, data_errors) = payload.data.into_parts();
+        executed.run = run;
+        patches = changes;
         errors = payload.errors;
+        errors.extend(data_errors);
         extensions = payload.extensions;
         response_headers = payload.response_headers;
         // plugins can make the policy stricter, never cacheable for mutations or errors
@@ -357,10 +352,9 @@ fn finish_with_plugins<'exec>(
             cache_control::finalize(&mut response_headers, true, 0);
         }
     }
-    response_header_sink.store(response_headers);
+    executed.response_headers = response_headers;
 
-    let error_count = errors.len();
-    let mut status_code = output.status_code;
+    let mut status_code = http::StatusCode::OK;
     if !errors.is_empty() {
         (errors, status_code) = handle_graphql_errors_with_plugins(
             state.plugins.as_ref(),
@@ -373,28 +367,24 @@ fn finish_with_plugins<'exec>(
     if let Some(masking) = masking {
         errors.iter_mut().for_each(|error| masking.apply(error));
     }
-
-    #[derive(serde::Serialize)]
-    struct Body<'r, 'a> {
-        data: &'r Value<'a>,
-        #[serde(skip_serializing_if = "<[_]>::is_empty")]
-        errors: &'r [GraphQLError],
-        #[serde(skip_serializing_if = "HashMap::is_empty")]
-        extensions: &'r HashMap<String, sonic_rs::Value>,
+    // the errors and extensions as the writer writes them
+    let s = &mut executed.run.s;
+    s.errors.clear();
+    for (i, error) in errors.iter().enumerate() {
+        if i > 0 {
+            s.errors.push(b',');
+        }
+        let _ = sonic_rs::to_writer(&mut s.errors, error);
     }
-    let body = sonic_rs::to_vec(&Body {
-        data: &data,
-        errors: &errors,
-        extensions: &extensions,
-    })
-    .unwrap_or_default();
-    drop(data);
-    drop(bytes);
-    PlanExecutionOutput {
-        body,
-        error_count,
-        status_code,
-    }
+    s.error_count = errors.len();
+    executed.extensions = if extensions.is_empty() {
+        Vec::new()
+    } else {
+        sonic_rs::to_vec(&extensions).unwrap_or_default()
+    };
+    let mut output = executed.finish(rejected, patches.as_ref(), response_header_sink);
+    output.status_code = status_code;
+    output
 }
 
 /// Puts the response's errors on the operation's span and in the error metrics. They're read

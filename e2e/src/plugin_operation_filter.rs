@@ -6,6 +6,7 @@ mod plugin_operation_filter_e2e_tests {
         graphql_tools::validation::utils::ValidationError,
         plugins::{
             hooks::{
+                on_execute::{OnExecuteStartHookPayload, OnExecuteStartHookResult},
                 on_graphql_analysis::{
                     OnGraphqlAnalysisHookPayload, OnGraphqlAnalysisHookResult, Selection,
                 },
@@ -14,7 +15,8 @@ mod plugin_operation_filter_e2e_tests {
                 },
                 on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
             },
-            plugin_trait::{RouterPlugin, StartHookPayload},
+            plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
+            response_data::{DataEditError, DataKind},
         },
         GraphQLError,
     };
@@ -183,5 +185,101 @@ mod plugin_operation_filter_e2e_tests {
             .await;
         let message = unknown["errors"][0]["message"].as_str().unwrap();
         assert!(message.contains("nope"), "{unknown}");
+    }
+
+    // changes data in on_execute's end: `User.name` to null with an error, `Product.name`
+    // to a new value, the first product's non-null `upc` to null (the item bubbles)
+    #[derive(Default)]
+    struct DataPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for DataPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_data"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_execute<'exec>(
+            &'exec self,
+            payload: OnExecuteStartHookPayload<'exec>,
+        ) -> OnExecuteStartHookResult<'exec> {
+            payload.on_end(|mut payload| {
+                let mut seen = Vec::new();
+                payload.data.walk_objects(|object| {
+                    seen.push(object.type_name().to_string());
+                    if object.is_a("User") {
+                        let mut name = object.field_mut("name").unwrap();
+                        assert_eq!(name.view().kind(), DataKind::String);
+                        name.set_null_with_error("private");
+                    }
+                    if object.is_a("Product") {
+                        let mut name = object.field_mut("name").unwrap();
+                        assert_eq!(name.set(json!({"a": 1})), Err(DataEditError::WrongType));
+                        name.set("renamed").unwrap();
+                    }
+                });
+                let mut root = payload.data.root_mut().unwrap();
+                let mut top = root.field_mut("topProducts").unwrap();
+                let mut list = top.as_list_mut().unwrap();
+                assert_eq!(list.len(), 2);
+                let mut first = list.item_mut(0).unwrap();
+                let mut product = first.as_object_mut().unwrap();
+                product.field_mut("upc").unwrap().set_null();
+                payload.add_extension("seen", seen);
+                payload.proceed()
+            })
+        }
+    }
+
+    #[ntex::test]
+    async fn plugins_change_data_in_place() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_data:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<DataPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let body = router
+            .send_graphql_request(
+                "{ me { id name } topProducts(first: 2) { upc name } }",
+                None,
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        let second = body["data"]["topProducts"][1]["upc"].clone();
+        assert_eq!(
+            body["data"],
+            json!({
+                "me": { "id": "1", "name": null },
+                "topProducts": [null, { "upc": second, "name": "renamed" }]
+            }),
+            "{body}"
+        );
+        assert_eq!(body["errors"][0]["message"], "private", "{body}");
+        assert_eq!(body["errors"][0]["path"], json!(["me", "name"]), "{body}");
+        assert_eq!(
+            body["extensions"]["seen"],
+            json!(["Query", "User", "Product", "Product"]),
+            "{body}"
+        );
     }
 }
