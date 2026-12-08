@@ -3697,33 +3697,33 @@ mod issues_e2e_tests {
             "__batch_reps_0": [
               {
                 "__typename": "Product",
+                "upc": "p1",
                 "category": {
                   "averagePrice": 15
-                },
-                "upc": "p1"
+                }
               },
               {
                 "__typename": "Product",
+                "upc": "p2",
                 "category": {
                   "averagePrice": 8
-                },
-                "upc": "p2"
+                }
               }
             ],
             "__batch_reps_1": [
               {
                 "__typename": "Product",
+                "upc": "p1",
                 "category": {
                   "averagePrice": 30
-                },
-                "upc": "p1"
+                }
               },
               {
                 "__typename": "Product",
+                "upc": "p2",
                 "category": {
                   "averagePrice": 16
-                },
-                "upc": "p2"
+                }
               }
             ]
           }
@@ -3882,7 +3882,7 @@ mod issues_e2e_tests {
         insta::assert_snapshot!(called.join("\n"), @r#"
         /search 
         /catalog {"__typename":"Cat","id":"c1"} {"__typename":"Dog","id":"d1"}
-        /ranking {"__typename":"Listing","pet":{"__typename":"Cat","whiskers":12},"id":"l1"} {"__typename":"Listing","pet":{"__typename":"Dog","tricks":3},"id":"l2"} {"__typename":"Listing","pet":{"__typename":"Bird"},"id":"l3"}
+        /ranking {"__typename":"Listing","id":"l1","pet":{"__typename":"Cat","whiskers":12}} {"__typename":"Listing","id":"l2","pet":{"__typename":"Dog","tricks":3}} {"__typename":"Listing","id":"l3","pet":{"__typename":"Bird"}}
         "#);
     }
 
@@ -4037,9 +4037,9 @@ mod issues_e2e_tests {
         }
 
         insta::assert_snapshot!(results.join("\n"), @r#"
-        x=true y=true => [{"__typename":"Node","price":11,"id":"c1"},{"__typename":"Node","price":33,"id":"d1"}] [{"__typename":"Node","price":11,"id":"c1"}]
-        x=true y=false => [{"__typename":"Node","price":11,"id":"c1"},{"__typename":"Node","price":33,"id":"d1"}]
-        x=false y=true => [{"__typename":"Node","price":11,"id":"c1"}]
+        x=true y=true => [{"__typename":"Node","id":"c1","price":11},{"__typename":"Node","id":"d1","price":33}]
+        x=true y=false => [{"__typename":"Node","id":"c1","price":11},{"__typename":"Node","id":"d1","price":33}]
+        x=false y=true => [{"__typename":"Node","id":"c1","price":11}]
         x=false y=false =>
         "#);
     }
@@ -4386,7 +4386,7 @@ mod issues_e2e_tests {
         let response = router
             .send_graphql_request(query, Some(sonic_rs::json!({ "b": false })), None)
             .await;
-        insta::assert_snapshot!(response.string_body().await, @r#"{"data":{"create":{"id":"1"},"count":1}}"#);
+        insta::assert_snapshot!(response.string_body().await, @r#"{"data":{"count":1,"create":{"id":"1"}}}"#);
         assert_eq!(*answered.lock().unwrap(), vec!["/c", "/a"]);
     }
 
@@ -4468,7 +4468,7 @@ mod issues_e2e_tests {
                 None,
             )
             .await;
-        insta::assert_snapshot!(response.string_body().await, @r#"{"data":{"create":{"id":"1"},"count":1}}"#);
+        insta::assert_snapshot!(response.string_body().await, @r#"{"data":{"count":1,"create":{"id":"1"}}}"#);
         assert_eq!(
             std::mem::take(&mut *answered.lock().unwrap()),
             vec!["/c", "/a"]
