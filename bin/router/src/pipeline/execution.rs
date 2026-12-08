@@ -9,13 +9,14 @@ use crate::executor::execution::plan::{
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::response::ResponseHeaderSink;
-use crate::pipeline::error::{InternalPipelineError, PipelineError};
-use crate::schema_state::SelectedSupergraph;
-use crate::shared_state::RouterSharedState;
 use crate::executor::introspection::resolve::{resolve_introspection, IntrospectionContext};
+use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::value::Value;
+use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
+use crate::schema_state::SelectedSupergraph;
+use crate::shared_state::RouterSharedState;
 use crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder;
 use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperationSpan};
 
@@ -28,6 +29,7 @@ pub struct PlannedRequest<'req> {
     pub connection_fingerprint: Option<ConnectionFingerprint>,
     /// The plan the client asked to see, see `EXPOSE_QUERY_PLAN_HEADER`
     pub exposed_plan: Option<ExposedPlan>,
+    pub plugin_req_state: Option<PluginRequestState<'req>>,
 }
 
 pub enum ExposeQueryPlanMode {
@@ -92,7 +94,10 @@ pub async fn execute_plan<'exec>(
                 .build_forwarding_plan(&forward.field_name, forward.include_claims.as_deref())?
                 .map(|plan| {
                     let mut members = Vec::new();
-                    crate::fast_exec::program::json_string(&mut members, &plan.extension_field_name);
+                    crate::fast_exec::program::json_string(
+                        &mut members,
+                        &plan.extension_field_name,
+                    );
                     members.push(b':');
                     sonic_rs::to_writer(&mut members, &plan.extension_field_value)
                         .expect("claims are JSON values");
@@ -123,6 +128,7 @@ pub async fn execute_plan<'exec>(
             &response_header_sink,
             query_plan,
             request_extensions.as_deref(),
+            planned_request.plugin_req_state.as_ref(),
         )
         .await?;
         if output.error_count > 0 {

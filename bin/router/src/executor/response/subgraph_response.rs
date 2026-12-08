@@ -37,6 +37,33 @@ impl SubgraphResponse<'_> {
             self.errors = Some(vec![error]);
         }
     }
+
+    /// The response written back to a body, for a reader that only takes bytes. Anything
+    /// read from the old body is dropped together with it.
+    pub(crate) fn into_body(self) -> SubgraphResponse<'static> {
+        #[derive(serde::Serialize)]
+        struct Body<'r, 'a> {
+            data: &'r Value<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            errors: Option<&'r Vec<GraphQLError>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            extensions: Option<&'r Value<'a>>,
+        }
+        let body = sonic_rs::to_vec(&Body {
+            data: &self.data,
+            errors: self.errors.as_ref(),
+            extensions: self.extensions.as_ref(),
+        })
+        .unwrap_or_default();
+        SubgraphResponse {
+            data: Value::Null,
+            errors: None,
+            extensions: None,
+            headers: self.headers,
+            bytes: Some(body.into()),
+            status: self.status,
+        }
+    }
 }
 
 impl<'de> de::Deserialize<'de> for SubgraphResponse<'de> {

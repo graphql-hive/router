@@ -53,7 +53,10 @@ use crate::{
         coerce_variables::coerce_request_variables,
         csrf_prevention::perform_csrf_prevention,
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
-        execution::{answer_locally, execute_plan, expose_mode, ExposeQueryPlanMode, ExposedPlan, PlannedRequest},
+        execution::{
+            answer_locally, execute_plan, expose_mode, ExposeQueryPlanMode, ExposedPlan,
+            PlannedRequest,
+        },
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
         introspection_policy::handle_introspection_policy,
@@ -640,7 +643,11 @@ pub async fn execute_pipeline<'exec>(
     }
 
     // nothing for the subgraphs: introspection and the root type's `__typename` only
-    if normalize_payload.operation_for_plan.selection_set.is_empty() {
+    if normalize_payload
+        .operation_for_plan
+        .selection_set
+        .is_empty()
+    {
         let output = answer_locally(normalize_payload, supergraph, variable_payload);
         return Ok(QueryPlanExecutionResult::Single(output));
     }
@@ -693,6 +700,7 @@ pub async fn execute_pipeline<'exec>(
         client_request_details,
         connection_fingerprint,
         exposed_plan,
+        plugin_req_state,
     };
 
     execute_plan(

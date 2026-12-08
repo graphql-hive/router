@@ -54,7 +54,7 @@ use thread_local::ThreadLocal;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{debug, trace, warn};
 
-use crate::executor::executors::common::{sha256_hex, SubgraphExecutionRequest};
+use crate::executor::executors::common::{body_query, sha256_hex, SubgraphExecutionRequest};
 use crate::executor::executors::error::SubgraphExecutorError;
 use crate::executor::utils::consts::CLOSE_BRACE;
 use crate::executor::utils::consts::COLON;
@@ -210,33 +210,19 @@ fn apq_rejection(response: &SubgraphResponse<'_>) -> Option<ApqError> {
     apq_error.or((!errors.is_empty()).then_some(ApqError::Failed))
 }
 
-/// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
-/// the text
-fn body_query(body: &[u8]) -> Option<(usize, String)> {
-    const START: usize = b"{\"query\":".len();
-    if !body.starts_with(b"{\"query\":\"") {
-        return None;
-    }
-    let mut i = START + 1;
-    while i < body.len() && body[i] != b'"' {
-        i += if body[i] == b'\\' { 2 } else { 1 };
-    }
-    let end = i + 1;
-    let text = sonic_rs::from_slice(body.get(START..end)?).ok()?;
-    Some((end, text))
-}
-
 /// `persistedQuery` added to the body's `extensions`, first, or as a new `extensions`
 fn add_persisted_query(body: &mut Vec<u8>, hash: &str) {
     let mut member = PERSISTED_QUERY_STR.to_vec();
     member.extend_from_slice(hash.as_bytes());
     member.extend_from_slice(b"\"}");
     // the existing object's opening brace, when it's in the body as written
-    let open = sonic_rs::get(&body[..], &["extensions"]).ok().and_then(|ext| {
-        let raw = ext.as_raw_str();
-        let at = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
-        (at < body.len() && raw.starts_with('{')).then_some((at, raw == "{}"))
-    });
+    let open = sonic_rs::get(&body[..], &["extensions"])
+        .ok()
+        .and_then(|ext| {
+            let raw = ext.as_raw_str();
+            let at = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
+            (at < body.len() && raw.starts_with('{')).then_some((at, raw == "{}"))
+        });
     match open {
         Some((at, empty)) => {
             if !empty {
@@ -1224,10 +1210,12 @@ impl HTTPSubgraphExecutor {
         let is_query = execution_request.is_query;
         let mut retry = execution_request.clone();
         execution_request.body = Some(hash_only);
-        let (response, ..) = self
+        let (response, _, answered_by_plugin) = self
             .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
             .await?;
         let apq_error = match body_apq_rejection(&response) {
+            // a plugin's answer is final
+            _ if answered_by_plugin => None,
             // only an APQ error proves a mutation didn't run
             Some(ApqError::Failed) if !is_query => None,
             apq_error => apq_error,
@@ -2068,7 +2056,8 @@ mod tests {
 
     #[test]
     fn persisted_query_goes_into_a_built_body() {
-        use super::{add_persisted_query, body_query};
+        use super::add_persisted_query;
+        use crate::executor::executors::common::body_query;
         let body = br#"{"query":"{a(s:\"x\")}","variables":{"v":1}}"#.to_vec();
         let (end, text) = body_query(&body).unwrap();
         assert_eq!(text, r#"{a(s:"x")}"#);
@@ -2080,7 +2069,8 @@ mod tests {
         assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
 
         // claims already there stay
-        let mut jwt = br#"{"query":"{a}","variables":{},"extensions":{"jwt":{"sub":"1"}}}"#.to_vec();
+        let mut jwt =
+            br#"{"query":"{a}","variables":{},"extensions":{"jwt":{"sub":"1"}}}"#.to_vec();
         add_persisted_query(&mut jwt, "h");
         let json: serde_json::Value = serde_json::from_slice(&jwt).unwrap();
         assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");

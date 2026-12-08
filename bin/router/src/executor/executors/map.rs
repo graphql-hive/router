@@ -406,6 +406,7 @@ impl SubgraphExecutorMap {
             // Give the ownership back to variables
             execution_request = start_payload.execution_request;
             executor = start_payload.executor;
+            execution_request.write_query_into_body();
         }
 
         // plugins run before opportunistic websocket routing so their decisions always win
@@ -478,6 +479,11 @@ impl SubgraphExecutorMap {
             }
         }
 
+        // the fast pipeline reads bodies only, a response a plugin built or saw is written back
+        let unparsed = execution_request.unparsed_body;
+        let mut write_back = execution_result
+            .as_ref()
+            .is_some_and(|result| result.bytes.is_none());
         let mut execution_result = match execution_result {
             Some(execution_result) => execution_result,
             None => {
@@ -555,6 +561,15 @@ impl SubgraphExecutorMap {
         };
 
         if !on_end_callbacks.is_empty() {
+            // end hooks read the response, an unread body gets read for them
+            if let Some(bytes) = execution_result.bytes.take_if(|_| unparsed) {
+                let headers = execution_result.headers.take();
+                let status = execution_result.status;
+                execution_result = SubgraphResponse::deserialize_from_bytes(bytes, None)?;
+                execution_result.headers = headers;
+                execution_result.status = status;
+                write_back = true;
+            }
             if let Some(plugin_req_state) = plugin_req_state.as_ref() {
                 let mut end_payload = OnSubgraphExecuteEndHookPayload {
                     context: &plugin_req_state.context,
@@ -597,6 +612,9 @@ impl SubgraphExecutorMap {
           "subgraph execution completed"
         );
 
+        if unparsed && write_back {
+            execution_result = execution_result.into_body();
+        }
         Ok(execution_result)
     }
 

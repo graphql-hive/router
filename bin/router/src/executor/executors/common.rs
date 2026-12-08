@@ -152,9 +152,50 @@ fn sha256_hex_bytes<'a>(parts: impl IntoIterator<Item = &'a str>) -> [u8; 64] {
 }
 
 impl SubgraphExecutionRequest<'_> {
+    /// The operation text, read from the prebuilt body when there is one
+    pub fn query(&self) -> std::borrow::Cow<'_, str> {
+        match &self.body {
+            Some(body) if self.query.is_empty() => body_query(body)
+                .map(|(_, query)| query.into())
+                .unwrap_or_default(),
+            _ => self.query.into(),
+        }
+    }
+
+    /// A query a plugin set goes into the prebuilt body, in place of the planned one
+    pub(crate) fn write_query_into_body(&mut self) {
+        let Some(body) = self.body.as_mut().filter(|_| !self.query.is_empty()) else {
+            return;
+        };
+        let Some((end, _)) = body_query(body) else {
+            return;
+        };
+        let mut rebuilt = Vec::with_capacity(body.len() + self.query.len());
+        rebuilt.extend_from_slice(b"{\"query\":");
+        rebuilt.extend_from_slice(&sonic_rs::to_vec(self.query).unwrap_or_default());
+        rebuilt.extend_from_slice(&body[end..]);
+        *body = rebuilt;
+    }
+
     pub fn add_request_extensions_field(&mut self, key: String, value: Value) {
         self.extensions
             .get_or_insert_with(HashMap::new)
             .insert(key, value);
     }
+}
+
+/// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
+/// the text
+pub(crate) fn body_query(body: &[u8]) -> Option<(usize, String)> {
+    const START: usize = b"{\"query\":".len();
+    if !body.starts_with(b"{\"query\":\"") {
+        return None;
+    }
+    let mut i = START + 1;
+    while i < body.len() && body[i] != b'"' {
+        i += if body[i] == b'\\' { 2 } else { 1 };
+    }
+    let end = i + 1;
+    let text = sonic_rs::from_slice(body.get(START..end)?).ok()?;
+    Some((end, text))
 }
