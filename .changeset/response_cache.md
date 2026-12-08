@@ -25,7 +25,7 @@ response_cache:
 
 **`@cacheControl`**
 
-When the supergraph links `https://specs.graphql-hive.com/cacheControl/v0.1`, the router reads each subgraph's `@cacheControl(maxAge:, scope:, inheritMaxAge:)` hints from `@join__directive(name: "hive__cacheControl")`, per type and field. Each hint applies only to fetches sent to the subgraph that wrote it, and subgraphs without any go by their `Cache-Control` header alone. A supergraph linking a version the router doesn't know is refused. Plain `@cacheControl` in the supergraph is ignored.
+When the supergraph links `https://specs.graphql-hive.com/cache/v0.1`, the router reads each subgraph's `@cacheControl(maxAge:, scope:, inheritMaxAge:)` hints from `@join__directive(name: "hive__cacheControl")`, per type and field. Each hint applies only to fetches sent to the subgraph that wrote it, and subgraphs without any go by their `Cache-Control` header alone. A supergraph linking a version the router doesn't know is refused. Plain `@cacheControl` in the supergraph is ignored.
 
 Each entity of a batch gets the lifetime of its own `__typename`, the lower of it and the header's. A hint alone is enough to cache, `scope: PRIVATE` acts like `private`, and the header's `no-store` still wins.
 

@@ -18,7 +18,7 @@ use super::{
 };
 
 /// The spec's `@link` url, without the version.
-const SPEC_URL: &str = "https://specs.graphql-hive.com/cacheControl/";
+const SPEC_URL: &str = "https://specs.graphql-hive.com/cache/";
 const SUPPORTED_VERSIONS: [&str; 1] = ["v0.1"];
 const DIRECTIVE_NAME: &str = "hive__cacheControl";
 
@@ -448,7 +448,7 @@ mod tests {
 schema
   @link(url: "https://specs.apollo.dev/link/v1.0")
   @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
-  @link(url: "https://specs.graphql-hive.com/cacheControl/v0.1", for: EXECUTION)
+  @link(url: "https://specs.graphql-hive.com/cache/v0.1", for: EXECUTION)
 {
   query: Query
 }
@@ -770,13 +770,13 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
             CacheControlHints::from_supergraph(&supergraph.supergraph_schema)
         };
         let unlinked = SUPERGRAPH.replace(
-            "@link(url: \"https://specs.graphql-hive.com/cacheControl/v0.1\", for: EXECUTION)",
+            "@link(url: \"https://specs.graphql-hive.com/cache/v0.1\", for: EXECUTION)",
             "",
         );
         assert!(parse(&unlinked).unwrap().is_none());
-        let newer = SUPERGRAPH.replace("cacheControl/v0.1", "cacheControl/v0.2");
+        let newer = SUPERGRAPH.replace("cache/v0.1", "cache/v0.2");
         let error = parse(&newer).unwrap_err();
-        assert!(error.contains("cacheControl/v0.2"), "{error}");
+        assert!(error.contains("cache/v0.2"), "{error}");
     }
 
     #[test]
