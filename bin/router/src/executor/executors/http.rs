@@ -593,7 +593,10 @@ async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, hyper::Erro
         return Ok(Bytes::new());
     };
     let Some(second) = next_chunk(&mut body).await? else {
-        return Ok(first);
+        // copied out: the chunk shares the connection's whole read buffer (64-128 KB once it
+        // grew), and holding it for the rest of the request makes hyper allocate a fresh one
+        // for the next response on that connection
+        return Ok(Bytes::copy_from_slice(&first));
     };
 
     let remaining = body.size_hint().lower() as usize;

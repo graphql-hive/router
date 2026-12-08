@@ -51,6 +51,8 @@ pub struct Program {
     pub guards: Vec<Box<[TypeId]>>,
     /// Size of the last client response, to size the next one's buffer
     pub output_hint: std::sync::atomic::AtomicU32,
+    /// Arena sizes (cells, items, scratch) the last run needed, to size the next one's
+    pub arena_hint: [std::sync::atomic::AtomicU32; 3],
 }
 
 pub struct Var {
@@ -607,6 +609,7 @@ fn build_inner(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool) -> Progr
         type_sets: std::mem::take(&mut b.type_sets),
         guards: std::mem::take(&mut b.guards),
         output_hint: Default::default(),
+        arena_hint: Default::default(),
     }
 }
 

@@ -445,6 +445,8 @@ where
     let is_terminal = stdout_stream.is_terminal();
     let (stdout_writer, stdout_guard) =
         tracing_appender::non_blocking::NonBlockingBuilder::default()
+            // the channel allocates every slot up front; the default 128k lines is ~4 MB
+            .buffered_lines_limit(16_384)
             .lossy(false)
             .finish(stdout_stream);
     // one filter, not three stacked `with_filter`s: stacked, the outermost one (which takes

@@ -669,6 +669,17 @@ impl<'p, 's> Run<'p, 's> {
     /// the client wants them), see `Completion`.
     pub fn complete(&mut self, ticket: u32, body: Bytes) -> Completion {
         let program = self.program;
+        if self.arena.cells.capacity() == 0 {
+            // reserved at the first body, so a run still waiting for its first response
+            // (a host slot, a slow subgraph) holds no arena
+            use std::sync::atomic::Ordering::Relaxed;
+            let h = &program.arena_hint;
+            self.arena.cells.reserve_exact(h[0].load(Relaxed) as usize);
+            self.arena.items.reserve_exact(h[1].load(Relaxed) as usize);
+            self.arena
+                .scratch
+                .reserve_exact(h[2].load(Relaxed) as usize);
+        }
         let (i, group) = self.part_of(ticket);
         let r = &program.requests[i as usize];
         let class = match &r.ctx {
@@ -1213,6 +1224,18 @@ impl<'p, 's> Run<'p, 's> {
             .output_hint
             .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);
         let mut arena = std::mem::take(&mut self.arena);
+        {
+            // the next run of this operation reserves exactly this, and the pooled arena
+            // doesn't keep the biggest operation's buffers
+            use std::sync::atomic::Ordering::Relaxed;
+            let h = &self.program.arena_hint;
+            h[0].store(arena.cells.len() as u32, Relaxed);
+            h[1].store(arena.items.len() as u32, Relaxed);
+            h[2].store(arena.scratch.capacity() as u32, Relaxed);
+            arena.cells = Vec::new();
+            arena.items = Vec::new();
+            arena.scratch = Vec::new();
+        }
         arena.run = std::mem::take(&mut self.s);
         arena.give_back();
         (out, error_count)
