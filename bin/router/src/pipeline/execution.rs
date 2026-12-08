@@ -237,6 +237,11 @@ pub async fn execute_plan<'exec>(
                 deadline,
                 response_header_sink: response_header_sink.clone(),
                 plugins,
+                operation_span: GraphQLOperationSpan {
+                    span: span.span.clone(),
+                },
+                demand_control: planned_request.demand_control.clone(),
+                variable_payload: planned_request.variable_payload.clone(),
                 errors: planned_request
                     .rejected
                     .iter()

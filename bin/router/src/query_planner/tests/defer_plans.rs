@@ -818,7 +818,7 @@ fn fragments_expand_into_same_field_regardless_of_defer() -> Result<(), Box<dyn 
       in
         ... on T { __typename id }
       out
-        ... on T { y z }
+        ... on T { z }
 
     [2] Subgraph2   after [0]
       merge
@@ -1131,10 +1131,7 @@ fn entity_call_of_the_primary_part_and_a_deferred_root_field() -> Result<(), Box
 
     [0] catalog
       out
-        {
-          nodes { ... on Movie { __typename id } id __typename }
-          ... on Query { nodes { ... on Movie { __typename id } __typename } }
-        }
+        { nodes { ... on Movie { __typename id } id __typename ... on Movie { __typename id } } }
 
     [1] reviews   after [0]
       merge
@@ -1142,8 +1139,7 @@ fn entity_call_of_the_primary_part_and_a_deferred_root_field() -> Result<(), Box
       in
         ... on Movie { __typename id }
       out
-        ... on Movie { ..._u11 ... on Movie { ..._u11 } }
-        fragment _u11 on Movie { rating }
+        ... on Movie { rating }
     ");
     Ok(())
 }

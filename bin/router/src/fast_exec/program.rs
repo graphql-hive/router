@@ -674,12 +674,20 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[Block]) -> Box<[(u32
     }
     let mut out = Vec::new();
     for (i, r) in requests.iter().enumerate() {
-        if r.defer == NONE {
-            continue;
-        }
-        for b in 0..blocks.len() as u32 {
-            if matches(p, blocks, b, r.defer) {
-                out.push((i as u32, b));
+        // its own block, and the ones that read what it fetches
+        let reads = p
+            .defer_reads
+            .iter()
+            .filter(|(f, _)| r.aliases.iter().any(|a| a.fetches.contains(f)))
+            .map(|(_, b)| b);
+        for d in std::iter::once(&r.defer).chain(reads) {
+            if *d == NONE {
+                continue;
+            }
+            for b in 0..blocks.len() as u32 {
+                if matches(p, blocks, b, *d) && !out.contains(&(i as u32, b)) {
+                    out.push((i as u32, b));
+                }
             }
         }
     }

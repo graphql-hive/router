@@ -56,7 +56,7 @@ use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::traces::spans::graphql::{
-    GraphQLSpanOperationIdentity, GraphQLSubgraphOperationSpan,
+    GraphQLOperationSpan, GraphQLSpanOperationIdentity, GraphQLSubgraphOperationSpan,
 };
 
 pub type VariablesMap = HashMap<String, sonic_rs::Value>;
@@ -1401,25 +1401,14 @@ impl Executed<'_, '_> {
         variables: &Option<VariablesMap>,
         rejected: Option<&crate::pipeline::trie::Trie<'_>>,
     ) -> u64 {
-        let CompiledActualCostPlan::ByResponseShape(plan) =
-            demand_control.actual.cost_plan.as_ref()
-        else {
-            return self.subgraph_cost;
-        };
-        let mut body = b"{\"data\":".to_vec();
-        crate::executor::projection::response::data(&self.run, rejected, None, &mut body);
-        body.push(b'}');
-        let Ok(response) = SubgraphResponse::deserialize_from_bytes(body.into(), None) else {
-            return 0;
-        };
-        estimate_actual_response_shape_cost_with_compiled_plan(
-            plan,
-            &response.data,
+        actual_cost(
+            &self.run,
+            self.subgraph_cost,
+            demand_control,
             variables,
-            &demand_control.actual.supergraph,
+            rejected,
         )
     }
-
     /// `cache-control` from what the subgraphs said, stricter for mutations and errors
     pub(crate) fn finalize_headers(&mut self, errors: bool) {
         cache_control::finalize(
@@ -1553,7 +1542,13 @@ pub(crate) async fn run_query_plan<'p>(
             });
         }
         if let Some(progress) = progress.as_deref_mut() {
-            if progress(&mut run, last.take(), &extensions, &mut response_headers) {
+            if progress(
+                &mut run,
+                last.take(),
+                &extensions,
+                &mut response_headers,
+                subgraph_cost,
+            ) {
                 break;
             }
         }
@@ -1685,14 +1680,43 @@ pub(crate) async fn run_query_plan<'p>(
     })
 }
 
+/// The actual cost: what the subgraphs' responses cost (`subgraph_cost`), or the shape of what
+/// the run writes
+fn actual_cost(
+    run: &Run<'_, '_>,
+    subgraph_cost: u64,
+    demand_control: &DemandControlExecutionContext,
+    variables: &Option<VariablesMap>,
+    rejected: Option<&crate::pipeline::trie::Trie<'_>>,
+) -> u64 {
+    let CompiledActualCostPlan::ByResponseShape(plan) = demand_control.actual.cost_plan.as_ref()
+    else {
+        return subgraph_cost;
+    };
+    let mut body = b"{\"data\":".to_vec();
+    crate::executor::projection::response::data(run, rejected, None, &mut body);
+
+    body.push(b'}');
+    let Ok(response) = SubgraphResponse::deserialize_from_bytes(body.into(), None) else {
+        return 0;
+    };
+    estimate_actual_response_shape_cost_with_compiled_plan(
+        plan,
+        &response.data,
+        variables,
+        &demand_control.actual.supergraph,
+    )
+}
+
 /// See `run_query_plan`'s `progress`
 /// (the run, the request that just finished, the bodies with `extensions` so far, the
-/// response headers so far)
+/// response headers so far, what the subgraphs' responses cost so far)
 pub(crate) type Progress<'a> = dyn FnMut(
         &mut Run<'_, '_>,
         Option<u32>,
         &[(Bytes, u32, u32)],
         &mut ResponseHeaderAggregator,
+        u64,
     ) -> bool
     + Send
     + 'a;
@@ -1714,6 +1738,10 @@ pub(crate) struct DeferRun {
     pub(crate) errors: Vec<GraphQLError>,
     pub(crate) response_header_sink: ResponseHeaderSink,
     pub(crate) plugins: Option<crate::pipeline::execution::DeferPlugins>,
+    /// `graphql.operation`, kept open until the last part like `graphql.execute`
+    pub(crate) operation_span: GraphQLOperationSpan,
+    pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
+    pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
 }
 
 /// Runs the plan, each part going out once the requests it waits for are done. The primary part
@@ -1733,6 +1761,7 @@ pub(crate) async fn defer_query_plan(
     let path_params = client_request.path_params.into_owned();
     let error_count = Arc::new(AtomicUsize::new(0));
     let counted = error_count.clone();
+    let d_operation_span = d.operation_span.span.clone();
     let (tx, rx) = futures::channel::mpsc::unbounded::<Result<PartsHead, PipelineError>>();
     let part = |body| PartsHead {
         body,
@@ -1804,7 +1833,8 @@ pub(crate) async fn defer_query_plan(
         let mut progress = |run: &mut Run<'_, '_>,
                             last: Option<u32>,
                             bodies: &[(Bytes, u32, u32)],
-                            headers: &mut ResponseHeaderAggregator| {
+                            headers: &mut ResponseHeaderAggregator,
+                            cost: u64| {
             incremental.take_errors(run, last);
             incremental.take_extensions(run, last, bodies);
             let sent = incremental.primary_sent;
@@ -1849,6 +1879,11 @@ pub(crate) async fn defer_query_plan(
             // parts after it aren't in it
             if !sent && incremental.primary_sent {
                 let mut headers = std::mem::take(headers);
+                // the cost so far, the rest comes after the head is out
+                if let Some(dc) = d.demand_control.as_deref() {
+                    let vars = &d.variable_payload.variables_map;
+                    dc.apply_expose_headers(&mut headers, actual_cost(run, cost, dc, vars, None));
+                }
                 cache_control::forbid(&mut headers);
                 sink.store(headers);
             }
@@ -1874,7 +1909,9 @@ pub(crate) async fn defer_query_plan(
             None,
             d.request_extensions.as_deref(),
             plugin_state.as_ref(),
-            None,
+            d.demand_control
+                .as_deref()
+                .map(|dc| (dc, &d.variable_payload.variables_map)),
             None,
             Some(&mut progress),
         );
@@ -1912,12 +1949,26 @@ pub(crate) async fn defer_query_plan(
             }
             None => executed.await,
         };
-        if let Err(err) = executed {
-            let _ = tx.unbounded_send(Err(err));
+        let mut executed = match executed {
+            Ok(executed) => executed,
+            Err(err) => {
+                let _ = tx.unbounded_send(Err(err));
+                return;
+            }
+        };
+        // the cost of every part, for the telemetry
+        if let Some(dc) = d.demand_control.as_deref() {
+            executed.run.s.eff.fill(NONE);
+            let actual = executed.actual_cost(dc, &d.variable_payload.variables_map, None);
+            dc.report_telemetry(actual, name.as_deref(), &d.operation_span);
         }
     };
     // the execute span stays open until the last part's fetches are done
-    let run = run.instrument(tracing::Span::current());
+    // a span ends at its last exit, so both are entered on every poll
+    let operation_span = d_operation_span;
+    let run = run
+        .instrument(tracing::Span::current())
+        .instrument(operation_span);
     let mut stream = futures::stream::select(
         rx.map(Some),
         futures::stream::once(run).map(|()| None).boxed(),

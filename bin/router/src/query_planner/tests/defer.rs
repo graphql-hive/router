@@ -171,8 +171,10 @@ fn deferred_root_field() -> Result<(), Box<dyn Error>> {
       [1] products        -
 
     [0] accounts
+      defer
+        [0] at (root)
       out
-        { ... on Query { me { id name } } }
+        { me { id name } }
 
     [1] products
       out
@@ -370,15 +372,17 @@ fn nested_condition_keeps_the_defer_of_the_call_it_reads_from() -> Result<(), Bo
 
     [0] accounts
       out
-        { me { id } ... on Query { me { __typename id } } }
+        { me { id __typename } }
 
     [1] reviews   after [0]
+      defer
+        [0] at (root)
       merge
         me
       in
         ... on User { __typename id }
       out
-        ... on User { ... on User { reviews @include(if: $v) { body } } }
+        ... on User { reviews @include(if: $v) { body } }
       vars
         $v
     ");
@@ -575,29 +579,31 @@ fn entity_calls_of_one_deferred_part_are_batched() -> Result<(), Box<dyn Error>>
 
     [0] accounts
       out
-        { me { id } ... on Query { me { __typename id } } }
+        { me { id __typename } }
 
     [1] products
       out
-        { topProducts { upc } ... on Query { topProducts { __typename upc } } }
+        { topProducts { upc __typename } }
 
     [2] reviews   after [0], [1]
+      defer
+        [0] at (root)
       alias _e0
         merge
           topProducts.@
         in
           ... on Product { __typename upc }
         out
-          ... on Product { ... on Product { reviews { ..._s21 } } }
+          ... on Product { reviews { ..._s14 } }
       alias _e1
         merge
           me
         in
           ... on User { __typename id }
         out
-          ... on User { ... on User { reviews { ..._s21 } } }
+          ... on User { reviews { ..._s14 } }
       fragments
-        fragment _s21 on Review { body }
+        fragment _s14 on Review { body }
     ");
     Ok(())
 }

@@ -498,6 +498,11 @@ pub struct Plan<'s, 'o> {
     prov_ids: FxMap<usize, u32>,
     fetch_memo: FxMap<(Sg, u32, u32), u32>,
     root_memo: FxMap<Sg, u32>,
+    /// The first root fetch of a root-level `... @defer` block, per subgraph
+    defer_roots: FxMap<Sg, u32>,
+    /// Root-level `... @defer` fragments, planned after the rest of the root: (fragment id,
+    /// selection, wrapping directives, conditions, block it's written in)
+    root_later: Vec<(u32, u32, Vec<Span>, u32, u32)>,
     possible: FxMap<(TypeId, Sg), (u32, u32)>,
     possible_pool: Vec<TypeId>,
     pending: Vec<Pend>,
@@ -559,6 +564,9 @@ pub struct Plan<'s, 'o> {
     /// the selection set the fields being added go in, through `... on` (NONE: where they go)
     apart_owner: u32,
     pub defers: Vec<Defer>,
+    /// (fetch, block): deferred blocks with fields in another block's fetch (a root field two
+    /// sibling `... @defer` share), they wait for it too
+    pub defer_reads: Vec<(u32, u32)>,
     /// (inline fragment, plain path) -> block; (block, subgraph, path) -> fetch
     defer_ids: FxMap<(u32, u32), u32>,
     defer_memo: FxMap<(u32, Sg, u32, u32), u32>,
@@ -590,6 +598,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         filters: Vec::new(),
         clash_memo: FxMap::default(),
         defers: Vec::new(),
+        defer_reads: Vec::new(),
         defer_ids: FxMap::default(),
         defer_memo: FxMap::default(),
         cur_defer: NONE,
@@ -656,6 +665,8 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         fetch_memo: FxMap::default(),
         query_memo: FxMap::default(),
         root_memo: FxMap::default(),
+        defer_roots: FxMap::default(),
+        root_later: Vec::new(),
         possible: FxMap::default(),
         possible_pool: Vec::new(),
         pending: Vec::new(),
@@ -927,6 +938,17 @@ impl<'s, 'o> Plan<'s, 'o> {
         let root_ty = self.root_ty();
         let mut last_root = NONE;
         self.root_set(op.root, root_ty, &mut Vec::new(), NONE, &mut last_root);
+        // root-level `... @defer` once the primary root fetches are known, to reuse them
+        let mut i = 0;
+        while i < self.root_later.len() {
+            let (id, set, mut wraps, conds, parent) = self.root_later[i].clone();
+            self.cur_defer = parent;
+            let b = self.root_block(id);
+            self.cur_defer = b;
+            self.root_set(set, root_ty, &mut wraps, conds, &mut last_root);
+            self.cur_defer = NONE;
+            i += 1;
+        }
         // owners of multi-owner fields once every root field made its
         // fetches: one that gets a request anyway is free
         self.pick_owners();
@@ -967,6 +989,17 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             if dirs.0 == dirs.1 {
                 self.root_set(inner, root_ty, wraps, conds, last_root);
+                continue;
+            }
+            // a query's root-level `... @defer`: its fields get root fetches of their own
+            if !op.mutation && !op.subscription && self.bare_defer(dirs) {
+                let id = match sel {
+                    Sel::Spread(sid) => sid | SPR,
+                    Sel::Inline(i) => i,
+                    Sel::Field(_) => unreachable!(),
+                };
+                self.root_later
+                    .push((id, inner, wraps.clone(), conds, self.cur_defer));
                 continue;
             }
             let conds = self.push_cond(dirs, conds);
@@ -1020,6 +1053,8 @@ impl<'s, 'o> Plan<'s, 'o> {
                 return;
             }
         }
+        // a root fetch of another part: what can be fetched apart from here is deferred
+        let mut defer = NONE;
         let fetch = if op.mutation {
             // a field joins the request before it only when nothing was planned
             // after that request: a field's whole value is done before the next
@@ -1033,6 +1068,12 @@ impl<'s, 'o> Plan<'s, 'o> {
                 *last_root = self.new_fetch(g, NONE, 0, false);
             }
             *last_root
+        } else if self.cur_defer != NONE {
+            let (f, reused) = self.defer_root(fid, fd);
+            if reused {
+                defer = self.defers[self.cur_defer as usize].inline;
+            }
+            f
         } else {
             let pref = owners
                 .iter()
@@ -1054,7 +1095,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             node = self.find_or_add(node, PKind::Cond(d));
         }
         if !op.mutation {
-            return self.root_walk(fetch, node, root_ty, conds, fid);
+            return self.root_walk_in(fetch, node, root_ty, conds, fid, defer);
         }
         let dirs = op.fields[fid as usize].dirs;
         let mine: Vec<Span> = wraps
@@ -1093,6 +1134,19 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     fn root_walk(&mut self, fetch: u32, node: u32, root_ty: TypeId, conds: u32, fid: u32) {
+        self.root_walk_in(fetch, node, root_ty, conds, fid, NONE)
+    }
+
+    /// `root_walk`, in `... @defer` fragment `defer`
+    fn root_walk_in(
+        &mut self,
+        fetch: u32,
+        node: u32,
+        root_ty: TypeId,
+        conds: u32,
+        fid: u32,
+        defer: u32,
+    ) {
         let sg = self.fetches[fetch as usize].sg;
         let c = Ctx {
             sg,
@@ -1105,11 +1159,48 @@ impl<'s, 'o> Plan<'s, 'o> {
             root_obj: NONE,
             prov: NONE,
             on: NONE,
-            defer: NONE,
+            defer,
         };
         let mark = self.pending.len();
-        self.walk_field(c, fid);
+        if defer == NONE || !self.defer_below(c, fid) {
+            self.walk_field(c, fid);
+        }
         self.finish_pending(mark);
+    }
+
+    /// Root field `fid` of a `... @defer` fragment in another part's root fetch: planned as
+    /// `fid { ... @defer { … } }`, the field here and what's below it fetched apart where it
+    /// can be keyed. False for a leaf
+    #[cold]
+    #[inline(never)]
+    fn defer_below(&mut self, c: Ctx, fid: u32) -> bool {
+        let (s, op) = (self.s, self.op);
+        let f = &op.fields[fid as usize];
+        if f.set == NONE || f.name == s.typename || op.masked(fid) {
+            return false;
+        }
+        let Some(fd) = s.field(c.ty, f.name) else {
+            return false;
+        };
+        let Some(node) = self.field_node(c, fid, fd) else {
+            return true;
+        };
+        let (path, ty) = self.child_pos(c, fid, fd);
+        let prov = self.child_prov(c, fd);
+        let set = f.set;
+        self.walk_set(
+            Ctx {
+                node,
+                ty,
+                path,
+                outer: ty,
+                prov,
+                on: NONE,
+                ..c
+            },
+            set,
+        );
+        true
     }
 
     /// The owner a root field is fetched from: `pref` (already fetched from,
@@ -1613,6 +1704,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.from_unit.retain_mut(|x| {
             (x.0, x.1) = (id[x.0 as usize], id[x.1 as usize]);
             x.0 != NONE && x.1 != NONE
+        });
+        self.defer_reads.retain_mut(|x| {
+            x.0 = id[x.0 as usize];
+            x.0 != NONE
         });
         if !self.unsplit.is_empty() {
             self.unsplit = self
@@ -2208,12 +2303,66 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[cold]
     #[inline(never)]
     fn deferrable(&self, c: Ctx, dirs: Span) -> bool {
-        let (s, op) = (self.s, self.op);
-        let d = op.text(dirs).trim();
-        if !d.starts_with("@defer") || d[1..].contains('@') || bare_args(d).contains("if:false") {
-            return false;
+        let s = self.s;
+        self.bare_defer(dirs) && c.ty != s.query && c.ty != s.mutation && c.ty != s.subscription
+    }
+
+    /// Only `@defer` on it, without `if: false`
+    fn bare_defer(&self, dirs: Span) -> bool {
+        let d = self.op.text(dirs).trim();
+        d.starts_with("@defer") && !d[1..].contains('@') && !bare_args(d).contains("if:false")
+    }
+
+    /// The block of root-level `... @defer` `id`, in the block it's written in
+    #[cold]
+    #[inline(never)]
+    fn root_block(&mut self, id: u32) -> u32 {
+        let next = self.defers.len() as u32;
+        let b = *self.defer_ids.entry((id, 0)).or_insert(next);
+        if b == next {
+            self.defers.push(Defer {
+                inline: id,
+                path: 0,
+                parent: self.cur_defer,
+            });
         }
-        c.ty != s.query && c.ty != s.mutation && c.ty != s.subscription
+        b
+    }
+
+    /// The root fetch for root field `fid` in the current root-level block, and whether it's
+    /// another part's: a root fetch to the subgraph the primary part or another block has
+    /// already, else a new one of this block
+    #[cold]
+    #[inline(never)]
+    fn defer_root(&mut self, fid: u32, fd: u32) -> (u32, bool) {
+        let b = self.cur_defer;
+        let owners = self.s.owners(fd);
+        let pref = owners
+            .iter()
+            .copied()
+            .find(|g| self.root_memo.contains_key(g))
+            .or_else(|| {
+                owners
+                    .iter()
+                    .copied()
+                    .find(|g| self.defer_roots.contains_key(g))
+            })
+            .unwrap_or(owners[0]);
+        let g = self.root_owner(fid, fd, pref);
+        if let Some(&f) = self.root_memo.get(&g) {
+            return (f, true);
+        }
+        let Some(&f) = self.defer_roots.get(&g) else {
+            let f = self.new_fetch(g, NONE, 0, false);
+            self.fetches[f as usize].defer = b;
+            self.defer_roots.insert(g, f);
+            return (f, false);
+        };
+        let other = self.fetches[f as usize].defer != b;
+        if other && !self.defer_reads.contains(&(f, b)) {
+            self.defer_reads.push((f, b));
+        }
+        (f, other)
     }
 
     /// Is a field of a `... @defer` fragment fetched again, apart: when
@@ -3911,6 +4060,10 @@ impl<'s, 'o> Plan<'s, 'o> {
             NONE
         };
         let here = at != NONE;
+        // a deferred field the part it's in fetches already, at the same place
+        if !here && e.defer != NONE && !e.query && self.fetched_apart(c, &e) {
+            return;
+        }
         let ef = if here {
             c.fetch
         } else if e.defer != NONE && !e.query {
@@ -5370,6 +5523,33 @@ impl<'s, 'o> Plan<'s, 'o> {
         };
         self.cur_defer = prev;
         f
+    }
+
+    /// Does the entity fetch of `c`'s part at `e`'s place have `e`'s field already (written
+    /// outside the `... @defer` too)? Then the deferred copy needs no fetch of its own
+    #[cold]
+    #[inline(never)]
+    fn fetched_apart(&mut self, c: Ctx, e: &Escape) -> bool {
+        if e.req || e.hop || e.multi || e.conds != NONE {
+            return false;
+        }
+        let path = self.fetch_path(e.rel);
+        let Some(&f) = self.fetch_memo.get(&(e.sg, path, c.fetch)) else {
+            return false;
+        };
+        if self.fetches[f as usize].defer != self.fetches[c.fetch as usize].defer {
+            return false;
+        }
+        let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
+        let mut n = self.nodes[self.fetches[f as usize].root as usize].first;
+        while n != NONE {
+            let node = &self.nodes[n as usize];
+            if matches!(node.kind, PKind::On(t) if t == e.ty) {
+                return self.same_field.contains_key(&(n, unit | 1 << 30));
+            }
+            n = node.next;
+        }
+        false
     }
 
     /// `entity_fetch_v` in the current deferred block, from a fetch outside it.
