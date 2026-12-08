@@ -1,9 +1,9 @@
-// Document parser on fast-qp's lexer. Keeps everything validation looks at: every operation and
+// Document parser on the planner's lexer. Keeps everything validation looks at: every operation and
 // fragment, parsed argument values, directives, variable definitions with types and defaults.
 // Positions are byte offsets of the token graphql-tools reports for each node, turned into
 // line and column only when an error comes out.
 
-use fast_qp::lex::{Lex, Tk};
+use crate::query_planner::planner::lex::{Lex, Tk};
 use std::fmt;
 
 pub type Range = (u32, u32);

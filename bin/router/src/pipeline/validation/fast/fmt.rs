@@ -1,7 +1,7 @@
 // graphql-tools conventions for what ends up in error messages: line and column of a token,
 // how values print, how strings unescape.
 
-use crate::doc::Value;
+use super::doc::Value;
 use std::borrow::Cow;
 use std::fmt::Write;
 

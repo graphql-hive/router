@@ -1,7 +1,7 @@
 // Operation parser: keeps the query as written, in flat tables. No inlining.
 
-use crate::lex::{FxMap, Interner, Lex, Tk};
-use crate::schema::{Schema, NONE};
+use super::lex::{FxMap, Interner, Lex, Tk};
+use super::schema::{Schema, NONE};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Sel {

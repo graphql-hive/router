@@ -60,7 +60,7 @@ pub struct QueryPlannerOptions {
     pub experimental_abstract_type_folding: bool,
 }
 
-/// The fast planner's plan, as text (see `fast_qp::display`)
+/// The fast planner's plan, as text (see `crate::query_planner::planner::display`)
 #[derive(Debug)]
 pub struct QueryPlan(String);
 

@@ -1,6 +1,6 @@
 // Supergraph loader: reads only the join__ bits we need into flat tables.
 
-use crate::lex::{FxMap, Interner, Lex, Tk};
+use super::lex::{FxMap, Interner, Lex, Tk};
 
 pub type Sg = u16;
 pub type TypeId = u32;

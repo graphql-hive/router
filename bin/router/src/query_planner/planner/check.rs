@@ -8,11 +8,11 @@
 //    selected by a fetch whose subgraph resolves it, unless that object type
 //    can't show up there (no subgraph that produced the parent returns it).
 
-use crate::lex::FxMap;
-use crate::op::Sel;
-use crate::plan::{PKind, Plan};
-use crate::print::Request;
-use crate::schema::{KeySel, Sg, TypeId, NONE};
+use super::lex::FxMap;
+use super::op::Sel;
+use super::plan::{PKind, Plan};
+use super::print::Request;
+use super::schema::{KeySel, Sg, TypeId, NONE};
 
 struct C<'a> {
     p: &'a Plan<'a, 'a>,
@@ -37,7 +37,7 @@ pub fn run<'a>(p: &'a Plan<'a, 'a>, reqs: &[Request]) -> Vec<String> {
     let mut syntax = Vec::new();
     for (i, r) in reqs.iter().enumerate() {
         // every emitted operation must parse, with no empty selections
-        if let Err(e) = crate::op::parse(&r.text, p.s) {
+        if let Err(e) = super::op::parse(&r.text, p.s) {
             syntax.push(format!("syntax: request {i}: {e}"));
         }
         if has_empty_selection(&r.text) {
@@ -179,7 +179,7 @@ impl<'a> C<'a> {
                         (
                             *nm,
                             &*Box::leak(
-                                crate::plan::req_alias(s.names.name(*nm), args, *tag)
+                                super::plan::req_alias(s.names.name(*nm), args, *tag)
                                     .into_boxed_str(),
                             ),
                         )
@@ -323,19 +323,19 @@ impl<'a> C<'a> {
                         println!(
                             "wasted: fetch {i} {} at {} parent {}",
                             p.s.type_name(r.ty),
-                            crate::print::path_string(p, x.path),
+                            super::print::path_string(p, x.path),
                             x.parent
                         );
                     }
                     continue;
                 }
-                let at = crate::print::path_string(p, x.path);
+                let at = super::print::path_string(p, x.path);
                 self.need(
                     &[x.parent],
                     path,
                     r.ty,
                     "__typename",
-                    &crate::schema::KeySel::default(),
+                    &super::schema::KeySel::default(),
                     i,
                     &at,
                 );
@@ -357,7 +357,7 @@ impl<'a> C<'a> {
         path: u32,
         t: TypeId,
         key: &'a str,
-        sub: &crate::schema::KeySel,
+        sub: &super::schema::KeySel,
         fetch: usize,
         at: &str,
     ) {
@@ -367,7 +367,7 @@ impl<'a> C<'a> {
             .apart_tags
             .iter()
             .filter(|x| p.s.names.name(x.0) == key)
-            .map(|x| crate::plan::req_alias(key, "", x.1))
+            .map(|x| super::plan::req_alias(key, "", x.1))
             .collect();
         let has = |t: TypeId| {
             std::iter::once(key)
@@ -444,7 +444,7 @@ impl<'a> C<'a> {
             }
             let mut from = vec![x.parent];
             from.extend(&x.deps);
-            let at = crate::print::path_string(p, x.path);
+            let at = super::print::path_string(p, x.path);
             let sel = &p.s.requires[&(f, x.sg)];
             for (i, (n, sub)) in sel.fields.iter().enumerate() {
                 self.need(
@@ -487,7 +487,7 @@ impl<'a> C<'a> {
             };
             let path = self.plan_path(anc);
             let t = p.path_type(anc);
-            let at = crate::print::path_string(p, anc);
+            let at = super::print::path_string(p, anc);
             for (i, (n, sub)) in a.sel.fields.iter().enumerate() {
                 self.need(
                     &before,

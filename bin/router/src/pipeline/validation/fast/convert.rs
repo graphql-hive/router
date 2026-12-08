@@ -1,7 +1,7 @@
 // Turns a fast doc into the graphql-tools document, for the parts of the router that read one
 // (the Hive operation hash, normalization), so graphql-tools doesn't parse the text again.
 
-use crate::doc::{Def, Doc, OpKind, Range, Sel, Ty, Value};
+use super::doc::{Def, Doc, OpKind, Range, Sel, Ty, Value};
 use graphql_tools::parser::query as q;
 use graphql_tools::parser::Pos;
 
@@ -48,7 +48,7 @@ pub fn to_graphql_tools(d: &Doc) -> q::Document<'static, S> {
     offs.extend(d.spreads.iter().map(|x| x.pos));
     offs.extend(d.dirs.iter().map(|x| x.pos));
     offs.extend(d.vars.iter().map(|x| x.pos));
-    let all: Vec<Pos> = crate::fmt::positions(d.src, &offs)
+    let all: Vec<Pos> = super::fmt::positions(d.src, &offs)
         .into_iter()
         .map(|(line, column)| Pos { line, column })
         .collect();
@@ -211,7 +211,7 @@ fn value(v: &Value) -> q::Value<'static, S> {
         Value::Var(n) => q::Value::Variable(n.to_string()),
         Value::Int(i) => q::Value::Int((*i).into()),
         Value::Float(f) => q::Value::Float(*f),
-        Value::Str(raw) => q::Value::String(crate::fmt::unquote(raw).into_owned()),
+        Value::Str(raw) => q::Value::String(super::fmt::unquote(raw).into_owned()),
         Value::Bool(b) => q::Value::Boolean(*b),
         Value::Null => q::Value::Null,
         Value::Enum(e) => q::Value::Enum(e.to_string()),

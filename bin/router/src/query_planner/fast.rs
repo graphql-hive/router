@@ -1,10 +1,10 @@
-//! Plans with the fast planner (`fast-qp`) and turns its plan into a router plan. Anything it
+//! Plans with the fast planner (`planner`) and turns its plan into a router plan. Anything it
 //! doesn't cover yet gives `None`, and the router's own planner plans that operation.
 
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
 use std::collections::HashMap;
 
-use fast_qp::{cond, op, plan, print, schema};
+use crate::query_planner::planner::{cond, op, plan, print, schema};
 use graphql_tools::parser::query as parser;
 
 use crate::pipeline::progressive_override::RequestOverrideContext;
@@ -98,7 +98,7 @@ impl FastSchema {
         &self.schema
     }
 
-    /// The plan for `query` as text (see `fast_qp::display`), with override labels `on` (see
+    /// The plan for `query` as text (see `crate::query_planner::planner::display`), with override labels `on` (see
     /// `labels_on`). For people and snapshots: dev-cli and the planner tests.
     pub fn render(&self, query: &str, on: u64) -> Result<String, String> {
         let held;
@@ -112,7 +112,7 @@ impl FastSchema {
         };
         let op = op::parse(query, s)?;
         let p = plan::plan(s, &op);
-        Ok(fast_qp::display::render(&p, &print::requests(&p)))
+        Ok(crate::query_planner::planner::display::render(&p, &print::requests(&p)))
     }
 
     /// The fast pipeline's program for `query`, or the reason it can't run it yet. Cached by

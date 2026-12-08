@@ -3,8 +3,8 @@
 //! kind of value it is. The writer (`projection/response.rs`) walks these, never the data.
 
 use crate::fast_exec::program::{quoted, Builder, NEVER, NO_CLASS, NO_FIELD};
-use fast_qp::op::{Sel, Span};
-use fast_qp::schema::{Kind, Schema, TypeId, NONE};
+use crate::query_planner::planner::op::{Sel, Span};
+use crate::query_planner::planner::schema::{Kind, Schema, TypeId, NONE};
 
 /// `"key":` padded to a fixed window, written with one fixed-size copy
 pub const KEY_WINDOW: usize = 24;
@@ -69,7 +69,7 @@ fn def_sig(s: &Schema, t: TypeId, nm: u32) -> Option<(u32, u32)> {
     let f = &s.fields[s.field(t, nm)? as usize];
     Some((
         nm,
-        f.ret ^ ((f.flags >> fast_qp::schema::LIST_SHIFT) as u32) << 24 ^ (f.non_null as u32) << 16,
+        f.ret ^ ((f.flags >> crate::query_planner::planner::schema::LIST_SHIFT) as u32) << 24 ^ (f.non_null as u32) << 16,
     ))
 }
 
@@ -333,7 +333,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 && (fname == s.typename
                     || self.pos_types.len() == 1
                     || s.field(ret, fname).is_some_and(|f| {
-                        s.fields[f as usize].flags & fast_qp::schema::F_SAME != 0
+                        s.fields[f as usize].flags & crate::query_planner::planner::schema::F_SAME != 0
                     }));
             if !guarded && same_def {
                 parts.push((u64::MAX, 0, None, Vec::new()));
@@ -588,7 +588,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             return Some(base);
         }
         let fd = &s.fields[s.field(ty, name)? as usize];
-        let depth = fd.flags >> fast_qp::schema::LIST_SHIFT;
+        let depth = fd.flags >> crate::query_planner::planner::schema::LIST_SHIFT;
         let ret = fd.ret;
         let mut e = Entry {
             depth,

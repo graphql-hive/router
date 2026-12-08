@@ -31,10 +31,10 @@
 
 use std::fmt::Write;
 
-use crate::lex::{Lex, Tk};
-use crate::plan::Plan;
-use crate::print::{push_key, Request};
-use crate::schema::NONE;
+use super::lex::{Lex, Tk};
+use super::plan::Plan;
+use super::print::{push_key, Request};
+use super::schema::NONE;
 
 /// A line longer than this gets its selection set broken up.
 const WIDTH: usize = 100;
@@ -66,7 +66,7 @@ struct Out {
 impl Out {
     fn plan(&mut self, p: &Plan, reqs: &[Request]) {
         if !p.spots.is_empty() {
-            self.out.push_str(&crate::print::summary(p));
+            self.out.push_str(&super::print::summary(p));
             self.out.push_str("\n\n");
         }
         if reqs.is_empty() {

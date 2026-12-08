@@ -260,15 +260,15 @@ pub async fn parse_operation_with_cache(
     .await
 }
 
-/// The graphql-tools document from fast-qp's lexer, when no plugins are registered (their hooks
+/// The graphql-tools document from the planner's lexer, when no plugins are registered (their hooks
 /// take graphql-tools types) and no token limit is set (graphql-tools' parser counts the tokens).
 /// `None` sends the text to graphql-tools, which gives the parse error.
 fn fast_parse(app_state: &RouterSharedState, query: &str) -> Option<Document<'static, String>> {
     if app_state.plugins.is_some() || app_state.router_config.limits.max_tokens.is_some() {
         return None;
     }
-    let doc = fast_validate::parse(query).ok()?;
-    Some(fast_validate::to_graphql_tools(&doc))
+    let doc = crate::pipeline::validation::fast::parse(query).ok()?;
+    Some(crate::pipeline::validation::fast::to_graphql_tools(&doc))
 }
 
 fn graphql_tools_parse(

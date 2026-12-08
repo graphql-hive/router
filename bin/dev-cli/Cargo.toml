@@ -7,6 +7,11 @@ publish = false
 name = "qp-dev-cli"
 path = "src/main.rs"
 
+# The planner on its own: plan, bench, check and dump operations
+[[bin]]
+name = "fast-qp"
+path = "src/fast_qp.rs"
+
 [dependencies]
 hive-router = { path = "../router" }
 graphql-tools =  { path = "../../lib/graphql-tools" }

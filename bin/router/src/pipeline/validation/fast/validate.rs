@@ -7,11 +7,11 @@
 // undefined variables, variable positions) the order there is random, we report in document
 // order.
 
-use crate::doc::{Def, Doc, OpKind, Range, Sel, Ty, Value};
-use crate::fmt::{positions, unquote, value_string, vars_in};
-use crate::overlap::Overlap;
-use crate::schema::{FieldDef, InputValue, Kind, Loc, Schema, TypeDef, NONE};
-use fast_qp::lex::FxMap;
+use super::doc::{Def, Doc, OpKind, Range, Sel, Ty, Value};
+use super::fmt::{positions, unquote, value_string, vars_in};
+use super::overlap::Overlap;
+use super::schema::{FieldDef, InputValue, Kind, Loc, Schema, TypeDef, NONE};
+use crate::query_planner::planner::lex::FxMap;
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, Default)]

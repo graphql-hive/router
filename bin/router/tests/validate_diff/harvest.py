@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-# Pulls operations out of the repo for the differential test, writes tests/fixtures/ops.json.
+# Pulls operations out of the repo for the differential test, writes validate_diff/ops.json.
 #   - every test_operation_with_schema call in graphql-tools' rule tests, with its schema
 #   - operations in the router's validation rule tests, paired with each schema in the file
 #   - every string in e2e/src that looks like an operation, or a JSON body with a "query"
-# Run from the repo root: python3 lib/fast-validate/tests/harvest.py
+# Run from the repo root: python3 bin/router/tests/validate_diff/harvest.py
 import glob
 import json
 import os
 import re
 
 ROOT = os.getcwd()
-OUT = os.path.join(ROOT, "lib/fast-validate/tests/fixtures/ops.json")
+OUT = os.path.join(ROOT, "bin/router/tests/validate_diff/ops.json")
 
 
 def lit_at(s, i):

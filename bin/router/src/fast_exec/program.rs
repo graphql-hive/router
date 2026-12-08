@@ -1,7 +1,7 @@
-//! What the executor runs: built once per operation from fast-qp's plan and printed requests.
+//! What the executor runs: built once per operation from the planner's plan and printed requests.
 //!
 //! - **Store classes**: every object in the response is a block of cells of its class. A class
-//!   is a set of the client's selection sets (hash-consed by fast-qp, so a fragment spread in
+//!   is a set of the client's selection sets (hash-consed by the planner, so a fragment spread in
 //!   100 places is one), with every response key any of them or any fetch writes there. Classes
 //!   are merged when one parsed object has to fit both places (a batched alias at several
 //!   paths), and their children with the same key along with them.
@@ -11,12 +11,12 @@
 //! - **Client layouts**: how to write the client response, see `executor/projection/plan/layout.rs`.
 
 use crate::executor::projection::plan::layout::{Children, Layout, LayoutBufs};
-use fast_qp::cond::{self, Atom};
-use fast_qp::lex::FxMap;
-use fast_qp::op::{Op, Sel, Span};
-use fast_qp::plan::{req_alias, typed_alias, PKind, Plan};
-use fast_qp::print::{KeyStep, Request as Printed};
-use fast_qp::schema::{KeySel, Schema, TypeId, NONE};
+use crate::query_planner::planner::cond::{self, Atom};
+use crate::query_planner::planner::lex::FxMap;
+use crate::query_planner::planner::op::{Op, Sel, Span};
+use crate::query_planner::planner::plan::{req_alias, typed_alias, PKind, Plan};
+use crate::query_planner::planner::print::{KeyStep, Request as Printed};
+use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, NONE};
 
 pub const NO_FIELD: u16 = u16::MAX;
 /// No type set: a step that keeps every object
