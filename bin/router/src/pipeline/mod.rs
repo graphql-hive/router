@@ -102,6 +102,7 @@ pub mod execution_request;
 pub mod header;
 pub mod http_callback;
 pub mod introspection_policy;
+pub mod limiter;
 pub mod long_lived_client_limit;
 pub mod multipart_subscribe;
 pub mod normalize;

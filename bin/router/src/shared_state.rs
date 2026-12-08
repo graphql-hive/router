@@ -483,6 +483,8 @@ pub struct RouterSharedState {
     pub active_subscriptions: ActiveSubscriptions,
     /// The storage manager for the router.
     pub storage_manager: Arc<StorageManager>,
+    /// Caps how many operations execute at once, see `pipeline::limiter`
+    pub execution_limiter: Option<crate::pipeline::limiter::Limiter>,
     laboratory_html: OnceLock<Bytes>,
 }
 
@@ -543,6 +545,9 @@ impl RouterSharedState {
             long_lived_client_count: Arc::new(AtomicUsize::new(0)),
             active_subscriptions,
             storage_manager,
+            execution_limiter: crate::pipeline::limiter::Limiter::new(
+                &router_config.traffic_shaping.router.concurrency_limit,
+            ),
             laboratory_html: OnceLock::new(),
         })
     }

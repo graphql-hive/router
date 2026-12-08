@@ -23,7 +23,7 @@ use crate::executor::plugins::hooks;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::value::Value;
-use crate::pipeline::error::{InternalPipelineError, PipelineError};
+use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::trie::Trie;
 use crate::query_planner::ast::operation::OperationDefinition;
@@ -144,6 +144,24 @@ pub async fn execute_plan<'exec>(
             .as_ref()
             .ok_or_else(|| not_ported("a supergraph the planner can't load"))?;
 
+        // taken before the variables and the run exist, so a waiting operation holds neither
+        let _permit = match &app_state.execution_limiter {
+            Some(limiter) => Some(limiter.acquire().await.map_err(|rejected| {
+                let limit = &app_state
+                    .router_config
+                    .traffic_shaping
+                    .router
+                    .concurrency_limit;
+                PipelineError::from(ClientPipelineError::Overloaded {
+                    status: limit.reject_status.status_code(),
+                    response_headers: vec![(
+                        http::header::RETRY_AFTER,
+                        http::HeaderValue::from(rejected.retry_after),
+                    )],
+                })
+            })?),
+            None => None,
+        };
         // the coerced values, defaults included
         let variables = match &planned_request.variable_payload.variables_map {
             Some(map) => sonic_rs::to_vec(map).unwrap_or_default(),
@@ -194,7 +212,8 @@ pub async fn execute_plan<'exec>(
                 .collect();
             Trie::from_paths(&paths)
         });
-        let output = execute_query_plan(
+        // boxed, so the handler future doesn't carry the run's state while it waits for a permit
+        let output = Box::pin(execute_query_plan(
             &planned_request.program,
             fast,
             &variables,
@@ -207,7 +226,7 @@ pub async fn execute_plan<'exec>(
             request_extensions.as_deref(),
             planned_request.plugin_req_state.as_ref(),
             rejected.as_ref(),
-        )
+        ))
         .await?;
         let output = match (plugins, &planned_request.plugin_req_state) {
             (Some((start, callbacks)), Some(state)) => finish_with_plugins(

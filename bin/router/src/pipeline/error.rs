@@ -169,6 +169,15 @@ pub enum ClientPipelineError {
     #[strum(serialize = "GATEWAY_TIMEOUT")]
     TimeoutError,
 
+    /// Over `traffic_shaping.router.concurrency_limit`, with the configured status and
+    /// `Retry-After`
+    #[error("The router is overloaded, try again later")]
+    #[strum(serialize = "ROUTER_OVERLOADED")]
+    Overloaded {
+        status: StatusCode,
+        response_headers: PipelineErrorAdditionalHeaders,
+    },
+
     #[error("Operation estimated cost exceeds max cost")]
     #[strum(serialize = "COST_ESTIMATED_TOO_EXPENSIVE")]
     CostEstimatedTooExpensive {
@@ -369,6 +378,9 @@ impl ClientPipelineError {
     fn additional_response_headers(&self) -> Option<&PipelineErrorAdditionalHeaders> {
         match self {
             Self::CostEstimatedTooExpensive { response_headers } => Some(response_headers),
+            Self::Overloaded {
+                response_headers, ..
+            } => Some(response_headers),
             _ => None,
         }
     }
@@ -422,6 +434,7 @@ impl ClientPipelineError {
             (Self::DeferTransportNotSupported, _) => StatusCode::NOT_ACCEPTABLE,
             (Self::ReadBodyStreamError(err), _) => err.status_code(),
             (Self::TimeoutError, _) => StatusCode::GATEWAY_TIMEOUT,
+            (Self::Overloaded { status, .. }, _) => *status,
         }
     }
 }
