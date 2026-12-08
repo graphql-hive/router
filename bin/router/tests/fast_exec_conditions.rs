@@ -93,3 +93,14 @@ fn nothing_fetched_gives_empty_data() {
     assert_eq!(out, r#"{"data":{}}"#);
     assert!(asked.is_empty());
 }
+
+#[test]
+fn query_under_a_mutation_result_goes_to_its_owner_only_when_on() {
+    let q = "mutation($q: Boolean!) { reentryTest { ok query @include(if: $q) { me { id } } } }";
+    let (out, asked) = run(q, br#"{"q":true}"#);
+    assert!(out.contains(r#""me":{"id":"1"}"#), "{out} {asked:?}");
+    assert_eq!(asked, ["products", "accounts"]);
+    let (out, asked) = run(q, br#"{"q":false}"#);
+    assert!(!out.contains("query"), "{out}");
+    assert_eq!(asked, ["products"]);
+}

@@ -26,17 +26,21 @@ pub fn mutation_referencing_query() -> Result<(), Box<dyn Error>> {
         build_query_plan_with_defaults("fixture/tests/root-reentry.supergraph.graphql", document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r"
-    needs the full planner: 1 spots (1 distinct)
-      no usable key at DoSomething.
-
     fetches
       fetch               after
       [0] two             -
+      [1] one             [0]
 
     [0] two
       out
         { doSomething { ok query { healthCheck } } }
       mutation
+
+    [1] one   after [0]
+      merge
+        doSomething.query
+      out
+        { user(id: 1) { name } }
     ");
 
     Ok(())
@@ -64,17 +68,21 @@ pub fn mutation_referencing_query_with_alias() -> Result<(), Box<dyn Error>> {
         build_query_plan_with_defaults("fixture/tests/root-reentry.supergraph.graphql", document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r"
-    needs the full planner: 1 spots (1 distinct)
-      no usable key at DoSomething.
-
     fetches
       fetch               after
       [0] two             -
+      [1] one             [0]
 
     [0] two
       out
         { doSomething { ok info: query { healthCheck } } }
       mutation
+
+    [1] one   after [0]
+      merge
+        doSomething.info
+      out
+        { user(id: 1) { name } }
     ");
 
     Ok(())
@@ -102,15 +110,13 @@ pub fn mutation_referencing_query_with_condition() -> Result<(), Box<dyn Error>>
         build_query_plan_with_defaults("fixture/tests/root-reentry.supergraph.graphql", document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r"
-    needs the full planner: 1 spots (1 distinct)
-      no usable key at DoSomething.
-
     variables
       $withQuery: Boolean!
 
     fetches
       fetch               after
       [0] two             -
+      [1] one             [0]
 
     [0] two
       out
@@ -118,6 +124,12 @@ pub fn mutation_referencing_query_with_condition() -> Result<(), Box<dyn Error>>
       vars
         $withQuery
       mutation
+
+    [1] one   after [0]
+      merge
+        doSomething.query
+      out
+        { user(id: 1) { name } }
     ");
 
     Ok(())
@@ -311,17 +323,21 @@ pub fn mutation_then_full_reentry_jump() -> Result<(), Box<dyn Error>> {
         build_query_plan_with_defaults("fixture/tests/root-reentry.supergraph.graphql", document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r"
-    needs the full planner: 1 spots (1 distinct)
-      no usable key at DoSomething.
-
     fetches
       fetch               after
       [0] two             -
+      [1] one             [0]
 
     [0] two
       out
         { doSomething { query { __typename } } }
       mutation
+
+    [1] one   after [0]
+      merge
+        doSomething.query
+      out
+        { user(id: 1) { name } }
     ");
 
     Ok(())
@@ -350,17 +366,21 @@ pub fn mutation_then_mixed_query() -> Result<(), Box<dyn Error>> {
         build_query_plan_with_defaults("fixture/tests/root-reentry.supergraph.graphql", document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r"
-    needs the full planner: 1 spots (1 distinct)
-      no usable key at DoSomething.
-
     fetches
       fetch               after
       [0] two             -
+      [1] one             [0]
 
     [0] two
       out
         { doSomething { ok query { healthCheck } } }
       mutation
+
+    [1] one   after [0]
+      merge
+        doSomething.query
+      out
+        { user(id: 1) { name } }
     ");
 
     Ok(())

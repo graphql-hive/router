@@ -3800,7 +3800,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         let Some((g, key)) = picked else {
             // a field of the query type below the root: the owner's own root
-            if o == s.query && !self.op.mutation {
+            if o == s.query {
                 let e = Escape {
                     rel: c.path,
                     ty: o,

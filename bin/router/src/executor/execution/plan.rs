@@ -502,6 +502,17 @@ impl<'p, 's> Run<'p, 's> {
         if !self.holds(&r.when) {
             return None;
         }
+        // a query merged in at a path goes only when there's something at that path
+        if let RequestKind::Query(path) = &r.kind {
+            let mut found = std::mem::take(&mut self.s.found);
+            found.clear();
+            self.walk(path, &mut found);
+            let none = found.is_empty();
+            self.s.found = found;
+            if none {
+                return None;
+            }
+        }
         let hint = r.body_hint.load(std::sync::atomic::Ordering::Relaxed) as usize;
         let mut body = Vec::with_capacity(hint.max(r.head.len()) + 64);
         body.extend_from_slice(&r.head);
