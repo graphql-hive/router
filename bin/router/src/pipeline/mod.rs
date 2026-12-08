@@ -53,7 +53,7 @@ use crate::{
         coerce_variables::coerce_request_variables,
         csrf_prevention::perform_csrf_prevention,
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
-        execution::{execute_plan, expose_mode, ExposeQueryPlanMode, ExposedPlan, PlannedRequest},
+        execution::{answer_locally, execute_plan, expose_mode, ExposeQueryPlanMode, ExposedPlan, PlannedRequest},
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
         introspection_policy::handle_introspection_policy,
@@ -615,7 +615,6 @@ pub async fn execute_pipeline<'exec>(
     let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
     if normalize_payload.operation_for_introspection.is_some() {
         handle_introspection_policy(&shared_state.introspection_policy, &client_request_details)?;
-        return Err(not_ported("introspection"));
     }
 
     let authorization = &supergraph.runtime.authorization;
@@ -637,6 +636,15 @@ pub async fn execute_pipeline<'exec>(
     }
     if defer.is_some() {
         return Err(not_ported("@defer"));
+    }
+
+    // nothing for the subgraphs: introspection and the root type's `__typename` only
+    if normalize_payload.operation_for_plan.selection_set.is_empty() {
+        let output = answer_locally(normalize_payload, supergraph, variable_payload);
+        return Ok(QueryPlanExecutionResult::Single(output));
+    }
+    if normalize_payload.operation_for_introspection.is_some() {
+        return Err(not_ported("introspection next to other fields"));
     }
 
     let client_request_details = Arc::new(client_request_details.freeze());
