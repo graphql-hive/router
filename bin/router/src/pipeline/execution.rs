@@ -16,6 +16,7 @@ use crate::executor::hooks::on_execute::{
 };
 use crate::executor::hooks::on_graphql_error::handle_graphql_errors_with_plugins;
 use crate::executor::introspection::resolve::{resolve_introspection, IntrospectionContext};
+use crate::executor::operation_filter::PathSegment;
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
@@ -24,6 +25,7 @@ use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::value::Value;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
+use crate::pipeline::trie::Trie;
 use crate::query_planner::ast::operation::OperationDefinition;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
@@ -43,6 +45,23 @@ pub struct PlannedRequest<'req> {
     pub plugin_req_state: Option<PluginRequestState<'req>>,
     /// For the plugins' `on_execute`
     pub operation_for_plan: Arc<OperationDefinition>,
+    /// What plugins took out of the operation: written as null, with their errors
+    pub rejected: Option<(Vec<Vec<RejectedSegment>>, Vec<GraphQLError>)>,
+}
+
+/// A segment of a rejected path, owned: a response key, or a fragment's type condition
+pub enum RejectedSegment {
+    Field(String),
+    Fragment(String),
+}
+
+impl From<&PathSegment<'_>> for RejectedSegment {
+    fn from(segment: &PathSegment<'_>) -> Self {
+        match segment {
+            PathSegment::Field(key) => Self::Field(key.to_string()),
+            PathSegment::Fragment(name) => Self::Fragment(name.to_string()),
+        }
+    }
 }
 
 pub enum ExposeQueryPlanMode {
@@ -160,6 +179,20 @@ pub async fn execute_plan<'exec>(
             }
         }
 
+        let rejected = planned_request.rejected.as_ref().map(|(paths, _)| {
+            let paths: Vec<Vec<PathSegment>> = paths
+                .iter()
+                .map(|path| {
+                    path.iter()
+                        .map(|segment| match segment {
+                            RejectedSegment::Field(key) => PathSegment::Field(key),
+                            RejectedSegment::Fragment(name) => PathSegment::Fragment(name),
+                        })
+                        .collect()
+                })
+                .collect();
+            Trie::from_paths(&paths)
+        });
         let output = execute_query_plan(
             &planned_request.program,
             fast,
@@ -172,12 +205,21 @@ pub async fn execute_plan<'exec>(
             query_plan,
             request_extensions.as_deref(),
             planned_request.plugin_req_state.as_ref(),
+            rejected.as_ref(),
         )
         .await?;
         let output = match (plugins, &planned_request.plugin_req_state) {
             (Some((start, callbacks)), Some(state)) => finish_with_plugins(
                 output,
-                start.errors,
+                // the filters' errors come first
+                planned_request
+                    .rejected
+                    .as_ref()
+                    .map(|(_, errors)| errors.clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .chain(start.errors)
+                    .collect(),
                 start.extensions,
                 callbacks,
                 state,
