@@ -17,7 +17,7 @@ use serde::Serialize;
 use sonic_rs::JsonValueTrait;
 use tracing::{error, Instrument};
 
-use crate::executor::execution::client_request_details::ClientRequestDetails;
+use crate::executor::execution::client_request_details::{ClientRequestDetails, OperationDetails};
 use crate::executor::execution::demand_control::{
     estimate_actual_response_shape_cost_with_compiled_plan,
     estimate_actual_subgraph_response_cost_with_compiled_plan, CompiledActualCostPlan,
@@ -48,7 +48,7 @@ use crate::fast_exec::program::{
     Alias, CtxVar, Path, Program, RequestKind, Step, TypeSplit, When, GROUP_WAVES, NO_CLASS,
     NO_FIELD, NO_SET,
 };
-use crate::pipeline::error::PipelineError;
+use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::query_planner::fast::FastSchema;
 use crate::query_planner::planner::plan_nodes::hash_minified_query;
 use crate::schema_state::SelectedSupergraph;
@@ -1421,6 +1421,8 @@ pub(crate) async fn run_query_plan<'p>(
     plugin_req_state: Option<&PluginRequestState<'_>>,
     // with the coerced variables, to price input objects
     demand_control: Option<(&DemandControlExecutionContext, &Option<VariablesMap>)>,
+    // a subscription's event: the answer of its own request, which isn't sent
+    mut event: Option<&SubgraphResponse<'_>>,
 ) -> Result<Executed<'p, 'static>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
@@ -1440,15 +1442,19 @@ pub(crate) async fn run_query_plan<'p>(
     let mut extensions: Vec<(Bytes, u32, u32)> = Vec::new();
     let mut with_bytes = 0usize;
     let mut subgraph_cost = 0u64;
+    let mut answered = false;
     loop {
         run.ready(&mut outgoing);
         for Outgoing { request, mut body } in outgoing.drain(..) {
+            if is_subscription(program, run.request_of(request)) {
+                if let Some(event) = event.take() {
+                    answer_with_event(&mut run, request, event, masking);
+                    answered = true;
+                    continue;
+                }
+            }
             if let Some(members) = request_extensions {
-                // `{"query":…,"variables":{…}}` gets `,"extensions":{…}` before its last brace
-                body.pop();
-                body.extend_from_slice(b",\"extensions\":{");
-                body.extend_from_slice(members);
-                body.extend_from_slice(b"}}");
+                with_extensions(&mut body, members);
             }
             let sg = &*program.requests[run.request_of(request) as usize].sg_name;
             let span = subgraph_span(sg, &body, program.mutation);
@@ -1491,6 +1497,10 @@ pub(crate) async fn run_query_plan<'p>(
         }
         if run.is_done() {
             break;
+        }
+        // the event answered its request here, what depends on it is ready now
+        if std::mem::take(&mut answered) {
+            continue;
         }
         let Some((request, sg, response, span)) = inflight.next().await else {
             break;
@@ -1609,6 +1619,222 @@ pub(crate) async fn run_query_plan<'p>(
         with_bytes,
         finalized: false,
         subgraph_cost,
+    })
+}
+
+/// Request `index` is a subscription's own: the router subscribes with it, each event is its
+/// answer
+fn is_subscription(program: &Program, index: u32) -> bool {
+    program.requests[index as usize]
+        .head
+        .starts_with(b"{\"query\":\"subscription")
+}
+
+/// `{"query":…,"variables":{…}}` gets `,"extensions":{…}` before its last brace
+fn with_extensions(body: &mut Vec<u8>, members: &[u8]) {
+    body.pop();
+    body.extend_from_slice(b",\"extensions\":{");
+    body.extend_from_slice(members);
+    body.extend_from_slice(b"}}");
+}
+
+/// A subscription event as the answer of request `ticket`. Its errors go to the client as the
+/// subgraph sent them.
+fn answer_with_event(
+    run: &mut Run,
+    ticket: u32,
+    event: &SubgraphResponse<'_>,
+    masking: Option<&ErrorMaskingRuntime>,
+) {
+    let mut body = b"{\"data\":".to_vec();
+    let _ = sonic_rs::to_writer(&mut body, &event.data);
+    body.push(b'}');
+    for error in event.errors.iter().flatten() {
+        run.error(&error_json(error.clone(), masking));
+    }
+    // no data is fine when there are errors, the request is done either way
+    let _ = run.complete(ticket, Bytes::from(body));
+}
+
+/// What a subscription needs to run the plan for each event, owned by the event stream
+pub(crate) struct SubscriptionRun<F> {
+    pub(crate) program: Arc<Program>,
+    pub(crate) supergraph: SelectedSupergraph,
+    pub(crate) shared_state: Arc<RouterSharedState>,
+    /// The coerced variables, as JSON
+    pub(crate) variables: Vec<u8>,
+    pub(crate) connection_fingerprint: Option<ConnectionFingerprint>,
+    pub(crate) request_extensions: Option<Vec<u8>>,
+    /// Writes the response of one event
+    pub(crate) finish: F,
+}
+
+/// Subscribes with the subscription's own request, then runs the rest of the plan for each
+/// event. The stream ends after the first error the subgraph or a run gives: the subgraph may
+/// recover, but nothing says it will.
+pub(crate) async fn subscribe_query_plan<F>(
+    sub: SubscriptionRun<F>,
+    client_request: &ClientRequestDetails<'_>,
+) -> Result<PlanSubscriptionOutput, PipelineError>
+where
+    F: Fn(Executed<'_, 'static>) -> Vec<u8> + Send + 'static,
+{
+    let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
+    let runtime = &sub.supergraph.runtime;
+    let fast = sub
+        .supergraph
+        .snapshot
+        .fast_planner
+        .as_ref()
+        .ok_or_else(|| not_ported("a supergraph the planner can't load"))?;
+    // the subscription's request, as a run sends it
+    let mut run = Run::new(&sub.program, fast.schema(), &sub.variables);
+    let mut outgoing = Vec::new();
+    run.ready(&mut outgoing);
+    let index = outgoing
+        .iter()
+        .map(|o| run.request_of(o.request))
+        .position(|i| is_subscription(&sub.program, i))
+        .ok_or_else(|| not_ported("a subscription without its own request"))?;
+    let mut body = outgoing.swap_remove(index).body;
+    drop(run);
+    if let Some(members) = &sub.request_extensions {
+        with_extensions(&mut body, members);
+    }
+    let sg: Box<str> = sub
+        .program
+        .requests
+        .iter()
+        .find(|r| r.head.starts_with(b"{\"query\":\"subscription"))
+        .map(|r| r.sg_name.clone())
+        .unwrap_or_default();
+    let context = || LazyPlanContext {
+        subgraph_name: || Some(sg.to_string()),
+        affected_path: || None,
+    };
+    let mut headers = HeaderMap::new();
+    modify_subgraph_request_headers(&runtime.headers_plan, &sg, client_request, &mut headers)
+        .with_plan_context(context())?;
+    let request = SubgraphExecutionRequest {
+        query: "",
+        document_name_write_pos: 0,
+        dedupe: false,
+        operation_name: None,
+        variables: None,
+        headers,
+        raw_variable_values: None,
+        extensions: None,
+        custom_scalar_paths: None,
+        response_shape: None,
+        connection_fingerprint: sub.connection_fingerprint,
+        query_hash: None,
+        is_query: false,
+        body: Some(body),
+        unparsed_body: true,
+    };
+    let mut events = runtime
+        .subgraph_executor_map
+        .subscribe(&sg, request, client_request)
+        .await
+        .with_plan_context(context())?;
+
+    // the client request's parts, owned by the stream
+    let stream_sg = sg.clone();
+    let method = client_request.method.clone();
+    let url = client_request.url.clone();
+    let client_headers = client_request.headers.clone();
+    let name = client_request.operation.name.map(str::to_string);
+    let query = client_request.operation.query.to_string();
+    let kind = client_request.operation.kind;
+    let jwt = client_request.jwt.clone();
+    let path_params = client_request.path_params.into_owned();
+
+    let body = Box::pin(async_stream::stream! {
+        let masking = sub.supergraph.runtime.error_masking.as_ref().as_ref();
+        let failure = |error: GraphQLError| {
+            let mut error = error;
+            if let Some(masking) = masking {
+                masking.apply(&mut error);
+            }
+            FailedExecutionResult { errors: vec![error] }.serialize()
+        };
+        let Some(fast) = sub.supergraph.snapshot.fast_planner.as_ref() else {
+            return;
+        };
+        while let Some(event) = events.next().await {
+            let event = match event.with_plan_context(LazyPlanContext {
+                subgraph_name: || Some(stream_sg.to_string()),
+                affected_path: || None,
+            }) {
+                Ok(event) => event,
+                Err(ref err) => {
+                    error!(target: targets::SUBSCRIPTIONS, error = %err, "subscription failed");
+                    yield failure(err.into());
+                    return;
+                }
+            };
+            // nothing to resolve: the event's errors, as the subgraph sent them
+            if matches!(event.data, Value::Null) {
+                let mut body = b"{\"data\":null".to_vec();
+                let errors: Vec<GraphQLError> = event.errors.unwrap_or_default();
+                if !errors.is_empty() {
+                    body.extend_from_slice(b",\"errors\":[");
+                    for (i, error) in errors.into_iter().enumerate() {
+                        if i > 0 {
+                            body.push(b',');
+                        }
+                        body.extend_from_slice(&error_json(error, masking));
+                    }
+                    body.push(b']');
+                }
+                body.push(b'}');
+                yield body;
+                continue;
+            }
+            let client_request = ClientRequestDetails {
+                method: &method,
+                url: &url,
+                headers: client_headers.clone(),
+                operation: OperationDetails {
+                    name: name.as_deref(),
+                    query: &query,
+                    kind,
+                },
+                jwt: jwt.clone(),
+                path_params: path_params.clone(),
+            };
+            let executed = run_query_plan(
+                &sub.program,
+                fast,
+                &sub.variables,
+                &sub.supergraph,
+                &sub.shared_state,
+                &client_request,
+                sub.connection_fingerprint,
+                None,
+                sub.request_extensions.as_deref(),
+                None,
+                None,
+                Some(&event),
+            )
+            .await;
+            match executed {
+                Ok(executed) => yield (sub.finish)(executed),
+                Err(err) => {
+                    error!(target: targets::SUBSCRIPTIONS, error = %err, "subscription event failed");
+                    yield failure(GraphQLError::from_message_and_code(
+                        err.graphql_error_message(),
+                        err.graphql_error_code(),
+                    ));
+                    return;
+                }
+            }
+        }
+    });
+    Ok(PlanSubscriptionOutput {
+        body,
+        // errors before the stream are the request's, see the `?`s above
+        error_count: 0,
     })
 }
 

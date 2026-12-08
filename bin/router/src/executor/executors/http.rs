@@ -54,7 +54,9 @@ use thread_local::ThreadLocal;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{debug, trace, warn};
 
-use crate::executor::executors::common::{body_query, sha256_hex, SubgraphExecutionRequest};
+use crate::executor::executors::common::{
+    body_query, sha256_hex, SubgraphExecutionRequest, SubgraphRequestExtensions,
+};
 use crate::executor::executors::error::SubgraphExecutorError;
 use crate::executor::utils::consts::CLOSE_BRACE;
 use crate::executor::utils::consts::COLON;
@@ -63,6 +65,7 @@ use crate::executor::utils::consts::QUOTE;
 use crate::executor::{executors::common::SubgraphExecutor, json_writer::write_and_escape_string};
 use crate::telemetry::traces::spans::http_request::HttpClientRequestSpan;
 use crate::telemetry::traces::spans::http_request::HttpInflightRequestSpan;
+use sonic_rs::JsonValueMutTrait;
 use tracing::Instrument;
 
 pub struct HTTPSubgraphExecutor {
@@ -382,10 +385,41 @@ pub fn build_request_body(
     build_request_body_with_apq(execution_request, Apq::Off)
 }
 
+/// A body the caller built, with `extensions` an executor adds (a subscription's callback)
+/// merged into its own
+fn prebuilt_body(
+    body: &[u8],
+    extensions: Option<&SubgraphRequestExtensions>,
+) -> Result<Vec<u8>, SubgraphExecutorError> {
+    let Some(extensions) = extensions.filter(|e| !e.is_empty()) else {
+        return Ok(body.to_vec());
+    };
+    let failed =
+        |error| SubgraphExecutorError::VariablesSerializationFailure("body".to_string(), error);
+    let mut value: sonic_rs::Value = sonic_rs::from_slice(body).map_err(failed)?;
+    if let Some(object) = value.as_object_mut() {
+        if object.get(&"extensions").is_none() {
+            object.insert(&"extensions", sonic_rs::Object::new());
+        }
+        if let Some(merged) = object
+            .get_mut(&"extensions")
+            .and_then(|e| e.as_object_mut())
+        {
+            for (key, value) in extensions {
+                merged.insert(key, value.clone());
+            }
+        }
+    }
+    sonic_rs::to_vec(&value).map_err(failed)
+}
+
 pub fn build_request_body_with_apq(
     execution_request: &SubgraphExecutionRequest<'_>,
     apq: Apq<'_>,
 ) -> Result<Vec<u8>, SubgraphExecutorError> {
+    if let Some(body) = &execution_request.body {
+        return prebuilt_body(body, execution_request.extensions.as_ref());
+    }
     let capacity = match apq {
         // no query, so mostly the raw variables
         Apq::HashOnly(_) => {

@@ -294,21 +294,78 @@ fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Copies source text collapsing whitespace runs (and commas) to one space.
+/// Copies source text collapsing whitespace runs (and commas) to one space. Comments go,
+/// strings are copied as they are.
 pub fn push_min(out: &mut String, text: &str) {
+    let b = text.as_bytes();
     let mut space = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() || ch == ',' {
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'#' {
+            while i < b.len() && !matches!(b[i], b'\n' | b'\r') {
+                i += 1;
+            }
             space = true;
             continue;
         }
+        if c.is_ascii_whitespace() || c == b',' {
+            space = true;
+            i += 1;
+            continue;
+        }
+        let end = if c == b'"' {
+            string_end(b, i)
+        } else {
+            i + text[i..].chars().next().map_or(1, char::len_utf8)
+        };
         if space
             && !out.ends_with(['(', '[', '{', ':', ' '])
-            && !matches!(ch, ')' | ']' | '}' | ':')
+            && !matches!(c, b')' | b']' | b'}' | b':')
         {
             out.push(' ');
         }
         space = false;
-        out.push(ch);
+        out.push_str(&text[i..end]);
+        i = end;
+    }
+}
+
+/// Just past the string starting at `i` (`"…"` or `"""…"""`)
+fn string_end(b: &[u8], i: usize) -> usize {
+    if b[i..].starts_with(b"\"\"\"") {
+        let mut j = i + 3;
+        while j < b.len() {
+            if b[j..].starts_with(b"\\\"\"\"") {
+                j += 4;
+            } else if b[j..].starts_with(b"\"\"\"") {
+                return j + 3;
+            } else {
+                j += 1;
+            }
+        }
+        return b.len();
+    }
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'"' => return j + 1,
+            _ => j += 1,
+        }
+    }
+    b.len()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn push_min_drops_comments_and_keeps_strings() {
+        let mut out = String::new();
+        super::push_min(
+            &mut out,
+            "(# a comment, with \"quotes\"\n  a: \"x,  y # z\" ,  b: \"\"\"one,\n two\"\"\" c: [1, 2])",
+        );
+        assert_eq!(out, "(a:\"x,  y # z\" b:\"\"\"one,\n two\"\"\" c:[1 2])");
     }
 }

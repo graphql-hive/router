@@ -7,7 +7,8 @@ use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{
-    run_query_plan, CoerceVariablesPayload, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
+    run_query_plan, subscribe_query_plan, CoerceVariablesPayload, Executed, PlanExecutionOutput,
+    QueryPlanExecutionResult, SubscriptionRun,
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
@@ -104,8 +105,8 @@ pub fn expose_mode(
 #[inline]
 pub async fn execute_plan<'exec>(
     supergraph: &SelectedSupergraph,
-    app_state: &RouterSharedState,
-    planned_request: PlannedRequest<'exec>,
+    app_state: &Arc<RouterSharedState>,
+    mut planned_request: PlannedRequest<'exec>,
     span: GraphQLOperationSpan,
     response_header_sink: ResponseHeaderSink,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
@@ -155,6 +156,32 @@ pub async fn execute_plan<'exec>(
             Some(map) => sonic_rs::to_vec(map).unwrap_or_default(),
             None => Vec::new(),
         };
+        // plugins don't see subscriptions yet
+        if planned_request.client_request_details.operation.kind == "subscription" {
+            let rejected = planned_request.rejected.take();
+            let masking = supergraph.runtime.error_masking.clone();
+            let sink = response_header_sink.clone();
+            let finish = move |mut executed: Executed<'_, 'static>| {
+                let trie = rejected
+                    .as_ref()
+                    .map(|(paths, _)| Trie::from_paths(&segments(paths)));
+                if let Some((_, errors)) = &rejected {
+                    prepend_errors(&mut executed.run, errors, masking.as_ref().as_ref());
+                }
+                executed.finish(trie.as_ref(), None, &sink).body
+            };
+            let sub = SubscriptionRun {
+                program: planned_request.program.clone(),
+                supergraph: supergraph.clone(),
+                shared_state: app_state.clone(),
+                variables,
+                connection_fingerprint: planned_request.connection_fingerprint,
+                request_extensions,
+                finish,
+            };
+            let output = subscribe_query_plan(sub, &planned_request.client_request_details).await?;
+            return Ok(QueryPlanExecutionResult::Stream(output));
+        }
         let plugins = match &planned_request.plugin_req_state {
             Some(state) => {
                 let start = start_payload(
@@ -180,20 +207,10 @@ pub async fn execute_plan<'exec>(
             None => None,
         };
 
-        let rejected = planned_request.rejected.as_ref().map(|(paths, _)| {
-            let paths: Vec<Vec<PathSegment>> = paths
-                .iter()
-                .map(|path| {
-                    path.iter()
-                        .map(|segment| match segment {
-                            RejectedSegment::Field(key) => PathSegment::Field(key),
-                            RejectedSegment::Fragment(name) => PathSegment::Fragment(name),
-                        })
-                        .collect()
-                })
-                .collect();
-            Trie::from_paths(&paths)
-        });
+        let rejected = planned_request
+            .rejected
+            .as_ref()
+            .map(|(paths, _)| Trie::from_paths(&segments(paths)));
         let executed = run_query_plan(
             &planned_request.program,
             fast,
@@ -209,6 +226,7 @@ pub async fn execute_plan<'exec>(
                 .demand_control
                 .as_deref()
                 .map(|dc| (dc, &planned_request.variable_payload.variables_map)),
+            None,
         )
         .await?;
         let mut executed = executed;
@@ -347,6 +365,21 @@ fn on_execute_output(
             }
         }
     }
+}
+
+/// Rejected paths as the trie takes them
+fn segments(paths: &[Vec<RejectedSegment>]) -> Vec<Vec<PathSegment<'_>>> {
+    paths
+        .iter()
+        .map(|path| {
+            path.iter()
+                .map(|segment| match segment {
+                    RejectedSegment::Field(key) => PathSegment::Field(key),
+                    RejectedSegment::Fragment(name) => PathSegment::Fragment(name),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// `errors` before the run's own, masked as configured

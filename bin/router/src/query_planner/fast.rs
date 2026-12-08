@@ -148,9 +148,6 @@ impl FastSchema {
         };
         let mut op =
             op::parse(query, s).map_err(|_| "the fast planner can't read the operation")?;
-        if op.subscription {
-            return Err("a subscription");
-        }
         if let Some(denied) = denied {
             op.masked = op::mask_fields(s, &op, denied);
         }
