@@ -844,7 +844,7 @@ mod issues_e2e_tests {
                 let body = r.body().unwrap();
                 let body_str = String::from_utf8(body.clone()).unwrap();
 
-                body_str.contains("first: productRef(") && body_str.contains("second: productRef(")
+                body_str.contains("first:productRef(") && body_str.contains("second:productRef(")
             })
             .expect(1)
             .with_status(200)
@@ -886,15 +886,15 @@ mod issues_e2e_tests {
                   "data": {
                     "_e0": [
                       {
-                        "renamedMetadata": {
-                          "batch.two\t": "second"
+                        "metadata": {
+                          "batch.one\t": "first"
                         }
                       }
                     ],
                     "_e1": [
                       {
-                        "metadata": {
-                          "batch.one\t": "first"
+                        "renamedMetadata": {
+                          "batch.two\t": "second"
                         }
                       }
                     ]
