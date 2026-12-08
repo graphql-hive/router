@@ -319,6 +319,11 @@ mod context_e2e_tests {
                   "errors": [
                     {
                       "message": "unrelated failed",
+                      "path": [
+                        "t",
+                        "u",
+                        "b"
+                      ],
                       "extensions": {
                         "code": "DOWNSTREAM_SERVICE_ERROR",
                         "service": "b",
@@ -1085,11 +1090,11 @@ mod context_e2e_tests {
                     && body["query"]
                         .as_str()
                         .unwrap()
-                        .contains("multiplier: $__context_0")
+                        .contains("multiplier:$__context_0")
                     && body["query"]
                         .as_str()
                         .unwrap()
-                        .contains("code: $__context_2")
+                        .contains("code:$__context_2")
                     && body["variables"]["representations"]
                         == json!([{"__typename":"Transaction","base":10,"id":"1"}])
             })
@@ -1137,14 +1142,25 @@ mod context_e2e_tests {
             .match_request(|r| !body(r)["query"].as_str().unwrap().contains("_entities"))
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"data":{"renamed":[{
-                "__typename":"User",
-                "currency":"user-id",
-                "_internal_qp_alias_0":"USD",
-                "txs":[{"__typename":"Transaction","id":"1"}]
-            }]}}"#,
-            )
+            // the context key `currency` collides with the client's `currency: id`, so it comes
+            // under the alias the query gives it
+            .with_body_from_request(|r| {
+                let body = body(r);
+                let query = body["query"].as_str().unwrap();
+                let at = query.find(":currency").expect("aliased context key");
+                let alias = query[..at]
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap();
+                serde_json::json!({"data":{"renamed":[{
+                    "__typename":"User",
+                    "currency":"user-id",
+                    alias:"USD",
+                    "txs":[{"__typename":"Transaction","id":"1"}]
+                }]}})
+                .to_string()
+                .into_bytes()
+            })
             .expect(1)
             .create_async()
             .await;
