@@ -1208,10 +1208,11 @@ mod issues_e2e_tests {
                 let query = parsed
                     .get(&"query")
                     .and_then(|v| v.as_str().map(|s| s.to_string()))
-                    .expect("subgraph body must contain a `query` string");
+                    .expect("subgraph body must contain a `query` string")
+                    .replace(": ", ":");
 
-                let has_escaped = query.contains(r#"payload: "\"quoted\"""#);
-                let has_unescaped = query.contains(r#"payload: ""quoted"""#);
+                let has_escaped = query.contains(r#"payload:"\"quoted\"""#);
+                let has_unescaped = query.contains(r#"payload:""quoted"""#);
 
                 assert!(
                     has_escaped,
