@@ -7,7 +7,7 @@ use serde::{de, Deserialize, Serialize};
 
 use crate::config::primitives::{
     file_path::FilePath, http_header::HttpHeaderName, percentage::Percentage,
-    single_or_multiple::SingleOrMultiple,
+    single_or_multiple::SingleOrMultiple, toggle::ToggleWith,
 };
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
@@ -1027,7 +1027,7 @@ fn default_router_body_read_timeout() -> Duration {
 ///         max_size: 10000
 ///       reject_status: 503
 /// ```
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Default)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ConcurrencyLimitConfig {
@@ -1037,76 +1037,32 @@ pub struct ConcurrencyLimitConfig {
     #[serde(default)]
     pub min: usize,
     /// What happens to an operation over the limit.
-    /// Unset (default): it waits in line until `request_timeout`.
+    /// Unset or `true` (default): it waits in line until `request_timeout`.
     /// `false`: it's rejected right away with `reject_status`.
     /// An object: it waits, but is rejected once it waited `max_wait` or the line already
     /// holds `max_size` operations.
-    #[serde(default)]
-    pub queue: ConcurrencyLimitQueue,
+    #[serde(default = "default_concurrency_limit_queue")]
+    pub queue: ToggleWith<ConcurrencyLimitQueueBounds>,
     /// The status of a rejected operation: 503 (default) or 429.
     #[serde(default)]
     pub reject_status: RejectStatus,
 }
 
-/// `false` or the bounds; `true` is refused, since leaving `queue` out already means waiting
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(try_from = "RawQueue", into = "RawQueue")]
-#[non_exhaustive]
-pub enum ConcurrencyLimitQueue {
-    /// Reject right away
-    Disabled,
-    /// Wait, within these bounds
-    Bounded(ConcurrencyLimitQueueBounds),
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-enum RawQueue {
-    Bool(bool),
-    Bounded(ConcurrencyLimitQueueBounds),
-}
-
-impl TryFrom<RawQueue> for ConcurrencyLimitQueue {
-    type Error = &'static str;
-    fn try_from(raw: RawQueue) -> Result<Self, Self::Error> {
-        match raw {
-            RawQueue::Bool(false) => Ok(Self::Disabled),
-            RawQueue::Bool(true) => Err("queue takes `false` or an object with `max_wait` / `max_size`; leave it out to wait until `request_timeout`"),
-            RawQueue::Bounded(bounds) => Ok(Self::Bounded(bounds)),
-        }
-    }
-}
-
-impl From<ConcurrencyLimitQueue> for RawQueue {
-    fn from(queue: ConcurrencyLimitQueue) -> Self {
-        match queue {
-            ConcurrencyLimitQueue::Disabled => Self::Bool(false),
-            ConcurrencyLimitQueue::Bounded(bounds) => Self::Bounded(bounds),
-        }
-    }
-}
-
-impl JsonSchema for ConcurrencyLimitQueue {
-    fn schema_name() -> Cow<'static, str> {
-        "ConcurrencyLimitQueue".into()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let bounds = generator.subschema_for::<ConcurrencyLimitQueueBounds>();
-        json_schema!({
-            "description": "`false` to reject right away, or the bounds of the line",
-            "oneOf": [{ "const": false }, bounds]
-        })
-    }
-}
-
-impl Default for ConcurrencyLimitQueue {
+impl Default for ConcurrencyLimitConfig {
     fn default() -> Self {
-        Self::Bounded(Default::default())
+        Self {
+            min: 0,
+            queue: default_concurrency_limit_queue(),
+            reject_status: Default::default(),
+        }
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Default)]
+fn default_concurrency_limit_queue() -> ToggleWith<ConcurrencyLimitQueueBounds> {
+    ToggleWith::Enabled(Default::default())
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ConcurrencyLimitQueueBounds {

@@ -528,7 +528,13 @@ pub fn handle_pipeline_error(
         s.set_error_count(error_count);
     });
 
-    let status = if matches!(response_mode, ResponseMode::StreamOnly(_)) {
+    // nothing is streamed before an overloaded rejection, so it keeps its 503/429 for load
+    // balancers and retries to see
+    let overloaded = matches!(
+        err,
+        PipelineError::Client(ClientPipelineError::Overloaded { .. })
+    );
+    let status = if matches!(response_mode, ResponseMode::StreamOnly(_)) && !overloaded {
         // alwats status OK for streaming response modes, because we accept
         // the stream and then stream the error from within the stream by default
         StatusCode::OK

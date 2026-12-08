@@ -6,8 +6,13 @@
 //! more runs would only queue further down (host slots, subgraphs) while holding memory, so the
 //! limit shrinks back.
 //!
-//! The baseline is the fastest reading over the last 10-20 s (two buckets), and only readings
-//! taken with nobody waiting count, so a long burst can't drag it up to its own queueing latency.
+//! The baseline is the fastest reading in two 10 s buckets. Only readings taken with nobody
+//! waiting count (see `sample` for the exceptions), so a long burst can't drag it up to its own
+//! queueing latency. A bucket moves on only once a newer one has a reading, so while the router
+//! stays busy above the floor the older one can be kept for longer than 20 s.
+//!
+//! Only runs that finish are timed: one cut short (`request_timeout`, the client left) would
+//! look fast and let the limit grow under overload.
 //!
 //! When nobody waits, the limit drifts back toward the floor, and after `IDLE` without any
 //! operation it starts over at the floor, so a limit one burst left behind doesn't let the next
@@ -25,7 +30,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use http::StatusCode;
 
-use crate::config::traffic_shaping::{ConcurrencyLimitConfig, ConcurrencyLimitQueue};
+use crate::config::traffic_shaping::ConcurrencyLimitConfig;
 
 /// How much slower than the baseline runs may get before the limit shrinks
 const TOLERANCE: f64 = 5.0;
@@ -44,8 +49,9 @@ pub struct Limiter {
     max_wait: Option<Duration>,
     max_queue: usize,
     reject_status: StatusCode,
-    // permits that exist (held + available); shrinking forgets permits as they come back
+    // the limit in permits: available + held - debt
     total: AtomicUsize,
+    // held permits over the limit, forgotten as they come back
     debt: AtomicUsize,
     blocked: AtomicBool,
     waiting: AtomicUsize,
@@ -85,7 +91,7 @@ impl Reading {
     }
 }
 
-/// The fastest reading over the last 10-20 s, kept in two buckets
+/// The fastest reading in the current and the previous bucket
 struct Baseline {
     now: Option<f64>,
     prev: Option<f64>,
@@ -135,22 +141,32 @@ pub struct Rejected {
     pub retry_after: u64,
 }
 
+/// Call `finish` once the run is done, so its time counts; dropped without it, the permit
+/// goes back untimed
 pub struct Permit<'a> {
     limiter: &'a Limiter,
     permit: Option<SemaphorePermit<'a>>,
     started: Instant,
 }
 
+impl Permit<'_> {
+    pub fn finish(mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.limiter.release(permit, Some(self.started.elapsed()));
+        }
+    }
+}
+
 impl Limiter {
     /// `None` when `min` is 0, which means no limit at all
     pub fn new(config: &ConcurrencyLimitConfig) -> Option<Self> {
-        let floor = config.min;
+        let floor = config.min.min(Semaphore::MAX_PERMITS);
         if floor == 0 {
             return None;
         }
-        let (max_wait, max_queue) = match &config.queue {
-            ConcurrencyLimitQueue::Disabled => (None, 0),
-            ConcurrencyLimitQueue::Bounded(b) => (b.max_wait, b.max_size.unwrap_or(usize::MAX)),
+        let (max_wait, max_queue) = match config.queue.enabled_config() {
+            None => (None, 0),
+            Some(b) => (b.max_wait, b.max_size.unwrap_or(usize::MAX)),
         };
         Some(Limiter {
             sem: Semaphore::new(floor),
@@ -176,15 +192,16 @@ impl Limiter {
 
     /// Rejected when the line is full or the operation waited `max_wait`
     pub async fn acquire(&self) -> Result<Permit<'_>, Rejected> {
-        if self.running.load(Ordering::Relaxed) == 0 {
+        if self.running.load(Ordering::Acquire) == 0 {
             self.restart_if_idle(self.now_ms());
-        }
-        if self.sem.available_permits() == 0 {
-            self.blocked.store(true, Ordering::Relaxed);
         }
         let permit = match self.sem.try_acquire() {
             Ok(permit) => permit,
-            Err(_) => self.wait().await?,
+            Err(_) => {
+                // demand, whether it waits or is turned away
+                self.blocked.store(true, Ordering::Relaxed);
+                self.wait().await?
+            }
         };
         self.running.fetch_add(1, Ordering::Relaxed);
         Ok(Permit {
@@ -195,8 +212,15 @@ impl Limiter {
     }
 
     async fn wait(&self) -> Result<SemaphorePermit<'_>, Rejected> {
-        if self.waiting.fetch_add(1, Ordering::Relaxed) >= self.max_queue {
-            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        // a spot in line is taken in one step, so a rejected arrival never holds one
+        let max_queue = self.max_queue;
+        if self
+            .waiting
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
+                (w < max_queue).then_some(w + 1)
+            })
+            .is_err()
+        {
             return Err(self.rejected(Duration::ZERO));
         }
         // counts down on drop too, when the client leaves or `request_timeout` hits
@@ -234,25 +258,25 @@ impl Limiter {
     /// Back to the floor when nothing ran for `IDLE`: the latency the limit was grown on is
     /// stale by then, like a TCP window after an idle connection
     fn restart_if_idle(&self, now_ms: u64) {
-        let last = self.last_done.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last) < IDLE.as_millis() as u64 {
+        if !self.idle(now_ms) {
             return;
         }
         let mut s = self.state.lock().unwrap();
+        // again under the lock: an operation may have started or finished meanwhile
+        if !self.idle(now_ms) {
+            return;
+        }
         // the next burst learns its own baseline, from its own timings only
         s.reading = Reading::default();
         s.baseline = Baseline::new();
-        if s.limit <= self.floor {
-            return;
-        }
         s.limit = self.floor;
         self.set_limit(self.floor as usize);
-        // nothing runs, so the permits over the floor are all free: take them now, or the
-        // next burst gets them before any comes back. The debt is claimed first, so a release
-        // racing with this can't pay off the same permits.
-        let debt = self.debt.swap(0, Ordering::AcqRel);
-        let taken = self.sem.forget_permits(debt);
-        self.debt.fetch_add(debt - taken, Ordering::AcqRel);
+    }
+
+    fn idle(&self, now_ms: u64) -> bool {
+        let last = self.last_done.load(Ordering::Acquire);
+        self.running.load(Ordering::Acquire) == 0
+            && now_ms.saturating_sub(last) >= IDLE.as_millis() as u64
     }
 
     /// Adds or takes away permits; called with the state lock held, so changes don't interleave
@@ -267,15 +291,20 @@ impl Limiter {
                 .update(Ordering::AcqRel, Ordering::Relaxed, |d| d - d.min(grow));
             self.sem.add_permits(grow - owed.min(grow));
         } else if limit < total {
-            // permits go as they come back, so a brief dip doesn't stall what's in line
-            self.debt.fetch_add(total - limit, Ordering::AcqRel);
+            // free permits go now, or the next arrivals still get the old limit; held ones go
+            // as they come back
+            let cut = total - limit;
+            let taken = self.sem.forget_permits(cut);
+            self.debt.fetch_add(cut - taken, Ordering::AcqRel);
         }
     }
 
-    fn release(&self, permit: SemaphorePermit<'_>, rtt: Duration) {
-        self.running.fetch_sub(1, Ordering::Relaxed);
-        self.last_done.store(self.now_ms(), Ordering::Relaxed);
-        {
+    /// `rtt` is `None` for a run cut short, which isn't timed
+    fn release(&self, permit: SemaphorePermit<'_>, rtt: Option<Duration>) {
+        // before `running` drops, so `idle` never sees nothing running with an old `last_done`
+        self.last_done.store(self.now_ms(), Ordering::Release);
+        self.running.fetch_sub(1, Ordering::Release);
+        if let Some(rtt) = rtt {
             let mut s = self.state.lock().unwrap();
             if let Some(limit) = self.sample(&mut s, rtt.as_secs_f64()) {
                 self.set_limit(limit);
@@ -294,7 +323,10 @@ impl Limiter {
     fn sample(&self, s: &mut State, rtt: f64) -> Option<usize> {
         let reading = s.reading.push(rtt)?;
         s.last = reading;
-        let blocked = self.blocked.swap(false, Ordering::Relaxed);
+        // someone was turned away or waited since the last reading, or still waits: a burst
+        // that arrived all at once keeps counting as busy until its line is gone
+        let blocked =
+            self.blocked.swap(false, Ordering::Relaxed) || self.waiting.load(Ordering::Relaxed) > 0;
         s.baseline.rotate();
         // the run time starts once the permit is in hand, so waiting in line isn't in it and a
         // reading taken while others wait can start a baseline: when there's none yet (a router
@@ -330,7 +362,7 @@ impl Limiter {
             }
             s.limit = target;
         }
-        Some(s.limit as usize)
+        Some((s.limit as usize).min(Semaphore::MAX_PERMITS))
     }
 }
 
@@ -355,7 +387,7 @@ impl Drop for Waiting<'_> {
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if let Some(permit) = self.permit.take() {
-            self.limiter.release(permit, self.started.elapsed());
+            self.limiter.release(permit, None);
         }
     }
 }
@@ -418,12 +450,15 @@ mod tests {
             l.reading(0.001);
         }
         assert_eq!(l.limit(), 40, "twice what runs");
+        // nothing is held, so the permits over the limit are gone right away
+        assert_eq!(l.sem.available_permits(), 40);
 
         l.running.store(0, Ordering::Relaxed);
         for _ in 0..100 {
             l.reading(0.001);
         }
         assert_eq!(l.limit(), 4);
+        assert_eq!(l.sem.available_permits(), 4);
     }
 
     #[test]
@@ -453,6 +488,32 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_min_is_capped_instead_of_panicking() {
+        let l = limiter(&format!(r#"{{"min": {}}}"#, usize::MAX)).unwrap();
+        assert_eq!(l.limit(), Semaphore::MAX_PERMITS);
+    }
+
+    #[ntex::test]
+    async fn only_a_finished_run_is_timed() {
+        let l = limiter(r#"{"min": 4}"#).unwrap();
+        // cut short: untimed
+        drop(l.acquire().await.ok().unwrap());
+        assert_eq!(l.state.lock().unwrap().reading.n, 0);
+        l.acquire().await.ok().unwrap().finish();
+        assert_eq!(l.state.lock().unwrap().reading.n, 1);
+        assert_eq!(l.running.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn busy_while_a_line_remains_even_with_no_new_arrivals() {
+        let l = limiter(r#"{"min": 4}"#).unwrap();
+        l.reading(0.001);
+        // a burst arrived earlier and still waits, but nobody arrived since the last reading
+        l.waiting.store(100, Ordering::Relaxed);
+        assert!(l.reading(0.001).is_some_and(|limit| limit > 4));
+    }
+
+    #[test]
     fn retry_after_is_when_the_line_drains() {
         // short spike: under a second rounds up to 1
         assert_eq!(retry_after(500, 0.020, 256.0, Duration::ZERO), 1);
@@ -478,13 +539,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_takes_false_or_bounds_but_not_true() {
-        assert!(limiter(r#"{"min": 1, "queue": false}"#).is_some());
-        assert!(limiter(r#"{"min": 1, "queue": {"max_size": 10}}"#).is_some());
-        assert!(serde_json::from_str::<ConcurrencyLimitConfig>(r#"{"queue": true}"#).is_err());
-    }
-
-    #[test]
     fn reject_status_takes_only_503_or_429() {
         assert!(limiter(r#"{"min": 1, "reject_status": 429}"#).is_some());
         assert!(
@@ -502,7 +556,7 @@ mod tests {
                     for _ in 0..200_000 {
                         if let Ok(permit) = l.sem.try_acquire() {
                             l.running.fetch_add(1, Ordering::Relaxed);
-                            l.release(permit, Duration::from_millis(1));
+                            l.release(permit, Some(Duration::from_millis(1)));
                         }
                     }
                 });

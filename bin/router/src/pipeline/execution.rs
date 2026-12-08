@@ -115,18 +115,24 @@ pub async fn execute_plan<'exec>(
             }));
         }
 
-        // taken before the run starts, so a waiting operation holds none of its state
-        let _permit = match &app_state.execution_limiter {
-            Some(limiter) => Some(limiter.acquire().await.map_err(|rejected| {
-                PipelineError::from(ClientPipelineError::Overloaded {
-                    status: rejected.status,
-                    response_headers: vec![(
-                        http::header::RETRY_AFTER,
-                        http::HeaderValue::from(rejected.retry_after),
-                    )],
-                })
-            })?),
-            None => None,
+        // taken before the run starts, so a waiting operation holds none of its state. A plan
+        // that calls no subgraph (`__typename`, introspection) is cheap and would only teach
+        // the limiter a baseline no subgraph call can match.
+        let calls_subgraphs =
+            planned_request.query_plan_payload.node().is_some() || planned_request.defer.is_some();
+        let permit = match &app_state.execution_limiter {
+            Some(limiter) if calls_subgraphs => {
+                Some(limiter.acquire().await.map_err(|rejected| {
+                    PipelineError::from(ClientPipelineError::Overloaded {
+                        status: rejected.status,
+                        response_headers: vec![(
+                            http::header::RETRY_AFTER,
+                            http::HeaderValue::from(rejected.retry_after),
+                        )],
+                    })
+                })?)
+            }
+            _ => None,
         };
 
         let jwt_auth_forwarding: Option<JwtAuthForwardingPlan> = if app_state
@@ -193,9 +199,13 @@ pub async fn execute_plan<'exec>(
             connection_fingerprint: planned_request.connection_fingerprint,
             defer: planned_request.defer,
         }))
-        .await?;
+        .await;
+        // the run finished, so it's timed; a run cut short drops the permit untimed
+        if let Some(permit) = permit {
+            permit.finish();
+        }
 
-        Ok(result)
+        Ok(result?)
     }
     .instrument(execute_span.span)
     .await
