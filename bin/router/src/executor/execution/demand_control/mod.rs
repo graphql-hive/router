@@ -1,5 +1,3 @@
-pub mod subgraph_response_tracker;
-
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -28,7 +26,6 @@ use http::HeaderValue;
 use sonic_rs::JsonValueTrait;
 
 use crate::executor::{
-    execution::demand_control::subgraph_response_tracker::SubgraphResponseCostTracker,
     headers::{plan::HeaderAggregationStrategy, response::ResponseHeaderAggregator},
     response::value::Value,
 };
@@ -118,26 +115,6 @@ impl DemandControlExecutionContext {
         if let Some(metrics_recorder) = &self.metrics_recorder {
             metrics_recorder.record_actual_cost(actual, &result_code, operation_name);
             metrics_recorder.record_delta(delta as f64, &result_code, operation_name);
-        }
-    }
-
-    #[inline]
-    pub fn calculate_actual_cost(
-        &self,
-        data: &Value<'_>,
-        variable_values: &Option<HashMap<String, sonic_rs::Value>>,
-        subgraph_response_cost_tracker: &SubgraphResponseCostTracker,
-    ) -> u64 {
-        match self.actual.cost_plan.as_ref() {
-            CompiledActualCostPlan::BySubgraph(_) => subgraph_response_cost_tracker.total(),
-            CompiledActualCostPlan::ByResponseShape(actual_response_shape_plan) => {
-                estimate_actual_response_shape_cost_with_compiled_plan(
-                    actual_response_shape_plan,
-                    data,
-                    variable_values,
-                    &self.actual.supergraph,
-                )
-            }
         }
     }
 

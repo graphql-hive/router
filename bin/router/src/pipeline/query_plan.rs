@@ -1,4 +1,5 @@
 use crate::pipeline::authorization::DeniedRules;
+use crate::pipeline::demand_control::formula::DemandControlFormulaPlan;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -24,6 +25,8 @@ use tracing::Instrument;
 #[derive(Clone)]
 pub struct PlannedQuery {
     pub program: Arc<crate::fast_exec::Program>,
+    /// The cost formula of its requests, when demand control is on
+    pub demand_control: Option<Arc<DemandControlFormulaPlan>>,
 }
 
 pub enum QueryPlanResult {
@@ -124,7 +127,23 @@ pub async fn plan_operation_with_cache(
                     deny.as_ref()
                         .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
                 )?;
-                Ok::<_, &'static str>(PlannedQuery { program })
+                let demand_control =
+                    supergraph
+                        .runtime
+                        .demand_control_runtime
+                        .as_ref()
+                        .map(|runtime| {
+                            Arc::new(runtime.compile_program(
+                                &program,
+                                &normalized_operation.operation_for_plan,
+                                &normalized_operation.root_type_name,
+                                &supergraph.snapshot.supergraph_state,
+                            ))
+                        });
+                Ok::<_, &'static str>(PlannedQuery {
+                    program,
+                    demand_control,
+                })
             })
             .await
             .map_err(|reason| not_ported(*reason))

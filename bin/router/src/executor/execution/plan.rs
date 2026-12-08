@@ -18,6 +18,11 @@ use sonic_rs::JsonValueTrait;
 use tracing::{error, Instrument};
 
 use crate::executor::execution::client_request_details::ClientRequestDetails;
+use crate::executor::execution::demand_control::{
+    estimate_actual_response_shape_cost_with_compiled_plan,
+    estimate_actual_subgraph_response_cost_with_compiled_plan, CompiledActualCostPlan,
+    DemandControlExecutionContext,
+};
 use crate::executor::execution::error::{IntoPlanExecutionError, LazyPlanContext};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::executors::common::{
@@ -1331,9 +1336,37 @@ pub(crate) struct Executed<'p, 's> {
     with_bytes: usize,
     /// `cache-control` is final already (plugins saw it)
     finalized: bool,
+    /// What the subgraphs' responses cost, for demand control's actual cost
+    subgraph_cost: u64,
 }
 
 impl Executed<'_, '_> {
+    /// The actual cost: what the subgraphs' responses cost, or the response's own shape
+    pub(crate) fn actual_cost(
+        &self,
+        demand_control: &DemandControlExecutionContext,
+        variables: &Option<VariablesMap>,
+        rejected: Option<&crate::pipeline::trie::Trie<'_>>,
+    ) -> u64 {
+        let CompiledActualCostPlan::ByResponseShape(plan) =
+            demand_control.actual.cost_plan.as_ref()
+        else {
+            return self.subgraph_cost;
+        };
+        let mut body = b"{\"data\":".to_vec();
+        crate::executor::projection::response::data(&self.run, rejected, None, &mut body);
+        body.push(b'}');
+        let Ok(response) = SubgraphResponse::deserialize_from_bytes(body.into(), None) else {
+            return 0;
+        };
+        estimate_actual_response_shape_cost_with_compiled_plan(
+            plan,
+            &response.data,
+            variables,
+            &demand_control.actual.supergraph,
+        )
+    }
+
     /// `cache-control` from what the subgraphs said, stricter for mutations and errors
     pub(crate) fn finalize_headers(&mut self, errors: bool) {
         cache_control::finalize(
@@ -1386,6 +1419,8 @@ pub(crate) async fn run_query_plan<'p>(
     // members of `extensions` every subgraph request gets (forwarded JWT claims), as JSON
     request_extensions: Option<&[u8]>,
     plugin_req_state: Option<&PluginRequestState<'_>>,
+    // with the coerced variables, to price input objects
+    demand_control: Option<(&DemandControlExecutionContext, &Option<VariablesMap>)>,
 ) -> Result<Executed<'p, 'static>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
@@ -1404,6 +1439,7 @@ pub(crate) async fn run_query_plan<'p>(
     // bodies with `extensions`, read once everything is in
     let mut extensions: Vec<(Bytes, u32, u32)> = Vec::new();
     let mut with_bytes = 0usize;
+    let mut subgraph_cost = 0u64;
     loop {
         run.ready(&mut outgoing);
         for Outgoing { request, mut body } in outgoing.drain(..) {
@@ -1446,7 +1482,7 @@ pub(crate) async fn run_query_plan<'p>(
                         execution_request,
                         client_request,
                         plugin_req_state,
-                        None,
+                        demand_control.map(|(dc, _)| dc),
                     )
                     .instrument(span.span.clone())
                     .await;
@@ -1505,6 +1541,10 @@ pub(crate) async fn run_query_plan<'p>(
         let bytes = response.bytes.unwrap_or_default();
         with_bytes += 1;
         let completion = run.complete(request, bytes.clone());
+        if let (Some((dc, variables)), Completion::Done { .. }) = (demand_control, &completion) {
+            subgraph_cost =
+                subgraph_cost.saturating_add(response_cost(dc, index, &bytes, variables));
+        }
         if let Completion::Done {
             extensions: Some((a, b)),
             ..
@@ -1568,7 +1608,32 @@ pub(crate) async fn run_query_plan<'p>(
         response_headers,
         with_bytes,
         finalized: false,
+        subgraph_cost,
     })
+}
+
+/// What request `index`'s response costs, when the actual cost is counted per subgraph
+fn response_cost(
+    demand_control: &DemandControlExecutionContext,
+    index: usize,
+    bytes: &Bytes,
+    variables: &Option<VariablesMap>,
+) -> u64 {
+    let CompiledActualCostPlan::BySubgraph(plans) = demand_control.actual.cost_plan.as_ref() else {
+        return 0;
+    };
+    let Some(plan) = plans.get(&(index as u64)) else {
+        return 0;
+    };
+    let Ok(response) = SubgraphResponse::deserialize_from_bytes(bytes.clone(), None) else {
+        return 0;
+    };
+    estimate_actual_subgraph_response_cost_with_compiled_plan(
+        plan,
+        &response.data,
+        variables,
+        &demand_control.actual.supergraph,
+    )
 }
 
 /// The span of one subgraph request. Its document and identity are read from the body, only

@@ -7,21 +7,27 @@ use crate::config::demand_control::{
 };
 use crate::executor::execution::demand_control::{
     compile_actual_response_shape_cost_plan, compile_actual_subgraph_cost_plan,
-    CompiledActualCostPlan, CompiledSubgraphActualCostPlan, DemandControlEvaluation,
-    DemandControlExecutionActualCostContext, DemandControlExecutionContext,
-    DemandControlExecutionOperationContext, DemandControlExecutionSubgraphsContext,
+    CompiledActualCostPlan, DemandControlEvaluation, DemandControlExecutionActualCostContext,
+    DemandControlExecutionContext, DemandControlExecutionOperationContext,
+    DemandControlExecutionSubgraphsContext,
 };
 use crate::executor::execution::plan::CoerceVariablesPayload;
+use crate::executor::executors::common::body_query;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
-use crate::query_planner::ast::operation::{OperationDefinition, PlanningFetchOperation};
-use crate::query_planner::ast::{selection_item::SelectionItem, selection_set::SelectionSet};
-use crate::query_planner::planner::plan_nodes::{PlanNode, Planning, QueryPlan};
-use crate::query_planner::state::supergraph_state::{OperationKind, SupergraphState};
+use crate::fast_exec::program::{Request, RequestKind, When};
+use crate::fast_exec::Program;
+use crate::query_planner::ast::document::Document;
+use crate::query_planner::ast::operation::OperationDefinition;
+use crate::query_planner::ast::selection_set::SelectionSet;
+use crate::query_planner::planner::plan_nodes::ConditionGroup;
+use crate::query_planner::state::supergraph_state::SupergraphState;
+use crate::query_planner::utils::parsing::safe_parse_operation;
 use crate::telemetry::logging::targets;
 use crate::telemetry::metrics::demand_control_metrics::DemandControlResultCode;
 use crate::telemetry::metrics::Metrics;
 use crate::telemetry::traces::spans::graphql::GraphQLSpanOperationIdentity;
 use ahash::{HashMap as AHashMap, HashMapExt};
+use graphql_tools::parser::query::Definition;
 use http::{HeaderName, HeaderValue};
 use tracing::{debug, info, warn};
 
@@ -183,8 +189,6 @@ impl DemandControlRuntime {
     }
 }
 
-// not ported to the new pipeline yet, see docs/design/fast-planner/port.md
-#[allow(dead_code)]
 impl DemandControlRuntime {
     fn default_list_size_for_subgraph(&self, subgraph_name: &str) -> usize {
         let default_list_size_cfg = &self.config.default_list_size;
@@ -236,186 +240,133 @@ impl DemandControlRuntime {
         over_limit
     }
 
-    pub(crate) fn compile_plan(
+    /// The cost formula of every subgraph request the program sends, read from its text, and
+    /// how the actual cost is counted. Made once per plan, cached with it.
+    pub(crate) fn compile_program(
         &self,
-        query_plan: &QueryPlan<Planning>,
+        program: &Program,
         operation_for_plan: &OperationDefinition,
         root_type_name: &str,
         supergraph_state: &SupergraphState,
     ) -> DemandControlFormulaPlan {
-        let mut actual_plans_by_fetch_hash =
-            if self.config.actual_cost_mode == DemandControlActualCostMode::BySubgraph {
-                Some(AHashMap::new())
-            } else {
-                None
+        let by_subgraph = self.config.actual_cost_mode == DemandControlActualCostMode::BySubgraph;
+        let mut actual_by_request = AHashMap::new();
+        let mut nodes = Vec::with_capacity(program.requests.len());
+        for (i, request) in program.requests.iter().enumerate() {
+            let Some(document) = request_document(&request.head) else {
+                continue;
             };
+            if by_subgraph {
+                actual_by_request.insert(
+                    i as u64,
+                    compile_actual_subgraph_cost_plan(&document, supergraph_state),
+                );
+            }
+            nodes.push(FormulaPlanNode::Fetch(FormulaFetchNode {
+                service_name: request.sg_name.to_string(),
+                estimated_expr: self.request_cost(program, request, &document, supergraph_state),
+            }));
+        }
 
-        let root = query_plan
-            .node()
-            .map(|node| {
-                self.compile_formula_plan_node(
-                    node,
-                    supergraph_state,
-                    &mut actual_plans_by_fetch_hash,
-                )
-            })
-            .unwrap_or(FormulaPlanNode::Aggregate(vec![]));
-
-        let actual_cost_plan =
-            if self.config.actual_cost_mode == DemandControlActualCostMode::BySubgraph {
-                CompiledActualCostPlan::BySubgraph(
-                    // Safe to unwrap because we set this up as Some if the mode is WithCompiledPlan
-                    actual_plans_by_fetch_hash.unwrap(),
-                )
-            } else {
-                CompiledActualCostPlan::ByResponseShape(compile_actual_response_shape_cost_plan(
-                    operation_for_plan,
-                    root_type_name,
-                    supergraph_state,
-                ))
-            };
+        let actual_cost_plan = if by_subgraph {
+            CompiledActualCostPlan::BySubgraph(actual_by_request)
+        } else {
+            CompiledActualCostPlan::ByResponseShape(compile_actual_response_shape_cost_plan(
+                operation_for_plan,
+                root_type_name,
+                supergraph_state,
+            ))
+        };
 
         DemandControlFormulaPlan {
-            root,
+            root: FormulaPlanNode::Aggregate(nodes),
             actual_cost_plan: Arc::new(actual_cost_plan),
         }
     }
 
-    fn compile_formula_fetch_node(
+    /// What one request costs, nothing when its conditions keep it from going out
+    fn request_cost(
         &self,
-        service_name: &str,
-        operation_kind: Option<&OperationKind>,
-        operation: &PlanningFetchOperation,
+        program: &Program,
+        request: &Request,
+        document: &Document,
         supergraph_state: &SupergraphState,
-        actual_plans_by_fetch_hash: &mut Option<AHashMap<u64, CompiledSubgraphActualCostPlan>>,
-    ) -> FormulaFetchNode {
-        let default_list_size = self.default_list_size_for_subgraph(service_name);
+    ) -> CostExpr {
+        let operation_kind = document.operation.operation_kind.as_ref();
         let root_type = supergraph_state.expect_root_type_name(operation_kind);
-        let document = operation.document.as_ref();
-        if let Some(actual_plans_by_fetch_hash) = actual_plans_by_fetch_hash {
-            actual_plans_by_fetch_hash
-                .entry(operation.operation.hash)
-                .or_insert_with(|| compile_actual_subgraph_cost_plan(document, supergraph_state));
-        }
-        FormulaFetchNode {
-            service_name: service_name.to_string(),
-            estimated_expr: compile_cost_expr_for_operation(
-                &document.operation,
+        let default_list_size = self.default_list_size_for_subgraph(&request.sg_name);
+        let cost = |operation: &OperationDefinition| {
+            compile_cost_expr_for_operation(
+                operation,
                 &document.fragments,
                 root_type,
                 operation_kind,
                 supergraph_state,
                 default_list_size,
-            ),
+            )
+        };
+        let items = &document.operation.selection_set.items;
+        // an alias that's off costs nothing, so each one is costed on its own. The text has
+        // the aliases in order, one `_entities` field each
+        if let RequestKind::Entities(aliases) = &request.kind {
+            if aliases.iter().any(|a| a.when.is_some()) && aliases.len() == items.len() {
+                let costs = items.iter().zip(aliases.iter()).map(|(item, alias)| {
+                    let operation = OperationDefinition {
+                        selection_set: SelectionSet {
+                            items: vec![item.clone()],
+                        },
+                        ..document.operation.clone()
+                    };
+                    when_cost(program, &alias.when, cost(&operation))
+                });
+                return CostExpr::Add(costs.collect());
+            }
+        }
+        when_cost(program, &request.when, cost(&document.operation))
+    }
+}
+
+/// The request's operation, read back from its `{"query":"…","variables":{` head
+fn request_document(head: &[u8]) -> Option<Document> {
+    let (_, text) = body_query(head)?;
+    let parsed = safe_parse_operation(&text).ok()?;
+    let mut operation = None;
+    let mut fragments = Vec::new();
+    for definition in parsed.definitions {
+        match definition {
+            Definition::Operation(op) if operation.is_none() => operation = Some(op.into()),
+            Definition::Operation(_) => {}
+            Definition::Fragment(fragment) => fragments.push(fragment.into()),
         }
     }
+    Some(Document {
+        operation: operation?,
+        fragments,
+    })
+}
 
-    fn compile_formula_plan_node(
-        &self,
-        node: &PlanNode<Planning>,
-        supergraph_state: &SupergraphState,
-        actual_plans_by_fetch_hash: &mut Option<AHashMap<u64, CompiledSubgraphActualCostPlan>>,
-    ) -> FormulaPlanNode {
-        let mut child = |node: &PlanNode<Planning>| {
-            self.compile_formula_plan_node(node, supergraph_state, actual_plans_by_fetch_hash)
-        };
-        match node {
-            PlanNode::Fetch(fetch) => {
-                let mut fetch_node = self.compile_formula_fetch_node(
-                    &fetch.service_name,
-                    fetch.operation_kind.as_ref(),
-                    &fetch.operation,
-                    supergraph_state,
-                    actual_plans_by_fetch_hash,
-                );
-                // a fetch that doesn't run costs nothing
-                if let Some(groups) = &fetch.run_if {
-                    fetch_node.estimated_expr = CostExpr::AnyOf {
-                        groups: groups.clone(),
-                        expr: Box::new(fetch_node.estimated_expr),
-                    };
+/// `expr` only when one of the program's conditions in `when` holds
+fn when_cost(program: &Program, when: &When, expr: CostExpr) -> CostExpr {
+    let Some(ids) = when else {
+        return expr;
+    };
+    let groups = ids
+        .iter()
+        .filter_map(|&id| {
+            let (mut include_if, mut skip_if) = (Vec::new(), Vec::new());
+            for &(var, wanted) in program.conds[id as usize].iter() {
+                let name = program.vars[var as usize].name.to_string();
+                if wanted {
+                    include_if.push(name);
+                } else {
+                    skip_if.push(name);
                 }
-                FormulaPlanNode::Fetch(fetch_node)
             }
-            PlanNode::BatchFetch(fetch) => {
-                let mut fetch_node = self.compile_formula_fetch_node(
-                    &fetch.service_name,
-                    fetch.operation_kind.as_ref(),
-                    &fetch.operation,
-                    supergraph_state,
-                    actual_plans_by_fetch_hash,
-                );
-                let aliases = &fetch.entity_batch.aliases;
-                if aliases.iter().any(|alias| alias.run_if.is_some()) {
-                    // an alias that's off costs nothing, so each one is costed on its own
-                    let document = fetch.operation.document.as_ref();
-                    let root_type =
-                        supergraph_state.expect_root_type_name(fetch.operation_kind.as_ref());
-                    let default_list_size =
-                        self.default_list_size_for_subgraph(&fetch.service_name);
-                    let costs = document.operation.selection_set.items.iter().map(|item| {
-                        let operation = OperationDefinition {
-                            name: None,
-                            operation_kind: document.operation.operation_kind.clone(),
-                            selection_set: SelectionSet {
-                                items: vec![item.clone()],
-                            },
-                            variable_definitions: document.operation.variable_definitions.clone(),
-                        };
-                        let expr = compile_cost_expr_for_operation(
-                            &operation,
-                            &document.fragments,
-                            root_type,
-                            fetch.operation_kind.as_ref(),
-                            supergraph_state,
-                            default_list_size,
-                        );
-                        let run_if = match item {
-                            SelectionItem::Field(field) => aliases
-                                .iter()
-                                .find(|alias| field.alias.as_ref() == Some(&alias.alias))
-                                .and_then(|alias| alias.run_if.clone()),
-                            _ => None,
-                        };
-                        match run_if {
-                            Some(groups) => CostExpr::AnyOf {
-                                groups,
-                                expr: Box::new(expr),
-                            },
-                            None => expr,
-                        }
-                    });
-                    fetch_node.estimated_expr = CostExpr::Add(costs.collect());
-                }
-                FormulaPlanNode::Fetch(fetch_node)
-            }
-            PlanNode::Subscription(subscription) => {
-                let fetch = &subscription.primary;
-                FormulaPlanNode::Fetch(self.compile_formula_fetch_node(
-                    &fetch.service_name,
-                    fetch.operation_kind.as_ref(),
-                    &fetch.operation,
-                    supergraph_state,
-                    actual_plans_by_fetch_hash,
-                ))
-            }
-            PlanNode::Flatten(flatten) => child(&flatten.node),
-            PlanNode::Sequence(sequence) => {
-                FormulaPlanNode::Aggregate(sequence.nodes.iter().map(&mut child).collect())
-            }
-            PlanNode::Parallel(parallel) => {
-                FormulaPlanNode::Aggregate(parallel.nodes.iter().map(&mut child).collect())
-            }
-            PlanNode::Defer(defer) => {
-                let primary = defer.primary.node.as_deref().map(&mut child);
-                let deferred = defer
-                    .deferred
-                    .iter()
-                    .filter_map(|node| node.node.as_deref())
-                    .map(&mut child)
-                    .collect::<Vec<_>>();
-                FormulaPlanNode::Aggregate(primary.into_iter().chain(deferred).collect())
-            }
-        }
+            ConditionGroup::new(include_if, skip_if)
+        })
+        .collect();
+    CostExpr::AnyOf {
+        groups,
+        expr: Box::new(expr),
     }
 }

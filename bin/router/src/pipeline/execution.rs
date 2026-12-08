@@ -4,6 +4,7 @@ use http::HeaderName;
 use tracing::Instrument;
 
 use crate::executor::execution::client_request_details::ClientRequestDetails;
+use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{
     run_query_plan, CoerceVariablesPayload, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
@@ -12,7 +13,8 @@ use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
 use crate::executor::headers::response::{ResponseHeaderAggregator, ResponseHeaderSink};
 use crate::executor::hooks::on_execute::{
-    OnExecuteEndHookPayload, OnExecuteEndHookResult, OnExecuteResponse, OnExecuteStartHookPayload,
+    DemandControlCost, DemandControlEstimatedCost, OnExecuteEndHookPayload, OnExecuteEndHookResult,
+    OnExecuteResponse, OnExecuteStartHookPayload,
 };
 use crate::executor::hooks::on_graphql_error::handle_graphql_errors_with_plugins;
 use crate::executor::introspection::resolve::{resolve_introspection, IntrospectionContext};
@@ -29,9 +31,11 @@ use crate::pipeline::trie::Trie;
 use crate::query_planner::ast::operation::OperationDefinition;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
+use crate::telemetry::logging::targets;
 use crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder;
 use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperationSpan};
 use std::collections::HashMap;
+use tracing::warn;
 
 pub static EXPOSE_QUERY_PLAN_HEADER: HeaderName = HeaderName::from_static("hive-expose-query-plan");
 
@@ -47,6 +51,8 @@ pub struct PlannedRequest<'req> {
     pub operation_for_plan: Arc<OperationDefinition>,
     /// What plugins took out of the operation: written as null, with their errors
     pub rejected: Option<(Vec<Vec<RejectedSegment>>, Vec<GraphQLError>)>,
+    /// The estimate, the limits and how to count the actual cost, when demand control is on
+    pub demand_control: Option<Arc<DemandControlExecutionContext>>,
 }
 
 /// A segment of a rejected path, owned: a response key, or a fragment's type condition
@@ -156,6 +162,12 @@ pub async fn execute_plan<'exec>(
                     &planned_request.operation_for_plan,
                     &planned_request.variable_payload,
                     supergraph,
+                    planned_request.demand_control.as_deref().map(|dc| {
+                        DemandControlEstimatedCost {
+                            estimated: dc.evaluation.estimated_cost,
+                            max: dc.operation.operation_max_cost,
+                        }
+                    }),
                 );
                 match run_start_hooks(state, start).await {
                     Ok(started) => Some(started),
@@ -193,8 +205,36 @@ pub async fn execute_plan<'exec>(
             query_plan,
             request_extensions.as_deref(),
             planned_request.plugin_req_state.as_ref(),
+            planned_request
+                .demand_control
+                .as_deref()
+                .map(|dc| (dc, &planned_request.variable_payload.variables_map)),
         )
         .await?;
+        let mut executed = executed;
+        let cost = planned_request.demand_control.as_deref().map(|dc| {
+            let variables = &planned_request.variable_payload.variables_map;
+            let actual = executed.actual_cost(dc, variables, rejected.as_ref());
+            let name = planned_request.client_request_details.operation.name;
+            let max = dc.operation.operation_max_cost;
+            if actual > max {
+                warn!(
+                    target: targets::DEMAND_CONTROL,
+                    operation_name = ?name,
+                    actual_cost = actual,
+                    estimated_cost = dc.evaluation.estimated_cost,
+                    max_cost = max,
+                    "actual cost exceeds max cost (not enforced)"
+                );
+            }
+            dc.apply_expose_headers(&mut executed.response_headers, actual);
+            dc.report_telemetry(actual, name, &span);
+            DemandControlCost {
+                estimated: dc.evaluation.estimated_cost,
+                max,
+                actual,
+            }
+        });
         let output = match (plugins, &planned_request.plugin_req_state) {
             (Some((start, callbacks)), Some(state)) => finish_with_plugins(
                 executed,
@@ -209,13 +249,13 @@ pub async fn execute_plan<'exec>(
                     .collect(),
                 start.extensions,
                 callbacks,
+                cost,
                 state,
                 supergraph.runtime.error_masking.as_ref().as_ref(),
                 rejected.as_ref(),
                 &response_header_sink,
             ),
             _ => {
-                let mut executed = executed;
                 if let Some((_, errors)) = &planned_request.rejected {
                     let masking = supergraph.runtime.error_masking.as_ref().as_ref();
                     prepend_errors(&mut executed.run, errors, masking);
@@ -242,6 +282,7 @@ fn start_payload<'exec>(
     operation: &'exec OperationDefinition,
     variables: &'exec CoerceVariablesPayload,
     supergraph: &'exec SelectedSupergraph,
+    demand_control_estimate: Option<DemandControlEstimatedCost>,
 ) -> OnExecuteStartHookPayload<'exec> {
     OnExecuteStartHookPayload {
         router_http_request: &state.router_http_request,
@@ -253,7 +294,7 @@ fn start_payload<'exec>(
         variable_values: &variables.variables_map,
         dedupe_subgraph_requests: false,
         schema: &supergraph.snapshot.metadata,
-        demand_control_estimate: None,
+        demand_control_estimate,
     }
 }
 
@@ -345,6 +386,7 @@ fn finish_with_plugins<'exec>(
     mut errors: Vec<GraphQLError>,
     mut extensions: HashMap<String, sonic_rs::Value>,
     callbacks: Vec<OnExecuteEndCallback<'exec>>,
+    cost: Option<DemandControlCost>,
     state: &'exec PluginRequestState<'exec>,
     masking: Option<&ErrorMaskingRuntime>,
     rejected: Option<&Trie>,
@@ -376,7 +418,7 @@ fn finish_with_plugins<'exec>(
             extensions,
             request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
             response_size_estimate: size,
-            demand_control_cost: None,
+            demand_control_cost: cost,
             response_headers,
             has_next: false,
         };
@@ -466,7 +508,13 @@ pub async fn answer_locally(
             ..Default::default()
         };
     };
-    let start = start_payload(state, &payload.operation_for_plan, &variables, supergraph);
+    let start = start_payload(
+        state,
+        &payload.operation_for_plan,
+        &variables,
+        supergraph,
+        None,
+    );
     let (start, callbacks) = match run_start_hooks(state, start).await {
         Ok(started) => started,
         Err(response) => return on_execute_output(*response, response_header_sink),

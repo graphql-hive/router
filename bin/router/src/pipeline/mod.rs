@@ -812,9 +812,18 @@ pub async fn execute_pipeline<'exec>(
         }
     };
 
-    if supergraph.runtime.demand_control_runtime.is_some() {
-        return Err(not_ported("demand control"));
-    }
+    let demand_control = match (
+        supergraph.runtime.demand_control_runtime.as_ref(),
+        prepared_query_plan.demand_control.as_deref(),
+    ) {
+        (Some(runtime), Some(formula)) => Some(Arc::new(runtime.evaluate(
+            &supergraph.snapshot,
+            &variable_payload,
+            formula,
+            (&normalize_payload.operation_identity).into(),
+        )?)),
+        _ => None,
+    };
 
     let exposed_plan = match expose_mode(shared_state, &client_request_details) {
         ExposeQueryPlanMode::No => None,
@@ -848,6 +857,7 @@ pub async fn execute_pipeline<'exec>(
         plugin_req_state,
         operation_for_plan: normalize_payload.operation_for_plan.clone(),
         rejected,
+        demand_control,
     };
 
     execute_plan(
