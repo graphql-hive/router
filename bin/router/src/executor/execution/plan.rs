@@ -15,7 +15,7 @@ use http::HeaderMap;
 use http::StatusCode;
 use serde::Serialize;
 use sonic_rs::JsonValueTrait;
-use tracing::error;
+use tracing::{error, Instrument};
 
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::error::{IntoPlanExecutionError, LazyPlanContext};
@@ -44,7 +44,11 @@ use crate::pipeline::error::PipelineError;
 use crate::query_planner::fast::FastSchema;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
-use crate::telemetry::logging::targets;
+use crate::query_planner::planner::plan_nodes::hash_minified_query;
+use crate::telemetry::logging::{summary, targets};
+use crate::telemetry::traces::spans::graphql::{
+    GraphQLSpanOperationIdentity, GraphQLSubgraphOperationSpan,
+};
 
 pub type VariablesMap = HashMap<String, sonic_rs::Value>;
 
@@ -1324,6 +1328,7 @@ pub async fn execute_query_plan(
         run.ready(&mut outgoing);
         for Outgoing { request, body } in outgoing.drain(..) {
             let sg = &*program.requests[run.request_of(request) as usize].sg_name;
+            let span = subgraph_span(sg, &body, program.mutation);
             let mut headers = HeaderMap::new();
             modify_subgraph_request_headers(headers_plan, sg, client_request, &mut headers)
                 .with_plan_context(LazyPlanContext {
@@ -1350,14 +1355,15 @@ pub async fn execute_query_plan(
             inflight.push(async move {
                 let response = executors
                     .execute(sg, execution_request, client_request, None, None)
+                    .instrument(span.span.clone())
                     .await;
-                (request, sg, response)
+                (request, sg, response, span)
             });
         }
         if run.is_done() {
             break;
         }
-        let Some((request, sg, response)) = inflight.next().await else {
+        let Some((request, sg, response, span)) = inflight.next().await else {
             break;
         };
         // `request` is a ticket: a request sent in parts has one per part
@@ -1383,7 +1389,10 @@ pub async fn execute_query_plan(
                         run.error(&error_json(GraphQLError::from(&err), masking));
                     }
                 }
-                run.fail_with(request, &error_json(GraphQLError::from(&err), masking));
+                let error = GraphQLError::from(&err);
+                span.record_error_count(1);
+                span.record_errors(|| vec![(&error).into()]);
+                run.fail_with(request, &error_json(error, masking));
                 continue;
             }
         };
@@ -1425,6 +1434,7 @@ pub async fn execute_query_plan(
                     );
                 subgraph_errors(
                     &mut run,
+                    &span,
                     &bytes[a as usize..b as usize],
                     sg,
                     affected,
@@ -1438,7 +1448,10 @@ pub async fn execute_query_plan(
                     .err()
                     .unwrap_or(SubgraphExecutorError::MalformedResponse(None));
                 let err = Err::<(), _>(err).with_plan_context(context()).unwrap_err();
-                run.error(&error_json(GraphQLError::from(&err), masking));
+                let error = GraphQLError::from(&err);
+                span.record_error_count(1);
+                span.record_errors(|| vec![(&error).into()]);
+                run.error(&error_json(error, masking));
                 // the usual pipeline stops at the body, the status isn't reported too
                 continue;
             }
@@ -1452,7 +1465,9 @@ pub async fn execute_query_plan(
         }
     }
     let extensions = merged_extensions(extensions_plan, &extensions);
+    let data_is_null = run.data_is_null();
     let (body, error_count) = run.finish_with(&extensions);
+    summary::record(|s| s.set_partial_response(error_count > 0 && !data_is_null));
     cache_control::finalize(
         &mut response_headers,
         program.mutation || error_count > 0,
@@ -1466,6 +1481,35 @@ pub async fn execute_query_plan(
     })
 }
 
+/// The span of one subgraph request. Its document and identity are read from the body, only
+/// when the span is on.
+fn subgraph_span(sg: &str, body: &[u8], mutation: bool) -> GraphQLSubgraphOperationSpan {
+    let span = GraphQLSubgraphOperationSpan::without_document(sg);
+    if span.is_disabled() {
+        return span;
+    }
+    let text = body_query(body).unwrap_or_default();
+    // an anonymous query reads the same without `query`, as clients most often write it
+    let text = match text.strip_prefix("query") {
+        Some(rest) if rest.starts_with('{') => rest,
+        _ => &text,
+    };
+    span.record_document(text);
+    span.record_operation_identity(GraphQLSpanOperationIdentity {
+        name: None,
+        operation_type: if mutation { "mutation" } else { "query" },
+        client_document_hash: &hash_minified_query(text).to_string(),
+    });
+    span
+}
+
+/// The operation text of a request body, `{"query":"<text>",…`
+fn body_query(body: &[u8]) -> Option<String> {
+    let rest = body.strip_prefix(b"{\"query\":")?;
+    let mut de = sonic_rs::Deserializer::from_slice(rest);
+    serde::Deserialize::deserialize(&mut de).ok()
+}
+
 /// The error as the client gets it: masked as configured
 fn error_json(mut error: GraphQLError, masking: Option<&ErrorMaskingRuntime>) -> Vec<u8> {
     if let Some(masking) = masking {
@@ -1476,8 +1520,10 @@ fn error_json(mut error: GraphQLError, masking: Option<&ErrorMaskingRuntime>) ->
 
 /// A subgraph's `errors`, as the usual pipeline reports them: its service and the path the
 /// request merged at added.
+#[allow(clippy::too_many_arguments)]
 fn subgraph_errors(
     run: &mut crate::fast_exec::Run,
+    span: &GraphQLSubgraphOperationSpan,
     errors: &[u8],
     sg: &str,
     affected: Option<&str>,
@@ -1487,6 +1533,10 @@ fn subgraph_errors(
     let Ok(errors) = sonic_rs::from_slice::<Vec<GraphQLError>>(errors) else {
         return;
     };
+    if !errors.is_empty() {
+        span.record_error_count(errors.len());
+        span.record_errors(|| errors.iter().map(|e| e.into()).collect());
+    }
     for mut error in errors {
         // `_entities.<i>.…` points at the entity target it's for
         if let Some(request) = entity {

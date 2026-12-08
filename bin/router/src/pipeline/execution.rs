@@ -12,6 +12,8 @@ use crate::executor::headers::response::ResponseHeaderSink;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
+use crate::executor::response::graphql_error::GraphQLError;
+use crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder;
 use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperationSpan};
 
 pub static EXPOSE_QUERY_PLAN_HEADER: HeaderName = HeaderName::from_static("hive-expose-query-plan");
@@ -28,7 +30,7 @@ pub async fn execute_plan<'exec>(
     supergraph: &SelectedSupergraph,
     app_state: &RouterSharedState,
     planned_request: PlannedRequest<'exec>,
-    _span: GraphQLOperationSpan,
+    span: GraphQLOperationSpan,
     response_header_sink: ResponseHeaderSink,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     let execute_span = GraphQLExecuteSpan::new();
@@ -71,8 +73,38 @@ pub async fn execute_plan<'exec>(
             &response_header_sink,
         )
         .await?;
+        if output.error_count > 0 {
+            let recorder = app_state
+                .telemetry_context
+                .metrics
+                .graphql
+                .error_recorder(Some(supergraph.snapshot.name.clone()));
+            record_errors(&span, recorder.as_ref(), &output.body, output.error_count);
+        }
         Ok(QueryPlanExecutionResult::Single(output))
     }
     .instrument(execute_span.span)
     .await
+}
+
+/// Puts the response's errors on the operation's span and in the error metrics. They're read
+/// back from the body, only when there are some.
+fn record_errors(
+    span: &GraphQLOperationSpan,
+    recorder: Option<&GraphQLErrorMetricsRecorder>,
+    body: &[u8],
+    count: usize,
+) {
+    span.record_error_count(count);
+    if span.is_disabled() && recorder.is_none() {
+        return;
+    }
+    let errors: Vec<GraphQLError> = sonic_rs::get(body, &["errors"])
+        .ok()
+        .and_then(|errors| sonic_rs::from_str(errors.as_raw_str()).ok())
+        .unwrap_or_default();
+    span.record_errors(|| errors.iter().map(|e| e.into()).collect());
+    if let Some(recorder) = recorder {
+        recorder.record_errors(|| errors.iter().map(|e| e.extensions.code.as_deref()));
+    }
 }
