@@ -162,6 +162,26 @@ impl SubgraphExecutionRequest<'_> {
         }
     }
 
+    /// The variables sent with the operation, read from the prebuilt body when there is one.
+    /// Parsed on every call, keep the result if you need it more than once.
+    pub fn variables(&self) -> HashMap<String, Value> {
+        if let Some(body) = &self.body {
+            return body_variables(body);
+        }
+        let mut variables: HashMap<String, Value> = self
+            .variables
+            .iter()
+            .flatten()
+            .map(|(name, value)| (name.to_string(), (*value).clone()))
+            .collect();
+        for (name, json) in self.raw_variable_values.iter().flatten() {
+            if let Ok(value) = sonic_rs::from_slice(json) {
+                variables.insert(name.to_string(), value);
+            }
+        }
+        variables
+    }
+
     /// A query a plugin set goes into the prebuilt body, in place of the planned one
     pub(crate) fn write_query_into_body(&mut self) {
         let Some(body) = self.body.as_mut().filter(|_| !self.query.is_empty()) else {
@@ -186,6 +206,14 @@ impl SubgraphExecutionRequest<'_> {
 
 /// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
 /// the text
+/// `variables` of a `{"query":…,"variables":{…}}` body, empty when there are none
+fn body_variables(body: &[u8]) -> HashMap<String, Value> {
+    sonic_rs::get(body, &["variables"])
+        .ok()
+        .and_then(|v| sonic_rs::from_str(v.as_raw_str()).ok())
+        .unwrap_or_default()
+}
+
 pub(crate) fn body_query(body: &[u8]) -> Option<(usize, String)> {
     const START: usize = b"{\"query\":".len();
     if !body.starts_with(b"{\"query\":\"") {
@@ -198,4 +226,17 @@ pub(crate) fn body_query(body: &[u8]) -> Option<(usize, String)> {
     let end = i + 1;
     let text = sonic_rs::from_slice(body.get(START..end)?).ok()?;
     Some((end, text))
+}
+
+#[cfg(test)]
+mod variables_tests {
+    use sonic_rs::JsonValueTrait;
+
+    #[test]
+    fn reads_variables_from_a_body() {
+        let vars = super::body_variables(br#"{"query":"{a}","variables":{"n":1,"s":"x"}}"#);
+        assert_eq!(vars["n"].as_i64(), Some(1));
+        assert_eq!(vars["s"].as_str(), Some("x"));
+        assert!(super::body_variables(br#"{"query":"{a}"}"#).is_empty());
+    }
 }
