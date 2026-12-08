@@ -210,6 +210,60 @@ fn apq_rejection(response: &SubgraphResponse<'_>) -> Option<ApqError> {
     apq_error.or((!errors.is_empty()).then_some(ApqError::Failed))
 }
 
+/// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
+/// the text
+fn body_query(body: &[u8]) -> Option<(usize, String)> {
+    const START: usize = b"{\"query\":".len();
+    if !body.starts_with(b"{\"query\":\"") {
+        return None;
+    }
+    let mut i = START + 1;
+    while i < body.len() && body[i] != b'"' {
+        i += if body[i] == b'\\' { 2 } else { 1 };
+    }
+    let end = i + 1;
+    let text = sonic_rs::from_slice(body.get(START..end)?).ok()?;
+    Some((end, text))
+}
+
+/// `persistedQuery` added to the body's `extensions`, first, or as a new `extensions`
+fn add_persisted_query(body: &mut Vec<u8>, hash: &str) {
+    let mut member = PERSISTED_QUERY_STR.to_vec();
+    member.extend_from_slice(hash.as_bytes());
+    member.extend_from_slice(b"\"}");
+    // the existing object's opening brace, when it's in the body as written
+    let open = sonic_rs::get(&body[..], &["extensions"]).ok().and_then(|ext| {
+        let raw = ext.as_raw_str();
+        let at = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
+        (at < body.len() && raw.starts_with('{')).then_some((at, raw == "{}"))
+    });
+    match open {
+        Some((at, empty)) => {
+            if !empty {
+                member.push(b',');
+            }
+            body.splice(at + 1..at + 1, member);
+        }
+        None => {
+            body.pop();
+            body.push(b',');
+            body.extend_from_slice(EXTENSIONS_STR);
+            body.extend_from_slice(&member);
+            body.extend_from_slice(b"}}");
+        }
+    }
+}
+
+/// `apq_rejection` for a body handed back unread, read only when it has errors
+fn body_apq_rejection(response: &SubgraphResponse<'_>) -> Option<ApqError> {
+    let bytes = response.bytes.as_ref()?;
+    if !bytes.windows(8).any(|w| w == b"\"errors\"") {
+        return None;
+    }
+    let parsed = SubgraphResponse::deserialize_from_bytes(bytes.clone(), None).ok()?;
+    apq_rejection(&parsed)
+}
+
 #[inline]
 fn put_field(body: &mut Vec<u8>, needs_comma: &mut bool, field: &[u8]) {
     if *needs_comma {
@@ -1142,6 +1196,60 @@ impl HTTPSubgraphExecutor {
         Ok(HashOnlyResult::Rejected(Box::new(retry), apq_error))
     }
 
+    /// APQ for a body the caller built: the body without its query first, then, when the
+    /// subgraph doesn't know the hash, with it
+    async fn execute_body_with_apq<'a>(
+        &self,
+        mut execution_request: SubgraphExecutionRequest<'a>,
+        timeout: Option<Duration>,
+        plugin_req_state: Option<&'a PluginRequestState<'a>>,
+    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        let body = execution_request.body.take().unwrap_or_default();
+        let Some((query_end, query)) = body_query(&body) else {
+            execution_request.body = Some(body);
+            return self
+                .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
+                .await
+                .map(|(response, ..)| response);
+        };
+        // ponytail: hashed per request, a plan's hash could be kept with its request text
+        let hash = sha256_hex([query.as_str()]);
+        // `{"query":"…",` dropped: what's after the query's comma
+        let mut hash_only = Vec::with_capacity(body.len() + 100);
+        hash_only.push(b'{');
+        hash_only.extend_from_slice(body.get(query_end + 1..).unwrap_or(b"}"));
+        add_persisted_query(&mut hash_only, &hash);
+
+        let started = Instant::now();
+        let is_query = execution_request.is_query;
+        let mut retry = execution_request.clone();
+        execution_request.body = Some(hash_only);
+        let (response, ..) = self
+            .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
+            .await?;
+        let apq_error = match body_apq_rejection(&response) {
+            // only an APQ error proves a mutation didn't run
+            Some(ApqError::Failed) if !is_query => None,
+            apq_error => apq_error,
+        };
+        let Some(apq_error) = apq_error else {
+            return Ok(response);
+        };
+        if apq_error == ApqError::NotSupported {
+            self.turn_apq_off();
+        }
+        let mut body = body;
+        if apq_error == ApqError::NotFound {
+            add_persisted_query(&mut body, &hash);
+        }
+        retry.body = Some(body);
+        // both attempts share one timeout
+        let timeout = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
+        self.attempt(retry, timeout, plugin_req_state, Apq::Off)
+            .await
+            .map(|(response, ..)| response)
+    }
+
     fn turn_apq_off(&self) {
         if self.apq.record_not_supported() {
             warn!(
@@ -1170,6 +1278,11 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
         timeout: Option<Duration>,
         plugin_req_state: Option<&'a PluginRequestState<'a>>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        if execution_request.body.is_some() && self.apq.should_send_hash() {
+            return self
+                .execute_body_with_apq(execution_request, timeout, plugin_req_state)
+                .await;
+        }
         if !self.apq.should_send_hash() || execution_request.body.is_some() {
             return self
                 .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
@@ -1951,6 +2064,27 @@ mod tests {
                 "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } },
             })
         );
+    }
+
+    #[test]
+    fn persisted_query_goes_into_a_built_body() {
+        use super::{add_persisted_query, body_query};
+        let body = br#"{"query":"{a(s:\"x\")}","variables":{"v":1}}"#.to_vec();
+        let (end, text) = body_query(&body).unwrap();
+        assert_eq!(text, r#"{a(s:"x")}"#);
+        assert_eq!(&body[end..], br#","variables":{"v":1}}"#);
+
+        let mut with_hash = body.clone();
+        add_persisted_query(&mut with_hash, "h");
+        let json: serde_json::Value = serde_json::from_slice(&with_hash).unwrap();
+        assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
+
+        // claims already there stay
+        let mut jwt = br#"{"query":"{a}","variables":{},"extensions":{"jwt":{"sub":"1"}}}"#.to_vec();
+        add_persisted_query(&mut jwt, "h");
+        let json: serde_json::Value = serde_json::from_slice(&jwt).unwrap();
+        assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
+        assert_eq!(json["extensions"]["jwt"]["sub"], "1");
     }
 
     #[test]

@@ -2,8 +2,6 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};
-use crate::config::subscriptions::SubscriptionProtocol;
-use crate::config::traffic_shaping::WebSocketExecuteMode;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::progressive_override::RequestOverrideContext;
@@ -34,11 +32,6 @@ pub async fn plan_operation_with_cache(
     async {
         let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
         let options = &supergraph.snapshot.options.query_planner;
-        if options.max_aliases_per_request.is_some()
-            || !options.subgraph_max_aliases_per_request.is_empty()
-        {
-            return Err(not_ported("alias limits"));
-        }
         let fast = supergraph
             .snapshot
             .fast_planner
@@ -69,7 +62,9 @@ pub async fn plan_operation_with_cache(
             .plan_cache
             .entry(plan_cache_key)
             .or_try_insert_with(async {
-                let program = fast.program(query, forwarded, options.entity_reuse, labels)?;
+                let program = fast.program(query, forwarded, options.entity_reuse, labels, |sg| {
+                    options.max_aliases_per_request(sg)
+                })?;
                 Ok::<_, &'static str>(PlannedQuery { program })
             })
             .await
@@ -84,27 +79,6 @@ pub async fn plan_operation_with_cache(
                     plan_cache_capture.finish_miss();
                 }
             })?;
-
-        // requests go out as prebuilt bodies over HTTP
-        let all = &supergraph.snapshot.options;
-        for r in prepared.program.requests.iter() {
-            let sg = &*r.sg_name;
-            let apq = all
-                .traffic_shaping
-                .subgraphs
-                .get(sg)
-                .and_then(|c| c.automatic_persisted_queries)
-                .unwrap_or(all.traffic_shaping.all.automatic_persisted_queries);
-            if apq {
-                return Err(not_ported("subgraph APQ"));
-            }
-            let websocket = all.subscriptions.get_protocol_for_subgraph(sg)
-                == SubscriptionProtocol::WebSocket
-                && all.traffic_shaping.websocket_execute_mode(sg) != WebSocketExecuteMode::Http;
-            if websocket {
-                return Err(not_ported("queries over WebSocket"));
-            }
-        }
 
         Ok(prepared)
     }

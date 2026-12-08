@@ -779,7 +779,11 @@ impl<'p, 's> Run<'p, 's> {
         let n_aliases = aliases.len();
         let mut targets = vec![Vec::new(); waves * n_aliases];
         let mut sends: Vec<(u32, Vec<u8>)> = Vec::new();
-        let per_request = if ctx.one_per_wave { 1 } else { GROUP_WAVES };
+        let per_request = if ctx.one_per_wave {
+            1
+        } else {
+            ctx.waves_per_request
+        };
         let mut w0 = 0;
         while w0 < waves {
             let n = per_request.min(waves - w0);
@@ -1312,6 +1316,10 @@ pub async fn execute_query_plan(
     client_request: &ClientRequestDetails<'_>,
     connection_fingerprint: Option<ConnectionFingerprint>,
     response_header_sink: &ResponseHeaderSink,
+    // the plan for `extensions.queryPlan`, as JSON
+    query_plan: Option<&[u8]>,
+    // members of `extensions` every subgraph request gets (forwarded JWT claims), as JSON
+    request_extensions: Option<&[u8]>,
 ) -> Result<PlanExecutionOutput, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
@@ -1326,7 +1334,14 @@ pub async fn execute_query_plan(
     let mut with_bytes = 0usize;
     loop {
         run.ready(&mut outgoing);
-        for Outgoing { request, body } in outgoing.drain(..) {
+        for Outgoing { request, mut body } in outgoing.drain(..) {
+            if let Some(members) = request_extensions {
+                // `{"query":…,"variables":{…}}` gets `,"extensions":{…}` before its last brace
+                body.pop();
+                body.extend_from_slice(b",\"extensions\":{");
+                body.extend_from_slice(members);
+                body.extend_from_slice(b"}}");
+            }
             let sg = &*program.requests[run.request_of(request) as usize].sg_name;
             let span = subgraph_span(sg, &body, program.mutation);
             let mut headers = HeaderMap::new();
@@ -1464,7 +1479,10 @@ pub async fn execute_query_plan(
             run.error(&error_json(error, masking));
         }
     }
-    let extensions = merged_extensions(extensions_plan, &extensions);
+    let mut extensions = merged_extensions(extensions_plan, &extensions);
+    if let Some(plan) = query_plan {
+        with_query_plan(&mut extensions, plan);
+    }
     let data_is_null = run.data_is_null();
     let (body, error_count) = run.finish_with(&extensions);
     summary::record(|s| s.set_partial_response(error_count > 0 && !data_is_null));
@@ -1547,6 +1565,23 @@ fn subgraph_errors(
             error = error.add_affected_path(path);
         }
         run.error(&error_json(error, masking));
+    }
+}
+
+/// `extensions` (a JSON object, empty for none) with `queryPlan` first
+fn with_query_plan(extensions: &mut Vec<u8>, plan: &[u8]) {
+    let rest = match extensions.split_first() {
+        Some((b'{', rest)) if rest != b"}" => rest.to_vec(),
+        _ => Vec::new(),
+    };
+    extensions.clear();
+    extensions.extend_from_slice(b"{\"queryPlan\":");
+    extensions.extend_from_slice(plan);
+    if rest.is_empty() {
+        extensions.push(b'}');
+    } else {
+        extensions.push(b',');
+        extensions.extend_from_slice(&rest);
     }
 }
 

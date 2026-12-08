@@ -46,6 +46,12 @@ pub struct Request {
 /// with the same body (same types, same selection) share one representations
 /// list, so the same fragment replayed at two paths costs one alias.
 pub fn requests(p: &Plan) -> Vec<Request> {
+    requests_capped(p, |_| usize::MAX)
+}
+
+/// `requests`, with at most `max_aliases(subgraph)` aliases in one entity request: a batch
+/// that would have more goes in more requests.
+pub fn requests_capped(p: &Plan, max_aliases: impl Fn(Sg) -> usize) -> Vec<Request> {
     let mut order: Vec<u32> = (0..p.fetches.len() as u32).collect();
     order.sort_by_key(|&f| {
         let x = &p.fetches[f as usize];
@@ -67,6 +73,8 @@ pub fn requests(p: &Plan) -> Vec<Request> {
                 && r.wave == x.wave
                 && r.defer == x.defer
                 && x.ctx.is_empty() == p.fetches[r.aliases[0].fetches[0] as usize].ctx.is_empty()
+                && (r.aliases.len() < max_aliases(x.sg)
+                    || r.aliases.iter().any(|a| a.body == body && x.ctx.is_empty()))
         });
         let req = match same {
             Some(r) => r,
