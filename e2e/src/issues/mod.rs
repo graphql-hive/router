@@ -3464,8 +3464,8 @@ mod issues_e2e_tests {
     #[ntex::test]
     /// `usd` needs `price(currency: "USD")` and `eur` needs `price(currency: "EUR")`, both from
     /// `orders`, and the `Order`s come out of an `_entities` fetch. The router asks `orders` for
-    /// both prices (the EUR one as `_internal_qp_alias_0`), and has to send each one to
-    /// `catalog` for the field that needs it.
+    /// both prices (under an alias each), and has to send each one to `catalog` for the field
+    /// that needs it.
     ///
     /// `catalog` answers with whatever price it gets, so `eur` must be `90`. We used to send
     /// plain `price` - the USD value - for both, and returned `100`.
@@ -3492,7 +3492,28 @@ mod issues_e2e_tests {
                     return mocks(req);
                 }
                 // `mock_subgraphs` ignores field arguments, so it can't return a different
-                // `price` per currency. Answer the one `orders` fetch by hand.
+                // `price` per currency. Answer the one `orders` fetch by hand, under the keys
+                // the query asks each price as.
+                let body: serde_json::Value =
+                    serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap();
+                let query = body["query"].as_str().unwrap_or_default();
+                let key = |currency: &str| {
+                    let field = format!("price(currency:\"{currency}\")");
+                    let at = query.find(&field).expect("price asked for");
+                    match query[..at].strip_suffix(':') {
+                        Some(head) => head
+                            .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap()
+                            .to_string(),
+                        None => "price".to_string(),
+                    }
+                };
+                let mut order = serde_json::Map::new();
+                order.insert("__typename".into(), json!("Order"));
+                order.insert("id".into(), json!("o1"));
+                order.insert(key("USD"), json!(100));
+                order.insert(key("EUR"), json!(90));
                 let mut headers = http::HeaderMap::new();
                 headers.insert(
                     http::header::CONTENT_TYPE,
@@ -3500,15 +3521,7 @@ mod issues_e2e_tests {
                 );
                 Some(ResponseLike::new(
                     axum::http::StatusCode::OK,
-                    Some(
-                        json!({ "data": { "_entities": [{ "orders": [{
-                            "__typename": "Order",
-                            "id": "o1",
-                            "price": 100,
-                            "_internal_qp_alias_0": 90
-                        }] }] } })
-                        .to_string(),
-                    ),
+                    Some(json!({ "data": { "_entities": [{ "orders": [order] }] } }).to_string()),
                     Some(headers),
                 ))
             })
@@ -3566,15 +3579,15 @@ mod issues_e2e_tests {
             "__batch_reps_0": [
               {
                 "__typename": "Order",
-                "price": 100,
-                "id": "o1"
+                "id": "o1",
+                "price": 100
               }
             ],
             "__batch_reps_1": [
               {
                 "__typename": "Order",
-                "price": 90,
-                "id": "o1"
+                "id": "o1",
+                "price": 90
               }
             ]
           }
@@ -5094,7 +5107,8 @@ mod issues_e2e_tests {
     #[ntex::test]
     /// A provided field the subgraph's type doesn't list, selected twice on one type: both
     /// selections are one field in the subgraph's response, so with `$show` the client gets both
-    /// children in one object. Next to `Book.details` the two `Movie.details` share one alias.
+    /// children in one object. Next to `Book.details` (same type) the two `Movie.details` stay
+    /// one field, without an alias.
     async fn provided_field_missing_from_the_subgraph_keeps_its_selections_together() {
         let mut server = mockito::Server::new_async().await;
         let host = server.host_with_port();
@@ -5130,14 +5144,15 @@ mod issues_e2e_tests {
         let _shared_alias = server
             .mock("POST", "/shelf")
             .match_body(mockito::Matcher::Regex(
-                r"on Movie\{_internal_qp_alias_0: details\{\.\.\.a\} _internal_qp_alias_0: details @include".to_string(),
+                r"on Book\{details\{[^}]*\}\} \.\.\.on Movie\{details\{[^}]*\} details @include"
+                    .to_string(),
             ))
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
                 r#"{"data":{"media":[
                     {"__typename":"Book","details":{"x":"bx"}},
-                    {"__typename":"Movie","_internal_qp_alias_0":{"x":"mx","y":"my"}}
+                    {"__typename":"Movie","details":{"x":"mx","y":"my"}}
                 ]}}"#,
             )
             .create();
@@ -5202,9 +5217,9 @@ mod issues_e2e_tests {
     }
 
     #[ntex::test]
-    /// A provided field the subgraph's type doesn't list gets an alias next to `Book.extras`,
-    /// and `Film.x` under it gets one too, as `Print.x` has another type. The client gets both
-    /// keys back.
+    /// A provided field the subgraph's type doesn't list, next to `Book.extras` of the same type,
+    /// and `Film.x` under it, which gets an alias as `Print.x` has another type in the subgraph.
+    /// The client gets both keys back.
     async fn provided_field_missing_from_the_subgraph_and_a_field_under_it_get_aliases() {
         let mut server = mockito::Server::new_async().await;
         let host = server.host_with_port();
@@ -5229,15 +5244,15 @@ mod issues_e2e_tests {
         let _shelf = server
             .mock("POST", "/shelf")
             .match_body(mockito::Matcher::Regex(
-                r"on Movie\{_internal_qp_alias_0: extras\{__typename \.\.\.on Print\{\.\.\.a\} \.\.\.on Film\{_internal_qp_alias_0: x\}".to_string(),
+                r"on Movie\{extras\{\.\.\.on Print\{[^}]*\} \.\.\.on Film\{x__Film:x\}".to_string(),
             ))
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
                 r#"{"data":{"media":[
                     {"__typename":"Book","extras":{"__typename":"Print","x":"bp"}},
-                    {"__typename":"Movie","_internal_qp_alias_0":{"__typename":"Film","_internal_qp_alias_0":"mf"}},
-                    {"__typename":"Movie","_internal_qp_alias_0":{"__typename":"Print","x":"mp"}}
+                    {"__typename":"Movie","extras":{"__typename":"Film","x__Film":"mf"}},
+                    {"__typename":"Movie","extras":{"__typename":"Print","x":"mp"}}
                 ]}}"#,
             )
             .create();
