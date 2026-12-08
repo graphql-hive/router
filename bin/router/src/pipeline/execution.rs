@@ -12,7 +12,10 @@ use crate::executor::headers::response::ResponseHeaderSink;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
+use crate::executor::introspection::resolve::{resolve_introspection, IntrospectionContext};
 use crate::executor::response::graphql_error::GraphQLError;
+use crate::executor::response::value::Value;
+use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder;
 use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperationSpan};
 
@@ -155,5 +158,58 @@ fn record_errors(
     span.record_errors(|| errors.iter().map(|e| e.into()).collect());
     if let Some(recorder) = recorder {
         recorder.record_errors(|| errors.iter().map(|e| e.extensions.code.as_deref()));
+    }
+}
+
+/// The response of an operation the router answers on its own: introspection fields, resolved
+/// from the consumer schema, and the root type's `__typename`, in the client's order.
+pub fn answer_locally(
+    payload: &GraphQLNormalizationPayload,
+    supergraph: &SelectedSupergraph,
+    variables: CoerceVariablesPayload,
+) -> PlanExecutionOutput {
+    let ctx = IntrospectionContext {
+        query: payload.operation_for_introspection.clone(),
+        schema: Arc::clone(&supergraph.snapshot.consumer_schema.document),
+        metadata: Arc::clone(&supergraph.snapshot.metadata),
+        variables: Arc::new(variables),
+    };
+    let resolved = match &ctx.query {
+        Some(query) => resolve_introspection(query, &ctx),
+        None => Value::Object(Vec::new()),
+    };
+    let fields = match &resolved {
+        Value::Object(fields) => &fields[..],
+        _ => &[],
+    };
+    let plan = &payload.projection_plan;
+    let mut body = b"{\"data\":{".to_vec();
+    let mut written: Vec<&str> = Vec::new();
+    for field in plan.root_fields() {
+        let key = plan.response_key(field);
+        if written.contains(&key) {
+            continue;
+        }
+        let value = if field.is_typename() {
+            Value::String(payload.root_type_name.as_str().into())
+        } else {
+            // a field `@skip` turned off isn't there
+            match fields.iter().find(|(k, _)| *k == key) {
+                Some((_, value)) => value.clone(),
+                None => continue,
+            }
+        };
+        if !written.is_empty() {
+            body.push(b',');
+        }
+        written.push(key);
+        crate::fast_exec::program::json_string(&mut body, key);
+        body.push(b':');
+        sonic_rs::to_writer(&mut body, &value).expect("introspection values are JSON values");
+    }
+    body.extend_from_slice(b"}}");
+    PlanExecutionOutput {
+        body,
+        ..Default::default()
     }
 }
