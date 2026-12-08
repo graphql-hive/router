@@ -545,15 +545,18 @@ pub struct SendRequestOpts<'a> {
 /// arrives, so a bogus header can't make us allocate a lot before reading anything.
 const MAX_BODY_PREALLOCATION: usize = 16 * 1024 * 1024;
 
-/// Reads the whole response body into one buffer. A body that arrives in one chunk is returned
-/// as is. Otherwise every chunk is copied in and dropped right away, so hyper can reuse its read
+/// Reads the whole response body into one buffer. A body that arrives in one chunk is copied
+/// out of hyper's read buffer. Otherwise every chunk is copied in and dropped right away, so hyper can reuse its read
 /// buffer, instead of keeping all the chunks alive until the end and copying them then.
 async fn read_body(mut body: hyper::body::Incoming) -> Result<Bytes, hyper::Error> {
     let Some(first) = next_chunk(&mut body).await? else {
         return Ok(Bytes::new());
     };
     let Some(second) = next_chunk(&mut body).await? else {
-        return Ok(first);
+        // copied out: the chunk shares the connection's whole read buffer (8 KB, up to ~400 KB
+        // once big responses grew it), and holding it for the rest of the request makes hyper allocate a fresh one
+        // for the next response on that connection
+        return Ok(Bytes::copy_from_slice(&first));
     };
 
     let remaining = body.size_hint().lower() as usize;
@@ -2025,5 +2028,61 @@ mod tests {
             ),
             "{body}"
         );
+    }
+
+    /// A one-chunk body from hyper is a slice of the connection's read buffer, so holding it
+    /// holds the whole buffer. `read_body` hands back a copy that owns just the body.
+    #[tokio::test]
+    async fn a_one_chunk_body_owns_only_its_bytes() {
+        use bytes::Bytes;
+        use http_body_util::{Empty, Full};
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = hyper::service::service_fn(|req: http::Request<_>| async move {
+                // a big response first grows the read buffer, like a real subgraph would
+                let len = if req.uri().path() == "/big" {
+                    300_000
+                } else {
+                    100
+                };
+                Ok::<_, std::convert::Infallible>(http::Response::new(Full::new(Bytes::from(
+                    vec![b'x'; len],
+                ))))
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        let conn = tokio::spawn(conn);
+        let mut get = async |path: &str| {
+            let req = http::Request::get(path)
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            sender.send_request(req).await.unwrap().into_body()
+        };
+
+        super::read_body(get("/big").await).await.unwrap();
+        let mut raw = get("/small").await;
+        let raw = super::next_chunk(&mut raw).await.unwrap().unwrap();
+        let copied = super::read_body(get("/small").await).await.unwrap();
+
+        conn.abort();
+        let _ = conn.await;
+        // with the connection gone, each is the only owner of its allocation, and its capacity
+        // says how big that allocation is
+        let raw_pins = raw.try_into_mut().unwrap().capacity();
+        let copied_pins = copied.try_into_mut().unwrap().capacity();
+        println!("100 B body pins: raw chunk {raw_pins} B, read_body {copied_pins} B");
+        assert!(raw_pins > 100);
+        assert_eq!(copied_pins, 100);
     }
 }
