@@ -66,7 +66,7 @@ use crate::{
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
         execution::{
             answer_locally, execute_plan, expose_mode, ExposeQueryPlanMode, ExposedPlan,
-            PlannedRequest,
+            PlannedRequest, RejectedSegment,
         },
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
@@ -700,6 +700,7 @@ pub async fn execute_pipeline<'exec>(
 
     let client_request_details = Arc::new(client_request_details.freeze());
 
+    let mut rejected = None;
     if let Some(plugin_req_state) = &plugin_req_state {
         let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
             &plugin_req_state.router_http_request,
@@ -721,8 +722,16 @@ pub async fn execute_pipeline<'exec>(
                 }
             }
         }
-        if analysis_payload.run_operation_filters()?.has_changes() {
-            return Err(not_ported("operation filters from plugins"));
+        let filtered = analysis_payload.run_operation_filters()?;
+        if filtered.has_changes() {
+            // ponytail: the subgraphs still get the rejected fields, the writer nulls them.
+            // A planner mask would leave them out of the requests too
+            let paths = filtered
+                .rejected_paths
+                .iter()
+                .map(|path| path.iter().map(RejectedSegment::from).collect())
+                .collect();
+            rejected = Some((paths, filtered.errors));
         }
     }
 
@@ -779,6 +788,7 @@ pub async fn execute_pipeline<'exec>(
         exposed_plan,
         plugin_req_state,
         operation_for_plan: normalize_payload.operation_for_plan.clone(),
+        rejected,
     };
 
     execute_plan(

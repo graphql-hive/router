@@ -1182,7 +1182,16 @@ impl<'p, 's> Run<'p, 's> {
     }
 
     /// `finish` with the response's `extensions`, a JSON object (none when empty).
-    pub fn finish_with(mut self, extensions: &[u8]) -> (Vec<u8>, usize) {
+    pub fn finish_with(self, extensions: &[u8]) -> (Vec<u8>, usize) {
+        self.finish_masked(extensions, None)
+    }
+
+    /// `finish_with`, with the fields `rejected` marks written as null
+    pub(crate) fn finish_masked(
+        mut self,
+        extensions: &[u8],
+        rejected: Option<&crate::pipeline::trie::Trie>,
+    ) -> (Vec<u8>, usize) {
         let hint = self
             .program
             .output_hint
@@ -1197,8 +1206,9 @@ impl<'p, 's> Run<'p, 's> {
                 .object(self.program.widths[class as usize] as usize);
             self.root = Cell::Object { class, first };
         }
-        let error_count =
-            crate::executor::projection::response::response(&mut self, extensions, &mut out);
+        let error_count = crate::executor::projection::response::response(
+            &mut self, extensions, rejected, &mut out,
+        );
         self.program
             .output_hint
             .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1310,7 +1320,7 @@ fn write_wave_vars(
 /// Runs the request: sends each subgraph request once nothing it waits for is left, and
 /// writes the client response when all are done.
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_query_plan(
+pub(crate) async fn execute_query_plan(
     program: &Program,
     fast: &FastSchema,
     variables: &[u8],
@@ -1324,6 +1334,8 @@ pub async fn execute_query_plan(
     // members of `extensions` every subgraph request gets (forwarded JWT claims), as JSON
     request_extensions: Option<&[u8]>,
     plugin_req_state: Option<&PluginRequestState<'_>>,
+    // fields plugins took out of the operation, written as null
+    rejected: Option<&crate::pipeline::trie::Trie<'_>>,
 ) -> Result<PlanExecutionOutput, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
@@ -1500,7 +1512,7 @@ pub async fn execute_query_plan(
         with_query_plan(&mut extensions, plan);
     }
     let data_is_null = run.data_is_null();
-    let (body, error_count) = run.finish_with(&extensions);
+    let (body, error_count) = run.finish_masked(&extensions, rejected);
     summary::record(|s| s.set_partial_response(error_count > 0 && !data_is_null));
     cache_control::finalize(
         &mut response_headers,

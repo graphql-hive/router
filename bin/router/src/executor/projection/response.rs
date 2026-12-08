@@ -4,24 +4,34 @@
 //! object instead, up to the nearest nullable place.
 
 use crate::executor::execution::plan::{write_cell_raw, Run};
+use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{EntryKind, Layout, KEY_WINDOW, NO_DUP};
 use crate::executor::response::storage::Cell;
 use crate::fast_exec::program::NO_FIELD;
+use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 
-/// `{"data":…,"errors":[…]}`; returns how many errors it wrote
-pub fn response(run: &mut Run, extensions: &[u8], out: &mut Vec<u8>) -> usize {
+/// `{"data":…,"errors":[…]}`; returns how many errors it wrote. The fields `rejected` marks
+/// (what plugins took out of the operation) are written as null.
+pub(crate) fn response(
+    run: &mut Run,
+    extensions: &[u8],
+    rejected: Option<&Trie>,
+    out: &mut Vec<u8>,
+) -> usize {
     out.extend_from_slice(b"{\"data\":");
     let mut w = Writer {
         run,
         enum_errors: 0,
+        rejected,
     };
     let root = w.run.root;
     let layout = w.run.program.root_layout;
     let ty = w.run.program.root_ty;
+    let at = rejected.map(|_| PathIndex::root());
     match root {
         Cell::Object { first, .. } => {
-            if w.object(layout, ty, first, out).is_err() {
+            if w.object(layout, ty, first, at, out).is_err() {
                 out.extend_from_slice(b"null");
             }
         }
@@ -54,6 +64,7 @@ pub fn root_is_null(run: &Run, done: impl Fn(u16) -> bool) -> bool {
     let mut w = Writer {
         run,
         enum_errors: 0,
+        rejected: None,
     };
     let l = &run.program.layouts[run.program.root_layout as usize];
     let mut scratch = Vec::new();
@@ -70,7 +81,7 @@ pub fn root_is_null(run: &Run, done: impl Fn(u16) -> bool) -> bool {
             _ => Cell::Missing,
         };
         scratch.clear();
-        if w.value(e, cell, 0, &mut scratch).is_err() {
+        if w.value(e, cell, 0, None, &mut scratch).is_err() {
             return true;
         }
     }
@@ -80,6 +91,7 @@ pub fn root_is_null(run: &Run, done: impl Fn(u16) -> bool) -> bool {
 struct Writer<'r, 'p, 's> {
     run: &'r Run<'p, 's>,
     enum_errors: u32,
+    rejected: Option<&'r Trie<'r>>,
 }
 
 /// The value is null where the type says non-null: the parent has to be null
@@ -91,9 +103,18 @@ impl Writer<'_, '_, '_> {
         layout: u32,
         ty: TypeId,
         first: u32,
+        // where this object is in `rejected`, `None` when nothing under it is
+        at: Option<PathIndex>,
         out: &mut Vec<u8>,
     ) -> Result<(), Null> {
         let program = self.run.program;
+        // a fragment segment names the object's own type
+        let typed = match (self.rejected, at) {
+            (Some(trie), Some(at)) => trie
+                .find_segment_at_position(at, PathSegment::Fragment(self.run.schema.type_name(ty)))
+                .map(|(i, _)| i),
+            _ => None,
+        };
         let l: &Layout = &program.layouts[layout as usize];
         let mark = out.len();
         let mut dups = 0u64;
@@ -132,17 +153,28 @@ impl Writer<'_, '_, '_> {
                 out.push(b'"');
                 continue;
             }
-            let cell = if e.field == NO_FIELD {
+            let mut cell = if e.field == NO_FIELD {
                 Cell::Missing
             } else {
                 self.run.arena.cells[(first + e.field as u32) as usize]
             };
+            let mut below = None;
+            if let (Some(trie), Some(at)) = (self.rejected, at) {
+                let key = entry_key(e);
+                for pos in [Some(at), typed].into_iter().flatten() {
+                    match trie.find_segment_at_position(pos, PathSegment::Field(key)) {
+                        Some((_, true)) => cell = Cell::Missing,
+                        Some((child, false)) => below = Some(child),
+                        None => {}
+                    }
+                }
+            }
             // most entries: a scalar the subgraph sent, copied as it is
             if let (EntryKind::Scalar, 0, Cell::Raw(span)) = (e.kind, e.depth, cell) {
                 put(out, self.run.arena.json(span));
                 continue;
             }
-            if self.value(e, cell, 0, out).is_err() {
+            if self.value(e, cell, 0, below, out).is_err() {
                 out.truncate(mark);
                 return Err(Null);
             }
@@ -163,6 +195,7 @@ impl Writer<'_, '_, '_> {
         e: &crate::executor::projection::plan::layout::Entry,
         cell: Cell,
         level: u8,
+        at: Option<PathIndex>,
         out: &mut Vec<u8>,
     ) -> Result<(), Null> {
         let non_null = e.non_null & (1 << level) != 0;
@@ -184,7 +217,7 @@ impl Writer<'_, '_, '_> {
                         out.push(b',');
                     }
                     let item = self.run.arena.items[(start + i) as usize];
-                    if self.value(e, item, level + 1, out).is_err() {
+                    if self.value(e, item, level + 1, at, out).is_err() {
                         out.truncate(mark);
                         return null(out);
                     }
@@ -233,7 +266,7 @@ impl Writer<'_, '_, '_> {
                     }
                 };
                 let mark = out.len();
-                match self.object(layout, ty, first, out) {
+                match self.object(layout, ty, first, at, out) {
                     Ok(()) => Ok(()),
                     Err(Null) => {
                         out.truncate(mark);
@@ -269,6 +302,15 @@ impl Writer<'_, '_, '_> {
             }
         }
     }
+}
+
+/// An entry's response key, read back from its `,"key":`
+fn entry_key(e: &crate::executor::projection::plan::layout::Entry) -> &str {
+    let quoted = match &e.long_key {
+        Some(k) => &k[..],
+        None => &e.key[..e.key_len as usize],
+    };
+    std::str::from_utf8(&quoted[2..quoted.len() - 2]).unwrap_or_default()
 }
 
 /// Appends a short slice without a memcpy call: two overlapping word copies. Most keys and
