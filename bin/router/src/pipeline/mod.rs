@@ -20,8 +20,12 @@ use crate::{
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
         headers::response::ResponseHeaderSink,
-        hooks::on_graphql_params::GraphQLParams,
+        hooks::{
+            on_graphql_analysis::{OnGraphqlAnalysisHookPayload, OnGraphqlAnalysisHookResult},
+            on_graphql_params::GraphQLParams,
+        },
         plugin_context::{PluginContext, PluginRequestState},
+        plugins::hooks,
         request_context::{RequestContextExt, SharedRequestContext},
         response::graphql_error::GraphQLError,
     },
@@ -637,9 +641,6 @@ pub async fn execute_pipeline<'exec>(
     if shared_state.coprocessor.is_some() {
         return Err(not_ported("a coprocessor"));
     }
-    if plugin_req_state.is_some() {
-        return Err(not_ported("plugins"));
-    }
     if defer.is_some() {
         return Err(not_ported("@defer"));
     }
@@ -658,6 +659,32 @@ pub async fn execute_pipeline<'exec>(
     }
 
     let client_request_details = Arc::new(client_request_details.freeze());
+
+    if let Some(plugin_req_state) = &plugin_req_state {
+        let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
+            &plugin_req_state.router_http_request,
+            &plugin_req_state.context,
+            plugin_req_state
+                .request_context
+                .for_plugin::<hooks::OnGraphqlAnalysis>(),
+            &normalize_payload.operation_for_plan,
+            client_request_details.clone(),
+            graphql_params,
+            &supergraph.snapshot.metadata,
+            &variable_payload,
+        );
+        for plugin in plugin_req_state.plugins.iter() {
+            match plugin.on_graphql_analysis(&mut analysis_payload).await {
+                OnGraphqlAnalysisHookResult::Proceed => {}
+                OnGraphqlAnalysisHookResult::EndWithResponse(response) => {
+                    return Ok(QueryPlanExecutionResult::Single(response));
+                }
+            }
+        }
+        if analysis_payload.run_operation_filters()?.has_changes() {
+            return Err(not_ported("operation filters from plugins"));
+        }
+    }
 
     let prepared_query_plan = plan_operation_with_cache(
         supergraph,
@@ -711,6 +738,7 @@ pub async fn execute_pipeline<'exec>(
         connection_fingerprint,
         exposed_plan,
         plugin_req_state,
+        operation_for_plan: normalize_payload.operation_for_plan.clone(),
     };
 
     execute_plan(

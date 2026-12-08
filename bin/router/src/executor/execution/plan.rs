@@ -1327,7 +1327,13 @@ pub async fn execute_query_plan(
 ) -> Result<PlanExecutionOutput, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
-    let masking = supergraph.runtime.error_masking.as_ref().as_ref();
+    // with plugins, errors are masked after their hooks saw them
+    let masking = supergraph
+        .runtime
+        .error_masking
+        .as_ref()
+        .as_ref()
+        .filter(|_| plugin_req_state.is_none());
     let mut run = Run::new(program, fast.schema(), variables);
     let mut outgoing = Vec::new();
     let mut inflight = FuturesUnordered::new();
