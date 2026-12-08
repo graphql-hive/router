@@ -2,10 +2,18 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};
+use crate::executor::execution::plan::PlanExecutionOutput;
+use crate::executor::hooks::on_query_plan::{
+    OnQueryPlanEndHookPayload, OnQueryPlanStartHookPayload,
+};
+use crate::executor::plugin_context::PluginRequestState;
+use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
+use crate::executor::plugins::hooks;
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::query_planner::ast::hash::Blake3Hasher;
+use crate::query_planner::utils::cancellation::CancellationToken;
 use crate::schema_state::{SchemaState, SelectedSupergraph};
 use crate::telemetry::traces::spans::graphql::GraphQLPlanSpan;
 use tracing::Instrument;
@@ -17,7 +25,14 @@ pub struct PlannedQuery {
     pub program: Arc<crate::fast_exec::Program>,
 }
 
+pub enum QueryPlanResult {
+    QueryPlan(PlannedQuery),
+    /// A plugin answered instead
+    EarlyResponse(PlanExecutionOutput),
+}
+
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub async fn plan_operation_with_cache(
     supergraph: &SelectedSupergraph,
     schema_state: &SchemaState,
@@ -25,11 +40,39 @@ pub async fn plan_operation_with_cache(
     // the client's text: plans keep argument values, so they're made and cached by it
     client_query: Option<&str>,
     operation_name: Option<&str>,
-    request_override_context: &RequestOverrideContext,
-) -> Result<PlannedQuery, PipelineError> {
+    request_override_context: &mut RequestOverrideContext,
+    cancellation_token: &CancellationToken,
+    plugin_req_state: &Option<PluginRequestState<'_>>,
+) -> Result<QueryPlanResult, PipelineError> {
     let plan_span = GraphQLPlanSpan::new();
 
     async {
+        let mut on_end_callbacks = vec![];
+        if let Some(plugin_req_state) = plugin_req_state {
+            let mut start_payload = OnQueryPlanStartHookPayload {
+                router_http_request: &plugin_req_state.router_http_request,
+                context: &plugin_req_state.context,
+                request_context: plugin_req_state
+                    .request_context
+                    .for_plugin::<hooks::OnQueryPlan>(),
+                filtered_operation_for_plan: &normalized_operation.operation_for_plan,
+                cancellation_token,
+            };
+            for plugin in plugin_req_state.plugins.iter() {
+                let result = plugin.on_query_plan(start_payload).await;
+                start_payload = result.payload;
+                match result.control_flow {
+                    StartControlFlow::Proceed => {}
+                    StartControlFlow::EndWithResponse(response) => {
+                        return Ok(QueryPlanResult::EarlyResponse(response));
+                    }
+                    StartControlFlow::OnEnd(callback) => on_end_callbacks.push(callback),
+                }
+            }
+            // the hook can turn override labels on
+            request_override_context.update_from(&plugin_req_state.request_context)?;
+        }
+
         let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
         let options = &supergraph.snapshot.options.query_planner;
         let fast = supergraph
@@ -56,15 +99,17 @@ pub async fn plan_operation_with_cache(
             .as_deref()
             .map(|name| (name, &*supergraph.runtime.operation_name_forward_config));
 
+        let mut cache_hint = CacheHint::Hit;
         plan_span.record_cache_hit(true);
         let prepared = supergraph
             .runtime
             .plan_cache
             .entry(plan_cache_key)
             .or_try_insert_with(async {
-                let program = fast.program(query, forwarded, options.entity_reuse, labels, |sg| {
-                    options.max_aliases_per_request(sg)
-                })?;
+                let program =
+                    fast.program(query, forwarded, options.entity_reuse, labels, |sg| {
+                        options.max_aliases_per_request(sg)
+                    })?;
                 Ok::<_, &'static str>(PlannedQuery { program })
             })
             .await
@@ -75,12 +120,32 @@ pub async fn plan_operation_with_cache(
                     plan_cache_capture.finish_hit();
                 }
                 CacheHitMiss::Miss | CacheHitMiss::Error => {
+                    cache_hint = CacheHint::Miss;
                     plan_span.record_cache_hit(false);
                     plan_cache_capture.finish_miss();
                 }
             })?;
 
-        Ok(prepared)
+        if let Some(plugin_req_state) = plugin_req_state
+            .as_ref()
+            .filter(|_| !on_end_callbacks.is_empty())
+        {
+            let mut end_payload = OnQueryPlanEndHookPayload {
+                cache_hint,
+                request_context: plugin_req_state
+                    .request_context
+                    .for_plugin::<hooks::OnQueryPlan>(),
+            };
+            for callback in on_end_callbacks {
+                let result = callback(end_payload);
+                end_payload = result.payload;
+                if let EndControlFlow::EndWithResponse(response) = result.control_flow {
+                    return Ok(QueryPlanResult::EarlyResponse(response));
+                }
+            }
+        }
+
+        Ok(QueryPlanResult::QueryPlan(prepared))
     }
     .instrument(plan_span.clone())
     .await
