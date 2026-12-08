@@ -1,10 +1,17 @@
+use crate::config::authorization::UnauthorizedMode;
 use crate::executor::projection::defer::IncrementalFormat;
 use crate::http_utils::body::read_body_stream;
+use crate::pipeline::authorization::{
+    collect_required_policies, filter_unauthorized, AuthorizationError, DeniedRules,
+};
+use crate::pipeline::nullify::rebuilder::emptied_paths;
 use crate::pipeline::request_decompression::negotiate_request_encoding;
+use crate::pipeline::trie::Trie;
 use crate::query_planner::{
     ast::defer::has_defer, state::supergraph_state::OperationKind,
     utils::cancellation::CancellationToken,
 };
+use crate::telemetry::traces::spans::graphql::GraphQLAuthorizeSpan;
 use crate::telemetry::{
     logging::{summary, targets},
     request_scope::RequestTaskScope,
@@ -632,9 +639,24 @@ pub async fn execute_pipeline<'exec>(
         handle_introspection_policy(&shared_state.introspection_policy, &client_request_details)?;
     }
 
-    let authorization = &supergraph.runtime.authorization;
-    if !authorization.type_rules.is_empty() || !authorization.field_rules.is_empty() {
-        return Err(not_ported("authorization rules"));
+    // `@policy` requirements are decided outside of the router: published to the request
+    // context before the analysis stage, read back after it
+    let required_policies = collect_required_policies(
+        shared_state.router_config,
+        normalize_payload,
+        &supergraph.runtime.authorization,
+        &supergraph.snapshot.metadata,
+        &variable_payload,
+    )?;
+    if !required_policies.is_empty() {
+        request_context.update(|ctx| {
+            ctx.authorization.required_policies = Some(
+                required_policies
+                    .into_iter()
+                    .map(|policy| (policy, None))
+                    .collect(),
+            );
+        })?;
     }
 
     let mut progressive_override_ctx = RequestOverrideContext::new(
@@ -709,7 +731,7 @@ pub async fn execute_pipeline<'exec>(
 
     let client_request_details = Arc::new(client_request_details.freeze());
 
-    let mut rejected = None;
+    let mut plugin_filtered = None;
     if let Some(plugin_req_state) = &plugin_req_state {
         let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
             &plugin_req_state.router_http_request,
@@ -735,14 +757,41 @@ pub async fn execute_pipeline<'exec>(
         if filtered.has_changes() {
             // ponytail: the subgraphs still get the rejected fields, the writer nulls them.
             // A planner mask would leave them out of the requests too
-            let paths = filtered
+            let paths: Vec<Vec<RejectedSegment>> = filtered
                 .rejected_paths
                 .iter()
                 .map(|path| path.iter().map(RejectedSegment::from).collect())
                 .collect();
-            rejected = Some((paths, filtered.errors));
+            plugin_filtered = Some((paths, filtered.errors));
         }
     }
+
+    // after the analysis stage, so the `@policy` decisions of a coprocessor or a plugin are in
+    let unauthorized = authorize(
+        shared_state.router_config,
+        normalize_payload,
+        &supergraph.runtime.authorization,
+        &supergraph.snapshot.metadata,
+        &variable_payload,
+        &client_request_details.jwt,
+        request_context,
+    )?;
+    let (unauthorized, denied) = match unauthorized {
+        Some((paths, errors, denied)) => (Some((paths, errors)), Some(denied)),
+        None => (None, None),
+    };
+    // authorization's errors first, then the plugins'
+    let rejected = match (unauthorized, plugin_filtered) {
+        (None, None) => None,
+        (a, b) => {
+            let (mut paths, mut errors) = a.unwrap_or_default();
+            if let Some((more_paths, more_errors)) = b {
+                paths.extend(more_paths);
+                errors.extend(more_errors);
+            }
+            Some((paths, errors))
+        }
+    };
 
     let prepared_query_plan = plan_operation_with_cache(
         supergraph,
@@ -753,6 +802,7 @@ pub async fn execute_pipeline<'exec>(
         &mut progressive_override_ctx,
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
+        denied.as_ref(),
     )
     .await?;
     let prepared_query_plan = match prepared_query_plan {
@@ -858,6 +908,68 @@ pub fn hash_graphql_variables(variables: &HashMap<String, Value>) -> u64 {
 pub fn hash_graphql_extensions(extensions: &HashMap<String, Value>) -> u64 {
     // reused as hash_graphql_variables has the same function signature
     hash_graphql_variables(extensions)
+}
+
+/// The paths this request may not see, with their errors and the rules it fails (for the
+/// planner), or the request turned down in reject mode. `None` when authorization lets all of
+/// it through.
+type AuthorizeOutput = (Vec<Vec<RejectedSegment>>, Vec<GraphQLError>, DeniedRules);
+
+fn authorize(
+    router_config: &crate::config::HiveRouterConfig,
+    normalize_payload: &GraphQLNormalizationPayload,
+    auth_metadata: &crate::pipeline::authorization::metadata::AuthorizationMetadata,
+    schema_metadata: &crate::executor::introspection::schema::SchemaMetadata,
+    variable_payload: &CoerceVariablesPayload,
+    jwt: &crate::executor::execution::client_request_details::JwtRequestDetails,
+    request_context: &SharedRequestContext,
+) -> Result<Option<AuthorizeOutput>, PipelineError> {
+    if !router_config.authorization.directives.enabled {
+        return Ok(None);
+    }
+    // without JWT there's nothing to check, unless the schema has `@policy` requirements
+    if !router_config.jwt.enabled && !auth_metadata.has_policies() {
+        return Ok(None);
+    }
+    let granted: std::collections::HashSet<String> = request_context
+        .read_lock()?
+        .authorization
+        .required_policies
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(policy, granted)| granted.unwrap_or(false).then_some(policy))
+        .collect();
+    let span = GraphQLAuthorizeSpan::new();
+    let _guard = span.span.enter();
+    let Some(output) = filter_unauthorized(
+        normalize_payload,
+        auth_metadata,
+        schema_metadata,
+        variable_payload,
+        jwt,
+        &granted,
+        router_config.jwt.enabled,
+    )?
+    else {
+        return Ok(None);
+    };
+    if router_config.authorization.directives.unauthorized.mode == UnauthorizedMode::Reject {
+        tracing::warn!(target: targets::AUTHORIZATION, "request rejected due to unauthorized fields and reject mode being set");
+        let errors = output.errors.iter().map(AuthorizationError::from).collect();
+        return Err(ClientPipelineError::AuthorizationFailed(errors).into());
+    }
+    // a field with nothing left under it is null too
+    let trie = Trie::from_paths(&output.rejected_paths);
+    let emptied = emptied_paths(&normalize_payload.operation_for_plan, &trie);
+    let paths = output
+        .rejected_paths
+        .iter()
+        .chain(&emptied)
+        .map(|path| path.iter().map(RejectedSegment::from).collect())
+        .collect();
+    let denied = DeniedRules::of(auth_metadata, jwt, &granted, router_config.jwt.enabled);
+    Ok(Some((paths, output.errors, denied)))
 }
 
 #[cfg(test)]

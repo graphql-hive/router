@@ -1,3 +1,4 @@
+use crate::pipeline::authorization::DeniedRules;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -43,6 +44,8 @@ pub async fn plan_operation_with_cache(
     request_override_context: &mut RequestOverrideContext,
     cancellation_token: &CancellationToken,
     plugin_req_state: &Option<PluginRequestState<'_>>,
+    // what authorization denies this request: left out of the plan
+    denied: Option<&DeniedRules>,
 ) -> Result<QueryPlanResult, PipelineError> {
     let plan_span = GraphQLPlanSpan::new();
 
@@ -89,8 +92,13 @@ pub async fn plan_operation_with_cache(
 
         let metrics = &schema_state.telemetry_context.metrics;
         let plan_cache_capture = metrics.cache.plan.capture_request();
-        let plan_cache_key =
-            calculate_cache_key(query, operation_name, options.entity_reuse, labels);
+        let plan_cache_key = calculate_cache_key(
+            query,
+            operation_name,
+            options.entity_reuse,
+            labels,
+            denied.map_or(0, DeniedRules::key),
+        );
 
         // the name is part of the request text
         let forwarded = normalized_operation
@@ -106,10 +114,16 @@ pub async fn plan_operation_with_cache(
             .plan_cache
             .entry(plan_cache_key)
             .or_try_insert_with(async {
-                let program =
-                    fast.program(query, forwarded, options.entity_reuse, labels, |sg| {
-                        options.max_aliases_per_request(sg)
-                    })?;
+                let deny = denied.map(|d| move |ty: &str, field: Option<&str>| d.denies(ty, field));
+                let program = fast.program(
+                    query,
+                    forwarded,
+                    options.entity_reuse,
+                    labels,
+                    |sg| options.max_aliases_per_request(sg),
+                    deny.as_ref()
+                        .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
+                )?;
                 Ok::<_, &'static str>(PlannedQuery { program })
             })
             .await
@@ -159,11 +173,14 @@ pub fn calculate_cache_key(
     operation_name: Option<&str>,
     entity_reuse: bool,
     labels: u64,
+    // `DeniedRules::key`, 0 when nothing's denied
+    denied: u64,
 ) -> u128 {
     let mut hasher = Blake3Hasher::default();
     query.hash(&mut hasher);
     operation_name.hash(&mut hasher);
     entity_reuse.hash(&mut hasher);
     labels.hash(&mut hasher);
+    denied.hash(&mut hasher);
     hasher.finish_u128()
 }

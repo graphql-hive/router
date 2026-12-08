@@ -214,7 +214,14 @@ pub async fn execute_plan<'exec>(
                 rejected.as_ref(),
                 &response_header_sink,
             ),
-            _ => executed.finish(rejected.as_ref(), None, &response_header_sink),
+            _ => {
+                let mut executed = executed;
+                if let Some((_, errors)) = &planned_request.rejected {
+                    let masking = supergraph.runtime.error_masking.as_ref().as_ref();
+                    prepend_errors(&mut executed.run, errors, masking);
+                }
+                executed.finish(rejected.as_ref(), None, &response_header_sink)
+            }
         };
         if output.error_count > 0 {
             let recorder = app_state
@@ -299,6 +306,34 @@ fn on_execute_output(
             }
         }
     }
+}
+
+/// `errors` before the run's own, masked as configured
+fn prepend_errors(
+    run: &mut crate::executor::execution::plan::Run<'_, '_>,
+    errors: &[GraphQLError],
+    masking: Option<&ErrorMaskingRuntime>,
+) {
+    if errors.is_empty() {
+        return;
+    }
+    let mut out = Vec::new();
+    for error in errors {
+        let mut error = error.clone();
+        if let Some(masking) = masking {
+            masking.apply(&mut error);
+        }
+        if !out.is_empty() {
+            out.push(b',');
+        }
+        let _ = sonic_rs::to_writer(&mut out, &error);
+    }
+    if !run.s.errors.is_empty() {
+        out.push(b',');
+        out.extend_from_slice(&run.s.errors);
+    }
+    run.s.errors = out;
+    run.s.error_count += errors.len();
 }
 
 /// The run's errors and extensions go to the plugins with the start hooks' ones, the end hooks

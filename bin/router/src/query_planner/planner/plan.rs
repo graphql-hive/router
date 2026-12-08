@@ -986,7 +986,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     ) {
         let (s, op) = (self.s, self.op);
         let name = op.fields[fid as usize].name;
-        if name == s.typename {
+        if name == s.typename || op.masked(fid) {
             return; // answered by the gateway itself
         }
         let Some(fd) = s.field(root_ty, name) else {
@@ -2712,6 +2712,9 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     fn walk_field(&mut self, c: Ctx, fid: u32) {
         self.stats.visited += 1;
+        if self.op.masked(fid) {
+            return;
+        }
         let s = self.s;
         let name = self.op.fields[fid as usize].name;
         if name == s.typename {

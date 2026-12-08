@@ -556,6 +556,8 @@ impl<'a> C<'a> {
                     let ts = self.filter(types, op.text(fr.cond));
                     self.client(fr.set, path, &ts, parents);
                 }
+                // left out on purpose, the client gets it as null
+                Sel::Field(fid) if op.masked(fid) => {}
                 Sel::Field(fid) => {
                     let f = &op.fields[fid as usize];
                     let key = op.text(f.alias.unwrap_or(f.name_span));

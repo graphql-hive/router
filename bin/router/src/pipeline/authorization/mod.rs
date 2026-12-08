@@ -26,7 +26,7 @@ use crate::config::HiveRouterConfig;
 use crate::executor::execution::client_request_details::JwtRequestDetails;
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
-use crate::executor::operation_filter::{OperationFilter, Selection};
+use crate::executor::operation_filter::{OperationFilter, OperationFilterOutput, Selection};
 use crate::executor::projection::plan::ProjectionPlan;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::pipeline::authorization::metadata::{AuthorizationMetadata, AuthorizationRule};
@@ -303,8 +303,60 @@ pub fn apply_authorization_to_operation(
     enforce_jwt_rules: bool,
     reject_mode: bool,
 ) -> Result<AuthorizationDecision, PipelineError> {
-    if auth_metadata.is_empty() {
+    let Some(operation_filter_output) = filter_unauthorized(
+        normalized_payload,
+        auth_metadata,
+        schema_metadata,
+        variable_payload,
+        jwt_request_details,
+        granted_policies,
+        enforce_jwt_rules,
+    )?
+    else {
         return Ok(AuthorizationDecision::NoChange);
+    };
+
+    let errors: Vec<AuthorizationError> = operation_filter_output
+        .errors
+        .iter()
+        .map(AuthorizationError::from)
+        .collect();
+
+    if reject_mode {
+        tracing::warn!(target: targets::AUTHORIZATION, "request rejected due to unauthorized fields and reject mode being set");
+        return Ok(AuthorizationDecision::Reject { errors });
+    }
+
+    // Phase 3: Reconstruct the operation without unauthorized paths
+
+    let nulled_field_trie = Trie::from_paths(&operation_filter_output.rejected_paths);
+
+    let new_operation =
+        rebuild_nulled_operation(&normalized_payload.operation_for_plan, &nulled_field_trie);
+    let new_projection_plan = normalized_payload
+        .projection_plan
+        .rewrite(&nulled_field_trie);
+
+    Ok(AuthorizationDecision::Modified {
+        new_operation_definition: new_operation,
+        new_projection_plan,
+        errors,
+    })
+}
+
+/// What this request may not see of the operation: the rejected paths, with an error each.
+/// `None` when it may see all of it.
+pub fn filter_unauthorized<'op>(
+    normalized_payload: &'op GraphQLNormalizationPayload,
+    auth_metadata: &AuthorizationMetadata,
+    schema_metadata: &'op SchemaMetadata,
+    variable_payload: &'op CoerceVariablesPayload,
+    jwt_request_details: &JwtRequestDetails,
+    granted_policies: &HashSet<String>,
+    enforce_jwt_rules: bool,
+) -> Result<Option<OperationFilterOutput<'op>>, PipelineError> {
+    if auth_metadata.is_empty() {
+        return Ok(None);
     }
 
     let user_context = UserAuthContext::from_jwt(jwt_request_details, auth_metadata)
@@ -315,7 +367,7 @@ pub fn apply_authorization_to_operation(
         && auth_metadata.scopes.is_empty()
         && !auth_metadata.has_policies()
     {
-        return Ok(AuthorizationDecision::NoChange);
+        return Ok(None);
     }
 
     // Phase 1 & 2: Walk the operation, decide per-field/per-fragment
@@ -364,33 +416,70 @@ pub fn apply_authorization_to_operation(
     )?;
 
     if operation_filter_output.errors.is_empty() {
-        return Ok(AuthorizationDecision::NoChange);
+        return Ok(None);
+    }
+    Ok(Some(operation_filter_output))
+}
+
+/// The types and fields a request may not see, by name, for the planner to leave out of its
+/// subgraph requests (see `op::mask_fields`)
+#[derive(Debug, Default, Hash)]
+pub struct DeniedRules {
+    types: Vec<String>,
+    /// (type, field)
+    fields: Vec<(String, String)>,
+}
+
+impl DeniedRules {
+    /// The rules of `auth_metadata` this request fails
+    pub fn of(
+        auth_metadata: &AuthorizationMetadata,
+        jwt_request_details: &JwtRequestDetails,
+        granted_policies: &HashSet<String>,
+        enforce_jwt_rules: bool,
+    ) -> Self {
+        let user_context = UserAuthContext::from_jwt(jwt_request_details, auth_metadata)
+            .with_granted_policies(granted_policies.iter().map(String::as_str), auth_metadata);
+        let checker = AuthorizationChecker {
+            auth_metadata,
+            user_context: &user_context,
+            enforce_jwt_rules,
+            cache: HashMap::default(),
+        };
+        let mut types: Vec<String> = auth_metadata
+            .type_rules
+            .iter()
+            .filter(|(_, rule)| !checker.is_rule_satisfied(rule))
+            .map(|(ty, _)| ty.clone())
+            .collect();
+        let mut fields: Vec<(String, String)> = auth_metadata
+            .field_rules
+            .iter()
+            .flat_map(|(ty, fields)| fields.iter().map(move |(field, rule)| (ty, field, rule)))
+            .filter(|(_, _, rule)| !checker.is_rule_satisfied(rule))
+            .map(|(ty, field, _)| (ty.clone(), field.clone()))
+            .collect();
+        types.sort_unstable();
+        fields.sort_unstable();
+        Self { types, fields }
     }
 
-    let errors: Vec<AuthorizationError> = operation_filter_output
-        .errors
-        .iter()
-        .map(AuthorizationError::from)
-        .collect();
-
-    if reject_mode {
-        tracing::warn!(target: targets::AUTHORIZATION, "request rejected due to unauthorized fields and reject mode being set");
-        return Ok(AuthorizationDecision::Reject { errors });
+    /// Whether type `ty` (`field` `None`) or its field is denied
+    pub fn denies(&self, ty: &str, field: Option<&str>) -> bool {
+        match field {
+            None => self.types.binary_search_by(|t| t.as_str().cmp(ty)).is_ok(),
+            Some(field) => self
+                .fields
+                .binary_search_by(|(t, f)| (t.as_str(), f.as_str()).cmp(&(ty, field)))
+                .is_ok(),
+        }
     }
 
-    // Phase 3: Reconstruct the operation without unauthorized paths
-
-    let nulled_field_trie = Trie::from_paths(&operation_filter_output.rejected_paths);
-
-    let new_operation =
-        rebuild_nulled_operation(&normalized_payload.operation_for_plan, &nulled_field_trie);
-    let new_projection_plan = normalized_payload
-        .projection_plan
-        .rewrite(&nulled_field_trie);
-
-    Ok(AuthorizationDecision::Modified {
-        new_operation_definition: new_operation,
-        new_projection_plan,
-        errors,
-    })
+    /// For the plan cache key
+    pub fn key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        self.hash(&mut hasher);
+        hasher.finish().max(1)
+    }
 }

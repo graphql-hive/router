@@ -877,3 +877,63 @@ type N @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     assert!(b.contains("@include(if:$v){p}"), "{b}");
     assert!(b.contains("@skip(if:$v){q}"), "{b}");
 }
+
+/// `run`, with the types and fields `denied` names left out (see `op::mask_fields`)
+fn run_denied(sdl: &str, query: &'static str, denied: &[(&str, Option<&str>)]) -> Out {
+    let src: &'static str = Box::leak(format!("{HEAD}{sdl}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let mut o = op::parse(query, &s).unwrap();
+    o.masked = op::mask_fields(&s, &o, &|ty, field| denied.contains(&(ty, field)));
+    let p = plan::plan(&s, &o);
+    let reqs = print::requests(&p);
+    Out {
+        ops: reqs
+            .iter()
+            .map(|r| {
+                (
+                    s.sg_names[r.sg as usize].to_string(),
+                    r.wave,
+                    r.text.clone(),
+                )
+            })
+            .collect(),
+        spots: p.spots.len(),
+        errors: check::run(&p, &reqs),
+        computed: 0,
+        reused: 0,
+    }
+}
+
+#[test]
+fn denied_fields_stay_out_of_the_requests() {
+    // a denied field: no entity fetch for it
+    let out = run_denied(
+        USERS,
+        "{ users { name reviews { body } } }",
+        &[("User", Some("reviews"))],
+    );
+    assert_eq!(out.ops.len(), 1, "{:?}", out.ops);
+    assert_eq!(out.ops[0].2, "query{users{name}}");
+    // a denied type: the fields of that type are out too
+    let out = run_denied(
+        USERS,
+        "{ users { name reviews { body } } }",
+        &[("Review", None)],
+    );
+    assert_eq!(out.ops[0].2, "query{users{name}}");
+    // nothing left under `me`: no request at all
+    let out = run_denied(USERS, "{ me { name } }", &[("User", Some("name"))]);
+    assert!(out.ops.is_empty(), "{:?}", out.ops);
+    // in a fragment spread twice: out at both
+    let q = "{ me { ...U } team { lead { ...U } } } fragment U on User { id name }";
+    let out = run_denied(USERS, q, &[("User", Some("name"))]);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert!(!out.ops[0].2.contains("name"), "{:?}", out.ops);
+    // a denied inline fragment's fields are out, the rest stays
+    let out = run_denied(
+        USERS,
+        "{ me { id ... on User { name } } }",
+        &[("User", None)],
+    );
+    assert!(out.ops.is_empty(), "{:?}", out.ops);
+}

@@ -1,7 +1,7 @@
 // Operation parser: keeps the query as written, in flat tables. No inlining.
 
 use super::lex::{FxMap, Interner, Lex, Tk};
-use super::schema::{Schema, NONE};
+use super::schema::{Schema, TypeId, NONE};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Sel {
@@ -62,6 +62,9 @@ pub struct Op<'a> {
     pub frags: Vec<Frag>,
     /// (variable name, definition text)
     pub vars: Vec<(Span, Span)>,
+    /// Written fields the request may not see, see `mask_fields`: the planner leaves them
+    /// out, the client gets them as null. Empty when there are none.
+    pub masked: Vec<bool>,
 }
 
 impl<'a> Op<'a> {
@@ -74,6 +77,9 @@ impl<'a> Op<'a> {
         }
         let (a, b) = self.sets[set as usize];
         &self.items[a as usize..b as usize]
+    }
+    pub fn masked(&self, fid: u32) -> bool {
+        self.masked.get(fid as usize).copied().unwrap_or(false)
     }
     /// How many fields are written in the source (fragment bodies once).
     pub fn written_fields(&self) -> usize {
@@ -97,6 +103,7 @@ pub fn parse<'a>(src: &'a str, schema: &Schema) -> Result<Op<'a>, String> {
         spreads: Vec::new(),
         frags: Vec::new(),
         vars: Vec::new(),
+        masked: Vec::new(),
     };
     let mut frag_names: Vec<&str> = Vec::new();
     let mut spread_names: Vec<&str> = Vec::new();
@@ -324,4 +331,89 @@ fn never(dirs: &str) -> bool {
         let v = r.split(')').next().unwrap_or("");
         bare.contains(&format!("@skip(if:${v})"))
     })
+}
+
+/// The written fields of `op` a request may not see, for `Op::masked`. `denied(type, None)`
+/// says a type is denied, `denied(type, Some(field))` a field on it. A field is out when its
+/// parent type, the field or its own type is denied, or when nothing under it is left; so is
+/// everything under a fragment on a denied type. A field that's out at one place and in at
+/// another (a fragment spread in two places) stays in: the writer nulls it where it's out.
+pub fn mask_fields(schema: &Schema, op: &Op, denied: Denied) -> Vec<bool> {
+    let mut m = Mask {
+        schema,
+        op,
+        denied,
+        out: vec![false; op.fields.len()],
+        kept: vec![false; op.fields.len()],
+    };
+    let root = if op.mutation {
+        schema.mutation
+    } else if op.subscription {
+        schema.subscription
+    } else {
+        schema.query
+    };
+    m.set(op.root, root, false);
+    m.out.iter().zip(&m.kept).map(|(&o, &k)| o && !k).collect()
+}
+
+/// Whether a type (`None`) or a field on it is denied, see `mask_fields`
+pub type Denied<'a> = &'a dyn Fn(&str, Option<&str>) -> bool;
+
+struct Mask<'a, 'o> {
+    schema: &'a Schema<'a>,
+    op: &'a Op<'o>,
+    denied: Denied<'a>,
+    out: Vec<bool>,
+    kept: Vec<bool>,
+}
+
+impl Mask<'_, '_> {
+    /// Whether anything of `set` (on type `ty`) is left; `all_out` when a fragment above was
+    /// denied
+    fn set(&mut self, set: u32, ty: TypeId, all_out: bool) -> bool {
+        let (s, op) = (self.schema, self.op);
+        let mut left = false;
+        for &sel in op.set(set) {
+            let (cond, inner) = match sel {
+                Sel::Field(fid) => {
+                    left |= self.field(fid, ty, all_out);
+                    continue;
+                }
+                Sel::Inline(i) => {
+                    let inl = &op.inlines[i as usize];
+                    (inl.cond, inl.set)
+                }
+                Sel::Spread(sid) => {
+                    let fr = &op.frags[op.spreads[sid as usize].frag as usize];
+                    (Some(fr.cond), fr.set)
+                }
+            };
+            let on = cond.and_then(|c| s.type_by_name(op.text(c))).unwrap_or(ty);
+            let out = all_out || (self.denied)(s.type_name(on), None);
+            left |= self.set(inner, on, out);
+        }
+        left
+    }
+
+    /// Whether field `fid` on `ty` is left
+    fn field(&mut self, fid: u32, ty: TypeId, all_out: bool) -> bool {
+        let (s, op) = (self.schema, self.op);
+        let f = &op.fields[fid as usize];
+        let parent = s.type_name(ty);
+        let ret = s.field(ty, f.name).map(|fd| s.fields[fd as usize].ret);
+        let mut out = all_out
+            || (self.denied)(parent, None)
+            || (self.denied)(parent, Some(op.text(f.name_span)))
+            || ret.is_some_and(|r| (self.denied)(s.type_name(r), None));
+        if let (false, Some(r)) = (out, ret) {
+            out = f.set != NONE && !self.set(f.set, r, false);
+        }
+        if out {
+            self.out[fid as usize] = true;
+        } else {
+            self.kept[fid as usize] = true;
+        }
+        !out
+    }
 }

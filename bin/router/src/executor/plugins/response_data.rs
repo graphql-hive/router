@@ -95,6 +95,8 @@ pub struct ResponseData<'exec> {
     edits: Edits,
 }
 
+// one per request with plugins, moved a couple of times: boxing it would cost more
+#[allow(clippy::large_enum_variant)]
 enum Source<'exec> {
     Run(Run<'exec, 'static>),
     /// Answered without a run, as JSON

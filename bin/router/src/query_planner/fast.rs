@@ -112,7 +112,10 @@ impl FastSchema {
         };
         let op = op::parse(query, s)?;
         let p = plan::plan(s, &op);
-        Ok(crate::query_planner::planner::display::render(&p, &print::requests(&p)))
+        Ok(crate::query_planner::planner::display::render(
+            &p,
+            &print::requests(&p),
+        ))
     }
 
     /// The fast pipeline's program for `query`, or the reason it can't run it yet. Cached by
@@ -128,6 +131,8 @@ impl FastSchema {
         labels: u64,
         // the most `_entities` aliases one request to the subgraph carries
         max_aliases: impl Fn(&str) -> usize,
+        // the types and fields the request may not see, see `op::mask_fields`
+        denied: Option<op::Denied>,
     ) -> Result<std::sync::Arc<crate::fast_exec::Program>, &'static str> {
         if query.contains("@defer") {
             return Err("@defer");
@@ -141,9 +146,13 @@ impl FastSchema {
                 .ok_or("the fast planner can't load the supergraph for these override labels")?;
             &*held
         };
-        let op = op::parse(query, s).map_err(|_| "the fast planner can't read the operation")?;
+        let mut op =
+            op::parse(query, s).map_err(|_| "the fast planner can't read the operation")?;
         if op.subscription {
             return Err("a subscription");
+        }
+        if let Some(denied) = denied {
+            op.masked = op::mask_fields(s, &op, denied);
         }
         let p = plan::plan_with(s, &op, reuse);
         if !p.spots.is_empty() || !p.defers.is_empty() {
@@ -165,8 +174,7 @@ impl FastSchema {
             };
             let max = max_aliases(&r.sg_name);
             if let Some(ctx) = r.ctx.as_mut() {
-                ctx.waves_per_request = (max / n)
-                    .clamp(1, crate::fast_exec::program::GROUP_WAVES);
+                ctx.waves_per_request = (max / n).clamp(1, crate::fast_exec::program::GROUP_WAVES);
             }
         }
         Ok(std::sync::Arc::new(program))
