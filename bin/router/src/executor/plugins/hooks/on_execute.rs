@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use crate::query_planner::ast::operation::OperationDefinition;
-use crate::query_planner::planner::plan_nodes::QueryPlan;
 use serde::Serialize;
 use sonic_rs::json;
 
@@ -80,9 +79,6 @@ pub struct OnExecuteStartHookPayload<'exec> {
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
     pub request_context: RequestContextApi,
-    /// The query plan generated for the incoming GraphQL request.
-    /// It includes the details of how the router plans to execute the request across the subgraphs.
-    pub query_plan: &'exec QueryPlan,
     /// The operation definition from the GraphQL document that is being executed.
     /// It includes the details of the operation such as its name, type (query/mutation/subscription), etc.
     pub operation_for_plan: &'exec OperationDefinition,
