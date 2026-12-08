@@ -32,8 +32,8 @@ impl RouterPlugin for SubgraphResponseCachePlugin {
         payload: OnSubgraphHttpRequestHookPayload<'exec>,
     ) -> OnSubgraphHttpRequestHookResult<'exec> {
         let key = format!(
-            "subgraph_response_cache:{}:{:?}",
-            payload.execution_request.query, payload.execution_request.variables
+            "subgraph_response_cache:{}",
+            String::from_utf8_lossy(&payload.body)
         );
         if let Some(cached_response) = self.cache.get(&key) {
             // So it is bypassing the actual subgraph request

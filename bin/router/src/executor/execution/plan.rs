@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use crate::query_planner::planner::lex::FxMap;
 use crate::query_planner::planner::schema::{Schema, TypeId, NONE};
+use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::stream::{FuturesUnordered, StreamExt};
 use http::HeaderMap;
@@ -20,7 +20,9 @@ use tracing::{error, Instrument};
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::error::{IntoPlanExecutionError, LazyPlanContext};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
-use crate::executor::executors::common::{ConnectionFingerprint, SubgraphExecutionRequest};
+use crate::executor::executors::common::{
+    body_query, ConnectionFingerprint, SubgraphExecutionRequest,
+};
 use crate::executor::executors::error::SubgraphExecutorError;
 use crate::executor::extensions::aggregator::{apply_subgraph_extensions, ExtensionsAggregator};
 use crate::executor::extensions::plan::ExtensionsPlan;
@@ -29,6 +31,7 @@ use crate::executor::headers::request::modify_subgraph_request_headers;
 use crate::executor::headers::response::{
     apply_subgraph_response_headers, ResponseHeaderAggregator, ResponseHeaderSink,
 };
+use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::projection::request::mix_cell;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::graphql_error::{GraphQLErrorPath, GraphQLErrorPathSegment};
@@ -42,9 +45,9 @@ use crate::fast_exec::program::{
 };
 use crate::pipeline::error::PipelineError;
 use crate::query_planner::fast::FastSchema;
+use crate::query_planner::planner::plan_nodes::hash_minified_query;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
-use crate::query_planner::planner::plan_nodes::hash_minified_query;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::traces::spans::graphql::{
     GraphQLSpanOperationIdentity, GraphQLSubgraphOperationSpan,
@@ -1320,6 +1323,7 @@ pub async fn execute_query_plan(
     query_plan: Option<&[u8]>,
     // members of `extensions` every subgraph request gets (forwarded JWT claims), as JSON
     request_extensions: Option<&[u8]>,
+    plugin_req_state: Option<&PluginRequestState<'_>>,
 ) -> Result<PlanExecutionOutput, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
@@ -1369,7 +1373,13 @@ pub async fn execute_query_plan(
             };
             inflight.push(async move {
                 let response = executors
-                    .execute(sg, execution_request, client_request, None, None)
+                    .execute(
+                        sg,
+                        execution_request,
+                        client_request,
+                        plugin_req_state,
+                        None,
+                    )
                     .instrument(span.span.clone())
                     .await;
                 (request, sg, response, span)
@@ -1506,7 +1516,7 @@ fn subgraph_span(sg: &str, body: &[u8], mutation: bool) -> GraphQLSubgraphOperat
     if span.is_disabled() {
         return span;
     }
-    let text = body_query(body).unwrap_or_default();
+    let text = body_query(body).map(|(_, text)| text).unwrap_or_default();
     // an anonymous query reads the same without `query`, as clients most often write it
     let text = match text.strip_prefix("query") {
         Some(rest) if rest.starts_with('{') => rest,
@@ -1519,13 +1529,6 @@ fn subgraph_span(sg: &str, body: &[u8], mutation: bool) -> GraphQLSubgraphOperat
         client_document_hash: &hash_minified_query(text).to_string(),
     });
     span
-}
-
-/// The operation text of a request body, `{"query":"<text>",…`
-fn body_query(body: &[u8]) -> Option<String> {
-    let rest = body.strip_prefix(b"{\"query\":")?;
-    let mut de = sonic_rs::Deserializer::from_slice(rest);
-    serde::Deserialize::deserialize(&mut de).ok()
 }
 
 /// The error as the client gets it: masked as configured
