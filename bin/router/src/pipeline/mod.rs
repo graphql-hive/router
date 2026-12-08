@@ -12,6 +12,7 @@ use crate::telemetry::{
 };
 use crate::{
     executor::{
+        coprocessor::runtime::MutableRequestState,
         execution::{
             client_request_details::{
                 JwtRequestDetails, MutableClientRequestDetails, OperationDetails, PathParams,
@@ -19,7 +20,7 @@ use crate::{
             plan::{CoerceVariablesPayload, PlanExecutionOutput, QueryPlanExecutionResult},
         },
         executors::common::{ConnectionFingerprint, InboundRequestFingerprint},
-        headers::response::ResponseHeaderSink,
+        headers::response::{ResponseHeaderAggregator, ResponseHeaderSink},
         hooks::{
             on_graphql_analysis::{OnGraphqlAnalysisHookPayload, OnGraphqlAnalysisHookResult},
             on_graphql_params::GraphQLParams,
@@ -38,7 +39,10 @@ use http::{
     HeaderValue, Method,
 };
 use ntex::{
-    http::HeaderMap,
+    http::{
+        body::{Body, ResponseBody},
+        HeaderMap,
+    },
     rt,
     web::{self, HttpRequest},
 };
@@ -46,7 +50,7 @@ use sonic_rs::Value;
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    ops::Deref,
+    ops::{ControlFlow, Deref},
     sync::Arc,
     time::Instant,
 };
@@ -609,7 +613,7 @@ fn materialize_shared_response_headers(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_pipeline<'exec>(
-    client_request_details: MutableClientRequestDetails<'exec>,
+    mut client_request_details: MutableClientRequestDetails<'exec>,
     graphql_params: &GraphQLParams,
     normalize_payload: &Arc<GraphQLNormalizationPayload>,
     variable_payload: CoerceVariablesPayload,
@@ -639,8 +643,44 @@ pub async fn execute_pipeline<'exec>(
         request_context,
     )?;
 
-    if shared_state.coprocessor.is_some() {
-        return Err(not_ported("a coprocessor"));
+    if let Some(coprocessor_runtime) = shared_state.coprocessor.as_ref() {
+        match coprocessor_runtime
+            .on_graphql_analysis(
+                MutableRequestState {
+                    method: client_request_details.method,
+                    uri: client_request_details.url,
+                    headers: &mut client_request_details.headers,
+                },
+                graphql_params,
+                request_context,
+                || supergraph.snapshot.public_schema.sdl.clone(),
+            )
+            .await?
+        {
+            ControlFlow::Continue(performed_mutations) => {
+                if performed_mutations.context {
+                    progressive_override_ctx.update_from(request_context)?;
+                }
+            }
+            ControlFlow::Break(response) => {
+                let body = match response.body() {
+                    ResponseBody::Body(Body::Bytes(bytes)) => bytes.to_vec(),
+                    _ => Vec::new(),
+                };
+                if !response.headers().is_empty() {
+                    // an early return: the coprocessor's headers all go to the response, no
+                    // header propagation rules apply
+                    response_header_sink.store(ResponseHeaderAggregator::from_early_response(
+                        response.headers(),
+                    ));
+                }
+                return Ok(QueryPlanExecutionResult::Single(PlanExecutionOutput {
+                    body,
+                    error_count: 0,
+                    status_code: response.status(),
+                }));
+            }
+        }
     }
     if defer.is_some() {
         return Err(not_ported("@defer"));
