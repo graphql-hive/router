@@ -141,13 +141,19 @@ pub(crate) async fn execute_operation<'exec>(
     transport.record_operation_identity(graphql_params.operation_name.as_deref(), None);
 
     // matched in place, so the early response (not `Send`) isn't held across the next await
-    let mut parser_payload =
-        match parse_operation_with_cache(shared_state, &graphql_params, &plugin_req_state).await? {
-            ParseResult::Payload(payload) => payload,
-            ParseResult::EarlyResponse(response) => {
-                return Ok(OperationOutcome::EarlyResponse(response));
-            }
-        };
+    let mut parser_payload = match parse_operation_with_cache(
+        shared_state,
+        &graphql_params,
+        &plugin_req_state,
+        &supergraph.snapshot.metadata,
+    )
+    .await?
+    {
+        ParseResult::Payload(payload) => payload,
+        ParseResult::EarlyResponse(response) => {
+            return Ok(OperationOutcome::EarlyResponse(response));
+        }
+    };
 
     summary::record(|s| {
         s.set_operation_name(parser_payload.operation_name.as_deref());
@@ -209,15 +215,19 @@ pub(crate) async fn execute_operation<'exec>(
         };
 
         if performed_mutations.body {
-            parser_payload =
-                match parse_operation_with_cache(shared_state, &graphql_params, &plugin_req_state)
-                    .await?
-                {
-                    ParseResult::Payload(payload) => payload,
-                    ParseResult::EarlyResponse(response) => {
-                        return Ok(OperationOutcome::EarlyResponse(response));
-                    }
-                };
+            parser_payload = match parse_operation_with_cache(
+                shared_state,
+                &graphql_params,
+                &plugin_req_state,
+                &supergraph.snapshot.metadata,
+            )
+            .await?
+            {
+                ParseResult::Payload(payload) => payload,
+                ParseResult::EarlyResponse(response) => {
+                    return Ok(OperationOutcome::EarlyResponse(response));
+                }
+            };
 
             request_context.update(|ctx| {
                 ctx.operation.update(

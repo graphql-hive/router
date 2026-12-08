@@ -1,3 +1,4 @@
+use crate::executor::introspection::schema::SchemaMetadata;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -94,6 +95,8 @@ pub async fn parse_operation_with_cache(
     app_state: &RouterSharedState,
     graphql_params: &GraphQLParams,
     plugin_req_state: &Option<PluginRequestState<'_>>,
+    // the schema the parse end hooks' operation view reads types from
+    metadata: &Arc<SchemaMetadata>,
 ) -> Result<ParseResult, PipelineError> {
     let parse_span = GraphQLParseSpan::new();
 
@@ -192,6 +195,9 @@ pub async fn parse_operation_with_cache(
                     .as_ref()
                     .map(|state| state.request_context.for_plugin::<hooks::OnGraphqlParse>())
                     .unwrap(),
+                metadata: Arc::clone(metadata),
+                operation_name: graphql_params.operation_name.clone(),
+                variables: graphql_params.variables.clone(),
             };
             for callback in on_end_callbacks {
                 let result = callback(end_payload);

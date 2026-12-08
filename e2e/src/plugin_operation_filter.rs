@@ -10,6 +10,7 @@ mod plugin_operation_filter_e2e_tests {
                 on_graphql_analysis::{
                     OnGraphqlAnalysisHookPayload, OnGraphqlAnalysisHookResult, Selection,
                 },
+                on_graphql_parse::{OnGraphQLParseHookResult, OnGraphQLParseStartHookPayload},
                 on_graphql_validation::{
                     OnGraphQLValidationStartHookPayload, OnGraphQLValidationStartHookResult,
                 },
@@ -345,5 +346,78 @@ mod plugin_operation_filter_e2e_tests {
         assert_eq!(body["extensions"]["started"], true, "{body}");
         assert_eq!(body["extensions"]["data"], data, "{body}");
         assert_eq!(body["errors"][0]["message"], "seen", "{body}");
+    }
+
+    // reads the operation at parse time: fragments followed, introspection fields there
+    static PARSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    #[derive(Default)]
+    struct ParsePlugin;
+
+    #[async_trait]
+    impl RouterPlugin for ParsePlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_parse"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_parse<'exec>(
+            &'exec self,
+            payload: OnGraphQLParseStartHookPayload<'exec>,
+        ) -> OnGraphQLParseHookResult<'exec> {
+            payload.on_end(|payload| {
+                let operation = payload.operation().unwrap();
+                let mut parsed = PARSED.lock().unwrap();
+                parsed.push(format!("op {}", operation.name().unwrap_or("-")));
+                operation.walk_fields(|field| {
+                    let ty = field.type_name().unwrap_or("?");
+                    parsed.push(format!("{}.{}: {ty}", field.parent_type(), field.name()));
+                });
+                payload.proceed()
+            })
+        }
+    }
+
+    #[ntex::test]
+    async fn parse_hooks_read_the_operation() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_parse:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<ParsePlugin>()
+            .build()
+            .start()
+            .await;
+
+        let query =
+            "query Me { me { ...U } __schema { queryType { name } } } fragment U on User { name }";
+        // introspection next to other fields isn't answered yet, only the hook matters here
+        router.send_graphql_request(query, None, None).await;
+        let parsed = PARSED.lock().unwrap().clone();
+        assert_eq!(
+            parsed,
+            [
+                "op Me",
+                "Query.me: User",
+                "User.name: String",
+                "Query.__schema: __Schema",
+                "__Schema.queryType: __Type",
+                "__Type.name: String",
+            ],
+        );
     }
 }

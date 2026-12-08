@@ -4,7 +4,10 @@ use graphql_tools::static_graphql::query::Document;
 use ntex::http::Response;
 
 use crate::executor::{
+    execution::plan::VariablesMap,
     hooks::on_graphql_params::GraphQLParams,
+    introspection::schema::SchemaMetadata,
+    operation_view::OperationView,
     plugin_context::{PluginContext, RouterHttpRequest},
     plugin_trait::{CacheHint, EndHookPayload, EndHookResult, StartHookPayload, StartHookResult},
     request_context::RequestContextPluginApi,
@@ -57,6 +60,23 @@ pub struct OnGraphQLParseEndHookPayload {
     /// - If this is `CacheHint::Miss`, it means the parsing process happened and the result was not retrieved from the cache.
     pub cache_hint: CacheHint,
     pub request_context: RequestContextApi,
+    pub(crate) metadata: Arc<SchemaMetadata>,
+    pub(crate) operation_name: Option<String>,
+    pub(crate) variables: VariablesMap,
+}
+
+impl OnGraphQLParseEndHookPayload {
+    /// The operation the request's `operationName` picks, as the client wrote it: its fragments
+    /// followed, introspection fields included, variables as the request sends them. `None`
+    /// when the document has no such operation. See [`OperationView`].
+    pub fn operation(&self) -> Option<OperationView<'_>> {
+        OperationView::from_document(
+            &self.document,
+            self.operation_name.as_deref(),
+            &self.metadata,
+            &self.variables,
+        )
+    }
 }
 
 impl EndHookPayload<Response> for OnGraphQLParseEndHookPayload {}
