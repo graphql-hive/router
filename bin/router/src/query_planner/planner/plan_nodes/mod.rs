@@ -105,7 +105,7 @@ pub struct QueryPlan<S: PlanState = Executable> {
     mutation_fields: Vec<(u32, Box<[String]>)>,
     /// The executor's parsed documents for fetches that need them, keyed by operation text.
     #[serde(skip)]
-    pub(crate) parsed_fetches: Option<Arc<ParsedFetches>>,
+    parsed_fetches: Option<Arc<ParsedFetches>>,
 }
 
 impl QueryPlan<Planning> {
@@ -121,6 +121,16 @@ impl QueryPlan<Planning> {
     pub fn with_defer_parts(self, parts: &[DeferPart]) -> Result<Self, QueryPlanError> {
         dependencies::check_fetches_of_parts(self.node.as_ref(), parts)?;
         Ok(self)
+    }
+}
+
+impl QueryPlan {
+    pub(crate) fn install_parsed_fetches(&mut self, parsed: ParsedFetches) {
+        self.parsed_fetches = (!parsed.is_empty()).then(|| Arc::new(parsed));
+    }
+
+    pub(crate) fn parsed_fetch(&self, query: &str) -> Option<&Option<gql::Document>> {
+        self.parsed_fetches.as_ref()?.get(query)
     }
 }
 
