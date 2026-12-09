@@ -97,6 +97,12 @@ mod embedded_router_e2e_tests {
         }
     }
 
+    impl Drop for ProbePlugin {
+        fn drop(&mut self) {
+            record(&self.name, "dropped");
+        }
+    }
+
     #[async_trait]
     impl RouterPlugin for ProbePlugin {
         type Config = ProbeConfig;
@@ -230,6 +236,36 @@ mod embedded_router_e2e_tests {
         );
         // the application's to pick, so the router didn't
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn frees_what_it_holds_when_it_is_gone() {
+        let name = "frees_what_it_holds";
+        let otlp_collector = crate::testkit::otel::OtlpCollector::start()
+            .await
+            .expect("Failed to start OTLP collector");
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        // with metrics on, the router's gauges read its caches for as long as the meter lives
+        let (router, _supergraph) = router_with_probe(
+            name,
+            &subgraphs,
+            &format!(
+                "telemetry:\n  metrics:\n    exporters:\n      - kind: otlp\n        endpoint: {}\n        protocol: http\n        interval: 30ms\n        max_export_timeout: 2s\n",
+                otlp_collector.http_metrics_endpoint()
+            ),
+        )
+        .await;
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+
+        router.shutdown().await;
+        drop(router);
+
+        // the plugins go with the router's state
+        wait_for(name, "dropped").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
