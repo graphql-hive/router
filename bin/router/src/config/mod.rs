@@ -353,11 +353,27 @@ pub fn load_config(
     Ok(base_cfg)
 }
 
+/// Parses a config from YAML, with the environment variable overrides (`PORT`, `LOG_LEVEL`,
+/// `HIVE_CDN_ENDPOINT` and the others) applied on top of it, as they are on a config file.
 pub fn parse_yaml_config(config_raw: String) -> Result<HiveRouterConfig, RouterConfigError> {
-    let env_overrides = EnvVarOverrides::init_from_env()?;
+    parse_yaml_config_with_env(config_raw, true)
+}
+
+/// Parses a config from YAML. `env_overrides` says whether the environment variable overrides
+/// (`PORT`, `LOG_LEVEL`, `HIVE_CDN_ENDPOINT` and the others) are applied on top of it.
+///
+/// Pass `false` when the config is all there is to it, and the environment belongs to the
+/// application, or to a test. The `from_env` placeholders the config itself has are resolved
+/// either way: they're part of it.
+pub fn parse_yaml_config_with_env(
+    config_raw: String,
+    env_overrides: bool,
+) -> Result<HiveRouterConfig, RouterConfigError> {
     let config_root_path = get_current_dir()?;
     let mut config = Config::builder();
-    config = env_overrides.apply_overrides(config)?;
+    if env_overrides {
+        config = EnvVarOverrides::init_from_env()?.apply_overrides(config)?;
+    }
 
     let (mut cfg, from_env_warnings) = with_start_path(&config_root_path, || {
         let mut built = config
@@ -434,5 +450,67 @@ plugins:
         assert_eq!(plugin.config["untouched"], serde_json::json!("literal"));
         assert_eq!(config.from_env_warnings().len(), 1);
         assert!(config.from_env_warnings()[0].contains("FROM_ENV_PLUGIN_TEST_MISSING"));
+    }
+}
+
+#[cfg(test)]
+mod parse_yaml_config_env_tests {
+    use super::*;
+    use crate::config::supergraph::SupergraphSource;
+
+    // One test: the environment is the process's, so tests that change it would get in each
+    // other's way.
+    #[test]
+    fn env_overrides_apply_only_when_asked_for() {
+        let supergraph = concat!(env!("CARGO_MANIFEST_DIR"), "/fixture/supergraph.graphql");
+        let config_with_a_file_supergraph =
+            format!("supergraph:\n  source: file\n  path: {supergraph}\n");
+        let config_with_a_placeholder = r#"
+plugins:
+  my_plugin:
+    config:
+      value:
+        from_env: PARSE_YAML_CONFIG_ENV_TEST
+"#;
+
+        // what the environment of an application may hold, for something else it runs
+        unsafe {
+            std::env::set_var("HIVE_CDN_ENDPOINT", "https://cdn.example.com/supergraph");
+            std::env::set_var("HIVE_CDN_KEY", "a-key");
+            std::env::set_var("PARSE_YAML_CONFIG_ENV_TEST", "resolved-value");
+        }
+        let with_overrides = parse_yaml_config(String::new());
+        let without_overrides = parse_yaml_config_with_env(config_with_a_file_supergraph, false);
+        let placeholder = parse_yaml_config_with_env(config_with_a_placeholder.to_string(), false);
+        unsafe {
+            std::env::remove_var("HIVE_CDN_ENDPOINT");
+            std::env::remove_var("HIVE_CDN_KEY");
+            std::env::remove_var("PARSE_YAML_CONFIG_ENV_TEST");
+        }
+
+        let config = with_overrides.expect("the overrides apply");
+        assert!(
+            matches!(config.supergraph, SupergraphSource::HiveConsole { .. }),
+            "unexpected supergraph source: {:?}",
+            config.supergraph
+        );
+
+        let config = without_overrides.expect("the config is read as it's written");
+        match &config.supergraph {
+            SupergraphSource::File { path, .. } => {
+                assert_eq!(
+                    path.as_ref().map(|path| path.absolute.as_str()),
+                    Some(supergraph)
+                );
+            }
+            other => panic!("unexpected supergraph source: {other:?}"),
+        }
+
+        // the config asks for this one itself
+        let config = placeholder.expect("the placeholder resolves");
+        assert_eq!(
+            config.plugins["my_plugin"].config["value"],
+            serde_json::json!("resolved-value")
+        );
     }
 }
