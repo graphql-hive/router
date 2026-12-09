@@ -16,26 +16,21 @@ use crate::executor::executors::common::body_query;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::fast_exec::program::{Request, RequestKind, When};
 use crate::fast_exec::Program;
-use crate::query_planner::ast::document::Document;
-use crate::query_planner::ast::operation::OperationDefinition;
-use crate::query_planner::ast::selection_set::SelectionSet;
-use crate::query_planner::planner::doc::Doc;
+use crate::query_planner::planner::doc::{self, Doc, OpKind};
 use crate::query_planner::planner::plan_nodes::ConditionGroup;
-use crate::query_planner::state::supergraph_state::SupergraphState;
-use crate::query_planner::utils::parsing::safe_parse_operation;
+use crate::query_planner::state::supergraph_state::{OperationKind, SupergraphState};
 use crate::telemetry::logging::targets;
 use crate::telemetry::metrics::demand_control_metrics::DemandControlResultCode;
 use crate::telemetry::metrics::Metrics;
 use crate::telemetry::traces::spans::graphql::GraphQLSpanOperationIdentity;
 use ahash::{HashMap as AHashMap, HashMapExt};
-use graphql_tools::parser::query::Definition;
 use http::{HeaderName, HeaderValue};
 use tracing::{debug, info, warn};
 
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 
 use super::formula::{
-    compile_cost_expr_for_operation, evaluate_formula_plan, CostExpr, DemandControlFormulaPlan,
+    compile_cost_expr_for_doc, evaluate_formula_plan, CostExpr, DemandControlFormulaPlan,
     FormulaFetchNode, FormulaPlanNode,
 };
 
@@ -255,18 +250,33 @@ impl DemandControlRuntime {
         let mut actual_by_request = AHashMap::new();
         let mut nodes = Vec::with_capacity(program.requests.len());
         for (i, request) in program.requests.iter().enumerate() {
-            let Some(document) = request_document(&request.head) else {
+            // the request's operation, read back from its `{"query":"…","variables":{` head
+            let Some((_, text)) = body_query(&request.head) else {
                 continue;
             };
+            let Ok(document) = doc::parse(&text) else {
+                continue;
+            };
+            let Some(op) = document.ops.first() else {
+                continue;
+            };
+            let kind = match op.kind {
+                OpKind::Mutation => OperationKind::Mutation,
+                OpKind::Subscription => OperationKind::Subscription,
+                OpKind::Query | OpKind::Shorthand => OperationKind::Query,
+            };
+            let root_type = supergraph_state.expect_root_type_name(Some(&kind));
             if by_subgraph {
                 actual_by_request.insert(
                     i as u64,
-                    compile_actual_subgraph_cost_plan(&document, supergraph_state),
+                    compile_actual_subgraph_cost_plan(&document, root_type, supergraph_state),
                 );
             }
+            let estimated_expr =
+                self.request_cost(program, request, &document, &kind, supergraph_state);
             nodes.push(FormulaPlanNode::Fetch(FormulaFetchNode {
                 service_name: request.sg_name.to_string(),
-                estimated_expr: self.request_cost(program, request, &document, supergraph_state),
+                estimated_expr,
             }));
         }
 
@@ -294,60 +304,36 @@ impl DemandControlRuntime {
         &self,
         program: &Program,
         request: &Request,
-        document: &Document,
+        document: &Doc,
+        kind: &OperationKind,
         supergraph_state: &SupergraphState,
     ) -> CostExpr {
-        let operation_kind = document.operation.operation_kind.as_ref();
-        let root_type = supergraph_state.expect_root_type_name(operation_kind);
+        let root_type = supergraph_state.expect_root_type_name(Some(kind));
+        let mutation = matches!(kind, OperationKind::Mutation);
         let default_list_size = self.default_list_size_for_subgraph(&request.sg_name);
-        let cost = |operation: &OperationDefinition| {
-            compile_cost_expr_for_operation(
-                operation,
-                &document.fragments,
+        let cost = |sels| {
+            compile_cost_expr_for_doc(
+                document,
+                sels,
                 root_type,
-                operation_kind,
+                mutation,
                 supergraph_state,
                 default_list_size,
             )
         };
-        let items = &document.operation.selection_set.items;
+        let items = document.set(document.ops[0].set);
         // an alias that's off costs nothing, so each one is costed on its own. The text has
         // the aliases in order, one `_entities` field each
         if let RequestKind::Entities(aliases) = &request.kind {
             if aliases.iter().any(|a| a.when.is_some()) && aliases.len() == items.len() {
                 let costs = items.iter().zip(aliases.iter()).map(|(item, alias)| {
-                    let operation = OperationDefinition {
-                        selection_set: SelectionSet {
-                            items: vec![item.clone()],
-                        },
-                        ..document.operation.clone()
-                    };
-                    when_cost(program, &alias.when, cost(&operation))
+                    when_cost(program, &alias.when, cost(std::slice::from_ref(item)))
                 });
                 return CostExpr::Add(costs.collect());
             }
         }
-        when_cost(program, &request.when, cost(&document.operation))
+        when_cost(program, &request.when, cost(items))
     }
-}
-
-/// The request's operation, read back from its `{"query":"…","variables":{` head
-fn request_document(head: &[u8]) -> Option<Document> {
-    let (_, text) = body_query(head)?;
-    let parsed = safe_parse_operation(&text).ok()?;
-    let mut operation = None;
-    let mut fragments = Vec::new();
-    for definition in parsed.definitions {
-        match definition {
-            Definition::Operation(op) if operation.is_none() => operation = Some(op.into()),
-            Definition::Operation(_) => {}
-            Definition::Fragment(fragment) => fragments.push(fragment.into()),
-        }
-    }
-    Some(Document {
-        operation: operation?,
-        fragments,
-    })
 }
 
 /// `expr` only when one of the program's conditions in `when` holds

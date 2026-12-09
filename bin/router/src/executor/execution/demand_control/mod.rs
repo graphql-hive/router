@@ -12,10 +12,7 @@ use crate::query_planner::planner::doc::{
     Dir as DocDir, Doc, Field as DocField, Range as DocRange, Sel as DocSel, Value as DocValue,
 };
 use crate::query_planner::{
-    ast::{
-        document::Document, selection_item::SelectionItem, selection_set::SelectionSet,
-        value::Value as AstValue,
-    },
+    ast::value::Value as AstValue,
     state::supergraph_state::{SupergraphDefinition, SupergraphState, TypeNode},
 };
 use crate::telemetry::{
@@ -224,80 +221,64 @@ struct CompiledInlineFragmentActualCostPlan {
     child: CompiledSelectionSetActualCostPlan,
 }
 
+/// How the actual cost of one subgraph request's response is counted, from its text as the
+/// router parses it
 pub fn compile_actual_subgraph_cost_plan(
-    document: &Document,
+    doc: &Doc,
+    root_type_name: &str,
     supergraph_state: &SupergraphState,
 ) -> CompiledSubgraphActualCostPlan {
-    let operation_def = &document.operation;
-    let root_type_name =
-        supergraph_state.expect_root_type_name(operation_def.operation_kind.as_ref());
-
-    // Detect if every top-level selection is a `_entities` field (with or without alias).
-    // This covers FlattenFetch (single `_entities`) and BatchFetch (multiple `_eN: _entities`).
-    let all_entity_fields = !operation_def.selection_set.items.is_empty()
-        && operation_def
-            .selection_set
-            .items
-            .iter()
-            .all(|item| matches!(item, SelectionItem::Field(f) if f.name == "_entities"));
-
-    if all_entity_fields {
-        let mut groups = Vec::with_capacity(operation_def.selection_set.items.len());
-
-        for item in &operation_def.selection_set.items {
-            let SelectionItem::Field(field) = item else {
-                continue;
-            };
-
-            let response_key = field
-                .alias
-                .as_deref()
-                .unwrap_or(field.name.as_str())
-                .to_string();
-
-            let mut referenced_entity_types = AHashSet::default();
-            collect_entity_root_type_conditions(&field.selections, &mut referenced_entity_types);
-
-            let mut entity_plans_by_type = AHashMap::default();
-            for type_name in &referenced_entity_types {
-                entity_plans_by_type.insert(
-                    type_name.clone(),
-                    CompiledEntityTypePlan {
-                        type_cost: demand_control_definition_cost(supergraph_state, type_name),
-                        selections: compile_selection_set_actual_cost_plan(
-                            &field.selections,
-                            type_name,
-                            supergraph_state,
-                        ),
-                    },
-                );
-            }
-
-            groups.push(CompiledEntityGroup {
-                response_key,
-                entity_plans_by_type,
-            });
-        }
-
+    let Some(op) = doc.ops.first() else {
         return CompiledSubgraphActualCostPlan {
-            root: CompiledActualCostRootPlan::EntityGroups(groups),
+            root: CompiledActualCostRootPlan::SelectionSet(Default::default()),
         };
-    }
-
+    };
+    let entity_fields: Option<Vec<&DocField>> = doc
+        .set(op.set)
+        .iter()
+        .map(|sel| match sel {
+            DocSel::Field(i) => Some(&doc.fields[*i as usize]).filter(|f| f.name == "_entities"),
+            _ => None,
+        })
+        .collect();
+    // only `_entities` at the root, one or one per alias (`_e0: _entities`, ...)
+    let Some(entity_fields) = entity_fields.filter(|fields| !fields.is_empty()) else {
+        return CompiledSubgraphActualCostPlan {
+            root: CompiledActualCostRootPlan::SelectionSet(doc_set_plan(
+                doc,
+                &[op.set],
+                root_type_name,
+                false,
+                supergraph_state,
+            )),
+        };
+    };
+    let groups = entity_fields
+        .into_iter()
+        .map(|field| {
+            let entity_plans_by_type = doc
+                .set(field.set)
+                .iter()
+                .filter_map(|sel| match sel {
+                    DocSel::Inline(i) => doc.inlines[*i as usize].cond,
+                    _ => None,
+                })
+                .map(|ty| {
+                    let plan = CompiledEntityTypePlan {
+                        type_cost: demand_control_definition_cost(supergraph_state, ty),
+                        selections: doc_set_plan(doc, &[field.set], ty, false, supergraph_state),
+                    };
+                    (ty.to_string(), plan)
+                })
+                .collect();
+            CompiledEntityGroup {
+                response_key: field.alias.unwrap_or(field.name).to_string(),
+                entity_plans_by_type,
+            }
+        })
+        .collect();
     CompiledSubgraphActualCostPlan {
-        root: CompiledActualCostRootPlan::SelectionSet(compile_selection_set_actual_cost_plan(
-            &operation_def.selection_set,
-            root_type_name,
-            supergraph_state,
-        )),
-    }
-}
-
-fn collect_entity_root_type_conditions(selection_set: &SelectionSet, out: &mut AHashSet<String>) {
-    for item in &selection_set.items {
-        if let SelectionItem::InlineFragment(fragment) = item {
-            out.insert(fragment.type_condition.clone());
-        }
+        root: CompiledActualCostRootPlan::EntityGroups(groups),
     }
 }
 
@@ -380,59 +361,6 @@ pub fn estimate_actual_response_shape_cost_with_compiled_plan(
     supergraph: &SupergraphState,
 ) -> u64 {
     evaluate_selection_set_actual_cost_plan(&plan.root, response_data, variable_values, supergraph)
-}
-
-fn compile_selection_set_actual_cost_plan(
-    selection_set: &SelectionSet,
-    parent_type_name: &str,
-    supergraph_state: &SupergraphState,
-) -> CompiledSelectionSetActualCostPlan {
-    let mut items = Vec::with_capacity(selection_set.items.len());
-
-    for item in &selection_set.items {
-        match item {
-            SelectionItem::Field(field) => {
-                items.push(CompiledSelectionItemActualCostPlan::Field(field_plan(
-                    parent_type_name,
-                    field.name.as_str(),
-                    field.selection_identifier(),
-                    field
-                        .arguments
-                        .iter()
-                        .flatten()
-                        .map(|(key, value)| (key.as_str(), value)),
-                    (field.include_if.clone(), field.skip_if.clone()),
-                    supergraph_state,
-                    |ty| {
-                        compile_selection_set_actual_cost_plan(
-                            &field.selections,
-                            ty,
-                            supergraph_state,
-                        )
-                    },
-                )))
-            }
-            SelectionItem::InlineFragment(fragment) => items.push(
-                CompiledSelectionItemActualCostPlan::InlineFragment(fragment_plan(
-                    parent_type_name,
-                    &fragment.type_condition,
-                    supergraph_state,
-                    |ty| {
-                        compile_selection_set_actual_cost_plan(
-                            &fragment.selections,
-                            ty,
-                            supergraph_state,
-                        )
-                    },
-                )),
-            ),
-            SelectionItem::FragmentSpread(_) => {
-                // Normalized operations used for planning are expected to inline fragment spreads.
-            }
-        }
-    }
-
-    CompiledSelectionSetActualCostPlan { items }
 }
 
 fn fragment_plan(
@@ -660,7 +588,10 @@ fn gather<'d>(
 
 /// `(include_if, skip_if)` variables, `None` when a literal `if:` leaves the selection out
 #[allow(clippy::type_complexity)]
-fn doc_conditions(doc: &Doc, dirs: &[DocDir]) -> Option<(Option<String>, Option<String>)> {
+pub(crate) fn doc_conditions(
+    doc: &Doc,
+    dirs: &[DocDir],
+) -> Option<(Option<String>, Option<String>)> {
     let mut out = (None, None);
     for dir in dirs {
         let include = match dir.name {
@@ -943,7 +874,9 @@ mod tests {
         let Some(PlanNode::Fetch(fetch)) = query_plan.node() else {
             panic!("expected a single fetch, got {query_plan}");
         };
-        let plan = compile_actual_subgraph_cost_plan(&fetch.operation.document, &supergraph);
+        let text = fetch.operation.document.to_string();
+        let doc = crate::query_planner::planner::doc::parse(&text).unwrap();
+        let plan = compile_actual_subgraph_cost_plan(&doc, "Query", &supergraph);
         let by_subgraph = estimate_actual_subgraph_response_cost_with_compiled_plan(
             &plan,
             &data,

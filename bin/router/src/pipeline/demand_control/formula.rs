@@ -1,20 +1,14 @@
-use ahash::{HashMap as AHashMap, HashMapExt, HashSet as AHashSet, HashSetExt};
-
-use crate::executor::execution::demand_control::demand_control_definition_cost;
 use crate::executor::execution::demand_control::CompiledActualCostPlan;
 use crate::executor::execution::demand_control::DemandControlEvaluation;
+use crate::executor::execution::demand_control::{demand_control_definition_cost, doc_conditions};
 use crate::executor::execution::plan::{CoerceVariablesPayload, VariablesMap};
+use crate::pipeline::validation::fast::to_graphql_tools_value;
 use crate::query_planner::federation_spec::demand_control::ListSizeDirective;
 use crate::query_planner::{
-    ast::{
-        fragment::FragmentDefinition,
-        operation::OperationDefinition,
-        selection_item::SelectionItem,
-        selection_set::{FieldSelection, SelectionSet},
-        value::Value as AstValue,
-    },
+    ast::value::Value as AstValue,
+    planner::doc::{Doc, Field as DocField, Sel as DocSel},
     planner::plan_nodes::{display_run_if, ConditionGroup},
-    state::supergraph_state::{OperationKind, SupergraphDefinition, SupergraphState, TypeNode},
+    state::supergraph_state::{SupergraphDefinition, SupergraphState, TypeNode},
 };
 use crate::telemetry::logging::targets;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -325,219 +319,163 @@ fn eval_cost_expr(
     }
 }
 
-pub(crate) fn compile_cost_expr_for_operation(
-    operation: &OperationDefinition,
-    operation_fragments: &[FragmentDefinition],
+/// The cost formula of selections `sels` of a request text, read with the router's parser.
+/// A mutation adds 10.
+pub(crate) fn compile_cost_expr_for_doc(
+    doc: &Doc<'_>,
+    sels: &[DocSel],
     root_type_name: &str,
-    operation_kind: Option<&OperationKind>,
+    mutation: bool,
     supergraph_state: &SupergraphState,
     default_list_size: usize,
 ) -> CostExpr {
-    let base = match operation_kind {
-        Some(OperationKind::Mutation) => 10u64,
-        _ => 0u64,
-    };
-    let mut fragments_cache = AHashMap::new();
-    let mut visited_fragments = AHashSet::new();
-    let empty_overrides: SizeOverrides = Vec::new();
-    let fields_expr = compile_cost_expr_for_selection_set(
-        &operation.selection_set,
-        operation_fragments,
-        root_type_name,
-        supergraph_state,
-        &mut fragments_cache,
-        &mut visited_fragments,
-        &empty_overrides,
+    let mut walk = CostWalk {
+        doc,
+        s: supergraph_state,
         default_list_size,
-    );
-    if base > 0 {
-        CostExpr::add_nonzero(vec![CostExpr::Const(base), fields_expr])
+        visited: Vec::new(),
+    };
+    let fields_expr = walk.set(sels, root_type_name, &Vec::new());
+    if mutation {
+        CostExpr::add_nonzero(vec![CostExpr::Const(10), fields_expr])
     } else {
         fields_expr
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_cost_expr_for_selection_set<'exec>(
-    selection_set: &'exec SelectionSet,
-    operation_fragments: &'exec [FragmentDefinition],
-    parent_type_name: &'exec str,
-    supergraph_state: &'exec SupergraphState,
-    fragments_cache: &mut AHashMap<&'exec str, &'exec FragmentDefinition>,
-    visited_fragments: &mut AHashSet<&'exec str>,
-    inherited_overrides: &SizeOverrides,
+struct CostWalk<'d> {
+    doc: &'d Doc<'d>,
+    s: &'d SupergraphState,
     default_list_size: usize,
-) -> CostExpr {
-    let mut field_exprs = Vec::new();
-    for item in &selection_set.items {
-        match item {
-            SelectionItem::Field(field) => {
-                let field_name = field.name.as_str();
-                let self_override = inherited_overrides
-                    .iter()
-                    .find(|(path, _)| path.len() == 1 && path[0] == field_name)
-                    .map(|(_, expr)| expr.clone());
-                let child_inherited: SizeOverrides = inherited_overrides
-                    .iter()
-                    .filter(|(path, _)| path.len() > 1 && path[0] == field_name)
-                    .map(|(path, expr)| (path[1..].to_vec(), expr.clone()))
-                    .collect();
-                field_exprs.push(compile_cost_expr_for_field_selection(
-                    field,
-                    operation_fragments,
-                    parent_type_name,
-                    supergraph_state,
-                    fragments_cache,
-                    visited_fragments,
-                    self_override,
-                    child_inherited,
-                    default_list_size,
-                ));
-            }
-            SelectionItem::InlineFragment(fragment) => {
-                // `... on T @include(if: $a)` goes to the subgraph as it is, costed only when on
-                field_exprs.push(apply_conditions(
-                    &fragment.include_if,
-                    &fragment.skip_if,
-                    compile_cost_expr_for_selection_set(
-                        &fragment.selections,
-                        operation_fragments,
-                        fragment.type_condition.as_str(),
-                        supergraph_state,
-                        fragments_cache,
-                        visited_fragments,
-                        inherited_overrides,
-                        default_list_size,
-                    ),
-                ));
-            }
-            SelectionItem::FragmentSpread(fragment_name) => {
-                if visited_fragments.contains(fragment_name.as_str()) {
-                    continue;
-                }
-                if fragments_cache.is_empty() {
-                    for fragment in operation_fragments {
-                        fragments_cache.insert(fragment.name.as_str(), fragment);
-                    }
-                }
-                let Some(fragment_def) = fragments_cache.get(fragment_name.as_str()) else {
-                    continue;
-                };
-                visited_fragments.insert(fragment_name.as_str());
-                field_exprs.push(compile_cost_expr_for_selection_set(
-                    &fragment_def.selection_set,
-                    operation_fragments,
-                    fragment_def.type_condition.as_str(),
-                    supergraph_state,
-                    fragments_cache,
-                    visited_fragments,
-                    inherited_overrides,
-                    default_list_size,
-                ));
-                visited_fragments.remove(fragment_name.as_str());
-            }
-        }
-    }
-    CostExpr::add_nonzero(field_exprs)
+    /// fragments being walked, so a spread of one inside itself stops
+    visited: Vec<&'d str>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_cost_expr_for_field_selection<'exec>(
-    field: &'exec FieldSelection,
-    operation_fragments: &'exec [FragmentDefinition],
-    parent_type_name: &'exec str,
-    supergraph_state: &'exec SupergraphState,
-    fragments_cache: &mut AHashMap<&'exec str, &'exec FragmentDefinition>,
-    visited_fragments: &mut AHashSet<&'exec str>,
-    override_list_size: Option<CostExpr>,
-    extra_child_overrides: SizeOverrides,
-    default_list_size: usize,
-) -> CostExpr {
-    if field.name == "__typename" {
-        return apply_field_conditions(field, CostExpr::Const(0));
+impl<'d> CostWalk<'d> {
+    fn set(&mut self, sels: &[DocSel], parent: &str, overrides: &SizeOverrides) -> CostExpr {
+        let doc = self.doc;
+        let mut exprs = Vec::new();
+        for &sel in sels {
+            // a literal `if:` that leaves it out costs nothing
+            let Some((include_if, skip_if)) = doc_conditions(doc, doc.sel_dirs(sel)) else {
+                continue;
+            };
+            let expr = match sel {
+                DocSel::Field(i) => {
+                    let field = &doc.fields[i as usize];
+                    let own = overrides
+                        .iter()
+                        .find(|(path, _)| path.len() == 1 && path[0] == field.name)
+                        .map(|(_, expr)| expr.clone());
+                    let inherited: SizeOverrides = overrides
+                        .iter()
+                        .filter(|(path, _)| path.len() > 1 && path[0] == field.name)
+                        .map(|(path, expr)| (path[1..].to_vec(), expr.clone()))
+                        .collect();
+                    self.field(field, parent, own, inherited)
+                }
+                // `... on T @include(if: $a)` goes to the subgraph as it is, costed only when on
+                DocSel::Inline(i) => {
+                    let inline = &doc.inlines[i as usize];
+                    self.set(
+                        doc.set(inline.set),
+                        inline.cond.unwrap_or(parent),
+                        overrides,
+                    )
+                }
+                DocSel::Spread(i) => {
+                    let name = doc.spreads[i as usize].name;
+                    if self.visited.contains(&name) {
+                        continue;
+                    }
+                    let Some(frag) = doc.frags.iter().find(|f| f.name == name) else {
+                        continue;
+                    };
+                    self.visited.push(name);
+                    let expr = self.set(doc.set(frag.set), frag.cond, overrides);
+                    self.visited.pop();
+                    expr
+                }
+            };
+            exprs.push(apply_conditions(&include_if, &skip_if, expr));
+        }
+        CostExpr::add_nonzero(exprs)
     }
 
-    if field.name == "_entities" {
-        return apply_field_conditions(
-            field,
-            compile_cost_expr_for_entities_field_selection(
-                field,
-                operation_fragments,
-                parent_type_name,
-                supergraph_state,
-                fragments_cache,
-                visited_fragments,
-                default_list_size,
-            ),
-        );
-    }
+    fn field(
+        &mut self,
+        field: &'d DocField<'d>,
+        parent: &str,
+        override_list_size: Option<CostExpr>,
+        mut child_overrides: SizeOverrides,
+    ) -> CostExpr {
+        let doc = self.doc;
+        if field.name == "__typename" {
+            return CostExpr::Const(0);
+        }
+        if field.name == "_entities" {
+            return self.entities(field, parent);
+        }
+        let args = doc.args(field.args);
+        let arg = |name: &str| {
+            args.iter()
+                .find(|a| a.name == name)
+                .map(|a| AstValue::from(&to_graphql_tools_value(&a.value)))
+        };
+        let field_def = self
+            .s
+            .definitions
+            .get(parent)
+            .and_then(|def| def.fields().get(field.name));
 
-    let field_def = supergraph_state
-        .definitions
-        .get(parent_type_name)
-        .and_then(|def| def.fields().get(field.name.as_str()));
-
-    let mut base_parts: Vec<CostExpr> = Vec::new();
-    let mut all_child_overrides = extra_child_overrides;
-    let mut own_list_size_expr: Option<CostExpr> = override_list_size;
-
-    let (return_type_name, _field_type_is_list) = if let Some(def) = field_def {
-        let mut base_cost = def.cost.as_ref().map(|c| c.weight).unwrap_or(0);
-        if let Some(arguments) = &field.arguments {
-            for key in arguments.keys() {
-                if let Some(cost) = def.cost_by_arguments.get(key) {
+        let mut base_parts: Vec<CostExpr> = Vec::new();
+        let mut own_list_size_expr = override_list_size;
+        let return_type_name = if let Some(def) = field_def {
+            let mut base_cost = def.cost.as_ref().map(|c| c.weight).unwrap_or(0);
+            for a in args {
+                if let Some(cost) = def.cost_by_arguments.get(a.name) {
                     base_cost = base_cost.saturating_add(cost.weight);
                 }
-                if let Some(arg_type) = def.argument_types.get(key) {
-                    // Only `input Something` arguments can have `@cost` for their fields.
-                    // Scalars, enums and scalar lists always evaluate to 0, so we can skip those.
-                    if is_input_object_typed(arg_type, supergraph_state) {
-                        if let Some(arg_value) = arguments.get_argument(key) {
-                            base_parts.push(CostExpr::InputArgCost {
-                                value: arg_value.clone(),
-                                value_type: arg_type.clone(),
-                            });
-                        }
+                // only `input Something` arguments can have `@cost` on their fields: scalars,
+                // enums and scalar lists always cost 0
+                let Some(arg_type) = def.argument_types.get(a.name) else {
+                    continue;
+                };
+                if is_input_object_typed(arg_type, self.s) {
+                    base_parts.push(CostExpr::InputArgCost {
+                        value: AstValue::from(&to_graphql_tools_value(&a.value)),
+                        value_type: arg_type.clone(),
+                    });
+                }
+            }
+            if base_cost > 0 {
+                base_parts.insert(0, CostExpr::Const(base_cost));
+            }
+            if let Some(directive) = &def.list_size {
+                let size_expr = compile_cost_expr_for_list_size(
+                    directive,
+                    field.name,
+                    arg,
+                    self.default_list_size,
+                );
+                if let Some(sized_fields) = &directive.sized_fields {
+                    for path in sized_fields {
+                        child_overrides.push((path.clone(), size_expr.clone()));
                     }
+                } else if def.field_type.is_list() && own_list_size_expr.is_none() {
+                    own_list_size_expr = Some(size_expr);
                 }
             }
-        }
-        if base_cost > 0 {
-            base_parts.insert(0, CostExpr::Const(base_cost));
-        }
-        if let Some(list_size_directive) = &def.list_size {
-            let size_expr =
-                compile_cost_expr_for_list_size(list_size_directive, field, default_list_size);
-            if let Some(sized_fields) = &list_size_directive.sized_fields {
-                for path in sized_fields {
-                    all_child_overrides.push((path.clone(), size_expr.clone()));
-                }
-            } else if def.field_type.is_list() && own_list_size_expr.is_none() {
-                own_list_size_expr = Some(size_expr);
+            if own_list_size_expr.is_none() && def.field_type.is_list() {
+                own_list_size_expr = Some(CostExpr::Const(self.default_list_size as u64));
             }
-        }
-        if own_list_size_expr.is_none() && def.field_type.is_list() {
-            own_list_size_expr = Some(CostExpr::Const(default_list_size as u64));
-        }
-        (def.field_type.inner_type(), def.field_type.is_list())
-    } else {
-        (parent_type_name, false)
-    };
+            def.field_type.inner_type()
+        } else {
+            parent
+        };
 
-    let return_type_cost = demand_control_definition_cost(supergraph_state, return_type_name);
-    let children_expr = compile_cost_expr_for_selection_set(
-        &field.selections,
-        operation_fragments,
-        return_type_name,
-        supergraph_state,
-        fragments_cache,
-        visited_fragments,
-        &all_child_overrides,
-        default_list_size,
-    );
-
-    let field_cost_expr = if let Some(list_size) = own_list_size_expr {
-        // base + list_size × (type_cost + child_cost)
+        let return_type_cost = demand_control_definition_cost(self.s, return_type_name);
+        let children_expr = self.set(doc.set(field.set), return_type_name, &child_overrides);
         let mut per_item = Vec::new();
         if return_type_cost > 0 {
             per_item.push(CostExpr::Const(return_type_cost));
@@ -545,81 +483,42 @@ fn compile_cost_expr_for_field_selection<'exec>(
         if !matches!(children_expr, CostExpr::Const(0)) {
             per_item.push(children_expr);
         }
+        // base + list_size × (type_cost + child_cost)
+        let Some(list_size) = own_list_size_expr else {
+            base_parts.extend(per_item);
+            return CostExpr::add_nonzero(base_parts);
+        };
         let list_cost = CostExpr::mul(list_size, CostExpr::add_nonzero(per_item));
         CostExpr::add_nonzero(vec![CostExpr::add_nonzero(base_parts), list_cost])
-    } else {
-        let mut parts = base_parts;
-        if return_type_cost > 0 {
-            parts.push(CostExpr::Const(return_type_cost));
-        }
-        if !matches!(children_expr, CostExpr::Const(0)) {
-            parts.push(children_expr);
-        }
-        CostExpr::add_nonzero(parts)
-    };
-
-    // Respect GraphQL semantics when both are present:
-    // include iff (@include == true) AND (@skip != true).
-    apply_field_conditions(field, field_cost_expr)
-}
-
-fn compile_cost_expr_for_entities_field_selection<'exec>(
-    field: &'exec FieldSelection,
-    operation_fragments: &'exec [FragmentDefinition],
-    parent_type_name: &'exec str,
-    supergraph_state: &'exec SupergraphState,
-    fragments_cache: &mut AHashMap<&'exec str, &'exec FragmentDefinition>,
-    visited_fragments: &mut AHashSet<&'exec str>,
-    default_list_size: usize,
-) -> CostExpr {
-    // The `representations` argument is injected by the query planner at runtime
-    // and is not part of the user-provided variables payload, so it cannot be
-    // resolved during estimated-cost evaluation. Conceptually the entity list
-    // mirrors the parent list that produced those representations, so we
-    // approximate its size with the configured default `list_size`. We always
-    // count at least one entity, otherwise an `_entities` fetch coming from a
-    // singleton parent (or a configuration with `list_size: 0`) would be
-    // estimated as zero work.
-    let entity_count = CostExpr::Const(default_list_size.max(1) as u64);
-
-    let entity_type_cost = field
-        .selections
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            SelectionItem::InlineFragment(fragment) => Some(demand_control_definition_cost(
-                supergraph_state,
-                fragment.type_condition.as_str(),
-            )),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
-
-    let per_entity_children = compile_cost_expr_for_selection_set(
-        &field.selections,
-        operation_fragments,
-        parent_type_name,
-        supergraph_state,
-        fragments_cache,
-        visited_fragments,
-        &Vec::new(),
-        default_list_size,
-    );
-
-    let mut per_entity_parts = Vec::new();
-    if entity_type_cost > 0 {
-        per_entity_parts.push(CostExpr::Const(entity_type_cost));
-    }
-    if !matches!(per_entity_children, CostExpr::Const(0)) {
-        per_entity_parts.push(per_entity_children);
     }
 
-    CostExpr::mul(entity_count, CostExpr::add_nonzero(per_entity_parts))
-}
-
-fn apply_field_conditions(field: &FieldSelection, field_cost_expr: CostExpr) -> CostExpr {
-    apply_conditions(&field.include_if, &field.skip_if, field_cost_expr)
+    fn entities(&mut self, field: &'d DocField<'d>, parent: &str) -> CostExpr {
+        let doc = self.doc;
+        // `representations` is filled in by the router at run time, not in the variables, so
+        // it can't be read here. The entity list mirrors the parent list that made the
+        // representations, so it's taken as the default list size, at least one: a fetch from
+        // a single parent (or `list_size: 0`) is still some work.
+        let entity_count = CostExpr::Const(self.default_list_size.max(1) as u64);
+        let sels = doc.set(field.set);
+        let entity_type_cost = sels
+            .iter()
+            .filter_map(|sel| match sel {
+                DocSel::Inline(i) => doc.inlines[*i as usize].cond,
+                _ => None,
+            })
+            .map(|ty| demand_control_definition_cost(self.s, ty))
+            .max()
+            .unwrap_or(0);
+        let children = self.set(sels, parent, &Vec::new());
+        let mut per_entity = Vec::new();
+        if entity_type_cost > 0 {
+            per_entity.push(CostExpr::Const(entity_type_cost));
+        }
+        if !matches!(children, CostExpr::Const(0)) {
+            per_entity.push(children);
+        }
+        CostExpr::mul(entity_count, CostExpr::add_nonzero(per_entity))
+    }
 }
 
 fn apply_conditions(
@@ -646,7 +545,8 @@ fn apply_conditions(
 
 fn compile_cost_expr_for_list_size(
     directive: &ListSizeDirective,
-    field: &FieldSelection,
+    field_name: &str,
+    arg: impl Fn(&str) -> Option<AstValue>,
     default_list_size: usize,
 ) -> CostExpr {
     if let Some(assumed_size) = directive.assumed_size {
@@ -655,24 +555,18 @@ fn compile_cost_expr_for_list_size(
     let Some(slicing_arguments) = &directive.slicing_arguments else {
         return CostExpr::Const(default_list_size as u64);
     };
-    let mut args = Vec::new();
-    if let Some(arguments) = &field.arguments {
-        for segments in slicing_arguments {
-            if let Some(root_value) = arguments.get_argument(&segments[0]) {
-                args.push((root_value.clone(), segments[1..].to_vec()));
-            }
-        }
-    }
-    // When `requireOneSlicingArgument` is set we must always evaluate at request
-    // time so that the "exactly one slicing argument" rule can be enforced (0 or
-    // 2+ resolved arguments → error), even when none of the slicing arguments are
-    // present on the field. Without it, an empty `args` list can safely fall back
-    // to the default list size.
+    let args: Vec<_> = slicing_arguments
+        .iter()
+        .filter_map(|segments| Some((arg(&segments[0])?, segments[1..].to_vec())))
+        .collect();
+    // With `requireOneSlicingArgument` it's always checked at request time, so "exactly one
+    // slicing argument" holds (0 or 2+ is an error), even with none of them on the field.
+    // Without it, no slicing argument is just the default size.
     if !directive.require_one_slicing_argument && args.is_empty() {
         return CostExpr::Const(default_list_size as u64);
     }
     CostExpr::ListSize {
-        field_name: field.name.clone(),
+        field_name: field_name.to_string(),
         args,
         require_one: directive.require_one_slicing_argument,
         default: default_list_size,
