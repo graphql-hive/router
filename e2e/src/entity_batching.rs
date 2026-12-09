@@ -109,6 +109,9 @@ mod entity_batching_e2e_tests {
             data[0], data[1],
             "splitting batches must not change the data"
         );
+        // inventory gets three entity calls: `inStock` for products with just their `upc`,
+        // `shippingEstimate` for the same products with the `price weight` it requires, and
+        // both for `topProducts`. One alias per request makes that three requests.
         insta::assert_snapshot!(sonic_rs::to_string_pretty(&counts).unwrap(), @r#"
         [
           {
@@ -119,7 +122,7 @@ mod entity_batching_e2e_tests {
           },
           {
             "accounts": 2,
-            "inventory": 1,
+            "inventory": 3,
             "products": 2,
             "reviews": 2
           }
