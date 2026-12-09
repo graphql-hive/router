@@ -1256,12 +1256,18 @@ fn name_requests(
         let full = format!("{name}__{}", i + 2);
         let mut quoted = Vec::with_capacity(full.len() + 2);
         let _ = sonic_rs::to_writer(&mut quoted, &full);
+        // the text ends where the head's `","variables":{` starts
+        let Some(text_end) = text.len().checked_sub(b"\",\"variables\":{".len()) else {
+            continue;
+        };
+        let (text, tail) = text.split_at(text_end);
+        // the name goes after the query, so the body still starts with `{"query":"`: the
+        // subscription check, APQ and plugins read the text there
         let mut head = Vec::with_capacity(r.head.len() + 2 * full.len() + 32);
-        head.extend_from_slice(b"{\"operationName\":");
-        head.extend_from_slice(&quoted);
-        head.extend_from_slice(b",\"query\":\"");
-        // `{…}` has no keyword yet, `query(…)` and `mutation(…)` take the name after it
-        let keyword = [&b"query"[..], b"mutation"]
+        head.extend_from_slice(HEAD);
+        // `{…}` is a query (a mutation's own requests are printed with their keyword), the
+        // others take the name after their keyword
+        let keyword = [&b"query"[..], b"mutation", b"subscription"]
             .into_iter()
             .find(|k| text.starts_with(k));
         let rest = match keyword {
@@ -1270,11 +1276,7 @@ fn name_requests(
                 &text[k.len()..]
             }
             None => {
-                head.extend_from_slice(if program.mutation {
-                    b"mutation"
-                } else {
-                    b"query"
-                });
+                head.extend_from_slice(b"query");
                 text
             }
         };
@@ -1285,6 +1287,9 @@ fn name_requests(
             head.push(b' ');
         }
         head.extend_from_slice(rest);
+        head.extend_from_slice(b"\",\"operationName\":");
+        head.extend_from_slice(&quoted);
+        head.extend_from_slice(&tail[1..]);
         r.head = head.into_boxed_slice();
     }
 }

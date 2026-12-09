@@ -156,6 +156,66 @@ mod subscriptions_e2e_tests {
         );
     }
 
+    /// A forwarded name keeps the request a subscription: it streams, with the name on it
+    #[ntex::test]
+    async fn subscription_with_forwarded_operation_name() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_http_streaming_subscriptions_protocol(
+                subgraphs::HTTPStreamingSubscriptionProtocol::SseOnly,
+            )
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                traffic_shaping:
+                    all:
+                        forward_operation_name: true
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                r#"
+                subscription OnReview {
+                    reviewAdded(intervalInMs: 0) {
+                        product {
+                            upc
+                        }
+                    }
+                }
+                "#,
+                None,
+                some_header_map! {
+                    http::header::ACCEPT => "text/event-stream"
+                },
+            )
+            .await;
+        assert_eq!(res.status(), 200, "Expected 200 OK");
+        let body = res.body().await.unwrap();
+        let body_str = std::str::from_utf8(&body).unwrap();
+        assert_eq!(body_str.matches("event: next").count(), 11, "{body_str}");
+        assert!(body_str.ends_with("event: complete\n\n"), "{body_str}");
+
+        let requests = subgraphs.get_requests_log("reviews").unwrap_or_default();
+        let sent = String::from_utf8_lossy(requests[0].body.as_deref().unwrap_or_default());
+        assert!(
+            sent.contains(r#""query":"subscription OnReview__2("#),
+            "{sent}"
+        );
+        assert!(sent.contains(r#""operationName":"OnReview__2""#), "{sent}");
+    }
+
     #[ntex::test]
     async fn subscription_no_entity_resolution_multipart_subgraph() {
         let subgraphs = TestSubgraphs::builder()
