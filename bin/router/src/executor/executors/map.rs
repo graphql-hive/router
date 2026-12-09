@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -25,6 +26,7 @@ use crate::vrl::expressions::{
 };
 use dashmap::DashMap;
 use futures::{stream::BoxStream, FutureExt};
+use graphql_tools::static_graphql::query as gql;
 use hive_console_sdk::circuit_breaker::{CircuitBreakerBuilder, CircuitBreakerError};
 use http::{StatusCode, Uri};
 use recloser::AsyncRecloser;
@@ -81,15 +83,37 @@ pub struct ConnectorBuildContext<'a> {
     pub options: &'a SupergraphOptions,
 }
 
-pub(crate) struct ConnectorOperationState<'a> {
-    pub(super) parsed_fetches: Option<&'a ParsedFetches>,
+pub struct ConnectorOperationState<'a> {
+    plan: &'a QueryPlan,
     request_context: &'a SharedRequestContext,
-    pub(super) admitted: Mutex<HashMap<BudgetKey, (usize, bool)>>,
+    admitted: Mutex<HashMap<BudgetKey, (usize, bool)>>,
+}
+
+pub(super) enum BudgetAdmission {
+    Admitted,
+    Rejected { first: bool },
 }
 
 impl ConnectorOperationState<'_> {
     pub(super) fn request_context(&self) -> &SharedRequestContext {
         self.request_context
+    }
+
+    pub(super) fn parsed_fetch(&self, query: &str) -> Option<&Option<gql::Document>> {
+        self.plan.parsed_fetch(query)
+    }
+
+    pub(super) fn admit(&self, key: &BudgetKey, limit: usize) -> BudgetAdmission {
+        let mut admitted = self.admitted.lock().expect("connector budget lock");
+        let (count, logged) = admitted.entry(key.clone()).or_default();
+        if *count < limit {
+            *count += 1;
+            BudgetAdmission::Admitted
+        } else {
+            BudgetAdmission::Rejected {
+                first: !std::mem::replace(logged, true),
+            }
+        }
     }
 }
 
@@ -131,12 +155,27 @@ impl GlobalSubgraphUrlOverride {
 
 #[derive(Clone)]
 pub(super) struct SubgraphCircuitBreaker {
-    pub recloser: AsyncRecloser,
+    recloser: AsyncRecloser,
     /// HTTP status code matchers that should be counted as failures by the
     /// circuit breaker. A response counts as a failure if its status code
     /// matches any entry. Wrapped in `Arc` so the value is cheap to clone
     /// out of the `DashMap`.
-    pub error_status_codes: Arc<Vec<StatusCodeMatcher>>,
+    error_status_codes: Arc<Vec<StatusCodeMatcher>>,
+}
+
+impl SubgraphCircuitBreaker {
+    pub(super) async fn call<T, E>(
+        &self,
+        future: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, recloser::Error<E>> {
+        self.recloser.call(future).await
+    }
+
+    pub(super) fn is_failure_status(&self, status: StatusCode) -> bool {
+        self.error_status_codes
+            .iter()
+            .any(|code| code.matches(status))
+    }
 }
 
 pub(super) fn http_origin(endpoint: &Uri) -> String {
@@ -408,7 +447,10 @@ impl SubgraphExecutorMap {
         self.connectors.contains_key(service)
     }
 
-    pub(crate) fn connector_operation_span(&self, service: &str) -> Option<tracing::Span> {
+    pub(in crate::executor) fn connector_operation_span(
+        &self,
+        service: &str,
+    ) -> Option<tracing::Span> {
         self.connectors
             .get(service)
             .map(|executor| executor.operation_span())
@@ -437,17 +479,17 @@ impl SubgraphExecutorMap {
                     }
                 }
             }
-            plan.parsed_fetches = (!parsed.is_empty()).then(|| Arc::new(parsed));
+            plan.install_parsed_fetches(parsed);
         }
     }
 
-    pub(crate) fn connector_operation_state<'a>(
+    pub(in crate::executor) fn connector_operation_state<'a>(
         &self,
         request_context: &'a SharedRequestContext,
         plan: &'a QueryPlan,
     ) -> Option<ConnectorOperationState<'a>> {
         (!self.connectors.is_empty()).then(|| ConnectorOperationState {
-            parsed_fetches: plan.parsed_fetches.as_deref(),
+            plan,
             request_context,
             admitted: Default::default(),
         })
@@ -462,7 +504,7 @@ impl SubgraphExecutorMap {
         self.callback_subscriptions.clone()
     }
 
-    pub(crate) async fn execute<'exec>(
+    pub async fn execute<'exec>(
         &self,
         subgraph_name: &'exec str,
         mut execution_request: SubgraphExecutionRequest<'exec>,
@@ -508,29 +550,15 @@ impl SubgraphExecutorMap {
 
         if let Some(executor) = self.connectors.get(subgraph_name) {
             executor.copy_request_headers(&client_request.headers, &mut execution_request.headers);
-            let timeout = if executor.has_http() {
-                let timeout = resolve_timeout(&self.global_timeout, client_request, None)
-                    .and_then(|default| match &executor.request_timeout {
-                        Some(timeout) => resolve_timeout(timeout, client_request, Some(default)),
-                        None => Ok(default),
-                    })
-                    .map_err(|_| {
-                        SubgraphExecutorError::ConnectorExecutionError(
-                            "Could not resolve connector request timeout".into(),
-                        )
-                    })?;
-                Some(timeout)
-            } else {
-                None
-            };
-            summary::record(|s| s.record_subgraph(&executor.service));
+            let timeout = executor.resolve_request_timeout(&self.global_timeout, client_request)?;
+            summary::record(|s| s.record_subgraph(executor.service()));
             let started = Instant::now();
             let state = connector_state.expect("operation has connector state");
             let result = executor
                 .execute(execution_request, timeout, state, client_request)
                 .await;
             summary::record(|s| {
-                s.record_subgraph_call_duration(&executor.service, started.elapsed())
+                s.record_subgraph_call_duration(executor.service(), started.elapsed())
             });
             return result;
         }
@@ -1351,7 +1379,7 @@ impl SubgraphExecutorMap {
 
 /// Resolves a timeout DurationOrProgram to a concrete Duration.
 /// Optionally includes a default timeout value in the VRL context.
-fn resolve_timeout(
+pub(super) fn resolve_timeout(
     duration_or_program: &DurationOrProgram,
     client_request: &ClientRequestDetails<'_>,
     default_timeout: Option<Duration>,

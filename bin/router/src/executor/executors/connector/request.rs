@@ -79,7 +79,7 @@ fn render(
 ) -> Result<String, RenderError> {
     let (value, problems) = template
         .render(vars, mode)
-        .inspect_err(|err| *count += err.problem_count)?;
+        .inspect_err(|err| *count += err.problem_count())?;
     *count += problems.len();
     Ok(value)
 }

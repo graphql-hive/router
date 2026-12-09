@@ -25,13 +25,13 @@ pub fn decompress(data: &[u8], algorithm: CompressionAlgorithm) -> Option<Vec<u8
     .ok()
 }
 
-pub(crate) enum LimitedDecodeError {
+pub enum LimitedDecodeError {
     Invalid,
     SizeLimit,
     Timeout,
 }
 
-pub(crate) fn decompress_limited(
+pub fn decompress_limited(
     data: &[u8],
     algorithm: CompressionAlgorithm,
     limit: usize,

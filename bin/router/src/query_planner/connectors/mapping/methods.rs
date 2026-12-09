@@ -1,5 +1,4 @@
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 use heck::ToLowerCamelCase;
 use serde_json::{json, Map, Number, Value};
@@ -70,7 +69,7 @@ impl Eval<'_> {
                         None => Some(data.clone()),
                     };
                     if let Some(value) = value {
-                        self.locals.push((name.clone(), Rc::new(value)));
+                        self.bind_local(name.clone(), value);
                     }
                 } else {
                     fail(
@@ -99,7 +98,7 @@ impl Eval<'_> {
                     } else {
                         scope
                     };
-                    let start = self.problems.len();
+                    let start = self.problem_checkpoint();
                     let result = self.expr(expr, input);
                     if method == Map {
                         if array.is_some() {
@@ -456,8 +455,12 @@ impl Eval<'_> {
                                     for _ in fields.keys() {
                                         fail(self, "ignored an unknown error field");
                                     }
-                                    self.problem(ProblemKind::Error, message, scope.input_path);
-                                    self.problems.last_mut().unwrap().extensions = extensions;
+                                    self.problem_with_extensions(
+                                        ProblemKind::Error,
+                                        message,
+                                        scope.input_path,
+                                        extensions,
+                                    );
                                 } else {
                                     fail(self, "requires error extensions to be an object");
                                 }

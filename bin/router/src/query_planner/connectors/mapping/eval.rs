@@ -135,16 +135,34 @@ impl<'a> Scope<'a> {
 
 pub(super) struct Eval<'a> {
     variables: &'a Variables<'a>,
-    pub(super) locals: Vec<(String, Rc<Value>)>,
-    pub(super) problems: Vec<Problem>,
+    locals: Vec<(String, Rc<Value>)>,
+    problems: Vec<Problem>,
 }
 
 impl Eval<'_> {
+    pub(super) fn bind_local(&mut self, name: String, value: Value) {
+        self.locals.push((name, Rc::new(value)));
+    }
+
+    pub(super) fn problem_checkpoint(&self) -> usize {
+        self.problems.len()
+    }
+
     pub(super) fn problem(
         &mut self,
         kind: ProblemKind,
         message: impl Into<String>,
         input_path: &InputPath<'_>,
+    ) {
+        self.problem_with_extensions(kind, message, input_path, None);
+    }
+
+    pub(super) fn problem_with_extensions(
+        &mut self,
+        kind: ProblemKind,
+        message: impl Into<String>,
+        input_path: &InputPath<'_>,
+        extensions: Option<Value>,
     ) {
         let mut path = Vec::new();
         input_path.append(&mut path);
@@ -153,7 +171,7 @@ impl Eval<'_> {
             message: message.into(),
             input_path: path,
             output_path: Vec::new(),
-            extensions: None,
+            extensions,
         });
     }
 

@@ -216,34 +216,44 @@ fn compile_response_header_rules(
     Ok(response_actions)
 }
 
-pub(crate) struct HeaderMatchSpecResult {
-    pub(super) header_names: Vec<HeaderName>,
-    pub(super) include_regex: Option<meta::Regex>,
-    pub(super) exclude_regex: Option<meta::Regex>,
+pub(super) struct HeaderMatchSpecResult {
+    header_names: Vec<HeaderName>,
+    include_regex: Option<meta::Regex>,
+    exclude_regex: Option<meta::Regex>,
     rename_header: Option<HeaderName>,
     default_header_value: Option<http::HeaderValue>,
+}
+
+impl HeaderMatchSpecResult {
+    pub(super) fn matches(&self, name: &HeaderName) -> bool {
+        // named path has no exclude at runtime, so exclude can only
+        // negate a regex match, never a named match
+        self.header_names.contains(name)
+            || (self
+                .include_regex
+                .as_ref()
+                .is_some_and(|re| re.is_match(name.as_str()))
+                && !self
+                    .exclude_regex
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(name.as_str())))
+    }
+
+    pub(super) fn single_name(&self) -> Option<&HeaderName> {
+        match self.header_names.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
 }
 
 fn validate_cache_control(
     spec: &HeaderMatchSpecResult,
     algorithm: config::AggregationAlgo,
 ) -> Result<(), HeaderRuleCompileError> {
-    // named path has no exclude at runtime, so exclude can only
-    // negate a regex match, never a named match
-    let named_includes = spec
-        .header_names
-        .iter()
-        .any(|n| n.as_str() == "cache-control");
-    let regex_includes = spec
-        .include_regex
-        .as_ref()
-        .is_some_and(|re| re.is_match("cache-control"));
-    let regex_excludes = spec
-        .exclude_regex
-        .as_ref()
-        .is_some_and(|re| re.is_match("cache-control"));
-    let will_propagate = named_includes || (regex_includes && !regex_excludes);
-    if !matches!(algorithm, config::AggregationAlgo::Append) && will_propagate {
+    if !matches!(algorithm, config::AggregationAlgo::Append)
+        && spec.matches(&http::header::CACHE_CONTROL)
+    {
         return Err(HeaderRuleCompileError::CacheControlRequiresAppend);
     }
     Ok(())

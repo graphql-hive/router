@@ -58,8 +58,8 @@ use super::{
     error::SubgraphExecutorError,
     http::{accept_encoding_header, acquire_slot, endpoint_host_port, HttpClientProvider},
     map::{
-        compile_duration_or_expression, http_origin, ConnectorOperationState,
-        SubgraphCircuitBreaker,
+        compile_duration_or_expression, http_origin, resolve_timeout, BudgetAdmission,
+        ConnectorOperationState, SubgraphCircuitBreaker,
     },
 };
 
@@ -71,7 +71,7 @@ pub(super) struct ConnectorExecutor {
     override_url: Option<Uri>,
     mapping_config: Value,
     env: Value,
-    pub(super) service: String,
+    service: String,
     coordinate: String,
     schema: Arc<SchemaMetadata>,
     arguments: Vec<schema::InputValue>,
@@ -87,7 +87,7 @@ pub(super) struct ConnectorExecutor {
     circuit_breaker: Option<SubgraphCircuitBreaker>,
     budget: Option<(BudgetKey, usize)>,
     response_size_limit: Option<usize>,
-    pub(super) request_timeout: Option<DurationOrProgram>,
+    request_timeout: Option<DurationOrProgram>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -152,8 +152,25 @@ struct Invocation<'a> {
 }
 
 impl ConnectorExecutor {
-    pub(super) fn has_http(&self) -> bool {
-        self.connector.http.is_some()
+    pub(super) fn service(&self) -> &str {
+        &self.service
+    }
+
+    pub(super) fn resolve_request_timeout(
+        &self,
+        global_timeout: &DurationOrProgram,
+        client_request: &ClientRequestDetails<'_>,
+    ) -> Result<Option<Duration>, SubgraphExecutorError> {
+        if self.connector.http.is_none() {
+            return Ok(None);
+        }
+        resolve_timeout(global_timeout, client_request, None)
+            .and_then(|default| match &self.request_timeout {
+                Some(timeout) => resolve_timeout(timeout, client_request, Some(default)),
+                None => Ok(default),
+            })
+            .map(Some)
+            .map_err(|_| connector_error("Could not resolve connector request timeout"))
     }
 
     pub(super) fn operation_span(&self) -> tracing::Span {
@@ -172,10 +189,7 @@ impl ConnectorExecutor {
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
         let parsed;
-        let document = match state
-            .parsed_fetches
-            .and_then(|fetches| fetches.get(request.query))
-        {
+        let document = match state.parsed_fetch(request.query) {
             Some(document) => document.as_ref(),
             None => {
                 parsed = parse_operation(request.query);
@@ -586,21 +600,7 @@ impl ConnectorExecutor {
         })?;
         drop(problems);
         if let Some((key, limit)) = &self.budget {
-            let (rejected, first) = {
-                let mut admitted = invocation
-                    .operation
-                    .admitted
-                    .lock()
-                    .expect("connector budget lock");
-                let (count, logged) = admitted.entry(key.clone()).or_default();
-                if *count < *limit {
-                    *count += 1;
-                    (false, false)
-                } else {
-                    (true, !std::mem::replace(logged, true))
-                }
-            };
-            if rejected {
+            if let BudgetAdmission::Rejected { first } = invocation.operation.admit(key, *limit) {
                 if first {
                     tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, source = self.source.as_ref().map(|source| source.name.as_str()), "connector request budget exhausted");
                 }
@@ -786,20 +786,13 @@ impl ConnectorExecutor {
         if let Some(breaker) = &self.circuit_breaker {
             let mut result = None;
             let status = breaker
-                .recloser
                 .call(async {
                     let fetched = send.await;
-                    let is_failure_status = |status| {
-                        breaker
-                            .error_status_codes
-                            .iter()
-                            .any(|code| code.matches(status))
-                    };
                     let failed = match &fetched {
-                        Ok((parts, _)) => is_failure_status(parts.status),
+                        Ok((parts, _)) => breaker.is_failure_status(parts.status),
                         Err((ConnectorFailure::ResponseSizeLimit, status)) => status
                             .and_then(|status| http::StatusCode::from_u16(status).ok())
-                            .is_some_and(is_failure_status),
+                            .is_some_and(|status| breaker.is_failure_status(status)),
                         Err(_) => true,
                     };
                     result = Some(fetched);
