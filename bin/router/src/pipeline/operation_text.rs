@@ -1,0 +1,384 @@
+//! Texts worked out from the client's operation: the minified text (usage reporting, spans) and
+//! the operation hash Hive's usage reporting expects.
+//!
+//! The hash is the same as the Hive SDK's: the document with its literals blanked and aliases dropped, then
+//! sorted, minified and md5'd. Each step below keeps the SDK's quirks (what it sorts and what it
+//! leaves alone), as the hash has to come out the same.
+
+use std::cmp::Ordering;
+use std::mem::size_of;
+
+use graphql_tools::parser::query as gt;
+
+use crate::query_planner::planner::doc::{Def, Dir, Doc, OpKind, Range, Sel, Ty, Value};
+use crate::query_planner::planner::lex::{Lex, Tk};
+
+/// The text without comments and spaces it doesn't need, the same as graphql-tools'
+/// `minify_query`: tokens as written, a space only between two that aren't punctuation
+pub fn minify(text: &str) -> String {
+    let mut out = Out {
+        text: String::with_capacity(text.len()),
+        word_last: false,
+    };
+    let mut lexer = Lex::new(text);
+    while lexer.tk != Tk::Eof {
+        let token = &text[lexer.start..lexer.end];
+        match lexer.tk {
+            Tk::P(_) | Tk::Spread => out.punct(token),
+            _ => out.word(token),
+        }
+        lexer.bump();
+    }
+    out.text
+}
+
+pub fn hive_operation_hash(doc: &Doc<'_>) -> String {
+    format!("{:x}", md5::compute(normalized(doc)))
+}
+
+/// The text the hash is taken of
+fn normalized(doc: &Doc<'_>) -> String {
+    let mut out = Out::default();
+    let mut defs: Vec<Slot<Def, DEF_PAD>> = doc.defs.iter().map(|&def| Slot::new(def)).collect();
+    defs.sort_unstable_by(|a, b| match (&a.item, &b.item) {
+        // operations keep their order
+        (Def::Op(_), Def::Op(_)) => Ordering::Equal,
+        (Def::Frag(a), Def::Frag(b)) => {
+            doc.frags[*a as usize].name.cmp(doc.frags[*b as usize].name)
+        }
+        (Def::Op(_), Def::Frag(_)) => Ordering::Less,
+        (Def::Frag(_), Def::Op(_)) => Ordering::Greater,
+    });
+    for def in defs {
+        match def.item {
+            Def::Op(i) => out.op(doc, i as usize),
+            Def::Frag(i) => out.fragment(doc, i as usize),
+        }
+    }
+    out.text
+}
+
+/// Writes tokens the way graphql-tools' minifier spaces them: a space only between two tokens
+/// that aren't punctuation
+#[derive(Default)]
+struct Out {
+    text: String,
+    word_last: bool,
+}
+
+impl Out {
+    fn word(&mut self, word: &str) {
+        if self.word_last {
+            self.text.push(' ');
+        }
+        self.text.push_str(word);
+        self.word_last = true;
+    }
+
+    fn punct(&mut self, punct: &str) {
+        self.text.push_str(punct);
+        self.word_last = false;
+    }
+
+    fn op(&mut self, doc: &Doc<'_>, i: usize) {
+        let op = &doc.ops[i];
+        let keyword = match op.kind {
+            OpKind::Shorthand => return self.set(doc, op.set),
+            OpKind::Query => "query",
+            OpKind::Mutation => "mutation",
+            OpKind::Subscription => "subscription",
+        };
+        self.word(keyword);
+        if let Some(name) = op.name {
+            self.word(name);
+        }
+        // graphql-tools prints an anonymous subscription without its variables
+        let anonymous_subscription = op.kind == OpKind::Subscription && op.name.is_none();
+        let mut vars: Vec<_> = doc.vars(op.vars).iter().collect();
+        if !vars.is_empty() && !anonymous_subscription {
+            vars.sort_unstable_by(|a, b| a.name.cmp(b.name));
+            self.punct("(");
+            for var in vars {
+                self.punct("$");
+                self.word(var.name);
+                self.punct(":");
+                self.ty(&var.ty);
+                if let Some(default) = &var.default {
+                    self.punct("=");
+                    self.value(default);
+                }
+            }
+            self.punct(")");
+        }
+        self.directives(doc, op.dirs, true, true);
+        self.set(doc, op.set);
+    }
+
+    fn fragment(&mut self, doc: &Doc<'_>, i: usize) {
+        let fragment = &doc.frags[i];
+        self.word("fragment");
+        self.word(fragment.name);
+        self.word("on");
+        self.word(fragment.cond);
+        // sorted by name, their arguments as written
+        self.directives(doc, fragment.dirs, true, false);
+        self.set(doc, fragment.set);
+    }
+
+    fn set(&mut self, doc: &Doc<'_>, set: Range) {
+        let mut sels: Vec<Slot<Sel, SEL_PAD>> =
+            doc.set(set).iter().map(|&sel| Slot::new(sel)).collect();
+        sels.sort_unstable_by(|a, b| match (&a.item, &b.item) {
+            (Sel::Field(a), Sel::Field(b)) => doc.fields[*a as usize]
+                .name
+                .cmp(doc.fields[*b as usize].name),
+            (Sel::Spread(a), Sel::Spread(b)) => doc.spreads[*a as usize]
+                .name
+                .cmp(doc.spreads[*b as usize].name),
+            (a, b) => kind(a).cmp(&kind(b)),
+        });
+        self.punct("{");
+        for sel in sels {
+            match sel.item {
+                Sel::Field(i) => {
+                    // the alias is dropped
+                    let field = &doc.fields[i as usize];
+                    self.word(field.name);
+                    self.arguments(doc, field.args, true);
+                    self.directives(doc, field.dirs, true, true);
+                    if field.set.0 != field.set.1 {
+                        self.set(doc, field.set);
+                    }
+                }
+                Sel::Inline(i) => {
+                    let inline = &doc.inlines[i as usize];
+                    self.punct("...");
+                    if let Some(cond) = inline.cond {
+                        self.word("on");
+                        self.word(cond);
+                    }
+                    self.directives(doc, inline.dirs, true, true);
+                    self.set(doc, inline.set);
+                }
+                Sel::Spread(i) => {
+                    // a spread's directives stay as written
+                    let spread = &doc.spreads[i as usize];
+                    self.punct("...");
+                    self.word(spread.name);
+                    self.directives(doc, spread.dirs, false, false);
+                }
+            }
+        }
+        self.punct("}");
+    }
+
+    fn directives(&mut self, doc: &Doc<'_>, dirs: Range, sort: bool, sort_args: bool) {
+        let mut dirs: Vec<Slot<&Dir<'_>, DIR_PAD>> = doc.dirs(dirs).iter().map(Slot::new).collect();
+        if sort {
+            dirs.sort_unstable_by(|a, b| a.item.name.cmp(b.item.name));
+        }
+        for Slot { item: dir, .. } in dirs {
+            self.punct("@");
+            self.word(dir.name);
+            self.arguments(doc, dir.args, sort_args);
+        }
+    }
+
+    fn arguments(&mut self, doc: &Doc<'_>, args: Range, sort: bool) {
+        let mut args: Vec<_> = doc.args(args).iter().collect();
+        if args.is_empty() {
+            return;
+        }
+        if sort {
+            args.sort_unstable_by(|a, b| a.name.cmp(b.name));
+        }
+        self.punct("(");
+        for arg in args {
+            self.word(arg.name);
+            self.punct(":");
+            self.value(&arg.value);
+        }
+        self.punct(")");
+    }
+
+    /// Literals blanked: numbers are 0, strings empty; the rest as written
+    fn value(&mut self, value: &Value<'_>) {
+        match value {
+            Value::Var(name) => {
+                self.punct("$");
+                self.word(name);
+            }
+            Value::Int(_) | Value::Float(_) => self.word("0"),
+            Value::Str(_) => self.word("\"\""),
+            Value::Bool(true) => self.word("true"),
+            Value::Bool(false) => self.word("false"),
+            Value::Null => self.word("null"),
+            Value::Enum(name) => self.word(name),
+            Value::List(items) => {
+                self.punct("[");
+                items.iter().for_each(|item| self.value(item));
+                self.punct("]");
+            }
+            Value::Object(fields) => {
+                self.punct("{");
+                for (key, item) in fields {
+                    self.word(key);
+                    self.punct(":");
+                    self.value(item);
+                }
+                self.punct("}");
+            }
+        }
+    }
+
+    fn ty(&mut self, ty: &Ty) {
+        match ty {
+            Ty::Named(name) => self.word(name),
+            Ty::List(inner) => {
+                self.punct("[");
+                self.ty(inner);
+                self.punct("]");
+            }
+            Ty::NonNull(inner) => {
+                self.ty(inner);
+                self.punct("!");
+            }
+        }
+    }
+}
+
+/// An item padded to the size of the graphql-tools node the SDK sorts in its place. The SDK sorts
+/// with `sort_unstable_by`, and two items it compares as equal (two inline fragments, a
+/// repeated directive) come out in an order that depends on the sort routine, which std picks
+/// by the element's size and whether it's `Copy`. Same size, not `Copy`: same order.
+struct Slot<T, const PAD: usize> {
+    item: T,
+    _pad: [u8; PAD],
+}
+
+impl<T, const PAD: usize> Slot<T, PAD> {
+    fn new(item: T) -> Self {
+        Self {
+            item,
+            _pad: [0; PAD],
+        }
+    }
+}
+
+const SEL_PAD: usize = size_of::<gt::Selection<'static, String>>() - size_of::<Sel>();
+const DEF_PAD: usize = size_of::<gt::Definition<'static, String>>() - size_of::<Def>();
+const DIR_PAD: usize = size_of::<gt::Directive<'static, String>>() - size_of::<&Dir<'static>>();
+const _: () = {
+    assert!(size_of::<Slot<Sel, SEL_PAD>>() == size_of::<gt::Selection<'static, String>>());
+    assert!(size_of::<Slot<Def, DEF_PAD>>() == size_of::<gt::Definition<'static, String>>());
+    assert!(
+        size_of::<Slot<&Dir<'static>, DIR_PAD>>() == size_of::<gt::Directive<'static, String>>()
+    );
+};
+
+/// graphql-tools' order between kinds of selections
+fn kind(sel: &Sel) -> u8 {
+    match sel {
+        Sel::Spread(_) => 1,
+        Sel::Inline(_) => 2,
+        Sel::Field(_) => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{minify, normalized};
+    use crate::pipeline::validation::fast::to_graphql_tools;
+    use crate::query_planner::planner::doc::parse;
+    use graphql_tools::parser::minify_query;
+    use hive_console_sdk::agent::utils::normalize_operation;
+
+    /// What the hash was taken of before: the SDK's normalization over graphql-tools' document
+    fn sdk_normalized(text: &str) -> String {
+        let document = to_graphql_tools(&parse(text).unwrap());
+        let normalized = normalize_operation(&document);
+        minify_query(normalized.to_string().as_ref()).unwrap()
+    }
+
+    fn same(text: &str) {
+        assert_eq!(normalized(&parse(text).unwrap()), sdk_normalized(text));
+        assert_eq!(minify(text), minify_query(text).unwrap());
+    }
+
+    #[test]
+    fn same_hash_as_the_sdk() {
+        for text in [
+            "{ b a }",
+            "query { b: a c(x: 1, a: \"s\") @skip(if: true) @include(if: $v) }",
+            "query Q($b: Int = 3, $a: [String!]! = [\"x\"]) @z(b: 1, a: 2) @a { f(o: {z: 1.5, a: \"\\u0041\"}, l: [1, 2.0, null, ENUM, true]) }",
+            "mutation M { b a(x: 1) { c } }",
+            "subscription ($a: Int, $b: Int) { s(a: $a) }",
+            "subscription S($b: Int, $a: Int) { s(a: $a) }",
+            "query { ...B @d(b: 1, a: \"x\") ...A ... on T @z @a(b: 1, a: 2) { y x } ... { w } f }",
+            "fragment B on T @z(b: 1, a: 2) @a { z a } fragment A on T { b } query { ...A ...B } { x }",
+            "query A { a } query B { b } fragment F on T { f }",
+            r#"{ f(a: """block
+              string""") }"#,
+            "# a comment\n{ f(a: -1.5e3, b: \"x\\\"y\", c: [ 1 , 2 ]) , g }",
+        ] {
+            same(text);
+        }
+    }
+
+    /// Long runs of selections the SDK sorts as equal, past the small-sort sizes
+    #[test]
+    fn same_order_for_many_ties() {
+        for count in [3, 9, 17, 33, 70] {
+            let mut text = String::from("query Q @r @r(a: 1) @r(b: 2) { ");
+            for i in (0..count).rev() {
+                text.push_str(&format!(
+                    "... on T{} @r(x: {i}) @r @q {{ f{} }} g{} ...F{} ",
+                    i % 7,
+                    i % 5,
+                    i % 3,
+                    i % 4
+                ));
+            }
+            text.push_str("} ");
+            for i in 0..4 {
+                text.push_str(&format!(
+                    "fragment F{i} on T @r @r(a: 1) {{ x }} query Q{i} {{ a }} "
+                ));
+            }
+            same(&text);
+        }
+    }
+
+    /// Every operation file in the repo
+    #[test]
+    fn same_hash_for_the_repo_operations() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let mut stack = vec![std::path::PathBuf::from(root)];
+        let mut checked = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if path.is_dir() {
+                    if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".graphql") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                if parse(&text).is_err() {
+                    continue;
+                }
+                same(&text);
+                checked += 1;
+            }
+        }
+        assert!(checked > 5, "only {checked} operation files");
+    }
+}

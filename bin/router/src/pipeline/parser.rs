@@ -9,6 +9,7 @@ use crate::executor::hooks::on_graphql_parse::{
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
+use crate::pipeline::operation_text::{hive_operation_hash, minify};
 use crate::pipeline::validation::fast::to_graphql_tools;
 use crate::query_planner::planner::doc::{OpKind, Parsed};
 use crate::query_planner::planner::lex::{Lex, Tk};
@@ -19,17 +20,15 @@ use crate::query_planner::utils::parsing::{
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::{GraphQLParseSpan, GraphQLSpanOperationIdentity};
 use combine::easy::Info;
-use graphql_tools::parser::minify_query;
 use graphql_tools::parser::query::Document;
 use graphql_tools::validation::utils::ValidationError;
-use hive_console_sdk::agent::utils::normalize_operation as hive_sdk_normalize_operation;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};
 use crate::pipeline::error::{InternalPipelineError, ParserCacheError, PipelineError};
 use crate::pipeline::execution_request::GetQueryStr;
 use crate::shared_state::RouterSharedState;
-use tracing::{debug, error, warn, Instrument};
+use tracing::{debug, warn, Instrument};
 
 #[derive(Clone)]
 pub struct ParseCacheEntry {
@@ -131,17 +130,8 @@ pub async fn parse_operation_with_cache(
                     .plugins
                     .is_some()
                     .then(|| Arc::new(to_graphql_tools(parsed.doc())));
-                let minified_arc = Arc::new(minify_query(query_str).map_err(|err| {
-                    error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify parsed GraphQL operation");
-
-                    ParserCacheError::MinifyError(err.to_string())
-                })?);
-                // the Hive hash is worked out on graphql-tools' document, built just for it
-                // when no plugin needs it kept
-                let hive_operation_hash = match &document {
-                    Some(document) => hive_hash(document)?,
-                    None => hive_hash(&to_graphql_tools(parsed.doc()))?,
-                };
+                let minified_arc = Arc::new(minify(query_str));
+                let hive_operation_hash = hive_operation_hash(parsed.doc());
 
                 Ok(ParseCacheEntry {
                     parsed,
@@ -261,16 +251,6 @@ fn token_count(query: &str) -> usize {
         lexer.bump();
     }
     count
-}
-
-fn hive_hash(document: &Document<'static, String>) -> Result<String, ParserCacheError> {
-    let normalized = hive_sdk_normalize_operation(document);
-    let minified = minify_query(normalized.to_string().as_ref()).map_err(|err| {
-        error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify GraphQL operation normalized for Hive SDK");
-
-        ParserCacheError::MinifyError(err.to_string())
-    })?;
-    Ok(format!("{:x}", md5::compute(minified)))
 }
 
 fn graphql_tools_parse(

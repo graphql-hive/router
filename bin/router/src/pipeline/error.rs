@@ -206,10 +206,6 @@ pub enum InternalPipelineError {
     #[strum(serialize = "QUERY_PLAN_BUILD_FAILED")]
     QueryPlanBuildFailed(&'static str),
 
-    #[error("Failed to minify parsed GraphQL operation: {0}")]
-    #[strum(serialize = "GRAPHQL_PARSE_MINIFY_FAILED")]
-    FailedToMinifyParsedOperation(String),
-
     #[error("No supergraph available yet, unable to process request")]
     #[strum(serialize = "NO_SUPERGRAPH_AVAILABLE")]
     NoSupergraphAvailable {
@@ -356,8 +352,6 @@ impl From<RouterSupergraphRuntimeError> for PipelineError {
 pub enum ParserCacheError {
     #[error("Failed to parse GraphQL operation: {0}")]
     ParseError(Arc<graphql_tools::parser::query::ParseError>),
-    #[error("Failed to minify parsed GraphQL operation: {0}")]
-    MinifyError(String),
     #[error("Validation errors")]
     ValidationErrors(Arc<Vec<ValidationError>>),
     /// graphql-tools' parser takes the text, the router's doesn't
@@ -370,9 +364,6 @@ impl From<Arc<ParserCacheError>> for PipelineError {
         match value.as_ref() {
             ParserCacheError::ParseError(err) => {
                 ClientPipelineError::FailedToParseOperation(err.clone()).into()
-            }
-            ParserCacheError::MinifyError(err) => {
-                InternalPipelineError::FailedToMinifyParsedOperation(err.clone()).into()
             }
             ParserCacheError::ValidationErrors(errs) => {
                 ClientPipelineError::ValidationErrors(errs.clone()).into()

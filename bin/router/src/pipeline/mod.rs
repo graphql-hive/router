@@ -111,6 +111,7 @@ pub mod long_lived_client_limit;
 pub mod multipart_subscribe;
 pub mod normalize;
 pub(crate) mod operation;
+pub mod operation_text;
 pub mod parser;
 pub mod persisted_documents;
 pub mod progressive_override;
