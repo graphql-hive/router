@@ -4,7 +4,6 @@ use std::sync::Arc;
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::executor::variables::VariableDefinition;
-use crate::query_planner::ast::normalization::error::NormalizationError;
 use crate::query_planner::planner::doc::{Dir, Doc, Op, OpKind, Parsed, Range, Sel, Value};
 use crate::query_planner::planner::extract::{extract, ExtractedArgument};
 use crate::query_planner::state::supergraph_state::OperationKind;
@@ -18,6 +17,22 @@ use crate::pipeline::error::PipelineError;
 use crate::pipeline::parser::GraphQLParserPayload;
 use crate::schema_state::{RouterSupergraphRuntime, SchemaState};
 use tracing::Instrument;
+
+/// Why the request's operation can't be picked out of its document
+#[derive(Debug, thiserror::Error)]
+pub enum NormalizationError {
+    #[error("Expected a transformed operation, but found none.")]
+    ExpectedTransformedOperationNotFound,
+
+    #[error("Multiple operations found matching the criteria.")]
+    MultipleMatchingOperationsFound,
+
+    #[error("Specified operation '{operation_name}' not found.")]
+    SpecifiedOperationNotFound { operation_name: String },
+
+    #[error("An operation was expected, but none were present.")]
+    OperationNotFound,
+}
 
 /// What the later stages need to know about the operation a request runs, worked out once per
 /// operation off the client's parse

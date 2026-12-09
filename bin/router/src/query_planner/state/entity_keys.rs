@@ -1,8 +1,9 @@
 use ahash::HashMap;
 
+use graphql_tools::parser::query::Selection;
+
 use crate::query_planner::{
-    ast::selection_item::SelectionItem, federation_spec::FederationRules,
-    state::supergraph_state::SupergraphState,
+    federation_spec::FederationRules, state::supergraph_state::SupergraphState,
 };
 
 /// The top-level fields of one resolvable `@key`, without `__typename`: `id` and `org` for
@@ -31,19 +32,19 @@ impl EntityKeys {
                 let Some(subgraph) = supergraph.known_subgraphs.get(&join_type.graph_id) else {
                     continue;
                 };
-                let selection =
-                    FederationRules::parse_key(supergraph, &join_type.graph_id, type_name, key);
-                let fields = selection
-                    .selection_set
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        SelectionItem::Field(field) if !field.is_typename() => {
-                            Some(field.name.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect();
+                // a key is plain fields, as written: no fragments, aliases or directives
+                let Some(selection) = FederationRules::parse_field_set(key) else {
+                    continue;
+                };
+                let mut fields: KeyFields = Vec::new();
+                for item in &selection.items {
+                    let Selection::Field(field) = item else {
+                        continue;
+                    };
+                    if field.name != "__typename" && !fields.contains(&field.name) {
+                        fields.push(field.name.clone());
+                    }
+                }
 
                 subgraphs
                     .entry(subgraph.clone())

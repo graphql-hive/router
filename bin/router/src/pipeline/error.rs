@@ -14,7 +14,7 @@ use crate::executor::{
     response::graphql_error::GraphQLError,
 };
 use crate::http_utils::body::ReadBodyStreamError;
-use crate::query_planner::ast::normalization::error::NormalizationError;
+use crate::pipeline::normalize::NormalizationError;
 use crate::telemetry::logging::{summary, targets};
 use futures_util::stream;
 use graphql_tools::validation::utils::ValidationError;

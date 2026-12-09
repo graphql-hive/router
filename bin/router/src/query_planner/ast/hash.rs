@@ -586,42 +586,22 @@ mod tests {
         assert_eq!(ast_hash(&create_test_operation()), ast_hash(&renamed));
     }
 
-    /// These two operations differ after normalization (`name` for `User` only vs
-    /// `name` for every `Node`) and must not share a plan.
+    /// `name` inside the fragment (for `User` only) and outside it (for every `Node`) are
+    /// different operations and must not share a plan.
     #[test]
     fn test_hash_distinguishes_inline_fragment_boundaries() {
-        use crate::query_planner::ast::normalization::normalize_operation;
-        use crate::query_planner::state::supergraph_state::SupergraphState;
-        use crate::query_planner::utils::parsing::parse_schema;
         use graphql_tools::parser::parse_query;
 
-        let schema = parse_schema(
-            r#"
-            interface Node { id: ID! name: String }
-            type User implements Node { id: ID! name: String }
-            type Post implements Node { id: ID! name: String }
-            type Query { node: Node }
-            "#,
-        );
-        let supergraph = SupergraphState::new(&schema);
-        let normalize = |query: &str| {
-            normalize_operation(
-                &supergraph,
-                &parse_query(query).expect("to parse").into_static(),
-                None,
-            )
-            .expect("to normalize")
-            .operation
+        let operation = |query: &str| {
+            let parsed = parse_query(query).expect("to parse").into_static();
+            crate::query_planner::fast::client_document(&parsed)
+                .expect("the router's AST to hold it")
+                .operation
         };
 
-        let name_inside = normalize("{ node { ... on User { id name } } }");
-        let name_outside = normalize("{ node { ... on User { id } name } }");
+        let name_inside = operation("{ node { ... on User { id name } } }");
+        let name_outside = operation("{ node { ... on User { id } name } }");
 
-        assert_ne!(
-            name_inside.to_string(),
-            name_outside.to_string(),
-            "normalization must keep the operations distinct"
-        );
         assert_ne!(
             ast_hash(&name_inside),
             ast_hash(&name_outside),

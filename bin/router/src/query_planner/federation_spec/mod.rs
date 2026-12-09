@@ -1,14 +1,6 @@
 use graphql_tools::parser::{
     parse_query,
-    query::{Definition, OperationDefinition, Selection, SelectionSet, TypeCondition},
-};
-
-use crate::query_planner::{
-    ast::{
-        normalization::{context::RootTypes, normalize_operation_mut},
-        type_aware_selection::TypeAwareSelection,
-    },
-    state::supergraph_state::{SupergraphDefinition, SupergraphState},
+    query::{Definition, OperationDefinition, Selection, SelectionSet},
 };
 
 pub(crate) mod definitions;
@@ -27,45 +19,6 @@ pub(crate) mod join_implements;
 pub(crate) mod join_owner;
 pub(crate) mod join_type;
 pub(crate) mod join_union;
-
-fn normalize_fields_argument_value_mut(
-    supergraph: &SupergraphState,
-    graph_id: &str,
-    type_name: &str,
-    fields_str: &str,
-) -> SelectionSet<'static, String> {
-    let selection_set_str = format!("{{{fields_str}}}");
-    // TODO: Far from ideal, but we can use the graphql_parser here to get it parsed for us
-    let mut parsed_doc = parse_query(&selection_set_str).unwrap().into_static();
-
-    normalize_operation_mut(
-        supergraph,
-        &mut parsed_doc,
-        None,
-        Some(RootTypes {
-            query: Some(type_name),
-            mutation: supergraph.mutation_type.as_deref(),
-            subscription: supergraph.subscription_type.as_deref(),
-        }),
-        Some(graph_id),
-    )
-    .unwrap_or_else(|err| panic!("Normalization error: {err}"));
-
-    match parsed_doc
-        .definitions
-        .first()
-        .expect("failed to parse selection set")
-    {
-        Definition::Operation(OperationDefinition::SelectionSet(selection_set)) => {
-            selection_set.to_owned()
-        }
-        _ => {
-            unreachable!(
-                "Internal error: 'fields' string '{{...}}' did not result in a SelectionSet"
-            )
-        }
-    }
-}
 
 /// Walks a `sizedFields` selection set top-down, enforcing exactly one field per
 /// level and rejecting fragments, appending each field name to `path`.
@@ -113,66 +66,6 @@ impl FederationRules {
         }
     }
 
-    pub fn parse_key<'a>(
-        supergraph: &SupergraphState,
-        graph_id: &'a str,
-        type_name: &'a str,
-        key: &str,
-    ) -> TypeAwareSelection<'a> {
-        let selection_set =
-            normalize_fields_argument_value_mut(supergraph, graph_id, type_name, key);
-        TypeAwareSelection {
-            type_name,
-            selection_set: selection_set.into(),
-        }
-    }
-
-    pub fn parse_context_selection<'a>(
-        supergraph: &SupergraphState,
-        graph_id: &str,
-        type_name: &'a str,
-        selection: &str,
-    ) -> TypeAwareSelection<'a> {
-        let selection = selection.trim();
-        let fields = if let Some(inner) = selection.strip_prefix('{') {
-            inner
-                .strip_suffix('}')
-                .expect("context selection must end with '}'")
-        } else {
-            selection
-        };
-        let mut selection_set =
-            normalize_fields_argument_value_mut(supergraph, graph_id, type_name, fields);
-        selection_set.items.retain(|selection| {
-            let Selection::InlineFragment(fragment) = selection else {
-                return true;
-            };
-            let Some(TypeCondition::On(condition)) = &fragment.type_condition else {
-                return true;
-            };
-            if condition == type_name {
-                return true;
-            }
-            match &supergraph.definitions[type_name] {
-                SupergraphDefinition::Object(_) => false,
-                SupergraphDefinition::Interface(_) => supergraph
-                    .interface_members(type_name)
-                    .is_some_and(|members| members.contains(condition)),
-                SupergraphDefinition::Union(union) => union.types.contains(condition),
-                _ => false,
-            }
-        });
-        TypeAwareSelection {
-            type_name,
-            selection_set: selection_set.into(),
-        }
-    }
-
-    /// Parses a single `@listSize(sizedFields: [...])` entry, written in
-    /// selection-set form, into the flat field path it points at:
-    ///
-    /// - `"field"` → `["field"]`
-    /// - `"field { nested }"` → `["field", "nested"]`
     pub fn parse_list_size_sized_fields(
         sized_fields_selection: &str,
     ) -> Result<Vec<String>, String> {
@@ -198,11 +91,8 @@ impl FederationRules {
 #[cfg(test)]
 mod tests {
     use crate::query_planner::{
-        ast::selection_item::SelectionItem, state::supergraph_state::SupergraphState,
-        utils::parsing::parse_schema,
+        state::supergraph_state::SupergraphState, utils::parsing::parse_schema,
     };
-
-    use super::FederationRules;
 
     fn context_supergraph() -> SupergraphState {
         SupergraphState::new(&parse_schema(
@@ -252,94 +142,5 @@ mod tests {
         );
         assert_eq!(supergraph.contexts["subgraph__a"], ["A"]);
         assert_eq!(supergraph.contexts.len(), 2);
-    }
-
-    #[test]
-    fn parses_context_selection_with_outer_braces() {
-        let supergraph = context_supergraph();
-        let subgraph = "SUBGRAPH".to_string();
-        let parsed = FederationRules::parse_context_selection(
-            &supergraph,
-            &subgraph,
-            "A",
-            " \n { child { code } } \n ",
-        );
-        assert_eq!(
-            parsed,
-            FederationRules::parse_key(&supergraph, &subgraph, "A", &"child { code }".to_string())
-        );
-    }
-
-    #[test]
-    fn drops_context_branches_for_other_object_types() {
-        let supergraph = context_supergraph();
-        let subgraph = "SUBGRAPH".to_string();
-        let parsed = FederationRules::parse_context_selection(
-            &supergraph,
-            &subgraph,
-            "A",
-            " ... on A { child { code } } ... on B { other }",
-        );
-        assert_eq!(
-            parsed,
-            FederationRules::parse_key(&supergraph, &subgraph, "A", &"child { code }".to_string())
-        );
-        assert!(FederationRules::parse_context_selection(
-            &supergraph,
-            &subgraph,
-            "A",
-            " ... on B { other }",
-        )
-        .selection_set
-        .is_empty());
-    }
-
-    #[test]
-    fn drops_context_branches_outside_interface_and_union_members() {
-        let supergraph = context_supergraph();
-        let subgraph = "SUBGRAPH".to_string();
-        for type_name in ["Node", "Pair"] {
-            let parsed = FederationRules::parse_context_selection(
-                &supergraph,
-                &subgraph,
-                type_name,
-                " ... on A { child { code } } ... on B { other } ... on C { third }",
-            );
-            let conditions: Vec<&str> = parsed
-                .selection_set
-                .items
-                .iter()
-                .map(|item| match item {
-                    SelectionItem::InlineFragment(fragment) => fragment.type_condition.as_str(),
-                    _ => panic!("expected a type-conditioned selection"),
-                })
-                .collect();
-            assert_eq!(conditions, ["A", "B"]);
-        }
-    }
-
-    #[test]
-    fn normalizes_abstract_context_type_conditions() {
-        let supergraph = context_supergraph();
-        let subgraph = "SUBGRAPH".to_string();
-        let parsed = FederationRules::parse_context_selection(
-            &supergraph,
-            &subgraph,
-            "A",
-            " ... on Node { id }",
-        );
-        assert_eq!(parsed.type_name, "A");
-        assert_eq!(parsed.selection_set.items.len(), 1);
-        match &parsed.selection_set.items[0] {
-            SelectionItem::InlineFragment(fragment) => {
-                assert_eq!(fragment.type_condition, "A");
-                assert_eq!(
-                    fragment.selections,
-                    FederationRules::parse_key(&supergraph, &subgraph, "A", &"id".to_string())
-                        .selection_set
-                );
-            }
-            _ => panic!("expected a type-conditioned selection"),
-        }
     }
 }

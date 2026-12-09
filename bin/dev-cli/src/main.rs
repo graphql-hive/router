@@ -1,13 +1,9 @@
 use std::env;
 use std::process;
 
-use hive_router::executor::introspection::schema::SchemaWithMetadata;
-use hive_router::executor::projection::plan::ProjectionPlan;
-use hive_router::query_planner::ast::normalization::normalize_operation;
 use hive_router::query_planner::consumer_schema::ConsumerSchema;
 use hive_router::query_planner::fast::FastSchema;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
-use hive_router::query_planner::utils::parsing::parse_operation;
 use hive_router::query_planner::utils::parsing::parse_schema;
 
 fn main() {
@@ -42,27 +38,8 @@ fn main() {
                 println!("{}", fast.render(&query, 0).expect("failed to plan"));
             }
         }
-        "normalize" => {
-            let supergraph = SupergraphState::new(&parse_schema(&read(&args[2])));
-            let document =
-                normalize_operation(&supergraph, &parse_operation(&read(&args[3])), None).unwrap();
-            println!("{}", document.executable_operation());
-        }
-        "projection" => {
-            let parsed_schema = parse_schema(&read(&args[2]));
-            let supergraph = SupergraphState::new(&parsed_schema);
-            let document =
-                normalize_operation(&supergraph, &parse_operation(&read(&args[3])), None).unwrap();
-            let schema_metadata =
-                ConsumerSchema::new_from_supergraph(&parsed_schema, false).schema_metadata();
-            let (_, projection) =
-                ProjectionPlan::from_operation(document.executable_operation(), &schema_metadata);
-            println!("{projection}");
-        }
         _ => {
-            eprintln!(
-                "Unknown command. Available commands: consumer_schema, plan, normalize, projection"
-            );
+            eprintln!("Unknown command. Available commands: consumer_schema, plan");
             process::exit(1);
         }
     };

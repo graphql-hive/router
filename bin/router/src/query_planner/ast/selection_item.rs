@@ -1,7 +1,4 @@
-use crate::query_planner::{
-    ast::normalization::utils::extract_type_condition,
-    utils::pretty_display::{get_indent, PrettyDisplay},
-};
+use crate::query_planner::utils::pretty_display::{get_indent, PrettyDisplay};
 use graphql_tools::parser::query as query_ast;
 
 use super::selection_set::{DeferMarker, FieldSelection, InlineFragmentSelection, SelectionSet};
@@ -363,14 +360,12 @@ impl<'a, T: query_ast::Text<'a>> From<query_ast::InlineFragment<'a, T>>
 {
     fn from(value: query_ast::InlineFragment<'a, T>) -> Self {
         let directives: ExecutionDirectives = (&value.directives).into();
+        let query_ast::TypeCondition::On(type_condition) = value
+            .type_condition
+            .expect("an inline fragment the router reads has a type condition");
 
         Self {
-            type_condition: extract_type_condition(
-                &value
-                    .type_condition
-                    .expect("expected a type condition after normalization"),
-            )
-            .to_string(),
+            type_condition: type_condition.as_ref().to_string(),
             selections: value.selection_set.into(),
             skip_if: directives.skip_if,
             include_if: directives.include_if,

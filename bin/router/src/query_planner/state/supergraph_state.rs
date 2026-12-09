@@ -67,7 +67,6 @@ pub struct ProgressiveOverrides {
 type InterfaceObjectToSubgraphsMap = HashMap<String, HashSet<String>>;
 type InterfaceToObjectTypesMap = HashMap<String, BTreeSet<String>>;
 type AbstractPossibleTypesMap = HashMap<String, HashSet<String>>;
-type AbstractPossibleTypesBySubgraphMap = HashMap<String, AbstractPossibleTypesMap>;
 type DefinitionMap = HashMap<String, SupergraphDefinition>;
 
 /// Information about linked specifications used in the supergraph
@@ -217,8 +216,6 @@ pub struct SupergraphState {
     pub interface_to_object_types: InterfaceToObjectTypesMap,
     /// Abstract types (and objects) mapped to their possible concrete types across the supergraph.
     abstract_possible_types: AbstractPossibleTypesMap,
-    /// Abstract types (and objects) mapped to their possible concrete types by graph ID.
-    abstract_possible_types_by_subgraph: AbstractPossibleTypesBySubgraphMap,
     /// A pre-computed set of all progressive override labels in the supergraph
     pub progressive_overrides: ProgressiveOverrides,
     /// Maps each context name to the object, interface, or union types that declare it.
@@ -246,7 +243,7 @@ impl SupergraphState {
 
         let interface_to_object_types = Self::create_interface_to_object_types(&definitions);
 
-        let (abstract_possible_types, abstract_possible_types_by_subgraph) =
+        let abstract_possible_types =
             Self::create_abstract_possible_types(&definitions, &interface_to_object_types);
 
         let progressive_overrides = Self::extract_progressive_overrides(&definitions);
@@ -262,7 +259,6 @@ impl SupergraphState {
             interface_object_types_in_subgraphs,
             interface_to_object_types,
             abstract_possible_types,
-            abstract_possible_types_by_subgraph,
             progressive_overrides,
             contexts,
             known_subgraphs,
@@ -430,17 +426,6 @@ impl SupergraphState {
         self.abstract_possible_types.get(type_name)
     }
 
-    /// Possible concrete types for `type_name` in a subgraph, identified by its graph ID.
-    pub(crate) fn possible_types_in_subgraph(
-        &self,
-        type_name: &str,
-        graph_id: &str,
-    ) -> Option<&HashSet<String>> {
-        self.abstract_possible_types_by_subgraph
-            .get(graph_id)
-            .and_then(|types| types.get(type_name))
-    }
-
     pub fn field_return_type_name(&self, type_name: &str, field_name: &str) -> Option<&str> {
         if field_name == "__typename" {
             return Some("String");
@@ -499,91 +484,25 @@ impl SupergraphState {
     fn create_abstract_possible_types(
         definitions: &DefinitionMap,
         interface_to_object_types: &InterfaceToObjectTypesMap,
-    ) -> (AbstractPossibleTypesMap, AbstractPossibleTypesBySubgraphMap) {
+    ) -> AbstractPossibleTypesMap {
         let mut all = AbstractPossibleTypesMap::new();
-        let mut by_subgraph = AbstractPossibleTypesBySubgraphMap::new();
-
-        // Index each type's global possible types and create graph-local entries. Building the
-        // graph-local interface sets in a second pass avoids scanning every object once per
-        // interface.
         for (type_name, definition) in definitions {
-            match definition {
-                SupergraphDefinition::Object(object_type) => {
-                    let singleton = HashSet::from_iter([type_name.clone()]);
-                    all.insert(type_name.clone(), singleton.clone());
-
-                    for join_type in &object_type.join_type {
-                        by_subgraph
-                            .entry(join_type.graph_id.clone())
-                            .or_default()
-                            .insert(type_name.clone(), singleton.clone());
-                    }
-                }
-                SupergraphDefinition::Union(union_type) => {
-                    let global_members = union_type
-                        .union_members
-                        .iter()
-                        .map(|member| member.member.clone())
-                        .collect();
-                    all.insert(type_name.clone(), global_members);
-
-                    for join_type in &union_type.join_type {
-                        let members = union_type
-                            .union_members
-                            .iter()
-                            .filter(|member| member.graph == join_type.graph_id)
-                            .map(|member| member.member.clone())
-                            .collect();
-                        by_subgraph
-                            .entry(join_type.graph_id.clone())
-                            .or_default()
-                            .insert(type_name.clone(), members);
-                    }
-                }
-                SupergraphDefinition::Interface(interface_type) => {
-                    let implementors = interface_to_object_types
-                        .get(type_name)
-                        .map(|types| types.iter().cloned().collect())
-                        .unwrap_or_default();
-                    all.insert(type_name.clone(), implementors);
-
-                    for join_type in &interface_type.join_type {
-                        // Keep an empty entry for an interface with no object implementors in this
-                        // subgraph, matching normalization's previous distinction between an
-                        // empty set and a type absent from the subgraph.
-                        by_subgraph
-                            .entry(join_type.graph_id.clone())
-                            .or_default()
-                            .insert(type_name.clone(), HashSet::new());
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        for (type_name, definition) in definitions {
-            let SupergraphDefinition::Object(object_type) = definition else {
-                continue;
+            let possible = match definition {
+                SupergraphDefinition::Object(_) => HashSet::from_iter([type_name.clone()]),
+                SupergraphDefinition::Union(union_type) => union_type
+                    .union_members
+                    .iter()
+                    .map(|member| member.member.clone())
+                    .collect(),
+                SupergraphDefinition::Interface(_) => interface_to_object_types
+                    .get(type_name)
+                    .map(|types| types.iter().cloned().collect())
+                    .unwrap_or_default(),
+                _ => continue,
             };
-
-            for join_implements in &object_type.join_implements {
-                let Some(types) = by_subgraph.get_mut(&join_implements.graph_id) else {
-                    continue;
-                };
-                if !types.contains_key(type_name) {
-                    continue;
-                }
-                let Some(implementors) = types.get_mut(&join_implements.interface) else {
-                    continue;
-                };
-
-                // The object must itself be defined in the graph. Its singleton entry in this
-                // graph's map is only created from its @join__type directives.
-                implementors.insert(type_name.clone());
-            }
+            all.insert(type_name.clone(), possible);
         }
-
-        (all, by_subgraph)
+        all
     }
 
     fn extract_progressive_overrides(definitions: &DefinitionMap) -> ProgressiveOverrides {
@@ -1560,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn precomputes_possible_abstract_types_globally_and_per_subgraph() {
+    fn precomputes_possible_abstract_types() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/fixture/tests/partial-union-complex.supergraph.graphql"
@@ -1574,20 +1493,6 @@ mod tests {
             "OnlyB".to_string(),
         ]);
         assert_eq!(supergraph.all_possible_types("Action"), Some(&expected_all));
-        assert_eq!(
-            supergraph.possible_types_in_subgraph("Action", "A"),
-            Some(&HashSet::from_iter([
-                "Common".to_string(),
-                "OnlyA".to_string()
-            ]))
-        );
-        assert_eq!(
-            supergraph.possible_types_in_subgraph("Action", "B"),
-            Some(&HashSet::from_iter([
-                "Common".to_string(),
-                "OnlyB".to_string()
-            ]))
-        );
 
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1599,10 +1504,6 @@ mod tests {
             HashSet::from_iter(["Book".to_string(), "Magazine".to_string()]);
         assert_eq!(
             supergraph.all_possible_types("Product"),
-            Some(&expected_implementors)
-        );
-        assert_eq!(
-            supergraph.possible_types_in_subgraph("Product", "PRODUCTS"),
             Some(&expected_implementors)
         );
     }

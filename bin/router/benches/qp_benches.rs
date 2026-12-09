@@ -1,11 +1,7 @@
 use criterion::{criterion_group, criterion_main, measurement::WallTime, Bencher, Criterion};
-use graphql_tools::parser::query::Document;
-use hive_router::query_planner::ast::minification::minify_operation;
-use hive_router::query_planner::ast::normalization::normalize_operation;
-use hive_router::query_planner::ast::operation::OperationDefinition;
 use hive_router::query_planner::fast::FastSchema;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
-use hive_router::query_planner::utils::parsing::{parse_operation, parse_schema};
+use hive_router::query_planner::utils::parsing::parse_schema;
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -23,16 +19,6 @@ impl Planner {
             fast: FastSchema::new(sdl).expect("failed to create planner"),
         }
     }
-}
-
-fn get_executable_operation(
-    parsed_document: &Document<'static, String>,
-    supergraph_state: &SupergraphState,
-    operation_name: Option<&str>,
-) -> OperationDefinition {
-    normalize_operation(supergraph_state, parsed_document, operation_name)
-        .unwrap()
-        .operation
 }
 
 fn bench_query_plan(c: &mut Criterion, name: &str, planner: &Planner, query: &str) {
@@ -61,11 +47,8 @@ fn bench_query_plan(c: &mut Criterion, name: &str, planner: &Planner, query: &st
 
 fn query_plan_pipeline(c: &mut Criterion) {
     let planner = Planner::new("../../bench/supergraph.graphql");
-    let supergraph_state = &planner.supergraph;
 
     let query = std::fs::read_to_string("../../bench/operation.graphql").unwrap();
-    let parsed_document = parse_operation(&query);
-    let operation = get_executable_operation(&parsed_document, supergraph_state, Some("TestQuery"));
     bench_query_plan(c, "query_plan", &planner, &query);
 
     bench_fixture_plans(
@@ -103,30 +86,6 @@ fn query_plan_pipeline(c: &mut Criterion) {
             ),
         ],
     );
-
-    c.bench_function("normalization", |b| {
-        b.iter(|| {
-            let op = get_executable_operation(
-                black_box(&parsed_document),
-                black_box(supergraph_state),
-                black_box(Some("TestQuery")),
-            );
-            black_box(op);
-        })
-    });
-
-    c.bench_function("minification", |b| {
-        b.iter_batched(
-            || operation.clone(),
-            |cloned_operation| {
-                let bb_supergraph_state = black_box(supergraph_state);
-                let bb_operation = black_box(cloned_operation);
-                let op = minify_operation(bb_operation, bb_supergraph_state, None).unwrap();
-                black_box(op);
-            },
-            criterion::BatchSize::SmallInput,
-        )
-    });
 }
 
 fn cache_preparation(c: &mut Criterion) {
