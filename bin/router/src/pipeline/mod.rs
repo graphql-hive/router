@@ -799,13 +799,13 @@ pub async fn execute_pipeline<'exec>(
         supergraph,
         schema_state,
         normalize_payload,
-        Some(normalize_payload.parsed.text()),
+        Some(normalize_payload.planned().text()),
         graphql_params.operation_name.as_deref(),
         &mut progressive_override_ctx,
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
         denied.as_ref(),
-        Some(&normalize_payload.parsed),
+        Some(normalize_payload.planned()),
         plugin_req_state.is_some().then(|| {
             client_operation.view(
                 &supergraph.snapshot.metadata,

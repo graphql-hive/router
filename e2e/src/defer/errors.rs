@@ -87,7 +87,7 @@ async fn primary_fetch_error_goes_to_the_deferred_part() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"warehouse":{"id":"1"}},"pending":[{"id":"0","path":["warehouse"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"location":null},"errors":[{"message":"Unexpected error","locations":[{"line":1,"column":93}],"path":["warehouse","location"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}}]}],"completed":[{"id":"0"}]}
-    inventory: {warehouse(id:"1"){id location}}
+    inventory: query($_v0:ID!){warehouse(id:$_v0){id location}} {"_v0":"1"}
     "#);
 }
 
@@ -128,7 +128,7 @@ async fn invalid_error_paths_are_dropped_or_cut_back() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"warehouse":{"id":"1"}},"errors":[{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}},{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}}],"pending":[{"id":"0","path":["warehouse"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"location":null},"errors":[{"message":"Unexpected error","path":["warehouse","location"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}}]}],"completed":[{"id":"0"}]}
-    inventory: {warehouse(id:"1"){id location}}
+    inventory: query($_v0:ID!){warehouse(id:$_v0){id location}} {"_v0":"1"}
     "#);
 }
 
@@ -361,8 +361,8 @@ async fn non_null_error_drops_the_whole_fragment() {
     assert_snapshot!(parts, @r#"
     {"data":{"user":{"name":"Ada"}},"pending":[{"id":"0","path":["user"],"label":"email"}],"hasNext":true}
     {"completed":[{"id":"0","errors":[{"message":"Unexpected error","path":["user","email"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"accounts","affectedPath":"user"}}]}]}
+    accounts: query($_v0:ID!){user(id:$_v0){name __typename id}} {"_v0":"1"}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{email}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {user(id:"1"){name __typename id}}
     "#);
 }
 
@@ -502,7 +502,7 @@ async fn unauthorized_deferred_field_fails_only_its_part() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"product":{"id":"1","createdBy":{"id":"2"}}},"errors":[{"message":"Unauthorized field or type","extensions":{"code":"UNAUTHORIZED_FIELD_OR_TYPE","affectedPath":"product.cost"}}],"pending":[{"id":"0","path":["product"]}],"hasNext":true}
     {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["product"]}]}]}
-    products: {product(id:"1"){id createdBy{id}}}
+    products: query($_v0:ID!){product(id:$_v0){id createdBy{id}}} {"_v0":"1"}
     "#);
     // the null from the unauthorized non-null field has to stop at the deferred fragment,
     // `product` and its other fields are primary data
@@ -548,7 +548,7 @@ async fn failed_deferred_call_before_the_primary_part_stays_deferred() {
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":[],"label":"products"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":null},"errors":[{"message":"Unexpected error","extensions":{"code":"SUBREQUEST_MALFORMED_RESPONSE","service":"products"}}]}],"completed":[{"id":"0"}]}
     accounts: {me{id}}
-    products: {topProducts(first:1){upc}}
+    products: query($_v0:Int){topProducts(first:$_v0){upc}} {"_v0":1}
     "#);
 }
 
@@ -581,7 +581,7 @@ async fn early_deferred_error_with_an_unknown_path_drops_the_path() {
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":[],"label":"products"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":[{"upc":"1"}]},"errors":[{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products"}}]}],"completed":[{"id":"0"}]}
     accounts: {me{id}}
-    products: {topProducts(first:1){upc}}
+    products: query($_v0:Int){topProducts(first:$_v0){upc}} {"_v0":1}
     "#);
 }
 
@@ -613,8 +613,8 @@ async fn failed_subgraph_call_fails_only_its_part() {
     {"data":{"user":{"id":"1"}},"pending":[{"id":"0","path":["user"],"label":"name"},{"id":"1","path":["user"],"label":"reviews"}],"hasNext":true}
     {"completed":[{"id":"1","errors":[{"message":"Unexpected error","extensions":{"code":"SUBREQUEST_MALFORMED_RESPONSE","service":"reviews","affectedPath":"user"}}]}]}
     {"incremental":[{"id":"0","data":{"name":"Ada"}}],"completed":[{"id":"0"}]}
+    accounts: query($_v0:ID!){user(id:$_v0){id __typename}} {"_v0":"1"}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {user(id:"1"){id __typename}}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{title}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
     assert_eq!(

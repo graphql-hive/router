@@ -1,0 +1,6 @@
+---
+source: bin/router/src/query_planner/planner/extract.rs
+expression: "run(r#\"query Q($_v0: ID!, $first: Int!) { user(id: $_v0) { friends(first: $first, filter: { status: $_v0 }) { id } name(upper: false) } }\"#)"
+---
+query Q($_v0: ID!, $first: Int!, $_v1: Boolean) { user(id: $_v0) { friends(first: $first, filter: { status: $_v0 }) { id } name(upper: $_v1) } }
+_v1 = false at User.name(upper:)

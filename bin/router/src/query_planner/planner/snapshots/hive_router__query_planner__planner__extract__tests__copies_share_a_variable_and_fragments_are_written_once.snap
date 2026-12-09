@@ -1,0 +1,7 @@
+---
+source: bin/router/src/query_planner/planner/extract.rs
+expression: "run(r#\"query Named { node(id: \"1\") { ...U ... on Post { title(upper: true) } } a: user(id: \"1\") { ...U } } fragment U on User { name(upper: true) }\"#)"
+---
+query Named($_v0: ID!, $_v1: Boolean) { node(id: $_v0) { ...U ... on Post { title(upper: $_v1) } } a: user(id: $_v0) { ...U } } fragment U on User { name(upper: $_v1) }
+_v0 = "1" at Query.node(id:)
+_v1 = true at User.name(upper:)

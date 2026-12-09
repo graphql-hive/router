@@ -369,8 +369,8 @@ async fn top_sibling_defers() {
     {"incremental":[{"id":"2","data":{"inStock":true}},{"id":"3","data":{"inStock":false}}],"completed":[{"id":"2"},{"id":"3"}]}
     {"incremental":[{"id":"0","data":{"name":"Table","price":899}},{"id":"1","data":{"name":"Couch","price":1299}}],"completed":[{"id":"0"},{"id":"1"}]}
     inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{inStock}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
+    products: query($_v0:Int){topProducts(first:$_v0){upc __typename}} {"_v0":2}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name price}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
-    products: {topProducts(first:2){upc __typename}}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
     "#);
 }
@@ -383,8 +383,8 @@ async fn nested_sibling_defers() {
     {"incremental":[{"id":"0","data":{"name":"Table"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"reviews":[{"id":"1","author":{"id":"1","name":"Uri Goldshtein","username":"urigo"}},{"id":"2","author":{"id":"1","name":"Uri Goldshtein","username":"urigo"}},{"id":"3","author":{"id":"1","name":"Uri Goldshtein","username":"urigo"}},{"id":"4","author":{"id":"1","name":"Uri Goldshtein","username":"urigo"}}]}}],"completed":[{"id":"1"}]}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    products: query($_v0:Int){topProducts(first:$_v0){upc __typename}} {"_v0":1}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    products: {topProducts(first:1){upc __typename}}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id author{id username __typename}}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }
@@ -398,7 +398,7 @@ async fn requires_sibling_defers() {
     {"incremental":[{"id":"2","data":{"shippingEstimate":50}},{"id":"3","data":{"shippingEstimate":0}}],"completed":[{"id":"2"},{"id":"3"}]}
     inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{inStock}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
     inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{shippingEstimate}}} {"representations":[{"__typename":"Product","upc":"1","price":899,"weight":100},{"__typename":"Product","upc":"2","price":1299,"weight":1000}]}
-    products: {topProducts(first:2){upc name __typename price weight}}
+    products: query($_v0:Int){topProducts(first:$_v0){upc name __typename price weight}} {"_v0":2}
     "#);
 }
 

@@ -37,7 +37,7 @@ async fn each_subgraph_is_called_once() {
     {"pending":[{"id":"2","path":["topProducts",0,"reviews",0,"author"],"label":"author"},{"id":"3","path":["topProducts",0,"reviews",1,"author"],"label":"author"},{"id":"4","path":["topProducts",0,"reviews",2,"author"],"label":"author"},{"id":"5","path":["topProducts",0,"reviews",3,"author"],"label":"author"},{"id":"6","path":["topProducts",1,"reviews",0,"author"],"label":"author"},{"id":"7","path":["topProducts",1,"reviews",1,"author"],"label":"author"},{"id":"8","path":["topProducts",1,"reviews",2,"author"],"label":"author"},{"id":"9","path":["topProducts",1,"reviews",3,"author"],"label":"author"}],"incremental":[{"id":"0","data":{"reviews":[{"body":"Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.","author":{"id":"1"}},{"body":"Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae vitae dicta sunt explicabo. Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit aut fugi","author":{"id":"1"}},{"body":"sed quia consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt. Neque porro quisquam est, qui dolorem ipsum quia dolor sit amet, consectetur, adipisci velit, sed quia non numquam eius modi tempora incidunt ut labore et dolore magnam aliquam quaerat voluptatem.","author":{"id":"1"}},{"body":"Ut enim ad minima veniam, quis nostrum exercitationem ullam corporis suscipit laboriosam, nisi ut aliquid ex ea commodi consequatur? Quis autem","author":{"id":"1"}}]}},{"id":"1","data":{"reviews":[{"body":"Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.","author":{"id":"1"}},{"body":"Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae vitae dicta sunt explicabo. Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit aut fugi","author":{"id":"1"}},{"body":"sed quia consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt. Neque porro quisquam est, qui dolorem ipsum quia dolor sit amet, consectetur, adipisci velit, sed quia non numquam eius modi tempora incidunt ut labore et dolore magnam aliquam quaerat voluptatem.","author":{"id":"1"}},{"body":"Ut enim ad minima veniam, quis nostrum exercitationem ullam corporis suscipit laboriosam, nisi ut aliquid ex ea commodi consequatur? Quis autem","author":{"id":"1"}}]}}],"completed":[{"id":"0"},{"id":"1"}]}
     {"incremental":[{"id":"2","data":{"name":"Uri Goldshtein"}},{"id":"3","data":{"name":"Uri Goldshtein"}},{"id":"4","data":{"name":"Uri Goldshtein"}},{"id":"5","data":{"name":"Uri Goldshtein"}},{"id":"6","data":{"name":"Uri Goldshtein"}},{"id":"7","data":{"name":"Uri Goldshtein"}},{"id":"8","data":{"name":"Uri Goldshtein"}},{"id":"9","data":{"name":"Uri Goldshtein"}}],"completed":[{"id":"2"},{"id":"3"},{"id":"4"},{"id":"5"},{"id":"6"},{"id":"7"},{"id":"8"},{"id":"9"}]}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    products: {topProducts(first:2){upc name __typename}}
+    products: query($_v0:Int){topProducts(first:$_v0){upc name __typename}} {"_v0":2}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{body author{id __typename}}}}} {"representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]}
     "#);
     for subgraph in ["products", "reviews", "accounts"] {
@@ -180,7 +180,7 @@ async fn forwarded_variable_goes_into_the_entity_call() {
     assert_snapshot!(parts, @r#"
     {"data":{"user":{"id":"1"}},"pending":[{"id":"0","path":["user"],"label":"products"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"products":[{"id":"1"},{"id":"2"},{"id":"3"}]}}],"completed":[{"id":"0"}]}
-    accounts: {user(id:"1"){id __typename}}
+    accounts: query($_v0:ID!){user(id:$_v0){id __typename}} {"_v0":"1"}
     products: query($representations:[_Any!]!,$limit:Int!){_entities(representations:$representations){...on User{products(first:$limit){id}}}} {"limit":5,"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
@@ -211,7 +211,7 @@ async fn forwarded_variable_at_each_nesting_level() {
     {"data":{"user":{"id":"1"}},"pending":[{"id":"0","path":["user"],"label":"products"}],"hasNext":true}
     {"pending":[{"id":"1","path":["user","products",0],"label":"reviews"},{"id":"2","path":["user","products",1],"label":"reviews"},{"id":"3","path":["user","products",2],"label":"reviews"}],"incremental":[{"id":"0","data":{"products":[{"id":"1"},{"id":"2"},{"id":"3"}]}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"}]}},{"id":"2","data":{"reviews":[{"id":"4"},{"id":"5"},{"id":"6"}]}},{"id":"3","data":{"reviews":[{"id":"7"},{"id":"8"},{"id":"9"}]}}],"completed":[{"id":"1"},{"id":"2"},{"id":"3"}]}
-    accounts: {user(id:"1"){id __typename}}
+    accounts: query($_v0:ID!){user(id:$_v0){id __typename}} {"_v0":"1"}
     products: query($representations:[_Any!]!,$productLimit:Int!){_entities(representations:$representations){...on User{products(first:$productLimit){id __typename}}}} {"productLimit":3,"representations":[{"__typename":"User","id":"1"}]}
     reviews: query($representations:[_Any!]!,$reviewLimit:Int!){_entities(representations:$representations){...on Product{reviews(first:$reviewLimit){id}}}} {"representations":[{"__typename":"Product","id":"1"},{"__typename":"Product","id":"2"},{"__typename":"Product","id":"3"}],"reviewLimit":2}
     "#);
@@ -272,7 +272,7 @@ async fn mutation_runs_once() {
     {"data":{"createProduct":{"name":"Widget"}},"pending":[{"id":"0","path":["createProduct"],"label":"pricing"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"price":9.5}}],"completed":[{"id":"0"}]}
     inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{price}}} {"representations":[{"__typename":"Product","id":"1"}]}
-    products: mutation{createProduct(name:"Widget"){name __typename id}}
+    products: mutation($_v0:String!){createProduct(name:$_v0){name __typename id}} {"_v0":"Widget"}
     "#);
 }
 
@@ -351,7 +351,7 @@ async fn entity_calls_of_one_deferred_part_are_batched() {
     {"data":{"topProducts":[{"upc":"1"}],"me":{"id":"1"}},"pending":[{"id":"0","path":[]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}],"me":{"reviews":[{"id":"1"},{"id":"2"}]}}}],"completed":[{"id":"0"}]}
     accounts: {me{id __typename}}
-    products: {topProducts(first:1){upc __typename}}
+    products: query($_v0:Int){topProducts(first:$_v0){upc __typename}} {"_v0":1}
     reviews: query($__batch_reps_0:[_Any!]!,$__batch_reps_1:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on Product{reviews{..._s14}}} _e1:_entities(representations:$__batch_reps_1){...on User{reviews{..._s14}}}} fragment _s14 on Review{id} {"__batch_reps_0":[{"__typename":"Product","upc":"1"}],"__batch_reps_1":[{"__typename":"User","id":"1"}]}
     "#);
 }
@@ -384,8 +384,8 @@ async fn a_fast_defer_does_not_wait_for_a_slow_sibling() {
     {"incremental":[{"id":"0","data":{"inStock":true}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"name":"Table"}}],"completed":[{"id":"1"}]}
     inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{inStock}}} {"representations":[{"__typename":"Product","upc":"1"}]}
+    products: query($_v0:Int){topProducts(first:$_v0){upc __typename}} {"_v0":1}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    products: {topProducts(first:1){upc __typename}}
     "#);
 }
 
@@ -436,7 +436,7 @@ async fn a_nested_defer_does_not_wait_for_a_slow_sibling_of_its_parent() {
     {"incremental":[{"id":"2","data":{"author":{"name":"Uri Goldshtein"}}},{"id":"3","data":{"author":{"name":"Uri Goldshtein"}}},{"id":"4","data":{"author":{"name":"Uri Goldshtein"}}},{"id":"5","data":{"author":{"name":"Uri Goldshtein"}}}],"completed":[{"id":"2"},{"id":"3"},{"id":"4"},{"id":"5"}]}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
     inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{inStock}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    products: {topProducts(first:1){upc __typename}}
+    products: query($_v0:Int){topProducts(first:$_v0){upc __typename}} {"_v0":1}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id author{__typename id}}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }
@@ -560,7 +560,7 @@ async fn nested_defer_reads_the_primary_root_field() {
     {"data":{"topProducts":[{"upc":"1"}]},"pending":[{"id":"0","path":[]}],"hasNext":true}
     {"pending":[{"id":"1","path":[]}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}]}}],"completed":[{"id":"1"}]}
-    products: {topProducts(first:1){upc __typename}}
+    products: query($_v0:Int){topProducts(first:$_v0){upc __typename}} {"_v0":1}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }
@@ -581,7 +581,7 @@ async fn sibling_defers_share_a_root_field() {
     {"data":{},"pending":[{"id":"0","path":[]},{"id":"1","path":[]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":[{"name":"Table"}]}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}]}}],"completed":[{"id":"1"}]}
-    products: {topProducts(first:1){name __typename upc}}
+    products: query($_v0:Int){topProducts(first:$_v0){name __typename upc}} {"_v0":1}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }
@@ -601,7 +601,7 @@ async fn a_conditional_sibling_reads_the_other_ones_root_field() {
     {"data":{},"pending":[{"id":"0","path":[]},{"id":"1","path":[]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":[{"name":"Table"}]}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}]}}],"completed":[{"id":"1"}]}
-    products: {topProducts(first:1){name __typename upc}}
+    products: query($_v0:Int){topProducts(first:$_v0){name __typename upc}} {"_v0":1}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }

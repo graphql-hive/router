@@ -311,6 +311,6 @@ async fn include_false_drops_the_deferred_fragment() {
     assert_snapshot!(parts, @r#"
     content-type: application/graphql-response+json
     {"data":{"user":{"name":"Ada"}}}
-    accounts: {user(id:"1"){name}}
+    accounts: query($_v0:ID!){user(id:$_v0){name}} {"_v0":"1"}
     "#);
 }

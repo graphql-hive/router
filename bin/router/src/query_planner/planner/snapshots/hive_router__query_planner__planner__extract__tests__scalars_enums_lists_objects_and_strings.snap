@@ -1,0 +1,11 @@
+---
+source: bin/router/src/query_planner/planner/extract.rs
+expression: "run(r#\"{ user(id: 1) { name(upper: true) friends(first: 10, filter: { status: ACTIVE, tags: [\"a\\\"b\"] }) { id } } users(ids: \"2\", status: INACTIVE) { id } }\"#)"
+---
+query($_v0: ID!, $_v1: Boolean, $_v2: Int!, $_v3: Filter, $_v4: [ID!]!, $_v5: Status){ user(id: $_v0) { name(upper: $_v1) friends(first: $_v2, filter: $_v3) { id } } users(ids: $_v4, status: $_v5) { id } }
+_v0 = 1 at Query.user(id:)
+_v1 = true at User.name(upper:)
+_v2 = 10 at User.friends(first:)
+_v3 = {"status":"ACTIVE","tags":["a\"b"]} at User.friends(filter:)
+_v4 = "2" at Query.users(ids:)
+_v5 = "INACTIVE" at Query.users(status:)

@@ -6,6 +6,7 @@ use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::executor::variables::VariableDefinition;
 use crate::query_planner::ast::normalization::error::NormalizationError;
 use crate::query_planner::planner::doc::{Dir, Doc, Op, OpKind, Parsed, Range, Sel, Value};
+use crate::query_planner::planner::extract::{extract, ExtractedArgument};
 use crate::query_planner::state::supergraph_state::OperationKind;
 use crate::telemetry::traces::spans::graphql::{
     GraphQLNormalizeSpan, GraphQLSpanOperationIdentity,
@@ -40,11 +41,21 @@ pub struct GraphQLNormalizationPayload {
     pub local_only: bool,
     /// `__schema` or `__type` at the root
     pub has_introspection: bool,
+    /// The text the planner plans when hard-coded arguments became variables
+    /// (`query_planner.arguments_to_variables`), else `None`: it plans the client's
+    pub planned: Option<Arc<Parsed>>,
+    /// The values of those variables, put into the request's variables before coercion
+    pub extracted: Arc<[ExtractedArgument]>,
 }
 
 impl GraphQLNormalizationPayload {
     pub fn doc(&self) -> &Doc<'_> {
         self.parsed.doc()
+    }
+
+    /// What the planner plans: the client's text, or it with hard-coded arguments as variables
+    pub fn planned(&self) -> &Arc<Parsed> {
+        self.planned.as_ref().unwrap_or(&self.parsed)
     }
 
     /// The operation the request runs; there's always one, picking it is checked up front
@@ -143,6 +154,20 @@ fn summarize(
     walk.seen.clear();
     let mut root = RootFields::default();
     walk.root(op.set, &mut root);
+    // one operation only: the new variables would be undefined in the others' shared fragments
+    let extracted = (supergraph.options.query_planner.arguments_to_variables && doc.ops.len() == 1)
+        .then(|| extract(doc, op, &root_type_name, &supergraph.supergraph_state))
+        .flatten();
+    let (planned, extracted) = match extracted {
+        Some(extracted) => (
+            Some(Arc::new(Parsed::new(extracted.text.into()).map_err(
+                |_| NormalizationError::ExpectedTransformedOperationNotFound,
+            )?)),
+            extracted.arguments.into(),
+        ),
+        None => (None, Arc::default()),
+    };
+    let variables_doc = planned.as_ref().map_or(doc, |planned| planned.doc());
     Ok(GraphQLNormalizationPayload {
         operation_name: name.map(str::to_string),
         operation_kind: operation_kind.clone(),
@@ -153,10 +178,12 @@ fn summarize(
             operation_type: operation_kind,
             client_document_hash: parser_payload.cache_key_string.clone(),
         },
-        variable_definitions: VariableDefinition::of_doc(doc, name).into(),
+        variable_definitions: VariableDefinition::of_doc(variables_doc, name).into(),
         has_defer,
         local_only: !root.subgraph,
         has_introspection: root.introspection,
+        extracted,
+        planned,
         parsed: parsed.clone(),
     })
 }

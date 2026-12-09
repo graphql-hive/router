@@ -94,8 +94,8 @@ mod query_plan_cache_e2e_tests {
             .map(|request| String::from_utf8_lossy(request.body.as_ref().unwrap()).to_string())
             .collect();
         insta::assert_snapshot!(bodies.join("\n"), @r#"
-        {"query":"{user(id:\"1\"){id}}"}
-        {"query":"{user(id:\"2\"){id}}"}
+        {"query":"query($_v0:ID!){user(id:$_v0){id}}","variables":{"_v0":"1"}}
+        {"query":"query($_v0:ID!){user(id:$_v0){id}}","variables":{"_v0":"2"}}
         "#);
     }
 }

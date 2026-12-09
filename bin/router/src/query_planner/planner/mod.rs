@@ -8,6 +8,7 @@ pub mod cond;
 pub mod display;
 pub mod doc;
 pub mod error;
+pub mod extract;
 pub mod lex;
 pub mod op;
 pub mod plan;

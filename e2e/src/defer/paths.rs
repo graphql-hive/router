@@ -23,7 +23,7 @@ async fn single_deferred_fragment() {
     assert_snapshot!(setup.run(USER_REVIEWS_QUERY, None, Plain::Stripped).await, @r#"
     {"data":{"user":{"name":"Ada"}},"pending":[{"id":"0","path":["user"],"label":"reviews"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"reviews":[{"title":"Great","body":"Works well"},{"title":"Okay","body":"Does the job"},{"title":"Bad","body":"Broke in a week"}]}}],"completed":[{"id":"0"}]}
-    accounts: {user(id:"1"){name __typename id}}
+    accounts: query($_v0:ID!){user(id:$_v0){name __typename id}} {"_v0":"1"}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{title body}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
@@ -65,9 +65,9 @@ async fn nested_defers_go_out_in_order() {
     {"data":{"user":{"name":"Ada"}},"pending":[{"id":"0","path":["user"],"label":"outer"}],"hasNext":true}
     {"pending":[{"id":"1","path":["user"],"label":"inner"}],"incremental":[{"id":"0","data":{"email":"ada@example.com"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"address":"1 Main St"}}],"completed":[{"id":"1"}]}
+    accounts: query($_v0:ID!){user(id:$_v0){name __typename id}} {"_v0":"1"}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{address}}} {"representations":[{"__typename":"User","id":"1"}]}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{email}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {user(id:"1"){name __typename id}}
     "#);
 }
 
@@ -95,9 +95,9 @@ async fn unlabeled_inner_defer() {
     {"data":{"user":{"name":"Ada"}},"pending":[{"id":"0","path":["user"],"label":"outer"}],"hasNext":true}
     {"pending":[{"id":"1","path":["user"]}],"incremental":[{"id":"0","data":{"email":"ada@example.com"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"address":"1 Main St"}}],"completed":[{"id":"1"}]}
+    accounts: query($_v0:ID!){user(id:$_v0){name __typename id}} {"_v0":"1"}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{address}}} {"representations":[{"__typename":"User","id":"1"}]}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{email}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {user(id:"1"){name __typename id}}
     "#);
 }
 
@@ -118,9 +118,9 @@ async fn sibling_defers_with_overlapping_fields() {
     {"data":{"user":{"name":"Ada"}},"pending":[{"id":"0","path":["user"],"label":"contact"},{"id":"1","path":["user"],"label":"location"}],"hasNext":true}
     {"incremental":[{"id":"1","data":{"email":"ada@example.com","address":"1 Main St"}}],"completed":[{"id":"1"}]}
     {"incremental":[{"id":"0","data":{"email":"ada@example.com"}}],"completed":[{"id":"0"}]}
+    accounts: query($_v0:ID!){user(id:$_v0){name __typename id}} {"_v0":"1"}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{email address}}} {"representations":[{"__typename":"User","id":"1"}]}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{email}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {user(id:"1"){name __typename id}}
     "#);
 }
 
@@ -356,8 +356,8 @@ async fn defer_on_an_object_under_an_interface() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"node":{"id":"1","name":"Desk set","bundle":[{"quantity":2,"product":{}}]}},"pending":[{"id":"0","path":["node","bundle",0,"product"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Lamp"}}],"completed":[{"id":"0"}]}
+    products: query($_v0:ID!){node(id:$_v0){...on Product{id name bundle{quantity product{...on Product{__typename id}}}} __typename}} {"_v0":"1"}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","id":"2"}]}
-    products: {node(id:"1"){...on Product{id name bundle{quantity product{...on Product{__typename id}}}} __typename}}
     "#);
 }
 
@@ -434,7 +434,7 @@ async fn defer_under_a_type_condition_on_an_abstract_parent() {
     {"data":{"node":{"__typename":"Product","id":"1","name":"Desk","brand":"Acme","color":"Oak"}},"pending":[{"id":"0","path":["node"],"label":"details"},{"id":"1","path":["node"],"label":"variants"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Desk","description":"A sturdy desk"}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"variants":{"edges":[{"node":{"id":"11","name":"Small","__typename":"Variant"},"cursor":"cursor-11"},{"node":{"id":"12","name":"Medium","__typename":"Variant"},"cursor":"cursor-12"},{"node":{"id":"13","name":"Large","__typename":"Variant"},"cursor":"cursor-13"}],"totalCount":3}}}],"completed":[{"id":"1"}]}
-    inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{...on Product{variants(first:10){edges{node{id name __typename} cursor} totalCount}}}}} {"representations":[{"__typename":"Product","id":"1"}]}
+    inventory: query($representations:[_Any!]!,$_v0:Int){_entities(representations:$representations){...on Product{...on Product{variants(first:$_v0){edges{node{id name __typename} cursor} totalCount}}}}} {"_v0":10,"representations":[{"__typename":"Product","id":"1"}]}
     products: query($id:ID!){node(id:$id){__typename id ...on Product{__typename id} ...on Product{name brand color} ...on Product{id __typename}}} {"id":"1"}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name description}}} {"representations":[{"__typename":"Product","id":"1"}]}
     "#);

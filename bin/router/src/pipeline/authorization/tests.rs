@@ -164,6 +164,8 @@ impl SupergraphTestData {
             has_defer: false,
             local_only: false,
             has_introspection: false,
+            planned: None,
+            extracted: Default::default(),
             parsed,
         }
     }
