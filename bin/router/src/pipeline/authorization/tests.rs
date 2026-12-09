@@ -161,7 +161,7 @@ impl SupergraphTestData {
         GraphQLNormalizationPayload {
             root_type_name,
             operation_kind,
-            projection_plan: Arc::new(projection_plan),
+            projection_plan: Some(Arc::new(projection_plan)),
             operation_for_plan,
             operation_for_plan_hash: hashes.operation_for_plan_hash,
             operation_for_introspection,

@@ -27,7 +27,7 @@ use crate::pipeline::error::PipelineError;
 use crate::pipeline::nullify::rebuilder::rebuild_nulled_operation;
 use crate::pipeline::parser::GraphQLParserPayload;
 use crate::pipeline::trie::Trie;
-use crate::query_planner::fast::client_document;
+use crate::query_planner::fast::{client_document, has_literal_if};
 use crate::schema_state::{RouterSupergraphRuntime, SchemaState};
 use tracing::{debug, Instrument};
 
@@ -41,7 +41,9 @@ pub struct GraphQLNormalizationPayload {
     pub normalized_operation_hash: u64,
     pub root_type_name: String,
     pub operation_kind: OperationKind,
-    pub projection_plan: Arc<ProjectionPlan>,
+    /// The old projection plan. Only operations the router answers itself read it, and they
+    /// never take the shortcut (`skip_normalization`), which leaves it out.
+    pub projection_plan: Option<Arc<ProjectionPlan>>,
     pub operation_identity: OperationIdentity,
     /// Values of the variables that hard-coded arguments were turned into.
     /// See `query_planner.arguments_to_variables` in the config.
@@ -87,7 +89,7 @@ impl GraphQLNormalizationPayload {
             normalized_operation_hash: hashes.combined_operation_hash,
             root_type_name: self.root_type_name.clone(),
             operation_kind: self.operation_kind.clone(),
-            projection_plan: new_projection_plan,
+            projection_plan: Some(new_projection_plan),
             operation_identity: self.operation_identity.clone(),
             extracted_variables: self.extracted_variables.clone(),
         })
@@ -113,7 +115,11 @@ impl<'exec> FilterOutputExt<'exec> for OperationFilterOutput<'exec> {
     ) -> (Arc<GraphQLNormalizationPayload>, Vec<GraphQLError>) {
         let trie = Trie::from_paths(&self.rejected_paths);
         let new_op = rebuild_nulled_operation(&payload.operation_for_plan, &trie);
-        let new_projection = payload.projection_plan.rewrite(&trie);
+        let new_projection = payload
+            .projection_plan
+            .as_ref()
+            .expect("filters run after full normalization")
+            .rewrite(&trie);
         (payload.with_operation(new_op, new_projection), self.errors)
     }
 }
@@ -241,7 +247,7 @@ pub async fn normalize_request_with_cache(
                 let payload = GraphQLNormalizationPayload {
                     root_type_name,
                     operation_kind,
-                    projection_plan,
+                    projection_plan: Some(projection_plan),
                     operation_for_plan,
                     operation_for_plan_hash: hashes.operation_for_plan_hash,
                     operation_for_introspection,
@@ -283,16 +289,24 @@ fn skip_normalization(
     parser_payload: &GraphQLParserPayload,
 ) -> Option<GraphQLNormalizationPayload> {
     // the override labels aren't known yet, and the plan depends on them
-    let fast = Some(&supergraph.fast_planner).filter(|f| !f.has_labels())?;
+    if supergraph.fast_planner.has_labels() {
+        return None;
+    }
     let query = graphql_params.query.as_deref()?;
+    // what the client's operation can't stand in for: `@defer` is looked up on the operation
+    // with its fragments inlined, the router's AST keeps only variable `if:` conditions, and
+    // subscriptions read the normalized operation
+    if query.contains("@defer")
+        || has_literal_if(query)
+        || parser_payload.operation_type == OperationKind::Subscription
+    {
+        return None;
+    }
     let document = client_document(&parser_payload.parsed_operation)?;
-    // ponytail: plans here only to know it can, the plan cache plans it again. pass the plan
-    // along if the second plan ever shows up in a profile
-    fast.plan(query, &supergraph.supergraph_state, 0)?;
-
-    let (root_type_name, projection_plan) =
-        ProjectionPlan::from_document(&document, &supergraph.metadata);
-    let root_type_name = root_type_name.to_string();
+    let root_type_name = supergraph
+        .supergraph_state
+        .expect_root_type_name(document.operation.operation_kind.as_ref())
+        .to_string();
     let operation = document.operation;
     // the operation alone doesn't say what its spreads hold, the client's text does
     let mut hasher = Xxh3::new();
@@ -318,7 +332,7 @@ fn skip_normalization(
         operation_for_introspection_hash: None,
         normalized_operation_hash: operation_for_plan_hash as u64,
         root_type_name,
-        projection_plan: Arc::new(projection_plan),
+        projection_plan: None,
         extracted_variables: Arc::default(),
     })
 }

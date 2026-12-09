@@ -335,6 +335,8 @@ pub fn apply_authorization_to_operation(
         rebuild_nulled_operation(&normalized_payload.operation_for_plan, &nulled_field_trie);
     let new_projection_plan = normalized_payload
         .projection_plan
+        .as_ref()
+        .expect("authorization rules turn the normalization shortcut off")
         .rewrite(&nulled_field_trie);
 
     Ok(AuthorizationDecision::Modified {

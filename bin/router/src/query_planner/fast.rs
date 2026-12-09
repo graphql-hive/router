@@ -362,7 +362,7 @@ impl FastSchema {
 }
 
 /// Whether `query` has an `if:` with a literal value, `@include(if: true)`.
-fn has_literal_if(query: &str) -> bool {
+pub(crate) fn has_literal_if(query: &str) -> bool {
     query.match_indices("if").any(|(at, _)| {
         let rest = query[at + 2..].trim_start();
         let Some(rest) = rest.strip_prefix(':') else {

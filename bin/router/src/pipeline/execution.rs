@@ -776,7 +776,9 @@ fn local_data(
         Value::Object(fields) => &fields[..],
         _ => &[],
     };
-    let plan = &payload.projection_plan;
+    let Some(plan) = payload.projection_plan.as_deref() else {
+        return b"{}".to_vec();
+    };
     let mut body = b"{".to_vec();
     let mut written: Vec<&str> = Vec::new();
     for field in plan.root_fields() {
