@@ -197,7 +197,13 @@ fn composite_list_shape_mismatch_gets_wire_key() -> Result<(), Box<dyn Error>> {
 
     [0] a
       out
-        { things { ... on Box { items { ..._s5 } } ... on Bag { items { ..._s5 } } __typename } }
+        {
+          things {
+            ... on Box { items__Box: items { ..._s5 } }
+            ... on Bag { items { ..._s5 } }
+            __typename
+          }
+        }
         fragment _s5 on Item { name }
     ");
     Ok(())
@@ -302,7 +308,7 @@ fn conflict_list_type_in_interface() -> Result<(), Box<dyn Error>> {
 
     [0] a
       out
-        { i { ... on TypeA { strField } ... on TypeB { strField } __typename } }
+        { i { ... on TypeA { strField } ... on TypeB { strField__TypeB: strField } __typename } }
     ");
 
     Ok(())
@@ -337,7 +343,13 @@ fn multiple_mismtaches_same_level() -> Result<(), Box<dyn Error>> {
 
     [0] a
       out
-        { i { ... on TypeA { strField strField2 } ... on TypeB { strField strField2 } __typename } }
+        {
+          i {
+            ... on TypeA { strField strField2 }
+            ... on TypeB { strField__TypeB: strField strField2__TypeB: strField2 }
+            __typename
+          }
+        }
     ");
 
     Ok(())
@@ -991,8 +1003,8 @@ fn mismatch_aliases_unique_across_sibling_fragments() -> Result<(), Box<dyn Erro
         {
           getTypes {
             ... on TypeA { isScalar }
-            ... on TypeB { isScalar }
-            ... on TypeC { isScalar }
+            ... on TypeB { isScalar__TypeB: isScalar }
+            ... on TypeC { isScalar__TypeC: isScalar }
             __typename
           }
         }

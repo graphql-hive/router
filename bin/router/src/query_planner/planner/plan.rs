@@ -27,6 +27,107 @@ pub enum PKind {
 }
 
 /// Alias of a written field a subgraph types differently, under `... on ty`.
+/// Where each written field and selection set sits, for `key_shared`
+pub(crate) struct SetLinks {
+    /// field -> the set it's written in
+    field_in: Vec<u32>,
+    /// set -> the set an inline fragment with it is written in (NONE when not an inline's)
+    inline_in: Vec<u32>,
+    /// set -> the fragment it's the selection of (NONE when not a fragment's)
+    frag_of: Vec<u32>,
+    /// set -> a field's sub-selection (or the root)
+    field_level: Vec<bool>,
+    /// (fragment, set a spread of it is written in), sorted
+    spread_in: Vec<(u32, u32)>,
+}
+
+impl SetLinks {
+    fn new(op: &Op) -> Self {
+        let n = op.sets.len();
+        let mut l = SetLinks {
+            field_in: vec![NONE; op.fields.len()],
+            inline_in: vec![NONE; n],
+            frag_of: vec![NONE; n],
+            field_level: vec![false; n],
+            spread_in: Vec::new(),
+        };
+        for set in 0..n as u32 {
+            for sel in op.set(set) {
+                match *sel {
+                    Sel::Field(f) => l.field_in[f as usize] = set,
+                    Sel::Inline(i) => l.inline_in[op.inlines[i as usize].set as usize] = set,
+                    Sel::Spread(sp) => l.spread_in.push((op.spreads[sp as usize].frag, set)),
+                }
+            }
+        }
+        l.spread_in.sort_unstable();
+        for (i, f) in op.frags.iter().enumerate() {
+            if f.set != NONE {
+                l.frag_of[f.set as usize] = i as u32;
+            }
+        }
+        for f in &op.fields {
+            if f.set != NONE {
+                l.field_level[f.set as usize] = true;
+            }
+        }
+        if op.root != NONE {
+            l.field_level[op.root as usize] = true;
+        }
+        l
+    }
+
+    /// The field-level sets `set` ends up in, through inline fragments and spreads
+    fn up(&self, set: u32, frags: &mut Vec<u32>, out: &mut Vec<u32>) {
+        if set == NONE {
+            return;
+        }
+        if self.field_level[set as usize] {
+            out.push(set);
+        }
+        let inline_in = self.inline_in[set as usize];
+        if inline_in != NONE {
+            return self.up(inline_in, frags, out);
+        }
+        let frag = self.frag_of[set as usize];
+        // a cycle is invalid anyway, just don't loop on one
+        if frag == NONE || frags.contains(&frag) {
+            return;
+        }
+        frags.push(frag);
+        let at = self.spread_in.partition_point(|&(f, _)| f < frag);
+        for &(f, s) in &self.spread_in[at..] {
+            if f != frag {
+                break;
+            }
+            self.up(s, frags, out);
+        }
+        frags.pop();
+    }
+}
+
+/// How many written fields of `set` (inline fragments and spreads flattened) have `key`
+fn key_count(op: &Op, set: u32, key: u32, frags: &mut Vec<u32>) -> usize {
+    let mut n = 0;
+    for sel in op.set(set) {
+        n += match *sel {
+            Sel::Field(f) => (op.fields[f as usize].key == key) as usize,
+            Sel::Inline(i) => key_count(op, op.inlines[i as usize].set, key, frags),
+            Sel::Spread(sp) => {
+                let frag = op.spreads[sp as usize].frag;
+                if frags.contains(&frag) {
+                    continue;
+                }
+                frags.push(frag);
+                let n = key_count(op, op.frags[frag as usize].set, key, frags);
+                frags.pop();
+                n
+            }
+        };
+    }
+    n
+}
+
 pub fn typed_alias(key: &str, ty: &str) -> String {
     format!("{key}__{ty}")
 }
@@ -453,6 +554,8 @@ pub struct Plan<'s, 'o> {
     /// (alias, response key) to rename back in responses (see `PKind::Typed`)
     pub renames: Vec<(String, String)>,
     alias_next: bool,
+    /// built on first use, see `key_shared`
+    set_links: Option<SetLinks>,
     /// the field an escape unit is being planned for (see `split_off`)
     unit_root: u32,
     extra_ids: FxMap<String, u32>,
@@ -635,6 +738,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         extra_keys: Vec::new(),
         renames: Vec::new(),
         alias_next: false,
+        set_links: None,
         unit_root: NONE,
         extra_ids: FxMap::default(),
         variant_memo: FxMap::default(),
@@ -2886,7 +2990,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             // @requires needs an entity fetch (even back into this subgraph)
             if (c.defer == NONE || !self.forced(c, fid, fd)) && self.resolves(c, c.ty, fd) {
                 if c.outer != c.ty {
-                    self.typed_here(c.sg, c.ty, fd);
+                    self.typed_here(c.sg, fid, fd);
                 }
                 self.local(c, fid, fd);
             } else if c.prov != NONE && self.has_req(fd, c.sg) && self.req_provided(c, fd) {
@@ -2944,7 +3048,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         for o in objs_owned {
             let Some(fo) = s.field(o, name) else { continue };
             if self.resolves(c, o, fo) {
-                self.typed_here(c.sg, o, fo);
+                self.typed_here(c.sg, fid, fo);
                 let on = self.find_or_add(c.node, PKind::On(o));
                 let mark = self.pending.len();
                 self.local(
@@ -3506,9 +3610,25 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// A field the subgraph types differently (say nullable) selected under a
     /// type condition: next to the same response key on a sibling type the
     /// subgraph may reject the operation unless one of them is aliased.
-    /// So it's aliased (`typed_alias`), and the response renamed back.
-    fn typed_here(&mut self, sg: Sg, _o: TypeId, fd: u32) {
-        self.alias_next = self.s.sg_typed.contains_key(&(fd, sg));
+    /// So it's aliased (`typed_alias`), and the response renamed back. Same for a field
+    /// typed unlike its sibling type's one in the supergraph already (`JSON` vs `String`),
+    /// when another written field has its response key.
+    fn typed_here(&mut self, sg: Sg, fid: u32, fd: u32) {
+        self.alias_next = self.s.sg_typed.contains_key(&(fd, sg))
+            || self.s.field_apart(fd) && self.key_shared(fid);
+    }
+
+    /// Does another written field of `fid`'s selection set (through fragments) have its
+    /// response key?
+    #[cold]
+    fn key_shared(&mut self, fid: u32) -> bool {
+        let op = self.op;
+        let links = self.set_links.get_or_insert_with(|| SetLinks::new(op));
+        let key = op.fields[fid as usize].key;
+        let (mut frags, mut sets) = (Vec::new(), Vec::new());
+        links.up(links.field_in[fid as usize], &mut frags, &mut sets);
+        sets.iter()
+            .any(|&set| key_count(op, set, key, &mut frags) > 1)
     }
 
     /// Can this subgraph resolve `fd` on `o` here: it owns it (and there's no

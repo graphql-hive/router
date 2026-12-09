@@ -112,6 +112,9 @@ pub struct Schema<'a> {
     /// bit per field name: object types of one interface or union type it differently
     /// (`Int!` here, `Int` there), see `typed_apart`
     typed_apart: Vec<u64>,
+    /// bit per field: typed unlike the first sibling object's field of that name, see
+    /// `field_apart`
+    field_apart: Vec<u64>,
     /// every progressive override label the supergraph has, sorted
     pub override_labels: Vec<&'a str>,
 }
@@ -168,9 +171,14 @@ impl<'a> Schema<'a> {
     /// of them in one selection set need an alias then.
     #[inline]
     pub fn typed_apart(&self, name: u32) -> bool {
-        self.typed_apart
-            .get(name as usize / 64)
-            .is_some_and(|w| w & 1 << (name % 64) != 0)
+        bit(&self.typed_apart, name)
+    }
+
+    /// Is field `f` typed unlike a same-named field of an object type it can sit next to?
+    /// Written under a type condition it needs an alias then.
+    #[inline]
+    pub fn field_apart(&self, f: u32) -> bool {
+        bit(&self.field_apart, f)
     }
 }
 
@@ -286,6 +294,7 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         enums: FxMap::default(),
         objects: Vec::new(),
         typed_apart: Vec::new(),
+        field_apart: Vec::new(),
         override_labels: Vec::new(),
     };
     s.typename = s.names.intern("__typename");
@@ -461,6 +470,7 @@ fn mark_typed_apart(s: &mut Schema) {
     }
     let mut seen: FxMap<u32, (TypeId, u16, u8)> = FxMap::default();
     let mut bits: Vec<u64> = Vec::new();
+    let mut fields: Vec<u64> = Vec::new();
     for t in 0..s.types.len() as TypeId {
         if s.is_object(t) || s.objects[t as usize].len() < 2 {
             continue;
@@ -470,17 +480,36 @@ fn mark_typed_apart(s: &mut Schema) {
             for &(n, f) in &by_ty[o as usize] {
                 let fd = &s.fields[f as usize];
                 let sig = (fd.ret, fd.non_null, fd.flags & F_LIST);
-                if *seen.entry(n).or_insert(sig) != sig {
-                    let w = n as usize / 64;
-                    if bits.len() <= w {
-                        bits.resize(w + 1, 0);
-                    }
-                    bits[w] |= 1 << (n % 64);
+                let first = *seen.entry(n).or_insert(sig);
+                if first == sig {
+                    continue;
+                }
+                set_bit(&mut bits, n);
+                // two object types with different object types there is fine, their
+                // sub-selections differ anyway; leaf types or list/null wrapping must agree
+                let leaves = s.types[first.0 as usize].kind == Kind::Other
+                    && s.types[sig.0 as usize].kind == Kind::Other;
+                if leaves || (first.1, first.2) != (sig.1, sig.2) {
+                    set_bit(&mut fields, f);
                 }
             }
         }
     }
     s.typed_apart = bits;
+    s.field_apart = fields;
+}
+
+fn set_bit(bits: &mut Vec<u64>, i: u32) {
+    let w = i as usize / 64;
+    if bits.len() <= w {
+        bits.resize(w + 1, 0);
+    }
+    bits[w] |= 1 << (i % 64);
+}
+
+fn bit(bits: &[u64], i: u32) -> bool {
+    bits.get(i as usize / 64)
+        .is_some_and(|w| w & 1 << (i % 64) != 0)
 }
 
 /// Sets `F_SAME` on interface fields

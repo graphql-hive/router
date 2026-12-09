@@ -1,8 +1,8 @@
 //! Odd shapes, answered by hand: no subgraph server.
 
 use bytes::Bytes;
-use hive_router::query_planner::planner::{op, plan, print, schema};
 use hive_router::fast_exec::{Outgoing, Run};
+use hive_router::query_planner::planner::{op, plan, print, schema};
 
 const SDL: &str = r#"
 schema { query: Query }
@@ -611,4 +611,33 @@ type Hidden implements I @join__implements(graph: A, interface: "I") @join__type
         r#"{"data":{"t":[{"__typename":"Shown","v":1},{"__typename":"Hidden","v":2}]}}"#,
     );
     assert_eq!(out, r#"{"data":{"t":[{"__typename":"Shown","v":1},null]}}"#);
+}
+
+#[test]
+fn same_name_leaves_of_different_types_are_aliased_apart() {
+    // `meta` is JSON on Left and String on Right: one selection set can't have both as
+    // `meta`, so Right's goes out as `meta__Right` and comes back as `meta`
+    const SDL: &str = r#"
+schema { query: Query }
+scalar JSON @join__type(graph: A)
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+}
+type Query @join__type(graph: A) { things: [Thing] @join__field(graph: A) }
+union Thing @join__type(graph: A) @join__unionMember(graph: A, member: "Left") @join__unionMember(graph: A, member: "Right") = Left | Right
+type Left @join__type(graph: A) { meta: JSON }
+type Right @join__type(graph: A) { meta: String }
+"#;
+    let (sent, out) = run_sent(
+        SDL,
+        "{ things { ... on Left { meta } ... on Right { meta } } }",
+        r#"{"data":{"things":[{"__typename":"Left","meta":{"a":1}},{"__typename":"Right","meta__Right":"b"}]}}"#,
+        "",
+    );
+    assert!(sent[0].contains("...on Left{meta}"), "{sent:?}");
+    assert!(sent[0].contains("meta__Right:meta"), "{sent:?}");
+    assert_eq!(
+        out,
+        r#"{"data":{"things":[{"meta":{"a":1}},{"meta":"b"}]}}"#
+    );
 }
