@@ -83,28 +83,7 @@ mod http_tests {
             &'exec self,
             payload: OnGraphQLValidationStartHookPayload<'exec>,
         ) -> OnGraphQLValidationStartHookResult<'exec> {
-            let root_fields: usize = payload
-                .document
-                .definitions
-                .iter()
-                .map(|def| match def {
-                    graphql_tools::static_graphql::query::Definition::Operation(op) => match op {
-                        graphql_tools::static_graphql::query::OperationDefinition::Query(q) => {
-                            q.selection_set.items.len()
-                        }
-                        graphql_tools::static_graphql::query::OperationDefinition::SelectionSet(
-                            s,
-                        ) => s.items.len(),
-                        graphql_tools::static_graphql::query::OperationDefinition::Mutation(m) => {
-                            m.selection_set.items.len()
-                        }
-                        graphql_tools::static_graphql::query::OperationDefinition::Subscription(
-                            s,
-                        ) => s.selection_set.items.len(),
-                    },
-                    _ => 0,
-                })
-                .sum();
+            let root_fields = payload.operation().map_or(0, |op| op.fields().count());
 
             payload.add_inbound_dedupe_partition(root_fields as u64);
             payload.proceed()

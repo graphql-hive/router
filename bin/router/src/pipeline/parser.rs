@@ -10,7 +10,6 @@ use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
 use crate::pipeline::operation_text::{hive_operation_hash, minify};
-use crate::pipeline::validation::fast::to_graphql_tools;
 use crate::query_planner::planner::doc::{OpKind, Parsed};
 use crate::query_planner::planner::lex::{Lex, Tk};
 use crate::query_planner::state::supergraph_state::OperationKind;
@@ -25,7 +24,7 @@ use graphql_tools::validation::utils::ValidationError;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};
-use crate::pipeline::error::{InternalPipelineError, ParserCacheError, PipelineError};
+use crate::pipeline::error::{ParserCacheError, PipelineError};
 use crate::pipeline::execution_request::GetQueryStr;
 use crate::shared_state::RouterSharedState;
 use tracing::{debug, warn, Instrument};
@@ -33,9 +32,6 @@ use tracing::{debug, warn, Instrument};
 #[derive(Clone)]
 pub struct ParseCacheEntry {
     parsed: Arc<Parsed>,
-    /// graphql-tools' document, only when plugins are registered: their parse and validation
-    /// hooks take it
-    document: Option<Arc<Document<'static, String>>>,
     document_minified_string: Arc<String>,
     hive_operation_hash: Arc<String>,
 }
@@ -44,8 +40,6 @@ pub struct ParseCacheEntry {
 pub struct GraphQLParserPayload {
     /// The client's text parsed, what every later stage reads the operation from
     pub parsed: Arc<Parsed>,
-    /// graphql-tools' document, only when plugins are registered (see `ParseCacheEntry`)
-    pub document: Option<Arc<Document<'static, String>>>,
     pub minified_document: Arc<String>,
     pub operation_name: Option<String>,
     pub operation_type: OperationKind,
@@ -126,16 +120,11 @@ pub async fn parse_operation_with_cache(
             .entry(cache_key)
             .or_try_insert_with::<_, ParserCacheError>(async {
                 let parsed = parse_text(app_state, query_str)?;
-                let document = app_state
-                    .plugins
-                    .is_some()
-                    .then(|| Arc::new(to_graphql_tools(parsed.doc())));
                 let minified_arc = Arc::new(minify(query_str));
                 let hive_operation_hash = hive_operation_hash(parsed.doc());
 
                 Ok(ParseCacheEntry {
                     parsed,
-                    document,
                     document_minified_string: minified_arc,
                     hive_operation_hash: Arc::new(hive_operation_hash),
                 })
@@ -154,12 +143,11 @@ pub async fn parse_operation_with_cache(
                 }
             })?;
 
-        let mut parsed = parse_cache_item.parsed;
-        let mut document = parse_cache_item.document;
+        let parsed = parse_cache_item.parsed;
 
-        if let (false, Some(original)) = (on_end_callbacks.is_empty(), document.clone()) {
+        if !on_end_callbacks.is_empty() {
             let mut end_payload = OnGraphQLParseEndHookPayload {
-                document: original.clone(),
+                parsed: parsed.clone(),
                 cache_hint,
                 request_context: plugin_req_state
                     .as_ref()
@@ -183,17 +171,6 @@ pub async fn parse_operation_with_cache(
                     }
                 }
             }
-            // a plugin put in a document of its own: the later stages read its parse
-            if !Arc::ptr_eq(&original, &end_payload.document) {
-                parsed = Parsed::new(end_payload.document.to_string().into())
-                    .map(Arc::new)
-                    .map_err(|_| {
-                        PipelineError::from(InternalPipelineError::NotPortedYet(
-                            "a document from a parse hook the router's parser doesn't take",
-                        ))
-                    })?;
-            }
-            document = Some(end_payload.document);
         }
 
         let cache_key_string = cache_key.to_string();
@@ -208,7 +185,6 @@ pub async fn parse_operation_with_cache(
 
         let payload = GraphQLParserPayload {
             parsed,
-            document,
             minified_document: parse_cache_item.document_minified_string,
             operation_name,
             operation_type,

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use graphql_tools::static_graphql::query::Document;
 use ntex::http::Response;
 
 use crate::executor::{
@@ -12,6 +11,7 @@ use crate::executor::{
     plugin_trait::{CacheHint, EndHookPayload, EndHookResult, StartHookPayload, StartHookResult},
     request_context::RequestContextPluginApi,
 };
+use crate::query_planner::planner::doc::Parsed;
 
 type RequestContextApi = RequestContextPluginApi<super::OnGraphqlParse>;
 
@@ -51,10 +51,8 @@ pub type OnGraphQLParseHookResult<'exec> = StartHookResult<
 >;
 
 pub struct OnGraphQLParseEndHookPayload {
-    /// Parsed GraphQL document from the query string in the GraphQL parameters.
-    /// It contains the Abstract Syntax Tree (AST) representation of the GraphQL query, mutation, or subscription
-    /// sent by the client in the request body.
-    pub document: Arc<Document>,
+    /// The client's document, read through [`operation`](OnGraphQLParseEndHookPayload::operation)
+    pub(crate) parsed: Arc<Parsed>,
     /// The cache hint for the parsed GraphQL document.
     /// - If this is `CacheHint::Hit`, it means the parsing process didn't happen because the result was retrieved from the cache.
     /// - If this is `CacheHint::Miss`, it means the parsing process happened and the result was not retrieved from the cache.
@@ -70,11 +68,12 @@ impl OnGraphQLParseEndHookPayload {
     /// followed, introspection fields included, variables as the request sends them. `None`
     /// when the document has no such operation. See [`OperationView`].
     pub fn operation(&self) -> Option<OperationView<'_>> {
-        OperationView::from_document(
-            &self.document,
+        OperationView::parsed(
+            self.parsed.doc(),
             self.operation_name.as_deref(),
             &self.metadata,
-            &self.variables,
+            Some(&self.variables),
+            false,
         )
     }
 }

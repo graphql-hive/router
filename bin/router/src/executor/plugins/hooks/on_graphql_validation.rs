@@ -6,10 +6,8 @@ use crate::executor::operation_view::OperationView;
 use crate::executor::schema_view::SchemaView;
 
 use crate::query_planner::consumer_schema::ConsumerSchema;
-use graphql_tools::{
-    static_graphql::query::Document as QueryDocument,
-    validation::{rules::ValidationRule, utils::ValidationError, validate::ValidationPlan},
-};
+use crate::query_planner::planner::doc::Doc;
+use graphql_tools::validation::utils::ValidationError;
 use ntex::http::Response;
 
 use crate::executor::{
@@ -37,22 +35,6 @@ pub struct OnGraphQLValidationStartHookPayload<'exec> {
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
     pub request_context: RequestContextApi,
-    /// The GraphQL schema that the document will be validated against.
-    /// This is the public schema exposed by the router, not the supergraph.
-    pub schema: Arc<ConsumerSchema>,
-    /// Parsed GraphQL document from the query string in the GraphQL parameters.
-    /// It contains the Abstract Syntax Tree (AST) representation of the GraphQL query, mutation, or subscription
-    /// sent by the client in the request body.
-    ///
-    /// But the plugins can replace the input document AST to be used for validation
-    /// and the new document will be used in the validation process instead of the original one.
-    pub document: Arc<QueryDocument>,
-    /// The set of rules to be used in the validation process.
-    /// The plugins can modify the validation rules to be used in the validation process by adding new rules or
-    /// removing existing ones.
-    ///
-    /// [See an example](https://github.com/graphql-hive/router/blob/main/plugin_examples/root_field_limit/src/lib.rs#:~:text=fn%20on_graphql_validation)
-    pub validation_plan: Arc<ValidationPlan>,
     /// Overriding the validation errors to be used in the execution instead of the ones generated from the validation process.
     /// This is useful for plugins that want to generate custom validation errors in a custom way,
     /// or want to override the validation errors for testing or other purposes.
@@ -60,7 +42,10 @@ pub struct OnGraphQLValidationStartHookPayload<'exec> {
     /// [Learn more about overriding the default behavior](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#overriding-default-behavior)
     pub errors: Option<Arc<Vec<ValidationError>>>,
 
-    /// For [`operation`](OnGraphQLValidationStartHookPayload::operation)
+    /// For [`operation`](OnGraphQLValidationStartHookPayload::operation) and
+    /// [`schema`](OnGraphQLValidationStartHookPayload::schema)
+    pub(crate) schema: Arc<ConsumerSchema>,
+    pub(crate) doc: &'exec Doc<'exec>,
     pub(crate) metadata: &'exec SchemaMetadata,
     pub(crate) operation_name: Option<&'exec str>,
     pub(crate) variables: &'exec HashMap<String, sonic_rs::Value>,
@@ -76,11 +61,12 @@ impl<'exec> OnGraphQLValidationStartHookPayload<'exec> {
     /// fields included, variables as the request sends them. `None` when the document has no
     /// operation the request's `operationName` picks. See [`OperationView`].
     pub fn operation(&self) -> Option<OperationView<'_>> {
-        OperationView::from_document(
-            &self.document,
+        OperationView::parsed(
+            self.doc,
             self.operation_name,
             self.metadata,
-            self.variables,
+            Some(self.variables),
+            false,
         )
     }
 
@@ -119,18 +105,6 @@ impl<'exec> OnGraphQLValidationStartHookPayload<'exec> {
     }
 }
 
-impl OnGraphQLValidationStartHookPayload<'_> {
-    /// Override validation rules to be used in the validation process by adding a new rule.
-    /// [See an example](https://github.com/graphql-hive/router/blob/main/plugin_examples/root_field_limit/src/lib.rs#:~:text=fn%20on_graphql_validation)
-    pub fn with_validation_plan<TValidationPlan: Into<ValidationPlan>>(
-        mut self,
-        validation_plan: TValidationPlan,
-    ) -> Self {
-        self.validation_plan = Arc::new(validation_plan.into());
-        self
-    }
-}
-
 impl<'exec> StartHookPayload<OnGraphQLValidationEndHookPayload, Response>
     for OnGraphQLValidationStartHookPayload<'exec>
 {
@@ -144,29 +118,6 @@ pub type OnGraphQLValidationStartHookResult<'exec> = StartHookResult<
 >;
 
 impl<'exec> OnGraphQLValidationStartHookPayload<'exec> {
-    /// Adds a new validation rule to the existing set of rules to be used in the validation process.
-    /// [See an example](https://github.com/graphql-hive/router/blob/main/plugin_examples/root_field_limit/src/lib.rs#:~:text=fn%20on_graphql_validation)
-    pub fn with_validation_rule<TValidationRule: ValidationRule + 'static>(
-        mut self,
-        rule: TValidationRule,
-    ) -> Self {
-        let mut new_plan = self.validation_plan.as_ref().clone();
-        new_plan.add_rule(Box::new(rule));
-        self.validation_plan = Arc::new(new_plan);
-        self
-    }
-
-    /// Filters the existing validation rules to be used in the validation process by removing the rules that don't satisfy the given predicate function.
-    pub fn filter_validation_rules<F>(mut self, mut f: F) -> Self
-    where
-        F: FnMut(&Box<dyn ValidationRule>) -> bool,
-    {
-        let mut new_plan = self.validation_plan.as_ref().clone();
-        new_plan.rules.retain(|rule| f(rule));
-        self.validation_plan = Arc::new(new_plan);
-        self
-    }
-
     /// Adds an extra partition component to the router's inbound (query/subscription) dedupe
     /// fingerprint: requests with different partitions never share an in-flight response.
     pub fn add_inbound_dedupe_partition(&self, partition: u64) {
