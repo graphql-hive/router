@@ -536,3 +536,37 @@ async fn websocket_deferred_operation_can_be_cancelled() {
         "the cancelled operation still called accounts"
     );
 }
+
+#[ntex::test]
+/// Showing the plan of a deferred operation shows its deferred fetches in `Defer` nodes, and
+/// the parts still come
+async fn exposed_plan_shows_defer_nodes() {
+    let setup = start_full(
+        "supergraph.graphql",
+        None,
+        "query_planner:\n  allow_expose: true\n",
+    )
+    .await;
+    let response = setup
+        .router
+        .send_graphql_request(
+            r#"{ topProducts(first: 1) { upc ... @defer(label: "reviews") { reviews { body } } } }"#,
+            None,
+            some_header_map! {
+                http::header::ACCEPT => "multipart/mixed",
+                http::header::HeaderName::from_static(
+                    hive_router::pipeline::execution::EXPOSE_QUERY_PLAN_HEADER.as_str()
+                ) => "true"
+            },
+        )
+        .await;
+    assert!(response.status().is_success());
+    let body = response.string_body().await;
+    assert!(body.contains(r#""kind":"Defer""#), "{body}");
+    assert!(body.contains(r#""label":"reviews""#), "{body}");
+    assert!(
+        body.contains(r#""subselection":"{ topProducts(first: 1) { upc } }""#),
+        "{body}"
+    );
+    assert!(body.contains(r#""reviews":[{"body""#), "{body}");
+}

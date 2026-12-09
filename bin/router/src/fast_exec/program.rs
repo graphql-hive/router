@@ -2684,7 +2684,7 @@ pub fn innermost(atoms: &[(u16, bool)]) -> u32 {
 
 /// The `@defer` in a fragment's directives: its label and `if:` variable. `None` without one,
 /// or with `if: false`.
-fn defer_dir(text: &str) -> Option<(Option<Box<str>>, Option<&str>)> {
+pub(crate) fn defer_dir(text: &str) -> Option<(Option<Box<str>>, Option<&str>)> {
     let at = text.find("@defer")?;
     let rest = &text[at + 6..];
     if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {

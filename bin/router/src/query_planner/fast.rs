@@ -4,6 +4,12 @@
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
 use std::collections::HashMap;
 
+use crate::fast_exec::program::{defer_dir, SPREAD};
+use crate::query_planner::ast::defer::{
+    DeferDisplay, DeferId, DeferLayout, DeferPart, PartPathSegment,
+};
+use crate::query_planner::planner::lex::push_min;
+use crate::query_planner::planner::plan_nodes::defer::defer_display_plan;
 use crate::query_planner::planner::{cond, op, plan, print, schema};
 use graphql_tools::parser::query as parser;
 
@@ -213,7 +219,8 @@ impl FastSchema {
         labels: u64,
         flat_defer: bool,
     ) -> Option<QueryPlan<Planning>> {
-        self.exposed_plan(query, None, supergraph, labels, flat_defer, None, &[], None)
+        let args = (query, None, labels, flat_defer, None, &[][..], None);
+        self.with_plan(supergraph, args, |_, _, _, plan| plan).ok()
     }
 
     /// `plan_with` for a request: the operation called `name`, without what authorization
@@ -230,9 +237,16 @@ impl FastSchema {
         denied: Option<op::Denied<'_>>,
         rejected: &[u32],
         parsed: Option<&super::planner::doc::Parsed>,
-    ) -> Option<QueryPlan<Planning>> {
+    ) -> Option<QueryPlan> {
         let args = (query, name, labels, flat_defer, denied, rejected, parsed);
-        self.with_plan(supergraph, args, |_, _, _, plan| plan).ok()
+        self.with_plan(supergraph, args, |_, p, _, plan| {
+            let plan = plan.into_executable(supergraph);
+            if flat_defer || p.defers.is_empty() {
+                return plan;
+            }
+            defer_display_plan(&plan, &defer_layout(p))
+        })
+        .ok()
     }
 
     /// The node addon's plan for the operation called `name`: the plan nodes, and the program
@@ -272,10 +286,6 @@ impl FastSchema {
         then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request], QueryPlan<Planning>) -> R,
     ) -> Result<R, String> {
         let no = |why: &str| Err(why.to_string());
-        // not yet: `@defer` as its own plan nodes
-        if !flat_defer && query.contains("@defer") {
-            return no("@defer");
-        }
         let held;
         let s = if labels == 0 {
             &self.schema
@@ -303,9 +313,6 @@ impl FastSchema {
         let p = plan::plan(s, &op);
         if !p.spots.is_empty() {
             return no("nothing can fetch some of the fields");
-        }
-        if !flat_defer && !p.defers.is_empty() {
-            return no("@defer");
         }
         // a context value is read relative to an entity
         if p.fetches
@@ -460,6 +467,10 @@ impl FastSchema {
                     completes: FetchIdList::from_slice(&[fetch.id]),
                 }))
             };
+            let mut node = node;
+            if !flat_defer && r.defer != schema::NONE {
+                set_defer(&mut node, DeferId::from_index(r.defer as usize));
+            }
             match waves.last_mut() {
                 Some((wave, nodes)) if *wave == r.wave => nodes.push(node),
                 _ => waves.push((r.wave, vec![node])),
@@ -489,6 +500,159 @@ type PlanArgs<'a> = (
     &'a [u32],
     Option<&'a super::planner::doc::Parsed>,
 );
+
+/// Marks the fetch `node` runs as one for the deferred part `id`
+fn set_defer(node: &mut PlanNode<Planning>, id: DeferId) {
+    match node {
+        PlanNode::Fetch(fetch) => fetch.defer = Some(id),
+        PlanNode::BatchFetch(batch) => batch.defer = Some(id),
+        PlanNode::Flatten(flatten) => set_defer(&mut flatten.node, id),
+        _ => {}
+    }
+}
+
+/// The planner's `@defer` blocks as the exposed plan shows them: where each one is, its label,
+/// and what the primary part and each block deliver
+fn defer_layout(p: &plan::Plan) -> DeferLayout {
+    let op = &p.op;
+    let under = |parent: u32| -> Vec<u32> {
+        p.defers
+            .iter()
+            .filter(|d| d.parent == parent)
+            .map(|d| d.inline)
+            .collect()
+    };
+    let parts = p
+        .defers
+        .iter()
+        .map(|d| DeferPart {
+            label: defer_dir(op.text(frag_dirs(op, d.inline)))
+                .and_then(|(label, _)| label.map(String::from)),
+            parent: (d.parent != schema::NONE).then(|| DeferId::from_index(d.parent as usize)),
+            path: p
+                .paths
+                .segments(d.path)
+                .into_iter()
+                .flat_map(|(key, list, _)| {
+                    std::iter::once(PartPathSegment::Key(p.key_name(key).to_string())).chain(
+                        std::iter::repeat_n(PartPathSegment::AnyIndex, list as usize),
+                    )
+                })
+                .collect(),
+            position: (d.inline as usize, 0),
+            reads_from: Vec::new(),
+        })
+        .collect();
+    let display = DeferDisplay {
+        primary: subselection(op, op.root, &under(schema::NONE)),
+        parts: (0..p.defers.len() as u32)
+            .map(|d| subselection(op, frag_set(op, p.defers[d as usize].inline), &under(d)))
+            .collect(),
+    };
+    DeferLayout {
+        parts,
+        display,
+        if_variables: Vec::new(),
+    }
+}
+
+/// The directives of a deferred fragment: an inline fragment, or a spread (`SPREAD`)
+fn frag_dirs(op: &op::Op, frag: u32) -> op::Span {
+    match frag.checked_sub(SPREAD) {
+        Some(spread) => op.spreads[spread as usize].dirs,
+        None => op.inlines[frag as usize].dirs,
+    }
+}
+
+fn frag_set(op: &op::Op, frag: u32) -> u32 {
+    match frag.checked_sub(SPREAD) {
+        Some(spread) => op.frags[op.spreads[spread as usize].frag as usize].set,
+        None => op.inlines[frag as usize].set,
+    }
+}
+
+/// The client's selection `set` as written, `{ a b { c } }`, without the deferred fragments
+/// in `deferred`. `None` when nothing is left.
+fn subselection(op: &op::Op, set: u32, deferred: &[u32]) -> Option<String> {
+    let mut out = String::new();
+    write_set(op, set, deferred, &mut out);
+    (!out.is_empty()).then(|| out.trim_start().to_string())
+}
+
+fn write_set(op: &op::Op, set: u32, deferred: &[u32], out: &mut String) {
+    let mut body = String::new();
+    for &sel in op.set(set) {
+        let at = body.len();
+        body.push(' ');
+        match sel {
+            op::Sel::Field(i) => {
+                let f = &op.fields[i as usize];
+                if let Some(alias) = f.alias {
+                    body.push_str(op.text(alias));
+                    body.push_str(": ");
+                }
+                push_min(&mut body, op.text(f.name_span));
+                push_args(&mut body, op.text(f.args));
+                write_dirs(op, f.dirs, &mut body);
+                write_set(op, f.set, deferred, &mut body);
+            }
+            op::Sel::Inline(i) if deferred.contains(&i) => body.truncate(at),
+            op::Sel::Inline(i) => {
+                let inline = &op.inlines[i as usize];
+                body.push_str("...");
+                if let Some(cond) = inline.cond {
+                    body.push_str(" on ");
+                    body.push_str(op.text(cond));
+                }
+                write_dirs(op, inline.dirs, &mut body);
+                write_set(op, inline.set, deferred, &mut body);
+            }
+            op::Sel::Spread(i) if deferred.contains(&(i + SPREAD)) => body.truncate(at),
+            op::Sel::Spread(i) => {
+                let spread = &op.spreads[i as usize];
+                let frag = &op.frags[spread.frag as usize];
+                body.push_str("... on ");
+                body.push_str(op.text(frag.cond));
+                write_dirs(op, spread.dirs, &mut body);
+                write_set(op, frag.set, deferred, &mut body);
+            }
+        }
+    }
+    if body.is_empty() {
+        return;
+    }
+    out.push_str(" {");
+    out.push_str(&body);
+    out.push_str(" }");
+}
+
+/// Arguments as written, one space after each `:` (outside strings), like plans print them
+fn push_args(out: &mut String, args: &str) {
+    let mut min = String::new();
+    push_min(&mut min, args);
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in min.chars() {
+        out.push(c);
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            ':' if !in_string => out.push(' '),
+            _ => {}
+        }
+    }
+}
+
+/// The directives as written, `@defer` left out: the plan says it already
+fn write_dirs(op: &op::Op, dirs: op::Span, out: &mut String) {
+    let text = op.text(dirs).trim();
+    if text.is_empty() || text.starts_with("@defer") {
+        return;
+    }
+    out.push(' ');
+    push_min(out, text);
+}
 
 /// A representation of an interface object goes out as the interface: the subgraph only
 /// knows that type
@@ -1004,6 +1168,27 @@ mod tests {
         ));
     }
 
+    /// A plan with `@defer` shows its deferred fetches in `Defer` nodes, with what each part
+    /// delivers and the fetches it waits for
+    #[test]
+    fn exposed_defer_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let state = read_supergraph_state(path);
+        let show = |query| {
+            let plan = fast
+                .exposed_plan(query, None, &state, 0, false, None, &[], None)
+                .unwrap();
+            format!("{plan}\n{}", sonic_rs::to_string_pretty(&plan).unwrap())
+        };
+        insta::assert_snapshot!(show(
+            r#"{ topProducts { upc ... @defer(label: "reviews") { reviews { body } } } }"#
+        ));
+        insta::assert_snapshot!(show(
+            r#"{ topProducts { upc ... @defer(label: "reviews") { reviews { body author { id ... @defer(label: "author") { name } } } } } }"#
+        ));
+    }
+
     /// How a subscription, a `@fromContext` argument and an interface object show in an
     /// exposed plan
     #[test]
@@ -1037,7 +1222,6 @@ mod tests {
         let state = read_supergraph_state(path);
         let deferred =
             "{ topProducts { upc name ... @defer { reviews { body author { name } } } } }";
-        assert!(fast.plan(deferred, &state, 0).is_none());
         let flat = fast.plan_with(deferred, &state, 0, true).unwrap();
         let plain = fast
             .plan(

@@ -1,0 +1,94 @@
+---
+source: bin/router/src/query_planner/fast.rs
+assertion_line: 1166
+expression: "show(r#\"{ topProducts { upc ... @defer(label: \"reviews\") { reviews { body } } } }\"#)"
+---
+QueryPlan {
+  Defer {
+    Primary {
+      { topProducts { upc } }:
+      Fetch(service: "products", id: 1) {
+        {topProducts{__typename upc}}
+      },
+    }, [
+      Deferred(depends: [1], path: "topProducts.@", label: "reviews") {
+        { reviews { body } }:
+        Flatten(path: "topProducts.@") {
+          Fetch(service: "reviews", id: 2) {
+            {
+              ... on Product {
+                __typename
+                upc
+              }
+            } =>
+            query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{body}}}}
+          },
+        },
+      },
+    ]
+  },
+},
+
+{
+  "kind": "QueryPlan",
+  "node": {
+    "kind": "Defer",
+    "primary": {
+      "subselection": "{ topProducts { upc } }",
+      "node": {
+        "kind": "Fetch",
+        "id": 1,
+        "serviceName": "products",
+        "operationKind": "query",
+        "operation": "{topProducts{__typename upc}}"
+      }
+    },
+    "deferred": [
+      {
+        "depends": [
+          {
+            "id": "1"
+          }
+        ],
+        "label": "reviews",
+        "queryPath": [
+          "topProducts",
+          "@"
+        ],
+        "subselection": "{ reviews { body } }",
+        "node": {
+          "kind": "Flatten",
+          "path": [
+            {
+              "Field": "topProducts"
+            },
+            "@"
+          ],
+          "node": {
+            "kind": "Fetch",
+            "id": 2,
+            "serviceName": "reviews",
+            "operationKind": "query",
+            "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{body}}}}",
+            "requires": [
+              {
+                "kind": "InlineFragment",
+                "typeCondition": "Product",
+                "selections": [
+                  {
+                    "kind": "Field",
+                    "name": "__typename"
+                  },
+                  {
+                    "kind": "Field",
+                    "name": "upc"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}
