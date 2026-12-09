@@ -1,201 +1,55 @@
-use criterion::{criterion_group, criterion_main, Criterion};
-use hive_router::executor::execution::plan::CoerceVariablesPayload;
-use hive_router::executor::{
-    execution::client_request_details::JwtRequestDetails,
-    introspection::{
-        partition::partition_operation,
-        schema::{SchemaMetadata, SchemaWithMetadata},
-    },
-    projection::plan::ProjectionPlan,
-};
-use hive_router::pipeline::authorization::metadata::AuthorizationMetadata;
-use hive_router::pipeline::normalize::hash_normalized_operation;
-use hive_router::pipeline::{
-    authorization::apply_authorization_to_operation,
-    normalize::{GraphQLNormalizationPayload, OperationIdentity},
-};
-use hive_router::query_planner::state::supergraph_state::OperationKind;
-use hive_router::query_planner::{
-    ast::normalization::normalize_operation,
-    consumer_schema::ConsumerSchema,
-    state::supergraph_state::SupergraphState,
-    utils::parsing::{parse_schema, safe_parse_operation},
-};
-use std::{hint::black_box, sync::Arc};
+use std::{collections::HashSet, hint::black_box, sync::Arc};
 
-struct BenchEnv<'a> {
-    normalized_payload: &'a GraphQLNormalizationPayload,
-    auth_metadata: &'a AuthorizationMetadata,
-    schema_metadata: &'a SchemaMetadata,
-    variable_payload: &'a CoerceVariablesPayload,
-}
+use criterion::{criterion_group, criterion_main, Criterion};
+use hive_router::executor::execution::{
+    client_request_details::JwtRequestDetails, plan::CoerceVariablesPayload,
+};
+use hive_router::executor::introspection::schema::SchemaWithMetadata;
+use hive_router::executor::variables::VariableDefinition;
+use hive_router::pipeline::authorization::{filter_unauthorized, metadata::AuthorizationMetadata};
+use hive_router::pipeline::normalize::{GraphQLNormalizationPayload, OperationIdentity};
+use hive_router::query_planner::{
+    consumer_schema::ConsumerSchema,
+    planner::doc::Parsed,
+    state::supergraph_state::{OperationKind, SupergraphState},
+    utils::parsing::parse_schema,
+};
+
+/// Each case: its name, the scopes of an authenticated user (`None`: not authenticated) and the
+/// operation
+type Case = (&'static str, Option<&'static [&'static str]>, &'static str);
 
 fn authorization_benchmark(c: &mut Criterion) {
-    let supergraph_sdl = get_supergraph_sdl();
-    let parsed_supergraph_sdl = parse_schema(supergraph_sdl);
+    let parsed_supergraph_sdl = parse_schema(get_supergraph_sdl());
     let supergraph_state = SupergraphState::new(&parsed_supergraph_sdl);
     let consumer_schema = ConsumerSchema::new_from_supergraph(&parsed_supergraph_sdl, false);
     let metadata = consumer_schema.schema_metadata();
     let authorization = AuthorizationMetadata::build(&supergraph_state, &metadata).unwrap();
-
-    fn prepare<'a>(
-        supergraph: &SupergraphState,
-        metadata: &SchemaMetadata,
-        // authorization: &AuthorizationMetadata,
-        query: &str,
-    ) -> GraphQLNormalizationPayload {
-        let parsed = safe_parse_operation(query).unwrap();
-        let normalized = normalize_operation(supergraph, &parsed, None).unwrap();
-        let (root_type_name, projection_plan) =
-            ProjectionPlan::from_operation(&normalized.operation, metadata);
-        let root_type_name = root_type_name.to_string();
-        let operation_kind = normalized
-            .operation
-            .operation_kind
-            .clone()
-            .unwrap_or(OperationKind::Query);
-        let partitioned_operation = partition_operation(normalized.operation);
-        let hashes = hash_normalized_operation(
-            &partitioned_operation.downstream_operation,
-            partitioned_operation.introspection_operation.as_ref(),
-            &[],
-        );
-
-        GraphQLNormalizationPayload {
-            root_type_name,
-            operation_kind,
-            projection_plan: Arc::new(projection_plan),
-            operation_for_plan: Arc::new(partitioned_operation.downstream_operation),
-            operation_for_introspection: partitioned_operation
-                .introspection_operation
-                .map(Arc::new),
-            operation_identity: OperationIdentity {
-                name: None,
-                operation_type: OperationKind::Query,
-                client_document_hash: "".to_string(),
-            },
-            operation_for_plan_hash: hashes.operation_for_plan_hash,
-            operation_for_introspection_hash: hashes.operation_for_introspection_hash,
-            normalized_operation_hash: hashes.combined_operation_hash,
-            extracted_variables: Default::default(),
-        }
-    }
-
-    let bubble_up_payload = prepare(
-        &supergraph_state,
-        &metadata,
-        "query { topProducts(first: 1) { name price } }",
-    );
-    let bubble_up_variable_payload = CoerceVariablesPayload {
+    let variables = CoerceVariablesPayload {
         variables_map: None,
     };
-    let bubble_up = BenchEnv {
-        normalized_payload: &bubble_up_payload,
-        auth_metadata: &authorization,
-        schema_metadata: &metadata,
-        variable_payload: &bubble_up_variable_payload,
-    };
+    let granted_policies = HashSet::new();
 
-    c.bench_function("bubble", |b| {
-        b.iter(|| {
-            let jwt_req_details = JwtRequestDetails::Unauthenticated;
-
-            black_box(
-                apply_authorization_to_operation(
-                    bubble_up.normalized_payload,
-                    bubble_up.auth_metadata,
-                    bubble_up.schema_metadata,
-                    bubble_up.variable_payload,
-                    &jwt_req_details,
-                    &Default::default(),
-                    true,
-                    false,
-                )
-                .unwrap(),
-            );
-        })
-    });
-
-    let complex_payload = prepare(
-        &supergraph_state,
-        &metadata,
-        "query { topProducts { name shippingEstimate reviews { body } } me { name birthday } }",
-    );
-    let complex_variable_payload = CoerceVariablesPayload {
-        variables_map: None,
-    };
-    let complex = BenchEnv {
-        normalized_payload: &complex_payload,
-        auth_metadata: &authorization,
-        schema_metadata: &metadata,
-        variable_payload: &complex_variable_payload,
-    };
-
-    c.bench_function("complex unauth", |b| {
-        b.iter(|| {
-            let jwt_req_details = JwtRequestDetails::Unauthenticated;
-
-            black_box(
-                apply_authorization_to_operation(
-                    complex.normalized_payload,
-                    complex.auth_metadata,
-                    complex.schema_metadata,
-                    complex.variable_payload,
-                    &jwt_req_details,
-                    &Default::default(),
-                    true,
-                    false,
-                )
-                .unwrap(),
-            );
-        })
-    });
-
-    let complex_partially_payload = prepare(
-        &supergraph_state,
-        &metadata,
-        "query { topProducts { name shippingEstimate reviews { body } } me { name birthday } }",
-    );
-    let complex_partially_variable_payload = CoerceVariablesPayload {
-        variables_map: None,
-    };
-    let complex_partially = BenchEnv {
-        normalized_payload: &complex_partially_payload,
-        auth_metadata: &authorization,
-        schema_metadata: &metadata,
-        variable_payload: &complex_partially_variable_payload,
-    };
-
-    c.bench_function("complex partially unauth", |b| {
-        b.iter(|| {
-            let jwt_req_details = JwtRequestDetails::Authenticated {
-                token: "123".into(),
-                prefix: Some("Bearer".into()),
-                claims: sonic_rs::Value::new(),
-                scopes: Some(vec!["read:shipping".to_string()]),
-            };
-
-            black_box(
-                apply_authorization_to_operation(
-                    complex_partially.normalized_payload,
-                    complex_partially.auth_metadata,
-                    complex_partially.schema_metadata,
-                    complex_partially.variable_payload,
-                    &jwt_req_details,
-                    &Default::default(),
-                    true,
-                    false,
-                )
-                .unwrap(),
-            );
-        })
-    });
-
-    // Large query, mostly authorized (2 denied out of ~25 fields)
-    let large_mostly_auth_payload = prepare(
-        &supergraph_state,
-        &metadata,
-        r#"query {
+    let cases: &[Case] = &[
+        (
+            "bubble",
+            None,
+            "query { topProducts(first: 1) { name price } }",
+        ),
+        (
+            "complex unauth",
+            None,
+            "query { topProducts { name shippingEstimate reviews { body } } me { name birthday } }",
+        ),
+        (
+            "complex partially unauth",
+            Some(&["read:shipping"]),
+            "query { topProducts { name shippingEstimate reviews { body } } me { name birthday } }",
+        ),
+        (
+            "large mostly authorized",
+            Some(&["read:price", "read:shipping", "read:birthday"]),
+            r#"query {
             topProducts(first: 20) {
                 upc
                 weight
@@ -237,51 +91,11 @@ fn authorization_benchmark(c: &mut Criterion) {
                 }
             }
         }"#,
-    );
-    let large_mostly_auth_var_payload = CoerceVariablesPayload {
-        variables_map: None,
-    };
-    let large_mostly_auth = BenchEnv {
-        normalized_payload: &large_mostly_auth_payload,
-        auth_metadata: &authorization,
-        schema_metadata: &metadata,
-        variable_payload: &large_mostly_auth_var_payload,
-    };
-
-    c.bench_function("large mostly authorized", |b| {
-        b.iter(|| {
-            let jwt_req_details = JwtRequestDetails::Authenticated {
-                token: "123".into(),
-                prefix: Some("Bearer".into()),
-                claims: sonic_rs::Value::new(),
-                scopes: Some(vec![
-                    "read:price".to_string(),
-                    "read:shipping".to_string(),
-                    "read:birthday".to_string(),
-                ]),
-            };
-
-            black_box(
-                apply_authorization_to_operation(
-                    large_mostly_auth.normalized_payload,
-                    large_mostly_auth.auth_metadata,
-                    large_mostly_auth.schema_metadata,
-                    large_mostly_auth.variable_payload,
-                    &jwt_req_details,
-                    &Default::default(),
-                    true,
-                    false,
-                )
-                .unwrap(),
-            );
-        })
-    });
-
-    // Large query, partially denied (6 denied out of ~25 fields)
-    let large_partially_denied_payload = prepare(
-        &supergraph_state,
-        &metadata,
-        r#"query {
+        ),
+        (
+            "large partially denied",
+            Some(&[]),
+            r#"query {
             topProducts(first: 20) {
                 upc
                 weight
@@ -313,48 +127,11 @@ fn authorization_benchmark(c: &mut Criterion) {
                 }
             }
         }"#,
-    );
-    let large_partially_denied_var_payload = CoerceVariablesPayload {
-        variables_map: None,
-    };
-    let large_partially_denied = BenchEnv {
-        normalized_payload: &large_partially_denied_payload,
-        auth_metadata: &authorization,
-        schema_metadata: &metadata,
-        variable_payload: &large_partially_denied_var_payload,
-    };
-
-    c.bench_function("large partially denied", |b| {
-        b.iter(|| {
-            // Authenticated but with no scopes
-            let jwt_req_details = JwtRequestDetails::Authenticated {
-                token: "123".into(),
-                prefix: Some("Bearer".into()),
-                claims: sonic_rs::Value::new(),
-                scopes: Some(vec![]),
-            };
-
-            black_box(
-                apply_authorization_to_operation(
-                    large_partially_denied.normalized_payload,
-                    large_partially_denied.auth_metadata,
-                    large_partially_denied.schema_metadata,
-                    large_partially_denied.variable_payload,
-                    &jwt_req_details,
-                    &Default::default(),
-                    true,
-                    false,
-                )
-                .unwrap(),
-            );
-        })
-    });
-
-    // Deep nested query with denied fields
-    let deep_nested_payload = prepare(
-        &supergraph_state,
-        &metadata,
-        r#"query {
+        ),
+        (
+            "deep nested scattered",
+            Some(&["read:price", "read:shipping"]),
+            r#"query {
             topProducts(first: 10) {
                 upc
                 name
@@ -398,47 +175,11 @@ fn authorization_benchmark(c: &mut Criterion) {
                 }
             }
         }"#,
-    );
-    let deep_nested_var_payload = CoerceVariablesPayload {
-        variables_map: None,
-    };
-    let deep_nested = BenchEnv {
-        normalized_payload: &deep_nested_payload,
-        auth_metadata: &authorization,
-        schema_metadata: &metadata,
-        variable_payload: &deep_nested_var_payload,
-    };
-
-    c.bench_function("deep nested scattered", |b| {
-        b.iter(|| {
-            let jwt_req_details = JwtRequestDetails::Authenticated {
-                token: "123".into(),
-                prefix: Some("Bearer".into()),
-                claims: sonic_rs::Value::new(),
-                scopes: Some(vec!["read:price".to_string(), "read:shipping".to_string()]),
-            };
-
-            black_box(
-                apply_authorization_to_operation(
-                    deep_nested.normalized_payload,
-                    deep_nested.auth_metadata,
-                    deep_nested.schema_metadata,
-                    deep_nested.variable_payload,
-                    &jwt_req_details,
-                    &Default::default(),
-                    true,
-                    false,
-                )
-                .unwrap(),
-            );
-        })
-    });
-
-    // Large query, fully unauthenticated (many denied fields)
-    let large_unauth_payload = prepare(
-        &supergraph_state,
-        &metadata,
-        r#"query {
+        ),
+        (
+            "large unauthenticated",
+            None,
+            r#"query {
             topProducts(first: 20) {
                 upc
                 weight
@@ -463,41 +204,11 @@ fn authorization_benchmark(c: &mut Criterion) {
                 name
             }
         }"#,
-    );
-    let large_unauth_var_payload = CoerceVariablesPayload {
-        variables_map: None,
-    };
-    let large_unauth = BenchEnv {
-        normalized_payload: &large_unauth_payload,
-        auth_metadata: &authorization,
-        schema_metadata: &metadata,
-        variable_payload: &large_unauth_var_payload,
-    };
-
-    c.bench_function("large unauthenticated", |b| {
-        b.iter(|| {
-            let jwt_req_details = JwtRequestDetails::Unauthenticated;
-
-            black_box(
-                apply_authorization_to_operation(
-                    large_unauth.normalized_payload,
-                    large_unauth.auth_metadata,
-                    large_unauth.schema_metadata,
-                    large_unauth.variable_payload,
-                    &jwt_req_details,
-                    &Default::default(),
-                    true,
-                    false,
-                )
-                .unwrap(),
-            );
-        })
-    });
-
-    let interface_auth_inline_unauth_payload = prepare(
-        &supergraph_state,
-        &metadata,
-        r#"query {
+        ),
+        (
+            "interface auth inline fragments unauth",
+            None,
+            r#"query {
             me {
                 name
                 socialAccounts {
@@ -512,42 +223,11 @@ fn authorization_benchmark(c: &mut Criterion) {
                 }
             }
         }"#,
-    );
-    let interface_auth_inline_unauth_var_payload = CoerceVariablesPayload {
-        variables_map: None,
-    };
-    let interface_auth_inline_unauth = BenchEnv {
-        normalized_payload: &interface_auth_inline_unauth_payload,
-        auth_metadata: &authorization,
-        schema_metadata: &metadata,
-        variable_payload: &interface_auth_inline_unauth_var_payload,
-    };
-
-    c.bench_function("interface auth inline fragments unauth", |b| {
-        b.iter(|| {
-            let jwt_req_details = JwtRequestDetails::Unauthenticated;
-
-            black_box(
-                apply_authorization_to_operation(
-                    interface_auth_inline_unauth.normalized_payload,
-                    interface_auth_inline_unauth.auth_metadata,
-                    interface_auth_inline_unauth.schema_metadata,
-                    interface_auth_inline_unauth.variable_payload,
-                    &jwt_req_details,
-                    &Default::default(),
-                    true,
-                    false,
-                )
-                .unwrap(),
-            );
-        })
-    });
-
-    // Same query but authenticated
-    let interface_auth_inline_auth_payload = prepare(
-        &supergraph_state,
-        &metadata,
-        r#"query {
+        ),
+        (
+            "interface auth inline fragments auth",
+            Some(&[]),
+            r#"query {
             me {
                 name
                 socialAccounts {
@@ -562,41 +242,60 @@ fn authorization_benchmark(c: &mut Criterion) {
                 }
             }
         }"#,
-    );
-    let interface_auth_inline_auth_var_payload = CoerceVariablesPayload {
-        variables_map: None,
-    };
-    let interface_auth_inline_auth = BenchEnv {
-        normalized_payload: &interface_auth_inline_auth_payload,
-        auth_metadata: &authorization,
-        schema_metadata: &metadata,
-        variable_payload: &interface_auth_inline_auth_var_payload,
-    };
+        ),
+    ];
 
-    c.bench_function("interface auth inline fragments auth", |b| {
-        b.iter(|| {
-            let jwt_req_details = JwtRequestDetails::Authenticated {
+    for &(name, scopes, query) in cases {
+        let payload = normalize(query);
+        let jwt = match scopes {
+            None => JwtRequestDetails::Unauthenticated,
+            Some(scopes) => JwtRequestDetails::Authenticated {
                 token: "123".into(),
                 prefix: Some("Bearer".into()),
                 claims: sonic_rs::Value::new(),
-                scopes: Some(vec![]),
-            };
+                scopes: Some(scopes.iter().map(|scope| scope.to_string()).collect()),
+            },
+        };
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                black_box(
+                    filter_unauthorized(
+                        &payload,
+                        &authorization,
+                        &metadata,
+                        &variables,
+                        &jwt,
+                        &granted_policies,
+                        true,
+                    )
+                    .unwrap(),
+                );
+            })
+        });
+    }
+}
 
-            black_box(
-                apply_authorization_to_operation(
-                    interface_auth_inline_auth.normalized_payload,
-                    interface_auth_inline_auth.auth_metadata,
-                    interface_auth_inline_auth.schema_metadata,
-                    interface_auth_inline_auth.variable_payload,
-                    &jwt_req_details,
-                    &Default::default(),
-                    true,
-                    false,
-                )
-                .unwrap(),
-            );
-        })
-    });
+/// What normalization gives for a query without variables, the only kind these cases have
+fn normalize(query: &str) -> GraphQLNormalizationPayload {
+    let parsed = Arc::new(Parsed::new(query.into()).unwrap());
+    GraphQLNormalizationPayload {
+        operation_name: None,
+        operation_kind: OperationKind::Query,
+        root_type_name: "Query".to_string(),
+        normalized_operation_hash: 0,
+        operation_identity: OperationIdentity {
+            name: None,
+            operation_type: OperationKind::Query,
+            client_document_hash: String::new(),
+        },
+        variable_definitions: VariableDefinition::of_doc(parsed.doc(), None).into(),
+        has_defer: false,
+        local_only: false,
+        has_introspection: false,
+        planned: None,
+        extracted: Default::default(),
+        parsed,
+    }
 }
 
 criterion_group!(benches, authorization_benchmark);
