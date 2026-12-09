@@ -53,6 +53,11 @@ export interface QueryPlannerOptions {
    * `query_planner.experimental_abstract_type_folding`. Only the subgraph operations change.
    */
   experimentalAbstractTypeFolding?: boolean
+  /**
+   * Finds where entity fetches in queries can reuse data in the response, like the
+   * router's `traffic_shaping.entity_reuse`. Off by default.
+   */
+  entityReuse?: boolean
 }
 
 export interface QueryPlan {
@@ -143,6 +148,8 @@ export interface FetchNode {
   operation: string;
   customScalarPaths?: CustomScalarPaths;
   requires?: RequiresSelection[];
+  /** Where the entity data may already be available, when entity reuse is enabled. */
+  entityReuse?: EntityReuse;
   inputRewrites?: InputRewrite[];
   outputRewrites?: OutputRewrite[];
   contextRewrites?: KeyRenamer[];
@@ -219,12 +226,22 @@ export interface EntityBatchAlias {
   representationsVariableName: string;
   paths: FlattenNodePathSegment[][];
   requires: RequiresSelection[];
+  /** Where this alias's entity data may already be available, when entity reuse is enabled. */
+  entityReuse?: EntityReuse;
   inputRewrites?: InputRewrite[];
   outputRewrites?: OutputRewrite[];
   contextRewrites?: KeyRenamer[];
   contextVariables?: string[];
   /** Like `FetchNode.runIf`, an alias that's off sends no representations. */
   runIf?: ConditionGroup[];
+}
+
+/** Reuse a source only when its full representation matches the target and it has every field to copy. */
+export interface EntityReuse {
+  /** Paths to objects populated by direct or indirect dependencies of the fetch or batch. */
+  sources: FlattenNodePathSegment[][];
+  /** Fields to copy from the matching source instead of fetching them. */
+  copy: RequiresSelection[];
 }
 
 export interface SubscriptionNode {

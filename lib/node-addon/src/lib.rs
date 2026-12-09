@@ -31,6 +31,9 @@ pub struct JsQueryPlannerOptions {
     /// isn't the field's type, like the router's
     /// `query_planner.experimental_abstract_type_folding`. Only the subgraph operations change.
     pub experimental_abstract_type_folding: Option<bool>,
+    /// Finds where entity fetches in queries can reuse data in the response, like the
+    /// router's `traffic_shaping.entity_reuse`. Off by default.
+    pub entity_reuse: Option<bool>,
 }
 
 #[napi]
@@ -68,6 +71,8 @@ impl QueryPlanner {
         if let Some(options) = options {
             planner_options.experimental_abstract_type_folding =
                 options.experimental_abstract_type_folding.unwrap_or(false);
+            // keep reuse opt-in so executors only get reuse dependencies when they ask for them
+            planner_options.entity_reuse = options.entity_reuse.unwrap_or(false);
             planner_options.max_aliases_per_request = options
                 .max_aliases_per_request
                 .map(|value| alias_limit("maxAliasesPerRequest", value))
