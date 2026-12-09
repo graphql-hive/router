@@ -99,12 +99,61 @@ pub fn parse_named<'a>(
     schema: &Schema,
     name: Option<&str>,
 ) -> Result<Op<'a>, String> {
-    from_doc(&doc::parse(src).map_err(|e| e.to_string())?, schema, name)
+    Ok(from_doc(
+        &doc::parse(src).map_err(|e| e.to_string())?,
+        schema,
+        name,
+    )?)
+}
+
+/// Why a parsed document has no operation for the planner. Validation rules all of these out,
+/// so the router only sees them when a plugin skipped it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpError {
+    UnknownFragment(String),
+    /// Several operations called `name` (or several and no name)
+    SeveralOperations(Option<String>),
+    NoOperation,
+}
+
+impl OpError {
+    /// The validation rule that catches it
+    pub fn rule(&self) -> &'static str {
+        match self {
+            OpError::UnknownFragment(_) => "KnownFragmentNames",
+            OpError::SeveralOperations(Some(_)) => "UniqueOperationNames",
+            OpError::SeveralOperations(None) => "LoneAnonymousOperation",
+            OpError::NoOperation => "ExecutableDefinitions",
+        }
+    }
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpError::UnknownFragment(name) => write!(f, "Unknown fragment \"{name}\"."),
+            OpError::SeveralOperations(Some(name)) => {
+                write!(f, "There can be only one operation named \"{name}\".")
+            }
+            OpError::SeveralOperations(None) => {
+                f.write_str("This anonymous operation must be the only defined operation.")
+            }
+            OpError::NoOperation => {
+                f.write_str("An operation was expected, but none were present.")
+            }
+        }
+    }
+}
+
+impl From<OpError> for String {
+    fn from(e: OpError) -> String {
+        e.to_string()
+    }
 }
 
 /// The operation called `name` (the only one, without a name) of a parsed document, in the
 /// planner's tables
-pub fn from_doc<'a>(doc: &Doc<'a>, schema: &Schema, name: Option<&str>) -> Result<Op<'a>, String> {
+pub fn from_doc<'a>(doc: &Doc<'a>, schema: &Schema, name: Option<&str>) -> Result<Op<'a>, OpError> {
     let src = doc.src;
     let mut op = Op {
         src,
@@ -149,7 +198,7 @@ pub fn from_doc<'a>(doc: &Doc<'a>, schema: &Schema, name: Option<&str>) -> Resul
             continue;
         }
         if op.root != NONE {
-            return Err("only one operation per document".into());
+            return Err(OpError::SeveralOperations(name.map(str::to_string)));
         }
         op.mutation = o.kind == OpKind::Mutation;
         op.subscription = o.kind == OpKind::Subscription;
@@ -165,11 +214,11 @@ pub fn from_doc<'a>(doc: &Doc<'a>, schema: &Schema, name: Option<&str>) -> Resul
             .frags
             .iter()
             .position(|f| f.name == *name)
-            .ok_or_else(|| format!("unknown fragment {name}"))?;
+            .ok_or_else(|| OpError::UnknownFragment(name.to_string()))?;
         op.spreads[i].frag = f as u32;
     }
     if op.root == NONE {
-        return Err("no operation".into());
+        return Err(OpError::NoOperation);
     }
     Ok(op)
 }

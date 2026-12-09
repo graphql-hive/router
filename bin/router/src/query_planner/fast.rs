@@ -155,22 +155,21 @@ impl FastSchema {
         let s = if labels == 0 {
             &self.schema
         } else {
-            held = self.schema_on(labels).ok_or(ProgramError::NotPorted(
-                "the fast planner can't load the supergraph for these override labels",
+            held = self.schema_on(labels).ok_or(ProgramError::Unplannable(
+                "the supergraph can't load with these override labels",
             ))?;
             &*held
         };
-        let unreadable = |_| ProgramError::NotPorted("the fast planner can't read the operation");
-        let unparsable = |_| ProgramError::NotPorted("the fast planner can't read the operation");
         let held_doc;
         let doc = match parsed.filter(|p| p.text() == query) {
             Some(parsed) => parsed.doc(),
             None => {
-                held_doc = super::planner::doc::parse(query).map_err(unparsable)?;
+                held_doc = super::planner::doc::parse(query)
+                    .map_err(|_| ProgramError::Unplannable("the operation doesn't parse"))?;
                 &held_doc
             }
         };
-        let mut op = op::from_doc(doc, s, operation_name).map_err(unreadable)?;
+        let mut op = op::from_doc(doc, s, operation_name).map_err(ProgramError::Invalid)?;
         if let Some(denied) = denied {
             op.masked = op::mask_fields(s, &op, denied);
         }
@@ -237,7 +236,7 @@ impl FastSchema {
         denied: Option<op::Denied<'_>>,
         rejected: &[u32],
         parsed: Option<&super::planner::doc::Parsed>,
-    ) -> Option<QueryPlan> {
+    ) -> Result<QueryPlan, String> {
         let args = (query, name, labels, flat_defer, denied, rejected, parsed);
         self.with_plan(supergraph, args, |_, p, _, plan| {
             let plan = plan.into_executable(supergraph);
@@ -246,7 +245,6 @@ impl FastSchema {
             }
             defer_display_plan(&plan, &defer_layout(p))
         })
-        .ok()
     }
 
     /// The node addon's plan for the operation called `name`: the plan nodes, and the program
@@ -314,13 +312,8 @@ impl FastSchema {
         if !p.spots.is_empty() {
             return no("nothing can fetch some of the fields");
         }
-        // a context value is read relative to an entity
-        if p.fetches
-            .iter()
-            .any(|x| !x.ctx.is_empty() && !x.is_entity())
-        {
-            return no("@fromContext on a field that isn't on an entity");
-        }
+        // the planner reads context values only in entity fetches
+        debug_assert!(p.fetches.iter().all(|x| x.ctx.is_empty() || x.is_entity()));
         let requests = print::requests(&p);
 
         // the request each fetch went into
@@ -1289,9 +1282,10 @@ fn name_requests(
 }
 
 /// Why `FastSchema::program` has no program
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ProgramError {
-    NotPorted(&'static str),
+    /// The document has no operation to plan: validation catches it, unless a plugin skipped it
+    Invalid(op::OpError),
     /// The planner can't plan the operation: what it ran into
     Unplannable(&'static str),
 }

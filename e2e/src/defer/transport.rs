@@ -421,6 +421,37 @@ async fn request_timeout_ends_the_deferred_parts() {
     "#);
 }
 
+/// A timeout before the primary part is out is the request's timeout error, as without
+/// `@defer`
+#[ntex::test]
+async fn request_timeout_before_the_primary_part() {
+    let setup = start_on(
+        "supergraph.graphql",
+        TestSubgraphs::builder()
+            .with_path_delay("/products", std::time::Duration::from_millis(3000)),
+        "traffic_shaping:\n  router:\n    request_timeout: 1s\n",
+    )
+    .await;
+    let mut out = Vec::new();
+    for query in [
+        "{ topProducts(first: 1) { upc ... @defer { inStock } } }",
+        "{ topProducts(first: 1) { upc inStock } }",
+    ] {
+        let response = setup
+            .router
+            .send_graphql_request(
+                query,
+                None,
+                some_header_map! { http::header::ACCEPT => "multipart/mixed" },
+            )
+            .await;
+        let status = response.status();
+        out.push((status, response.string_body().await));
+    }
+    assert!(out[0].1.contains("GATEWAY_TIMEOUT"), "{:?}", out[0]);
+    assert_eq!(out[0], out[1]);
+}
+
 /// With nothing deferred, the one part keeps the `@defer` version the client asked for, the
 /// same content type `@defer(if: true)` gets.
 #[ntex::test]

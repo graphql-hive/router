@@ -11,7 +11,7 @@ use crate::executor::hooks::on_query_plan::{
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
-use crate::pipeline::error::{InternalPipelineError, PipelineError};
+use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::query_planner::ast::hash::Blake3Hasher;
@@ -19,6 +19,7 @@ use crate::query_planner::fast::ProgramError;
 use crate::query_planner::utils::cancellation::CancellationToken;
 use crate::schema_state::{SchemaState, SelectedSupergraph};
 use crate::telemetry::traces::spans::graphql::GraphQLPlanSpan;
+use graphql_tools::validation::utils::ValidationError;
 use tracing::Instrument;
 
 /// What running the operation needs: the requests to send and how to write the response, see
@@ -85,7 +86,6 @@ pub async fn plan_operation_with_cache(
             request_override_context.update_from(&plugin_req_state.request_context)?;
         }
 
-        let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
         let options = &supergraph.snapshot.options.query_planner;
         let fast = &supergraph.snapshot.fast_planner;
         let query = parsed.text();
@@ -154,9 +154,17 @@ pub async fn plan_operation_with_cache(
                 })
             })
             .await
-            .map_err(|error| match *error {
-                ProgramError::NotPorted(what) => not_ported(what),
-                ProgramError::Unplannable(why) => {
+            .map_err(|error| match &*error {
+                ProgramError::Invalid(why) => {
+                    PipelineError::from(ClientPipelineError::ValidationErrors(Arc::new(vec![
+                        ValidationError {
+                            locations: Vec::new(),
+                            message: why.to_string(),
+                            error_code: why.rule(),
+                        },
+                    ])))
+                }
+                &ProgramError::Unplannable(why) => {
                     PipelineError::from(InternalPipelineError::QueryPlanBuildFailed(why))
                 }
             })

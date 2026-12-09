@@ -49,7 +49,7 @@ use crate::fast_exec::program::{
     Alias, CtxVar, Path, Program, RequestKind, Step, TypeSplit, When, DEFER_ATOM, GROUP_WAVES,
     NO_CLASS, NO_FIELD, NO_SET,
 };
-use crate::pipeline::error::{InternalPipelineError, PipelineError};
+use crate::pipeline::error::PipelineError;
 use crate::query_planner::fast::FastSchema;
 use crate::query_planner::planner::plan_nodes::hash_minified_query;
 use crate::schema_state::SelectedSupergraph;
@@ -2029,11 +2029,8 @@ pub(crate) async fn defer_query_plan(
     let head = match stream.next().await {
         Some(Ok(head)) => head,
         Some(Err(err)) => return Err(err),
-        None => {
-            return Err(
-                InternalPipelineError::NotPortedYet("a supergraph the planner can't load").into(),
-            )
-        }
+        // the run stops before its first part only when the request timed out
+        None => return Err(crate::pipeline::error::ClientPipelineError::TimeoutError.into()),
     };
     let rest = stream
         .map(|part| match part {

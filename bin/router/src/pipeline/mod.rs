@@ -635,7 +635,6 @@ pub async fn execute_pipeline<'exec>(
     defer: Option<(Option<IncrementalFormat>, Option<Instant>)>,
     client_operation: ClientOperation,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
-    let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
     if normalize_payload.has_introspection {
         handle_introspection_policy(&shared_state.introspection_policy, &client_request_details)?;
     }
@@ -857,7 +856,11 @@ pub async fn execute_pipeline<'exec>(
                     &rejected_fields,
                     Some(&normalize_payload.parsed),
                 )
-                .ok_or_else(|| not_ported("showing this operation's plan"))?;
+                .map_err(|why| {
+                    // the request's program planned fine, so this is the router's own bug
+                    tracing::error!(why, "can't show the operation's plan");
+                    InternalPipelineError::QueryPlanBuildFailed("can't show the operation's plan")
+                })?;
             let json = sonic_rs::to_vec(&plan)
                 .map_err(InternalPipelineError::QueryPlanSerializationFailed)?;
             Some(ExposedPlan {

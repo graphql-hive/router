@@ -61,6 +61,65 @@ mod http_tests {
         }
     }
 
+    /// Skips the router's validation: says there are no errors before it runs
+    #[derive(Default)]
+    struct SkipValidationTestPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for SkipValidationTestPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_skip_validation"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_validation<'exec>(
+            &'exec self,
+            mut payload: OnGraphQLValidationStartHookPayload<'exec>,
+        ) -> OnGraphQLValidationStartHookResult<'exec> {
+            payload.errors = Some(std::sync::Arc::new(Vec::new()));
+            payload.proceed()
+        }
+    }
+
+    /// With validation skipped by a plugin, a document the planner can't take (an unknown
+    /// fragment) is still the client's mistake: a validation error, no subgraph call
+    #[ntex::test]
+    async fn invalid_document_past_skipped_validation() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_skip_validation:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<SkipValidationTestPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ topProducts { ...Missing } }", None, None)
+            .await;
+        assert_eq!(res.status(), 400);
+        let body = res.string_body().await;
+        assert!(body.contains(r#"Unknown fragment \"Missing\"."#), "{body}");
+        assert!(body.contains(r#""code":"KnownFragmentNames""#), "{body}");
+        assert!(subgraphs
+            .get_requests_log("products")
+            .is_none_or(|r| r.is_empty()));
+    }
+
     /// Contributes a dedupe partition from the `on_graphql_validation` hook, deriving it from the
     /// number of root fields in the parsed operation. This exercises the validation-hook setter,
     /// which runs after the query is parsed but before the dedupe fingerprint is computed.
