@@ -53,7 +53,7 @@ use crate::{
         logging::{
             request_id::WithRequestIdentifiers, summary, summary::WithRequestSummary, targets,
         },
-        traces::spans::graphql::GraphQLOperationSpan,
+        traces::{spans::graphql::GraphQLOperationSpan, InProcessTracing, WithInProcessTracing},
         HeaderExtractor, Telemetry,
     },
     PluginRegistry, RouterRuntime, RouterSharedState, SchemaState,
@@ -84,6 +84,8 @@ struct RouterInner {
     /// `supergraph.source: plugin`: there's no configured supergraph, and each operation
     /// brings its own with [`ExecutionRequest::supergraph`].
     supergraph_per_operation: bool,
+    /// [`RouterBuilder::spans`]
+    spans: bool,
     shut_down: AtomicBool,
     /// Tracks the operations that are running, so shutdown can wait for them. Each one holds
     /// a read lock for as long as it runs. The router thread takes the write lock before it
@@ -114,6 +116,7 @@ impl Router {
         RouterBuilder {
             config,
             plugins: PluginRegistry::new(),
+            spans: false,
         }
     }
 
@@ -163,6 +166,7 @@ impl Router {
 pub struct RouterBuilder {
     config: HiveRouterConfig,
     plugins: PluginRegistry,
+    spans: bool,
 }
 
 impl RouterBuilder {
@@ -172,17 +176,31 @@ impl RouterBuilder {
         self
     }
 
+    /// Whether the router creates its own spans for the operations it runs: the operation,
+    /// its parsing, validation, planning and execution, and each subgraph request. Off by
+    /// default.
+    ///
+    /// The spans go to the application's `tracing` subscriber, with the target `hive-router`,
+    /// under the span that's current when [`Router::execute`] is called. This setting is this
+    /// router's alone: it doesn't change what other routers in the process do.
+    pub fn spans(mut self, enabled: bool) -> Self {
+        self.spans = enabled;
+        self
+    }
+
     /// Starts the router and returns once it's ready: plugins are initialized and background
     /// tasks are running.
     ///
     /// Doesn't install a tracing subscriber or global OpenTelemetry providers. The router's
-    /// logs and spans go to the subscriber the application installed.
+    /// logs go to the subscriber the application installed, and so do its spans, when
+    /// [`RouterBuilder::spans`] turns them on.
     pub async fn build(self) -> Result<Router, RouterBuildError> {
         let tokio_handle =
             tokio::runtime::Handle::try_current().map_err(|_| RouterBuildError::NoTokioRuntime)?;
         reject_unsupported_config(&self.config)?;
         let router_config = self.config.into_static();
         let plugins = self.plugins;
+        let spans = self.spans;
 
         // a router without its own HTTP server may still call TLS subgraphs
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -229,6 +247,7 @@ impl RouterBuilder {
                     SupergraphSource::Plugin
                 ),
                 graphql_uri,
+                spans,
                 shut_down: AtomicBool::new(false),
                 in_flight,
                 shutdown: Mutex::new(Some(shutdown_tx)),
@@ -365,7 +384,8 @@ impl ExecutionRequest {
     }
 
     /// The request headers the operation runs with: JWT authentication, header propagation,
-    /// client identification and plugins read them as they would an HTTP request's.
+    /// client identification, trace propagation and plugins read them as they would an HTTP
+    /// request's.
     ///
     /// Takes ntex's `HeaderMap`. An `http::HeaderMap` converts into it, copying each value.
     pub fn headers(mut self, headers: impl Into<HeaderMap>) -> Self {
@@ -436,6 +456,11 @@ impl Router {
     /// [`ExecutionRequest::supergraph`]. Subscriptions aren't supported yet and get an error
     /// response.
     ///
+    /// Requests to subgraphs and coprocessors continue the trace of the span that's current
+    /// when this is called, the router's own when [`RouterBuilder::spans`] is on. When that
+    /// span carries no trace the router can read, they continue the one the passed headers
+    /// name (`traceparent`, or whichever format `telemetry.tracing.propagation` enables).
+    ///
     /// Plugin hooks run on the caller's runtime here, not on ntex's, so a hook that calls
     /// `ntex::rt::spawn` panics. Background tasks plugins register aren't affected: they run
     /// on the router's thread.
@@ -476,6 +501,10 @@ impl Router {
         }
         .with_request_id(request_identifiers)
         .with_request_summary()
+        .with_in_process_tracing(InProcessTracing {
+            spans: inner.spans,
+            parent: parent_ctx,
+        })
         .await
     }
 }

@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod embedded_router_e2e_tests {
     use std::{
-        sync::Mutex,
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
@@ -27,8 +27,11 @@ mod embedded_router_e2e_tests {
             plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
             registry::PluginRegistryError,
         },
+        telemetry::traces::is_level_enabled,
+        tracing::{self, instrument::WithSubscriber, Instrument, Level},
         ExecuteError, ExecutionRequest, GraphQLError, PluginRegistry, Router, RouterBuildError,
     };
+    use tracing_subscriber::layer::SubscriberExt;
 
     use crate::testkit::{supergraph_temp_file_with_subgraphs, TestSubgraphs};
     use serde::Deserialize;
@@ -869,6 +872,205 @@ mod embedded_router_e2e_tests {
             .await
             .expect("executes");
         assert_eq!(authenticated.status, StatusCode::OK);
+
+        router.shutdown().await;
+    }
+
+    struct RecordedSpan {
+        name: &'static str,
+        parent: Option<&'static str>,
+    }
+
+    /// Records the spans the router creates, as an application's subscriber sees them.
+    #[derive(Clone, Default)]
+    struct RouterSpans(Arc<Mutex<Vec<RecordedSpan>>>);
+
+    impl RouterSpans {
+        fn names(&self) -> Vec<&'static str> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|span| span.name)
+                .collect()
+        }
+
+        fn parent_of(&self, name: &str) -> Option<&'static str> {
+            let spans = self.0.lock().unwrap();
+            spans.iter().find(|span| span.name == name)?.parent
+        }
+    }
+
+    impl<S> tracing_subscriber::Layer<S> for RouterSpans
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if attrs.metadata().target() != "hive-router" {
+                return;
+            }
+            let parent = if attrs.is_contextual() {
+                ctx.lookup_current()
+            } else {
+                attrs.parent().and_then(|id| ctx.span(id))
+            };
+            self.0.lock().unwrap().push(RecordedSpan {
+                name: attrs.metadata().name(),
+                parent: parent.map(|parent| parent.name()),
+            });
+        }
+    }
+
+    const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+    fn request_with_traceparent() -> ExecutionRequest {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("traceparent"),
+            HeaderValue::from_static(TRACEPARENT),
+        );
+        ExecutionRequest::new("{ users { id } }").headers(headers)
+    }
+
+    fn traceparent_sent_to(
+        subgraphs: &TestSubgraphs<crate::testkit::Started>,
+        subgraph: &str,
+    ) -> Option<String> {
+        let requests = subgraphs.get_requests_log(subgraph).expect("was called");
+        requests[0]
+            .headers
+            .get("traceparent")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaves_the_tracing_of_other_routers_alone() {
+        // what a router with an HTTP server and a trace exporter sets for the process
+        assert!(is_level_enabled(Level::INFO));
+
+        let failed = Router::builder(config_with_probe("leaves_tracing_alone"))
+            .build()
+            .await;
+        assert!(failed.is_err());
+        assert!(is_level_enabled(Level::INFO));
+
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+        assert!(is_level_enabled(Level::INFO));
+
+        router.shutdown().await;
+        assert!(is_level_enabled(Level::INFO));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn creates_no_spans_by_default() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+
+        let spans = RouterSpans::default();
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .with_subscriber(tracing_subscriber::registry().with(spans.clone()))
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(spans.names(), Vec::<&str>::new());
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn creates_spans_in_the_application_subscriber_when_enabled() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (config, _supergraph) = config_with_subgraphs(&subgraphs, "");
+        let router = Router::builder(config)
+            .spans(true)
+            .build()
+            .await
+            .expect("router starts");
+        wait_until_ready(&router).await;
+
+        let spans = RouterSpans::default();
+        let response = async {
+            router
+                .execute(request_with_traceparent())
+                .instrument(tracing::info_span!("application request"))
+                .await
+        }
+        .with_subscriber(tracing_subscriber::registry().with(spans.clone()))
+        .await
+        .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+
+        let names = spans.names();
+        assert_eq!(names.first(), Some(&"graphql.operation"), "{names:?}");
+        assert_eq!(
+            spans.parent_of("graphql.operation"),
+            Some("application request")
+        );
+        assert_eq!(spans.parent_of("graphql.plan"), Some("graphql.operation"));
+        for expected in [
+            "graphql.parse",
+            "graphql.validate",
+            "graphql.plan",
+            "graphql.execute",
+            "graphql.subgraph.operation",
+            "http.client",
+        ] {
+            assert!(names.contains(&expected), "no {expected} span in {names:?}");
+        }
+
+        // this subscriber has no OpenTelemetry layer, so the router's spans carry no trace,
+        // and the subgraph request continues the one the headers name
+        assert_eq!(
+            traceparent_sent_to(&subgraphs, "accounts").as_deref(),
+            Some(TRACEPARENT)
+        );
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn continues_the_trace_of_the_passed_headers() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+
+        // no span is current here, as when the application records its spans with an
+        // OpenTelemetry version the router can't read
+        let response = router
+            .execute(request_with_traceparent())
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            traceparent_sent_to(&subgraphs, "accounts").as_deref(),
+            Some(TRACEPARENT)
+        );
+
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sends_no_trace_when_none_is_passed() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(traceparent_sent_to(&subgraphs, "accounts"), None);
 
         router.shutdown().await;
     }

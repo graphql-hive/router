@@ -77,6 +77,25 @@ Over HTTP, a plugin picks a supergraph per request with `set_supergraph` in `on_
 
 With `supergraph.source: plugin`, the router has no supergraph of its own: every operation needs one, and one without it gets `503 Service Unavailable`.
 
+## Tracing
+
+The router creates no spans of its own by default. `RouterBuilder::spans(true)` turns them on:
+
+```rust
+let router = hive_router::Router::builder(config).spans(true).build().await?;
+```
+
+- The spans are the ones the HTTP server creates for an operation: the operation, its parsing, validation, planning and execution, and each subgraph request.
+- They go to the application's `tracing` subscriber, with the target `hive-router`, under the span that's current when `execute` is called.
+- The setting belongs to that router. It doesn't change the tracing of other routers in the process.
+
+Requests to subgraphs and coprocessors continue a trace, with spans on or off:
+
+- The trace of the current span, when the router can read it. That needs the application to use the router's versions of `opentelemetry` and `tracing-opentelemetry`.
+- Otherwise, the trace the passed headers name: `traceparent`, or whichever format `telemetry.tracing.propagation` enables. This works with any OpenTelemetry version, and without OpenTelemetry.
+
+So an application that wants subgraph spans under its own span, whatever its versions, injects its current trace context into the headers it passes to `execute`.
+
 ## Not supported yet
 
 - Subscriptions. They get an error response.
@@ -90,7 +109,7 @@ With `supergraph.source: plugin`, the router has no supergraph of its own: every
 - `build` returns once plugins are initialized and background tasks are running. The router's startup and background work (supergraph polling, JWKS refresh, usage reporting, and plugin background tasks) run on one thread the router owns, which runs an ntex runtime on the application's Tokio runtime. No second Tokio runtime is created.
 - The configured supergraph loads in the background after `build` returns. `Router::is_ready` reports when it has. Until then, `execute` responds with `503 Service Unavailable` and a `Retry-After` header, as the HTTP server does, unless the operation brings its own supergraph. With `supergraph.source: plugin` there's nothing to load, so the router is ready once `build` returns.
 - `shutdown` refuses new operations, waits for the running ones to finish, then stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`. Running operations get `http.shutdown_timeout` to finish, as requests to the HTTP server do. Dropping the last `Router` clone stops the router without waiting for it.
-- The router doesn't install a tracing subscriber or global OpenTelemetry providers. Its logs go to the application's subscriber, its metrics are still exported, and it creates no spans of its own.
+- The router doesn't install a tracing subscriber or global OpenTelemetry providers. Its logs go to the application's subscriber, and its metrics are still exported. For spans, see [Tracing](#tracing).
 
 The HTTP server now starts and stops through the same `RouterRuntime` as an embedded router, so its behavior doesn't change.
 
