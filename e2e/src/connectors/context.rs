@@ -118,25 +118,11 @@ impl RouterPlugin for ContextPlugin {
         &'exec self,
         payload: OnExecuteStartHookPayload<'exec>,
     ) -> OnExecuteStartHookResult<'exec> {
-        let api = &payload.request_context;
-        {
-            let mut context = api.write().unwrap();
-            assert!(context
-                .set_custom("hive::operation::name", sonic_rs::json!("rejected"))
-                .is_err());
-            context
-                .set_custom("tenant.info", sonic_rs::json!({"id": "plugin"}))
-                .unwrap();
-            context
-                .set_custom("temporary", sonic_rs::json!(true))
-                .unwrap();
-            context
-                .set_custom("temporary", sonic_rs::Value::default())
-                .unwrap();
-        }
-        let snapshot = api.read().unwrap();
-        assert!(snapshot.get_custom("tenant.info").is_some());
-        assert!(snapshot.get_custom("temporary").is_none());
+        let context = payload.request_context.read().unwrap();
+        assert_eq!(
+            context.operation().name().map(String::as_str),
+            Some("Named")
+        );
         payload.proceed()
     }
 
@@ -156,7 +142,23 @@ impl RouterPlugin for ContextPlugin {
 }
 
 #[ntex::test]
-async fn should_read_custom_rust_context_from_operation_hook() {
+async fn should_read_custom_coprocessor_context_with_plugins() {
+    let mut coprocessor = TestCoprocessor::new().await;
+    let host = coprocessor.host_with_port();
+    let patch = coprocessor
+        .mock_stage_with_matcher("graphql.request", |_| true)
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "version": 1,
+                "control": "continue",
+                "context": {"tenant.info": {"id": "coprocessor"}}
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
     let mut upstream = mockito::Server::new_async().await;
     let plain = upstream
         .mock("GET", "/plain/hook")
@@ -164,7 +166,7 @@ async fn should_read_custom_rust_context_from_operation_hook() {
         .create_async()
         .await;
     let router = TestRouter::builder()
-        .inline_config(
+        .inline_config(format!(
             r#"
             supergraph:
               source: file
@@ -172,8 +174,15 @@ async fn should_read_custom_rust_context_from_operation_hook() {
             plugins:
               connector_context:
                 enabled: true
+            coprocessor:
+              url: http://{host}/coprocessor
+              protocol: http1
+              stages:
+                graphql:
+                  request:
+                    include: {{ headers: true }}
             "#,
-        )
+        ))
         .with_subgraphs_url(upstream.url())
         .register_plugin::<ContextPlugin>()
         .build()
@@ -191,8 +200,9 @@ async fn should_read_custom_rust_context_from_operation_hook() {
     let response: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(
         response["data"]["contextInput"],
-        r#"{"tenant":{"id":"plugin"}}"#
+        r#"{"tenant":{"id":"coprocessor"}}"#
     );
     assert_eq!(response["data"]["plain"], "rest");
     plain.assert_async().await;
+    patch.assert_async().await;
 }

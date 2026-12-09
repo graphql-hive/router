@@ -1,6 +1,6 @@
 use std::{marker::PhantomData, sync::MutexGuard};
 
-use super::super::domains::{RequestContext, SharedRequestContext, HIVE_PREFIX};
+use super::super::domains::{RequestContext, SharedRequestContext};
 use super::super::RequestContextError;
 use crate::executor::hooks::HookMarker;
 
@@ -37,30 +37,6 @@ pub struct RequestContextPluginRead<Hook> {
 pub struct RequestContextPluginWrite<'a, Hook> {
     pub(crate) context: MutexGuard<'a, RequestContext>,
     pub(crate) _hook: PhantomData<Hook>,
-}
-
-impl<Hook> RequestContextPluginRead<Hook> {
-    /// Returns the JSON value stored under a custom request-context key, if present.
-    pub fn get_custom(&self, key: &str) -> Option<&sonic_rs::Value> {
-        self.snapshot.custom.get(key)
-    }
-}
-
-impl<Hook> RequestContextPluginWrite<'_, Hook> {
-    /// Sets a custom request-context key. A JSON null removes the key. Keys starting with `hive::` are reserved.
-    pub fn set_custom(
-        &mut self,
-        key: &str,
-        value: sonic_rs::Value,
-    ) -> Result<(), RequestContextError> {
-        if key.starts_with(HIVE_PREFIX) {
-            return Err(RequestContextError::ReservedPrefixInCustomKey {
-                key: key.to_owned(),
-            });
-        }
-        self.context.custom.apply(key, value);
-        Ok(())
-    }
 }
 
 impl<Hook: HookMarker> RequestContextPluginApi<Hook> {

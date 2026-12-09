@@ -6,9 +6,11 @@ use super::domains::progressive_override::ProgressiveOverrideContext;
 use super::domains::telemetry::TelemetryContext;
 use super::RequestContextError;
 
+use crate::executor::response::value::Value as ResponseValue;
+
 use crate::config::coprocessor::ContextSelection;
 use serde::{ser::SerializeMap, Serialize};
-use sonic_rs::{JsonValueTrait, Value};
+use sonic_rs::Value;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod authentication;
@@ -199,13 +201,14 @@ impl CustomContext {
         self.0.iter().map(|(key, value)| (key, value))
     }
 
-    pub(crate) fn apply(&mut self, key: &str, value: Value) {
+    pub(crate) fn apply(&mut self, key: &str, value: ResponseValue<'_>) {
         if value.is_null() {
             // Remove
             self.0.retain(|(current_key, _)| current_key != key);
             return;
         }
 
+        let value = value.as_ref().into();
         if let Some((_, current)) = self.0.iter_mut().find(|(name, _)| *name == key) {
             // Update existing value
             *current = value;
