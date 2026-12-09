@@ -2255,6 +2255,9 @@ pub(crate) struct SubscriptionRun<F> {
     pub(crate) errors: Vec<GraphQLError>,
     /// The events' errors go on it
     pub(crate) operation_span: GraphQLOperationSpan,
+    /// Each event's fetches follow the subgraph budgets, and its actual cost is reported
+    pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
+    pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
 }
 
 /// The subscription's request body, as a run sends it. `None` when it doesn't run, like when
@@ -2414,14 +2417,24 @@ where
                 None,
                 sub.request_extensions.as_deref(),
                 None,
-                None,
+                sub.demand_control
+                    .as_deref()
+                    .map(|dc| (dc, &sub.variable_payload.variables_map)),
                 Some(&event),
                 None,
                 false,
             )
             .await;
             match executed {
-                Ok(executed) => {
+                Ok(mut executed) => {
+                    // ponytail: the cost counts fields the filters took out, the trie is
+                    // built in `finish`; share it if filtered subscriptions need exact costs
+                    if let Some(dc) = sub.demand_control.as_deref() {
+                        executed.run.s.eff.fill(NONE);
+                        let vars = &sub.variable_payload.variables_map;
+                        let actual = executed.actual_cost(dc, vars, None);
+                        dc.report_telemetry(actual, name.as_deref(), &sub.operation_span);
+                    }
                     let had_errors = executed.run.s.error_count > 0;
                     let body = (sub.finish)(executed);
                     if had_errors || !sub.errors.is_empty() {

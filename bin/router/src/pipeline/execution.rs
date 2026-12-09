@@ -204,6 +204,8 @@ pub async fn execute_plan<'exec>(
                 operation_span: GraphQLOperationSpan {
                     span: span.span.clone(),
                 },
+                demand_control: planned_request.demand_control.clone(),
+                variable_payload: planned_request.variable_payload.clone(),
             };
             let output = subscribe_query_plan(sub, &planned_request.client_request_details).await?;
             return Ok(QueryPlanExecutionResult::Stream(output));
