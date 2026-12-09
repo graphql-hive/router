@@ -1,13 +1,109 @@
-use super::*;
+use serde_json::{json, Value};
+
+use crate::{
+    defer::send_deferred,
+    testkit::{ClientResponseExt, TestRouter},
+};
 
 #[ntex::test]
-async fn connectors_budget_admits_only_two_parallel_query_aliases() {
+async fn should_share_source_budget_across_fetches_but_not_operations() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+
+            connectors:
+              max_requests_per_operation_per_source: 0
+              sources:
+                warehouse.warehouse:
+                  max_requests_per_operation: 1
+            traffic_shaping:
+              router:
+                dedupe: { enabled: false }
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let admitted = server
+        .mock(
+            "POST",
+            mockito::Matcher::Regex("^/v1/catalog/(update|submit)".into()),
+        )
+        .with_body(r#""stored""#)
+        .expect(2)
+        .create_async()
+        .await;
+    let denied = server
+        .mock("GET", "/plain/denied")
+        .expect(0)
+        .create_async()
+        .await;
+    for _ in 0..2 {
+        let response = router.send_graphql_request(
+            r#"mutation { a: update(id: "first") b: update(id: "second") c: submit(id: "third") }"#,
+            None, None,
+        ).await.string_body().await;
+        let response: Value = serde_json::from_str(&response).unwrap();
+        let errors = response["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 2, "{response}");
+        assert!(
+            errors
+                .iter()
+                .all(|error| error["extensions"]["code"] == "REQUEST_LIMIT_EXCEEDED"),
+            "{response}"
+        );
+        assert_eq!(
+            response["data"],
+            json!({"a": "stored", "b": null, "c": null})
+        );
+    }
+    let response = router
+        .send_graphql_request(
+            r#"{ plain(id: "denied") local(value: "virtual") }"#,
+            None,
+            None,
+        )
+        .await
+        .string_body()
+        .await;
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["data"], json!({"plain": null, "local": "virtual"}));
+    assert_eq!(
+        response["errors"][0]["extensions"]["code"],
+        "REQUEST_LIMIT_EXCEEDED"
+    );
+    admitted.assert_async().await;
+    denied.assert_async().await;
+}
+
+#[ntex::test]
+async fn should_admit_only_two_parallel_query_aliases_with_a_source_budget() {
     let mut upstream = mockito::Server::new_async().await;
-    let router = runtime(
-        &upstream.url(),
-        "connectors:\n  max_requests_per_operation_per_source: 2\n",
-    )
-    .await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            connectors:
+              max_requests_per_operation_per_source: 2
+            "#,
+        )
+        .with_subgraphs_url(upstream.url())
+        .build()
+        .start()
+        .await;
     let request = upstream
         .mock("GET", "/plain/same")
         .with_body(r#""ok""#)
@@ -21,9 +117,9 @@ async fn connectors_budget_admits_only_two_parallel_query_aliases() {
             None,
         )
         .await
-        .json_body()
+        .string_body()
         .await;
-    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
     let errors = response["errors"].as_array().unwrap();
     assert_eq!(errors.len(), 1, "{response}");
     assert_eq!(errors[0]["extensions"]["code"], "REQUEST_LIMIT_EXCEEDED");
@@ -43,28 +139,33 @@ async fn connectors_budget_admits_only_two_parallel_query_aliases() {
 }
 
 #[ntex::test]
-async fn connectors_deferred_batch_chunks_share_the_primary_source_budget() {
+async fn should_share_the_primary_source_budget_with_deferred_batch_chunks() {
     let mut upstream = mockito::Server::new_async().await;
     let endpoint = upstream.url();
-    let router = fixture(
-        CATALOG_FIXTURE,
-        &[],
-        &format!(
+    let router = TestRouter::builder()
+        .inline_config(format!(
             r#"
-defer: {{ enabled: true }}
-connectors:
-  max_requests_per_operation_per_source: 1
-  sources:
-    catalog.catalog:
-      override_url: {endpoint}/primary
-      "$config": {{ locale: eu }}
-      max_requests_per_operation: 3
-    status.catalog:
-      override_url: {endpoint}/secondary
-"#
-        ),
-    )
-    .await;
+            supergraph:
+              source: file
+              path: src/connectors/catalog.graphql
+            error_masking:
+              all:
+                enabled: false
+            defer: {{ enabled: true }}
+            connectors:
+              max_requests_per_operation_per_source: 1
+              sources:
+                catalog.catalog:
+                  override_url: {endpoint}/primary
+                  "$config": {{ locale: eu }}
+                  max_requests_per_operation: 3
+                status.catalog:
+                  override_url: {endpoint}/secondary
+            "#,
+        ))
+        .build()
+        .start()
+        .await;
     let plants = upstream
         .mock("GET", "/primary/plants?locale=eu&order=name&limit=10")
         .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
@@ -99,7 +200,7 @@ connectors:
         .with_body("ready")
         .create_async()
         .await;
-    let result = crate::defer::send_deferred(
+    let result = send_deferred(
         &router,
         "{ health plants { name ... @defer { observations { notes } } } }",
         None,

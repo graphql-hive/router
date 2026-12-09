@@ -1,32 +1,45 @@
-use super::*;
+use futures::StreamExt;
+use hive_router::executor::executors::{
+    graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
+};
+use serde_json::json;
+
+use crate::testkit::{some_header_map, ClientResponseExt, TestRouter};
 
 #[ntex::test]
-async fn connectors_run_persisted_documents_by_id_without_a_query() {
+async fn should_run_persisted_documents_by_id_without_a_query() {
     let manifest = tempfile::NamedTempFile::new().unwrap();
+    let manifest_path = manifest.path().display();
     std::fs::write(
         manifest.path(),
         r#"{"stock-v1":"query { stock { title } }"}"#,
     )
     .unwrap();
     let mut server = mockito::Server::new_async().await;
-    let router = runtime(
-        &server.url(),
-        &format!(
+    let router = TestRouter::builder()
+        .inline_config(format!(
             r#"
-persisted_documents:
-  enabled: true
-  require_id: true
-  storage:
-    type: file
-    path: "{}"
-  selectors:
-    - type: json_path
-      path: extensions.persistedQuery.sha256Hash
-"#,
-            manifest.path().display()
-        ),
-    )
-    .await;
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            persisted_documents:
+              enabled: true
+              require_id: true
+              storage:
+                type: file
+                path: "{manifest_path}"
+              selectors:
+                - type: json_path
+                  path: extensions.persistedQuery.sha256Hash
+            "#,
+        ))
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
     let stock = server
         .mock(
             "GET",
@@ -41,22 +54,40 @@ persisted_documents:
         .send_json(&json!({"extensions":{"persistedQuery":{"sha256Hash":"stock-v1"}}}))
         .await
         .unwrap();
-    assert_eq!(
-        response.json_body().await,
-        sonic_rs::json!({"data":{"stock":[{"title":"Iris"}]}})
-    );
+    insta::assert_snapshot!(response.json_body_string_pretty().await, @r#"
+    {
+      "data": {
+        "stock": [
+          {
+            "title": "Iris"
+          }
+        ]
+      }
+    }
+    "#);
     stock.assert_async().await;
 }
 
 #[ntex::test]
-async fn connectors_send_query_results_over_websocket() {
-    use futures::StreamExt;
-    use hive_router::executor::executors::{
-        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
-    };
-
+async fn should_send_query_results_over_websocket() {
     let mut server = mockito::Server::new_async().await;
-    let router = runtime(&server.url(), "websocket:\n  enabled: true\n").await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            websocket:
+              enabled: true
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
     let plain = server
         .mock("GET", "/plain/irises")
         .with_body(r#""in bloom""#)
@@ -84,28 +115,38 @@ async fn connectors_send_query_results_over_websocket() {
 }
 
 #[ntex::test]
-async fn connectors_apply_global_demand_control_before_http_dispatch() {
+async fn should_apply_global_demand_control_before_http_dispatch() {
     let mut server = mockito::Server::new_async().await;
-    let router = runtime(
-        &server.url(),
-        r#"
-demand_control:
-  enabled: true
-  operation_cost:
-    max: 4
-    mode: enforce
-    expose_headers:
-      estimated: true
-      actual: true
-  default_list_size:
-    all: 4
-    subgraphs: { warehouse: 10 }
-  subgraphs_budget:
-    mode: enforce
-    subgraphs: { warehouse: 0 }
-"#,
-    )
-    .await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+
+            demand_control:
+              enabled: true
+              operation_cost:
+                max: 4
+                mode: enforce
+                expose_headers:
+                  estimated: true
+                  actual: true
+              default_list_size:
+                all: 4
+                subgraphs: { warehouse: 10 }
+              subgraphs_budget:
+                mode: enforce
+                subgraphs: { warehouse: 0 }
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
     let stock = server
         .mock(
             "GET",
@@ -117,7 +158,7 @@ demand_control:
     let response = router
         .send_graphql_request("{ stock { title } again: stock { title } }", None, None)
         .await;
-    assert_eq!(response.headers().get("x-cost-estimated").unwrap(), "8");
+    assert_eq!(response.cost_header("x-cost-estimated"), Some(8));
     let body = response.json_body().await;
     assert_eq!(
         body["errors"][0]["extensions"]["code"], "COST_ESTIMATED_TOO_EXPENSIVE",
@@ -127,32 +168,40 @@ demand_control:
     let response = router
         .send_graphql_request("{ stock { title } }", None, None)
         .await;
-    assert_eq!(response.headers().get("x-cost-estimated").unwrap(), "4");
-    assert_eq!(response.headers().get("x-cost-actual").unwrap(), "1");
-    assert_eq!(
-        response.json_body().await,
-        sonic_rs::json!({"data":{"stock":[{"title":"Iris"}]}})
-    );
+    assert_eq!(response.cost_header("x-cost-estimated"), Some(4));
+    assert_eq!(response.cost_header("x-cost-actual"), Some(1));
+    insta::assert_snapshot!(response.json_body_string_pretty().await, @r#"
+    {
+      "data": {
+        "stock": [
+          {
+            "title": "Iris"
+          }
+        ]
+      }
+    }
+    "#);
     stock.assert_async().await;
 }
 
 #[ntex::test]
-async fn connectors_resolve_fields_on_interface_objects() {
-    const FIXTURE: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../bin/router/src/query_planner/tests/fixtures/connectors/library/supergraph.graphql"
-    );
+async fn should_resolve_fields_on_interface_objects() {
     let mut server = mockito::Server::new_async().await;
-    let url = server.url();
-    let router = fixture(
-        FIXTURE,
-        &[
-            ("https://library.example.com", &url),
-            ("http://catalog.example.com", &url),
-        ],
-        "",
-    )
-    .await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/library.graphql
+            error_masking:
+              all:
+                enabled: false
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
     let shelf = server.mock("POST", "/graphql")
         .with_header("content-type", "application/json")
         .with_body(r#"{"data":{"shelf":[{"__typename":"Map","id":"map"},{"__typename":"Journal","id":"journal"}]}}"#)
@@ -169,44 +218,57 @@ async fn connectors_resolve_fields_on_interface_objects() {
         .await;
     let result = router
         .send_graphql_request("{ shelf { __typename id room: location } }", None, None)
-        .await
-        .json_body()
         .await;
-    assert_eq!(
-        result,
-        sonic_rs::json!({"data":{"shelf":[{"__typename":"Map","id":"map","room":"East"},{"__typename":"Journal","id":"journal","room":"West"}]}})
-    );
+    insta::assert_snapshot!(result.json_body_string_pretty().await, @r#"
+    {
+      "data": {
+        "shelf": [
+          {
+            "__typename": "Map",
+            "id": "map",
+            "room": "East"
+          },
+          {
+            "__typename": "Journal",
+            "id": "journal",
+            "room": "West"
+          }
+        ]
+      }
+    }
+    "#);
     for mock in [shelf, map, journal] {
         mock.assert_async().await;
     }
 }
 
 #[ntex::test]
-async fn connectors_route_progressive_overrides_by_request() {
-    const FIXTURE: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../bin/router/src/query_planner/tests/fixtures/connectors/override/supergraph.graphql"
-    );
+async fn should_route_progressive_overrides_by_request() {
     let mut server = mockito::Server::new_async().await;
-    let url = server.url();
-    let router = fixture(
-        FIXTURE,
-        &[
-            ("https://archive.example.com", &url),
-            ("http://documents.example.com", &url),
-        ],
-        r#"
-override_labels:
-  archive:
-    expression: '.request.headers."x-archive" == "yes"'
-headers:
-  subgraphs:
-    documents:
-      request:
-        - propagate: { named: x-private }
-"#,
-    )
-    .await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/override.graphql
+            error_masking:
+              all:
+                enabled: false
+
+            override_labels:
+              archive:
+                expression: '.request.headers."x-archive" == "yes"'
+            headers:
+              subgraphs:
+                documents:
+                  request:
+                    - propagate: { named: x-private }
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
     let legacy = server
         .mock("POST", "/graphql")
         .match_body(mockito::Matcher::Regex(
@@ -239,8 +301,8 @@ headers:
                 "{ document { title } }",
                 None,
                 some_header_map! {
-                    http::header::HeaderName::from_static("x-archive") => gate,
-                    http::header::HeaderName::from_static("x-private") => "graphql-only"
+                    "x-archive" => gate,
+                    "x-private" => "graphql-only"
                 },
             )
             .await
@@ -257,24 +319,23 @@ headers:
 }
 
 #[ntex::test]
-async fn connectors_use_original_subgraph_policy_for_mapped_errors() {
+async fn should_use_original_subgraph_policy_for_mapped_errors() {
     let mut server = mockito::Server::new_async().await;
-    let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, &server.url());
     let router = TestRouter::builder()
-        .inline_config(format!(
+        .inline_config(
             r#"
-supergraph:
-  source: file
-  path: {}
-error_masking:
-  all:
-    enabled: false
-  subgraphs:
-    warehouse:
-      enabled: true
-"#,
-            file.display()
-        ))
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+              subgraphs:
+                warehouse:
+                  enabled: true
+            "#,
+        )
+        .with_subgraphs_url(server.url())
         .build()
         .start()
         .await;

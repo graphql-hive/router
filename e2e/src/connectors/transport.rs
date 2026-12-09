@@ -1,14 +1,388 @@
-use super::*;
-use std::{io::Write, time::Duration};
+use std::{io::Write, sync::Arc, time::Duration};
+
+use axum_server::tls_rustls::RustlsConfig;
+use rustls::{
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    server::WebPkiClientVerifier,
+    RootCertStore, ServerConfig,
+};
+use serde_json::{json, Value};
+
+use crate::testkit::{
+    generate_keypair, generate_tls_subgraph, stdout::CaptureStdoutExt, ClientResponseExt,
+    ResponseLike, TestRouter, TestSubgraphs,
+};
 
 #[ntex::test]
-async fn connectors_bound_chunked_and_decoded_response_bodies() {
+async fn should_negotiate_and_decode_compressed_responses() {
     let mut server = mockito::Server::new_async().await;
-    let router = runtime(
-        &server.url(),
-        "limits:\n  connector:\n    all: { http_max_response_size: 64B }\n",
-    )
-    .await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(br#""compressed""#).unwrap();
+    let compressed = server
+        .mock("GET", "/plain/gzip")
+        .match_header("accept-encoding", "gzip, deflate, br, zstd")
+        .with_header("content-encoding", "gzip")
+        .with_body(encoder.finish().unwrap())
+        .create_async()
+        .await;
+    let invalid = server
+        .mock("GET", "/plain/invalid-gzip")
+        .with_header("content-encoding", "gzip")
+        .with_body(r#""uncompressed""#)
+        .create_async()
+        .await;
+    let response = router
+        .send_graphql_request(
+            r#"{ decoded: plain(id: "gzip") invalid: plain(id: "invalid-gzip") }"#,
+            None,
+            None,
+        )
+        .await
+        .string_body()
+        .await;
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(
+        response["data"],
+        json!({"decoded":"compressed", "invalid":null})
+    );
+    let errors = response["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["path"], json!(["invalid"]));
+    assert_eq!(
+        errors[0]["extensions"]["code"],
+        "CONNECTOR_RESPONSE_INVALID"
+    );
+    assert_eq!(errors[0]["extensions"]["http"]["status"], 200);
+    compressed.assert_async().await;
+    invalid.assert_async().await;
+}
+
+#[ntex::test]
+async fn should_read_large_bodies_without_a_default_cap() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let mut large = br#""large""#.to_vec();
+    large.resize(16 * 1024 * 1024 + 1, b' ');
+    server
+        .mock("GET", "/plain/huge")
+        .with_body(large)
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/plain/small")
+        .with_body(r#""ok""#)
+        .create_async()
+        .await;
+    let response = router
+        .send_graphql_request(
+            r#"{ big: plain(id: "huge") small: plain(id: "small") }"#,
+            None,
+            None,
+        )
+        .await;
+    insta::assert_snapshot!(response.json_body_string_pretty().await, @r#"
+    {
+      "data": {
+        "big": "large",
+        "small": "ok"
+      }
+    }
+    "#);
+}
+
+#[ntex::test]
+async fn should_run_query_aliases_concurrently_over_http1() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            traffic_shaping:
+              all:
+                allow_only_http2: true
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let host = server.host_with_port();
+    for path in ["/plain/left", "/plain/right"] {
+        server
+            .mock("GET", path)
+            .match_header("host", host.as_str())
+            .with_chunked_body(|writer| {
+                std::thread::sleep(Duration::from_millis(350));
+                writer.write_all(br#""ok""#)
+            })
+            .create_async()
+            .await;
+    }
+    let response = tokio::time::timeout(Duration::from_millis(600), async {
+        router
+            .send_graphql_request(
+                r#"{ a: plain(id: "left") b: plain(id: "right") }"#,
+                None,
+                None,
+            )
+            .await
+            .json_body_string_pretty()
+            .await
+    })
+    .await
+    .expect("query aliases did not finish concurrently");
+    insta::assert_snapshot!(response, @r#"
+    {
+      "data": {
+        "a": "ok",
+        "b": "ok"
+      }
+    }
+    "#);
+}
+
+#[ntex::test]
+async fn should_not_inherit_insecure_subgraph_tls() {
+    let (upstream, _) = generate_tls_subgraph().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            traffic_shaping:
+              all:
+                tls:
+                  insecure_skip_ca_verification: true
+            "#,
+        )
+        .with_subgraphs(&upstream)
+        .build()
+        .start()
+        .await;
+    let response = router
+        .send_graphql_request(r#"{ plain(id: "tls") }"#, None, None)
+        .await
+        .string_body()
+        .await;
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(
+        response["errors"][0]["extensions"]["code"], "HTTP_CLIENT_ERROR",
+        "{response}"
+    );
+}
+
+#[ntex::test]
+async fn should_map_an_open_circuit_breaker_to_the_root_alias() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            log:
+              format: json
+            traffic_shaping:
+              all:
+                circuit_breaker:
+                  enabled: true
+                  volume_threshold: 3
+                  error_threshold: 50%
+                  reset_timeout: 30s
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let unavailable = server
+        .mock("GET", "/plain/unavailable")
+        .with_status(503)
+        .with_body("null")
+        .expect(4)
+        .create_async()
+        .await;
+    let query = r#"{ lookup: plain(id: "unavailable") local(value: "ok") }"#;
+    for expected in [
+        "CONNECTOR_FETCH",
+        "CONNECTOR_FETCH",
+        "CONNECTOR_FETCH",
+        "CONNECTOR_FETCH",
+        "REQUEST_CIRCUIT_BREAKER_OPEN",
+    ] {
+        let (logs, response) = async {
+            router
+                .send_graphql_request(query, None, None)
+                .await
+                .json_body()
+                .await
+        }
+        .capture_stdout_json_and_result()
+        .await;
+        let failure = logs.by_message("connector request failed");
+        if expected == "REQUEST_CIRCUIT_BREAKER_OPEN" {
+            let failure = failure.expect("open connector circuit should log at the default level");
+            assert_eq!(failure["subgraph"], "warehouse");
+            assert_eq!(failure["coordinate"], "warehouse:Query.plain[0]");
+            assert_eq!(failure["failure"], "CircuitOpen");
+        } else {
+            assert!(
+                failure.is_none(),
+                "mapped status errors should not be logged"
+            );
+        }
+        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        assert_eq!(response["data"], json!({"lookup":null,"local":"ok"}));
+        assert_eq!(response["errors"][0]["path"], json!(["lookup"]));
+        assert_eq!(
+            response["errors"][0]["extensions"]["code"], expected,
+            "{response}"
+        );
+    }
+    unavailable.assert_async().await;
+}
+
+#[ntex::test]
+async fn should_map_timeouts_to_the_root_alias() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            traffic_shaping:
+              all:
+                request_timeout: 100ms
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let url = server.url();
+    let slow = server
+        .mock("GET", "/plain/secret")
+        .with_body_from_request(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            b"null".to_vec()
+        })
+        .create_async()
+        .await;
+    let query = r#"{ value: plain(id: "secret") local(value: "ok") }"#;
+    let response = router
+        .send_graphql_request(query, None, None)
+        .await
+        .json_body()
+        .await;
+    let value: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(value["data"], json!({"value":null,"local":"ok"}));
+    assert_eq!(value["errors"][0]["path"], json!(["value"]));
+    assert_eq!(value["errors"][0]["extensions"]["code"], "GATEWAY_TIMEOUT");
+    assert!(!response.to_string().contains(&url));
+    slow.assert_async().await;
+}
+
+#[ntex::test]
+async fn should_redact_transport_failures() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            "#,
+        )
+        .with_subgraphs_url(url.clone())
+        .build()
+        .start()
+        .await;
+    drop(listener);
+    let response = router
+        .send_graphql_request(r#"{ lookup: plain(id: "private-value") }"#, None, None)
+        .await
+        .json_body()
+        .await;
+    let value: Value = serde_json::from_str(&response.to_string()).unwrap();
+    assert_eq!(value["data"], json!({"lookup":null}));
+    assert_eq!(value["errors"][0]["path"], json!(["lookup"]));
+    assert_eq!(
+        value["errors"][0]["extensions"]["code"],
+        "HTTP_CLIENT_ERROR"
+    );
+    assert!(!response.to_string().contains(&url));
+    assert!(!response.to_string().contains("private-value"));
+}
+#[ntex::test]
+async fn should_bound_chunked_and_decoded_response_bodies() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            limits:
+              connector:
+                all: { http_max_response_size: 64B }
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
     let exact = format!("\"{}\"", "a".repeat(62));
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     write!(gzip, "\"{}\"", "a".repeat(1000)).unwrap();
@@ -42,9 +416,9 @@ async fn connectors_bound_chunked_and_decoded_response_bodies() {
             None,
         )
         .await
-        .json_body()
+        .string_body()
         .await;
-    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(
         response["data"],
         json!({"exact": "a".repeat(62), "encoded": null, "decoded": null})
@@ -58,27 +432,37 @@ async fn connectors_bound_chunked_and_decoded_response_bodies() {
 }
 
 #[ntex::test]
-async fn connectors_zero_byte_cap_allows_empty_bodies_without_tripping_the_breaker() {
+async fn should_allow_empty_bodies_with_a_zero_byte_cap_without_tripping_the_breaker() {
     let mut upstream = mockito::Server::new_async().await;
-    let router = runtime(
-        &upstream.url(),
-        r#"
-limits:
-  connector:
-    all: { http_max_response_size: 0B }
-telemetry:
-  metrics:
-    exporters: [{ kind: prometheus, path: /metrics }]
-traffic_shaping:
-  all:
-    circuit_breaker:
-      enabled: true
-      volume_threshold: 3
-      error_threshold: 50%
-      reset_timeout: 30s
-"#,
-    )
-    .await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+
+            limits:
+              connector:
+                all: { http_max_response_size: 0B }
+            telemetry:
+              metrics:
+                exporters: [{ kind: prometheus, path: /metrics }]
+            traffic_shaping:
+              all:
+                circuit_breaker:
+                  enabled: true
+                  volume_threshold: 3
+                  error_threshold: 50%
+                  reset_timeout: 30s
+            "#,
+        )
+        .with_subgraphs_url(upstream.url())
+        .build()
+        .start()
+        .await;
     let oversized = upstream
         .mock("GET", "/plain/oversized")
         .with_status(200)
@@ -95,9 +479,9 @@ traffic_shaping:
         let response = router
             .send_graphql_request(r#"{ plain(id:"oversized") }"#, None, None)
             .await
-            .json_body()
+            .string_body()
             .await;
-        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(
             response["errors"][0]["extensions"]["code"], "CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED",
             "{response}"
@@ -105,10 +489,14 @@ traffic_shaping:
     }
     let response = router
         .send_graphql_request(r#"{ plain(id:"empty") }"#, None, None)
-        .await
-        .json_body()
         .await;
-    assert_eq!(response, sonic_rs::json!({"data": {"plain": null}}));
+    insta::assert_snapshot!(response.json_body_string_pretty().await, @r#"
+    {
+      "data": {
+        "plain": null
+      }
+    }
+    "#);
     oversized.assert_async().await;
     empty.assert_async().await;
     let scrape = router
@@ -135,28 +523,38 @@ traffic_shaping:
 }
 
 #[ntex::test]
-async fn connectors_count_oversized_responses_with_configured_failure_status() {
+async fn should_count_oversized_responses_with_configured_failure_status() {
     let mut upstream = mockito::Server::new_async().await;
-    let router = runtime(
-        &upstream.url(),
-        r#"
-limits:
-  connector:
-    all: { http_max_response_size: 0B }
-telemetry:
-  metrics:
-    exporters: [{ kind: prometheus, path: /metrics }]
-traffic_shaping:
-  all:
-    circuit_breaker:
-      enabled: true
-      volume_threshold: 3
-      error_threshold: 50%
-      reset_timeout: 30s
-      error_status_codes: ["50x"]
-"#,
-    )
-    .await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+
+            limits:
+              connector:
+                all: { http_max_response_size: 0B }
+            telemetry:
+              metrics:
+                exporters: [{ kind: prometheus, path: /metrics }]
+            traffic_shaping:
+              all:
+                circuit_breaker:
+                  enabled: true
+                  volume_threshold: 3
+                  error_threshold: 50%
+                  reset_timeout: 30s
+                  error_status_codes: ["50x"]
+            "#,
+        )
+        .with_subgraphs_url(upstream.url())
+        .build()
+        .start()
+        .await;
     let oversized = upstream
         .mock("GET", "/plain/oversized")
         .with_status(503)
@@ -171,9 +569,9 @@ traffic_shaping:
         let response = router
             .send_graphql_request(r#"{ plain(id:"oversized") }"#, None, None)
             .await
-            .json_body()
+            .string_body()
             .await;
-        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(
             response["errors"][0]["extensions"]["code"], expected,
             "{response}"
@@ -209,23 +607,33 @@ traffic_shaping:
 }
 
 #[ntex::test]
-async fn connectors_resolve_request_timeout_only_for_http() {
-    let router = runtime(
-        "http://127.0.0.1:1",
-        r#"
-traffic_shaping:
-  all:
-    request_timeout:
-      expression: '.request.headers."x-upstream-timeout"'
-"#,
-    )
-    .await;
+async fn should_resolve_request_timeout_only_for_http() {
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+
+            traffic_shaping:
+              all:
+                request_timeout:
+                  expression: '.request.headers."x-upstream-timeout"'
+            "#,
+        )
+        .with_subgraphs_url("http://127.0.0.1:1".to_owned())
+        .build()
+        .start()
+        .await;
     let http = router
         .send_graphql_request(r#"{ plain(id: "timeout") }"#, None, None)
         .await
-        .json_body()
+        .string_body()
         .await;
-    let http: Value = serde_json::from_str(&http.to_string()).unwrap();
+    let http: Value = serde_json::from_str(&http).unwrap();
     assert_eq!(
         http["errors"][0]["message"],
         "Apollo Connectors: Could not resolve connector request timeout",
@@ -233,31 +641,42 @@ traffic_shaping:
     );
     let virtual_response = router
         .send_graphql_request(r#"{ local(value: "virtual") }"#, None, None)
-        .await
-        .json_body()
         .await;
-    assert_eq!(
-        virtual_response,
-        sonic_rs::json!({"data": {"local": "virtual"}})
-    );
+    insta::assert_snapshot!(virtual_response.json_body_string_pretty().await, @r#"
+    {
+      "data": {
+        "local": "virtual"
+      }
+    }
+    "#);
 }
 
 #[ntex::test]
-async fn connectors_apply_source_timeout_to_the_body() {
+async fn should_apply_source_timeout_to_the_body() {
     let mut server = mockito::Server::new_async().await;
-    let router = runtime(
-        &server.url(),
-        r#"
-traffic_shaping:
-  all: { request_timeout: 2s }
-  connector:
-    sources:
-      warehouse.warehouse:
-        request_timeout:
-          expression: 'if .request.operation.type == "query" { "50ms" } else { .default }'
-"#,
-    )
-    .await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+
+            traffic_shaping:
+              all: { request_timeout: 2s }
+              connector:
+                sources:
+                  warehouse.warehouse:
+                    request_timeout:
+                      expression: 'if .request.operation.type == "query" { "50ms" } else { .default }'
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
     let stalled = server
         .mock(
             "GET",
@@ -281,34 +700,29 @@ traffic_shaping:
     let response = router
         .send_graphql_request("{ stock { id } }", None, None)
         .await
-        .json_body()
+        .string_body()
         .await;
-    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(
         response["errors"][0]["extensions"]["code"], "GATEWAY_TIMEOUT",
         "{response}"
     );
     let response = router
         .send_graphql_request(r#"mutation { update(id:"1") }"#, None, None)
-        .await
-        .json_body()
         .await;
-    assert_eq!(response, sonic_rs::json!({"data": {"update":"updated"}}));
+    insta::assert_snapshot!(response.json_body_string_pretty().await, @r#"
+    {
+      "data": {
+        "update": "updated"
+      }
+    }
+    "#);
     stalled.assert_async().await;
     source_default.assert_async().await;
 }
 
 #[ntex::test]
-async fn connectors_keep_client_identity_scoped_to_its_tls_source() {
-    use crate::testkit::{generate_keypair, ResponseLike};
-    use axum_server::tls_rustls::RustlsConfig;
-    use rustls::{
-        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-        server::WebPkiClientVerifier,
-        RootCertStore, ServerConfig,
-    };
-    use std::sync::Arc;
-
+async fn should_keep_client_identity_scoped_to_its_tls_source() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let ca = generate_keypair().await;
     let client = generate_keypair().await;
@@ -339,35 +753,42 @@ async fn connectors_keep_client_identity_scoped_to_its_tls_source() {
         .build()
         .start()
         .await;
-    let router = runtime(
-        &upstream.url(),
-        &format!(
+    let ca_path = ca.cert_file_path;
+    let client_cert = client.cert_file_path;
+    let client_key = client.key_file_path;
+    let router = TestRouter::builder()
+        .inline_config(format!(
             r#"
-traffic_shaping:
-  connector:
-    sources:
-      warehouse.warehouse:
-        tls:
-          cert_file: "{ca_path}"
-          client_auth:
-            cert_file: "{client_cert}"
-            key_file: "{client_key}"
-      warehouse.anonymous:
-        tls:
-          cert_file: "{ca_path}"
-"#,
-            ca_path = ca.cert_file_path,
-            client_cert = client.cert_file_path,
-            client_key = client.key_file_path
-        ),
-    )
-    .await;
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            traffic_shaping:
+              connector:
+                sources:
+                  warehouse.warehouse:
+                    tls:
+                      cert_file: "{ca_path}"
+                      client_auth:
+                        cert_file: "{client_cert}"
+                        key_file: "{client_key}"
+                  warehouse.anonymous:
+                    tls:
+                      cert_file: "{ca_path}"
+            "#,
+        ))
+        .with_subgraphs(&upstream)
+        .build()
+        .start()
+        .await;
     let response = router
         .send_graphql_request("{ stock { id } anonymous }", None, None)
         .await
-        .json_body()
+        .string_body()
         .await;
-    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(
         response["data"],
         json!({"stock":[{"id":"tls"}], "anonymous":null}),
