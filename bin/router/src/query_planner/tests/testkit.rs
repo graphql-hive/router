@@ -83,16 +83,17 @@ pub fn build_defer_display_plan(
     fixture_path: &str,
     query: query_ast::Document<'static, String>,
 ) -> Result<crate::query_planner::planner::plan_nodes::QueryPlan, Box<dyn Error>> {
-    let (plan, deferred) = plan_with_defer(
-        &read_supergraph(fixture_path),
-        query,
-        PlannerOverrideContext::default(),
-        Default::default(),
+    let planner = Planner::new_from_supergraph(
+        &parse_schema(&read_supergraph(fixture_path)),
+        QueryPlannerOptions {
+            defer: true,
+            ..Default::default()
+        },
     )?;
+    let (plan, deferred) = plan_operation(&planner, query, PlannerOverrideContext::default())?;
     let deferred = deferred.ok_or("the operation has no @defer")?;
-    let supergraph = read_supergraph_state(fixture_path);
     Ok(defer_display_plan(
-        &plan.into_executable(&supergraph),
+        &plan.into_executable(planner.supergraph()),
         &deferred.layout,
     ))
 }
@@ -104,8 +105,16 @@ pub fn plan_with_defer(
     override_context: PlannerOverrideContext,
     options: QueryPlannerOptions,
 ) -> Result<(QueryPlan, Option<DeferredOperation>), Box<dyn Error>> {
-    // the router's own way to plan, fragment groups included
     let planner = Planner::new_from_supergraph(&parse_schema(supergraph_sdl), options)?;
+    plan_operation(&planner, query, override_context)
+}
+
+fn plan_operation(
+    planner: &Planner,
+    query: query_ast::Document<'static, String>,
+    override_context: PlannerOverrideContext,
+) -> Result<(QueryPlan, Option<DeferredOperation>), Box<dyn Error>> {
+    // the router's own way to plan, fragment groups included
     let document = normalize_operation(planner.supergraph(), &query, None)?;
     let deferred = has_defer(&document.executable_operation().selection_set)
         .then(|| prepare_for_planning(document.executable_operation(), planner.supergraph(), true));

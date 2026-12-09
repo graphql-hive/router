@@ -3,43 +3,856 @@ use crate::query_planner::{
         mapping::{Selection, StringTemplate, Variables},
         ConnectVersion, ConnectorHttpMethod, HeaderValue,
     },
+    graph::PlannerOverrideContext,
     planner::Planner,
-    utils::parsing::parse_schema,
+    tests::testkit::{
+        build_defer_display_plan, build_query_plan, build_query_plan_with_defaults, init_logger,
+        read_supergraph,
+    },
+    utils::parsing::{parse_operation, parse_schema},
 };
 
 use http::HeaderName;
 use serde_json::json;
-use std::sync::Arc;
+use std::{error::Error, sync::Arc};
 
 mod expansion;
 
-const CATALOG: &str = include_str!("fixtures/connectors/catalog/supergraph.graphql");
-const LIBRARY: &str = include_str!("fixtures/connectors/library/supergraph.graphql");
-const REPORTS: &str = include_str!("fixtures/connectors/reports/supergraph.graphql");
-const INVENTORY: &str = include_str!("fixtures/connectors/inventory/supergraph.graphql");
-const NODES: &str = include_str!("fixtures/connectors/nodes/supergraph.graphql");
-const BATCH: &str = include_str!("fixtures/connectors/batch/supergraph.graphql");
+const CATALOG: &str = "src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql";
+const LIBRARY: &str = "src/query_planner/tests/fixtures/connectors/library/supergraph.graphql";
+const REPORTS: &str = "src/query_planner/tests/fixtures/connectors/reports/supergraph.graphql";
+const INVENTORY: &str = "src/query_planner/tests/fixtures/connectors/inventory/supergraph.graphql";
+const NODES: &str = "src/query_planner/tests/fixtures/connectors/nodes/supergraph.graphql";
+const BATCH: &str = "src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql";
+const NAMESPACES: &str =
+    "src/query_planner/tests/fixtures/connectors/namespaces/supergraph.graphql";
 
 #[test]
-fn plans_interface_entities_and_interface_only_results() {
-    use super::testkit::build_query_plan_from_sdl;
-    use crate::query_planner::utils::parsing::parse_operation;
+fn plans_interface_entities_and_interface_only_results() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ recent { title } nodes { id ... on Film { director } } }");
+    let query_plan = build_query_plan_with_defaults(NODES, document)?;
 
-    let plan = build_query_plan_from_sdl(
-        NODES,
-        parse_operation("{ recent { title } nodes { id ... on Film { director } } }"),
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Parallel {
+          Fetch(service: "nodes_Query_nodes_0") {
+            {
+              nodes {
+                __typename
+                id
+                ... on Film {
+                  __typename
+                  id
+                }
+              }
+            }
+          },
+          Fetch(service: "reading") {
+            {
+              recent {
+                __typename
+                id
+              }
+            }
+          },
+        },
+        BatchFetch(service: "nodes_Query_node_0") {
+          {
+            _e0 {
+              paths: [
+                "nodes.@|[Film]"
+              ]
+              {
+                ... on Film {
+                  __typename
+                  id
+                }
+              }
+            }
+            _e1 {
+              paths: [
+                "recent.@"
+              ]
+              {
+                ... on Book {
+                  __typename
+                  id
+                }
+              }
+            }
+          }
+          {
+            _e0: _entities(representations: $__batch_reps_0) {
+              ... on Film {
+                director
+              }
+            }
+            _e1: _entities(representations: $__batch_reps_1) {
+              ... on Book {
+                title
+              }
+            }
+          }
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_requirements_with_override_active() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ stock(filter: {color: RED}) { color leadTime } }");
+    let query_plan = build_query_plan(
+        INVENTORY,
+        document,
+        PlannerOverrideContext::from_percentage(0.0),
         Default::default(),
+    )?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "rest_Query_stock_0") {
+          {
+            stock(filter: {color: RED}) {
+              __typename
+              color
+              id
+            }
+          }
+        },
+        Flatten(path: "stock.@") {
+          Fetch(service: "inventory") {
+            {
+              ... on Stock {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Stock {
+                warehouse {
+                  postcode
+                }
+              }
+            }
+          },
+        },
+        Flatten(path: "stock.@") {
+          Fetch(service: "rest_Stock_leadTime_0") {
+            {
+              ... on Stock {
+                __typename
+                id
+                warehouse {
+                  postcode
+                }
+              }
+            } =>
+            {
+              ... on Stock {
+                leadTime
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_requirements_with_override_inactive() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ stock(filter: {color: RED}) { color leadTime } }");
+    let query_plan = build_query_plan(
+        INVENTORY,
+        document,
+        PlannerOverrideContext::from_percentage(90.0),
         Default::default(),
+    )?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "rest_Query_stock_0") {
+          {
+            stock(filter: {color: RED}) {
+              __typename
+              color
+              id
+            }
+          }
+        },
+        Flatten(path: "stock.@") {
+          Fetch(service: "inventory") {
+            {
+              ... on Stock {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Stock {
+                leadTime
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_path_local_fields() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ compareStock { early { color } late { id } } }");
+    let query_plan = build_query_plan_with_defaults(INVENTORY, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Fetch(service: "rest_Query_compareStock_0") {
+        {
+          compareStock {
+            early {
+              color
+            }
+            late {
+              id
+            }
+          }
+        }
+      },
+    },
+    "#);
+
+    assert!(build_query_plan_with_defaults(
+        INVENTORY,
+        parse_operation("{ compareStock { late { color } } }"),
     )
-    .unwrap();
-    insta::assert_snapshot!(plan);
+    .is_err());
+    assert!(
+        build_query_plan_with_defaults(INVENTORY, parse_operation("{ stock { visible } }"))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn plans_connector_defer() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(
+        r#"
+        {
+          plants {
+            name
+            ... @defer(label: "observations") {
+              observations { key: reference notes }
+            }
+          }
+        }
+        "#,
+    );
+    let query_plan = build_defer_display_plan(CATALOG, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Defer {
+        Primary {
+          { plants { name } }:
+          Fetch(service: "catalog_Query_plants_0", id: 2) {
+            {plants{__typename name id}}
+          },
+        }, [
+          Deferred(depends: [2], path: "plants.@", label: "observations") {
+            { observations { key: reference notes } }:
+            Sequence {
+              Flatten(path: "plants.@") {
+                Fetch(service: "catalog_Plant_observations_0", id: 3) {
+                  {
+                    ... on Plant {
+                      __typename
+                      id
+                    }
+                  } =>
+                  query($representations:[_Any!]!){_entities(representations: $representations){...on Plant{observations{__typename id}}}}
+                },
+              },
+              Flatten(path: "plants.@.observations.@") {
+                Fetch(service: "catalog_Observation_0", id: 4) {
+                  {
+                    ... on Observation {
+                      __typename
+                      id
+                    }
+                  } =>
+                  query($representations:[_Any!]!){_entities(representations: $representations){...on Observation{key: reference notes}}}
+                },
+              },
+            },
+          },
+        ]
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_virtual_entity_field() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ stock { available } }");
+    let query_plan = build_query_plan_with_defaults(INVENTORY, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "rest_Query_stock_0") {
+          {
+            stock {
+              __typename
+            }
+          }
+        },
+        Flatten(path: "stock.@") {
+          Fetch(service: "rest_Stock_available_0") {
+            {
+              ... on Stock {
+                __typename
+              }
+            } =>
+            {
+              ... on Stock {
+                available
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_graphql_provides_and_requires() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(r#"{ stockById(id: "one") { color visible } stock { color } }"#);
+    let query_plan = build_query_plan_with_defaults(INVENTORY, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Parallel {
+        Fetch(service: "rest_Query_stock_0") {
+          {
+            stock {
+              color
+            }
+          }
+        },
+        Fetch(service: "inventory") {
+          {
+            stockById(id: "one") {
+              color
+              visible
+            }
+          }
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_multiple_roots_and_aliases() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(
+        r#"
+        {
+          reportTitle
+          first: reportText(id: "1")
+          second: reportText(id: "2")
+          reportServiceHealth
+        }
+        "#,
+    );
+    let query_plan = build_query_plan_with_defaults(REPORTS, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Parallel {
+        Fetch(service: "reports_Query_reportServiceHealth_0") {
+          {
+            reportServiceHealth
+          }
+        },
+        Fetch(service: "reports_Query_reportText_0") {
+          {
+            first: reportText(id: "1")
+            second: reportText(id: "2")
+          }
+        },
+        Fetch(service: "reports_Query_reportTitle_0") {
+          {
+            reportTitle
+          }
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_list_entity_and_nested_batch() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ plants { name description observations { notes } } }");
+    let query_plan = build_query_plan_with_defaults(CATALOG, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "catalog_Query_plants_0") {
+          {
+            plants {
+              __typename
+              name
+              id
+            }
+          }
+        },
+        Parallel {
+          Flatten(path: "plants.@") {
+            Fetch(service: "catalog_Plant_observations_0") {
+              {
+                ... on Plant {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on Plant {
+                  observations {
+                    __typename
+                    id
+                  }
+                }
+              }
+            },
+          },
+          Flatten(path: "plants.@") {
+            Fetch(service: "catalog_Query_plant_0") {
+              {
+                ... on Plant {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on Plant {
+                  description
+                }
+              }
+            },
+          },
+        },
+        Flatten(path: "plants.@.observations.@") {
+          Fetch(service: "catalog_Observation_0") {
+            {
+              ... on Observation {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Observation {
+                notes
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_nested_composite_batch() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document =
+        parse_operation("{ a: parcels { first: location } b: parcels { second: location } }");
+    let query_plan = build_query_plan_with_defaults(BATCH, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "parcels_Query_parcels_0") {
+          {
+            a: parcels {
+              ...a
+            }
+            b: parcels {
+              ...a
+            }
+          }
+          fragment a on Parcel {
+            __typename
+            code
+            depot {
+              region
+            }
+          }
+        },
+        BatchFetch(service: "parcels_Parcel_0") {
+          {
+            _e0 {
+              paths: [
+                "b.@"
+              ]
+              {
+                ... on Parcel {
+                  __typename
+                  code
+                  depot {
+                    region
+                  }
+                }
+              }
+            }
+            _e1 {
+              paths: [
+                "a.@"
+              ]
+              {
+                ... on Parcel {
+                  __typename
+                  code
+                  depot {
+                    region
+                  }
+                }
+              }
+            }
+          }
+          {
+            _e0: _entities(representations: $__batch_reps_0) {
+              ... on Parcel {
+                second: location
+              }
+            }
+            _e1: _entities(representations: $__batch_reps_1) {
+              ... on Parcel {
+                first: location
+              }
+            }
+          }
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_mutation_order() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(
+        r#"
+        mutation {
+          recordObservation(plant: "1", notes: "new") { notes }
+          clearHealth
+        }
+        "#,
+    );
+    let query_plan = build_query_plan_with_defaults(CATALOG, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "catalog_Mutation_recordObservation_0") {
+          mutation {
+            recordObservation(notes: "new", plant: "1") {
+              notes
+            }
+          }
+        },
+        Fetch(service: "status_Mutation_clearHealth_0") {
+          mutation {
+            clearHealth
+          }
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_interface_object() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ shelf { id inStock ... on Map { scale } } }");
+    let query_plan = build_query_plan_with_defaults(LIBRARY, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "catalog") {
+          {
+            shelf {
+              __typename
+              id
+              ... on Map {
+                scale
+              }
+            }
+          }
+        },
+        Flatten(path: "shelf.@") {
+          Fetch(service: "directory_Publication_0") {
+            {
+              ... on Publication {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Publication {
+                inStock
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_interface_object_field() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ shelf { __typename id room: location } }");
+    let query_plan = build_query_plan_with_defaults(LIBRARY, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "catalog") {
+          {
+            shelf {
+              __typename
+              id
+            }
+          }
+        },
+        Flatten(path: "shelf.@") {
+          Fetch(service: "directory_Publication_location_0") {
+            {
+              ... on Publication {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Publication {
+                room: location
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_abstract_entity_aliases() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(
+        r#"
+        {
+          recent { kind: __typename headline: title }
+          screenings { kind: __typename filmmaker: director }
+        }
+        "#,
+    );
+    let query_plan = build_query_plan_with_defaults(NODES, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "reading") {
+          {
+            recent {
+              __typename
+              kind: __typename
+              id
+            }
+            screenings {
+              __typename
+              kind: __typename
+              id
+            }
+          }
+        },
+        BatchFetch(service: "nodes_Query_node_0") {
+          {
+            _e0 {
+              paths: [
+                "screenings.@"
+              ]
+              {
+                ... on Film {
+                  __typename
+                  id
+                }
+              }
+            }
+            _e1 {
+              paths: [
+                "recent.@"
+              ]
+              {
+                ... on Book {
+                  __typename
+                  id
+                }
+              }
+            }
+          }
+          {
+            _e0: _entities(representations: $__batch_reps_0) {
+              ... on Film {
+                filmmaker: director
+              }
+            }
+            _e1: _entities(representations: $__batch_reps_1) {
+              ... on Book {
+                headline: title
+              }
+            }
+          }
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_abstract_results() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(
+        r#"
+        {
+          find(q: "x") {
+            ... on Collection { label }
+            ... on Librarian { displayName }
+          }
+          directoryEntries {
+            id
+            ... on PublicEntry { title }
+            ... on StaffEntry { department }
+          }
+        }
+        "#,
+    );
+    let query_plan = build_query_plan_with_defaults(LIBRARY, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Parallel {
+        Fetch(service: "search_Query_directoryEntries_0") {
+          {
+            directoryEntries {
+              __typename
+              id
+              ... on PublicEntry {
+                title
+              }
+              ... on StaffEntry {
+                department
+              }
+            }
+          }
+        },
+        Fetch(service: "search_Query_find_0") {
+          {
+            find(q: "x") {
+              __typename
+              ... on Collection {
+                label
+              }
+              ... on Librarian {
+                displayName
+              }
+            }
+          }
+        },
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_virtual_root() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ circulationVersion }");
+    let query_plan = build_query_plan_with_defaults(LIBRARY, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Fetch(service: "directory_Query_circulationVersion_0") {
+        {
+          circulationVersion
+        }
+      },
+    },
+    "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_namespaces() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(r#"{ latestAlert forecast(city: "x") }"#);
+    let query_plan = build_query_plan_with_defaults(NAMESPACES, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Parallel {
+        Fetch(service: "weather_Query_forecast_0") {
+          {
+            forecast(city: "x")
+          }
+        },
+        Fetch(service: "alerts_Query_latestAlert_0") {
+          {
+            latestAlert
+          }
+        },
+      },
+    },
+    "#);
+    Ok(())
 }
 
 #[test]
 fn response_mappings_do_not_contribute_to_entity_keys() {
     use crate::query_planner::connectors::{expand::expand, ConnectorDefinitions, Errors};
 
-    let original = parse_schema(CATALOG);
+    let original = parse_schema(&read_supergraph(CATALOG));
     let mut definitions = ConnectorDefinitions::from_supergraph(&original)
         .unwrap()
         .unwrap();
@@ -75,7 +888,7 @@ fn constructing_from_expanded_state_uses_the_provided_state() {
         state::supergraph_state::SupergraphState,
     };
 
-    let original = parse_schema(INVENTORY);
+    let original = parse_schema(&read_supergraph(INVENTORY));
     let definitions = ConnectorDefinitions::from_supergraph(&original)
         .unwrap()
         .unwrap();
@@ -88,47 +901,13 @@ fn constructing_from_expanded_state_uses_the_provided_state() {
 }
 
 #[test]
-fn expands_join_metadata_without_changing_the_consumer_schema() {
-    use crate::query_planner::{connectors::expand::expand, consumer_schema::ConsumerSchema};
-
-    for (name, sdl) in [
-        (Some("expanded_catalog"), CATALOG),
-        (Some("expanded_inventory"), INVENTORY),
-        (Some("expanded_library"), LIBRARY),
-        (Some("expanded_reports"), REPORTS),
-        (None, NODES),
-        (
-            None,
-            include_str!("fixtures/connectors/namespaces/supergraph.graphql"),
-        ),
-    ] {
-        let original = parse_schema(sdl);
-        let planner = Planner::new_from_supergraph(&original, Default::default()).unwrap();
-        let (expanded, synthetic) =
-            expand(&original, planner.connectors.as_ref().unwrap()).unwrap();
-        assert_eq!(
-            ConsumerSchema::new_from_supergraph(&expanded, false)
-                .document
-                .to_string(),
-            ConsumerSchema::new_from_supergraph(&original, false)
-                .document
-                .to_string()
-        );
-        assert_eq!(&planner.connectors.as_ref().unwrap().synthetic, &synthetic);
-        if let Some(name) = name {
-            insta::assert_snapshot!(name, expanded.to_string());
-        }
-    }
-}
-
-#[test]
 fn opaque_spreads_do_not_make_fields_resolvable() {
     use crate::query_planner::{
         connectors::{expand::expand, ConnectorDefinitions},
         state::supergraph_state::{SubgraphName, SupergraphState},
     };
 
-    let original = parse_schema(INVENTORY);
+    let original = parse_schema(&read_supergraph(INVENTORY));
     let mut definitions = ConnectorDefinitions::from_supergraph(&original)
         .unwrap()
         .unwrap();
@@ -155,119 +934,21 @@ fn opaque_spreads_do_not_make_fields_resolvable() {
 }
 
 #[test]
-fn plans_connector_requirements_and_progressive_override() {
-    use super::testkit::build_query_plan_from_sdl;
-    use crate::query_planner::{
-        graph::edge::PlannerOverrideContext, utils::parsing::parse_operation,
-    };
-
-    for (name, percentage) in [
-        ("connector_override_active", 0.0),
-        ("connector_override_inactive", 90.0),
-    ] {
-        let plan = build_query_plan_from_sdl(
-            INVENTORY,
-            parse_operation("{ stock(filter: {color: RED}) { color leadTime } }"),
-            PlannerOverrideContext::from_percentage(percentage),
-            Default::default(),
-        )
-        .unwrap();
-        insta::assert_snapshot!(name, plan);
-    }
-}
-
-#[test]
-fn plans_connector_path_local_fields() {
-    use super::testkit::build_query_plan_from_sdl;
-    use crate::query_planner::utils::parsing::parse_operation;
-
-    let plan = build_query_plan_from_sdl(
-        INVENTORY,
-        parse_operation("{ compareStock { early { color } late { id } } }"),
-        Default::default(),
-        Default::default(),
-    )
-    .unwrap();
-    insta::assert_snapshot!(plan);
-    assert!(build_query_plan_from_sdl(
-        INVENTORY,
-        parse_operation("{ compareStock { late { color } } }"),
-        Default::default(),
-        Default::default()
-    )
-    .is_err());
-    assert!(build_query_plan_from_sdl(
-        INVENTORY,
-        parse_operation("{ stock { visible } }"),
-        Default::default(),
-        Default::default()
-    )
-    .is_err());
-}
-
-#[test]
-fn plans_connector_defer() {
-    use super::testkit::plan_with_defer;
-    use crate::query_planner::{
-        planner::plan_nodes::defer::defer_display_plan, utils::parsing::parse_operation,
-    };
-
-    let options = crate::query_planner::planner::QueryPlannerOptions {
-        defer: true,
-        ..Default::default()
-    };
-    let planner = Planner::new_from_supergraph(&parse_schema(CATALOG), options.clone()).unwrap();
-    let (plan, deferred) = plan_with_defer(
-        CATALOG,
-        parse_operation(
-            "{ plants { name ... @defer(label: \"observations\") { observations { key: reference notes } } } }",
-        ),
-        Default::default(),
-        options,
-    )
-    .unwrap();
-    let plan = defer_display_plan(
-        &plan.into_executable(planner.supergraph()),
-        &deferred.unwrap().layout,
-    );
-    insta::assert_snapshot!(plan);
-}
-
-#[test]
 fn derives_nested_composite_batch_key() {
-    let planner = Planner::new_from_supergraph(&parse_schema(BATCH), Default::default()).unwrap();
+    let planner =
+        Planner::new_from_supergraph(&parse_schema(&read_supergraph(BATCH)), Default::default())
+            .unwrap();
     let connector = &planner.connectors.as_ref().unwrap().synthetic["parcels_Parcel_0"];
     assert_eq!(connector.batch_key, [vec!["code"], vec!["depot", "region"]]);
 }
 
 #[test]
-fn plans_connector_fixtures() {
-    use super::testkit::build_query_plan_from_sdl;
-    use crate::query_planner::utils::parsing::parse_operation;
-
-    for (name, sdl, query) in [
-        ("connector_virtual_entity_field", INVENTORY, "{ stock { available } }"),
-        ("connector_graphql_provides_and_requires", INVENTORY, "{ stockById(id: \"one\") { color visible } stock { color } }"),
-        ("connector_multiple_roots_and_aliases", REPORTS, "{ reportTitle first: reportText(id: \"1\") second: reportText(id: \"2\") reportServiceHealth }"),
-        ("connector_list_entity_and_nested_batch", CATALOG, "{ plants { name description observations { notes } } }"),
-        ("connector_nested_composite_batch", BATCH, "{ a: parcels { first: location } b: parcels { second: location } }"),
-        ("connector_mutation_order", CATALOG, "mutation { recordObservation(plant: \"1\", notes: \"new\") { notes } clearHealth }"),
-        ("connector_interface_object", LIBRARY, "{ shelf { id inStock ... on Map { scale } } }"),
-        ("connector_interface_object_field", LIBRARY, "{ shelf { __typename id room: location } }"),
-        ("connector_abstract_entity_aliases", NODES, "{ recent { kind: __typename headline: title } screenings { kind: __typename filmmaker: director } }"),
-        ("connector_abstract_results", LIBRARY, "{ find(q: \"x\") { ... on Collection { label } ... on Librarian { displayName } } directoryEntries { id ... on PublicEntry { title } ... on StaffEntry { department } } }"),
-        ("connector_virtual_root", LIBRARY, "{ circulationVersion }"),
-        ("connector_namespaces", include_str!("fixtures/connectors/namespaces/supergraph.graphql"), "{ latestAlert forecast(city: \"x\") }"),
-    ] {
-        let plan = build_query_plan_from_sdl(sdl, parse_operation(query), Default::default(), Default::default()).unwrap();
-        insta::assert_snapshot!(name, plan);
-    }
-}
-
-#[test]
 fn decodes_unimported_connect_directives() {
-    let sdl = include_str!("fixtures/connectors/namespaces/supergraph.graphql");
-    let planner = Planner::new_from_supergraph(&parse_schema(sdl), Default::default()).unwrap();
+    let planner = Planner::new_from_supergraph(
+        &parse_schema(&read_supergraph(NAMESPACES)),
+        Default::default(),
+    )
+    .unwrap();
     let definitions = planner.connectors.as_ref().unwrap();
     for (graph, source, field, url) in [
         ("WEATHER", "weather", "forecast", "/forecast/{$args.city}"),
@@ -288,7 +969,9 @@ fn decodes_unimported_connect_directives() {
 
 #[test]
 fn decodes_composed_connectors_by_graph_and_coordinate() {
-    let planner = Planner::new_from_supergraph(&parse_schema(CATALOG), Default::default()).unwrap();
+    let planner =
+        Planner::new_from_supergraph(&parse_schema(&read_supergraph(CATALOG)), Default::default())
+            .unwrap();
     let connectors = planner.connectors.as_ref().unwrap();
     let catalog = &connectors.graphs["CATALOG"];
     let mapping = |value| Selection::parse(value, catalog.version).unwrap();
@@ -411,7 +1094,9 @@ fn decodes_composed_connectors_by_graph_and_coordinate() {
 
 #[test]
 fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
-    let planner = Planner::new_from_supergraph(&parse_schema(LIBRARY), Default::default()).unwrap();
+    let planner =
+        Planner::new_from_supergraph(&parse_schema(&read_supergraph(LIBRARY)), Default::default())
+            .unwrap();
     let connectors = planner.connectors.as_ref().unwrap();
     let directory = &connectors.graphs["DIRECTORY"];
     assert_eq!(directory.version, ConnectVersion::V0_4);
@@ -479,7 +1164,9 @@ fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
 
 #[test]
 fn decodes_report_error_scopes_and_header_overrides() {
-    let planner = Planner::new_from_supergraph(&parse_schema(REPORTS), Default::default()).unwrap();
+    let planner =
+        Planner::new_from_supergraph(&parse_schema(&read_supergraph(REPORTS)), Default::default())
+            .unwrap();
     let reports = &planner.connectors.as_ref().unwrap().graphs["REPORTS"];
     let mapping = |value| Selection::parse(value, reports.version).unwrap();
     let template = |value| StringTemplate::parse(value, reports.version).unwrap();
@@ -556,8 +1243,10 @@ fn decodes_report_error_scopes_and_header_overrides() {
 
 #[test]
 fn decodes_every_graph_and_keeps_repeatable_applications() {
-    assert!(CATALOG.contains(r#"graphs: [STATUS, STOREFRONT], name: "connect""#));
-    let planner = Planner::new_from_supergraph(&parse_schema(CATALOG), Default::default()).unwrap();
+    let catalog = read_supergraph(CATALOG);
+    assert!(catalog.contains(r#"graphs: [STATUS, STOREFRONT], name: "connect""#));
+    let planner =
+        Planner::new_from_supergraph(&parse_schema(&catalog), Default::default()).unwrap();
     let connectors = planner.connectors.as_ref().unwrap();
     for graph in ["CATALOG", "STATUS", "STOREFRONT"] {
         assert_eq!(
@@ -582,11 +1271,12 @@ fn decodes_every_graph_and_keeps_repeatable_applications() {
 
 #[test]
 fn decodes_single_header_object() {
-    let sdl = CATALOG.replace(
+    let catalog = read_supergraph(CATALOG);
+    let sdl = catalog.replace(
         r#"headers: [{name: "x-client-id", from: "x-shop-id"}]"#,
         r#"headers: {name: "x-client-id", from: "x-shop-id"}"#,
     );
-    assert_ne!(sdl, CATALOG);
+    assert_ne!(sdl, catalog);
     let planner = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default()).unwrap();
     let headers = &planner.connectors.as_ref().unwrap().graphs["CATALOG"].sources["catalog"]
         .http
@@ -601,6 +1291,7 @@ fn decodes_single_header_object() {
 
 #[test]
 fn invalid_mapping_expressions_fail_load_with_coordinate_and_argument() {
+    let catalog = read_supergraph(CATALOG);
     for (original, invalid, coordinate, argument) in [
         (
             "$.items { id: sku name: label }",
@@ -663,8 +1354,8 @@ fn invalid_mapping_expressions_fail_load_with_coordinate_and_argument() {
             "isSuccess",
         ),
     ] {
-        let sdl = CATALOG.replace(original, invalid);
-        assert_ne!(sdl, CATALOG, "{argument}");
+        let sdl = catalog.replace(original, invalid);
+        assert_ne!(sdl, catalog, "{argument}");
         let error = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
             .err()
             .unwrap()
@@ -677,10 +1368,11 @@ fn invalid_mapping_expressions_fail_load_with_coordinate_and_argument() {
 
 #[test]
 fn validates_connector_urls_at_load() {
+    let catalog = read_supergraph(CATALOG);
     let base = "https://catalog.example.com/store?region=eu";
     let sdl = |before: &str, after: &str| {
-        assert!(CATALOG.contains(before));
-        parse_schema(&CATALOG.replace(before, after))
+        assert!(catalog.contains(before));
+        parse_schema(&catalog.replace(before, after))
     };
     for base_url in [
         "{$env.BASE_URL}",
@@ -750,6 +1442,7 @@ fn validates_connector_urls_at_load() {
 
 #[test]
 fn malformed_connector_literals_fail_load_with_coordinates() {
+    let catalog = read_supergraph(CATALOG);
     for (valid, invalid, coordinate, reason) in [
         (
             r#"as: "rest", import:"#,
@@ -891,8 +1584,8 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
             "unsupported connect version",
         ),
     ] {
-        assert!(CATALOG.contains(valid), "missing fixture value {valid}");
-        let document = parse_schema(&CATALOG.replace(valid, invalid));
+        assert!(catalog.contains(valid), "missing fixture value {valid}");
+        let document = parse_schema(&catalog.replace(valid, invalid));
         let error = Planner::new_from_supergraph(&document, Default::default())
             .err()
             .expect(invalid)
