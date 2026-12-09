@@ -65,10 +65,7 @@ impl RouterPlugin for UsageReportingPlugin {
             query: operation.print(),
             operation_name: operation.name().map(str::to_string),
         });
-        tracing::trace!(
-            "Pushed usage report for operation: {:?}",
-            operation.name()
-        );
+        tracing::trace!("Pushed usage report for operation: {:?}", operation.name());
         payload.proceed()
     }
     async fn on_shutdown<'exec>(&'exec self) {
