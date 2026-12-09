@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use hive_router::query_planner::planner::{op, plan, print, schema};
 use hive_router::fast_exec::{Outgoing, Run};
+use hive_router::query_planner::planner::{op, plan, print, schema};
 
 struct Counting;
 static COUNTING: AtomicBool = AtomicBool::new(false);
@@ -42,7 +42,8 @@ fn trace() {
     let frame = bt
         .lines()
         .filter(|l| {
-            (l.contains("hive_router::fast_exec::") || l.contains("hive_router::query_planner::planner::"))
+            (l.contains("hive_router::fast_exec::")
+                || l.contains("hive_router::query_planner::planner::"))
                 && !l.contains("alloc::")
                 && !l.contains("core::")
         })

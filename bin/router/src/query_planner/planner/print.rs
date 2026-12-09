@@ -81,8 +81,8 @@ pub fn requests_capped(p: &Plan, max_aliases: impl Fn(Sg) -> usize) -> Vec<Reque
         let shared = out[at..]
             .iter()
             .position(|r| x.ctx.is_empty() && r.aliases.iter().any(|a| a.body == body));
-        let room = (group > 0 && out[out.len() - 1].aliases.len() < max_aliases(x.sg))
-            .then(|| group - 1);
+        let room =
+            (group > 0 && out[out.len() - 1].aliases.len() < max_aliases(x.sg)).then(|| group - 1);
         let same = shared.or(room).map(|i| &mut out[at + i]);
         let req = match same {
             Some(r) => r,

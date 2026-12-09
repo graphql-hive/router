@@ -6,7 +6,6 @@
 // graphql-tools reports a few rules out of hash maps, in random order. Errors with the same
 // code next to each other are compared sorted.
 
-use hive_router::pipeline::validation::fast::{MaxDepth, Options, Schema};
 use graphql_tools::parser::{parse_query, parse_schema};
 use graphql_tools::static_graphql::schema::Document as SchemaDoc;
 use graphql_tools::validation::rules::{
@@ -14,6 +13,7 @@ use graphql_tools::validation::rules::{
     ValidationOptions,
 };
 use graphql_tools::validation::validate::{validate, ValidationPlan};
+use hive_router::pipeline::validation::fast::{MaxDepth, Options, Schema};
 use hive_router::pipeline::validation::{
     defer_in_subscription_rule::DeferInSubscriptionRule, max_aliases_rule::MaxAliasesRule,
     max_defers_rule::MaxDefersRule, max_depth_rule::MaxDepthRule,

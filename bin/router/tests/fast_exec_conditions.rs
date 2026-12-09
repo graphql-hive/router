@@ -2,8 +2,8 @@
 
 use std::sync::OnceLock;
 
-use hive_router::query_planner::planner::{op, plan, print, schema};
 use hive_router::fast_exec::{Outgoing, Run};
+use hive_router::query_planner::planner::{op, plan, print, schema};
 
 struct Env {
     runtime: tokio::runtime::Runtime,

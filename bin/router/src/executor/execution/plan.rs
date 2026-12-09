@@ -2103,8 +2103,7 @@ where
 {
     let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
     let runtime = &sub.supergraph.runtime;
-    let fast = &sub
-        .supergraph.snapshot.fast_planner;
+    let fast = &sub.supergraph.snapshot.fast_planner;
     // the subscription's request, as a run sends it
     let mut run = Run::new(&sub.program, fast.schema(), &sub.variables);
     let mut outgoing = Vec::new();
