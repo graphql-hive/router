@@ -284,6 +284,19 @@ impl Scratch {
 }
 
 impl<'p, 's> Run<'p, 's> {
+    /// An empty run to leave in this one's place while plugins have it. Allocates nothing.
+    pub(crate) fn hollow(&self) -> Self {
+        Run {
+            program: self.program,
+            schema: self.schema,
+            arena: Arena::default(),
+            variables: self.variables,
+            root: Cell::Missing,
+            left: 0,
+            s: Scratch::default(),
+        }
+    }
+
     /// `variables`: the client's `variables` JSON object (or empty).
     pub fn new(program: &'p Program, schema: &'p Schema<'s>, variables: &'p [u8]) -> Self {
         let n = program.requests.len();
@@ -1511,7 +1524,7 @@ pub(crate) async fn run_query_plan<'p>(
     mut event: Option<&SubgraphResponse<'_>>,
     // `@defer`: called as requests finish, with the one that just did. True stops the run,
     // every part is out.
-    mut progress: Option<&mut Progress<'_>>,
+    mut progress: Option<&mut Progress<'_, 'p>>,
     // merge identical in-flight subgraph requests (queries, unless a plugin said otherwise)
     dedupe: bool,
 ) -> Result<Executed<'p, 'static>, PipelineError> {
@@ -1759,11 +1772,44 @@ fn actual_cost(
     )
 }
 
+/// A `progress` callback for one run's lifetime. Written as a closure's own parameter type,
+/// `Run<'_, '_>` would take any lifetime, and the plugins it hands the run to need this one.
+fn one_run<'p, F>(f: F) -> F
+where
+    F: FnMut(
+        &mut Run<'p, 'static>,
+        Option<u32>,
+        &[(Bytes, u32, u32)],
+        &mut ResponseHeaderAggregator,
+        u64,
+    ) -> bool,
+{
+    f
+}
+
+/// The primary part's plugin hook, for one run's lifetime: see `one_run`
+#[allow(clippy::type_complexity)]
+fn one_run_hook<'p, F>(f: F) -> F
+where
+    F: FnMut(
+        &mut Run<'p, 'static>,
+        Vec<GraphQLError>,
+        Vec<u8>,
+        bool,
+    ) -> Option<(
+        Vec<GraphQLError>,
+        Vec<u8>,
+        Option<crate::executor::projection::response::Patch>,
+    )>,
+{
+    f
+}
+
 /// See `run_query_plan`'s `progress`
 /// (the run, the request that just finished, the bodies with `extensions` so far, the
 /// response headers so far, what the subgraphs' responses cost so far)
-pub(crate) type Progress<'a> = dyn FnMut(
-        &mut Run<'_, '_>,
+pub(crate) type Progress<'a, 'p> = dyn FnMut(
+        &mut Run<'p, 'static>,
         Option<u32>,
         &[(Bytes, u32, u32)],
         &mut ResponseHeaderAggregator,
@@ -1842,6 +1888,10 @@ pub(crate) async fn defer_query_plan(
         let fast = &d.supergraph.snapshot.fast_planner;
         let masking = d.supergraph.runtime.error_masking.as_ref().as_ref();
         let sink = &d.response_header_sink;
+        // the fields to write as null, borrowed by the plugins' views too
+        let segments = crate::pipeline::execution::segments(&d.rejected);
+        let trie =
+            (!segments.is_empty()).then(|| crate::pipeline::trie::Trie::from_paths(&segments));
         // plugins get a copy of the request, `on_execute` starts before the run
         let plugin_state = d.plugins.as_ref().map(|p| p.state.borrow());
         let mut errors = d.errors;
@@ -1871,11 +1921,9 @@ pub(crate) async fn defer_query_plan(
         }
         let mut status = StatusCode::OK;
         let mut early = None;
-        let segments = crate::pipeline::execution::segments(&d.rejected);
-        let rejected =
-            (!segments.is_empty()).then(|| crate::pipeline::trie::Trie::from_paths(&segments));
+        let rejected = trie.as_ref();
         let mut incremental = Incremental::new(d.format, d.program.blocks.len(), errors);
-        incremental.rejected = rejected.as_ref();
+        incremental.rejected = rejected;
         let extensions_plan = &*d.shared_state.extensions_plan;
         let query_plan = d.query_plan.as_deref();
         let merge = |bodies: &[(Bytes, u32, u32)], primary: bool| {
@@ -1887,11 +1935,7 @@ pub(crate) async fn defer_query_plan(
         };
         incremental.merge = Some(&merge);
         let mut payloads = Vec::new();
-        let mut progress = |run: &mut Run<'_, '_>,
-                            last: Option<u32>,
-                            bodies: &[(Bytes, u32, u32)],
-                            headers: &mut ResponseHeaderAggregator,
-                            cost: u64| {
+        let mut progress = one_run(|run, last, bodies, headers, cost| {
             incremental.take_errors(run, last);
             incremental.take_extensions(run, last, bodies);
             let sent = incremental.primary_sent;
@@ -1899,23 +1943,23 @@ pub(crate) async fn defer_query_plan(
                 Some(state) => {
                     // end hooks once, before the primary part. `on_graphql_error` runs for
                     // every part, only the primary part's status counts, the head goes with it
-                    let mut primary = |data: &[u8], errors, members: Vec<u8>, has_next| {
+                    let mut primary = one_run_hook(|run, errors, members, has_next| {
                         let (callbacks, extensions) = started.take().unwrap_or_default();
                         let ended = crate::pipeline::execution::defer_end_hooks(
-                            state, callbacks, extensions, masking, data, errors, &members,
+                            state, callbacks, extensions, masking, run, rejected, errors, &members,
                             has_next, headers, sink,
                         );
                         match ended {
-                            Ok((errors, members, code)) => {
-                                status = code;
-                                Some((errors, members))
+                            Ok(ended) => {
+                                status = ended.status;
+                                Some((ended.errors, ended.members, ended.patches))
                             }
                             Err(output) => {
                                 early = Some(output);
                                 None
                             }
                         }
-                    };
+                    });
                     let mut later = |errors| {
                         crate::pipeline::execution::plugin_errors(state, masking, errors).0
                     };
@@ -1941,7 +1985,7 @@ pub(crate) async fn defer_query_plan(
                     let vars = &d.variable_payload.variables_map;
                     dc.apply_expose_headers(
                         &mut headers,
-                        actual_cost(run, cost, dc, vars, rejected.as_ref()),
+                        actual_cost(run, cost, dc, vars, rejected),
                     );
                 }
                 cache_control::forbid(&mut headers);
@@ -1957,7 +2001,7 @@ pub(crate) async fn defer_query_plan(
                 let _ = tx.unbounded_send(Ok(head));
             }
             done
-        };
+        });
         let executed = run_query_plan(
             &d.program,
             fast,
@@ -2020,8 +2064,7 @@ pub(crate) async fn defer_query_plan(
         // the cost of every part, for the telemetry
         if let Some(dc) = d.demand_control.as_deref() {
             executed.run.s.eff.fill(NONE);
-            let actual =
-                executed.actual_cost(dc, &d.variable_payload.variables_map, rejected.as_ref());
+            let actual = executed.actual_cost(dc, &d.variable_payload.variables_map, rejected);
             dc.report_telemetry(actual, name.as_deref(), &d.operation_span);
         }
     };

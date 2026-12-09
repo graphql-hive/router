@@ -116,14 +116,14 @@ impl Patch {
         node.change = Some(change);
     }
 
-    fn key(&self, key: &str) -> Option<&Patch> {
+    pub(crate) fn key(&self, key: &str) -> Option<&Patch> {
         self.children
             .iter()
             .find(|(k, _)| matches!(k, PatchKey::Key(k) if &**k == key))
             .map(|(_, p)| p)
     }
 
-    fn index(&self, i: u32) -> Option<&Patch> {
+    pub(crate) fn index(&self, i: u32) -> Option<&Patch> {
         self.children
             .iter()
             .find(|(k, _)| *k == PatchKey::Index(i))

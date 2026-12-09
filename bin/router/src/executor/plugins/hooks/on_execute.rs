@@ -203,9 +203,10 @@ pub struct OnExecuteEndHookPayload<'exec> {
     // kept private so plugins only go through the accessor methods below. stored into the
     // shared response after all end callbacks so deduped joiners get the same headers
     pub(crate) response_headers: ResponseHeaderAggregator,
-    /// `true` for an operation with `@defer` that sends more parts after this one.
-    /// The hook then runs once, before the primary part, with the data fetched for it so far.
-    /// What it changes in `data` shows in the later parts too.
+    /// `true` for an operation with `@defer` that defers a fragment: more parts come after
+    /// this one. The hook then runs once, before the primary part, and `data` is that part's:
+    /// the deferred fields aren't in it. What it changes goes out in that part, and a part
+    /// under an object it set to null isn't sent.
     pub has_next: bool,
 }
 

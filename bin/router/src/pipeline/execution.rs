@@ -6,6 +6,7 @@ use tracing::Instrument;
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
+use crate::executor::execution::plan::Run;
 use crate::executor::execution::plan::{
     defer_query_plan, run_query_plan, subscribe_query_plan, subscription_request,
     CoerceVariablesPayload, DeferRun, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
@@ -28,6 +29,7 @@ use crate::executor::plugin_context::{OwnedPluginRequestState, PluginRequestStat
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
 use crate::executor::projection::defer::IncrementalFormat;
+use crate::executor::projection::response::Patch;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response_data::ResponseData;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
@@ -64,7 +66,6 @@ pub struct PlannedRequest<'req> {
 }
 
 /// A segment of a rejected path, owned: a response key, or a fragment's type condition
-#[derive(Clone)]
 pub enum RejectedSegment {
     Field(String),
     Fragment(String),
@@ -229,6 +230,8 @@ pub async fn execute_plan<'exec>(
                         }
                     }),
                 });
+            let (rejected_paths, rejected_errors) =
+                planned_request.rejected.take().unwrap_or_default();
             let d = DeferRun {
                 program: program.clone(),
                 supergraph: supergraph.clone(),
@@ -246,17 +249,10 @@ pub async fn execute_plan<'exec>(
                 },
                 demand_control: planned_request.demand_control.clone(),
                 variable_payload: planned_request.variable_payload.clone(),
-                rejected: planned_request
-                    .rejected
-                    .as_ref()
-                    .map(|(paths, _)| paths.clone())
-                    .unwrap_or_default(),
-                errors: planned_request
-                    .rejected
-                    .iter()
-                    .flat_map(|(_, errors)| errors)
-                    .map(|error| {
-                        let mut error = error.clone();
+                rejected: rejected_paths,
+                errors: rejected_errors
+                    .into_iter()
+                    .map(|mut error| {
                         if let Some(masking) = supergraph.runtime.error_masking.as_ref().as_ref() {
                             masking.apply(&mut error);
                         }
@@ -492,7 +488,8 @@ pub(crate) struct DeferPlugins {
 }
 
 /// The end hooks of an operation with `@defer`, once, before its primary part. They get its
-/// data as JSON only (see `ResponseData`), its errors, and its extensions with the start hooks'.
+/// data (the primary part's, from the run), its errors, and its extensions with the start
+/// hooks'. What they change in the data goes out in that part, later parts follow it.
 /// Gives back the errors and extensions to write and the status, or a plugin's response.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn defer_end_hooks<'exec>(
@@ -500,43 +497,55 @@ pub(crate) fn defer_end_hooks<'exec>(
     callbacks: Vec<OnExecuteEndCallback<'exec>>,
     mut extensions: HashMap<String, sonic_rs::Value>,
     masking: Option<&ErrorMaskingRuntime>,
-    data: &[u8],
+    run: &mut Run<'exec, 'static>,
+    rejected: Option<&'exec Trie<'exec>>,
     errors: Vec<GraphQLError>,
     members: &[u8],
     has_next: bool,
     headers: &mut ResponseHeaderAggregator,
     sink: &ResponseHeaderSink,
-) -> Result<(Vec<GraphQLError>, Vec<u8>, http::StatusCode), PlanExecutionOutput> {
+) -> Result<DeferEnded, PlanExecutionOutput> {
     if !members.is_empty() {
         let written: HashMap<String, sonic_rs::Value> =
             sonic_rs::from_slice(members).unwrap_or_default();
         extensions.extend(written);
     }
     let mut errors = errors;
+    let mut patches = None;
     if !callbacks.is_empty() {
-        // ponytail: the hooks read the data as JSON, what they change in it is dropped. Patch
-        // the parts with it if a plugin needs that
+        let size = run.arena.bodies.iter().map(|b| b.len()).sum();
+        // plugins get the run itself, an empty one stands in until they give it back
+        let taken = std::mem::replace(run, run.hollow());
         let mut payload = OnExecuteEndHookPayload {
-            data: ResponseData::local(data.to_vec()),
+            data: ResponseData::new(taken, rejected),
             errors,
             extensions,
             request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
-            response_size_estimate: data.len(),
+            response_size_estimate: size,
             demand_control_cost: None,
             response_headers: std::mem::take(headers),
             has_next,
         };
+        let mut early = None;
         for callback in callbacks {
             let result = callback(payload);
             payload = result.payload;
             if let EndControlFlow::EndWithResponse(response) = result.control_flow {
-                sink.store(payload.response_headers);
-                return Err(on_execute_output(response, sink));
+                early = Some(response);
+                break;
             }
+        }
+        let (taken, changes, data_errors) = payload.data.into_parts();
+        *run = taken;
+        if let Some(response) = early {
+            sink.store(payload.response_headers);
+            return Err(on_execute_output(response, sink));
         }
         *headers = payload.response_headers;
         errors = payload.errors;
+        errors.extend(data_errors);
         extensions = payload.extensions;
+        patches = changes;
     }
     let (errors, status) = plugin_errors(state, masking, errors);
     let members = if extensions.is_empty() {
@@ -544,7 +553,22 @@ pub(crate) fn defer_end_hooks<'exec>(
     } else {
         sonic_rs::to_vec(&extensions).unwrap_or_default()
     };
-    Ok((errors, members, status))
+    Ok(DeferEnded {
+        errors,
+        members,
+        status,
+        patches,
+    })
+}
+
+/// What `defer_end_hooks` gives back for the primary part
+pub(crate) struct DeferEnded {
+    pub(crate) errors: Vec<GraphQLError>,
+    /// `extensions` members, as JSON
+    pub(crate) members: Vec<u8>,
+    pub(crate) status: http::StatusCode,
+    /// What plugins changed in the data
+    pub(crate) patches: Option<Patch>,
 }
 
 /// Rejected paths as the trie takes them

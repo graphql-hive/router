@@ -2,7 +2,8 @@
 //!
 //! Plugins see the data the way the client will: only the fields the operation selected, under
 //! their response keys, in the order the operation asked for them. A field the router fetched
-//! for itself (an entity key, a `@requires` field) isn't there.
+//! for itself (an entity key, a `@requires` field) isn't there, and a field authorization or a
+//! plugin filter took out is null. With `@defer` it's the primary part's data.
 //!
 //! There are two ways in:
 //! - views: [`ResponseData::root`] and [`ResponseData::root_mut`] give the root object, and you
@@ -252,23 +253,22 @@ fn walk<'r>(
         obj,
     };
     for value in view.fields() {
-        objects_in(value, &mut next);
+        objects_in(value, trie, &mut next);
     }
-    let next: Vec<Obj<'r>> = next.into_iter().map(|obj| obj.with_trie(trie)).collect();
     for obj in next {
         walk(run, trie, edits, obj, visit);
     }
 }
 
-/// The objects in `value`, lists flattened
-fn objects_in<'a>(value: ValueRef<'a>, out: &mut Vec<Obj<'a>>) {
+/// The objects in `value`, lists flattened, borrowing `trie` instead of what the value does
+fn objects_in<'r>(value: ValueRef<'_>, trie: Option<&'r Trie<'r>>, out: &mut Vec<Obj<'r>>) {
     if let Some(obj) = value.as_object() {
-        out.push(obj.obj);
+        out.push(obj.obj.with_trie(trie));
         return;
     }
     if let Some(list) = value.as_list() {
         for item in list.iter() {
-            objects_in(item, out);
+            objects_in(item, trie, out);
         }
     }
 }

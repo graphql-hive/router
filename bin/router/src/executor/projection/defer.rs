@@ -7,7 +7,9 @@
 use crate::executor::execution::plan::{write_cell_raw, Run};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, NO_DUP};
-use crate::executor::projection::response::{entry_key, object_type, put, valid_enum};
+use crate::executor::projection::response::{
+    entry_key, object_type, put, valid_enum, Change, Patch,
+};
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
 use crate::fast_exec::program::{json_string, DEFER_ATOM, NO_FIELD};
@@ -59,13 +61,28 @@ pub(crate) struct Written {
 }
 
 /// The primary part's `data`
-pub(crate) fn primary(run: &Run, rejected: Option<&Trie>, out: &mut Vec<u8>) -> Written {
+/// `patches`: what plugins changed in it
+pub(crate) fn primary(
+    run: &Run,
+    rejected: Option<&Trie>,
+    patches: Option<&Patch>,
+    out: &mut Vec<u8>,
+) -> Written {
     let mut w = PartWriter::new(run, rejected, NONE, Vec::new());
+    if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
+        out.extend_from_slice(b"null");
+        return w.done();
+    }
     match run.root {
         Cell::Object { first, .. } => {
             let (layout, ty) = (run.program.root_layout, run.program.root_ty);
             let at = rejected.map(|_| PathIndex::root());
-            if w.object(layout, ty, first, at, out).is_err() {
+            let written = if rejected.is_some() || patches.is_some() {
+                w.object::<true>(layout, ty, first, at, patches, out)
+            } else {
+                w.object::<false>(layout, ty, first, None, None, out)
+            };
+            if written.is_err() {
                 out.extend_from_slice(b"null");
             }
         }
@@ -74,18 +91,37 @@ pub(crate) fn primary(run: &Run, rejected: Option<&Trie>, out: &mut Vec<u8>) -> 
     w.done()
 }
 
+/// The changes under `path`, an instance's path (JSON items, a comma before each). Response
+/// keys are names, so they have no escapes.
+fn patch_at<'a>(patches: &'a Patch, path: &[u8]) -> Option<&'a Patch> {
+    let mut node = patches;
+    for item in path.split(|&b| b == b',').skip(1) {
+        node = match item {
+            [b'"', key @ .., b'"'] => node.key(std::str::from_utf8(key).ok()?)?,
+            digits => node.index(std::str::from_utf8(digits).ok()?.parse().ok()?)?,
+        };
+    }
+    Some(node)
+}
+
 /// A deferred part's `data`, its object's fields
+/// `patches`: what plugins changed in the primary part, from the root
 pub(crate) fn part(
     run: &Run,
     rejected: Option<&Trie>,
+    patches: Option<&Patch>,
     at: &Instance,
     out: &mut Vec<u8>,
 ) -> Result<Written, Failed> {
     let mut w = PartWriter::new(run, rejected, at.block, at.path.clone());
+    let patch = patches.and_then(|p| patch_at(p, &at.path));
     let mark = out.len();
-    if w.object(at.layout, at.ty, at.first, at.rejected_at, out)
-        .is_err()
-    {
+    let written = if rejected.is_some() || patch.is_some() {
+        w.object::<true>(at.layout, at.ty, at.first, at.rejected_at, patch, out)
+    } else {
+        w.object::<false>(at.layout, at.ty, at.first, None, None, out)
+    };
+    if written.is_err() {
         out.truncate(mark);
         return Err(Failed);
     }
@@ -218,12 +254,16 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     }
 
     /// `at`: where the object is in the rejected paths, `None` when nothing under it is
-    fn object(
+    /// `CHANGED`: rejected fields or plugin changes to follow, the usual write has neither and
+    /// skips their checks
+    fn object<const CHANGED: bool>(
         &mut self,
         layout: u32,
         ty: TypeId,
         first: u32,
         at: Option<PathIndex>,
+        // what plugins changed under this object
+        patch: Option<&Patch>,
         out: &mut Vec<u8>,
     ) -> Result<(), ()> {
         let program = self.run.program;
@@ -235,7 +275,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
         // a fragment segment names the object's own type, same as the plain writer
         let typed = match (self.rejected, at) {
-            (Some(trie), Some(at)) => trie
+            (Some(trie), Some(at)) if CHANGED => trie
                 .find_segment_at_position(at, PathSegment::Fragment(self.run.schema.type_name(ty)))
                 .map(|(i, _)| i),
             _ => None,
@@ -288,7 +328,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 self.run.arena.cells[(first + e.field as u32) as usize]
             };
             let mut below = None;
-            if let (Some(trie), Some(at)) = (self.rejected, at) {
+            if let (true, Some(trie), Some(at)) = (CHANGED, self.rejected, at) {
                 for pos in [Some(at), typed].into_iter().flatten() {
                     match trie.find_segment_at_position(pos, PathSegment::Field(entry_key(e))) {
                         Some((_, true)) => cell = Cell::Missing,
@@ -297,10 +337,25 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     }
                 }
             }
+            let mut changed = None;
+            if let Some(p) = patch.filter(|_| CHANGED).and_then(|p| p.key(entry_key(e))) {
+                match &p.change {
+                    Some(Change::Null) => cell = Cell::Missing,
+                    // only scalars change, an earlier part's aren't written again
+                    Some(Change::Json(json)) if status == Status::Owned => {
+                        out.extend_from_slice(json);
+                        self.owned += 1;
+                        continue;
+                    }
+                    Some(Change::Json(_)) => {}
+                    None => changed = Some(p),
+                }
+            }
             let path_mark = self.path.len();
             self.path.extend_from_slice(b",");
             json_string(&mut self.path, entry_key(e));
-            let result = self.value(e, cell, 0, status == Status::Sent, below, out);
+            let result =
+                self.value::<CHANGED>(e, cell, 0, status == Status::Sent, below, changed, out);
             self.path.truncate(path_mark);
             if result.is_err() {
                 out.truncate(mark);
@@ -325,13 +380,16 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
 
     /// `sent`: an earlier part wrote this value, a null under it can't stop here. `at`: where
     /// it is in the rejected paths
-    fn value(
+    // the writer's state as arguments: one call per value, a struct would cost more
+    #[allow(clippy::too_many_arguments)]
+    fn value<const CHANGED: bool>(
         &mut self,
         e: &Entry,
         cell: Cell,
         level: u8,
         sent: bool,
         at: Option<PathIndex>,
+        patch: Option<&Patch>,
         out: &mut Vec<u8>,
     ) -> Result<(), ()> {
         let non_null = !sent && e.non_null & (1 << level) != 0;
@@ -352,11 +410,23 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     if i > 0 {
                         out.push(b',');
                     }
-                    let item = self.run.arena.items[(start + i) as usize];
+                    let mut item = self.run.arena.items[(start + i) as usize];
+                    let mut changed = None;
+                    if let Some(p) = patch.filter(|_| CHANGED).and_then(|p| p.index(i)) {
+                        match &p.change {
+                            Some(Change::Null) => item = Cell::Missing,
+                            Some(Change::Json(json)) if !sent => {
+                                out.extend_from_slice(json);
+                                continue;
+                            }
+                            Some(Change::Json(_)) => {}
+                            None => changed = Some(p),
+                        }
+                    }
                     let path_mark = self.path.len();
                     self.path.push(b',');
                     self.path.extend_from_slice(i.to_string().as_bytes());
-                    let result = self.value(e, item, level + 1, sent, at, out);
+                    let result = self.value::<CHANGED>(e, item, level + 1, sent, at, changed, out);
                     self.path.truncate(path_mark);
                     if result.is_err() {
                         out.truncate(mark);
@@ -375,7 +445,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     return null(out);
                 };
                 let mark = out.len();
-                match self.object(layout, ty, first, at, out) {
+                match self.object::<CHANGED>(layout, ty, first, at, patch, out) {
                     Ok(()) => Ok(()),
                     Err(()) if sent => Err(()),
                     Err(()) => {
@@ -429,6 +499,8 @@ pub(crate) struct Incremental<'a> {
     format: IncrementalFormat,
     /// Fields written as null whatever the run has: authorization's and plugin filters'
     pub(crate) rejected: Option<&'a Trie<'a>>,
+    /// What plugins changed in the primary part's data: later parts follow it too
+    patches: Option<Patch>,
     pub(crate) primary_sent: bool,
     /// Merges `extensions` bodies into a part's `extensions` (true for the primary part)
     pub(crate) merge: Option<&'a Merge<'a>>,
@@ -457,17 +529,18 @@ fn slot(p: u32) -> usize {
 }
 
 /// Where plugins get a say, see `Incremental::step`
-pub(crate) struct Hooks<'h> {
-    /// Before the primary part goes out, with its data, errors and `extensions` (empty for
-    /// none), and whether more parts come. Gives back the errors and extensions to write,
+pub(crate) struct Hooks<'h, 'p> {
+    /// Before the primary part goes out, with the run (plugins read its primary data), the
+    /// part's errors and `extensions` (empty for none), and whether more parts come. Gives the
+    /// run back, with the errors and extensions to write and what plugins changed in the data,
     /// `None` when a plugin answered instead: then nothing more goes out
     #[allow(clippy::type_complexity)]
     pub(crate) primary: &'h mut (dyn FnMut(
-        &[u8],
+        &mut Run<'p, 'static>,
         Vec<GraphQLError>,
         Vec<u8>,
         bool,
-    ) -> Option<(Vec<GraphQLError>, Vec<u8>)>
+    ) -> Option<(Vec<GraphQLError>, Vec<u8>, Option<Patch>)>
                  + Send),
     /// A later part's errors, before they're written
     pub(crate) errors: &'h mut (dyn FnMut(Vec<GraphQLError>) -> Vec<GraphQLError> + Send),
@@ -483,6 +556,7 @@ impl<'a> Incremental<'a> {
         Incremental {
             format,
             rejected: None,
+            patches: None,
             merge: None,
             extensions: vec![Vec::new(); blocks + 1],
             extensions_seen: 0,
@@ -565,10 +639,10 @@ impl<'a> Incremental<'a> {
     }
 
     /// The payloads that can go out now, into `out`. True once the last one is out.
-    pub(crate) fn step(
+    pub(crate) fn step<'p>(
         &mut self,
-        run: &mut Run,
-        mut hooks: Option<Hooks<'_>>,
+        run: &mut Run<'p, 'static>,
+        mut hooks: Option<Hooks<'_, 'p>>,
         out: &mut Vec<Vec<u8>>,
     ) -> bool {
         let busy = Self::busy(run);
@@ -694,13 +768,68 @@ impl<'a> Incremental<'a> {
         best
     }
 
-    fn primary(&mut self, run: &Run, hooks: Option<&mut Hooks<'_>>) -> Option<Vec<u8>> {
+    fn primary<'p>(
+        &mut self,
+        run: &mut Run<'p, 'static>,
+        hooks: Option<&mut Hooks<'_, 'p>>,
+    ) -> Option<Vec<u8>> {
         let mut body = b"{\"data\":".to_vec();
-        let written = primary(run, self.rejected, &mut body);
+        let mut extensions = Vec::new();
+        self.write_extensions(NONE, &mut extensions);
+        let errors = std::mem::take(&mut self.errors[0]);
+        let Some(hooks) = hooks else {
+            let written = primary(run, self.rejected, None, &mut body);
+            self.announce(written.found);
+            let mut errors = self.route(run, errors);
+            errors.extend((0..written.enum_errors).map(|_| enum_error()));
+            return Some(self.finish_primary(run, body, &errors, &extensions));
+        };
+        // the hooks run before the part is written, so what they change in the data is
+        // written once. They get this part's errors: not those a later part's fields cover more
+        // of, those go with that part
+        let (later, own): (Vec<_>, Vec<_>) = errors
+            .into_iter()
+            .partition(|error| Self::later_part_has(run, error));
+        let own = own
+            .into_iter()
+            .map(|mut error| {
+                let floor = error_path(&error).map_or(0, |path| {
+                    Self::matched_len(run, run.program.root_layout, NONE, path)
+                });
+                truncate_path(&mut error, floor);
+                error
+            })
+            .collect();
+        let members = extensions
+            .strip_prefix(b",\"extensions\":")
+            .unwrap_or_default()
+            .to_vec();
+        // more parts come when a fragment is deferred, like the run plans it
+        let has_next = run.s.eff.iter().enumerate().any(|(b, &e)| e == b as u32);
+        let (mut errors, members, patches) = (hooks.primary)(run, own, members, has_next)?;
+        self.patches = patches;
+        let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
         self.announce(written.found);
-        // an error on a field a part delivers goes with that part
-        let mut errors = Vec::new();
-        for mut error in std::mem::take(&mut self.errors[0]) {
+        // a later part's error whose object a plugin nulled stays here, like errors under a
+        // null do. Those and enum errors didn't go through the hooks: `on_graphql_error` then
+        let mut left = self.route(run, later);
+        left.extend((0..written.enum_errors).map(|_| enum_error()));
+        if !left.is_empty() {
+            errors.extend((hooks.errors)(left));
+        }
+        extensions.clear();
+        if !members.is_empty() {
+            extensions.extend_from_slice(b",\"extensions\":");
+            extensions.extend_from_slice(&members);
+        }
+        Some(self.finish_primary(run, body, &errors, &extensions))
+    }
+
+    /// Gives errors on fields a pending part delivers to that part, gives back the others with
+    /// their paths cut to what this part has
+    fn route(&mut self, run: &Run, errors: Vec<GraphQLError>) -> Vec<GraphQLError> {
+        let mut own = Vec::new();
+        for mut error in errors {
             let floor = error_path(&error).map_or(0, |path| {
                 Self::matched_len(run, run.program.root_layout, NONE, path)
             });
@@ -711,32 +840,38 @@ impl<'a> Incremental<'a> {
                 }
                 None => {
                     truncate_path(&mut error, floor);
-                    errors.push(error);
+                    own.push(error);
                 }
             }
         }
-        for _ in 0..written.enum_errors {
-            errors.push(enum_error());
-        }
-        let mut extensions = Vec::new();
-        self.write_extensions(NONE, &mut extensions);
-        if let Some(hooks) = hooks {
-            let data = &body[b"{\"data\":".len()..];
-            let members = extensions
-                .strip_prefix(b",\"extensions\":")
-                .unwrap_or_default();
-            let has_next = !self.pending.is_empty();
-            let (changed, members) = (hooks.primary)(data, errors, members.to_vec(), has_next)?;
-            errors = changed;
-            extensions.clear();
-            if !members.is_empty() {
-                extensions.extend_from_slice(b",\"extensions\":");
-                extensions.extend_from_slice(&members);
-            }
-        }
-        write_errors(&mut body, &errors);
+        own
+    }
+
+    /// Whether a deferred fragment's fields have more of `error`'s path than the primary
+    /// part's: the error goes with a later part. From the selection only, the data isn't
+    /// written yet
+    fn later_part_has(run: &Run, error: &GraphQLError) -> bool {
+        let Some(path) = error_path(error) else {
+            return false;
+        };
+        let root = run.program.root_layout;
+        let floor = Self::matched_len(run, root, NONE, path);
+        (0..run.s.eff.len() as u32)
+            .filter(|&b| run.s.eff[b as usize] == b)
+            .any(|b| Self::matched_len(run, root, b, path) > floor)
+    }
+
+    /// The primary part's payload after its `data`
+    fn finish_primary(
+        &mut self,
+        run: &Run,
+        mut body: Vec<u8>,
+        errors: &[GraphQLError],
+        extensions: &[u8],
+    ) -> Vec<u8> {
+        write_errors(&mut body, errors);
         self.error_count += errors.len();
-        body.extend_from_slice(&extensions);
+        body.extend_from_slice(extensions);
         if self.format == IncrementalFormat::Spec && !self.pending.is_empty() {
             body.push(b',');
             write_pending(run, &self.pending, &mut body);
@@ -746,11 +881,16 @@ impl<'a> Incremental<'a> {
             write_has_next(&mut body, !self.pending.is_empty());
         }
         body.push(b'}');
-        Some(body)
+        body
     }
 
     /// A payload with the parts in `ready`, and the parts they announce
-    fn later(&mut self, run: &Run, ready: Vec<Pending>, hooks: Option<&mut Hooks<'_>>) -> Vec<u8> {
+    fn later(
+        &mut self,
+        run: &Run,
+        ready: Vec<Pending>,
+        hooks: Option<&mut Hooks<'_, '_>>,
+    ) -> Vec<u8> {
         // errors from the fetches of these parts: to the one with most of the path, else the
         // first of its fragment
         let mut ready = ready;
@@ -776,7 +916,7 @@ impl<'a> Incremental<'a> {
         let mut delivered: Vec<Delivered> = Vec::with_capacity(ready.len());
         for mut p in ready {
             let mut data = Vec::new();
-            match part(run, self.rejected, &p.at, &mut data) {
+            match part(run, self.rejected, self.patches.as_ref(), &p.at, &mut data) {
                 Ok(written) => {
                     for _ in 0..written.enum_errors {
                         p.errors.push(enum_error());
