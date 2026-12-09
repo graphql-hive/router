@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::pipeline::authorization::user_auth_context::UserAuthContext;
-use crate::pipeline::error::{ClientPipelineError, PipelineError};
+use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::nullify::rebuilder::rebuild_nulled_operation;
 use crate::pipeline::trie::Trie;
@@ -26,7 +26,7 @@ use crate::config::HiveRouterConfig;
 use crate::executor::execution::client_request_details::JwtRequestDetails;
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
-use crate::executor::operation_filter::{OperationFilter, OperationFilterOutput, Selection};
+use crate::executor::operation_filter::{filter_doc, OperationFilterOutput, Selection};
 use crate::executor::projection::plan::ProjectionPlan;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::pipeline::authorization::metadata::{AuthorizationMetadata, AuthorizationRule};
@@ -202,9 +202,12 @@ pub fn collect_required_policies(
         }
     };
 
-    OperationFilter::new(schema_metadata).filter(
+    let doc = operation_doc(normalized_payload)?;
+    filter_doc(
+        schema_metadata,
+        doc,
+        normalized_payload.operation_identity.name.as_deref(),
         &normalized_payload.root_type_name,
-        &normalized_payload.operation_for_plan.selection_set,
         variable_payload,
         |selection| {
             match selection {
@@ -383,9 +386,12 @@ pub fn filter_unauthorized<'op>(
         cache: HashMap::default(),
     };
 
-    let operation_filter_output = OperationFilter::new(schema_metadata).filter(
+    let doc = operation_doc(normalized_payload)?;
+    let operation_filter_output = filter_doc(
+        schema_metadata,
+        doc,
+        normalized_payload.operation_identity.name.as_deref(),
         &normalized_payload.root_type_name,
-        &normalized_payload.operation_for_plan.selection_set,
         variable_payload,
         |selection| match selection {
             Selection::Field(field) => {
@@ -421,6 +427,18 @@ pub fn filter_unauthorized<'op>(
         return Ok(None);
     }
     Ok(Some(operation_filter_output))
+}
+
+/// The operation's parse, kept on the payload when authorization rules exist
+fn operation_doc(
+    payload: &GraphQLNormalizationPayload,
+) -> Result<&crate::query_planner::planner::doc::Doc<'_>, PipelineError> {
+    let parsed = payload.parsed.as_deref().ok_or_else(|| {
+        PipelineError::from(InternalPipelineError::NotPortedYet(
+            "authorization without the operation's parse",
+        ))
+    })?;
+    Ok(parsed.doc())
 }
 
 /// The types and fields a request may not see, by name, for the planner to leave out of its

@@ -9,6 +9,10 @@ use crate::query_planner::ast::{
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::response::graphql_error::GraphQLError;
+use crate::query_planner::planner::doc::{
+    Dir as DocDir, Doc, Field as DocField, Sel as DocSel, Value as DocValue,
+};
+use sonic_rs::JsonValueTrait;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OperationFilterError {
@@ -340,5 +344,342 @@ impl<'exec> FilteringContext<'exec> {
         }
 
         false
+    }
+}
+
+/// `OperationFilter::filter` over the parse stage's document instead of the normalized
+/// operation: spreads are followed into their fragments, a fragment on the type it's already in
+/// is see-through, nested fragments fold into the most specific type, and a field reached twice
+/// gets one error. A rejected path names concrete types only, the ones the writer checks objects
+/// against, so a fragment on an interface or union stands for each of its object types. A field
+/// with nothing left under it is a rejected path too (without an error).
+pub fn filter_doc<'exec>(
+    schema_metadata: &'exec SchemaMetadata,
+    doc: &'exec Doc<'exec>,
+    operation_name: Option<&str>,
+    root_type_name: &'exec str,
+    variable_payload: &'exec CoerceVariablesPayload,
+    mut visitor: impl FnMut(&Selection<'exec>) -> FilterDecision,
+) -> Result<OperationFilterOutput<'exec>, OperationFilterError> {
+    let Some(op) = doc
+        .ops
+        .iter()
+        .find(|op| operation_name.is_none() || op.name == operation_name)
+    else {
+        return Ok(OperationFilterOutput::default());
+    };
+    let mut ctx = DocContext {
+        schema_metadata,
+        doc,
+        variable_payload,
+        decisions: HashMap::default(),
+        seen: ahash::HashSet::default(),
+        path: Vec::new(),
+        result: OperationFilterOutput::default(),
+    };
+    ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
+    Ok(ctx.result)
+}
+
+struct DocContext<'exec> {
+    schema_metadata: &'exec SchemaMetadata,
+    doc: &'exec Doc<'exec>,
+    variable_payload: &'exec CoerceVariablesPayload,
+    decisions: HashMap<(&'exec str, &'exec str), FilterDecision>,
+    /// where errors were reported, so a field reached twice gets one
+    seen: ahash::HashSet<Vec<PathSegment<'exec>>>,
+    path: Vec<PathSegment<'exec>>,
+    result: OperationFilterOutput<'exec>,
+}
+
+/// What a walk of a selection set found: whether a null has to go up, and whether anything of
+/// it is left
+struct Walked {
+    null: NullPropagation,
+    left: bool,
+}
+
+impl<'exec> DocContext<'exec> {
+    fn set(
+        &mut self,
+        sels: &'exec [DocSel],
+        parent: &'exec str,
+        visitor: &mut impl FnMut(&Selection<'exec>) -> FilterDecision,
+    ) -> Result<Walked, OperationFilterError> {
+        let doc = self.doc;
+        let mut out = Walked {
+            null: NullPropagation::None,
+            left: false,
+        };
+        for &sel in sels {
+            let dirs = doc.sel_dirs(sel);
+            if self.is_ignored(dirs) {
+                // still counts as left, like it does for the normalized walk
+                out.left = true;
+                continue;
+            }
+            let (cond, inner) = match sel {
+                DocSel::Field(i) => {
+                    let w = self.field(&doc.fields[i as usize], parent, visitor)?;
+                    out.null = out.null.or(w.null);
+                    out.left |= w.left;
+                    continue;
+                }
+                DocSel::Inline(i) => {
+                    let inl = &doc.inlines[i as usize];
+                    (inl.cond, inl.set)
+                }
+                DocSel::Spread(i) => {
+                    let name = doc.spreads[i as usize].name;
+                    let Some(frag) = doc.frags.iter().find(|f| f.name == name) else {
+                        continue;
+                    };
+                    (Some(frag.cond), frag.set)
+                }
+            };
+            let deferred = self.is_deferred(dirs);
+            let w = self.fragment(cond, doc.set(inner), parent, deferred, visitor)?;
+            out.null = out.null.or(w.null);
+            out.left |= w.left;
+        }
+        Ok(out)
+    }
+
+    fn fragment(
+        &mut self,
+        cond: Option<&'exec str>,
+        sels: &'exec [DocSel],
+        parent: &'exec str,
+        deferred: bool,
+        visitor: &mut impl FnMut(&Selection<'exec>) -> FilterDecision,
+    ) -> Result<Walked, OperationFilterError> {
+        // the type the walk is narrowed to already, by a fragment right above
+        let narrowed = match self.path.last() {
+            Some(PathSegment::Fragment(t)) => Some(*t),
+            _ => None,
+        };
+        // `... on User` inside `User` (or no type at all) adds nothing
+        let Some(cond) = cond.filter(|c| *c != parent && Some(*c) != narrowed) else {
+            let w = self.set(sels, parent, visitor)?;
+            return Ok(self.stop_at_defer(w, deferred));
+        };
+        let decision = visitor(&Selection::Fragment(TypeConditionInfo {
+            type_condition: cond,
+            parent_type_name: parent,
+        }));
+        // one fragment segment between fields, the most specific type of the two
+        let segment = match narrowed {
+            Some(t) if !self.schema_metadata.is_object_type(cond) => t,
+            _ => cond,
+        };
+        if narrowed.is_some() {
+            self.path.pop();
+        }
+        self.path.push(PathSegment::Fragment(segment));
+        let w = match decision {
+            FilterDecision::Keep => {
+                let w = self.set(sels, cond, visitor)?;
+                self.stop_at_defer(w, deferred)
+            }
+            FilterDecision::Reject { error } => {
+                self.error(error);
+                self.reject_all(sels);
+                Walked {
+                    null: NullPropagation::None,
+                    left: false,
+                }
+            }
+        };
+        self.path.pop();
+        if let Some(t) = narrowed {
+            self.path.push(PathSegment::Fragment(t));
+        }
+        Ok(w)
+    }
+
+    /// a null stops at a deferred fragment: the deferred part fails, the data around it stays
+    fn stop_at_defer(&self, w: Walked, deferred: bool) -> Walked {
+        if deferred {
+            Walked {
+                null: NullPropagation::None,
+                left: w.left,
+            }
+        } else {
+            w
+        }
+    }
+
+    fn field(
+        &mut self,
+        field: &'exec DocField<'exec>,
+        parent: &'exec str,
+        visitor: &mut impl FnMut(&Selection<'exec>) -> FilterDecision,
+    ) -> Result<Walked, OperationFilterError> {
+        let field_name = field.name;
+        let response_key = field.alias.unwrap_or(field_name);
+        // introspection fields are answered by the router, not planned
+        if field_name == "__typename" || field_name == "__schema" || field_name == "__type" {
+            return Ok(Walked {
+                null: NullPropagation::None,
+                left: true,
+            });
+        }
+        let info = self
+            .schema_metadata
+            .get_type_fields(parent)
+            .and_then(|fields| fields.get(field_name))
+            .ok_or_else(|| OperationFilterError::FieldNotFound {
+                parent_type_name: parent.to_string(),
+                field_name: field_name.to_string(),
+            })?;
+        let output_type_name = info.output_type_name.as_str();
+        let is_non_null = info.nullability.is_non_null();
+        let decision = match self.decisions.entry((parent, field_name)) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => entry
+                .insert(visitor(&Selection::Field(FieldInfo {
+                    response_key,
+                    field_name,
+                    parent_type_name: parent,
+                    output_type_name,
+                    is_non_null,
+                })))
+                .clone(),
+        };
+        self.path.push(PathSegment::Field(response_key));
+        let gone = match decision {
+            FilterDecision::Reject { error } => {
+                self.reject_here();
+                self.error(error);
+                true
+            }
+            FilterDecision::Keep if field.set.0 == field.set.1 => false,
+            FilterDecision::Keep => {
+                let w = self.set(self.doc.set(field.set), output_type_name, visitor)?;
+                let gone = w.null.is_propagate() || !w.left;
+                if gone {
+                    self.reject_here();
+                }
+                gone
+            }
+        };
+        self.path.pop();
+        Ok(Walked {
+            null: if gone && is_non_null {
+                NullPropagation::Propagate
+            } else {
+                NullPropagation::None
+            },
+            left: !gone,
+        })
+    }
+
+    /// Every field under a denied fragment
+    fn reject_all(&mut self, sels: &'exec [DocSel]) {
+        let doc = self.doc;
+        for &sel in sels {
+            let inner = match sel {
+                DocSel::Field(i) => {
+                    let f = &doc.fields[i as usize];
+                    self.path
+                        .push(PathSegment::Field(f.alias.unwrap_or(f.name)));
+                    self.reject_here();
+                    self.path.pop();
+                    continue;
+                }
+                DocSel::Inline(i) => doc.inlines[i as usize].set,
+                DocSel::Spread(i) => {
+                    let name = doc.spreads[i as usize].name;
+                    let Some(frag) = doc.frags.iter().find(|f| f.name == name) else {
+                        continue;
+                    };
+                    frag.set
+                }
+            };
+            // a nested fragment's fields go under the outer one's type: out for it anyway
+            self.reject_all(doc.set(inner));
+        }
+    }
+
+    /// The current path as rejected, once per object type its fragment segments stand for
+    fn reject_here(&mut self) {
+        let mut paths: Vec<Vec<PathSegment<'exec>>> = vec![Vec::with_capacity(self.path.len())];
+        for &segment in &self.path {
+            let possible = match segment {
+                PathSegment::Fragment(t) if !self.schema_metadata.is_object_type(t) => {
+                    self.schema_metadata.get_possible_types(t)
+                }
+                _ => None,
+            };
+            let Some(possible) = possible else {
+                paths.iter_mut().for_each(|p| p.push(segment));
+                continue;
+            };
+            paths = paths
+                .into_iter()
+                .flat_map(|p| {
+                    possible.iter().map(move |t| {
+                        let mut p = p.clone();
+                        p.push(PathSegment::Fragment(t.as_str()));
+                        p
+                    })
+                })
+                .collect();
+        }
+        self.result.rejected_paths.extend(paths);
+    }
+
+    /// An error for what the path ends at, a field or a fragment
+    fn error(&mut self, mut error: GraphQLError) {
+        if !self.seen.insert(self.path.clone()) {
+            return;
+        }
+        if error.extensions.affected_path.is_none() {
+            let field_path = self
+                .path
+                .iter()
+                .filter_map(|segment| match segment {
+                    PathSegment::Field(name) => Some(*name),
+                    PathSegment::Fragment(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join(".");
+            error = error.add_affected_path(field_path);
+        }
+        self.result.errors.push(error);
+    }
+
+    fn if_arg(&self, dir: &DocDir<'exec>) -> Option<bool> {
+        let arg = self.doc.args(dir.args).iter().find(|a| a.name == "if")?;
+        match &arg.value {
+            DocValue::Bool(b) => Some(*b),
+            DocValue::Var(v) => Some(self.variable_payload.variable_equals_true(v)),
+            _ => None,
+        }
+    }
+
+    fn is_ignored(&self, dirs: &'exec [DocDir<'exec>]) -> bool {
+        dirs.iter().any(|d| match d.name {
+            "skip" => self.if_arg(d) == Some(true),
+            "include" => self.if_arg(d) == Some(false),
+            _ => false,
+        })
+    }
+
+    fn is_deferred(&self, dirs: &'exec [DocDir<'exec>]) -> bool {
+        let Some(defer) = dirs.iter().find(|d| d.name == "defer") else {
+            return false;
+        };
+        let arg = self.doc.args(defer.args).iter().find(|a| a.name == "if");
+        match arg.map(|a| &a.value) {
+            None => true,
+            Some(DocValue::Bool(b)) => *b,
+            Some(DocValue::Var(v)) => self
+                .variable_payload
+                .variable(v)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            Some(_) => true,
+        }
     }
 }

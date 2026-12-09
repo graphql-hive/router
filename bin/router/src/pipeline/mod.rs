@@ -4,9 +4,7 @@ use crate::http_utils::body::read_body_stream;
 use crate::pipeline::authorization::{
     collect_required_policies, filter_unauthorized, AuthorizationError, DeniedRules,
 };
-use crate::pipeline::nullify::rebuilder::emptied_paths;
 use crate::pipeline::request_decompression::negotiate_request_encoding;
-use crate::pipeline::trie::Trie;
 use crate::query_planner::planner::doc::Parsed;
 use crate::query_planner::{
     ast::defer::has_defer, state::supergraph_state::OperationKind,
@@ -969,13 +967,9 @@ fn authorize(
         let errors = output.errors.iter().map(AuthorizationError::from).collect();
         return Err(ClientPipelineError::AuthorizationFailed(errors).into());
     }
-    // a field with nothing left under it is null too
-    let trie = Trie::from_paths(&output.rejected_paths);
-    let emptied = emptied_paths(&normalize_payload.operation_for_plan, &trie);
     let paths = output
         .rejected_paths
         .iter()
-        .chain(&emptied)
         .map(|path| path.iter().map(RejectedSegment::from).collect())
         .collect();
     let denied = DeniedRules::of(auth_metadata, jwt, &granted, router_config.jwt.enabled);

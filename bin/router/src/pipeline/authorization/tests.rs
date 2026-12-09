@@ -23,8 +23,8 @@ use graphql_tools::parser::parse_query;
 
 use crate::pipeline::{
     authorization::{
-        apply_authorization_to_operation, collect_required_policies, AuthorizationDecision,
-        AuthorizationError,
+        apply_authorization_to_operation, collect_required_policies, filter_unauthorized,
+        AuthorizationDecision, AuthorizationError,
     },
     normalize::{hash_normalized_operation, GraphQLNormalizationPayload, OperationIdentity},
 };
@@ -137,6 +137,7 @@ impl SupergraphTestData {
     }
 
     fn normalize(&self, operation: &'static str) -> GraphQLNormalizationPayload {
+        let text = operation;
         let parsed_query = parse_query(operation).unwrap();
         let doc = normalize_operation(&self.supergraph_state, &parsed_query, None).unwrap();
         let operation = doc.operation;
@@ -184,6 +185,9 @@ impl SupergraphTestData {
             },
             extracted_variables: Default::default(),
             variable_definitions,
+            parsed: Some(Arc::new(
+                crate::query_planner::planner::doc::Parsed::new(text.into()).unwrap(),
+            )),
         }
     }
 }
@@ -3023,4 +3027,95 @@ mod empty_scope_groups {
         let decision = supergraph_data.decide_with_policies(None, &[], "{ open }");
         insta::assert_snapshot!(decision, @"[NoChange]");
     }
+}
+
+/// What the walk over the parse does that normalization used to: one error for a field written
+/// twice, nested fragments folded to the most specific type, and a fragment on an interface
+/// standing for each of its object types (the writer checks objects by their own type)
+#[test]
+fn walk_over_parse_dedupes_folds_and_expands_fragments() {
+    let data = build_supergraph_data(
+        r#"
+        type Query { media: Media node: Media }
+        interface Media { id: ID title: String @requiresScopes(scopes: [["title"]]) }
+        type Book implements Media { id: ID title: String @requiresScopes(scopes: [["title"]]) }
+        type Movie implements Media { id: ID title: String @requiresScopes(scopes: [["title"]]) }
+        "#,
+    );
+    let query = "{ media { id title title } node { ... on Media { ... on Book { title } } } }";
+    let payload = data.normalize(query);
+    let variables = Default::default();
+    let output = filter_unauthorized(
+        &payload,
+        &data.auth_metadata,
+        &data.schema_metadata,
+        &variables,
+        &JwtRequestDetails::Unauthenticated,
+        &HashSet::new(),
+        true,
+    )
+    .unwrap()
+    .expect("title is denied");
+    let errors: Vec<_> = output
+        .errors
+        .iter()
+        .map(|e| e.extensions.affected_path.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(errors, ["media.title", "node.title"]);
+    let mut paths: Vec<String> = output
+        .rejected_paths
+        .iter()
+        .map(|p| {
+            p.iter()
+                .map(|s| match s {
+                    crate::executor::operation_filter::PathSegment::Field(f) => f.to_string(),
+                    crate::executor::operation_filter::PathSegment::Fragment(t) => format!("<{t}>"),
+                })
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    // `node` has nothing left once the Book fragment's only field is out
+    assert_eq!(paths, ["media.title", "node", "node.<Book>.title"]);
+}
+
+#[test]
+fn walk_over_parse_expands_a_fragment_on_an_interface() {
+    let data = build_supergraph_data(
+        r#"
+        type Query { search: Result }
+        union Result = Book | Movie
+        interface Media { title: String @requiresScopes(scopes: [["title"]]) }
+        type Book implements Media { id: ID title: String @requiresScopes(scopes: [["title"]]) }
+        type Movie implements Media { id: ID title: String @requiresScopes(scopes: [["title"]]) }
+        "#,
+    );
+    let payload = data.normalize("{ search { ... on Book { id } ... on Media { title } } }");
+    let variables = Default::default();
+    let output = filter_unauthorized(
+        &payload,
+        &data.auth_metadata,
+        &data.schema_metadata,
+        &variables,
+        &JwtRequestDetails::Unauthenticated,
+        &HashSet::new(),
+        true,
+    )
+    .unwrap()
+    .expect("title is denied");
+    let mut paths: Vec<String> = output
+        .rejected_paths
+        .iter()
+        .map(|p| format!("{p:?}"))
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            r#"[Field("search"), Fragment("Book"), Field("title")]"#,
+            r#"[Field("search"), Fragment("Movie"), Field("title")]"#,
+        ]
+    );
 }

@@ -244,9 +244,9 @@ pub(crate) async fn execute_operation<'exec>(
             .runtime
             .demand_control_runtime
             .as_ref()
-            .is_some_and(|dc| dc.reads_operation())
-        && (!shared_state.router_config.authorization.directives.enabled
-            || (auth.type_rules.is_empty() && auth.field_rules.is_empty()));
+            .is_some_and(|dc| dc.reads_operation());
+    let keep_parse =
+        shared_state.router_config.authorization.directives.enabled && !auth.is_empty();
     let normalize_payload = normalize_request_with_cache(
         &supergraph.snapshot,
         &supergraph.runtime,
@@ -254,6 +254,7 @@ pub(crate) async fn execute_operation<'exec>(
         &graphql_params,
         &parser_payload,
         may_skip_normalization,
+        keep_parse,
     )
     .await?;
 

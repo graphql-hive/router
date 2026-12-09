@@ -14,6 +14,7 @@ use crate::query_planner::ast::normalization::error::NormalizationError;
 use crate::query_planner::ast::normalization::normalize_operation;
 use crate::query_planner::ast::operation::OperationDefinition;
 use crate::query_planner::ast::shrink::ShrinkMemory;
+use crate::query_planner::planner::doc::Parsed;
 use crate::query_planner::state::supergraph_state::OperationKind;
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::{
@@ -52,6 +53,9 @@ pub struct GraphQLNormalizationPayload {
     /// What coercion checks the request's variables against: the operation's own, then the
     /// extracted ones
     pub variable_definitions: Arc<[VariableDefinition]>,
+    /// The client's text parsed, for what reads the operation's fields (authorization); only
+    /// kept when something does
+    pub parsed: Option<Arc<Parsed>>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +101,7 @@ impl GraphQLNormalizationPayload {
             operation_identity: self.operation_identity.clone(),
             extracted_variables: self.extracted_variables.clone(),
             variable_definitions: self.variable_definitions.clone(),
+            parsed: self.parsed.clone(),
         })
     }
 }
@@ -168,9 +173,11 @@ pub async fn normalize_request_with_cache(
     schema_state: &SchemaState,
     graphql_params: &GraphQLParams,
     parser_payload: &GraphQLParserPayload,
-    // nothing after this reads the operation's fields (auth rules, plugins), so a fast plan's
-    // request can skip normalization
+    // nothing after this reads the normalized operation (plugins), so a fast plan's request can
+    // skip normalization
     may_skip: bool,
+    // authorization reads the operation's fields off its parse
+    keep_parse: bool,
 ) -> Result<Arc<GraphQLNormalizationPayload>, PipelineError> {
     let metrics = &schema_state.telemetry_context.metrics;
     let normalize_cache_capture = metrics.cache.normalize.capture_request();
@@ -192,7 +199,7 @@ pub async fn normalize_request_with_cache(
             .or_try_insert_with::<_, NormalizationError>(async {
                 if may_skip {
                     if let Some(payload) =
-                        skip_normalization(supergraph, graphql_params, parser_payload)
+                        skip_normalization(supergraph, graphql_params, parser_payload, keep_parse)
                     {
                         return Ok(Arc::new(payload));
                     }
@@ -269,6 +276,9 @@ pub async fn normalize_request_with_cache(
                         &extracted_variables,
                     ),
                     extracted_variables: Arc::new(extracted_variables),
+                    parsed: keep_parse
+                        .then(|| parsed(graphql_params, parser_payload))
+                        .flatten(),
                 };
 
                 Ok(Arc::new(payload))
@@ -297,6 +307,7 @@ fn skip_normalization(
     supergraph: &SupergraphSnapshot,
     graphql_params: &GraphQLParams,
     parser_payload: &GraphQLParserPayload,
+    keep_parse: bool,
 ) -> Option<GraphQLNormalizationPayload> {
     // the override labels aren't known yet, and the plan depends on them
     if supergraph.fast_planner.has_labels() {
@@ -345,7 +356,27 @@ fn skip_normalization(
         projection_plan: None,
         extracted_variables: Arc::default(),
         variable_definitions: variable_definitions(graphql_params, parser_payload, &[]),
+        parsed: keep_parse
+            .then(|| parsed(graphql_params, parser_payload))
+            .flatten(),
     })
+}
+
+/// The parse stage's parse when this request parsed the text, else the text parsed again (once
+/// per operation, the payload is cached)
+fn parsed(
+    graphql_params: &GraphQLParams,
+    parser_payload: &GraphQLParserPayload,
+) -> Option<Arc<Parsed>> {
+    let query = graphql_params.query.as_deref()?;
+    if let Some(parsed) = parser_payload
+        .fast_doc
+        .as_ref()
+        .filter(|p| p.text() == query)
+    {
+        return Some(parsed.clone());
+    }
+    Parsed::new(query.into()).ok().map(Arc::new)
 }
 
 /// The operation's variables from the parse stage's document when this request parsed the text,
