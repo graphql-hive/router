@@ -239,6 +239,44 @@ mod embedded_router_e2e_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_with_the_crypto_provider_the_application_installed() {
+        // `ring`, in place of the AWS-LC that `init_rustls_crypto_provider` installs. As in
+        // `requires_a_crypto_provider`, this needs a process of its own
+        if rustls::crypto::CryptoProvider::get_default().is_some() {
+            return;
+        }
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .expect("no provider is installed yet");
+
+        let (subgraphs, key_pair) = crate::testkit::generate_tls_subgraph().await;
+        let (config, _supergraph) = config_with_subgraphs(
+            &subgraphs,
+            &format!(
+                "traffic_shaping:\n  subgraphs:\n    accounts:\n      tls:\n        cert_file: \"{}\"\n",
+                key_pair.cert_file_path
+            ),
+        );
+        let router = Router::builder(config)
+            .build()
+            .await
+            .expect("router starts");
+        wait_until_ready(&router).await;
+
+        // over TLS, to the subgraph
+        let response = router
+            .execute(
+                ExecutionRequest::new("query User($id: ID!) { user(id: $id) { name } }")
+                    .variable("id", "1"),
+            )
+            .await
+            .expect("executes");
+
+        insta::assert_snapshot!(format!("{} {}", response.status, body(&response)), @r#"200 OK {"data":{"user":{"name":"Uri Goldshtein"}}}"#);
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn frees_what_it_holds_when_it_is_gone() {
         let name = "frees_what_it_holds";
         let otlp_collector = crate::testkit::otel::OtlpCollector::start()
