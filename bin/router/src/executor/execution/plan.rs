@@ -1931,6 +1931,15 @@ pub(crate) async fn defer_query_plan(
         }
         let mut status = StatusCode::OK;
         let mut early = None;
+        // errors go on the operation's span and in the metrics part by part, as they go out
+        let recorder = d
+            .shared_state
+            .telemetry_context
+            .metrics
+            .graphql
+            .error_recorder(Some(d.supergraph.snapshot.name.clone()));
+        // the run's count when last read, and the errors recorded
+        let (mut seen, mut recorded) = (0, 0);
         let rejected = trie.as_ref();
         let mut incremental = Incremental::new(d.format, d.program.blocks.len(), errors);
         incremental.rejected = rejected;
@@ -2005,6 +2014,13 @@ pub(crate) async fn defer_query_plan(
                 incremental.error_count,
                 std::sync::atomic::Ordering::Relaxed,
             );
+            // only read the parts back when they have errors
+            if incremental.error_count > seen {
+                seen = incremental.error_count;
+                for body in &payloads {
+                    record_part_errors(&d.operation_span, recorder.as_ref(), body, &mut recorded);
+                }
+            }
             for body in payloads.drain(..) {
                 let mut head = part(body);
                 head.status = status;
@@ -2056,6 +2072,8 @@ pub(crate) async fn defer_query_plan(
                             incremental.error_count,
                             std::sync::atomic::Ordering::Relaxed,
                         );
+                        let span = &d.operation_span;
+                        record_part_errors(span, recorder.as_ref(), &body, &mut recorded);
                         let _ = tx.unbounded_send(Ok(part(body)));
                     }
                     return;
@@ -2112,6 +2130,50 @@ pub(crate) async fn defer_query_plan(
         rest,
         error_count,
     })
+}
+
+/// The errors of a part or a subscription event on the operation's span (`total`, the count so
+/// far, goes up by them) and in the error metrics: its own, and those of what it delivers or
+/// completes
+fn record_part_errors(
+    span: &GraphQLOperationSpan,
+    recorder: Option<&crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder>,
+    body: &[u8],
+    total: &mut usize,
+) {
+    #[derive(serde::Deserialize, Default)]
+    struct Item {
+        #[serde(default)]
+        errors: Vec<GraphQLError>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct Part {
+        #[serde(default)]
+        errors: Vec<GraphQLError>,
+        #[serde(default)]
+        incremental: Vec<Item>,
+        #[serde(default)]
+        completed: Vec<Item>,
+    }
+    if span.is_disabled() && recorder.is_none() {
+        return;
+    }
+    let part: Part = sonic_rs::from_slice(body).unwrap_or_default();
+    let errors: Vec<GraphQLError> = part
+        .errors
+        .into_iter()
+        .chain(part.incremental.into_iter().flat_map(|i| i.errors))
+        .chain(part.completed.into_iter().flat_map(|i| i.errors))
+        .collect();
+    if errors.is_empty() {
+        return;
+    }
+    *total += errors.len();
+    span.record_error_count(*total);
+    span.record_errors(|| errors.iter().map(|e| e.into()).collect());
+    if let Some(recorder) = recorder {
+        recorder.record_errors(|| errors.iter().map(|e| e.extensions.code.as_deref()));
+    }
 }
 
 /// What a race of the deadline and the run gave: the run's result, `None` when the deadline
@@ -2187,6 +2249,10 @@ pub(crate) struct SubscriptionRun<F> {
     pub(crate) request: Vec<u8>,
     /// Writes the response of one event
     pub(crate) finish: F,
+    /// What authorization and the plugins' filters left out, masked: every event has them
+    pub(crate) errors: Vec<GraphQLError>,
+    /// The events' errors go on it
+    pub(crate) operation_span: GraphQLOperationSpan,
 }
 
 /// The subscription's request body, as a run sends it. `None` when it doesn't run, like when
@@ -2278,6 +2344,13 @@ where
             FailedExecutionResult { errors: vec![error] }.serialize()
         };
         let fast = &sub.supergraph.snapshot.fast_planner;
+        let recorder = sub
+            .shared_state
+            .telemetry_context
+            .metrics
+            .graphql
+            .error_recorder(Some(sub.supergraph.snapshot.name.clone()));
+        let mut recorded = 0;
         while let Some(event) = events.next().await {
             let event = match event.with_plan_context(LazyPlanContext {
                 subgraph_name: || Some(stream_sg.to_string()),
@@ -2294,10 +2367,17 @@ where
             if matches!(event.data, Value::Null) {
                 let mut body = b"{\"data\":null".to_vec();
                 let errors: Vec<GraphQLError> = event.errors.unwrap_or_default();
-                if !errors.is_empty() {
+                if !errors.is_empty() || !sub.errors.is_empty() {
                     body.extend_from_slice(b",\"errors\":[");
-                    for (i, error) in errors.into_iter().enumerate() {
+                    // the request's own errors first, already masked
+                    for (i, error) in sub.errors.iter().enumerate() {
                         if i > 0 {
+                            body.push(b',');
+                        }
+                        let _ = sonic_rs::to_writer(&mut body, error);
+                    }
+                    for (i, error) in errors.into_iter().enumerate() {
+                        if i > 0 || !sub.errors.is_empty() {
                             body.push(b',');
                         }
                         body.extend_from_slice(&error_json(error, masking));
@@ -2305,6 +2385,7 @@ where
                     body.push(b']');
                 }
                 body.push(b'}');
+                record_part_errors(&sub.operation_span, recorder.as_ref(), &body, &mut recorded);
                 yield body;
                 continue;
             }
@@ -2338,7 +2419,14 @@ where
             )
             .await;
             match executed {
-                Ok(executed) => yield (sub.finish)(executed),
+                Ok(executed) => {
+                    let had_errors = executed.run.s.error_count > 0;
+                    let body = (sub.finish)(executed);
+                    if had_errors || !sub.errors.is_empty() {
+                        record_part_errors(&sub.operation_span, recorder.as_ref(), &body, &mut recorded);
+                    }
+                    yield body;
+                }
                 Err(err) => {
                     error!(target: targets::SUBSCRIPTIONS, error = %err, "subscription event failed");
                     yield failure(GraphQLError::from_message_and_code(

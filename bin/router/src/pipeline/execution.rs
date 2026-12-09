@@ -169,6 +169,18 @@ pub async fn execute_plan<'exec>(
         if let Some(request) = subscription {
             let rejected = planned_request.rejected.take();
             let masking = supergraph.runtime.error_masking.clone();
+            let errors = rejected
+                .as_ref()
+                .map(|(_, errors)| errors.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|mut error| {
+                    if let Some(masking) = masking.as_ref().as_ref() {
+                        masking.apply(&mut error);
+                    }
+                    error
+                })
+                .collect();
             let sink = response_header_sink.clone();
             let finish = move |mut executed: Executed<'_, 'static>| {
                 let trie = rejected
@@ -188,6 +200,10 @@ pub async fn execute_plan<'exec>(
                 request_extensions,
                 request,
                 finish,
+                errors,
+                operation_span: GraphQLOperationSpan {
+                    span: span.span.clone(),
+                },
             };
             let output = subscribe_query_plan(sub, &planned_request.client_request_details).await?;
             return Ok(QueryPlanExecutionResult::Stream(output));

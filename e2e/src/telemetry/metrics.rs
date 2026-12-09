@@ -2017,4 +2017,12 @@ async fn test_otlp_http_metrics_wait_for_the_last_deferred_part() {
         body.len() as f64,
         "the body size should count every part"
     );
+    // the deferred part's error is counted by its code
+    assert!(
+        metrics.has_counter(
+            names::GRAPHQL_ERRORS_TOTAL,
+            &[(labels::CODE, "SUBREQUEST_MALFORMED_RESPONSE")]
+        ),
+        "the deferred part's error should be in the error metrics, body: {body}"
+    );
 }
