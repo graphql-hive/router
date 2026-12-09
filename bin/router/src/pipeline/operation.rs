@@ -239,12 +239,7 @@ pub(crate) async fn execute_operation<'exec>(
     }
 
     let auth = &supergraph.runtime.authorization;
-    let may_skip_normalization = plugin_req_state.is_none()
-        && !supergraph
-            .runtime
-            .demand_control_runtime
-            .as_ref()
-            .is_some_and(|dc| dc.reads_operation());
+    let may_skip_normalization = plugin_req_state.is_none();
     let keep_parse =
         shared_state.router_config.authorization.directives.enabled && !auth.is_empty();
     let normalize_payload = normalize_request_with_cache(

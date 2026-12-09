@@ -131,19 +131,32 @@ pub async fn plan_operation_with_cache(
                     ),
                     parsed,
                 )?;
-                let demand_control =
-                    supergraph
-                        .runtime
-                        .demand_control_runtime
-                        .as_ref()
-                        .map(|runtime| {
-                            Arc::new(runtime.compile_program(
-                                &program,
-                                &normalized_operation.operation_for_plan,
-                                &normalized_operation.root_type_name,
-                                &supergraph.snapshot.supergraph_state,
-                            ))
-                        });
+                let demand_control = supergraph
+                    .runtime
+                    .demand_control_runtime
+                    .as_ref()
+                    .map(|runtime| {
+                        // the actual cost along the operation's fields reads its parse: the
+                        // parse stage's when it's this text, else parsed here (a plan cache
+                        // miss)
+                        let shared = parsed.filter(|p| p.text() == query).map(|p| p.doc());
+                        let local = match shared {
+                            None if runtime.reads_operation() => {
+                                Some(crate::query_planner::planner::doc::parse(query).map_err(
+                                    |_| ProgramError::Unplannable("the text doesn't parse"),
+                                )?)
+                            }
+                            _ => None,
+                        };
+                        Ok::<_, ProgramError>(Arc::new(runtime.compile_program(
+                            &program,
+                            shared.or(local.as_ref()),
+                            operation_name,
+                            &normalized_operation.root_type_name,
+                            &supergraph.snapshot.supergraph_state,
+                        )))
+                    })
+                    .transpose()?;
                 Ok::<_, ProgramError>(PlannedQuery {
                     program,
                     demand_control,

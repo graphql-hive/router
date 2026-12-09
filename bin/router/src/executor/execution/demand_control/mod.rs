@@ -7,12 +7,13 @@ use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlExposeHeadersConfig, DemandControlMode,
 };
 use crate::pipeline::demand_control::formula::{estimate_input_value_cost, is_input_object_typed};
+use crate::pipeline::validation::fast::to_graphql_tools_value;
+use crate::query_planner::planner::doc::{
+    Dir as DocDir, Doc, Field as DocField, Range as DocRange, Sel as DocSel, Value as DocValue,
+};
 use crate::query_planner::{
     ast::{
-        document::Document,
-        operation::OperationDefinition,
-        selection_item::SelectionItem,
-        selection_set::{FieldSelection, SelectionSet},
+        document::Document, selection_item::SelectionItem, selection_set::SelectionSet,
         value::Value as AstValue,
     },
     state::supergraph_state::{SupergraphDefinition, SupergraphState, TypeNode},
@@ -292,20 +293,6 @@ pub fn compile_actual_subgraph_cost_plan(
     }
 }
 
-pub fn compile_actual_response_shape_cost_plan(
-    operation: &OperationDefinition,
-    root_type_name: &str,
-    supergraph_state: &SupergraphState,
-) -> CompiledResponseShapeActualCostPlan {
-    CompiledResponseShapeActualCostPlan {
-        root: compile_selection_set_actual_cost_plan(
-            &operation.selection_set,
-            root_type_name,
-            supergraph_state,
-        ),
-    }
-}
-
 fn collect_entity_root_type_conditions(selection_set: &SelectionSet, out: &mut AHashSet<String>) {
     for item in &selection_set.items {
         if let SelectionItem::InlineFragment(fragment) = item {
@@ -404,32 +391,41 @@ fn compile_selection_set_actual_cost_plan(
 
     for item in &selection_set.items {
         match item {
-            SelectionItem::Field(field) => items.push(CompiledSelectionItemActualCostPlan::Field(
-                compile_field_actual_cost_plan(field, parent_type_name, supergraph_state),
-            )),
-            SelectionItem::InlineFragment(fragment) => {
-                items.push(CompiledSelectionItemActualCostPlan::InlineFragment(
-                    CompiledInlineFragmentActualCostPlan {
-                        applies_to: (fragment.type_condition != parent_type_name).then(|| {
-                            // `... on Product` applies to a `Book`, and to a `Product` too, which
-                            // is what a subgraph with `Product` as an `@interfaceObject` returns
-                            let mut types: AHashSet<String> = supergraph_state
-                                .all_possible_types(&fragment.type_condition)
-                                .into_iter()
-                                .flatten()
-                                .cloned()
-                                .collect();
-                            types.insert(fragment.type_condition.clone());
-                            types
-                        }),
-                        child: compile_selection_set_actual_cost_plan(
-                            &fragment.selections,
-                            fragment.type_condition.as_str(),
+            SelectionItem::Field(field) => {
+                items.push(CompiledSelectionItemActualCostPlan::Field(field_plan(
+                    parent_type_name,
+                    field.name.as_str(),
+                    field.selection_identifier(),
+                    field
+                        .arguments
+                        .iter()
+                        .flatten()
+                        .map(|(key, value)| (key.as_str(), value)),
+                    (field.include_if.clone(), field.skip_if.clone()),
+                    supergraph_state,
+                    |ty| {
+                        compile_selection_set_actual_cost_plan(
+                            &field.selections,
+                            ty,
                             supergraph_state,
-                        ),
+                        )
                     },
-                ))
+                )))
             }
+            SelectionItem::InlineFragment(fragment) => items.push(
+                CompiledSelectionItemActualCostPlan::InlineFragment(fragment_plan(
+                    parent_type_name,
+                    &fragment.type_condition,
+                    supergraph_state,
+                    |ty| {
+                        compile_selection_set_actual_cost_plan(
+                            &fragment.selections,
+                            ty,
+                            supergraph_state,
+                        )
+                    },
+                )),
+            ),
             SelectionItem::FragmentSpread(_) => {
                 // Normalized operations used for planning are expected to inline fragment spreads.
             }
@@ -439,25 +435,53 @@ fn compile_selection_set_actual_cost_plan(
     CompiledSelectionSetActualCostPlan { items }
 }
 
-fn compile_field_actual_cost_plan(
-    field: &FieldSelection,
+fn fragment_plan(
     parent_type_name: &str,
+    type_condition: &str,
     supergraph_state: &SupergraphState,
+    child: impl FnOnce(&str) -> CompiledSelectionSetActualCostPlan,
+) -> CompiledInlineFragmentActualCostPlan {
+    CompiledInlineFragmentActualCostPlan {
+        applies_to: (type_condition != parent_type_name).then(|| {
+            // `... on Product` applies to a `Book`, and to a `Product` too, which
+            // is what a subgraph with `Product` as an `@interfaceObject` returns
+            let mut types: AHashSet<String> = supergraph_state
+                .all_possible_types(type_condition)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            types.insert(type_condition.to_string());
+            types
+        }),
+        child: child(type_condition),
+    }
+}
+
+/// A field's plan; `child` compiles what's under it, given the field's type
+fn field_plan<'v>(
+    parent_type_name: &str,
+    field_name: &str,
+    response_key: &str,
+    arguments: impl Iterator<Item = (&'v str, &'v AstValue)>,
+    (include_if, skip_if): (Option<String>, Option<String>),
+    supergraph_state: &SupergraphState,
+    child: impl FnOnce(&str) -> CompiledSelectionSetActualCostPlan,
 ) -> CompiledFieldActualCostPlan {
     // `__typename` is a built-in introspection field returning String. It
     // never appears in the parent type's `fields()` map, so the generic
     // fallback below would compute `return_type_cost = dc_type_cost(parent)`
     // (e.g. 1 for an interface/union/object), which would wrongly inflate
     // the actual cost. Treat it as a free scalar.
-    if field.name.as_str() == "__typename" {
+    if field_name == "__typename" {
         return CompiledFieldActualCostPlan {
-            response_key: field.selection_identifier().to_string(),
+            response_key: response_key.to_string(),
             field_base_cost: 0,
             input_object_arguments: Vec::new(),
             return_type_cost: 0,
             list_depth: 0,
-            include_if: field.include_if.clone(),
-            skip_if: field.skip_if.clone(),
+            include_if,
+            skip_if,
             child: CompiledSelectionSetActualCostPlan { items: Vec::new() },
         };
     }
@@ -465,7 +489,7 @@ fn compile_field_actual_cost_plan(
     let field_def = supergraph_state
         .definitions
         .get(parent_type_name)
-        .and_then(|definition| definition.fields().get(field.name.as_str()));
+        .and_then(|definition| definition.fields().get(field_name));
 
     let mut input_object_arguments = Vec::new();
     let (return_type_name, field_type, field_base_cost) = if let Some(definition) = field_def {
@@ -475,17 +499,15 @@ fn compile_field_actual_cost_plan(
             .map(|cost| cost.weight)
             .unwrap_or(0);
 
-        if let Some(arguments) = &field.arguments {
-            for (key, value) in arguments {
-                if let Some(cost) = definition.cost_by_arguments.get(key) {
-                    base = base.saturating_add(cost.weight);
-                }
-                // `@cost` on input object fields counts too, like in the estimated cost.
-                // It depends on the value, so it's worked out per request.
-                if let Some(arg_type) = definition.argument_types.get(key) {
-                    if is_input_object_typed(arg_type, supergraph_state) {
-                        input_object_arguments.push((value.clone(), arg_type.clone()));
-                    }
+        for (key, value) in arguments {
+            if let Some(cost) = definition.cost_by_arguments.get(key) {
+                base = base.saturating_add(cost.weight);
+            }
+            // `@cost` on input object fields counts too, like in the estimated cost.
+            // It depends on the value, so it's worked out per request.
+            if let Some(arg_type) = definition.argument_types.get(key) {
+                if is_input_object_typed(arg_type, supergraph_state) {
+                    input_object_arguments.push((value.clone(), arg_type.clone()));
                 }
             }
         }
@@ -504,19 +526,159 @@ fn compile_field_actual_cost_plan(
     };
 
     CompiledFieldActualCostPlan {
-        response_key: field.selection_identifier().to_string(),
+        response_key: response_key.to_string(),
         field_base_cost,
         input_object_arguments,
         return_type_cost: demand_control_definition_cost(supergraph_state, return_type_name),
         list_depth: field_type.list_depth(),
-        include_if: field.include_if.clone(),
-        skip_if: field.skip_if.clone(),
-        child: compile_selection_set_actual_cost_plan(
-            &field.selections,
-            return_type_name,
-            supergraph_state,
-        ),
+        include_if,
+        skip_if,
+        child: child(return_type_name),
     }
+}
+
+/// `compile_actual_response_shape_cost_plan` from the client's text as parsed. Like
+/// normalization does: spreads become their fragments, a fragment on the type it's in (or on no
+/// type) merges into its parent, fields with one response key and the same conditions merge,
+/// fragments on one type merge, `@skip`/`@include` with a literal `if:` are applied, and the
+/// router's own introspection fields are left out.
+pub fn compile_actual_response_shape_cost_plan_from_doc(
+    doc: &Doc,
+    operation_name: Option<&str>,
+    root_type_name: &str,
+    supergraph_state: &SupergraphState,
+) -> CompiledResponseShapeActualCostPlan {
+    let root = doc
+        .ops
+        .iter()
+        .find(|op| operation_name.is_none() || op.name == operation_name)
+        .map(|op| doc_set_plan(doc, &[op.set], root_type_name, true, supergraph_state))
+        .unwrap_or_default();
+    CompiledResponseShapeActualCostPlan { root }
+}
+
+/// Fields of one selection set merged by response key and conditions, with their sets
+type DocFields<'d> = Vec<(
+    &'d str,
+    (Option<String>, Option<String>),
+    Vec<&'d DocField<'d>>,
+)>;
+/// Fragments merged by type, with their sets
+type DocFragments<'d> = Vec<(&'d str, Vec<DocRange>)>;
+
+fn doc_set_plan(
+    doc: &Doc,
+    sets: &[DocRange],
+    parent: &str,
+    root: bool,
+    supergraph_state: &SupergraphState,
+) -> CompiledSelectionSetActualCostPlan {
+    let mut fields: DocFields = Vec::new();
+    let mut fragments: DocFragments = Vec::new();
+    for &set in sets {
+        gather(doc, set, parent, root, &mut fields, &mut fragments);
+    }
+    let mut items = Vec::with_capacity(fields.len() + fragments.len());
+    for (key, conditions, merged) in fields {
+        let field = merged[0];
+        let arguments: Vec<(&str, AstValue)> = doc
+            .args(field.args)
+            .iter()
+            .map(|a| (a.name, AstValue::from(&to_graphql_tools_value(&a.value))))
+            .collect();
+        let child_sets: Vec<DocRange> = merged.iter().map(|f| f.set).collect();
+        items.push(CompiledSelectionItemActualCostPlan::Field(field_plan(
+            parent,
+            field.name,
+            key,
+            arguments.iter().map(|(k, v)| (*k, v)),
+            conditions,
+            supergraph_state,
+            |ty| doc_set_plan(doc, &child_sets, ty, false, supergraph_state),
+        )));
+    }
+    for (condition, sets) in fragments {
+        items.push(CompiledSelectionItemActualCostPlan::InlineFragment(
+            fragment_plan(parent, condition, supergraph_state, |ty| {
+                doc_set_plan(doc, &sets, ty, false, supergraph_state)
+            }),
+        ));
+    }
+    CompiledSelectionSetActualCostPlan { items }
+}
+
+fn gather<'d>(
+    doc: &'d Doc<'d>,
+    set: DocRange,
+    parent: &str,
+    root: bool,
+    fields: &mut DocFields<'d>,
+    fragments: &mut DocFragments<'d>,
+) {
+    for &sel in doc.set(set) {
+        let Some(conditions) = doc_conditions(doc, doc.sel_dirs(sel)) else {
+            continue;
+        };
+        let (condition, inner) = match sel {
+            DocSel::Field(i) => {
+                let field = &doc.fields[i as usize];
+                if root && (field.name == "__schema" || field.name == "__type") {
+                    continue;
+                }
+                let key = field.alias.unwrap_or(field.name);
+                match fields
+                    .iter_mut()
+                    .find(|(k, c, _)| *k == key && *c == conditions)
+                {
+                    Some((_, _, merged)) => merged.push(field),
+                    None => fields.push((key, conditions, vec![field])),
+                }
+                continue;
+            }
+            DocSel::Inline(i) => {
+                let inline = &doc.inlines[i as usize];
+                (inline.cond, inline.set)
+            }
+            DocSel::Spread(i) => {
+                let name = doc.spreads[i as usize].name;
+                let Some(fragment) = doc.frags.iter().find(|f| f.name == name) else {
+                    continue;
+                };
+                (Some(fragment.cond), fragment.set)
+            }
+        };
+        // a fragment's own conditions aren't counted, like for the normalized operation
+        match condition.filter(|c| *c != parent) {
+            None => gather(doc, inner, parent, root, fields, fragments),
+            Some(c) => match fragments.iter_mut().find(|(t, _)| *t == c) {
+                Some((_, sets)) => sets.push(inner),
+                None => fragments.push((c, vec![inner])),
+            },
+        }
+    }
+}
+
+/// `(include_if, skip_if)` variables, `None` when a literal `if:` leaves the selection out
+#[allow(clippy::type_complexity)]
+fn doc_conditions(doc: &Doc, dirs: &[DocDir]) -> Option<(Option<String>, Option<String>)> {
+    let mut out = (None, None);
+    for dir in dirs {
+        let include = match dir.name {
+            "include" => true,
+            "skip" => false,
+            _ => continue,
+        };
+        let Some(arg) = doc.args(dir.args).iter().find(|a| a.name == "if") else {
+            continue;
+        };
+        match &arg.value {
+            DocValue::Bool(b) if *b != include => return None,
+            DocValue::Var(v) if include => out.0 = Some(v.to_string()),
+            DocValue::Var(v) => out.1 = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
 fn evaluate_selection_set_actual_cost_plan(
@@ -716,21 +878,46 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        compile_actual_response_shape_cost_plan, compile_actual_subgraph_cost_plan,
+        compile_actual_response_shape_cost_plan_from_doc, compile_actual_subgraph_cost_plan,
         estimate_actual_response_shape_cost_with_compiled_plan,
         estimate_actual_subgraph_response_cost_with_compiled_plan,
     };
     use crate::executor::response::value::Value;
     use crate::query_planner::{
-        ast::normalization::normalize_operation,
-        fast::FastSchema,
-        planner::plan_nodes::planning::PlanNode,
-        state::supergraph_state::SupergraphState,
-        tests::testkit::read_supergraph,
-        utils::parsing::{parse_operation, parse_schema},
+        fast::FastSchema, planner::plan_nodes::planning::PlanNode,
+        state::supergraph_state::SupergraphState, tests::testkit::read_supergraph,
+        utils::parsing::parse_schema,
     };
 
     const FIXTURE: &str = "fixture/tests/abstract-types.supergraph.graphql";
+
+    fn response_shape_plan(
+        supergraph: &SupergraphState,
+        query: &str,
+    ) -> super::CompiledResponseShapeActualCostPlan {
+        let doc = crate::query_planner::planner::doc::parse(query).unwrap();
+        compile_actual_response_shape_cost_plan_from_doc(&doc, None, "Query", supergraph)
+    }
+
+    /// The actual cost of `query` for one `Book` and one `Magazine`, with the client's operation
+    fn response_shape_cost(query: &str) -> u64 {
+        let schema = parse_schema(&read_supergraph(FIXTURE));
+        let supergraph = SupergraphState::new(&schema);
+        let variables = Some(HashMap::from([("v".to_string(), sonic_rs::json!(true))]));
+        let json: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"products":[
+              {"__typename":"Book","dimensions":{"size":"1"}},
+              {"__typename":"Magazine","dimensions":{"size":"2"}}
+            ]}"#,
+        )
+        .unwrap();
+        estimate_actual_response_shape_cost_with_compiled_plan(
+            &response_shape_plan(&supergraph, query),
+            &Value::from(json.as_ref()),
+            &variables,
+            &supergraph,
+        )
+    }
 
     /// The actual cost of `query` for one `Book` and one `Magazine`, with the client's
     /// operation and with the subgraph's
@@ -747,18 +934,7 @@ mod tests {
         .unwrap();
         let data = Value::from(json.as_ref());
 
-        let normalized = normalize_operation(&supergraph, &parse_operation(query), None).unwrap();
-        let plan = compile_actual_response_shape_cost_plan(
-            normalized.executable_operation(),
-            "Query",
-            &supergraph,
-        );
-        let by_response_shape = estimate_actual_response_shape_cost_with_compiled_plan(
-            &plan,
-            &data,
-            &variables,
-            &supergraph,
-        );
+        let by_response_shape = response_shape_cost(query);
 
         let query_plan = FastSchema::new(read_supergraph(FIXTURE))
             .unwrap()
@@ -792,6 +968,24 @@ mod tests {
         );
     }
 
+    /// What the plan from the parse does: a field written twice costs once, spreads count,
+    /// fragments on the parent's type merge, literal conditions apply, introspection is out
+    #[test]
+    fn plan_from_the_parse_merges_like_the_response() {
+        let plain = response_shape_cost("{ products { dimensions { size } } }");
+        assert_eq!(plain, 4);
+        for query in [
+            "{ products { dimensions { size } } products { dimensions { size } } }",
+            "{ products { ...P } } fragment P on Product { dimensions { size } }",
+            "{ ... on Query { products { dimensions { size } } } products { dimensions { size } } }",
+            "{ products { dimensions { size } } x: products @skip(if: true) { dimensions { size } } }",
+            "{ products @include(if: true) { dimensions { size } } __schema { queryType { name } } }",
+            "{ products { ... on Book { dimensions { size } } ... on Book { dimensions { size } } ... on Magazine { dimensions { size } } } }",
+        ] {
+            assert_eq!(response_shape_cost(query), plain, "{query}");
+        }
+    }
+
     /// Every `Product` in `[[Product]]` costs, and so do its own `reviews`, not every inner list
     #[test]
     fn list_of_lists_costs_every_object() {
@@ -800,13 +994,7 @@ mod tests {
         ));
         let supergraph = SupergraphState::new(&schema);
         let cost = |query: &str, data: &str| {
-            let normalized =
-                normalize_operation(&supergraph, &parse_operation(query), None).unwrap();
-            let plan = compile_actual_response_shape_cost_plan(
-                normalized.executable_operation(),
-                "Query",
-                &supergraph,
-            );
+            let plan = response_shape_plan(&supergraph, query);
             let json: sonic_rs::Value = sonic_rs::from_str(data).unwrap();
             estimate_actual_response_shape_cost_with_compiled_plan(
                 &plan,

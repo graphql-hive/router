@@ -6,7 +6,7 @@ use crate::config::demand_control::{
     DemandControlMode,
 };
 use crate::executor::execution::demand_control::{
-    compile_actual_response_shape_cost_plan, compile_actual_subgraph_cost_plan,
+    compile_actual_response_shape_cost_plan_from_doc, compile_actual_subgraph_cost_plan,
     CompiledActualCostPlan, DemandControlEvaluation, DemandControlExecutionActualCostContext,
     DemandControlExecutionContext, DemandControlExecutionOperationContext,
     DemandControlExecutionSubgraphsContext,
@@ -19,6 +19,7 @@ use crate::fast_exec::Program;
 use crate::query_planner::ast::document::Document;
 use crate::query_planner::ast::operation::OperationDefinition;
 use crate::query_planner::ast::selection_set::SelectionSet;
+use crate::query_planner::planner::doc::Doc;
 use crate::query_planner::planner::plan_nodes::ConditionGroup;
 use crate::query_planner::state::supergraph_state::SupergraphState;
 use crate::query_planner::utils::parsing::safe_parse_operation;
@@ -45,7 +46,7 @@ pub struct DemandControlRuntime {
 }
 
 impl DemandControlRuntime {
-    /// The actual cost is counted along the operation's fields, which needs it normalized.
+    /// The actual cost is counted along the operation's fields, read off its parse.
     pub(crate) fn reads_operation(&self) -> bool {
         self.config.actual_cost_mode != DemandControlActualCostMode::BySubgraph
     }
@@ -245,7 +246,8 @@ impl DemandControlRuntime {
     pub(crate) fn compile_program(
         &self,
         program: &Program,
-        operation_for_plan: &OperationDefinition,
+        doc: Option<&Doc>,
+        operation_name: Option<&str>,
         root_type_name: &str,
         supergraph_state: &SupergraphState,
     ) -> DemandControlFormulaPlan {
@@ -271,11 +273,14 @@ impl DemandControlRuntime {
         let actual_cost_plan = if by_subgraph {
             CompiledActualCostPlan::BySubgraph(actual_by_request)
         } else {
-            CompiledActualCostPlan::ByResponseShape(compile_actual_response_shape_cost_plan(
-                operation_for_plan,
-                root_type_name,
-                supergraph_state,
-            ))
+            CompiledActualCostPlan::ByResponseShape(
+                compile_actual_response_shape_cost_plan_from_doc(
+                    doc.expect("a parse when the actual cost reads the operation"),
+                    operation_name,
+                    root_type_name,
+                    supergraph_state,
+                ),
+            )
         };
 
         DemandControlFormulaPlan {
