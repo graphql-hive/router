@@ -230,31 +230,74 @@ impl FastSchema {
         rejected: &[u32],
         parsed: Option<&super::planner::doc::Parsed>,
     ) -> Option<QueryPlan<Planning>> {
+        let args = (query, name, labels, flat_defer, denied, rejected, parsed);
+        self.with_plan(supergraph, args, |_, _, _, plan| plan).ok()
+    }
+
+    /// The node addon's plan for the operation called `name`: the plan nodes, and the program
+    /// built from the same plan, which says how the response is written. `@defer` is planned
+    /// as plain fetches, like `@defer` turned off.
+    /// Fails with what it doesn't cover yet, or why the operation can't be planned.
+    pub fn plan_and_program(
+        &self,
+        parsed: &super::planner::doc::Parsed,
+        name: Option<&str>,
+        supergraph: &SupergraphState,
+        labels: u64,
+    ) -> Result<(QueryPlan<Planning>, crate::fast_exec::Program), String> {
+        let args = (
+            parsed.text(),
+            name,
+            labels,
+            true,
+            None,
+            &[][..],
+            Some(parsed),
+        );
+        self.with_plan(supergraph, args, |s, p, requests, plan| {
+            (
+                plan,
+                crate::fast_exec::build_for(s, p, requests, false, false),
+            )
+        })
+    }
+
+    /// The plan nodes for `exposed_plan`'s arguments, handed to `then` with the planner's plan
+    /// and requests they came from
+    fn with_plan<R>(
+        &self,
+        supergraph: &SupergraphState,
+        (query, name, labels, flat_defer, denied, rejected, parsed): PlanArgs<'_>,
+        then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request], QueryPlan<Planning>) -> R,
+    ) -> Result<R, String> {
+        let no = |why: &str| Err(why.to_string());
         // not yet: `@defer` as its own plan nodes
         if !flat_defer && query.contains("@defer") {
-            return None;
+            return no("@defer");
         }
         // the router's AST keeps only variable conditions, `if: false` would read as always
         let conditional = query.contains("@include") || query.contains("@skip");
         if conditional && has_literal_if(query) {
-            return None;
+            return no("a literal `if:` on @skip/@include");
         }
         let held;
         let s = if labels == 0 {
             &self.schema
         } else {
-            held = self.schema_on(labels)?;
+            held = self
+                .schema_on(labels)
+                .ok_or("the supergraph can't load with these override labels")?;
             &*held
         };
         let held_doc;
         let doc = match parsed.filter(|p| p.text() == query) {
             Some(parsed) => parsed.doc(),
             None => {
-                held_doc = super::planner::doc::parse(query).ok()?;
+                held_doc = super::planner::doc::parse(query).map_err(|e| e.to_string())?;
                 &held_doc
             }
         };
-        let mut op = op::from_doc(doc, s, name).ok()?;
+        let mut op = op::from_doc(doc, s, name)?;
         if let Some(denied) = denied {
             op.masked = op::mask_fields(s, &op, denied);
         }
@@ -262,11 +305,14 @@ impl FastSchema {
             op::mask_written(&mut op, doc, rejected);
         }
         if op.subscription {
-            return None;
+            return no("a subscription");
         }
         let p = plan::plan(s, &op);
-        if !p.spots.is_empty() || !flat_defer && !p.defers.is_empty() {
-            return None;
+        if !p.spots.is_empty() {
+            return no("nothing can fetch some of the fields");
+        }
+        if !flat_defer && !p.defers.is_empty() {
+            return no("@defer");
         }
         let unsupported = p.fetches.iter().any(|x| {
             !x.ctx.is_empty()
@@ -275,7 +321,7 @@ impl FastSchema {
                     .any(|r| !r.objs.is_empty() || s.is_iobj(r.ty, x.sg))
         });
         if unsupported {
-            return None;
+            return no("@fromContext or interface objects");
         }
         let requests = print::requests(&p);
 
@@ -319,11 +365,11 @@ impl FastSchema {
 
             let service_name = s.sg_names[r.sg as usize].to_string();
             let node = if !r.entity {
-                let document = document(&r.text)?;
+                let document = document(&r.text).ok_or(UNREADABLE)?;
                 let root = supergraph.expect_root_type_name(Some(&kind(&document)));
                 let mut fetch =
                     fetch_node(id(i), service_name, document, root, depends_on, supergraph);
-                fetch.run_if = run_if(&p, &r.aliases[0].fetches)?;
+                fetch.run_if = run_if(&p, &r.aliases[0].fetches).ok_or(NEVER_RUNS)?;
                 if at_root {
                     PlanNode::Fetch(Box::new(fetch))
                 } else {
@@ -334,12 +380,12 @@ impl FastSchema {
                     })
                 }
             } else if r.aliases.len() == 1 && r.aliases[0].fetches.len() == 1 {
-                let document = document(&r.text)?;
+                let document = document(&r.text).ok_or(UNREADABLE)?;
                 let mut fetch =
                     fetch_node(id(i), service_name, document, "", depends_on, supergraph);
-                let requires = requires(&p, &r.aliases[0].fetches)?;
+                let requires = requires(&p, &r.aliases[0].fetches).ok_or(REQUIRES)?;
                 fetch.requires = Some(RequiresSelectionSet::from(&requires));
-                fetch.run_if = run_if(&p, &r.aliases[0].fetches)?;
+                fetch.run_if = run_if(&p, &r.aliases[0].fetches).ok_or(NEVER_RUNS)?;
                 PlanNode::Flatten(FlattenNode {
                     path: path(&p, first.path),
                     node: Box::new(PlanNode::Fetch(Box::new(fetch))),
@@ -358,7 +404,7 @@ impl FastSchema {
                 } else {
                     r.text.clone()
                 };
-                let document = document(&text)?;
+                let document = document(&text).ok_or(UNREADABLE)?;
                 let fetch = fetch_node(id(i), service_name, document, "", depends_on, supergraph);
                 let mut aliases = Vec::with_capacity(r.aliases.len());
                 for (a, alias) in r.aliases.iter().enumerate() {
@@ -370,12 +416,14 @@ impl FastSchema {
                         }
                     }
                     let name = format!("_e{a}");
-                    let run_if = run_if(&p, &alias.fetches)?;
+                    let run_if = run_if(&p, &alias.fetches).ok_or(NEVER_RUNS)?;
                     aliases.push(EntityBatchAlias {
                         alias: name,
                         representations_variable_name: p.batch_reps_name(a),
                         merge_paths: merge_paths.into(),
-                        requires: RequiresSelectionSet::from(&requires(&p, &alias.fetches)?),
+                        requires: RequiresSelectionSet::from(
+                            &requires(&p, &alias.fetches).ok_or(REQUIRES)?,
+                        ),
                         input_rewrites: None,
                         output_rewrites: None,
                         context: None,
@@ -406,9 +454,26 @@ impl FastSchema {
             .map(|(_, nodes)| PlanNode::parallel(nodes))
             .collect::<Vec<_>>();
         let node = (!nodes.is_empty()).then(|| PlanNode::sequence(nodes));
-        QueryPlan::new(node).ok()
+        let plan = QueryPlan::new(node).map_err(|e| e.to_string())?;
+        Ok(then(s, &p, &requests, plan))
     }
 }
+
+const UNREADABLE: &str = "the router can't read its own subgraph operation back";
+const NEVER_RUNS: &str = "a fetch that never runs";
+const REQUIRES: &str = "a fetch's requires can't be written as a selection";
+
+/// `exposed_plan`'s arguments: query, operation name, labels, flat `@defer`, denied, rejected,
+/// the parse
+type PlanArgs<'a> = (
+    &'a str,
+    Option<&'a str>,
+    u64,
+    bool,
+    Option<op::Denied<'a>>,
+    &'a [u32],
+    Option<&'a super::planner::doc::Parsed>,
+);
 
 /// Whether `query` has an `if:` with a literal value, `@include(if: true)`.
 pub(crate) fn has_literal_if(query: &str) -> bool {

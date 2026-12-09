@@ -325,3 +325,194 @@ it("should expose the response projection", async (t) => {
   );
   t.assert.snapshot(plan.projection);
 });
+
+/** `computedVariables` worked out from the client's, as `query-plan.d.ts` says */
+function withComputed(plan: any, variables: Record<string, unknown>) {
+  const all: Record<string, unknown> = { ...variables };
+  for (const [name, { notAll }] of Object.entries<any>(plan.computedVariables ?? {})) {
+    all[name] = !Object.entries(notAll).every(([v, want]) => (variables[v] === true) === want);
+  }
+  return all;
+}
+
+class Null extends Error {}
+
+/** The response the projection writes from merged `data`, as `query-plan.d.ts` says */
+function project(plan: any, data: any, variables: Record<string, unknown>) {
+  const vars = withComputed(plan, variables);
+  const errors: string[] = [];
+  const holds = (cond?: Record<string, boolean>) =>
+    !cond || Object.entries(cond).every(([v, want]) => (vars[v] === true) === want);
+  const typeOf = (selection: any, value: any) => {
+    if (selection.objectType) return selection.objectType;
+    const name = value.__typename;
+    if (selection.possibleTypes?.includes(name)) return name;
+    if (name !== undefined && name === selection.abstractType) return name;
+    return undefined;
+  };
+  const object = (fields: any[], type: string, source: any) => {
+    const out: Record<string, unknown> = {};
+    for (const field of fields) {
+      if (field.parentTypes && !field.parentTypes.includes(type)) continue;
+      if (!holds(field.if)) continue;
+      if (field.key in out) continue;
+      if (field.kind === "typename") {
+        out[field.key] = type;
+        continue;
+      }
+      const at = field.from.find((key: string) => key in source);
+      out[field.key] = value(field, at === undefined ? null : source[at], 0);
+    }
+    return out;
+  };
+  const value = (field: any, v: any, level: number): unknown => {
+    const nonNull = field.nonNull[level];
+    const nullHere = () => {
+      if (nonNull) throw new Null();
+      return null;
+    };
+    if (v === null || v === undefined) return nullHere();
+    if (level < field.nonNull.length - 1) {
+      if (!Array.isArray(v)) return nullHere();
+      try {
+        return v.map((item) => value(field, item, level + 1));
+      } catch (e) {
+        if (!(e instanceof Null)) throw e;
+        return nullHere();
+      }
+    }
+    switch (field.kind) {
+      case "enum":
+        if (typeof v === "string" && field.enumValues.includes(v)) return v;
+        errors.push("Value is not a valid enum value");
+        return nullHere();
+      case "object": {
+        if (typeof v !== "object" || Array.isArray(v) || !field.selection) return nullHere();
+        const type = typeOf(field.selection, v);
+        if (type === undefined) return nullHere();
+        try {
+          return object(field.selection.fields, type, v);
+        } catch (e) {
+          if (!(e instanceof Null)) throw e;
+          return nullHere();
+        }
+      }
+      default:
+        return v;
+    }
+  };
+  let out: unknown;
+  try {
+    out = object(plan.projection.fields, plan.projection.rootType, data);
+  } catch (e) {
+    if (!(e instanceof Null)) throw e;
+    out = null;
+  }
+  return { data: out, errors };
+}
+
+it("should write responses like the router", async (t) => {
+  // the router's own e2e cases (`repeated_mutation_field_e2e_tests`), same data and responses
+  const planner = new QueryPlanner(
+    await fs.readFile(path.join("..", "..", "e2e", "supergraph-mutations.graphql"), "utf-8"),
+  );
+  const plan = planner.plan(
+    `mutation ($a0: Boolean!, $b0: Boolean!, $a1: Boolean!, $b1: Boolean!) {
+      create: addProduct(input: { name: "new", price: 1 }) @include(if: $a0) @skip(if: $b0) { name }
+      c0: add(num: 0)
+      create: addProduct(input: { name: "new", price: 1 }) @include(if: $a1) @skip(if: $b1) { price }
+      c1: add(num: 1)
+      create: addProduct(input: { name: "new", price: 1 }) { id }
+    }`,
+    undefined,
+    new Set(),
+    0,
+  );
+
+  const offFirst = { a0: true, b0: true, a1: false, b1: false };
+  const computed = withComputed(plan, offFirst);
+  t.assert.strictEqual(computed.__none_0, true);
+  t.assert.strictEqual(computed.__none_1, true);
+  t.assert.strictEqual(
+    JSON.stringify(project(plan, { create: { id: "p1" }, c0: 1, c1: 1 }, offFirst).data),
+    '{"c0":1,"c1":1,"create":{"id":"p1"}}',
+  );
+
+  const onFirst = { a0: true, b0: false, a1: true, b1: false };
+  t.assert.strictEqual(withComputed(plan, onFirst).__none_0, false);
+  t.assert.strictEqual(
+    JSON.stringify(
+      project(plan, { create: { name: "new", price: 1, id: "p1" }, c0: 1, c1: 1 }, onFirst).data,
+    ),
+    '{"create":{"name":"new","price":1,"id":"p1"},"c0":1,"c1":1}',
+  );
+});
+
+it("should write abstract types, enums and nulls like the router", async (t) => {
+  const planner = new QueryPlanner(/* GraphQL */ `
+    enum join__Graph {
+      PETS @join__graph(name: "pets", url: "")
+    }
+    type Query @join__type(graph: PETS) {
+      pets: [Pet!]
+      favorite: Animal
+    }
+    interface Pet @join__type(graph: PETS) {
+      name: String!
+    }
+    type Dog implements Pet
+      @join__type(graph: PETS)
+      @join__implements(graph: PETS, interface: "Pet") {
+      name: String!
+      breed: Breed
+    }
+    type Cat implements Pet
+      @join__type(graph: PETS)
+      @join__implements(graph: PETS, interface: "Pet") {
+      name: String!
+      lives: Int
+    }
+    union Animal
+      @join__type(graph: PETS)
+      @join__unionMember(graph: PETS, member: "Dog")
+      @join__unionMember(graph: PETS, member: "Cat") = Dog | Cat
+    enum Breed @join__type(graph: PETS) {
+      LAB
+      POODLE
+    }
+  `);
+  const plan = planner.plan(
+    `{
+      pets { __typename name ... on Dog { kind: breed } ... on Cat { lives } }
+      favorite { ... on Dog { breed } }
+    }`,
+    undefined,
+    new Set(),
+    0,
+  );
+  const write = (data: any) => JSON.stringify(project(plan, data, {}));
+
+  t.assert.strictEqual(
+    write({
+      pets: [
+        { __typename: "Dog", name: "Rex", kind: "LAB", lives: 9 },
+        { __typename: "Cat", name: "Tom", lives: 9 },
+      ],
+      favorite: { __typename: "Dog", breed: "POODLE" },
+    }),
+    '{"data":{"pets":[{"__typename":"Dog","name":"Rex","kind":"LAB"},{"__typename":"Cat","name":"Tom","lives":9}],"favorite":{"breed":"POODLE"}},"errors":[]}',
+  );
+  // an invalid enum value is null with an error, a type it can't tell is null too
+  t.assert.strictEqual(
+    write({
+      pets: [{ __typename: "Dog", name: "Rex", kind: "CAT" }],
+      favorite: { __typename: "Bird" },
+    }),
+    '{"data":{"pets":[{"__typename":"Dog","name":"Rex","kind":null}],"favorite":null},"errors":["Value is not a valid enum value"]}',
+  );
+  // a null `name!` nulls its pet, and a null pet in `[Pet!]` nulls the list
+  t.assert.strictEqual(
+    write({ pets: [{ __typename: "Cat", name: null }], favorite: null }),
+    '{"data":{"pets":null,"favorite":null},"errors":[]}',
+  );
+});

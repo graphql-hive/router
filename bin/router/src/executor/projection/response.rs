@@ -441,11 +441,7 @@ impl Writer<'_, '_, '_> {
 
 /// An entry's response key, read back from its `,"key":`
 pub(crate) fn entry_key(e: &Entry) -> &str {
-    let quoted = match &e.long_key {
-        Some(k) => &k[..],
-        None => &e.key[..e.key_len as usize],
-    };
-    std::str::from_utf8(&quoted[2..quoted.len() - 2]).unwrap_or_default()
+    e.response_key()
 }
 
 /// Appends a short slice without a memcpy call: two overlapping word copies. Most keys and

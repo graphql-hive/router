@@ -666,6 +666,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 }
 
 impl Entry {
+    /// The response key, read back from its `,"key":`
+    pub fn response_key(&self) -> &str {
+        let quoted = match &self.long_key {
+            Some(k) => &k[..],
+            None => &self.key[..self.key_len as usize],
+        };
+        std::str::from_utf8(&quoted[2..quoted.len() - 2]).unwrap_or_default()
+    }
+
     fn clone_entry(&self) -> Entry {
         Entry {
             key: self.key,

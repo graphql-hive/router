@@ -37,20 +37,20 @@ export interface QueryPlannerOptions {
   /**
    * The most aliases one entity request to a subgraph may carry, like the router's
    * `traffic_shaping.all.max_aliases_per_request`. An integer from 0 to 4294967295, where 0
-   * counts as 1. Batch fetches are split to stay within it, and it limits the
-   * `maxContextGroups` of fetches with context variables. No limit when missing.
+   * counts as 1. Not supported by the planner yet: setting it fails.
    */
   maxAliasesPerRequest?: number
   /**
    * `maxAliasesPerRequest` for single subgraphs, by subgraph name, like the router's
    * `traffic_shaping.subgraphs.<name>.max_aliases_per_request`. Wins over
-   * `maxAliasesPerRequest` for its subgraph.
+   * `maxAliasesPerRequest` for its subgraph. Not supported by the planner yet: setting it fails.
    */
   subgraphMaxAliasesPerRequest?: Record<string, number>
   /**
    * Folds matching object type fragments into an interface fragment even when that interface
    * isn't the field's type, like the router's
-   * `query_planner.experimental_abstract_type_folding`. Only the subgraph operations change.
+   * `query_planner.experimental_abstract_type_folding`. The planner ignores it: it only ever
+   * changed the subgraph operations.
    */
   experimentalAbstractTypeFolding?: boolean
   /**
@@ -63,67 +63,93 @@ export interface QueryPlannerOptions {
 export interface QueryPlan {
   kind: "QueryPlan";
   node?: PlanNode;
-  /** How the router shapes the operation's response out of the data the fetches brought. */
+  /**
+   * Boolean variables the router works out from the client's ones, by name. The plan uses
+   * them like the client's own: in fetch operations and their `variableUsages`, in `runIf`,
+   * and in the projection's `if`. Work them out before running the plan and add them to the
+   * variables.
+   */
+  computedVariables?: Record<string, ComputedVariable>;
+  /** How the router writes the response out of the data the fetches brought. */
   projection: ResponseProjection;
 }
 
 /**
- * The operation's selections, merged by response key and with fragments resolved into type
- * conditions, the way the router walks them to write the response. Each field is projected from
- * the object of its parent type, in order:
+ * `true` unless every variable in `notAll` has its value there. A variable the client didn't
+ * send reads as its default when that's a literal Boolean, else `false`. Only `true` counts as
+ * `true`.
+ */
+export interface ComputedVariable {
+  notAll: Record<string, boolean>;
+}
+
+/**
+ * The response the operation gets, written out of the data the fetches brought, merged into
+ * one tree the way the plan's `Flatten` paths say.
  *
- * - A field with `parentTypes` is left out when the parent object is of none of them.
- * - A field with a `condition` that fails is left out, or is `null` for a failing `fieldType`
- *   or `enumValues` (the latter with a "Value is not a valid enum value" error).
- * - A `typename` field is the name of the parent type.
- * - A field with `selections` projects those from its object, or from each of its list's items.
- *   Other fields keep their value as it is.
- * - A missing field is `null`. A `null` in a `nonNull` field, or in a list whose `itemNonNull`
- *   says the items are non-null, makes the parent `null` instead, up to the nearest nullable one.
+ * `data` is the root object written from the root data object, its type `rootType`. An object
+ * of type `T` is written from a data object by going through `fields` in order. For each field:
  *
- * A parent object's type is its `__typename`, or the schema type of the field holding it, or
- * `rootType` at the root.
+ * 1. It's left out when `parentTypes` is there and doesn't have `T`, or when `if` doesn't hold.
+ * 2. It's left out when its `key` is already written in this object. A key may be listed in
+ *    several places, under different conditions: the first one that holds is where it goes.
+ * 3. Otherwise `key` is written with the value read from the data object at the first key of
+ *    `from` it has (`null` when it has none), written by `kind`:
+ *    - `typename`: `T`, whatever the data says. It reads nothing.
+ *    - `scalar`: the value as it is.
+ *    - `enum`: the value when it's a string of `enumValues`. Otherwise `null`, with the error
+ *      "Value is not a valid enum value".
+ *    - `object`: an object written from `selection` when the value is an object whose type
+ *      it can tell, otherwise `null`.
+ *
+ * A field whose type is a list holds lists, one level per `nonNull` entry past the first: a
+ * value that isn't a list where a list goes is `null`, and each item is written like the
+ * field, one level down. `nonNull[0]` is the field, `nonNull[i]` the items `i` levels down. A
+ * `null` written where `nonNull` says non-null makes the list or object holding it `null`
+ * instead, up to the nearest nullable one. When that reaches the root, `data` is `null`.
  */
 export interface ResponseProjection {
-  /** The operation's root type, the parent type of the root `fields`. */
+  /** The operation's root type, the type of the root data object. */
   rootType: string;
   fields: ProjectionField[];
 }
 
 export interface ProjectionField {
-  /** The field's name in the schema. */
-  name: string;
-  /** Where the field goes in the response, when not under `name`. */
-  alias?: string;
-  /** The field is `__typename`. */
-  typename?: true;
-  nonNull?: true;
+  /** The response key it's written under. */
+  key: string;
+  kind: "typename" | "scalar" | "enum" | "object";
   /**
-   * For a list field, whether the items of each list level are non-null, from the outside in:
-   * `[false, true]` for `[[Int!]]`.
+   * The keys the value can be at in the data object, the first one it has wins. Besides the
+   * response key, a field the planner aliased per object type (`name__Dog`) has its alias
+   * here; an object has only the key of its own type. Empty when no fetch brings the field:
+   * then it's always `null`. Missing for a `typename` field.
    */
-  itemNonNull?: boolean[];
-  /** The field applies only to a parent object of one of these types. */
+  from?: string[];
+  /** Whether the field, then the items of each list level, are non-null, from the outside in. */
+  nonNull: boolean[];
+  /** Holds when every variable has its value here, see `ComputedVariable` for the reading. */
+  if?: Record<string, boolean>;
+  /** The object types it's written for, every type when missing. */
   parentTypes?: string[];
-  condition?: ProjectionCondition;
-  selections?: ProjectionField[];
+  /** For an `enum` field, the values it may have. */
+  enumValues?: string[];
+  /** For an `object` field, missing when its value is always `null`. */
+  selection?: ProjectionSelection;
 }
 
 /**
- * When a field is projected. `include` and `skip` are `@include(if:)` and `@skip(if:)` with the
- * variable's name. `parentType` holds when the parent object is of one of the types, `fieldType`
- * when the field's value is. `enumValues` holds when the field's value isn't a string or is one
- * of the values. `and` holds when both do, failing like the first that fails. `or` holds when
- * either does, failing like the right one when neither does.
+ * The fields of an object field's value, and how to tell its type `T`: `objectType` when it's
+ * there. Otherwise the data's `__typename` when it's one of `possibleTypes`, or `abstractType`
+ * when `__typename` names that (a subgraph with an interface object sends the interface's own
+ * name). The value is `null` when its type can't be told this way.
  */
-export type ProjectionCondition =
-  | { include: string }
-  | { skip: string }
-  | { parentType: string[] }
-  | { fieldType: string[] }
-  | { enumValues: string[] }
-  | { and: [ProjectionCondition, ProjectionCondition] }
-  | { or: [ProjectionCondition, ProjectionCondition] };
+export interface ProjectionSelection {
+  /** The only type the value can be: no need to read `__typename`. */
+  objectType?: string;
+  possibleTypes?: string[];
+  abstractType?: string;
+  fields: ProjectionField[];
+}
 
 export type PlanNode =
   | FetchNode

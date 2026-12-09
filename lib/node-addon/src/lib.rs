@@ -1,7 +1,7 @@
 #![deny(clippy::all)]
 
 mod query_plan;
-use hive_router::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
+use hive_router::executor::introspection::schema::SchemaWithMetadata;
 use hive_router::query_planner::consumer_schema::ConsumerSchema;
 use hive_router::query_planner::fast::FastSchema;
 use hive_router::query_planner::federation_spec::join_field::PERCENTAGE_SCALE_FACTOR;
@@ -38,7 +38,6 @@ pub struct JsQueryPlannerOptions {
 #[napi]
 pub struct QueryPlanner {
     planner: Planner,
-    metadata: SchemaMetadata,
     pub consumer_schema: String,
     pub override_labels: Vec<String>,
     pub override_percentages: Vec<f64>,
@@ -126,7 +125,6 @@ impl QueryPlanner {
 
         Ok(QueryPlanner {
             planner,
-            metadata,
             consumer_schema,
             override_labels,
             override_percentages,
@@ -164,16 +162,14 @@ impl QueryPlanner {
         operation_name: Option<String>,
         active_labels: HashSet<String>,
         percentage_value: f64,
-    ) -> Result<String> {
-        let cache_key = query_plan::compute_cache_key(
+    ) -> String {
+        query_plan::compute_cache_key(
             &self.planner,
             query.as_str(),
             operation_name.as_deref(),
             active_labels,
             percentage_value,
-        )?;
-
-        Ok(cache_key)
+        )
     }
 
     // queryplan located in query-plan.d.ts and will be merged with index.d.ts on build
@@ -191,7 +187,6 @@ impl QueryPlanner {
         let cancellation_token = create_cancellation_token(&signal);
         let query_plan = query_plan::query_plan(
             &self.planner,
-            &self.metadata,
             query.as_str(),
             operation_name.as_deref(),
             active_labels,
@@ -215,7 +210,6 @@ impl QueryPlanner {
         AsyncTask::with_optional_signal(
             QueryPlanTask {
                 planner: &self.planner,
-                metadata: &self.metadata,
                 query,
                 operation_name,
                 active_labels,

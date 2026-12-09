@@ -1361,104 +1361,146 @@ exports[`should expose the response projection 1`] = `
   "rootType": "Query",
   "fields": [
     {
-      "name": "owner",
-      "selections": [
-        {
-          "name": "__typename",
-          "typename": true,
-          "nonNull": true
-        },
-        {
-          "name": "grid",
-          "nonNull": true,
-          "itemNonNull": [
-            false,
-            true
-          ]
-        },
-        {
-          "name": "pets",
-          "itemNonNull": [
-            true
-          ],
-          "condition": {
-            "and": [
-              {
-                "fieldType": [
-                  "Cat",
-                  "Dog",
-                  "Pet"
-                ]
-              },
-              {
-                "include": "withPets"
-              }
+      "key": "owner",
+      "kind": "object",
+      "from": [
+        "owner"
+      ],
+      "nonNull": [
+        false
+      ],
+      "selection": {
+        "objectType": "Owner",
+        "fields": [
+          {
+            "key": "__typename",
+            "kind": "typename",
+            "nonNull": [
+              true
             ]
           },
-          "selections": [
-            {
-              "name": "name",
-              "nonNull": true,
-              "condition": {
-                "include": "withPets"
-              }
+          {
+            "key": "grid",
+            "kind": "scalar",
+            "from": [
+              "grid"
+            ],
+            "nonNull": [
+              true,
+              false,
+              true
+            ]
+          },
+          {
+            "key": "pets",
+            "kind": "object",
+            "from": [
+              "pets"
+            ],
+            "nonNull": [
+              false,
+              true
+            ],
+            "if": {
+              "withPets": true
             },
-            {
-              "name": "breed",
-              "alias": "kind",
-              "parentTypes": [
-                "Dog"
-              ],
-              "condition": {
-                "and": [
-                  {
-                    "include": "withPets"
-                  },
-                  {
-                    "enumValues": [
-                      "LAB",
-                      "POODLE"
-                    ]
-                  }
-                ]
-              }
-            },
-            {
-              "name": "lives",
-              "parentTypes": [
+            "selection": {
+              "possibleTypes": [
+                "Dog",
                 "Cat"
               ],
-              "condition": {
-                "include": "withPets"
-              }
+              "abstractType": "Pet",
+              "fields": [
+                {
+                  "key": "name",
+                  "kind": "scalar",
+                  "from": [
+                    "name"
+                  ],
+                  "nonNull": [
+                    true
+                  ],
+                  "if": {
+                    "withPets": true
+                  }
+                },
+                {
+                  "key": "kind",
+                  "kind": "enum",
+                  "from": [
+                    "kind"
+                  ],
+                  "nonNull": [
+                    false
+                  ],
+                  "if": {
+                    "withPets": true
+                  },
+                  "parentTypes": [
+                    "Dog"
+                  ],
+                  "enumValues": [
+                    "LAB",
+                    "POODLE"
+                  ]
+                },
+                {
+                  "key": "lives",
+                  "kind": "scalar",
+                  "from": [
+                    "lives"
+                  ],
+                  "nonNull": [
+                    false
+                  ],
+                  "if": {
+                    "withPets": true
+                  },
+                  "parentTypes": [
+                    "Cat"
+                  ]
+                }
+              ]
             }
-          ]
-        },
-        {
-          "name": "favorite",
-          "condition": {
-            "fieldType": [
-              "Animal",
-              "Cat",
-              "Dog"
-            ]
           },
-          "selections": [
-            {
-              "name": "breed",
-              "parentTypes": [
-                "Dog"
+          {
+            "key": "favorite",
+            "kind": "object",
+            "from": [
+              "favorite"
+            ],
+            "nonNull": [
+              false
+            ],
+            "selection": {
+              "possibleTypes": [
+                "Dog",
+                "Cat"
               ],
-              "condition": {
-                "enumValues": [
-                  "LAB",
-                  "POODLE"
-                ]
-              }
+              "abstractType": "Animal",
+              "fields": [
+                {
+                  "key": "breed",
+                  "kind": "enum",
+                  "from": [
+                    "breed"
+                  ],
+                  "nonNull": [
+                    false
+                  ],
+                  "parentTypes": [
+                    "Dog"
+                  ],
+                  "enumValues": [
+                    "LAB",
+                    "POODLE"
+                  ]
+                }
+              ]
             }
-          ]
-        }
-      ]
+          }
+        ]
+      }
     }
   ]
 }
