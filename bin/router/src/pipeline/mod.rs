@@ -71,8 +71,8 @@ use crate::{
         csrf_prevention::perform_csrf_prevention,
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
         execution::{
-            answer_locally, execute_plan, expose_mode, ExposeQueryPlanMode, ExposedPlan,
-            PlannedRequest, RejectedSegment,
+            answer_locally, execute_plan, expose_mode, ClientOperation, ExposeQueryPlanMode,
+            ExposedPlan, PlannedRequest, RejectedSegment,
         },
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
@@ -389,7 +389,13 @@ pub async fn execute_planned_request<'exec>(
     deadline: Option<Instant>,
     // the parse stage's parse of the text, when this request made it
     parsed: Option<&Parsed>,
+    // the client's document, what plugins read the operation from
+    document: &Arc<graphql_tools::static_graphql::query::Document>,
 ) -> Result<SharedRouterResponse, PipelineError> {
+    let client_operation = ClientOperation {
+        document: document.clone(),
+        name: graphql_params.operation_name.clone(),
+    };
     let jwt_request_details = match &shared_state.jwt_auth_runtime {
         Some(jwt_auth_runtime) => match jwt_auth_runtime
             .validate_headers(&headers, &shared_state.jwt_claims_cache)
@@ -455,6 +461,7 @@ pub async fn execute_planned_request<'exec>(
         connection_fingerprint,
         defer,
         parsed,
+        client_operation,
     )
     .await?
     {
@@ -634,6 +641,7 @@ pub async fn execute_pipeline<'exec>(
     connection_fingerprint: Option<ConnectionFingerprint>,
     defer: Option<(Option<IncrementalFormat>, Option<Instant>)>,
     parsed: Option<&Parsed>,
+    client_operation: ClientOperation,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
     if normalize_payload.operation_for_introspection.is_some() {
@@ -713,6 +721,7 @@ pub async fn execute_pipeline<'exec>(
     {
         let output = answer_locally(
             normalize_payload,
+            &client_operation,
             supergraph,
             variable_payload,
             plugin_req_state.as_ref(),
@@ -730,17 +739,30 @@ pub async fn execute_pipeline<'exec>(
 
     let mut plugin_filtered = None;
     if let Some(plugin_req_state) = &plugin_req_state {
+        let doc = normalize_payload
+            .parsed
+            .as_deref()
+            .ok_or_else(|| not_ported("plugins without the operation's parse"))?
+            .doc();
         let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
             &plugin_req_state.router_http_request,
             &plugin_req_state.context,
             plugin_req_state
                 .request_context
                 .for_plugin::<hooks::OnGraphqlAnalysis>(),
-            &normalize_payload.operation_for_plan,
+            client_operation.view(
+                &supergraph.snapshot.metadata,
+                &variable_payload.variables_map,
+            ),
             client_request_details.clone(),
             graphql_params,
             &supergraph.snapshot.metadata,
             &variable_payload,
+            (
+                doc,
+                graphql_params.operation_name.as_deref(),
+                &normalize_payload.root_type_name,
+            ),
         );
         for plugin in plugin_req_state.plugins.iter() {
             match plugin.on_graphql_analysis(&mut analysis_payload).await {
@@ -801,6 +823,12 @@ pub async fn execute_pipeline<'exec>(
         &plugin_req_state,
         denied.as_ref(),
         parsed,
+        plugin_req_state.is_some().then(|| {
+            client_operation.view(
+                &supergraph.snapshot.metadata,
+                &variable_payload.variables_map,
+            )
+        }),
     )
     .await?;
     let prepared_query_plan = match prepared_query_plan {
@@ -852,7 +880,7 @@ pub async fn execute_pipeline<'exec>(
         connection_fingerprint,
         exposed_plan,
         plugin_req_state,
-        operation_for_plan: normalize_payload.operation_for_plan.clone(),
+        client_operation,
         rejected,
         demand_control,
         defer,

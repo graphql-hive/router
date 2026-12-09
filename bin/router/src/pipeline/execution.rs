@@ -20,6 +20,7 @@ use crate::executor::hooks::on_execute::{
 use crate::executor::hooks::on_graphql_error::handle_graphql_errors_with_plugins;
 use crate::executor::introspection::resolve::{resolve_introspection, IntrospectionContext};
 use crate::executor::operation_filter::PathSegment;
+use crate::executor::operation_view::{OperationType, OperationView};
 use crate::executor::plugin_context::{OwnedPluginRequestState, PluginRequestState};
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
@@ -30,7 +31,6 @@ use crate::executor::response_data::ResponseData;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::trie::Trie;
-use crate::query_planner::ast::operation::OperationDefinition;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
 use crate::telemetry::logging::targets;
@@ -50,7 +50,7 @@ pub struct PlannedRequest<'req> {
     pub exposed_plan: Option<ExposedPlan>,
     pub plugin_req_state: Option<PluginRequestState<'req>>,
     /// For the plugins' `on_execute`
-    pub operation_for_plan: Arc<OperationDefinition>,
+    pub client_operation: ClientOperation,
     /// What plugins took out of the operation: written as null, with their errors
     pub rejected: Option<(Vec<Vec<RejectedSegment>>, Vec<GraphQLError>)>,
     /// The estimate, the limits and how to count the actual cost, when demand control is on
@@ -211,7 +211,7 @@ pub async fn execute_plan<'exec>(
                 .as_ref()
                 .map(|state| DeferPlugins {
                     state: state.into(),
-                    operation: planned_request.operation_for_plan.clone(),
+                    operation: planned_request.client_operation.clone(),
                     variables: planned_request.variable_payload.clone(),
                     estimate: planned_request.demand_control.as_deref().map(|dc| {
                         DemandControlEstimatedCost {
@@ -257,7 +257,7 @@ pub async fn execute_plan<'exec>(
             Some(state) => {
                 let start = start_payload(
                     state,
-                    &planned_request.operation_for_plan,
+                    &planned_request.client_operation,
                     &planned_request.variable_payload,
                     supergraph,
                     planned_request.demand_control.as_deref().map(|dc| {
@@ -374,22 +374,40 @@ pub async fn execute_plan<'exec>(
 
 pub(crate) fn start_payload<'exec>(
     state: &'exec PluginRequestState<'exec>,
-    operation: &'exec OperationDefinition,
+    operation: &'exec ClientOperation,
     variables: &'exec CoerceVariablesPayload,
     supergraph: &'exec SelectedSupergraph,
     demand_control_estimate: Option<DemandControlEstimatedCost>,
 ) -> OnExecuteStartHookPayload<'exec> {
+    let operation = operation.view(&supergraph.snapshot.metadata, &variables.variables_map);
     OnExecuteStartHookPayload {
         router_http_request: &state.router_http_request,
         context: &state.context,
         request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
-        operation_for_plan: operation,
+        operation,
         errors: Vec::new(),
         extensions: HashMap::new(),
         variable_values: &variables.variables_map,
-        dedupe_subgraph_requests: operation.parts().0.is_query(),
-        schema: &supergraph.snapshot.metadata,
+        dedupe_subgraph_requests: operation.operation_type() == OperationType::Query,
         demand_control_estimate,
+    }
+}
+
+/// The operation as the client sent it, for what plugins read of it (see `OperationView`)
+#[derive(Clone)]
+pub struct ClientOperation {
+    pub document: Arc<graphql_tools::static_graphql::query::Document>,
+    pub name: Option<String>,
+}
+
+impl ClientOperation {
+    pub(crate) fn view<'a>(
+        &'a self,
+        schema: &'a crate::executor::introspection::schema::SchemaMetadata,
+        variables: &'a Option<HashMap<String, sonic_rs::Value>>,
+    ) -> OperationView<'a> {
+        OperationView::planned(&self.document, self.name.as_deref(), schema, variables)
+            .unwrap_or_else(|| OperationView::empty(schema))
     }
 }
 
@@ -447,7 +465,7 @@ pub(crate) fn on_execute_output(
 /// What the plugins of an operation with `@defer` need, owned by its stream
 pub(crate) struct DeferPlugins {
     pub(crate) state: OwnedPluginRequestState,
-    pub(crate) operation: Arc<OperationDefinition>,
+    pub(crate) operation: ClientOperation,
     pub(crate) variables: Arc<CoerceVariablesPayload>,
     pub(crate) estimate: Option<DemandControlEstimatedCost>,
 }
@@ -666,6 +684,7 @@ fn record_errors(
 /// around it. Their end hooks get the data as JSON only, see `ResponseData`.
 pub async fn answer_locally(
     payload: &GraphQLNormalizationPayload,
+    client_operation: &ClientOperation,
     supergraph: &SelectedSupergraph,
     variables: CoerceVariablesPayload,
     state: Option<&PluginRequestState<'_>>,
@@ -682,13 +701,7 @@ pub async fn answer_locally(
             ..Default::default()
         };
     };
-    let start = start_payload(
-        state,
-        &payload.operation_for_plan,
-        &variables,
-        supergraph,
-        None,
-    );
+    let start = start_payload(state, client_operation, &variables, supergraph, None);
     let (start, callbacks) = match run_start_hooks(state, start).await {
         Ok(started) => started,
         Err(response) => return on_execute_output(*response, response_header_sink),

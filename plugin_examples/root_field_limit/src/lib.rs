@@ -2,7 +2,6 @@
 #![recursion_limit = "256"]
 
 use hive_router::http::StatusCode;
-use hive_router::query_planner::ast::selection_item::SelectionItem;
 use hive_router::{
     async_trait,
     graphql_tools::{
@@ -59,36 +58,18 @@ impl RouterPlugin for RootFieldLimitPlugin {
         &'exec self,
         payload: OnQueryPlanStartHookPayload<'exec>,
     ) -> OnQueryPlanStartHookResult<'exec> {
-        let mut cnt = 0;
-        for selection in payload
-            .filtered_operation_for_plan
-            .selection_set
-            .items
-            .iter()
-        {
-            match selection {
-                SelectionItem::Field(_) => {
-                    cnt += 1;
-                    if cnt > self.max_root_fields {
-                        let err_msg = format!(
-                            "Query has too many root fields: {}, maximum allowed is {}",
-                            cnt, self.max_root_fields
-                        );
-                        tracing::warn!("{}", err_msg);
-                        // Return error
-                        return payload.end_with_graphql_error(
-                            GraphQLError::from_message_and_code(err_msg, "TOO_MANY_ROOT_FIELD"),
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                        );
-                    }
-                }
-                SelectionItem::InlineFragment(_) => {
-                    unreachable!("Inline fragments should have been inlined before query planning");
-                }
-                SelectionItem::FragmentSpread(_) => {
-                    unreachable!("Fragment spreads should have been inlined before query planning");
-                }
-            }
+        // fragments read as inlined, so a root field in a fragment counts too
+        let cnt = payload.operation().fields().count();
+        if cnt > self.max_root_fields {
+            let err_msg = format!(
+                "Query has too many root fields: {}, maximum allowed is {}",
+                cnt, self.max_root_fields
+            );
+            tracing::warn!("{}", err_msg);
+            return payload.end_with_graphql_error(
+                GraphQLError::from_message_and_code(err_msg, "TOO_MANY_ROOT_FIELD"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            );
         }
         payload.proceed()
     }

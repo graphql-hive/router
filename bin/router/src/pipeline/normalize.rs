@@ -173,10 +173,7 @@ pub async fn normalize_request_with_cache(
     schema_state: &SchemaState,
     graphql_params: &GraphQLParams,
     parser_payload: &GraphQLParserPayload,
-    // nothing after this reads the normalized operation (plugins), so a fast plan's request can
-    // skip normalization
-    may_skip: bool,
-    // authorization reads the operation's fields off its parse
+    // authorization and plugins read the operation's fields off its parse
     keep_parse: bool,
 ) -> Result<Arc<GraphQLNormalizationPayload>, PipelineError> {
     let metrics = &schema_state.telemetry_context.metrics;
@@ -197,12 +194,10 @@ pub async fn normalize_request_with_cache(
             .normalize_cache
             .entry(cache_key)
             .or_try_insert_with::<_, NormalizationError>(async {
-                if may_skip {
-                    if let Some(payload) =
-                        skip_normalization(supergraph, graphql_params, parser_payload, keep_parse)
-                    {
-                        return Ok(Arc::new(payload));
-                    }
+                if let Some(payload) =
+                    skip_normalization(supergraph, graphql_params, parser_payload, keep_parse)
+                {
+                    return Ok(Arc::new(payload));
                 }
                 let doc = normalize_operation(
                     &supergraph.supergraph_state,

@@ -239,16 +239,15 @@ pub(crate) async fn execute_operation<'exec>(
     }
 
     let auth = &supergraph.runtime.authorization;
-    let may_skip_normalization = plugin_req_state.is_none();
-    let keep_parse =
-        shared_state.router_config.authorization.directives.enabled && !auth.is_empty();
+    // authorization and plugins' `filter_operation` walk the operation's parse
+    let keep_parse = plugin_req_state.is_some()
+        || (shared_state.router_config.authorization.directives.enabled && !auth.is_empty());
     let normalize_payload = normalize_request_with_cache(
         &supergraph.snapshot,
         &supergraph.runtime,
         schema_state,
         &graphql_params,
         &parser_payload,
-        may_skip_normalization,
         keep_parse,
     )
     .await?;
@@ -403,6 +402,7 @@ pub(crate) async fn execute_operation<'exec>(
             connection_fingerprint,
             deadline,
             parser_payload.fast_doc.as_deref(),
+            &parser_payload.parsed_operation,
         )
     };
 

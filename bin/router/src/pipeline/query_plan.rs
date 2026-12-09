@@ -52,19 +52,21 @@ pub async fn plan_operation_with_cache(
     denied: Option<&DeniedRules>,
     // the parse stage's parse of the text, when this request made it
     parsed: Option<&crate::query_planner::planner::doc::Parsed>,
+    // what the plugins' `on_query_plan` reads, when there are plugins
+    operation: Option<crate::executor::operation_view::OperationView<'_>>,
 ) -> Result<QueryPlanResult, PipelineError> {
     let plan_span = GraphQLPlanSpan::new();
 
     async {
         let mut on_end_callbacks = vec![];
-        if let Some(plugin_req_state) = plugin_req_state {
+        if let (Some(plugin_req_state), Some(operation)) = (plugin_req_state, operation) {
             let mut start_payload = OnQueryPlanStartHookPayload {
                 router_http_request: &plugin_req_state.router_http_request,
                 context: &plugin_req_state.context,
                 request_context: plugin_req_state
                     .request_context
                     .for_plugin::<hooks::OnQueryPlan>(),
-                filtered_operation_for_plan: &normalized_operation.operation_for_plan,
+                operation,
                 cancellation_token,
             };
             for plugin in plugin_req_state.plugins.iter() {

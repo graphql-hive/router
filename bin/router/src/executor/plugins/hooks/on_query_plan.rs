@@ -1,6 +1,5 @@
-use crate::query_planner::{
-    ast::operation::OperationDefinition, utils::cancellation::CancellationToken,
-};
+use crate::executor::operation_view::OperationView;
+use crate::query_planner::utils::cancellation::CancellationToken;
 
 use crate::executor::{
     execution::plan::PlanExecutionOutput,
@@ -28,10 +27,18 @@ pub struct OnQueryPlanStartHookPayload<'exec> {
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
     pub request_context: RequestContextApi,
-    /// The GraphQL Document AST that will be used for query planning.
-    pub filtered_operation_for_plan: &'exec OperationDefinition,
+    /// The operation, see [`operation`](Self::operation)
+    pub(crate) operation: OperationView<'exec>,
     /// The cancellation token that can be used to check if the request has been cancelled by the client or not.
     pub cancellation_token: &'exec CancellationToken,
+}
+
+impl<'exec> OnQueryPlanStartHookPayload<'exec> {
+    /// The operation the router is about to plan: its variables and its fields, with their
+    /// types and arguments. See [`OperationView`].
+    pub fn operation(&self) -> OperationView<'exec> {
+        self.operation
+    }
 }
 
 impl<'exec> StartHookPayload<OnQueryPlanEndHookPayload, PlanExecutionOutput>

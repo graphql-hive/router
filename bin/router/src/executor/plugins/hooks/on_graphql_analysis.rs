@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use crate::query_planner::ast::operation::OperationDefinition;
-use crate::query_planner::state::supergraph_state::OperationKind;
+use crate::executor::operation_view::OperationView;
+use crate::query_planner::planner::doc::Doc;
 
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::plan::{CoerceVariablesPayload, PlanExecutionOutput, VariablesMap};
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::introspection::schema::SchemaMetadata;
-use crate::executor::operation_filter::{OperationFilter, OperationFilterOutput};
+use crate::executor::operation_filter::{filter_doc, OperationFilterOutput};
 use crate::executor::plugin_context::{PluginContext, RouterHttpRequest};
 use crate::executor::request_context::RequestContextPluginApi;
 
@@ -24,11 +24,14 @@ pub struct OnGraphqlAnalysisHookPayload<'exec> {
     pub router_http_request: &'exec RouterHttpRequest<'exec>,
     pub context: &'exec PluginContext,
     pub request_context: RequestContextApi,
-    pub filtered_operation_for_plan: &'exec OperationDefinition,
+    operation: OperationView<'exec>,
     pub client_request_details: Arc<ClientRequestDetails<'exec>>,
     pub graphql_params: &'exec GraphQLParams,
     schema_metadata: &'exec SchemaMetadata,
     variable_payload: &'exec CoerceVariablesPayload,
+    /// What `filter_operation` walks: the client's text as parsed, the operation in it and the
+    /// type its root fields are on
+    filter_target: (&'exec Doc<'exec>, Option<&'exec str>, &'exec str),
     operation_filter_visitors: Vec<OperationFilterVisitor<'exec>>,
 }
 
@@ -38,23 +41,31 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
         router_http_request: &'exec RouterHttpRequest<'exec>,
         context: &'exec PluginContext,
         request_context: RequestContextApi,
-        filtered_operation_for_plan: &'exec OperationDefinition,
+        operation: OperationView<'exec>,
         client_request_details: Arc<ClientRequestDetails<'exec>>,
         graphql_params: &'exec GraphQLParams,
         schema_metadata: &'exec SchemaMetadata,
         variable_payload: &'exec CoerceVariablesPayload,
+        filter_target: (&'exec Doc<'exec>, Option<&'exec str>, &'exec str),
     ) -> Self {
         Self {
             router_http_request,
             context,
             request_context,
-            filtered_operation_for_plan,
+            operation,
             client_request_details,
             graphql_params,
             schema_metadata,
             variable_payload,
+            filter_target,
             operation_filter_visitors: Vec::new(),
         }
+    }
+
+    /// The operation the router is about to plan: its variables and its fields, with their
+    /// types and arguments. See [`OperationView`].
+    pub fn operation(&self) -> OperationView<'exec> {
+        self.operation
     }
 
     /// All variables of the operation, after defaults and input coercion.
@@ -93,20 +104,13 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
             return Ok(OperationFilterOutput::default());
         }
 
-        let schema_metadata = self.schema_metadata;
-        let operation = self.filtered_operation_for_plan;
-
-        let root_type_name = match operation.operation_kind {
-            None | Some(OperationKind::Query) => schema_metadata.query_type_name.as_deref(),
-            Some(OperationKind::Mutation) => schema_metadata.mutation_type_name.as_deref(),
-            Some(OperationKind::Subscription) => schema_metadata.subscription_type_name.as_deref(),
-        }
-        .expect("root type name not found in schema metadata");
-
+        let (doc, operation_name, root_type_name) = self.filter_target;
         let mut visitors = self.operation_filter_visitors;
-        OperationFilter::new(schema_metadata).filter(
+        filter_doc(
+            self.schema_metadata,
+            doc,
+            operation_name,
             root_type_name,
-            &operation.selection_set,
             self.variable_payload,
             |selection| {
                 for visitor in visitors.iter_mut() {

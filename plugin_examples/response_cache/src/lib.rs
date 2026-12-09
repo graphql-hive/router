@@ -60,7 +60,8 @@ impl RouterPlugin for ResponseCachePlugin {
     ) -> OnExecuteStartHookResult<'exec> {
         let key = format!(
             "response_cache:{}:{:?}",
-            payload.operation_for_plan, payload.variable_values
+            payload.operation().print(),
+            payload.variable_values
         );
         if let Ok(mut conn) = self.redis.get() {
             trace!("Checking cache for key: {}", key);

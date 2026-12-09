@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use crate::query_planner::ast::operation::OperationDefinition;
 use serde::Serialize;
 use sonic_rs::json;
 
@@ -8,7 +7,6 @@ use crate::executor::execution::plan::PlanExecutionOutput;
 use crate::executor::headers::plan::HeaderAggregationStrategy;
 use crate::executor::headers::response::ResponseHeaderAggregator;
 use crate::executor::headers::sanitizer::is_denied_response_header;
-use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::operation_view::OperationView;
 use crate::executor::plugin_context::{PluginContext, RouterHttpRequest};
 use crate::executor::plugin_trait::{
@@ -81,9 +79,8 @@ pub struct OnExecuteStartHookPayload<'exec> {
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
     pub request_context: RequestContextApi,
-    /// The operation definition from the GraphQL document that is being executed.
-    /// It includes the details of the operation such as its name, type (query/mutation/subscription), etc.
-    pub operation_for_plan: &'exec OperationDefinition,
+    /// The operation, see [`operation`](Self::operation)
+    pub(crate) operation: OperationView<'exec>,
 
     /// Initial set of GraphQL errors in the execution result
     /// Any error passed here will be merged into the execution result errors list
@@ -99,9 +96,6 @@ pub struct OnExecuteStartHookPayload<'exec> {
 
     pub dedupe_subgraph_requests: bool,
 
-    /// The schema, for [`operation`](Self::operation)
-    pub(crate) schema: &'exec SchemaMetadata,
-
     /// The demand-control cost estimate for this operation, computed before execution.
     /// `None` when demand control is disabled. The `actual` cost is not available
     /// here — see [`OnExecuteEndHookPayload::demand_control_cost`].
@@ -112,7 +106,7 @@ impl<'exec> OnExecuteStartHookPayload<'exec> {
     /// The operation the router is about to run: its variables and its fields, with their
     /// types and arguments. See [`OperationView`].
     pub fn operation(&self) -> OperationView<'exec> {
-        OperationView::new(self.operation_for_plan, self.schema, self.variable_values)
+        self.operation
     }
     /// Add a GraphQL error to the execution result. This error will be merged into the execution result errors list.
     pub fn add_error(&mut self, error: GraphQLError) {
