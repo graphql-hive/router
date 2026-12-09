@@ -86,10 +86,19 @@ pub struct Lex<'a> {
     pub tk: Tk,
     pub start: usize,
     pub end: usize,
+    /// Tokens it may still read (`limits.max_tokens`)
+    left: u32,
+    /// It stopped at the token limit: what's left reads as the end of the text
+    pub over_limit: bool,
 }
 
 impl<'a> Lex<'a> {
     pub fn new(src: &'a str) -> Self {
+        Self::with_limit(src, u32::MAX)
+    }
+
+    /// `new`, reading at most `max_tokens` tokens (every token counts once)
+    pub fn with_limit(src: &'a str, max_tokens: u32) -> Self {
         let mut l = Lex {
             src,
             s: src.as_bytes(),
@@ -97,6 +106,8 @@ impl<'a> Lex<'a> {
             tk: Tk::Eof,
             start: 0,
             end: 0,
+            left: max_tokens,
+            over_limit: false,
         };
         l.bump();
         l
@@ -105,10 +116,11 @@ impl<'a> Lex<'a> {
     /// Text of the current token (strings without quotes).
     pub fn text(&self) -> &'a str {
         match self.tk {
+            // an unterminated one has no closing quotes to cut: nothing, never a cut character
             Tk::Str if self.s[self.start..].starts_with(b"\"\"\"") => {
-                &self.src[self.start + 3..self.end - 3]
+                self.src.get(self.start + 3..self.end - 3).unwrap_or("")
             }
-            Tk::Str => &self.src[self.start + 1..self.end - 1],
+            Tk::Str => self.src.get(self.start + 1..self.end - 1).unwrap_or(""),
             _ => &self.src[self.start..self.end],
         }
     }
@@ -125,6 +137,13 @@ impl<'a> Lex<'a> {
             self.end = self.pos;
             return;
         }
+        if self.left == 0 {
+            self.over_limit = true;
+            self.tk = Tk::Eof;
+            self.end = self.pos;
+            return;
+        }
+        self.left -= 1;
         let c = self.s[self.pos];
         self.tk = match c {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
@@ -143,6 +162,11 @@ impl<'a> Lex<'a> {
                 {
                     self.pos += 1;
                 }
+                // a name can't start right after a number (`123on`): one bad number, not two
+                // values
+                while self.pos < self.s.len() && is_name_byte(self.s[self.pos]) {
+                    self.pos += 1;
+                }
                 Tk::Num
             }
             b'"' => {
@@ -152,6 +176,15 @@ impl<'a> Lex<'a> {
             b'.' if self.s[self.pos..].starts_with(b"...") => {
                 self.pos += 3;
                 Tk::Spread
+            }
+            // a character no token starts with: whole, so the text is never cut inside it
+            0x80.. => {
+                let len = self.src[self.pos..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                self.pos += len;
+                Tk::P(c)
             }
             _ => {
                 self.pos += 1;
@@ -164,7 +197,9 @@ impl<'a> Lex<'a> {
     fn skip_ignored(&mut self) {
         while self.pos < self.s.len() {
             match self.s[self.pos] {
-                b' ' | b'\t' | b'\n' | b'\r' | b',' | 0xEF | 0xBB | 0xBF => self.pos += 1,
+                b' ' | b'\t' | b'\n' | b'\r' | b',' => self.pos += 1,
+                // the byte order mark
+                0xEF if self.s[self.pos..].starts_with(b"\xEF\xBB\xBF") => self.pos += 3,
                 b'#' => {
                     // a comment ends at either line terminator
                     while self.pos < self.s.len() && !matches!(self.s[self.pos], b'\n' | b'\r') {
@@ -209,17 +244,21 @@ impl<'a> Lex<'a> {
         Ok(t)
     }
 
+    /// `msg` and what it found instead
+    #[cold]
     pub fn err(&self, msg: &str) -> String {
-        let line = self.src[..self.start]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count()
-            + 1;
-        format!(
-            "{msg} at line {line}, got {:?} {:?}",
-            self.tk,
-            &self.src[self.start..self.end.min(self.start + 40)]
-        )
+        format!("{msg}, found {}", self.found())
+    }
+
+    /// The current token, for an error
+    fn found(&self) -> String {
+        match self.tk {
+            Tk::Eof => "the end of the document".into(),
+            Tk::Str => "a string".into(),
+            Tk::Name | Tk::Num | Tk::Spread | Tk::P(_) => {
+                format!("`{}`", &self.src[self.start..self.end])
+            }
+        }
     }
 
     /// Skips a balanced (...) / [...] / {...} group starting at the current token.

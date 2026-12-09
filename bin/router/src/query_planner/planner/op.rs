@@ -99,7 +99,7 @@ pub fn parse_named<'a>(
     schema: &Schema,
     name: Option<&str>,
 ) -> Result<Op<'a>, String> {
-    from_doc(&doc::parse(src)?, schema, name)
+    from_doc(&doc::parse(src).map_err(|e| e.to_string())?, schema, name)
 }
 
 /// The operation called `name` (the only one, without a name) of a parsed document, in the

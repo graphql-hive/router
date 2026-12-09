@@ -107,7 +107,7 @@ pub enum ClientPipelineError {
 
     #[error("Failed to parse GraphQL operation: {0}")]
     #[strum(serialize = "GRAPHQL_PARSE_FAILED")]
-    FailedToParseOperation(Arc<graphql_tools::parser::query::ParseError>),
+    FailedToParseOperation(Arc<ParseError>),
 
     #[error("Persisted document not found: {0}")]
     #[strum(serialize = "PERSISTED_DOCUMENT_NOT_FOUND")]
@@ -348,15 +348,14 @@ impl From<RouterSupergraphRuntimeError> for PipelineError {
     }
 }
 
+pub use crate::query_planner::planner::doc::ParseError;
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum ParserCacheError {
     #[error("Failed to parse GraphQL operation: {0}")]
-    ParseError(Arc<graphql_tools::parser::query::ParseError>),
+    ParseError(Arc<ParseError>),
     #[error("Validation errors")]
     ValidationErrors(Arc<Vec<ValidationError>>),
-    /// graphql-tools' parser takes the text, the router's doesn't
-    #[error("Unsupported GraphQL document: {0}")]
-    Unsupported(String),
 }
 
 impl From<Arc<ParserCacheError>> for PipelineError {
@@ -367,9 +366,6 @@ impl From<Arc<ParserCacheError>> for PipelineError {
             }
             ParserCacheError::ValidationErrors(errs) => {
                 ClientPipelineError::ValidationErrors(errs.clone()).into()
-            }
-            ParserCacheError::Unsupported(_) => {
-                InternalPipelineError::NotPortedYet("a document only graphql-tools parses").into()
             }
         }
     }

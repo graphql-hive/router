@@ -703,7 +703,7 @@ mod error_handling_e2e_tests {
         {
           "errors": [
             {
-              "message": "Failed to parse GraphQL operation: Parse error at 1:14\nUnexpected end of input\nExpected }\n",
+              "message": "Failed to parse GraphQL operation: Parse error at 1:14: expected a selection, found the end of the document",
               "extensions": {
                 "code": "GRAPHQL_PARSE_FAILED"
               }

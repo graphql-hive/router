@@ -219,12 +219,17 @@ pub struct Parsed {
 }
 
 impl Parsed {
-    pub fn new(src: std::sync::Arc<str>) -> Result<Parsed, String> {
+    pub fn new(src: std::sync::Arc<str>) -> Result<Parsed, ParseError> {
+        Self::with_limit(src, u32::MAX)
+    }
+
+    /// `new`, reading at most `max_tokens` tokens
+    pub fn with_limit(src: std::sync::Arc<str>, max_tokens: u32) -> Result<Parsed, ParseError> {
         // SAFETY: the document points only into `src`'s heap bytes, which never move and live as
         // long as `self`. `doc()` hands it out with `self`'s lifetime, never `'static`
         let text: &'static str = unsafe { &*(src.as_ref() as *const str) };
         Ok(Parsed {
-            doc: parse(text)?,
+            doc: parse_with_limit(text, max_tokens)?,
             src,
         })
     }
@@ -254,9 +259,51 @@ struct P<'a> {
     depth: u32,
 }
 
-pub fn parse(src: &str) -> Result<Doc<'_>, String> {
+/// Why a text doesn't parse, and where: the token it stopped at, line and column from 1,
+/// columns in characters
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub line: u32,
+    pub column: u32,
+    pub message: String,
+    /// It has more tokens than `limits.max_tokens` allows
+    pub token_limit: bool,
+}
+
+impl ParseError {
+    #[cold]
+    fn at(src: &str, at: usize, message: String, token_limit: bool) -> Self {
+        let before = &src[..at];
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        ParseError {
+            line: before.matches('\n').count() as u32 + 1,
+            column: before[line_start..].chars().count() as u32 + 1,
+            message,
+            token_limit,
+        }
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Parse error at {}:{}: {}",
+            self.line, self.column, self.message
+        )
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+pub fn parse(src: &str) -> Result<Doc<'_>, ParseError> {
+    parse_with_limit(src, u32::MAX)
+}
+
+/// `parse`, turning down a text with more than `max_tokens` tokens (every token counts once)
+pub fn parse_with_limit(src: &str, max_tokens: u32) -> Result<Doc<'_>, ParseError> {
     let mut p = P {
-        lx: Lex::new(src),
+        lx: Lex::with_limit(src, max_tokens),
         doc: Doc {
             src,
             ..Doc::default()
@@ -264,16 +311,29 @@ pub fn parse(src: &str) -> Result<Doc<'_>, String> {
         stack: Vec::new(),
         depth: 0,
     };
-    if p.lx.tk == Tk::Eof {
-        return Err("empty document".into());
+    let done = p.document();
+    // past the limit the rest reads as the end of the text, so it may even look complete
+    if p.lx.over_limit {
+        let message = "token limit exceeded".to_string();
+        return Err(ParseError::at(src, p.lx.start, message, true));
     }
-    while p.lx.tk != Tk::Eof {
-        p.definition()?;
+    match done {
+        Ok(()) => Ok(p.doc),
+        Err(message) => Err(ParseError::at(src, p.lx.start, message, false)),
     }
-    Ok(p.doc)
 }
 
 impl<'a> P<'a> {
+    fn document(&mut self) -> Result<(), String> {
+        if self.lx.tk == Tk::Eof {
+            return Err(self.lx.err("expected an operation or a fragment"));
+        }
+        while self.lx.tk != Tk::Eof {
+            self.definition()?;
+        }
+        Ok(())
+    }
+
     fn at(&self) -> u32 {
         self.lx.start as u32
     }
@@ -697,4 +757,86 @@ fn check_string(raw: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, parse_with_limit, ParseError};
+
+    fn limited(text: &str, max: u32) -> ParseError {
+        parse_with_limit(text, max).err().expect("an error")
+    }
+
+    fn error(text: &str) -> String {
+        parse(text).err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn errors_say_where_and_what_was_found() {
+        assert_eq!(
+            error("{ i bad query"),
+            "Parse error at 1:14: expected a selection, found the end of the document"
+        );
+        assert_eq!(
+            error(""),
+            "Parse error at 1:1: expected an operation or a fragment, found the end of the document"
+        );
+        assert_eq!(
+            error("{ a\n  b(\n }"),
+            "Parse error at 3:2: expected a name, found `}`"
+        );
+        assert_eq!(
+            error("query Q($a)"),
+            "Parse error at 1:11: expected ':', found `)`"
+        );
+    }
+
+    /// A character no token starts with is shown whole, and columns count characters
+    #[test]
+    fn non_ascii_outside_strings() {
+        assert_eq!(
+            error("{ été }"),
+            "Parse error at 1:3: expected a selection, found `é`"
+        );
+        assert_eq!(
+            error("é"),
+            "Parse error at 1:1: expected a definition, found `é`"
+        );
+        assert_eq!(
+            error("{ a(x: \"é) }"),
+            "Parse error at 1:8: unterminated string value, found a string"
+        );
+        assert!(parse("{ a(x: \"\"\"é").is_err());
+        assert!(parse("{ a(x: \"é\") }").is_ok());
+    }
+
+    /// A name can't start right after a number; a string or a BOM can
+    #[test]
+    fn what_may_follow_a_number() {
+        assert!(parse("{ a(x: [123on, 4]) }").is_err());
+        assert!(parse("{ a(x: 5true) }").is_err());
+        assert!(parse("{ a(x: [1\"s\", 2]) }").is_ok());
+        assert!(parse("{ a(x: [1\u{feff}, 2]) }").is_ok());
+    }
+
+    /// Every token counts once, strings and numbers too, and the error points at the first
+    /// token over the limit
+    #[test]
+    fn token_limit() {
+        let text = "query {\n  me {\n    id\n  }\n}";
+        // query { me { id } }: 7 tokens
+        assert!(parse_with_limit(text, 7).is_ok());
+        let over = limited(text, 4);
+        assert!(over.token_limit);
+        assert_eq!((over.line, over.column), (3, 5));
+        // the limit hit right before the last token still turns it down
+        assert!(limited(text, 6).token_limit);
+
+        let values = r#"{ a(s: "x", f: 1.5, b: """y""") }"#;
+        // { a ( s : "x" f : 1.5 b : """y""" ) }: 14
+        assert!(parse_with_limit(values, 14).is_ok());
+        assert!(limited(values, 13).token_limit);
+        // a plain parse error stays one when it's within the limit
+        assert!(!limited("{ a(", 100).token_limit);
+    }
 }

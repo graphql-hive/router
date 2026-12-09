@@ -273,7 +273,7 @@ async fn json_log_req_summary() {
       "involved_subgraphs": "",
       "level": "INFO",
       "partial_response": false,
-      "payload_bytes": 167,
+      "payload_bytes": 178,
       "request_id": "[req_id]",
       "response_mode": "single",
       "status_code": 400,

@@ -11,15 +11,10 @@ use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow}
 use crate::executor::plugins::hooks;
 use crate::pipeline::operation_text::{hive_operation_hash, minify};
 use crate::query_planner::planner::doc::{OpKind, Parsed};
-use crate::query_planner::planner::lex::{Lex, Tk};
 use crate::query_planner::state::supergraph_state::OperationKind;
-use crate::query_planner::utils::parsing::{
-    safe_parse_operation, safe_parse_operation_with_token_limit, shrink_parsed_operation,
-};
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::{GraphQLParseSpan, GraphQLSpanOperationIdentity};
-use combine::easy::Info;
-use graphql_tools::parser::query::Document;
+use graphql_tools::parser::Pos;
 use graphql_tools::validation::utils::ValidationError;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -201,63 +196,34 @@ pub async fn parse_operation_with_cache(
     .await
 }
 
-/// The text parsed by the router's parser. graphql-tools' parser still has the last word on a
-/// text it turns down, or one near the token limit: it gives the same errors as before.
+/// The text parsed by the router's parser, with at most `limits.max_tokens` tokens (every
+/// token counts once)
 fn parse_text(app_state: &RouterSharedState, query: &str) -> Result<Arc<Parsed>, ParserCacheError> {
-    let near_limit = app_state
+    let max_tokens = app_state
         .router_config
         .limits
         .max_tokens
         .as_ref()
-        .is_some_and(|cfg| token_count(query) + 2 >= cfg.n);
-    match Parsed::new(query.into()) {
-        Ok(parsed) if !near_limit => Ok(Arc::new(parsed)),
-        parsed => {
-            graphql_tools_parse(app_state, query)?;
-            parsed.map(Arc::new).map_err(ParserCacheError::Unsupported)
-        }
-    }
-}
-
-fn token_count(query: &str) -> usize {
-    let mut lexer = Lex::new(query);
-    let mut count = 0;
-    while lexer.tk != Tk::Eof {
-        count += 1;
-        lexer.bump();
-    }
-    count
-}
-
-fn graphql_tools_parse(
-    app_state: &RouterSharedState,
-    query_str: &str,
-) -> Result<Document<'static, String>, ParserCacheError> {
-    let mut parsed = match app_state.router_config.limits.max_tokens.as_ref() {
-        Some(cfg) => safe_parse_operation_with_token_limit(query_str, cfg.n),
-        _ => safe_parse_operation(query_str),
-    }
-    .map_err(|err| {
-        if let Some(combine::stream::easy::Error::Message(Info::Static(msg))) = err.0.errors.first()
-        {
-            if *msg == "Token limit exceeded" {
+        .map_or(u32::MAX, |cfg| u32::try_from(cfg.n).unwrap_or(u32::MAX));
+    Parsed::with_limit(query.into(), max_tokens)
+        .map(Arc::new)
+        .map_err(|err| {
+            if err.token_limit {
                 warn!(target: targets::GRAPHQL_PARSING, "token limit exceeded");
-
+                let at = Pos {
+                    line: err.line as usize,
+                    column: err.column as usize,
+                };
                 return ParserCacheError::ValidationErrors(
                     vec![ValidationError {
-                        locations: vec![err.0.position],
+                        locations: vec![at],
                         message: "Token limit exceeded.".to_string(),
                         error_code: "TOKEN_LIMIT_EXCEEDED",
                     }]
                     .into(),
                 );
             }
-        }
-
-        debug!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to parse GraphQL operation");
-
-        ParserCacheError::ParseError(Arc::new(err))
-    })?;
-    shrink_parsed_operation(&mut parsed);
-    Ok(parsed)
+            debug!(target: targets::GRAPHQL_PARSING, error = %err, "failed to parse GraphQL operation");
+            ParserCacheError::ParseError(Arc::new(err))
+        })
 }

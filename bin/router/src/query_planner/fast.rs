@@ -154,11 +154,12 @@ impl FastSchema {
             &*held
         };
         let unreadable = |_| ProgramError::NotPorted("the fast planner can't read the operation");
+        let unparsable = |_| ProgramError::NotPorted("the fast planner can't read the operation");
         let held_doc;
         let doc = match parsed.filter(|p| p.text() == query) {
             Some(parsed) => parsed.doc(),
             None => {
-                held_doc = super::planner::doc::parse(query).map_err(unreadable)?;
+                held_doc = super::planner::doc::parse(query).map_err(unparsable)?;
                 &held_doc
             }
         };
