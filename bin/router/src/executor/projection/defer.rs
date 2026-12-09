@@ -128,6 +128,42 @@ pub(crate) fn part(
     Ok(w.done())
 }
 
+/// A bit per repeated key of an object. More than 64 of them: a bit per key in a vector (rare,
+/// so it allocates)
+struct Dups {
+    word: u64,
+    wide: Vec<u64>,
+}
+
+impl Dups {
+    fn new(dups: u16) -> Self {
+        let wide = if dups > 64 {
+            vec![0u64; (dups as usize).div_ceil(64)]
+        } else {
+            Vec::new()
+        };
+        Dups { word: 0, wide }
+    }
+
+    fn has(&self, d: usize) -> bool {
+        let word = if self.wide.is_empty() {
+            self.word
+        } else {
+            self.wide[d / 64]
+        };
+        word & (1 << (d & 63)) != 0
+    }
+
+    fn set(&mut self, d: usize) {
+        let word = if self.wide.is_empty() {
+            &mut self.word
+        } else {
+            &mut self.wide[d / 64]
+        };
+        *word |= 1 << (d & 63);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
     /// This part writes it
@@ -281,8 +317,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             _ => None,
         };
         // keys an earlier part wrote at some place, and keys written here
-        let mut sent = vec![false; l.dups as usize];
-        let mut written = vec![false; l.dups as usize];
+        let mut sent = Dups::new(l.dups);
+        let mut written = Dups::new(l.dups);
         if self.ctx != NONE && l.dups > 0 {
             // only what an earlier part has for sure: no type condition or variable on it
             for e in l.entries.iter().filter(|e| e.dup != NO_DUP && e.types == 0) {
@@ -290,7 +326,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     .iter()
                     .all(|a| a.0 >= DEFER_ATOM);
                 if plain && self.status(e, ty) == Status::Sent {
-                    sent[e.dup as usize] = true;
+                    sent.set(e.dup as usize);
                 }
             }
         }
@@ -301,10 +337,10 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             }
             if e.dup != NO_DUP {
                 let d = e.dup as usize;
-                if status == Status::Owned && sent[d] || written[d] {
+                if status == Status::Owned && sent.has(d) || written.has(d) {
                     continue;
                 }
-                written[d] = true;
+                written.set(d);
             }
             if status == Status::Sent && e.kind != EntryKind::Object {
                 continue;
@@ -425,7 +461,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     }
                     let path_mark = self.path.len();
                     self.path.push(b',');
-                    self.path.extend_from_slice(i.to_string().as_bytes());
+                    self.path
+                        .extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
                     let result = self.value::<CHANGED>(e, item, level + 1, sent, at, changed, out);
                     self.path.truncate(path_mark);
                     if result.is_err() {
