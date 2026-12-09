@@ -1,0 +1,31 @@
+type Query {
+  """
+  Finds schema members (types, fields, arguments, enum values, directives) that match a natural
+  language query, best match first.
+  """
+  __search(
+    "What to look for, in plain words."
+    query: String!
+    "How many results to return."
+    first: Int! = 10
+    "The `cursor` of the last result of the previous page."
+    after: String
+    "Only results scoring at least this, 0 to 1."
+    minScore: Float
+  ): [__SearchResult!]!
+  "Looks up schema members by their schema coordinates, in the order given."
+  __definitions(coordinates: [String!]!): [__SchemaDefinition!]!
+}
+
+type __SearchResult {
+  "The schema coordinate of the match, like `User.email`."
+  coordinate: String!
+  definition: __SchemaDefinition!
+  "Ways to reach the match from a root field, each a list of coordinates."
+  pathsToRoot: [[String!]!]!
+  "How well it matches, 0 to 1."
+  score: Float
+  cursor: String!
+}
+
+union __SchemaDefinition = __Type | __Field | __InputValue | __EnumValue | __Directive

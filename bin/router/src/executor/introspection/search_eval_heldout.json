@@ -1,0 +1,785 @@
+{
+  "github_introspection.json": [
+    {
+      "q": "archive a repository",
+      "expected": [
+        "Mutation.archiveRepository"
+      ]
+    },
+    {
+      "q": "put a repo back in active state after archiving",
+      "expected": [
+        "Mutation.unarchiveRepository"
+      ]
+    },
+    {
+      "q": "watch a repository to get notified",
+      "expected": [
+        "Mutation.updateSubscription"
+      ]
+    },
+    {
+      "q": "whose token is this",
+      "expected": [
+        "Query.viewer"
+      ]
+    },
+    {
+      "q": "remove a branch",
+      "expected": [
+        "Mutation.deleteRef"
+      ]
+    },
+    {
+      "q": "make a new branch",
+      "expected": [
+        "Mutation.createRef"
+      ]
+    },
+    {
+      "q": "push a commit to a branch through the API",
+      "expected": [
+        "Mutation.createCommitOnBranch"
+      ]
+    },
+    {
+      "q": "assign someone to an issue",
+      "expected": [
+        "Mutation.addAssigneesToAssignable"
+      ]
+    },
+    {
+      "q": "react with a thumbs up",
+      "expected": [
+        "Mutation.addReaction",
+        "ReactionContent.THUMBS_UP"
+      ]
+    },
+    {
+      "q": "ask a teammate to review my PR",
+      "expected": [
+        "Mutation.requestReviews"
+      ]
+    },
+    {
+      "q": "approve a pull request",
+      "expected": [
+        "Mutation.submitPullRequestReview",
+        "Mutation.addPullRequestReview",
+        "PullRequestReviewEvent.APPROVE"
+      ]
+    },
+    {
+      "q": "turn a PR back into a draft",
+      "expected": [
+        "Mutation.convertPullRequestToDraft"
+      ]
+    },
+    {
+      "q": "lock a conversation because people are arguing",
+      "expected": [
+        "Mutation.lockLockable",
+        "LockReason.TOO_HEATED"
+      ]
+    },
+    {
+      "q": "pin an issue to the top of the repo",
+      "expected": [
+        "Mutation.pinIssue"
+      ]
+    },
+    {
+      "q": "move an issue to a different repository",
+      "expected": [
+        "Mutation.transferIssue"
+      ]
+    },
+    {
+      "q": "post a reply in a discussion",
+      "expected": [
+        "Mutation.addDiscussionComment"
+      ]
+    },
+    {
+      "q": "rename a repository or change its description",
+      "expected": [
+        "Mutation.updateRepository"
+      ]
+    },
+    {
+      "q": "protect the main branch",
+      "expected": [
+        "Mutation.createBranchProtectionRule"
+      ]
+    },
+    {
+      "q": "make a pull request merge itself once checks pass",
+      "expected": [
+        "Mutation.enablePullRequestAutoMerge"
+      ]
+    },
+    {
+      "q": "sponsor a maintainer monthly",
+      "expected": [
+        "Mutation.createSponsorship"
+      ]
+    },
+    {
+      "q": "when was this issue last updated",
+      "expected": [
+        "Issue.updatedAt"
+      ]
+    },
+    {
+      "q": "who wrote this commit",
+      "expected": [
+        "Commit.author",
+        "Commit.committer"
+      ]
+    },
+    {
+      "q": "can this pull request be merged without conflicts",
+      "expected": [
+        "PullRequest.mergeable",
+        "MergeableState.CONFLICTING"
+      ]
+    },
+    {
+      "q": "how many lines did a PR change",
+      "expected": [
+        "PullRequest.additions",
+        "PullRequest.deletions",
+        "PullRequest.changedFiles"
+      ]
+    },
+    {
+      "q": "what programming languages does a repo use",
+      "expected": [
+        "Repository.languages",
+        "Repository.primaryLanguage"
+      ]
+    },
+    {
+      "q": "did CI pass on this commit",
+      "expected": [
+        "Commit.statusCheckRollup",
+        "Commit.status"
+      ]
+    },
+    {
+      "q": "read a file from a repo at a given revision",
+      "expected": [
+        "Repository.object",
+        "Commit.file"
+      ]
+    },
+    {
+      "q": "list the branches",
+      "expected": [
+        "Repository.refs"
+      ]
+    },
+    {
+      "q": "search across all of GitHub",
+      "expected": [
+        "Query.search"
+      ]
+    },
+    {
+      "q": "how close am I to the API rate limit",
+      "expected": [
+        "Query.rateLimit"
+      ]
+    },
+    {
+      "q": "topics a repo is tagged with",
+      "expected": [
+        "Repository.repositoryTopics"
+      ]
+    },
+    {
+      "q": "known security vulnerabilities in packages",
+      "expected": [
+        "Query.securityVulnerabilities",
+        "Query.securityAdvisories"
+      ]
+    },
+    {
+      "q": "sort issues by most recently updated",
+      "expected": [
+        "IssueOrderField.UPDATED_AT",
+        "Repository.issues",
+        "Repository.issues(orderBy:)"
+      ]
+    },
+    {
+      "q": "combine all commits into one when merging",
+      "expected": [
+        "PullRequestMergeMethod.SQUASH",
+        "Repository.squashMergeAllowed"
+      ]
+    },
+    {
+      "q": "what level of access do I have to a repo",
+      "expected": [
+        "Repository.viewerPermission",
+        "RepositoryPermission.ADMIN"
+      ]
+    },
+    {
+      "q": "who is on a team",
+      "expected": [
+        "Team.members"
+      ]
+    },
+    {
+      "q": "about-me text on a profile",
+      "expected": [
+        "User.bio"
+      ]
+    },
+    {
+      "q": "ssh clone address",
+      "expected": [
+        "Repository.sshUrl"
+      ]
+    },
+    {
+      "q": "all the gists someone has posted",
+      "expected": [
+        "User.gists"
+      ]
+    },
+    {
+      "q": "is the repo private",
+      "expected": [
+        "Repository.isPrivate"
+      ]
+    }
+  ],
+  "shopify_introspection.json": [
+    {
+      "q": "archive a product",
+      "expected": [
+        "Mutation.productChangeStatus",
+        "ProductStatus.ARCHIVED"
+      ]
+    },
+    {
+      "q": "label an order as VIP",
+      "expected": [
+        "Mutation.tagsAdd"
+      ]
+    },
+    {
+      "q": "take a tag off a customer",
+      "expected": [
+        "Mutation.tagsRemove"
+      ]
+    },
+    {
+      "q": "copy a product",
+      "expected": [
+        "Mutation.productDuplicate"
+      ]
+    },
+    {
+      "q": "change stock quantity at a warehouse",
+      "expected": [
+        "Mutation.inventoryAdjustQuantity",
+        "Mutation.inventoryBulkAdjustQuantityAtLocation"
+      ]
+    },
+    {
+      "q": "mark an order as paid manually",
+      "expected": [
+        "Mutation.orderMarkAsPaid"
+      ]
+    },
+    {
+      "q": "reopen a closed order",
+      "expected": [
+        "Mutation.orderOpen"
+      ]
+    },
+    {
+      "q": "email an invoice for a draft order",
+      "expected": [
+        "Mutation.draftOrderInvoiceSend"
+      ]
+    },
+    {
+      "q": "turn a draft order into a real order",
+      "expected": [
+        "Mutation.draftOrderComplete"
+      ]
+    },
+    {
+      "q": "disable a gift card",
+      "expected": [
+        "Mutation.giftCardDisable"
+      ]
+    },
+    {
+      "q": "make a product available on the online store",
+      "expected": [
+        "Mutation.publishablePublish",
+        "Mutation.publishablePublishToCurrentChannel"
+      ]
+    },
+    {
+      "q": "hide a product from a sales channel",
+      "expected": [
+        "Mutation.publishableUnpublish"
+      ]
+    },
+    {
+      "q": "put products into a collection",
+      "expected": [
+        "Mutation.collectionAddProducts"
+      ]
+    },
+    {
+      "q": "generate a link so a customer can activate their account",
+      "expected": [
+        "Mutation.customerGenerateAccountActivationUrl"
+      ]
+    },
+    {
+      "q": "stop treating a customer as tax exempt",
+      "expected": [
+        "Mutation.customerRemoveTaxExemptions"
+      ]
+    },
+    {
+      "q": "add a custom item to an existing order",
+      "expected": [
+        "Mutation.orderEditAddCustomItem"
+      ]
+    },
+    {
+      "q": "put a shipment on hold",
+      "expected": [
+        "Mutation.fulfillmentOrderHold"
+      ]
+    },
+    {
+      "q": "update the tracking number of a shipment",
+      "expected": [
+        "Mutation.fulfillmentTrackingInfoUpdateV2"
+      ]
+    },
+    {
+      "q": "redirect an old url to a new page",
+      "expected": [
+        "Mutation.urlRedirectCreate"
+      ]
+    },
+    {
+      "q": "store extra custom data on a resource",
+      "expected": [
+        "Mutation.metafieldsSet"
+      ]
+    },
+    {
+      "q": "upload an image file to the store",
+      "expected": [
+        "Mutation.fileCreate",
+        "Mutation.stagedUploadsCreate"
+      ]
+    },
+    {
+      "q": "run a big export in the background",
+      "expected": [
+        "Mutation.bulkOperationRunQuery"
+      ]
+    },
+    {
+      "q": "charge a merchant for my app",
+      "expected": [
+        "Mutation.appSubscriptionCreate",
+        "Mutation.appPurchaseOneTimeCreate"
+      ]
+    },
+    {
+      "q": "how many items are in stock",
+      "expected": [
+        "Product.totalInventory",
+        "ProductVariant.inventoryQuantity"
+      ]
+    },
+    {
+      "q": "url slug of a product",
+      "expected": [
+        "Product.handle"
+      ]
+    },
+    {
+      "q": "when was the order placed",
+      "expected": [
+        "Order.processedAt",
+        "Order.createdAt"
+      ]
+    },
+    {
+      "q": "has the order shipped yet",
+      "expected": [
+        "Order.displayFulfillmentStatus",
+        "OrderDisplayFulfillmentStatus.FULFILLED"
+      ]
+    },
+    {
+      "q": "who bought this",
+      "expected": [
+        "Order.customer"
+      ]
+    },
+    {
+      "q": "where are my warehouses",
+      "expected": [
+        "QueryRoot.locations"
+      ]
+    },
+    {
+      "q": "what currency does the store use",
+      "expected": [
+        "Shop.currencyCode"
+      ]
+    },
+    {
+      "q": "how much has a customer spent in total",
+      "expected": [
+        "Customer.totalSpentV2",
+        "Customer.totalSpent"
+      ]
+    },
+    {
+      "q": "barcode of a variant",
+      "expected": [
+        "ProductVariant.barcode"
+      ]
+    },
+    {
+      "q": "look up a product by its slug",
+      "expected": [
+        "QueryRoot.productByHandle"
+      ]
+    },
+    {
+      "q": "find a discount by the code a shopper types",
+      "expected": [
+        "QueryRoot.codeDiscountNodeByCode"
+      ]
+    },
+    {
+      "q": "stock at one specific warehouse",
+      "expected": [
+        "InventoryLevel.available",
+        "QueryRoot.inventoryLevel"
+      ]
+    },
+    {
+      "q": "is a background bulk job still running",
+      "expected": [
+        "QueryRoot.currentBulkOperation"
+      ]
+    },
+    {
+      "q": "which languages is the store available in",
+      "expected": [
+        "QueryRoot.shopLocales",
+        "QueryRoot.availableLocales"
+      ]
+    },
+    {
+      "q": "sort products by newest",
+      "expected": [
+        "ProductSortKeys.CREATED_AT",
+        "QueryRoot.products",
+        "QueryRoot.products(sortKey:)"
+      ]
+    },
+    {
+      "q": "why was the order called off",
+      "expected": [
+        "Order.cancelReason",
+        "OrderCancelReason.CUSTOMER"
+      ]
+    },
+    {
+      "q": "remaining balance on a gift card",
+      "expected": [
+        "GiftCard.balance"
+      ]
+    }
+  ],
+  "product_introspection.json": [
+    {
+      "q": "freeze my debit card",
+      "expected": [
+        "CardMutation.freeze",
+        "CardMutation.freeze(cardId:)"
+      ]
+    },
+    {
+      "q": "let me use my card again after freezing",
+      "expected": [
+        "CardMutation.unfreeze",
+        "CardMutation.unfreeze(cardId:)"
+      ]
+    },
+    {
+      "q": "my wallet was stolen",
+      "expected": [
+        "CardMutation.reportStolen",
+        "CardMutation.reportStolen(cardId:)",
+        "CardMutation.reportLost",
+        "CardMutation.reportLost(cardId:)"
+      ]
+    },
+    {
+      "q": "go pro",
+      "expected": [
+        "PlanMutation.upgrade",
+        "PlanMutation.upgrade(to:)"
+      ]
+    },
+    {
+      "q": "drop back to the free subscription",
+      "expected": [
+        "PlanMutation.downgrade",
+        "PlanMutation.downgrade(to:)"
+      ]
+    },
+    {
+      "q": "register a phone for push alerts",
+      "expected": [
+        "PushNotificationsMutation.register",
+        "PushNotificationsMutation.register(platform:)"
+      ]
+    },
+    {
+      "q": "log a business expense by hand",
+      "expected": [
+        "ManualExpensesMutation.create",
+        "ManualExpensesMutation.create(expense:)"
+      ]
+    },
+    {
+      "q": "remove an expense I logged",
+      "expected": [
+        "ManualExpensesMutation.delete",
+        "ManualExpensesMutation.delete(expenseId:)"
+      ]
+    },
+    {
+      "q": "forgot my password",
+      "expected": [
+        "Mutation.resetPassword"
+      ]
+    },
+    {
+      "q": "ask someone to pay me",
+      "expected": [
+        "PaymentRequestMutation.generate",
+        "PaymentRequestMutation.generate(fields:)"
+      ]
+    },
+    {
+      "q": "set up salary direct deposit",
+      "expected": [
+        "DirectDepositMutation.generate"
+      ]
+    },
+    {
+      "q": "start a new savings goal",
+      "expected": [
+        "Mutation.createNewStack"
+      ]
+    },
+    {
+      "q": "close a savings bucket",
+      "expected": [
+        "Mutation.deleteStack"
+      ]
+    },
+    {
+      "q": "send money to someone",
+      "expected": [
+        "Mutation.createPayment",
+        "Mutation.createInternalPayment"
+      ]
+    },
+    {
+      "q": "connect an external bank account",
+      "expected": [
+        "Mutation.createPlaidLink",
+        "Mutation.fundAccountWithPlaid"
+      ]
+    },
+    {
+      "q": "text me a verification code",
+      "expected": [
+        "Mutation.verifyPhoneNumber",
+        "VerificationCodeChannel.SMS"
+      ]
+    },
+    {
+      "q": "mark a deposit as freelance income",
+      "expected": [
+        "Mutation.resolveCreditTransactionTaxStatus",
+        "CreditTransactionTaxStatus.TAXABLE_1099"
+      ]
+    },
+    {
+      "q": "attach notes to a transaction",
+      "expected": [
+        "Mutation.updateTransaction"
+      ]
+    },
+    {
+      "q": "change my mailing address",
+      "expected": [
+        "Mutation.updateAddress"
+      ]
+    },
+    {
+      "q": "upload a photo of my ID",
+      "expected": [
+        "Mutation.uploadApplicationDocument"
+      ]
+    },
+    {
+      "q": "show the full card number",
+      "expected": [
+        "CardMutation.initiateRevealVirtualCard",
+        "CardMutation.verifyRevealVirtualCard"
+      ]
+    },
+    {
+      "q": "automatically set aside money for taxes",
+      "expected": [
+        "Mutation.updateUserAutoTaxPayment"
+      ]
+    },
+    {
+      "q": "register a brand new account",
+      "expected": [
+        "Mutation.signUp"
+      ]
+    },
+    {
+      "q": "how much money do I have",
+      "expected": [
+        "Account.balance",
+        "Account.available"
+      ]
+    },
+    {
+      "q": "what is my routing number",
+      "expected": [
+        "Account.routingNumber"
+      ]
+    },
+    {
+      "q": "recent spending on a card",
+      "expected": [
+        "Query.cardSpending",
+        "Card.transactions"
+      ]
+    },
+    {
+      "q": "last digits printed on the card",
+      "expected": [
+        "Card.last4Digits"
+      ]
+    },
+    {
+      "q": "monthly bank statements as pdf",
+      "expected": [
+        "Statement.pdfUrl",
+        "Query.statements"
+      ]
+    },
+    {
+      "q": "estimated federal tax owed",
+      "expected": [
+        "YearlyTaxCalculation.federalTaxOutstanding",
+        "YearlyTaxCalculation.federalIncomeTax"
+      ]
+    },
+    {
+      "q": "which onboarding step am I on",
+      "expected": [
+        "User.onboardingState"
+      ]
+    },
+    {
+      "q": "am I on the paid plan",
+      "expected": [
+        "UserPlan.kind",
+        "Query.activePlan",
+        "PlanKind.PRO"
+      ]
+    },
+    {
+      "q": "rewards program for spending",
+      "expected": [
+        "Query.cashbackPlans"
+      ]
+    },
+    {
+      "q": "tax forms for the year",
+      "expected": [
+        "TaxesQuery.documents",
+        "TaxDocument.url"
+      ]
+    },
+    {
+      "q": "when does the card expire",
+      "expected": [
+        "Card.expirationDate"
+      ]
+    },
+    {
+      "q": "money coming in versus going out",
+      "expected": [
+        "Transaction.direction",
+        "TransactionDirection.CREDIT"
+      ]
+    },
+    {
+      "q": "who did I pay lately",
+      "expected": [
+        "Query.recentCounterparties",
+        "Query.recentPayments"
+      ]
+    },
+    {
+      "q": "is this a physical or virtual card",
+      "expected": [
+        "Card.type",
+        "CardType.VIRTUAL"
+      ]
+    },
+    {
+      "q": "date and time a transaction happened",
+      "expected": [
+        "Transaction.createdAt"
+      ]
+    },
+    {
+      "q": "how many people use the app",
+      "expected": [
+        "Query.getStats",
+        "GetStatsResult.totalUsers"
+      ]
+    },
+    {
+      "q": "card used to pay for the subscription",
+      "expected": [
+        "Query.subscriptionPaymentInfo"
+      ]
+    }
+  ]
+}

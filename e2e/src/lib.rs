@@ -99,6 +99,8 @@ mod read_deadline;
 #[cfg(test)]
 mod router_timeout;
 #[cfg(test)]
+mod semantic_introspection;
+#[cfg(test)]
 mod skip_entity_fetch;
 #[cfg(test)]
 mod storage;

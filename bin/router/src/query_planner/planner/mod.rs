@@ -54,6 +54,9 @@ pub struct QueryPlannerOptions {
     /// Accept `@defer` in operations and plan deferred fragments separately.
     /// Off by default.
     pub defer: bool,
+    /// Adds `__search` and `__definitions` (semantic introspection) to the consumer schema.
+    /// Off by default.
+    pub semantic_introspection: bool,
     /// Plans can be shown to clients, `query_planner.allow_expose`. Only then is the text a
     /// deferred plan shows built and kept.
     pub allow_expose: bool,
@@ -75,6 +78,7 @@ impl Default for QueryPlannerOptions {
             arguments_to_variables: true,
             entity_reuse: false,
             defer: false,
+            semantic_introspection: false,
             allow_expose: false,
             max_aliases_per_request: None,
             subgraph_max_aliases_per_request: HashMap::new(),
@@ -141,7 +145,11 @@ impl Planner {
         let graph: Graph<'static> =
             unsafe { std::mem::transmute::<Graph<'_>, Graph<'static>>(graph) };
 
-        let consumer_schema = ConsumerSchema::new_from_supergraph(parsed_supergraph, options.defer);
+        let consumer_schema = ConsumerSchema::new_from_supergraph(
+            parsed_supergraph,
+            options.defer,
+            options.semantic_introspection,
+        );
 
         Ok(Planner {
             graph,

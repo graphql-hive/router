@@ -30,18 +30,39 @@ impl From<Arc<Document>> for ConsumerSchema {
 impl ConsumerSchema {
     /// `defer` adds the `@defer` directive, so operations that use it pass validation
     /// and introspection shows it.
-    pub fn new_from_supergraph(supergraph: &Document, defer: bool) -> Self {
-        let document: Arc<Document> = Self::create_consumer_schema(supergraph, defer).into();
+    ///
+    /// `semantic_introspection` adds `__search` and `__definitions` to the query type.
+    pub fn new_from_supergraph(
+        supergraph: &Document,
+        defer: bool,
+        semantic_introspection: bool,
+    ) -> Self {
+        let document: Arc<Document> =
+            Self::create_consumer_schema(supergraph, defer, semantic_introspection).into();
         document.into()
     }
 
-    fn create_consumer_schema(supergraph: &Document, defer: bool) -> Document {
+    fn create_consumer_schema(
+        supergraph: &Document,
+        defer: bool,
+        semantic_introspection: bool,
+    ) -> Document {
         let mut result = PruneInaccessible::prune(supergraph);
         result = StripSchemaInternals::strip_schema_internals(&result);
         // Add introspection schema to the consumer schema
-        let introspection_schema = include_str!("introspection_schema.graphql");
+        let introspection_schema = if semantic_introspection {
+            format!(
+                "{}\n{}",
+                include_str!("introspection_schema.graphql"),
+                include_str!("semantic_introspection_schema.graphql")
+            )
+        } else {
+            include_str!("introspection_schema.graphql").to_string()
+        };
         let mut parsed_introspection_schema =
-            graphql_tools::parser::schema::parse_schema(introspection_schema).unwrap();
+            graphql_tools::parser::schema::parse_schema(&introspection_schema)
+                .unwrap()
+                .into_static();
 
         let query_type_name = result
             .query_type_name()
@@ -153,7 +174,7 @@ mod test {
             "#,
         );
 
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false, false);
         let directive_count = |name: &str| {
             consumer_schema
                 .document

@@ -13,10 +13,11 @@ use crate::query_planner::ast::{
     selection_set::{FieldSelection, SelectionSet},
     value::Value as AstValue,
 };
-use sonic_rs::JsonValueTrait;
+use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
+use crate::executor::introspection::search::{SchemaMember, SearchIndex};
 use crate::executor::response::value::Value;
 
 pub struct IntrospectionContext {
@@ -653,6 +654,8 @@ fn resolve_root_introspection_selections<'exec>(
                         Value::Null
                     }
                 }
+                "__search" => resolve_search(field, ctx),
+                "__definitions" => resolve_definitions(field, ctx),
                 "__typename" => Value::String(root_type_name.into()),
                 _ => Value::Null,
             };
@@ -667,4 +670,205 @@ fn resolve_root_introspection_selections<'exec>(
         }
     }
     data
+}
+
+// --- semantic introspection: `__search` and `__definitions` ---
+
+/// `__search` never returns more than this many results per page, whatever `first` says.
+const MAX_SEARCH_PAGE: usize = 100;
+
+fn argument<'exec>(field: &'exec FieldSelection, name: &str) -> Option<&'exec AstValue> {
+    field.arguments.as_ref()?.get_argument(name)
+}
+
+fn variable<'exec>(name: &str, ctx: &'exec IntrospectionContext) -> Option<&'exec sonic_rs::Value> {
+    ctx.variables.variables_map.as_ref()?.get(name)
+}
+
+fn string_argument<'exec>(
+    field: &'exec FieldSelection,
+    name: &str,
+    ctx: &'exec IntrospectionContext,
+) -> Option<&'exec str> {
+    match argument(field, name)? {
+        AstValue::String(s) => Some(s),
+        AstValue::Variable(v) => resolve_str_variable(v, &ctx.variables),
+        _ => None,
+    }
+}
+
+fn number_argument(field: &FieldSelection, name: &str, ctx: &IntrospectionContext) -> Option<f64> {
+    match argument(field, name)? {
+        AstValue::Int(i) => Some(*i as f64),
+        AstValue::Float(f) => Some(*f),
+        AstValue::Variable(v) => variable(v, ctx)?.as_f64(),
+        _ => None,
+    }
+}
+
+fn resolve_search<'exec>(
+    field: &'exec FieldSelection,
+    ctx: &'exec IntrospectionContext,
+) -> Value<'exec> {
+    let Some(index) = ctx.metadata.search_index.as_ref() else {
+        return Value::Array(Vec::new());
+    };
+    let Some(query) = string_argument(field, "query", ctx) else {
+        return Value::Array(Vec::new());
+    };
+    let first = number_argument(field, "first", ctx)
+        .map_or(10, |n| n.max(0.0) as usize)
+        .min(MAX_SEARCH_PAGE);
+    let min_score = number_argument(field, "minScore", ctx);
+    // a cursor is the position of its result, the next page starts right after it
+    let start = string_argument(field, "after", ctx)
+        .and_then(|cursor| cursor.parse::<usize>().ok())
+        .map_or(0, |position| position + 1);
+
+    let results = index
+        .search(query, start.saturating_add(first))
+        .into_iter()
+        .enumerate()
+        // hits come best first, so the first one under minScore ends the list,
+        // nothing further down can make it back into a page
+        .take_while(|(_, hit)| min_score.is_none_or(|min| hit.score >= min))
+        .skip_while(|(position, _)| *position < start)
+        .take(first)
+        .filter_map(|(position, hit)| {
+            let member = index.lookup(&ctx.schema, hit.coordinate)?;
+            Some(resolve_search_result(
+                hit.coordinate,
+                &member,
+                hit.score,
+                position,
+                index,
+                &field.selections.items,
+                ctx,
+            ))
+        })
+        .collect();
+    Value::Array(results)
+}
+
+fn resolve_search_result<'exec>(
+    coordinate: &'exec str,
+    member: &SchemaMember<'exec>,
+    score: f64,
+    position: usize,
+    index: &'exec SearchIndex,
+    items: &'exec Vec<SelectionItem>,
+    ctx: &'exec IntrospectionContext,
+) -> Value<'exec> {
+    let mut data = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            SelectionItem::Field(field) => {
+                let value = match field.name.as_str() {
+                    "coordinate" => Value::String(coordinate.into()),
+                    "definition" => resolve_schema_member(member, &field.selections.items, ctx),
+                    "pathsToRoot" => Value::Array(
+                        index
+                            .path_to_root(coordinate)
+                            .map(|path| {
+                                let path =
+                                    path.into_iter().map(|c| Value::String(c.into())).collect();
+                                vec![Value::Array(path)]
+                            })
+                            .unwrap_or_default(),
+                    ),
+                    "score" => Value::F64(score),
+                    "cursor" => Value::String(position.to_string().into()),
+                    "__typename" => Value::String("__SearchResult".into()),
+                    _ => Value::Null,
+                };
+                data.push((field.selection_identifier(), value));
+            }
+            SelectionItem::InlineFragment(fragment) => {
+                if let Value::Object(more) = resolve_search_result(
+                    coordinate,
+                    member,
+                    score,
+                    position,
+                    index,
+                    &fragment.selections.items,
+                    ctx,
+                ) {
+                    data.extend(more);
+                }
+            }
+            SelectionItem::FragmentSpread(_) => {}
+        }
+    }
+    Value::Object(data)
+}
+
+fn resolve_definitions<'exec>(
+    field: &'exec FieldSelection,
+    ctx: &'exec IntrospectionContext,
+) -> Value<'exec> {
+    let Some(index) = ctx.metadata.search_index.as_ref() else {
+        return Value::Array(Vec::new());
+    };
+    let coordinates: Vec<&str> = match argument(field, "coordinates") {
+        Some(AstValue::List(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                AstValue::String(s) => Some(s.as_str()),
+                AstValue::Variable(v) => resolve_str_variable(v, &ctx.variables),
+                _ => None,
+            })
+            .collect(),
+        Some(AstValue::Variable(v)) => variable(v, ctx)
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|i| i.as_str()).collect())
+            .unwrap_or_default(),
+        // a single string is coerced to a list of one
+        Some(AstValue::String(s)) => vec![s.as_str()],
+        _ => Vec::new(),
+    };
+    // the list is non-null all the way down, so a coordinate that points at nothing is left out
+    let definitions = coordinates
+        .into_iter()
+        .filter_map(|coordinate| index.lookup(&ctx.schema, coordinate))
+        .map(|member| resolve_schema_member(&member, &field.selections.items, ctx))
+        .collect();
+    Value::Array(definitions)
+}
+
+/// A `__SchemaDefinition` union value: `__typename`, plus the inline fragments that match its
+/// concrete type.
+fn resolve_schema_member<'exec>(
+    member: &SchemaMember<'exec>,
+    items: &'exec Vec<SelectionItem>,
+    ctx: &'exec IntrospectionContext,
+) -> Value<'exec> {
+    let typename = member.typename();
+    // the response projection picks the matching `... on __Field` (or other member) by the
+    // object's `__typename`, so it's always there. The projection only shows it if it was asked for
+    let mut data = vec![("__typename", Value::String(typename.into()))];
+    for item in items {
+        match item {
+            // already there under its own name, an alias needs its own key
+            SelectionItem::Field(field)
+                if field.name == "__typename" && field.selection_identifier() != "__typename" =>
+            {
+                data.push((field.selection_identifier(), Value::String(typename.into())));
+            }
+            SelectionItem::InlineFragment(fragment)
+                if fragment.type_condition == typename
+                    || fragment.type_condition == "__SchemaDefinition" =>
+            {
+                let items = &fragment.selections.items;
+                data.extend(match member {
+                    SchemaMember::Type(t) => resolve_type_definition_selections(t, items, ctx),
+                    SchemaMember::Field(f) => resolve_field_selections(f, items, ctx),
+                    SchemaMember::InputValue(iv) => resolve_input_value_selections(iv, items, ctx),
+                    SchemaMember::EnumValue(ev) => resolve_enum_value_selections(ev, items),
+                    SchemaMember::Directive(d) => resolve_directive_selections(d, items, ctx),
+                });
+            }
+            _ => {}
+        }
+    }
+    Value::Object(data)
 }
