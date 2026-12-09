@@ -721,9 +721,6 @@ pub async fn execute_pipeline<'exec>(
     }
     // introspection next to subgraph fields: planned without it, answered here and put in
     // after (`with_introspection`)
-    if normalize_payload.has_introspection && normalize_payload.has_defer {
-        return Err(not_ported("introspection next to @defer"));
-    }
 
     let client_request_details = Arc::new(client_request_details.freeze());
 
@@ -898,12 +895,29 @@ pub async fn execute_pipeline<'exec>(
     let Some(variables) = introspection_variables else {
         return Ok(result);
     };
-    let QueryPlanExecutionResult::Single(mut output) = result else {
-        return Ok(result);
-    };
-    output.body =
-        execution::with_introspection(output.body, normalize_payload, supergraph, variables);
-    Ok(QueryPlanExecutionResult::Single(output))
+    match result {
+        QueryPlanExecutionResult::Single(mut output) => {
+            output.body = execution::with_introspection(
+                output.body,
+                normalize_payload,
+                supergraph,
+                variables,
+            );
+            Ok(QueryPlanExecutionResult::Single(output))
+        }
+        // with `@defer` the introspection goes out in the primary part, deferred or not: a
+        // server may send a deferred fragment's fields early, and they're right here
+        QueryPlanExecutionResult::Parts(mut parts) if !parts.head.plugin_response => {
+            parts.head.body = execution::with_introspection(
+                parts.head.body,
+                normalize_payload,
+                supergraph,
+                variables,
+            );
+            Ok(QueryPlanExecutionResult::Parts(parts))
+        }
+        result => Ok(result),
+    }
 }
 
 pub fn connection_fingerprint(

@@ -799,8 +799,8 @@ pub(crate) fn with_introspection(
 }
 
 /// `body` with its `data` object rewritten as `local`'s keys in order: the subgraphs' value
-/// for the keys in `from_subgraphs`, `local`'s for the others. `None` when `data` isn't an
-/// object.
+/// for the keys in `from_subgraphs`, `local`'s for the others. A subgraph key that isn't in
+/// `data` is left out: it's in a deferred part. `None` when `data` isn't an object.
 fn splice_root_fields(
     body: &[u8],
     local: &[(&str, crate::executor::response::value::Value<'_>)],
@@ -829,22 +829,27 @@ fn splice_root_fields(
             data.push(field.ok()?);
         }
         out.push(b'{');
-        for (i, (key, local_value)) in local.iter().enumerate() {
-            if i > 0 {
+        let mut first_field = true;
+        for (key, local_value) in local {
+            let raw = match from_subgraphs.contains(key) {
+                true => match data
+                    .iter()
+                    .find(|(k, _): &&(std::borrow::Cow<'_, str>, _)| k == key)
+                {
+                    Some((_, raw)) => Some(raw),
+                    None => continue,
+                },
+                false => None,
+            };
+            if !first_field {
                 out.push(b',');
             }
+            first_field = false;
             sonic_rs::to_writer(&mut out, key).ok()?;
             out.push(b':');
-            if !from_subgraphs.contains(key) {
-                sonic_rs::to_writer(&mut out, local_value).ok()?;
-                continue;
-            }
-            match data
-                .iter()
-                .find(|(k, _): &&(std::borrow::Cow<'_, str>, _)| k == key)
-            {
-                Some((_, raw)) => out.extend_from_slice(raw.as_raw_str().as_bytes()),
-                None => out.extend_from_slice(b"null"),
+            match raw {
+                Some(raw) => out.extend_from_slice(raw.as_raw_str().as_bytes()),
+                None => sonic_rs::to_writer(&mut out, local_value).ok()?,
             }
         }
         out.push(b'}');

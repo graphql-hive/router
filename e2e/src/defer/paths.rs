@@ -625,3 +625,59 @@ async fn deferred_fragment_can_select_root_typename() {
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{relatedProducts{id name}}}} {"representations":[{"__typename":"Product","id":"0"}]}
     "#);
 }
+
+#[ntex::test]
+/// Introspection next to a deferred fragment goes out in the primary part, the subgraph
+/// fields where they belong.
+async fn introspection_next_to_defer() {
+    let setup = demo().await;
+    let run = setup
+        .check(
+            r#"{ __typename __type(name: "User") { name } me { id ... @defer { name } } }"#,
+            None,
+        )
+        .await;
+    assert_snapshot!(run.text, @r#"
+    {"data":{"__typename":"Query","__type":{"name":"User"},"me":{"id":"1"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
+    {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein"}}],"completed":[{"id":"0"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
+    "#);
+}
+
+#[ntex::test]
+/// Introspection inside a deferred fragment is answered right away, in the primary part: a
+/// server may send a deferred fragment's fields early. The fragment's subgraph fields still
+/// come later.
+async fn introspection_inside_defer() {
+    let setup = demo().await;
+    let run = setup
+        .check(
+            r#"{ me { id } ... @defer(label: "later") { __type(name: "User") { name } topProducts(first: 1) { upc } } }"#,
+            None,
+        )
+        .await;
+    assert_snapshot!(run.text, @r#"
+    {"data":{"me":{"id":"1"},"__type":{"name":"User"}},"pending":[{"id":"0","path":[],"label":"later"}],"hasNext":true}
+    {"incremental":[{"id":"0","data":{"topProducts":[{"upc":"1"}]}}],"completed":[{"id":"0"}]}
+    accounts: {me{id}}
+    products: query($_v0:Int){topProducts(first:$_v0){upc}} {"_v0":1}
+    "#);
+}
+
+#[ntex::test]
+/// A deferred fragment with nothing but introspection.
+async fn only_introspection_deferred() {
+    let setup = demo().await;
+    let run = setup
+        .check(
+            r#"{ me { id } ... @defer { __schema { queryType { name } } } }"#,
+            None,
+        )
+        .await;
+    assert_snapshot!(run.text, @r#"
+    {"data":{"me":{"id":"1"},"__schema":{"queryType":{"name":"Query"}}},"pending":[{"id":"0","path":[]}],"hasNext":true}
+    {"completed":[{"id":"0"}]}
+    accounts: {me{id}}
+    "#);
+}
