@@ -105,15 +105,20 @@ fn patch_at<'a>(patches: &'a Patch, path: &[u8]) -> Option<&'a Patch> {
 }
 
 /// A deferred part's `data`, its object's fields
-/// `patches`: what plugins changed in the primary part, from the root
+/// `patches`: what plugins changed in the primary part, from the root. `path`: a buffer for the
+/// writer's path, kept between parts
 pub(crate) fn part(
     run: &Run,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     at: &Instance,
+    path: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> Result<Written, Failed> {
-    let mut w = PartWriter::new(run, rejected, at.block, at.path.clone());
+    let mut buf = std::mem::take(path);
+    buf.clear();
+    buf.extend_from_slice(&at.path);
+    let mut w = PartWriter::new(run, rejected, at.block, buf);
     let patch = patches.and_then(|p| patch_at(p, &at.path));
     let mark = out.len();
     let written = if rejected.is_some() || patch.is_some() {
@@ -121,6 +126,7 @@ pub(crate) fn part(
     } else {
         w.object::<false>(at.layout, at.ty, at.first, None, None, out)
     };
+    *path = std::mem::take(&mut w.path);
     if written.is_err() {
         out.truncate(mark);
         return Err(Failed);
@@ -528,7 +534,8 @@ struct Pending {
 }
 
 /// A part going out: `None` data when it went null
-type Delivered = (Pending, Option<Vec<u8>>);
+/// A part going out: where its data is in the step's buffer, `None` when it went null
+type Delivered = (Pending, Option<std::ops::Range<usize>>);
 
 /// An incremental response between its parts: what's announced and not out yet, and the errors
 /// waiting for their part.
@@ -538,6 +545,9 @@ pub(crate) struct Incremental<'a> {
     pub(crate) rejected: Option<&'a Trie<'a>>,
     /// What plugins changed in the primary part's data: later parts follow it too
     patches: Option<Patch>,
+    /// The parts' data of a step, then the writer's path: kept, so a part allocates nothing
+    datas: Vec<u8>,
+    path: Vec<u8>,
     pub(crate) primary_sent: bool,
     /// Merges `extensions` bodies into a part's `extensions` (true for the primary part)
     pub(crate) merge: Option<&'a Merge<'a>>,
@@ -594,6 +604,8 @@ impl<'a> Incremental<'a> {
             format,
             rejected: None,
             patches: None,
+            datas: Vec::new(),
+            path: Vec::new(),
             merge: None,
             extensions: vec![Vec::new(); blocks + 1],
             extensions_seen: 0,
@@ -951,9 +963,19 @@ impl<'a> Incremental<'a> {
         }
         let from = self.pending.len();
         let mut delivered: Vec<Delivered> = Vec::with_capacity(ready.len());
+        let mut datas = std::mem::take(&mut self.datas);
+        datas.clear();
         for mut p in ready {
-            let mut data = Vec::new();
-            match part(run, self.rejected, self.patches.as_ref(), &p.at, &mut data) {
+            let start = datas.len();
+            let path = &mut self.path;
+            match part(
+                run,
+                self.rejected,
+                self.patches.as_ref(),
+                &p.at,
+                path,
+                &mut datas,
+            ) {
                 Ok(written) => {
                     for _ in 0..written.enum_errors {
                         p.errors.push(enum_error());
@@ -973,7 +995,7 @@ impl<'a> Incremental<'a> {
                         }
                     }
                     p.errors = kept;
-                    delivered.push((p, Some(data)));
+                    delivered.push((p, Some(start..datas.len())));
                 }
                 Err(Failed) => delivered.push((p, None)),
             }
@@ -994,12 +1016,14 @@ impl<'a> Incremental<'a> {
                 let mut first = true;
                 for (p, data) in &delivered {
                     let Some(data) = data else { continue };
+                    let data = &datas[data.clone()];
                     if p.errors.is_empty() && data == b"{}" {
                         continue;
                     }
                     body.extend_from_slice(if first { b"\"incremental\":[" } else { b"," });
                     first = false;
-                    body.extend_from_slice(format!("{{\"id\":\"{}\",\"data\":", p.id).as_bytes());
+                    write_id(&mut body, p.id);
+                    body.extend_from_slice(b",\"data\":");
                     body.extend_from_slice(data);
                     write_errors(&mut body, &p.errors);
                     body.push(b'}');
@@ -1012,7 +1036,7 @@ impl<'a> Incremental<'a> {
                     if n > 0 {
                         body.push(b',');
                     }
-                    body.extend_from_slice(format!("{{\"id\":\"{}\"", p.id).as_bytes());
+                    write_id(&mut body, p.id);
                     if data.is_none() {
                         write_null_errors(&p.at, &p.errors, &mut body);
                     }
@@ -1027,7 +1051,8 @@ impl<'a> Incremental<'a> {
                         body.push(b',');
                     }
                     body.extend_from_slice(b"{\"data\":");
-                    body.extend_from_slice(data.as_deref().unwrap_or(b"null"));
+                    let written = data.as_ref().map_or(&b"null"[..], |r| &datas[r.clone()]);
+                    body.extend_from_slice(written);
                     body.extend_from_slice(b",\"path\":");
                     p.at.path_json(&mut body);
                     write_label(run, &p.at, &mut body);
@@ -1056,6 +1081,7 @@ impl<'a> Incremental<'a> {
         }
         write_has_next(&mut body, has_next);
         body.push(b'}');
+        self.datas = datas;
         body
     }
 
@@ -1138,12 +1164,20 @@ fn write_pending(run: &Run, pending: &[Pending], out: &mut Vec<u8>) {
         if n > 0 {
             out.push(b',');
         }
-        out.extend_from_slice(format!("{{\"id\":\"{}\",\"path\":", p.id).as_bytes());
+        write_id(out, p.id);
+        out.extend_from_slice(b",\"path\":");
         p.at.path_json(out);
         write_label(run, &p.at, out);
         out.push(b'}');
     }
     out.push(b']');
+}
+
+/// `{"id":"<id>"`
+fn write_id(out: &mut Vec<u8>, id: u32) {
+    out.extend_from_slice(b"{\"id\":\"");
+    out.extend_from_slice(itoa::Buffer::new().format(id).as_bytes());
+    out.push(b'"');
 }
 
 fn enum_error() -> GraphQLError {
