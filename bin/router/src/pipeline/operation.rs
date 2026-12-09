@@ -334,7 +334,10 @@ pub(crate) async fn execute_operation<'exec>(
         )
     });
 
+    // no dedupe for `@defer`: the later parts go to one client only, and clients with
+    // different `Accept` headers want different bytes
     let fingerprint = if request_dedupe_enabled
+        && !normalize_payload.has_defer
         // same deduplication applies for queries and subscriptions
         && normalize_payload.operation_kind != OperationKind::Mutation
     {

@@ -601,3 +601,24 @@ async fn exposed_plan_shows_defer_nodes() {
     );
     assert!(body.contains(r#""reviews":[{"body""#), "{body}");
 }
+
+/// Same @defer request at once with router dedupe on: each client gets its own parts.
+#[ntex::test]
+async fn dedupe_leaves_defer_requests_alone() {
+    use futures::{stream::FuturesUnordered, StreamExt};
+    let setup = start_on(
+        "supergraph.graphql",
+        TestSubgraphs::builder().with_delay(std::time::Duration::from_millis(100)),
+        "traffic_shaping:\n  router:\n    dedupe:\n      enabled: true\n",
+    )
+    .await;
+    let mut requests: FuturesUnordered<_> = (0..4)
+        .map(|_| setup.raw(ACCEPT_QUERY, None, None))
+        .collect();
+    while let Some(body) = requests.next().await {
+        assert!(
+            body.contains(r#""incremental":[{"id":"0","data":{"name":"Uri Goldshtein"}}]"#),
+            "{body}"
+        );
+    }
+}
