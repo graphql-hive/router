@@ -850,7 +850,20 @@ pub async fn execute_pipeline<'exec>(
                 .as_deref()
                 .and_then(|query| {
                     let flat = !supergraph.snapshot.options.query_planner.defer;
-                    fast.plan_with(query, &supergraph.snapshot.supergraph_state, labels, flat)
+                    let deny = denied
+                        .as_ref()
+                        .map(|d| move |ty: &str, field: Option<&str>| d.denies(ty, field));
+                    fast.exposed_plan(
+                        query,
+                        graphql_params.operation_name.as_deref(),
+                        &supergraph.snapshot.supergraph_state,
+                        labels,
+                        flat,
+                        deny.as_ref()
+                            .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
+                        &rejected_fields,
+                        Some(&normalize_payload.parsed),
+                    )
                 })
                 .ok_or_else(|| not_ported("showing this operation's plan"))?;
             let json = sonic_rs::to_vec(&plan)

@@ -97,6 +97,50 @@ mod authorization_directives_in_filter_mode_e2e_tests {
         "#);
     }
 
+    /// The exposed plan is the plan the request runs: the denied `me` isn't asked of accounts
+    #[ntex::test]
+    async fn exposed_plan_leaves_out_denied_fields() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph-authz.graphql
+                query_planner:
+                    allow_expose: true
+                jwt:
+                    enabled: true
+                    require_authentication: false
+                    jwks_providers:
+                        - source: file
+                          path: jwks.rsa512.json
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                "{ me { id name } topProducts(first: 1) { upc } }",
+                None,
+                some_header_map! {
+                    http::header::HeaderName::from_static(
+                        hive_router::pipeline::execution::EXPOSE_QUERY_PLAN_HEADER.as_str()
+                    ) => "true"
+                },
+            )
+            .await;
+        assert!(res.status().is_success(), "Expected 200 OK");
+        let body = res.json_body_string_pretty().await;
+        assert!(subgraphs.get_requests_log("accounts").is_none_or(|r| r.is_empty()));
+        assert!(body.contains("\"queryPlan\""), "{body}");
+        assert!(body.contains("\"products\""), "{body}");
+        assert!(!body.contains("\"accounts\""), "{body}");
+    }
+
     /// Verifies that an unauthenticated request to a field protected by `@authenticated`
     /// results in an error and the field being nulled.
     /// This test makes sure that filtered queries with empty selection sets are handled correctly.

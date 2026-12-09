@@ -211,6 +211,24 @@ impl FastSchema {
         labels: u64,
         flat_defer: bool,
     ) -> Option<QueryPlan<Planning>> {
+        self.exposed_plan(query, None, supergraph, labels, flat_defer, None, &[], None)
+    }
+
+    /// `plan_with` for a request: the operation called `name`, without what authorization
+    /// `denied` it or what the plugins' filters took out (`rejected`, see `program`), so it shows
+    /// what the request runs
+    #[allow(clippy::too_many_arguments)]
+    pub fn exposed_plan(
+        &self,
+        query: &str,
+        name: Option<&str>,
+        supergraph: &SupergraphState,
+        labels: u64,
+        flat_defer: bool,
+        denied: Option<op::Denied<'_>>,
+        rejected: &[u32],
+        parsed: Option<&super::planner::doc::Parsed>,
+    ) -> Option<QueryPlan<Planning>> {
         // not yet: `@defer` as its own plan nodes
         if !flat_defer && query.contains("@defer") {
             return None;
@@ -227,7 +245,21 @@ impl FastSchema {
             held = self.schema_on(labels)?;
             &*held
         };
-        let op = op::parse(query, s).ok()?;
+        let held_doc;
+        let doc = match parsed.filter(|p| p.text() == query) {
+            Some(parsed) => parsed.doc(),
+            None => {
+                held_doc = super::planner::doc::parse(query).ok()?;
+                &held_doc
+            }
+        };
+        let mut op = op::from_doc(doc, s, name).ok()?;
+        if let Some(denied) = denied {
+            op.masked = op::mask_fields(s, &op, denied);
+        }
+        if !rejected.is_empty() {
+            op::mask_written(&mut op, doc, rejected);
+        }
         if op.subscription {
             return None;
         }
