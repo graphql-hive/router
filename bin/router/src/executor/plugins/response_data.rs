@@ -27,6 +27,7 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::executor::execution::plan::Run;
+use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{Entry, EntryKind};
 use crate::executor::projection::response::{
     self, entry_key, object_type, valid_enum, visible_entries, Change, Patch, PatchKey,
@@ -35,6 +36,7 @@ use crate::executor::response::graphql_error::{
     GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment,
 };
 use crate::executor::response::storage::Cell;
+use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::TypeId;
 
 /// What kind of JSON value a value is
@@ -93,6 +95,9 @@ struct Edits {
 pub struct ResponseData<'exec> {
     source: Source<'exec>,
     edits: Edits,
+    /// Fields the router nulls when it writes the response (authorization, plugin filters):
+    /// the views show them as null too
+    rejected: Option<&'exec Trie<'exec>>,
 }
 
 // one per request with plugins, moved a couple of times: boxing it would cost more
@@ -104,10 +109,11 @@ enum Source<'exec> {
 }
 
 impl<'exec> ResponseData<'exec> {
-    pub(crate) fn new(run: Run<'exec, 'static>) -> Self {
+    pub(crate) fn new(run: Run<'exec, 'static>, rejected: Option<&'exec Trie<'exec>>) -> Self {
         Self {
             source: Source::Run(run),
             edits: Edits::default(),
+            rejected,
         }
     }
 
@@ -115,6 +121,7 @@ impl<'exec> ResponseData<'exec> {
         Self {
             source: Source::Local(json),
             edits: Edits::default(),
+            rejected: None,
         }
     }
 
@@ -142,7 +149,7 @@ impl<'exec> ResponseData<'exec> {
         }
     }
 
-    fn root_obj(&self) -> Option<Obj> {
+    fn root_obj(&self) -> Option<Obj<'exec>> {
         if change_at(&self.edits.patches, &[]).is_some() {
             return None;
         }
@@ -155,6 +162,7 @@ impl<'exec> ResponseData<'exec> {
             ty: run.program.root_ty,
             first,
             path: Vec::new(),
+            rejected: self.rejected.map(|trie| (trie, PathIndex::root())),
         })
     }
 
@@ -205,7 +213,7 @@ impl<'exec> ResponseData<'exec> {
         let Source::Run(run) = &self.source else {
             return;
         };
-        walk(run, &mut self.edits, root, &mut visit);
+        walk(run, self.rejected, &mut self.edits, root, &mut visit);
     }
 
     /// The data as JSON, what the client gets under `data` with the changes so far. It writes
@@ -217,15 +225,16 @@ impl<'exec> ResponseData<'exec> {
         };
         let mut out = Vec::new();
         let patches = tree(&self.edits.patches);
-        response::data(run, None, patches.as_ref(), &mut out);
+        response::data(run, self.rejected, patches.as_ref(), &mut out);
         out
     }
 }
 
-fn walk(
-    run: &Run<'_, 'static>,
+fn walk<'r>(
+    run: &'r Run<'r, 'static>,
+    trie: Option<&'r Trie<'r>>,
     edits: &mut Edits,
-    obj: Obj,
+    obj: Obj<'r>,
     visit: &mut dyn FnMut(&mut ObjectMut<'_>),
 ) {
     visit(&mut ObjectMut {
@@ -245,13 +254,14 @@ fn walk(
     for value in view.fields() {
         objects_in(value, &mut next);
     }
+    let next: Vec<Obj<'r>> = next.into_iter().map(|obj| obj.with_trie(trie)).collect();
     for obj in next {
-        walk(run, edits, obj, visit);
+        walk(run, trie, edits, obj, visit);
     }
 }
 
 /// The objects in `value`, lists flattened
-fn objects_in(value: ValueRef<'_>, out: &mut Vec<Obj>) {
+fn objects_in<'a>(value: ValueRef<'a>, out: &mut Vec<Obj<'a>>) {
     if let Some(obj) = value.as_object() {
         out.push(obj.obj);
         return;
@@ -303,13 +313,31 @@ fn with_key(path: &[PatchKey], key: PatchKey) -> Vec<PatchKey> {
     path
 }
 
+/// Where a value is in the rejected paths, `None` when nothing under it is rejected
+type Rejected<'a> = Option<(&'a Trie<'a>, PathIndex)>;
+
 /// An object in the run
 #[derive(Clone)]
-struct Obj {
+struct Obj<'a> {
     layout: u32,
     ty: TypeId,
     first: u32,
     path: Vec<PatchKey>,
+    rejected: Rejected<'a>,
+}
+
+impl Obj<'_> {
+    /// The same object, its place in the rejected paths kept, borrowing `trie` instead: a view's
+    /// objects borrow the changes too, this lets them go
+    fn with_trie<'b>(self, trie: Option<&'b Trie<'b>>) -> Obj<'b> {
+        Obj {
+            layout: self.layout,
+            ty: self.ty,
+            first: self.first,
+            path: self.path,
+            rejected: self.rejected.and_then(|(_, at)| Some((trie?, at))),
+        }
+    }
 }
 
 /// A value in the run: a field's, or an item of a list at `level`
@@ -321,6 +349,7 @@ struct Val<'a> {
     /// The type of the object the field is on, for `__typename`
     parent: TypeId,
     path: Vec<PatchKey>,
+    rejected: Rejected<'a>,
 }
 
 /// What a value is written as
@@ -337,18 +366,34 @@ enum Resolved<'a> {
     ScalarList,
 }
 
-fn field<'a>(run: &Run<'a, 'static>, obj: &Obj, e: &'a Entry) -> Val<'a> {
-    let cell = if e.field == crate::fast_exec::program::NO_FIELD || e.kind == EntryKind::Typename {
-        Cell::Missing
-    } else {
-        run.arena.cells[(obj.first + e.field as u32) as usize]
-    };
+fn field<'a>(run: &Run<'a, 'static>, obj: &Obj<'a>, e: &'a Entry) -> Val<'a> {
+    let mut cell =
+        if e.field == crate::fast_exec::program::NO_FIELD || e.kind == EntryKind::Typename {
+            Cell::Missing
+        } else {
+            run.arena.cells[(obj.first + e.field as u32) as usize]
+        };
+    // same lookups as the writer: the field under the object, and under a fragment on its type
+    let mut below = None;
+    if let Some((trie, at)) = obj.rejected {
+        let typed = trie
+            .find_segment_at_position(at, PathSegment::Fragment(run.schema.type_name(obj.ty)))
+            .map(|(i, _)| i);
+        for pos in [Some(at), typed].into_iter().flatten() {
+            match trie.find_segment_at_position(pos, PathSegment::Field(entry_key(e))) {
+                Some((_, true)) => cell = Cell::Missing,
+                Some((child, false)) => below = Some((trie, child)),
+                None => {}
+            }
+        }
+    }
     Val {
         e,
         cell,
         level: 0,
         parent: obj.ty,
         path: with_key(&obj.path, PatchKey::Key(entry_key(e).into())),
+        rejected: below,
     }
 }
 
@@ -398,7 +443,7 @@ fn resolve<'a>(
 pub struct ObjectRef<'a> {
     run: &'a Run<'a, 'static>,
     patches: &'a Patches,
-    obj: Obj,
+    obj: Obj<'a>,
 }
 
 impl<'a> ObjectRef<'a> {
@@ -495,6 +540,7 @@ fn item<'a>(
         level: list.level + 1,
         parent: list.parent,
         path: with_key(&list.path, PatchKey::Index(index as u32)),
+        rejected: list.rejected,
     })
 }
 
@@ -597,6 +643,7 @@ impl<'a> ValueRef<'a> {
                 ty,
                 first,
                 path: self.val.path.clone(),
+                rejected: self.val.rejected,
             },
         })
     }
@@ -624,7 +671,7 @@ impl<'a> ValueRef<'a> {
 pub struct ObjectMut<'a> {
     run: &'a Run<'a, 'static>,
     edits: &'a mut Edits,
-    obj: Obj,
+    obj: Obj<'a>,
 }
 
 impl<'a> ObjectMut<'a> {
@@ -797,7 +844,8 @@ impl<'a> ValueMut<'a> {
     }
 
     pub fn as_object_mut(&mut self) -> Option<ObjectMut<'_>> {
-        let obj = self.view().as_object()?.obj;
+        let trie = self.val.rejected.map(|(trie, _)| trie);
+        let obj = self.view().as_object()?.obj.with_trie(trie);
         Some(ObjectMut {
             run: self.run,
             edits: self.edits,
@@ -807,7 +855,8 @@ impl<'a> ValueMut<'a> {
 
     /// Like [`as_object_mut`](Self::as_object_mut), keeping the borrow this value has
     pub fn into_object_mut(self) -> Option<ObjectMut<'a>> {
-        let obj = self.view().as_object()?.obj;
+        let trie = self.val.rejected.map(|(trie, _)| trie);
+        let obj = self.view().as_object()?.obj.with_trie(trie);
         Some(ObjectMut {
             run: self.run,
             edits: self.edits,

@@ -5,11 +5,13 @@
 //! a fragment applies to (`Layout::anchors`) is announced as a pending part.
 
 use crate::executor::execution::plan::{write_cell_raw, Run};
+use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, NO_DUP};
 use crate::executor::projection::response::{entry_key, object_type, put, valid_enum};
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
 use crate::fast_exec::program::{json_string, DEFER_ATOM, NO_FIELD};
+use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 
 /// Which incremental delivery format the client asked for.
@@ -30,6 +32,8 @@ pub(crate) struct Instance {
     layout: u32,
     ty: TypeId,
     first: u32,
+    /// Where its object is in the rejected paths, `None` when nothing under it is
+    rejected_at: Option<PathIndex>,
 }
 
 impl Instance {
@@ -55,12 +59,13 @@ pub(crate) struct Written {
 }
 
 /// The primary part's `data`
-pub(crate) fn primary(run: &Run, out: &mut Vec<u8>) -> Written {
-    let mut w = PartWriter::new(run, NONE, Vec::new());
+pub(crate) fn primary(run: &Run, rejected: Option<&Trie>, out: &mut Vec<u8>) -> Written {
+    let mut w = PartWriter::new(run, rejected, NONE, Vec::new());
     match run.root {
         Cell::Object { first, .. } => {
             let (layout, ty) = (run.program.root_layout, run.program.root_ty);
-            if w.object(layout, ty, first, out).is_err() {
+            let at = rejected.map(|_| PathIndex::root());
+            if w.object(layout, ty, first, at, out).is_err() {
                 out.extend_from_slice(b"null");
             }
         }
@@ -70,10 +75,17 @@ pub(crate) fn primary(run: &Run, out: &mut Vec<u8>) -> Written {
 }
 
 /// A deferred part's `data`, its object's fields
-pub(crate) fn part(run: &Run, at: &Instance, out: &mut Vec<u8>) -> Result<Written, Failed> {
-    let mut w = PartWriter::new(run, at.block, at.path.clone());
+pub(crate) fn part(
+    run: &Run,
+    rejected: Option<&Trie>,
+    at: &Instance,
+    out: &mut Vec<u8>,
+) -> Result<Written, Failed> {
+    let mut w = PartWriter::new(run, rejected, at.block, at.path.clone());
     let mark = out.len();
-    if w.object(at.layout, at.ty, at.first, out).is_err() {
+    if w.object(at.layout, at.ty, at.first, at.rejected_at, out)
+        .is_err()
+    {
         out.truncate(mark);
         return Err(Failed);
     }
@@ -91,6 +103,8 @@ enum Status {
 
 struct PartWriter<'r, 'p, 's> {
     run: &'r Run<'p, 's>,
+    /// Fields written as null whatever the run has: authorization's and plugin filters'
+    rejected: Option<&'r Trie<'r>>,
     /// The part being written, `NONE` for the primary one
     ctx: u32,
     path: Vec<u8>,
@@ -101,9 +115,10 @@ struct PartWriter<'r, 'p, 's> {
 }
 
 impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
-    fn new(run: &'r Run<'p, 's>, ctx: u32, path: Vec<u8>) -> Self {
+    fn new(run: &'r Run<'p, 's>, rejected: Option<&'r Trie<'r>>, ctx: u32, path: Vec<u8>) -> Self {
         PartWriter {
             run,
+            rejected,
             ctx,
             path,
             found: Vec::new(),
@@ -165,7 +180,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     }
 
     /// The fragments in `l` that make parts nested right in this one
-    fn announce(&mut self, l: &Layout, layout: u32, ty: TypeId, first: u32) {
+    fn announce(&mut self, l: &Layout, layout: u32, ty: TypeId, first: u32, at: Option<PathIndex>) {
         let program = self.run.program;
         let s = &self.run.s;
         for a in l.anchors.iter() {
@@ -196,19 +211,35 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     layout,
                     ty,
                     first,
+                    rejected_at: at,
                 });
             }
         }
     }
 
-    fn object(&mut self, layout: u32, ty: TypeId, first: u32, out: &mut Vec<u8>) -> Result<(), ()> {
+    /// `at`: where the object is in the rejected paths, `None` when nothing under it is
+    fn object(
+        &mut self,
+        layout: u32,
+        ty: TypeId,
+        first: u32,
+        at: Option<PathIndex>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ()> {
         let program = self.run.program;
         let l: &Layout = &program.layouts[layout as usize];
         let mark = out.len();
         let found_mark = self.found.len();
         if !l.anchors.is_empty() {
-            self.announce(l, layout, ty, first);
+            self.announce(l, layout, ty, first, at);
         }
+        // a fragment segment names the object's own type, same as the plain writer
+        let typed = match (self.rejected, at) {
+            (Some(trie), Some(at)) => trie
+                .find_segment_at_position(at, PathSegment::Fragment(self.run.schema.type_name(ty)))
+                .map(|(i, _)| i),
+            _ => None,
+        };
         // keys an earlier part wrote at some place, and keys written here
         let mut sent = vec![false; l.dups as usize];
         let mut written = vec![false; l.dups as usize];
@@ -251,15 +282,25 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 self.owned += 1;
                 continue;
             }
-            let cell = if e.field == NO_FIELD {
+            let mut cell = if e.field == NO_FIELD {
                 Cell::Missing
             } else {
                 self.run.arena.cells[(first + e.field as u32) as usize]
             };
+            let mut below = None;
+            if let (Some(trie), Some(at)) = (self.rejected, at) {
+                for pos in [Some(at), typed].into_iter().flatten() {
+                    match trie.find_segment_at_position(pos, PathSegment::Field(entry_key(e))) {
+                        Some((_, true)) => cell = Cell::Missing,
+                        Some((child, false)) => below = Some(child),
+                        None => {}
+                    }
+                }
+            }
             let path_mark = self.path.len();
             self.path.extend_from_slice(b",");
             json_string(&mut self.path, entry_key(e));
-            let result = self.value(e, cell, 0, status == Status::Sent, out);
+            let result = self.value(e, cell, 0, status == Status::Sent, below, out);
             self.path.truncate(path_mark);
             if result.is_err() {
                 out.truncate(mark);
@@ -282,13 +323,15 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         Ok(())
     }
 
-    /// `sent`: an earlier part wrote this value, a null under it can't stop here
+    /// `sent`: an earlier part wrote this value, a null under it can't stop here. `at`: where
+    /// it is in the rejected paths
     fn value(
         &mut self,
         e: &Entry,
         cell: Cell,
         level: u8,
         sent: bool,
+        at: Option<PathIndex>,
         out: &mut Vec<u8>,
     ) -> Result<(), ()> {
         let non_null = !sent && e.non_null & (1 << level) != 0;
@@ -313,7 +356,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     let path_mark = self.path.len();
                     self.path.push(b',');
                     self.path.extend_from_slice(i.to_string().as_bytes());
-                    let result = self.value(e, item, level + 1, sent, out);
+                    let result = self.value(e, item, level + 1, sent, at, out);
                     self.path.truncate(path_mark);
                     if result.is_err() {
                         out.truncate(mark);
@@ -332,7 +375,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     return null(out);
                 };
                 let mark = out.len();
-                match self.object(layout, ty, first, out) {
+                match self.object(layout, ty, first, at, out) {
                     Ok(()) => Ok(()),
                     Err(()) if sent => Err(()),
                     Err(()) => {
@@ -384,6 +427,8 @@ type Delivered = (Pending, Option<Vec<u8>>);
 /// waiting for their part.
 pub(crate) struct Incremental<'a> {
     format: IncrementalFormat,
+    /// Fields written as null whatever the run has: authorization's and plugin filters'
+    pub(crate) rejected: Option<&'a Trie<'a>>,
     pub(crate) primary_sent: bool,
     /// Merges `extensions` bodies into a part's `extensions` (true for the primary part)
     pub(crate) merge: Option<&'a Merge<'a>>,
@@ -437,6 +482,7 @@ impl<'a> Incremental<'a> {
         all[0] = errors;
         Incremental {
             format,
+            rejected: None,
             merge: None,
             extensions: vec![Vec::new(); blocks + 1],
             extensions_seen: 0,
@@ -588,7 +634,7 @@ impl<'a> Incremental<'a> {
     /// list indexes on the way counted
     fn matched_len(run: &Run, layout: u32, part: u32, path: &[Seg]) -> usize {
         let program = run.program;
-        let w = PartWriter::new(run, part, Vec::new());
+        let w = PartWriter::new(run, None, part, Vec::new());
         let mut layout = Some(layout);
         let mut matched = 0;
         for (n, segment) in path.iter().enumerate() {
@@ -650,7 +696,7 @@ impl<'a> Incremental<'a> {
 
     fn primary(&mut self, run: &Run, hooks: Option<&mut Hooks<'_>>) -> Option<Vec<u8>> {
         let mut body = b"{\"data\":".to_vec();
-        let written = primary(run, &mut body);
+        let written = primary(run, self.rejected, &mut body);
         self.announce(written.found);
         // an error on a field a part delivers goes with that part
         let mut errors = Vec::new();
@@ -730,7 +776,7 @@ impl<'a> Incremental<'a> {
         let mut delivered: Vec<Delivered> = Vec::with_capacity(ready.len());
         for mut p in ready {
             let mut data = Vec::new();
-            match part(run, &p.at, &mut data) {
+            match part(run, self.rejected, &p.at, &mut data) {
                 Ok(written) => {
                     for _ in 0..written.enum_errors {
                         p.errors.push(enum_error());

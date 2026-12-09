@@ -64,6 +64,7 @@ pub struct PlannedRequest<'req> {
 }
 
 /// A segment of a rejected path, owned: a response key, or a fragment's type condition
+#[derive(Clone)]
 pub enum RejectedSegment {
     Field(String),
     Fragment(String),
@@ -245,6 +246,11 @@ pub async fn execute_plan<'exec>(
                 },
                 demand_control: planned_request.demand_control.clone(),
                 variable_payload: planned_request.variable_payload.clone(),
+                rejected: planned_request
+                    .rejected
+                    .as_ref()
+                    .map(|(paths, _)| paths.clone())
+                    .unwrap_or_default(),
                 errors: planned_request
                     .rejected
                     .iter()
@@ -542,7 +548,7 @@ pub(crate) fn defer_end_hooks<'exec>(
 }
 
 /// Rejected paths as the trie takes them
-fn segments(paths: &[Vec<RejectedSegment>]) -> Vec<Vec<PathSegment<'_>>> {
+pub(crate) fn segments(paths: &[Vec<RejectedSegment>]) -> Vec<Vec<PathSegment<'_>>> {
     paths
         .iter()
         .map(|path| {
@@ -596,7 +602,7 @@ fn finish_with_plugins<'exec>(
     cost: Option<DemandControlCost>,
     state: &'exec PluginRequestState<'exec>,
     masking: Option<&ErrorMaskingRuntime>,
-    rejected: Option<&Trie>,
+    rejected: Option<&'exec Trie<'exec>>,
     response_header_sink: &ResponseHeaderSink,
 ) -> PlanExecutionOutput {
     let run_errors = &executed.run.s.errors;
@@ -620,7 +626,7 @@ fn finish_with_plugins<'exec>(
     if !callbacks.is_empty() {
         let size = executed.run.arena.bodies.iter().map(|b| b.len()).sum();
         let mut payload = OnExecuteEndHookPayload {
-            data: ResponseData::new(executed.run),
+            data: ResponseData::new(executed.run, rejected),
             errors,
             extensions,
             request_context: state.request_context.for_plugin::<hooks::OnExecute>(),

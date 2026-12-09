@@ -1787,6 +1787,8 @@ pub(crate) struct DeferRun {
     pub(crate) deadline: Option<std::time::Instant>,
     /// Errors from before the run (authorization's), masked
     pub(crate) errors: Vec<GraphQLError>,
+    /// The fields those errors are for, written as null whatever the run has
+    pub(crate) rejected: Vec<Vec<crate::pipeline::execution::RejectedSegment>>,
     pub(crate) response_header_sink: ResponseHeaderSink,
     pub(crate) plugins: Option<crate::pipeline::execution::DeferPlugins>,
     /// `graphql.operation`, kept open until the last part like `graphql.execute`
@@ -1869,7 +1871,11 @@ pub(crate) async fn defer_query_plan(
         }
         let mut status = StatusCode::OK;
         let mut early = None;
+        let segments = crate::pipeline::execution::segments(&d.rejected);
+        let rejected =
+            (!segments.is_empty()).then(|| crate::pipeline::trie::Trie::from_paths(&segments));
         let mut incremental = Incremental::new(d.format, d.program.blocks.len(), errors);
+        incremental.rejected = rejected.as_ref();
         let extensions_plan = &*d.shared_state.extensions_plan;
         let query_plan = d.query_plan.as_deref();
         let merge = |bodies: &[(Bytes, u32, u32)], primary: bool| {
@@ -1933,7 +1939,10 @@ pub(crate) async fn defer_query_plan(
                 // the cost so far, the rest comes after the head is out
                 if let Some(dc) = d.demand_control.as_deref() {
                     let vars = &d.variable_payload.variables_map;
-                    dc.apply_expose_headers(&mut headers, actual_cost(run, cost, dc, vars, None));
+                    dc.apply_expose_headers(
+                        &mut headers,
+                        actual_cost(run, cost, dc, vars, rejected.as_ref()),
+                    );
                 }
                 cache_control::forbid(&mut headers);
                 sink.store(headers);
@@ -2011,7 +2020,8 @@ pub(crate) async fn defer_query_plan(
         // the cost of every part, for the telemetry
         if let Some(dc) = d.demand_control.as_deref() {
             executed.run.s.eff.fill(NONE);
-            let actual = executed.actual_cost(dc, &d.variable_payload.variables_map, None);
+            let actual =
+                executed.actual_cost(dc, &d.variable_payload.variables_map, rejected.as_ref());
             dc.report_telemetry(actual, name.as_deref(), &d.operation_span);
         }
     };

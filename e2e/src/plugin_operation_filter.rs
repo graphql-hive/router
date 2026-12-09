@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod plugin_operation_filter_e2e_tests {
-    use crate::testkit::{ClientResponseExt, TestRouter, TestSubgraphs};
+    use crate::testkit::{some_header_map, ClientResponseExt, TestRouter, TestSubgraphs};
     use hive_router::{
         async_trait,
         graphql_tools::validation::utils::ValidationError,
@@ -296,6 +296,149 @@ mod plugin_operation_filter_e2e_tests {
             json!(["Query", "User", "Product", "Product"]),
             "{body}"
         );
+    }
+
+    // takes out `Product.weight`, which the router still fetches for `shippingEstimate`, and
+    // reads it in on_execute's end
+    #[derive(Default)]
+    struct RejectedReadPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for RejectedReadPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_rejected_read"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_analysis<'exec>(
+            &'exec self,
+            payload: &mut OnGraphqlAnalysisHookPayload<'exec>,
+        ) -> OnGraphqlAnalysisHookResult {
+            payload.filter_operation(|selection| match selection {
+                Selection::Field(field)
+                    if (field.parent_type_name, field.field_name) == ("Product", "weight") =>
+                {
+                    selection.reject(GraphQLError::from_message_and_code("no weight", "DENIED"))
+                }
+                _ => selection.keep(),
+            });
+            OnGraphqlAnalysisHookResult::Proceed
+        }
+
+        async fn on_execute<'exec>(
+            &'exec self,
+            payload: OnExecuteStartHookPayload<'exec>,
+        ) -> OnExecuteStartHookResult<'exec> {
+            payload.on_end(|mut payload| {
+                let mut seen = Vec::new();
+                payload.data.walk_objects(|object| {
+                    if let Some(weight) = object.get("weight") {
+                        seen.push(weight.kind() == DataKind::Null);
+                    }
+                });
+                payload.add_extension("weight_nulls", seen);
+                payload.proceed()
+            })
+        }
+    }
+
+    #[ntex::test]
+    async fn views_show_rejected_fields_as_null() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_rejected_read:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<RejectedReadPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let body = router
+            .send_graphql_request(
+                "{ topProducts(first: 2) { weight shippingEstimate } }",
+                None,
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        // the router fetched `weight` for `shippingEstimate`, the client doesn't get it
+        let products = subgraphs.get_requests_log("products").unwrap_or_default();
+        assert!(
+            products.iter().any(
+                |r| String::from_utf8_lossy(r.body.as_deref().unwrap_or_default())
+                    .contains("weight")
+            ),
+            "weight isn't fetched, the test doesn't test anything"
+        );
+        assert_eq!(
+            body["data"]["topProducts"][0]["weight"],
+            json!(null),
+            "{body}"
+        );
+        assert_eq!(
+            body["extensions"]["weight_nulls"],
+            json!([true, true]),
+            "{body}"
+        );
+    }
+
+    // `@defer` parts have their own writer: a rejected field the router fetched for itself is
+    // null there too, in the primary part and in a deferred one
+    #[ntex::test]
+    async fn deferred_parts_leave_out_rejected_fields() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_rejected_read:
+                        enabled: true
+                defer:
+                    enabled: true
+                "#,
+            )
+            .register_plugin::<RejectedReadPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let accept = some_header_map! {
+            http::header::ACCEPT => "multipart/mixed"
+        }
+        .unwrap();
+        for query in [
+            "{ topProducts(first: 2) { weight shippingEstimate } ... @defer { me { id } } }",
+            "{ topProducts(first: 2) { upc ... @defer { weight shippingEstimate } } }",
+        ] {
+            let body = router
+                .send_graphql_request(query, None, Some(accept.clone()))
+                .await
+                .string_body()
+                .await;
+            assert!(body.contains("shippingEstimate"), "{body}");
+            let weights = body.matches("\"weight\":").count();
+            assert!(weights > 0, "{body}");
+            assert_eq!(weights, body.matches("\"weight\":null").count(), "{body}");
+        }
     }
 
     // on_execute for an operation the router answers itself: the data as JSON, no views
