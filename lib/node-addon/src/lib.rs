@@ -22,11 +22,12 @@ use crate::query_plan::{Planner, QueryPlanError, QueryPlanTask};
 pub struct JsQueryPlannerOptions {
     /// The most aliases one entity request to a subgraph may carry, like the router's
     /// `traffic_shaping.all.max_aliases_per_request`. An integer from 0 to 4294967295, where 0
-    /// counts as 1. Not supported by the planner yet: setting it fails.
+    /// counts as 1. Batch fetches are split to stay within it, and it limits the
+    /// `maxContextGroups` of fetches with context variables. No limit when missing.
     pub max_aliases_per_request: Option<f64>,
     /// `maxAliasesPerRequest` for single subgraphs, by subgraph name, like the router's
     /// `traffic_shaping.subgraphs.<name>.max_aliases_per_request`. Wins over
-    /// `maxAliasesPerRequest` for its subgraph. Not supported by the planner yet: setting it fails.
+    /// `maxAliasesPerRequest` for its subgraph.
     pub subgraph_max_aliases_per_request: Option<HashMap<String, f64>>,
     /// Folds matching object type fragments into an interface fragment even when that interface
     /// isn't the field's type, like the router's
@@ -54,17 +55,28 @@ impl QueryPlanner {
         let parsed_supergraph =
             safe_parse_schema(&supergraph_sdl).map_err(QueryPlanError::SchemaParse)?;
 
+        // capped at u32 like the router's config
+        let alias_limit = |name: &str, value: f64| {
+            if value.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&value) {
+                Ok(value as usize)
+            } else {
+                Err(napi::Error::from_reason(format!(
+                    "{name} must be an integer from 0 to {}, got {value}",
+                    u32::MAX
+                )))
+            }
+        };
+        let mut max_aliases = None;
+        let mut subgraph_max_aliases = HashMap::new();
         if let Some(options) = options {
-            // the planner doesn't split batches by alias count yet, see the router's
-            // `traffic_shaping.*.max_aliases_per_request`
-            let limited = options.max_aliases_per_request.is_some()
-                || options
-                    .subgraph_max_aliases_per_request
-                    .is_some_and(|limits| !limits.is_empty());
-            if limited {
-                return Err(napi::Error::from_reason(
-                    "maxAliasesPerRequest and subgraphMaxAliasesPerRequest aren't supported by the planner yet",
-                ));
+            max_aliases = options
+                .max_aliases_per_request
+                .map(|value| alias_limit("maxAliasesPerRequest", value))
+                .transpose()?;
+            for (subgraph, value) in options.subgraph_max_aliases_per_request.unwrap_or_default() {
+                let limit =
+                    alias_limit(&format!("subgraphMaxAliasesPerRequest.{subgraph}"), value)?;
+                subgraph_max_aliases.insert(subgraph, limit);
             }
         }
 
@@ -75,6 +87,8 @@ impl QueryPlanner {
         let planner = Planner {
             fast,
             supergraph: SupergraphState::new(&parsed_supergraph),
+            max_aliases,
+            subgraph_max_aliases,
         };
 
         let metadata = consumer_schema.schema_metadata();

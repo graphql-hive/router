@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -45,9 +45,22 @@ pub enum QueryPlanError {
 pub struct Planner {
     pub fast: FastSchema,
     pub supergraph: SupergraphState,
+    /// `maxAliasesPerRequest`, then per subgraph
+    pub max_aliases: Option<usize>,
+    pub subgraph_max_aliases: HashMap<String, usize>,
 }
 
 impl Planner {
+    /// The subgraph's alias limit, `None` without one. 0 counts as 1
+    fn alias_limit(&self, subgraph: &str) -> Option<usize> {
+        let limit = self
+            .subgraph_max_aliases
+            .get(subgraph)
+            .copied()
+            .or(self.max_aliases)?;
+        Some(limit.max(1))
+    }
+
     pub fn supergraph(&self) -> &SupergraphState {
         &self.supergraph
     }
@@ -102,11 +115,31 @@ pub fn query_plan(
     // planned and written with the rest
     let (plan, program) = planner
         .fast
-        .plan_and_program(&parsed, operation_name, planner.supergraph(), labels)
+        .plan_and_program(
+            &parsed,
+            operation_name,
+            planner.supergraph(),
+            labels,
+            &|sg| planner.alias_limit(sg).unwrap_or(usize::MAX),
+        )
         .map_err(QueryPlanError::Plan)?;
     let schema = planner.fast.schema();
+    let context_groups = program
+        .requests
+        .iter()
+        .map(|r| {
+            let ctx = r.ctx.as_ref()?;
+            if ctx.one_per_wave {
+                return Some(1);
+            }
+            // no limit for the subgraph: every group in one request
+            planner.alias_limit(&r.sg_name)?;
+            u32::try_from(ctx.waves_per_request).ok()
+        })
+        .collect();
     Ok(JsQueryPlan {
         plan,
+        context_groups,
         computed_variables: computed_variables(&program),
         projection: JsProjection {
             root_type: program.root_type.to_string(),
@@ -124,6 +157,8 @@ pub fn query_plan(
 /// both read off the router's program for the same plan.
 pub struct JsQueryPlan {
     plan: QueryPlan,
+    /// Per fetch id - 1: the most context groups one request of it carries, `None` for no limit
+    context_groups: Vec<Option<u32>>,
     computed_variables: BTreeMap<String, JsComputedVariable>,
     projection: JsProjection,
 }
@@ -142,7 +177,10 @@ impl Serialize for JsQueryPlan {
         }
         Plan {
             kind: self.plan.kind,
-            node: self.plan.node().map(JsPlanNode),
+            node: self
+                .plan
+                .node()
+                .map(|node| JsPlanNode(node, &self.context_groups)),
             computed_variables: &self.computed_variables,
             projection: &self.projection,
         }
@@ -309,9 +347,9 @@ fn selection(program: &Program, schema: &Schema, child: u32, class: u32) -> Opti
     })
 }
 
-struct JsPlanNode<'a>(&'a PlanNode);
+struct JsPlanNode<'a>(&'a PlanNode, &'a [Option<u32>]);
 
-struct JsPlanNodes<'a>(&'a [PlanNode]);
+struct JsPlanNodes<'a>(&'a [PlanNode], &'a [Option<u32>]);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -324,25 +362,25 @@ struct JsFetchNode<'a> {
     max_context_groups: Option<u32>,
 }
 
-impl<'a> From<&'a FetchNode> for JsFetchNode<'a> {
-    fn from(fetch: &'a FetchNode) -> Self {
+impl<'a> JsFetchNode<'a> {
+    fn new(fetch: &'a FetchNode, context_groups: &[Option<u32>]) -> Self {
         let contextual = !FetchContext::variables(&fetch.context).is_empty();
         Self {
             fetch,
             id: fetch.id,
             depends_on: &fetch.depends_on,
-            max_context_groups: contextual
-                .then(|| max_context_groups(fetch.operation.operation.max_context_groups()))
-                .flatten(),
+            max_context_groups: max_context_groups(contextual, fetch.id, context_groups),
         }
     }
 }
 
-/// The most context groups one request may carry, `None` when there's no limit. Configured alias
-/// limits fit in a `u32`, so only no limit gives more: `usize::MAX`, or that divided by the
-/// aliases of a batch.
-fn max_context_groups(groups: usize) -> Option<u32> {
-    u32::try_from(groups).ok()
+/// The most context groups one request of fetch `id` may carry, `None` for no limit
+fn max_context_groups(contextual: bool, id: FetchId, groups: &[Option<u32>]) -> Option<u32> {
+    let groups = groups
+        .get((id.0 as usize).wrapping_sub(1))
+        .copied()
+        .flatten();
+    groups.filter(|_| contextual)
 }
 
 #[derive(Serialize)]
@@ -404,37 +442,39 @@ enum JsTaggedPlanNode<'a> {
 impl Serialize for JsPlanNode<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
-            PlanNode::Fetch(fetch) => JsTaggedPlanNode::Fetch(fetch.as_ref().into()),
+            PlanNode::Fetch(fetch) => JsTaggedPlanNode::Fetch(JsFetchNode::new(fetch, self.1)),
             PlanNode::BatchFetch(batch) => JsTaggedPlanNode::BatchFetch(JsBatchFetchNode {
                 batch,
                 id: batch.id,
                 depends_on: &batch.depends_on,
                 completes: &batch.completes,
-                max_context_groups: batch
-                    .entity_batch
-                    .aliases
-                    .iter()
-                    .any(|alias| !FetchContext::variables(&alias.context).is_empty())
-                    .then(|| max_context_groups(batch.operation.operation.max_context_groups()))
-                    .flatten(),
+                max_context_groups: max_context_groups(
+                    batch
+                        .entity_batch
+                        .aliases
+                        .iter()
+                        .any(|alias| !FetchContext::variables(&alias.context).is_empty()),
+                    batch.id,
+                    self.1,
+                ),
             }),
             PlanNode::Sequence(sequence) => JsTaggedPlanNode::Sequence {
-                nodes: JsPlanNodes(&sequence.nodes),
+                nodes: JsPlanNodes(&sequence.nodes, self.1),
             },
             PlanNode::Parallel(parallel) => JsTaggedPlanNode::Parallel {
-                nodes: JsPlanNodes(&parallel.nodes),
+                nodes: JsPlanNodes(&parallel.nodes, self.1),
             },
             PlanNode::Flatten(flatten) => JsTaggedPlanNode::Flatten {
                 path: &flatten.path,
-                node: JsPlanNode(&flatten.node),
+                node: JsPlanNode(&flatten.node, self.1),
             },
             PlanNode::Subscription(subscription) => JsTaggedPlanNode::Subscription {
-                primary: (&subscription.primary).into(),
+                primary: JsFetchNode::new(&subscription.primary, self.1),
             },
             PlanNode::Defer(defer) => JsTaggedPlanNode::Defer {
                 primary: JsDeferPrimary {
                     subselection: &defer.primary.subselection,
-                    node: defer.primary.node.as_deref().map(JsPlanNode),
+                    node: defer.primary.node.as_deref().map(|n| JsPlanNode(n, self.1)),
                 },
                 deferred: defer
                     .deferred
@@ -444,7 +484,7 @@ impl Serialize for JsPlanNode<'_> {
                         label: &deferred.label,
                         query_path: &deferred.query_path,
                         subselection: &deferred.subselection,
-                        node: deferred.node.as_deref().map(JsPlanNode),
+                        node: deferred.node.as_deref().map(|n| JsPlanNode(n, self.1)),
                     })
                     .collect(),
             },
@@ -455,7 +495,7 @@ impl Serialize for JsPlanNode<'_> {
 
 impl Serialize for JsPlanNodes<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(JsPlanNode))
+        serializer.collect_seq(self.0.iter().map(|n| JsPlanNode(n, self.1)))
     }
 }
 

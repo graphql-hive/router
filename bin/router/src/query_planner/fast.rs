@@ -186,16 +186,7 @@ impl FastSchema {
         if let Some((name, config)) = forwarded {
             name_requests(&mut program, name, config);
         }
-        for r in program.requests.iter_mut() {
-            let n = match &r.kind {
-                crate::fast_exec::program::RequestKind::Entities(aliases) => aliases.len().max(1),
-                _ => continue,
-            };
-            let max = max_aliases(&r.sg_name);
-            if let Some(ctx) = r.ctx.as_mut() {
-                ctx.waves_per_request = (max / n).clamp(1, crate::fast_exec::program::GROUP_WAVES);
-            }
-        }
+        cap_waves(&mut program, &max_aliases);
         Ok(std::sync::Arc::new(program))
     }
 
@@ -219,7 +210,8 @@ impl FastSchema {
         flat_defer: bool,
     ) -> Option<QueryPlan<Planning>> {
         let args = (query, None, labels, flat_defer, None, &[][..], None);
-        self.with_plan(supergraph, args, |_, _, _, plan| plan).ok()
+        self.with_plan(supergraph, args, &|_| usize::MAX, |_, _, _, plan| plan)
+            .ok()
     }
 
     /// `plan_with` for a request: the operation called `name`, without what authorization
@@ -238,7 +230,7 @@ impl FastSchema {
         parsed: Option<&super::planner::doc::Parsed>,
     ) -> Result<QueryPlan, String> {
         let args = (query, name, labels, flat_defer, denied, rejected, parsed);
-        self.with_plan(supergraph, args, |_, p, _, plan| {
+        self.with_plan(supergraph, args, &|_| usize::MAX, |_, p, _, plan| {
             let plan = plan.into_executable(supergraph);
             if flat_defer || p.defers.is_empty() {
                 return plan;
@@ -249,7 +241,7 @@ impl FastSchema {
 
     /// The node addon's plan for the operation called `name`: the plan nodes, and the program
     /// built from the same plan, which says how the response is written. `@defer` is planned
-    /// as plain fetches, like `@defer` turned off.
+    /// as plain fetches, like `@defer` turned off. `max_aliases` is like `program`'s.
     /// Fails with what it doesn't cover yet, or why the operation can't be planned.
     pub fn plan_and_program(
         &self,
@@ -257,6 +249,7 @@ impl FastSchema {
         name: Option<&str>,
         supergraph: &SupergraphState,
         labels: u64,
+        max_aliases: &dyn Fn(&str) -> usize,
     ) -> Result<(QueryPlan<Planning>, crate::fast_exec::Program), String> {
         let args = (
             parsed.text(),
@@ -267,11 +260,10 @@ impl FastSchema {
             &[][..],
             Some(parsed),
         );
-        self.with_plan(supergraph, args, |s, p, requests, plan| {
-            (
-                plan,
-                crate::fast_exec::build_for(s, p, requests, false, false),
-            )
+        self.with_plan(supergraph, args, max_aliases, |s, p, requests, plan| {
+            let mut program = crate::fast_exec::build_for(s, p, requests, false, false);
+            cap_waves(&mut program, max_aliases);
+            (plan, program)
         })
     }
 
@@ -281,6 +273,7 @@ impl FastSchema {
         &self,
         supergraph: &SupergraphState,
         (query, name, labels, flat_defer, denied, rejected, parsed): PlanArgs<'_>,
+        max_aliases: &dyn Fn(&str) -> usize,
         then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request], QueryPlan<Planning>) -> R,
     ) -> Result<R, String> {
         let no = |why: &str| Err(why.to_string());
@@ -314,7 +307,7 @@ impl FastSchema {
         }
         // the planner reads context values only in entity fetches
         debug_assert!(p.fetches.iter().all(|x| x.ctx.is_empty() || x.is_entity()));
-        let requests = print::requests(&p);
+        let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
 
         // the request each fetch went into
         let mut owner = vec![0u32; p.fetches.len()];
@@ -484,6 +477,21 @@ const REQUIRES: &str = "a fetch's requires can't be written as a selection";
 
 /// `exposed_plan`'s arguments: query, operation name, labels, flat `@defer`, denied, rejected,
 /// the parse
+/// How many @fromContext waves one request of each entity call carries: every wave repeats
+/// all of the request's aliases, so the subgraph's alias limit divided by them
+fn cap_waves(program: &mut crate::fast_exec::Program, max_aliases: &dyn Fn(&str) -> usize) {
+    for r in program.requests.iter_mut() {
+        let n = match &r.kind {
+            crate::fast_exec::program::RequestKind::Entities(aliases) => aliases.len().max(1),
+            _ => continue,
+        };
+        let max = max_aliases(&r.sg_name);
+        if let Some(ctx) = r.ctx.as_mut() {
+            ctx.waves_per_request = (max / n).clamp(1, crate::fast_exec::program::GROUP_WAVES);
+        }
+    }
+}
+
 type PlanArgs<'a> = (
     &'a str,
     Option<&'a str>,

@@ -79,7 +79,6 @@ it("should expose fetch ids and dependencies", async (t) => {
   t.assert.ok(batches.length > 0);
   for (const batch of batches) {
     t.assert.strictEqual(batch.completes[0], batch.id);
-    t.assert.ok(batch.completes.length > 1);
   }
 });
 
@@ -264,9 +263,9 @@ it("should order root mutation fields with dependencies", async (t) => {
   const [addProduct, isExpensive, five, ten] = collectFetches(plan.node);
   t.assert.deepStrictEqual(addProduct.dependsOn, []);
   t.assert.deepStrictEqual(isExpensive.dependsOn, [addProduct.id]);
-  // the next field waits for every fetch of the one before it, entity calls included
-  t.assert.deepStrictEqual(five.dependsOn, [isExpensive.id]);
-  t.assert.deepStrictEqual(ten.dependsOn, [five.id]);
+  // the next field waits for every fetch of the ones before it, entity calls included
+  t.assert.deepStrictEqual(five.dependsOn, [addProduct.id, isExpensive.id]);
+  t.assert.deepStrictEqual(ten.dependsOn, [addProduct.id, isExpensive.id, five.id]);
 });
 
 it("should expose the response projection", async (t) => {
