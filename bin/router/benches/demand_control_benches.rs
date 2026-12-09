@@ -4,24 +4,17 @@ use hive_router::executor::execution::demand_control::{
     compile_actual_subgraph_cost_plan, estimate_actual_subgraph_response_cost_with_compiled_plan,
 };
 use hive_router::executor::response::value::Value;
-use hive_router::query_planner::ast::{document::Document, normalization::normalize_operation};
+use hive_router::query_planner::planner::doc;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
-use hive_router::query_planner::utils::parsing::{parse_operation, parse_schema};
+use hive_router::query_planner::utils::parsing::parse_schema;
 use std::hint::black_box;
 
 fn build_subgraph_operation(
     supergraph_sdl: &str,
     operation_str: &str,
-) -> (SupergraphState, Document) {
+) -> (SupergraphState, String) {
     let schema = parse_schema(supergraph_sdl);
-    let supergraph_state = SupergraphState::new(&schema);
-    let normalized =
-        normalize_operation(&supergraph_state, &parse_operation(operation_str), None).unwrap();
-    let document = Document {
-        operation: normalized.operation,
-        fragments: vec![],
-    };
-    (supergraph_state, document)
+    (SupergraphState::new(&schema), operation_str.to_string())
 }
 
 fn demand_control_benchmarks(c: &mut Criterion) {
@@ -50,8 +43,11 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         }
         "#,
     );
-    let nested_compiled_plan =
-        compile_actual_subgraph_cost_plan(&nested_operation, &nested_supergraph_state);
+    let nested_compiled_plan = compile_actual_subgraph_cost_plan(
+        &doc::parse(&nested_operation).unwrap(),
+        "Query",
+        &nested_supergraph_state,
+    );
     let nested_response: Value<'static> = sonic_rs::from_str(
         r#"{
             "products": [
@@ -99,8 +95,11 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         }
         "#,
     );
-    let entities_compiled_plan =
-        compile_actual_subgraph_cost_plan(&entities_operation, &entities_supergraph_state);
+    let entities_compiled_plan = compile_actual_subgraph_cost_plan(
+        &doc::parse(&entities_operation).unwrap(),
+        "Query",
+        &entities_supergraph_state,
+    );
     let entities_response: Value<'static> = sonic_rs::from_str(
         r#"{
             "_entities": [
@@ -148,18 +147,12 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         "#,
     );
     let batch_supergraph_state = SupergraphState::new(&schema);
-    let normalized = normalize_operation(
+    let batch_operation = batch_op_str.to_string();
+    let batch_compiled_plan = compile_actual_subgraph_cost_plan(
+        &doc::parse(&batch_operation).unwrap(),
+        "Query",
         &batch_supergraph_state,
-        &parse_operation(batch_op_str),
-        None,
-    )
-    .unwrap();
-    let batch_operation = Document {
-        operation: normalized.operation,
-        fragments: vec![],
-    };
-    let batch_compiled_plan =
-        compile_actual_subgraph_cost_plan(&batch_operation, &batch_supergraph_state);
+    );
     let batch_response: Value<'static> = sonic_rs::from_str(
         r#"{
             "_e0": [
