@@ -1,70 +1,59 @@
-use super::*;
-use crate::testkit::ResponseLike;
+use sonic_rs::json;
+
+use crate::testkit::{some_header_map, ClientResponseExt, ResponseLike, TestRouter, TestSubgraphs};
 
 #[ntex::test]
-async fn connectors_layer_header_rules_before_encoding_the_body() {
+async fn should_layer_header_rules_before_encoding_the_body() {
     let upstream = TestSubgraphs::builder()
-        .with_on_request(|req| {
-            let observed = |name: &str| {
-                req.headers
-                    .get_all(name)
-                    .iter()
-                    .map(|value| value.to_str().unwrap().to_owned())
-                    .collect::<Vec<_>>()
-            };
+        .with_on_request(|_| {
             Some(ResponseLike::new(
                 http::StatusCode::OK,
-                Some(
-                    json!({
-                        "values": observed("x-shared"),
-                        "subgraph": observed("x-subgraph"),
-                        "legacy": observed("x-legacy"),
-                        "graph": observed("x-graphql-only"),
-                        "acceptEncoding": observed("accept-encoding"),
-                        "contentType": observed("content-type"),
-                        "body": req.body.as_deref().map(|body| std::str::from_utf8(body).unwrap()),
-                    })
-                    .to_string(),
-                )
-                .map(|body| serde_json::to_string(&body).unwrap()),
-                Some(http::HeaderMap::from_iter([(
-                    http::header::SET_COOKIE,
-                    http::HeaderValue::from_static("private=1"),
-                )])),
+                Some(r#""updated""#.into()),
+                some_header_map! { http::header::SET_COOKIE => "private=1" },
             ))
         })
         .build()
         .start()
         .await;
-    let router = runtime(
-        &upstream.url(),
-        r#"
-headers:
-  all:
-    request:
-      - insert: { name: x-graphql-only, value: private }
-    response:
-      - propagate: { named: set-cookie, algorithm: append }
-  connector:
-    all:
-      request:
-        - insert: { name: x-shared, value: default }
-        - insert: { name: x-legacy, value: remove }
-    sources:
-      warehouse.warehouse:
-        request:
-          - remove: { named: x-legacy }
-          - propagate:
-              named: [x-part-one]
-              matching: ['^x-part-', '^host$', '^accept', '^content-type$']
-              exclude: ['^x-part-no$']
-              rename: x-shared
-          - propagate: { named: x-missing, rename: x-shared }
-          - insert: { name: x-subgraph, expression: '.subgraph.name' }
-          - insert: { name: content-type, value: application/x-www-form-urlencoded }
-"#,
-    )
-    .await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+
+            headers:
+              all:
+                request:
+                  - insert: { name: x-graphql-only, value: private }
+                response:
+                  - propagate: { named: set-cookie, algorithm: append }
+              connector:
+                all:
+                  request:
+                    - insert: { name: x-shared, value: default }
+                    - insert: { name: x-legacy, value: remove }
+                sources:
+                  warehouse.warehouse:
+                    request:
+                      - remove: { named: x-legacy }
+                      - propagate:
+                          named: [x-part-one]
+                          matching: ['^x-part-', '^host$', '^accept', '^content-type$']
+                          exclude: ['^x-part-no$']
+                          rename: x-shared
+                      - propagate: { named: x-missing, rename: x-shared }
+                      - insert: { name: x-subgraph, expression: '.subgraph.name' }
+                      - insert: { name: content-type, value: application/x-www-form-urlencoded }
+            "#,
+        )
+        .with_subgraphs(&upstream)
+        .build()
+        .start()
+        .await;
     let response = router
         .serv()
         .post(router.graphql_path())
@@ -78,19 +67,36 @@ headers:
         .await
         .unwrap();
     assert!(!response.headers().contains_key(http::header::SET_COOKIE));
-    let response: Value = serde_json::from_str(&response.json_body().await.to_string()).unwrap();
-    let mut body: Value =
-        serde_json::from_str(response["data"]["update"].as_str().unwrap()).unwrap();
-    body["values"]
-        .as_array_mut()
-        .unwrap()
-        .sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    insta::assert_snapshot!(response.json_body_string_pretty().await, @r#"
+    {
+      "data": {
+        "update": "updated"
+      }
+    }
+    "#);
+
+    let requests = upstream.get_requests_log("v1/catalog/update").unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one connector request, got {}", requests.len());
+    };
+    let values = |name: &str| {
+        request
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut shared = values("x-shared");
+    shared.sort_unstable();
+    assert_eq!(shared, ["a", "b", "c"]);
+    assert_eq!(values("x-subgraph"), ["warehouse"]);
     assert_eq!(
-        body,
-        json!({
-            "values": ["a","b","c"], "subgraph": ["warehouse"], "legacy": [], "graph": [],
-            "contentType": ["application/x-www-form-urlencoded"],
-            "acceptEncoding": ["gzip, deflate, br, zstd"], "body": "id=a+b"
-        })
+        values("content-type"),
+        ["application/x-www-form-urlencoded"]
     );
+    assert_eq!(values("accept-encoding"), ["gzip, deflate, br, zstd"]);
+    assert!(!request.headers.contains_key("x-legacy"));
+    assert!(!request.headers.contains_key("x-graphql-only"));
+    assert_eq!(request.body.as_deref(), Some(&b"id=a+b"[..]));
 }

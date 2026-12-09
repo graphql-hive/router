@@ -1,43 +1,47 @@
-use super::*;
 use std::{
     fs,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use serde_json::Value;
+
+use crate::testkit::{
+    stdout::CaptureStdoutExt, supergraph_temp_file_with_subgraphs, ClientResponseExt, TestRouter,
+};
+
 #[ntex::test]
-async fn connectors_warn_only_once_per_ignored_setting_and_name() {
-    let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, "http://127.0.0.1:1");
+async fn should_warn_only_once_per_ignored_setting_and_name() {
     let (logs, _router) = async {
         TestRouter::builder()
-            .inline_config(format!(
+            .inline_config(
                 r#"
-supergraph:
-  source: file
-  path: {}
-log: {{ format: json }}
-connectors:
-  sources:
-    warehouse.dormant: {{}}
-headers:
-  subgraphs:
-    warehouse: {{}}
-traffic_shaping:
-  subgraphs:
-    warehouse_Query_plain_0: {{}}
-demand_control:
-  enabled: true
-  operation_cost: {{ max: 1000, mode: enforce }}
-  default_list_size:
-    subgraphs: {{ warehouse: 2 }}
-  subgraphs_budget:
-    mode: enforce
-    subgraphs: {{ warehouse: 1 }}
-error_masking:
-  subgraphs: {{ warehouse: {{ enabled: false }} }}
-"#,
-                file.display()
-            ))
+                supergraph:
+                  source: file
+                  path: src/connectors/runtime.graphql
+                log: { format: json }
+                connectors:
+                  sources:
+                    warehouse.dormant: {}
+                headers:
+                  subgraphs:
+                    warehouse: {}
+                traffic_shaping:
+                  subgraphs:
+                    warehouse_Query_plain_0: {}
+                demand_control:
+                  enabled: true
+                  operation_cost: { max: 1000, mode: enforce }
+                  default_list_size:
+                    subgraphs: { warehouse: 2 }
+                  subgraphs_budget:
+                    mode: enforce
+                    subgraphs: { warehouse: 1 }
+                error_masking:
+                  subgraphs: { warehouse: { enabled: false } }
+                "#,
+            )
+            .with_subgraphs_url("http://127.0.0.1:1".to_owned())
             .build()
             .start()
             .await
@@ -79,9 +83,10 @@ error_masking:
 }
 
 #[ntex::test]
-async fn connectors_reject_invalid_source_settings_on_reload_and_keep_serving() {
+async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
     let mut upstream = mockito::Server::new_async().await;
-    let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, &upstream.url());
+    let file =
+        supergraph_temp_file_with_subgraphs("src/connectors/runtime.graphql", &upstream.url());
     let original = fs::read_to_string(&file).unwrap();
     let invalid_pem = tempfile::NamedTempFile::new().unwrap();
     let old_request = upstream
@@ -93,32 +98,32 @@ async fn connectors_reject_invalid_source_settings_on_reload_and_keep_serving() 
     let router = TestRouter::builder()
         .inline_config(format!(
             r#"
-supergraph:
-  source: file
-  path: {}
-  poll_interval: 100ms
-log: {{ format: json }}
-telemetry:
-  metrics:
-    exporters: [{{ kind: prometheus, path: /metrics }}]
-connectors:
-  sources:
-    warehouse.warehouse:
-      "$config": {{ version: old, enabled: true }}
-traffic_shaping:
-  connector:
-    sources:
-      warehouse.bad_tls:
-        tls: {{ cert_file: '{}' }}
-      warehouse.bad_timeout:
-        request_timeout: {{ expression: 'if {{' }}
-headers:
-  connector:
-    sources:
-      warehouse.bad_header:
-        request:
-          - insert: {{ name: accept-encoding, value: private-marker }}
-"#,
+            supergraph:
+              source: file
+              path: {}
+              poll_interval: 100ms
+            log: {{ format: json }}
+            telemetry:
+              metrics:
+                exporters: [{{ kind: prometheus, path: /metrics }}]
+            connectors:
+              sources:
+                warehouse.warehouse:
+                  "$config": {{ version: old, enabled: true }}
+            traffic_shaping:
+              connector:
+                sources:
+                  warehouse.bad_tls:
+                    tls: {{ cert_file: '{}' }}
+                  warehouse.bad_timeout:
+                    request_timeout: {{ expression: 'if {{' }}
+            headers:
+              connector:
+                sources:
+                  warehouse.bad_header:
+                    request:
+                      - insert: {{ name: accept-encoding, value: private-marker }}
+            "#,
             file.display(),
             invalid_pem.path().display(),
         ))
@@ -177,9 +182,9 @@ headers:
             let response = router
                 .send_graphql_request("{ sourceInputs }", None, None)
                 .await
-                .json_body()
+                .string_body()
                 .await;
-            let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+            let response: Value = serde_json::from_str(&response).unwrap();
             let value: Value =
                 serde_json::from_str(response["data"]["sourceInputs"].as_str().unwrap()).unwrap();
             assert_eq!(value["enabled"], true, "{response}");
@@ -206,8 +211,9 @@ headers:
 }
 
 #[ntex::test]
-async fn connectors_rebind_source_options_on_reload_without_changing_in_flight_work() {
-    let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, "http://127.0.0.1:1");
+async fn should_rebind_source_options_on_reload_without_changing_in_flight_work() {
+    let file =
+        supergraph_temp_file_with_subgraphs("src/connectors/runtime.graphql", "http://127.0.0.1:1");
     let mut old = mockito::Server::new_async().await;
     let mut new = mockito::Server::new_async().await;
     let old_url = old.url();
@@ -239,19 +245,19 @@ async fn connectors_rebind_source_options_on_reload_without_changing_in_flight_w
     let router = TestRouter::builder()
         .inline_config(format!(
             r#"
-supergraph:
-  source: file
-  path: {}
-  poll_interval: 100ms
-connectors:
-  sources:
-    warehouse.warehouse:
-      override_url: {old_url}/old
-      "$config": {{ version: old, enabled: false }}
-    warehouse.archive:
-      override_url: {new_url}/new
-      "$config": {{ version: new, enabled: true }}
-"#,
+            supergraph:
+              source: file
+              path: {}
+              poll_interval: 100ms
+            connectors:
+              sources:
+                warehouse.warehouse:
+                  override_url: {old_url}/old
+                  "$config": {{ version: old, enabled: false }}
+                warehouse.archive:
+                  override_url: {new_url}/new
+                  "$config": {{ version: new, enabled: true }}
+            "#,
             file.display()
         ))
         .build()
@@ -261,9 +267,9 @@ connectors:
         let response = router
             .send_graphql_request("{ old: sourceInputs }", None, None)
             .await
-            .json_body()
+            .string_body()
             .await;
-        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         let value: Value = serde_json::from_str(response["data"]["old"].as_str().unwrap()).unwrap();
         assert_eq!(value["enabled"], false);
     };
@@ -280,7 +286,7 @@ connectors:
             .replace("source: \"warehouse\",", "source: \"archive\",")
             .replace("contextInput: String", "contextAfterReload: String");
         fs::write(&file, updated).unwrap();
-        // probe schema publication through a virtual field, so the held REST call is not joined.
+        // probe schema publication without joining the held rest call
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let response = router
@@ -297,9 +303,9 @@ connectors:
         let response = router
             .send_graphql_request("{ sourceInputs }", None, None)
             .await
-            .json_body()
+            .string_body()
             .await;
-        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         let value: Value =
             serde_json::from_str(response["data"]["sourceInputs"].as_str().unwrap()).unwrap();
         assert_eq!(value["enabled"], true);

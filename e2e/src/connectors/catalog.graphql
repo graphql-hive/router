@@ -1,0 +1,102 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/connect/v0.3", for: EXECUTION)
+  @join__directive(graphs: [CATALOG], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.3", as: "rest", import: [{name: "@connect", as: "@http"}]})
+  @join__directive(graphs: [STATUS], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.2", import: ["@connect", {name: "@source", as: "@api"}]})
+  @join__directive(graphs: [STOREFRONT], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.2", import: ["@connect"]})
+  @join__directive(graphs: [CATALOG], name: "rest__source", args: {name: "catalog", http: {baseURL: "http://0.0.0.0:4200/store?region=eu", path: "$config.apiPath", queryParams: "locale: $config.locale", headers: [{name: "x-client-id", from: "x-shop-id"}]}, errors: {message: "$.error.detail", extensions: "upstreamCode: error.code"}, isSuccess: "$status->lt(400)"})
+  @join__directive(graphs: [STATUS], name: "api", args: {name: "catalog", http: {baseURL: "https://status.example.com"}})
+{
+  query: Query
+  mutation: Mutation
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+scalar join__DirectiveArguments
+
+scalar join__FieldSet
+
+scalar join__FieldValue
+
+enum join__Graph {
+  CATALOG @join__graph(name: "catalog", url: "none")
+  STATUS @join__graph(name: "status", url: "none")
+  STOREFRONT @join__graph(name: "storefront", url: "none")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+type Mutation
+  @join__type(graph: CATALOG)
+  @join__type(graph: STATUS)
+{
+  recordObservation(plant: ID!, notes: String!): Observation @join__field(graph: CATALOG) @join__directive(graphs: [CATALOG], name: "http", args: {source: "catalog", http: {POST: "/observations", body: "sku: $args.plant notes: $args.notes", headers: [{name: "Content-Type", value: "application/x-www-form-urlencoded"}]}, selection: "id notes", errors: {message: "$.detail"}, isSuccess: "$status->eq(201)"})
+  clearHealth: Boolean @join__field(graph: STATUS) @join__directive(graphs: [STATUS], name: "connect", args: {source: "catalog", http: {DELETE: "/health"}, selection: "$(true)"})
+}
+
+type Observation
+  @join__type(graph: CATALOG)
+  @join__directive(graphs: [CATALOG], name: "http", args: {source: "catalog", http: {GET: "/observations", queryParams: "id: $batch.id"}, selection: "id reference notes", batch: {maxSize: 25}})
+  @join__directive(graphs: [CATALOG], name: "http", args: {source: "catalog", http: {GET: "/observation/{$this.reference}"}, selection: "id reference notes"})
+{
+  id: ID!
+  reference: ID!
+  notes: String
+}
+
+type Plant
+  @join__type(graph: CATALOG)
+{
+  id: ID!
+  name: String
+  description: String
+  origin: String
+  observations: [Observation] @join__directive(graphs: [CATALOG], name: "http", args: {source: "catalog", http: {GET: "/plants/{$this.id}/observations"}, selection: "id"})
+}
+
+type Query
+  @join__type(graph: CATALOG)
+  @join__type(graph: STATUS)
+  @join__type(graph: STOREFRONT)
+{
+  plants(limit: Int = 10, path: [String!]! = []): [Plant] @join__field(graph: CATALOG) @join__directive(graphs: [CATALOG], name: "http", args: {source: "catalog", http: {GET: "/plants?order=name", path: "$args.path", queryParams: "limit: $args.limit"}, selection: "$.items { id: sku name: label }"})
+  plant(id: ID!): Plant @join__field(graph: CATALOG) @join__directive(graphs: [CATALOG], name: "http", args: {id: "plantBySku", source: "catalog", http: {GET: "/plants/{$args.id}", headers: [{name: "x-token", value: "{$env.CATALOG_TOKEN}"}]}, selection: "id: sku name: label description origin: $response.headers.\"x-origin\"->first", entity: true})
+  catalogStatus: String @join__directive(graphs: [CATALOG], name: "http", args: {http: {GET: "http://0.0.0.0:4200/status"}, selection: "$"}) @join__directive(graphs: [STATUS, STOREFRONT], name: "connect", args: {http: {GET: "http://0.0.0.0:4200/status"}, selection: "$"})
+  health: String @join__field(graph: STATUS) @join__directive(graphs: [STATUS], name: "connect", args: {source: "catalog", http: {GET: "/health", headers: [{name: "Accept", value: "text/plain"}]}, selection: "$"})
+  shopName: String @join__field(graph: STOREFRONT) @join__directive(graphs: [STOREFRONT], name: "connect", args: {http: {GET: "https://storefront.example.com/name"}, selection: "$"})
+}

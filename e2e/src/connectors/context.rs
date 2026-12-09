@@ -1,5 +1,8 @@
-use super::*;
-use crate::testkit::coprocessor::TestCoprocessor;
+use serde_json::{json, Value};
+
+use crate::testkit::{
+    coprocessor::TestCoprocessor, some_header_map, ClientResponseExt, TestRouter,
+};
 use hive_router::plugins::{
     hooks::{
         on_execute::{OnExecuteStartHookPayload, OnExecuteStartHookResult},
@@ -16,37 +19,56 @@ use hive_router::plugins::{
 use sonic_rs::JsonValueTrait;
 
 #[ntex::test]
-async fn connectors_read_custom_coprocessor_context_without_plugins() {
+async fn should_read_custom_coprocessor_context_without_plugins() {
     let mut coprocessor = TestCoprocessor::new().await;
     let host = coprocessor.host_with_port();
     let patches = ["eu", "us"].map(|tenant| {
-        coprocessor.mock_stage_with_matcher("graphql.request", move |payload| {
-            payload.get("headers").and_then(|headers| headers.get("x-tenant"))
-                .is_some_and(|value| value == &sonic_rs::json!([tenant]) || value == &sonic_rs::json!(tenant))
-        }).with_status(200).with_header("content-type", "application/json").with_body(
-            json!({ "version": 1, "control": "continue", "context": {"tenant.info": {"id": tenant, "features": [true, 2]}} }).to_string(),
-        ).expect(1).create()
+        coprocessor
+            .mock_stage_with_matcher("graphql.request", move |payload| {
+                payload["headers"].get("x-tenant").is_some_and(|value| {
+                    value == &sonic_rs::json!([tenant]) || value == &sonic_rs::json!(tenant)
+                })
+            })
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "version": 1,
+                    "control": "continue",
+                    "context": {"tenant.info": {"id": tenant, "features": [true, 2]}}
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create()
     });
-    let router = runtime(
-        "http://127.0.0.1:1",
-        &format!(
+    let router = TestRouter::builder()
+        .inline_config(format!(
             r#"
-traffic_shaping:
-  router:
-    dedupe:
-      enabled: true
-      headers: {{ include: [x-tenant] }}
-coprocessor:
-  url: http://{host}/coprocessor
-  protocol: http1
-  stages:
-    graphql:
-      request:
-        include: {{ headers: true }}
-"#
-        ),
-    )
-    .await;
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            traffic_shaping:
+              router:
+                dedupe:
+                  enabled: true
+                  headers: {{ include: [x-tenant] }}
+            coprocessor:
+              url: http://{host}/coprocessor
+              protocol: http1
+              stages:
+                graphql:
+                  request:
+                    include: {{ headers: true }}
+            "#,
+        ))
+        .with_subgraphs_url("http://127.0.0.1:1".to_owned())
+        .build()
+        .start()
+        .await;
     let request = |tenant: &'static str| {
         let router = &router;
         async move {
@@ -55,7 +77,7 @@ coprocessor:
                     "query Named { contextInput }",
                     None,
                     some_header_map! {
-                        http::header::HeaderName::from_static("x-tenant") => tenant
+                        "x-tenant" => tenant
                     },
                 )
                 .await
@@ -65,7 +87,6 @@ coprocessor:
     };
     let (eu, us) = tokio::join!(request("eu"), request("us"));
     for (tenant, response) in [("eu", eu), ("us", us)] {
-        let response: Value = serde_json::from_str(&response.to_string()).unwrap();
         let mapped: Value =
             serde_json::from_str(response["data"]["contextInput"].as_str().unwrap()).unwrap();
         assert_eq!(
@@ -135,26 +156,25 @@ impl RouterPlugin for ContextPlugin {
 }
 
 #[ntex::test]
-async fn connectors_read_custom_rust_context_from_operation_hook() {
+async fn should_read_custom_rust_context_from_operation_hook() {
     let mut upstream = mockito::Server::new_async().await;
-    let file = supergraph_temp_file_with_subgraphs(RUNTIME_FIXTURE, &upstream.url());
     let plain = upstream
         .mock("GET", "/plain/hook")
         .with_body(r#""rest""#)
         .create_async()
         .await;
     let router = TestRouter::builder()
-        .inline_config(format!(
+        .inline_config(
             r#"
-supergraph:
-  source: file
-  path: {}
-plugins:
-  connector_context:
-    enabled: true
-"#,
-            file.display()
-        ))
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            plugins:
+              connector_context:
+                enabled: true
+            "#,
+        )
+        .with_subgraphs_url(upstream.url())
         .register_plugin::<ContextPlugin>()
         .build()
         .start()
@@ -166,9 +186,9 @@ plugins:
             None,
         )
         .await
-        .json_body()
+        .string_body()
         .await;
-    let response: Value = serde_json::from_str(&response.to_string()).unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(
         response["data"]["contextInput"],
         r#"{"tenant":{"id":"plugin"}}"#
