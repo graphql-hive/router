@@ -206,7 +206,7 @@ fn ty(t: &Ty) -> q::Type<'static, S> {
     }
 }
 
-fn value(v: &Value) -> q::Value<'static, S> {
+pub fn value(v: &Value) -> q::Value<'static, S> {
     match v {
         Value::Var(n) => q::Value::Variable(n.to_string()),
         Value::Int(i) => q::Value::Int((*i).into()),

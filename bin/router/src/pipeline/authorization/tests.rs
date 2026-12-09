@@ -158,6 +158,16 @@ impl SupergraphTestData {
             &[],
         );
 
+        let variable_definitions = operation_for_plan
+            .variable_definitions
+            .iter()
+            .flatten()
+            .map(|v| crate::executor::variables::VariableDefinition {
+                name: v.name.clone(),
+                ty: v.variable_type.clone(),
+                default: v.default_value.as_ref().map(Into::into),
+            })
+            .collect();
         GraphQLNormalizationPayload {
             root_type_name,
             operation_kind,
@@ -173,6 +183,7 @@ impl SupergraphTestData {
                 client_document_hash: "".to_string(),
             },
             extracted_variables: Default::default(),
+            variable_definitions,
         }
     }
 }

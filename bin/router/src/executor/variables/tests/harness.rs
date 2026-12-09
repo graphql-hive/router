@@ -9,16 +9,14 @@ use graphql_tools::validation::rules::ValidationOptions;
 use graphql_tools::validation::validate::validate;
 use sonic_rs::Value;
 
-use crate::executor::introspection::partition::partition_operation;
 use crate::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
-use crate::executor::variables::{collect_variables_with_options, VariableCoercionError};
-use crate::query_planner::ast::normalization::normalize_operation;
+use crate::executor::variables::{
+    collect_variables_with_options, VariableCoercionError, VariableDefinition,
+};
 use crate::query_planner::consumer_schema::ConsumerSchema;
-use crate::query_planner::state::supergraph_state::SupergraphState;
 use crate::query_planner::utils::parsing::{parse_schema, safe_parse_operation};
 
 struct TestSchema {
-    supergraph_state: SupergraphState,
     consumer_schema: ConsumerSchema,
     metadata: SchemaMetadata,
 }
@@ -32,7 +30,6 @@ static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
     let metadata = consumer_schema.schema_metadata();
 
     TestSchema {
-        supergraph_state: SupergraphState::new(&supergraph),
         consumer_schema,
         metadata,
     }
@@ -59,19 +56,19 @@ pub(super) fn coerce_with_options(
 ) -> Outcome {
     let document = safe_parse_operation(operation)
         .unwrap_or_else(|err| panic!("failed to parse operation: {err}\n{operation}"));
-    let normalized = normalize_operation(&SCHEMA.supergraph_state, &document, None)
-        .unwrap_or_else(|err| panic!("failed to normalize operation: {err}\n{operation}"));
-    let operation_for_plan = partition_operation(normalized.operation).downstream_operation;
+    let definitions = VariableDefinition::of_document(&document, None);
+    // the parse stage's document gives the same definitions
+    let doc = crate::pipeline::validation::fast::parse(operation).expect("to parse");
+    let from_doc = VariableDefinition::of_doc(&doc, None);
+    assert_eq!(definitions.len(), from_doc.len());
+    for (a, b) in definitions.iter().zip(&from_doc) {
+        assert_eq!((&a.name, &a.ty, &a.default), (&b.name, &b.ty, &b.default));
+    }
 
     let mut variables: HashMap<String, Value> = sonic_rs::from_str(variables)
         .unwrap_or_else(|err| panic!("variables must be a JSON object: {err}\n{variables}"));
 
-    match collect_variables_with_options(
-        &operation_for_plan,
-        &mut variables,
-        &SCHEMA.metadata,
-        options,
-    ) {
+    match collect_variables_with_options(&definitions, &mut variables, &SCHEMA.metadata, options) {
         Ok(coerced) => Outcome::Coerced(coerced.unwrap_or_default().into_iter().collect()),
         Err(err) => Outcome::Rejected(messages(&err)),
     }

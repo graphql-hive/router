@@ -5,6 +5,7 @@ use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::executor::introspection::partition::partition_operation;
 use crate::executor::projection::plan::ProjectionPlan;
+use crate::executor::variables::VariableDefinition;
 use crate::query_planner::ast::defer::ignore_defers;
 use crate::query_planner::ast::normalization::arguments_to_variables::{
     arguments_to_variables, ExtractedVariable,
@@ -48,6 +49,9 @@ pub struct GraphQLNormalizationPayload {
     /// Values of the variables that hard-coded arguments were turned into.
     /// See `query_planner.arguments_to_variables` in the config.
     pub extracted_variables: Arc<Vec<ExtractedVariable>>,
+    /// What coercion checks the request's variables against: the operation's own, then the
+    /// extracted ones
+    pub variable_definitions: Arc<[VariableDefinition]>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +96,7 @@ impl GraphQLNormalizationPayload {
             projection_plan: Some(new_projection_plan),
             operation_identity: self.operation_identity.clone(),
             extracted_variables: self.extracted_variables.clone(),
+            variable_definitions: self.variable_definitions.clone(),
         })
     }
 }
@@ -258,6 +263,11 @@ pub async fn normalize_request_with_cache(
                         operation_type: parser_payload.operation_type.clone(),
                         client_document_hash: parser_payload.cache_key_string.clone(),
                     },
+                    variable_definitions: variable_definitions(
+                        graphql_params,
+                        parser_payload,
+                        &extracted_variables,
+                    ),
                     extracted_variables: Arc::new(extracted_variables),
                 };
 
@@ -334,5 +344,30 @@ fn skip_normalization(
         root_type_name,
         projection_plan: None,
         extracted_variables: Arc::default(),
+        variable_definitions: variable_definitions(graphql_params, parser_payload, &[]),
     })
+}
+
+/// The operation's variables from the parse stage's document when this request parsed the text,
+/// else from graphql-tools' document (plugins may have changed it), then the extracted ones
+fn variable_definitions(
+    graphql_params: &GraphQLParams,
+    parser_payload: &GraphQLParserPayload,
+    extracted: &[ExtractedVariable],
+) -> Arc<[VariableDefinition]> {
+    let name = graphql_params.operation_name.as_deref();
+    let shared = parser_payload
+        .fast_doc
+        .as_deref()
+        .filter(|p| graphql_params.query.as_deref() == Some(p.text()));
+    let mut definitions = match shared {
+        Some(parsed) => VariableDefinition::of_doc(parsed.doc(), name),
+        None => VariableDefinition::of_document(&parser_payload.parsed_operation, name),
+    };
+    definitions.extend(extracted.iter().map(|e| VariableDefinition {
+        name: e.name.clone(),
+        ty: e.ty.clone(),
+        default: None,
+    }));
+    definitions.into()
 }

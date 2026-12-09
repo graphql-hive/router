@@ -15,6 +15,8 @@ pub struct ExtractedVariable {
     /// Where the value was written, like `Query.user(id:)`. The client never wrote `$_v0`,
     /// so errors about its value point here instead.
     pub argument: String,
+    /// the argument's type, the new variable's
+    pub ty: TypeNode,
 }
 
 /// Turns hard-coded field argument values into variables, so `{ user(id: "1") }` and
@@ -61,13 +63,14 @@ pub fn arguments_to_variables(
         .map(|((variable_type, value), (name, argument))| {
             definitions.push(VariableDefinition {
                 name: name.clone(),
-                variable_type,
+                variable_type: variable_type.clone(),
                 default_value: None,
             });
             ExtractedVariable {
                 name,
                 value,
                 argument,
+                ty: variable_type,
             }
         })
         .collect()

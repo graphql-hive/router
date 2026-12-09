@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::pipeline::validation::fast::doc::{Doc, Ty};
+use crate::pipeline::validation::fast::to_graphql_tools_value;
 use crate::query_planner::state::supergraph_state::TypeNode;
+use graphql_tools::parser::query as q;
 use sonic_rs::{JsonNumberTrait, Value, ValueRef};
 
 use crate::executor::introspection::schema::{InputObjectInfo, SchemaMetadata};
@@ -145,37 +148,96 @@ impl InvalidValue {
     }
 }
 
-#[inline]
-pub fn collect_variables(
-    operation: &crate::query_planner::ast::operation::OperationDefinition,
-    variables_map: &mut HashMap<String, Value>,
-    schema_metadata: &SchemaMetadata,
-) -> Result<Option<HashMap<String, Value>>, VariableCoercionError> {
-    collect_variables_with_options(
-        operation,
-        variables_map,
-        schema_metadata,
-        ValidationOptions::default(),
-    )
+/// A variable an operation defines, read once from its parse: what coercion checks a request's
+/// values against
+#[derive(Debug, Clone)]
+pub struct VariableDefinition {
+    pub name: String,
+    pub ty: TypeNode,
+    /// already JSON, so a request doesn't convert it again
+    pub default: Option<Value>,
+}
+
+impl VariableDefinition {
+    /// The variables of the operation called `operation_name` (the first one, without a name)
+    pub fn of_doc(doc: &Doc, operation_name: Option<&str>) -> Vec<VariableDefinition> {
+        let Some(op) = doc
+            .ops
+            .iter()
+            .find(|op| operation_name.is_none() || op.name == operation_name)
+        else {
+            return Vec::new();
+        };
+        doc.vars(op.vars)
+            .iter()
+            .map(|v| VariableDefinition {
+                name: v.name.to_string(),
+                ty: type_node(&v.ty),
+                default: v.default.as_ref().map(|d| json(&to_graphql_tools_value(d))),
+            })
+            .collect()
+    }
+
+    /// Same as `of_doc`, from graphql-tools' document: the one plugins see, and may change
+    pub fn of_document(
+        document: &q::Document<'static, String>,
+        operation_name: Option<&str>,
+    ) -> Vec<VariableDefinition> {
+        let found = document.definitions.iter().find_map(|d| {
+            let q::Definition::Operation(op) = d else {
+                return None;
+            };
+            let (name, vars) = match op {
+                q::OperationDefinition::SelectionSet(_) => (None, &[][..]),
+                q::OperationDefinition::Query(o) => {
+                    (o.name.as_deref(), &o.variable_definitions[..])
+                }
+                q::OperationDefinition::Mutation(o) => {
+                    (o.name.as_deref(), &o.variable_definitions[..])
+                }
+                q::OperationDefinition::Subscription(o) => {
+                    (o.name.as_deref(), &o.variable_definitions[..])
+                }
+            };
+            (operation_name.is_none() || name == operation_name).then_some(vars)
+        });
+        found
+            .unwrap_or_default()
+            .iter()
+            .map(|v| VariableDefinition {
+                name: v.name.clone(),
+                ty: (&v.var_type).into(),
+                default: v.default_value.as_ref().map(json),
+            })
+            .collect()
+    }
+}
+
+fn type_node(ty: &Ty) -> TypeNode {
+    match ty {
+        Ty::Named(name) => TypeNode::Named(name.to_string()),
+        Ty::List(inner) => TypeNode::List(Box::new(type_node(inner))),
+        Ty::NonNull(inner) => TypeNode::NonNull(Box::new(type_node(inner))),
+    }
+}
+
+fn json(value: &q::Value<'static, String>) -> Value {
+    (&crate::query_planner::ast::value::Value::from(value)).into()
 }
 
 #[inline]
 pub fn collect_variables_with_options(
-    operation: &crate::query_planner::ast::operation::OperationDefinition,
+    variable_definitions: &[VariableDefinition],
     variables_map: &mut HashMap<String, Value>,
     schema_metadata: &SchemaMetadata,
     options: ValidationOptions,
 ) -> Result<Option<HashMap<String, Value>>, VariableCoercionError> {
-    let Some(variable_definitions) = operation.variable_definitions.as_ref() else {
-        return Ok(None);
-    };
-
     let mut variable_values: HashMap<String, Value> =
         HashMap::with_capacity(variable_definitions.len());
 
     for variable_definition in variable_definitions {
         let variable_name = variable_definition.name.as_str();
-        let variable_type = &variable_definition.variable_type;
+        let variable_type = &variable_definition.ty;
 
         if let Some(variable_value) = variables_map.remove(variable_name) {
             validate_runtime_value(
@@ -196,8 +258,7 @@ pub fn collect_variables_with_options(
             continue;
         }
 
-        if let Some(default_value) = &variable_definition.default_value {
-            let default_value_coerced: Value = default_value.into();
+        if let Some(default_value_coerced) = &variable_definition.default {
             validate_runtime_value(
                 default_value_coerced.as_ref(),
                 variable_type,
@@ -212,7 +273,7 @@ pub fn collect_variables_with_options(
                     reason,
                 }
             })?;
-            variable_values.insert(variable_name.to_string(), default_value_coerced);
+            variable_values.insert(variable_name.to_string(), default_value_coerced.clone());
             continue;
         }
 
