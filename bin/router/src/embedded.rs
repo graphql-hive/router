@@ -108,6 +108,8 @@ pub enum RouterBuildError {
     ThreadStopped,
     #[error("not supported by an embedded router yet: {0}")]
     UnsupportedConfig(&'static str),
+    #[error("no rustls crypto provider is installed for the process: call `hive_router::init_rustls_crypto_provider()`, or install another one, before building the router")]
+    NoCryptoProvider,
 }
 
 impl Router {
@@ -194,16 +196,25 @@ impl RouterBuilder {
     /// Doesn't install a tracing subscriber or global OpenTelemetry providers. The router's
     /// logs go to the subscriber the application installed, and so do its spans, when
     /// [`RouterBuilder::spans`] turns them on.
+    ///
+    /// Doesn't install a rustls crypto provider either. There's one per process, so the
+    /// application picks it, before calling this:
+    /// [`init_rustls_crypto_provider`](crate::init_rustls_crypto_provider) installs AWS-LC,
+    /// the one the router's binary uses. Fails with [`RouterBuildError::NoCryptoProvider`]
+    /// when there's none.
     pub async fn build(self) -> Result<Router, RouterBuildError> {
         let tokio_handle =
             tokio::runtime::Handle::try_current().map_err(|_| RouterBuildError::NoTokioRuntime)?;
         reject_unsupported_config(&self.config)?;
+        // The router sets up TLS for its subgraph clients even when no subgraph uses it.
+        // Without a provider, rustls panics on the first of those: the router's dependencies
+        // enable both of its providers, so it can't pick one by itself.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            return Err(RouterBuildError::NoCryptoProvider);
+        }
         let router_config = self.config.into_static();
         let plugins = self.plugins;
         let spans = self.spans;
-
-        // a router without its own HTTP server may still call TLS subgraphs
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let (started_tx, started_rx) = oneshot::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<oneshot::Sender<()>>();

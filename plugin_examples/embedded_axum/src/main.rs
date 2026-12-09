@@ -27,6 +27,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the router doesn't install a subscriber of its own, its logs go to this one
     tracing_subscriber::fmt::init();
 
+    // TLS needs a crypto provider, and there's one per process, so the application picks it.
+    // This installs AWS-LC, the one the router's binary uses
+    hive_router::init_rustls_crypto_provider();
+
     // reads `router.config.yaml`, or the file `ROUTER_CONFIG_FILE_PATH` points to
     let config = load_config(std::env::var("ROUTER_CONFIG_FILE_PATH").ok())?;
     let router = Router::builder(config)

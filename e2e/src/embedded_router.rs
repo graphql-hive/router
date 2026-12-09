@@ -36,6 +36,14 @@ mod embedded_router_e2e_tests {
     use crate::testkit::{supergraph_temp_file_with_subgraphs, TestSubgraphs};
     use serde::Deserialize;
 
+    /// A builder for a router in a process that has a crypto provider, as an application
+    /// installs one before it builds the router.
+    fn router_builder(config: hive_router::config::HiveRouterConfig) -> hive_router::RouterBuilder {
+        static CRYPTO_PROVIDER: std::sync::Once = std::sync::Once::new();
+        CRYPTO_PROVIDER.call_once(hive_router::init_rustls_crypto_provider);
+        Router::builder(config)
+    }
+
     /// What the probe plugins did, as `"{name}:{event}"`. Each test uses its own name.
     static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -152,7 +160,7 @@ mod embedded_router_e2e_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn starts_and_shuts_down_on_a_multi_thread_runtime() {
         let name = "starts_and_shuts_down";
-        let router = Router::builder(config_with_probe(name))
+        let router = router_builder(config_with_probe(name))
             .plugins(probe_plugins())
             .build()
             .await
@@ -173,7 +181,7 @@ mod embedded_router_e2e_tests {
     #[tokio::test]
     async fn starts_and_shuts_down_on_a_current_thread_runtime() {
         let name = "current_thread";
-        let router = Router::builder(config_with_probe(name))
+        let router = router_builder(config_with_probe(name))
             .plugins(probe_plugins())
             .build()
             .await
@@ -187,7 +195,7 @@ mod embedded_router_e2e_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stops_when_the_last_clone_is_dropped() {
         let name = "stops_when_dropped";
-        let router = Router::builder(config_with_probe(name))
+        let router = router_builder(config_with_probe(name))
             .plugins(probe_plugins())
             .build()
             .await
@@ -204,9 +212,29 @@ mod embedded_router_e2e_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requires_a_crypto_provider() {
+        // each test runs in a process of its own, so nothing installed one here. That doesn't
+        // hold when the tests share a process, and one of the others got to it first
+        if rustls::crypto::CryptoProvider::get_default().is_some() {
+            return;
+        }
+
+        let result = Router::builder(config_with_probe("requires_a_crypto_provider"))
+            .build()
+            .await;
+        assert!(
+            matches!(result, Err(RouterBuildError::NoCryptoProvider)),
+            "unexpected result: {:?}",
+            result.err()
+        );
+        // the application's to pick, so the router didn't
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn returns_startup_errors() {
         // the config enables a plugin the registry doesn't have
-        let result = Router::builder(config_with_probe("returns_startup_errors"))
+        let result = router_builder(config_with_probe("returns_startup_errors"))
             .build()
             .await;
 
@@ -248,10 +276,7 @@ mod embedded_router_e2e_tests {
         ))
         .expect("valid config");
 
-        let router = Router::builder(config)
-            .build()
-            .await
-            .expect("router starts");
+        let router = router_builder(config).build().await.expect("router starts");
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         let metrics = otlp_collector.metrics_view().await;
@@ -270,7 +295,7 @@ mod embedded_router_e2e_tests {
     #[test]
     fn requires_a_tokio_runtime() {
         let result = futures::executor::block_on(
-            Router::builder(config_with_probe("requires_a_tokio_runtime"))
+            router_builder(config_with_probe("requires_a_tokio_runtime"))
                 .plugins(probe_plugins())
                 .build(),
         );
@@ -330,7 +355,7 @@ mod embedded_router_e2e_tests {
         extra: &str,
     ) -> (Router, tempfile::TempPath) {
         let (config, supergraph) = config_with_subgraphs(subgraphs, extra);
-        let router = Router::builder(config)
+        let router = router_builder(config)
             .plugins(PluginRegistry::new().register::<BlockPlugin>())
             .build()
             .await
@@ -364,7 +389,7 @@ mod embedded_router_e2e_tests {
                 "plugins:\n  embedded_probe:\n    enabled: true\n    config:\n      name: {name}\n{extra}"
             ),
         );
-        let router = Router::builder(config)
+        let router = router_builder(config)
             .plugins(probe_plugins())
             .build()
             .await
@@ -708,7 +733,7 @@ mod embedded_router_e2e_tests {
             "traffic_shaping:\n  all:\n    websocket:\n      execute_mode: websocket\n",
         );
 
-        let result = Router::builder(config).build().await;
+        let result = router_builder(config).build().await;
 
         assert!(
             matches!(result, Err(RouterBuildError::UnsupportedConfig(_))),
@@ -764,10 +789,7 @@ mod embedded_router_e2e_tests {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let config =
             parse_yaml_config("supergraph:\n  source: plugin\n".to_string()).expect("valid config");
-        let router = Router::builder(config)
-            .build()
-            .await
-            .expect("router starts");
+        let router = router_builder(config).build().await.expect("router starts");
 
         // nothing to load with `source: plugin`, the operations bring their supergraph
         assert!(router.is_ready());
@@ -954,7 +976,7 @@ mod embedded_router_e2e_tests {
         // what a router with an HTTP server and a trace exporter sets for the process
         assert!(is_level_enabled(Level::INFO));
 
-        let failed = Router::builder(config_with_probe("leaves_tracing_alone"))
+        let failed = router_builder(config_with_probe("leaves_tracing_alone"))
             .build()
             .await;
         assert!(failed.is_err());
@@ -994,7 +1016,7 @@ mod embedded_router_e2e_tests {
     async fn creates_spans_in_the_application_subscriber_when_enabled() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let (config, _supergraph) = config_with_subgraphs(&subgraphs, "");
-        let router = Router::builder(config)
+        let router = router_builder(config)
             .spans(true)
             .build()
             .await

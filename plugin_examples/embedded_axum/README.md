@@ -38,7 +38,7 @@ It responds the way the router's HTTP server would, in the GraphQL over HTTP for
 
 The HTTP server's own work doesn't run: CORS, CSRF prevention, content negotiation and body limits are the application's job. Neither do `on_http_request` and the coprocessor `router.*` stages.
 
-Not supported yet: subscriptions, subgraphs with `traffic_shaping` `websocket.execute_mode: websocket` (rejected by `build`), trace exporters and the Prometheus endpoint. Plugin hooks run on the application's runtime, so a hook that calls `ntex::rt::spawn` panics; background tasks plugins register run on the router's thread and aren't affected. The router doesn't install a tracing subscriber, so its logs go to the application's. Its spans do too, once `RouterBuilder::spans(true)` turns them on. The example passes the request's headers on, so subgraph requests continue the trace an incoming `traceparent` names.
+Not supported yet: subscriptions, subgraphs with `traffic_shaping` `websocket.execute_mode: websocket` (rejected by `build`), trace exporters and the Prometheus endpoint. Plugin hooks run on the application's runtime, so a hook that calls `ntex::rt::spawn` panics; background tasks plugins register run on the router's thread and aren't affected. The router doesn't install a rustls crypto provider, so the application does, before it builds the router: the example calls `hive_router::init_rustls_crypto_provider()`. The router doesn't install a tracing subscriber, so its logs go to the application's. Its spans do too, once `RouterBuilder::spans(true)` turns them on. The example passes the request's headers on, so subgraph requests continue the trace an incoming `traceparent` names.
 
 ## Run it
 

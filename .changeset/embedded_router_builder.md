@@ -7,6 +7,9 @@ hive-router: minor
 The router can now run inside another application, such as an Axum server, without its own HTTP server. `Router::builder(config).build()` starts it on the application's Tokio runtime, and `Router::execute` runs a GraphQL operation through the router's pipeline:
 
 ```rust
+// once per process, see "Startup, readiness and shutdown"
+hive_router::init_rustls_crypto_provider();
+
 let router = hive_router::Router::builder(config)
     .plugins(PluginRegistry::new().register::<MyPlugin>())
     .build()
@@ -106,6 +109,7 @@ So an application that wants subgraph spans under its own span, whatever its ver
 
 ## Startup, readiness and shutdown
 
+- The application installs the process's rustls crypto provider before `build`, which returns an error when there's none. `hive_router::init_rustls_crypto_provider()` installs AWS-LC, the one the router's binary uses, and an application can install another instead. The router doesn't pick one, because there's one per process.
 - `build` returns once plugins are initialized and background tasks are running. The router's startup and background work (supergraph polling, JWKS refresh, usage reporting, and plugin background tasks) run on one thread the router owns, which runs an ntex runtime on the application's Tokio runtime. No second Tokio runtime is created.
 - The configured supergraph loads in the background after `build` returns. `Router::is_ready` reports when it has. Until then, `execute` responds with `503 Service Unavailable` and a `Retry-After` header, as the HTTP server does, unless the operation brings its own supergraph. With `supergraph.source: plugin` there's nothing to load, so the router is ready once `build` returns.
 - `shutdown` refuses new operations, waits for the running ones to finish, then stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`. Running operations get `http.shutdown_timeout` to finish, as requests to the HTTP server do. Dropping the last `Router` clone stops the router without waiting for it.
