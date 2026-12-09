@@ -84,7 +84,7 @@ impl<'doc> Operation<'doc> {
         self.variables.get(name)
     }
 
-    pub(super) fn value(&self, value: &gql::Value) -> Option<Value> {
+    fn value(&self, value: &gql::Value) -> Option<Value> {
         use gql::Value as G;
         Some(match value {
             G::Variable(name) => return self.variable(name).cloned(),

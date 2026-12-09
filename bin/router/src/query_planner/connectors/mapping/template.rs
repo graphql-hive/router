@@ -62,7 +62,13 @@ pub enum TemplateMode {
 pub struct RenderError {
     pub offset: usize,
     pub reason: &'static str,
-    pub(crate) problem_count: usize,
+    problem_count: usize,
+}
+
+impl RenderError {
+    pub(crate) fn problem_count(&self) -> usize {
+        self.problem_count
+    }
 }
 
 impl StringTemplate {
