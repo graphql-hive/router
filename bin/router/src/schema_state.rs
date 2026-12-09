@@ -20,6 +20,7 @@ use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::pipeline::query_plan::PlannedQuery;
 use crate::query_planner::utils::parsing::safe_parse_schema;
+use crate::response_cache::lifetimes::CacheControlHints;
 use crate::storage::StorageManager;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::utils::resolve_value_or_expression;
@@ -84,6 +85,8 @@ pub enum RouterSupergraphRuntimeError {
     PersistedDocumentsEndpoint(String),
     #[error("Hive tracing is enabled but no target was provided")]
     HiveTargetMissing,
+    #[error("response_cache: {0}")]
+    ResponseCacheControl(String),
     #[error("Invalid Hive Tracing target format: '{0}'. It must be either in slug format '$organizationSlug/$projectSlug/$targetSlug' or UUID format 'a0f4c605-6541-4350-8cfe-b31f21a4bf80'")]
     InvalidHiveTargetFormat(String),
 }
@@ -115,6 +118,11 @@ pub struct RouterSupergraphRuntime {
     pub normalize_cache: Cache<u64, Arc<GraphQLNormalizationPayload>>,
     pub plan_cache: Cache<u128, PlannedQuery>,
     pub demand_control_runtime: Option<DemandControlRuntime>,
+    /// The supergraph's `@cacheControl` hints, when the response cache reads the directive.
+    pub response_cache_hints: Option<Arc<CacheControlHints>>,
+    /// The supergraph's metadata, so the invalidation endpoint knows every loaded supergraph's
+    /// subgraphs, types and keys.
+    pub schema_metadata: Arc<crate::executor::introspection::schema::SchemaMetadata>,
     /// Controls background work belonging to this selected supergraph runtime.
     ///
     /// Persisted-document reloaders and the Hive usage-reporting agent receive clones of this
@@ -183,6 +191,19 @@ impl RouterSupergraphRuntime {
             &known_subgraphs,
             snapshot.options.override_subgraph_urls.subgraphs.keys(),
         );
+        warn_unknown_subgraphs(
+            "response_cache.subgraphs",
+            &known_subgraphs,
+            &context.response_cache_subgraphs,
+        );
+        // the cache needs metadata only a planner with `response_cache` builds
+        if context.response_cache && !snapshot.options.query_planner.response_cache {
+            warn!(
+                "response_cache is enabled, but this supergraph was loaded with \
+                 query_planner.response_cache off, so its responses aren't cached. \
+                 Build its options with SupergraphOptions::try_from(router_config)"
+            );
+        }
         if let Some(headers) = snapshot.options.headers.subgraphs.as_ref() {
             warn_unknown_subgraphs("headers.subgraphs", &known_subgraphs, headers.keys());
         }
@@ -237,6 +258,13 @@ impl RouterSupergraphRuntime {
         ));
         let authorization =
             AuthorizationMetadata::build(snapshot.planner.supergraph(), &snapshot.metadata)?;
+        let response_cache_hints = if context.response_cache {
+            CacheControlHints::from_supergraph(&snapshot.supergraph_schema)
+                .map_err(RouterSupergraphRuntimeError::ResponseCacheControl)?
+                .map(Arc::new)
+        } else {
+            None
+        };
         let demand_control_runtime = DemandControlRuntime::from_config(
             snapshot.options.demand_control.as_ref(),
             context.telemetry.metrics.clone(),
@@ -317,6 +345,8 @@ impl RouterSupergraphRuntime {
                         .resolve(&context.cache.query_plans),
                 ),
                 demand_control_runtime,
+                response_cache_hints,
+                schema_metadata: Arc::clone(&snapshot.metadata),
                 supergraph_lifetime: supergraph_lifetime.clone(),
             })
         }
@@ -348,6 +378,10 @@ pub struct RouterSupergraphRuntimeContext {
     hive: Option<HiveTelemetryConfig>,
     storage_manager: Arc<StorageManager>,
     graphql_endpoint: String,
+    /// `response_cache.enabled`, checked against each supergraph's planner options.
+    response_cache: bool,
+    /// Subgraphs with their own `response_cache` settings, checked against each supergraph.
+    response_cache_subgraphs: Vec<String>,
 }
 
 /// One selected supergraph for a request: the schema snapshot plus the router runtime built for
@@ -587,6 +621,15 @@ impl SchemaState {
         Ok(selected)
     }
 
+    /// The metadata of the configured supergraph, when it's loaded.
+    pub fn loaded_metadata(
+        &self,
+    ) -> Vec<Arc<crate::executor::introspection::schema::SchemaMetadata>> {
+        let mut metadata = Vec::new();
+        self.for_each_runtime(|runtime| metadata.push(Arc::clone(&runtime.schema_metadata)));
+        metadata
+    }
+
     /// Returns the router's currently configured default runtime, if any (`None` for
     /// `supergraph.source: plugin`, or before the first supergraph has loaded).
     pub fn configured_runtime(&self) -> Option<Arc<RouterSupergraphRuntime>> {
@@ -724,6 +767,18 @@ impl SchemaState {
             hive: router_config.telemetry.hive.clone(),
             storage_manager: storage_manager.clone(),
             graphql_endpoint: router_config.http.graphql_endpoint.clone(),
+            response_cache: router_config.response_cache.enabled,
+            response_cache_subgraphs: if router_config.response_cache.enabled {
+                router_config
+                    .response_cache
+                    .subgraphs
+                    .subgraphs
+                    .keys()
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
         });
 
         // `supergraph.source: plugin` has no configured source at all... no loader, no polling
@@ -1101,6 +1156,8 @@ mod plugin_runtime_cache_tests {
             hive: None,
             storage_manager: Arc::new(StorageManager::new(&Default::default()).unwrap()),
             graphql_endpoint: "/graphql".to_string(),
+            response_cache: false,
+            response_cache_subgraphs: Vec::new(),
         });
         SchemaState {
             configured: Arc::new(ArcSwap::from(Arc::new(None))),
@@ -1147,6 +1204,8 @@ mod plugin_runtime_cache_tests {
             }),
             storage_manager: state.runtime_context.storage_manager.clone(),
             graphql_endpoint: state.runtime_context.graphql_endpoint.clone(),
+            response_cache: false,
+            response_cache_subgraphs: Vec::new(),
         });
         state
     }
@@ -1181,6 +1240,8 @@ mod plugin_runtime_cache_tests {
             hive: context.hive.clone(),
             storage_manager: context.storage_manager.clone(),
             graphql_endpoint: context.graphql_endpoint.clone(),
+            response_cache: false,
+            response_cache_subgraphs: Vec::new(),
         });
         state
     }
@@ -1615,7 +1676,9 @@ mod plugin_runtime_cache_tests {
                     hive: None,
                     storage_manager: Arc::new(StorageManager::new(&Default::default()).unwrap()),
                     graphql_endpoint: "/graphql".to_string(),
-                },
+                    response_cache: false,
+                    response_cache_subgraphs: Vec::new(),
+                        },
             )
             .await
             .unwrap(),

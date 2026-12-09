@@ -1,7 +1,8 @@
 use ahash::HashMap;
 
 use crate::query_planner::{
-    ast::selection_item::SelectionItem, federation_spec::FederationRules,
+    ast::{selection_item::SelectionItem, selection_set::SelectionSet},
+    federation_spec::FederationRules,
     state::supergraph_state::SupergraphState,
 };
 
@@ -16,13 +17,50 @@ pub type TypeKeys = Vec<KeyFields>;
 /// One subgraph's keys, by entity type.
 pub type KeysByType = HashMap<String, TypeKeys>;
 
+/// One field of a `@key`. `fields` are the key fields under an object, `None` for a leaf, or
+/// for a selection with fragments, where the value is taken whole. Fields are sorted by name at
+/// every depth, the order an entity tag writes them in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyField {
+    pub name: String,
+    pub fields: Option<Vec<KeyField>>,
+}
+
+/// One subgraph's keys with their nested fields, by entity type. The top-level names are the
+/// same as in `KeysByType`.
+pub type KeyShapesByType = HashMap<String, Vec<Vec<KeyField>>>;
+
 /// Each subgraph's resolvable `@key`s, by entity type.
 #[derive(Debug, Default)]
-pub struct EntityKeys(HashMap<String, KeysByType>);
+pub struct EntityKeys {
+    keys: HashMap<String, KeysByType>,
+    shapes: HashMap<String, KeyShapesByType>,
+}
+
+/// The fields of a key selection, without `__typename`. `None` when it holds a fragment.
+fn key_fields(selection_set: &SelectionSet) -> Option<Vec<KeyField>> {
+    selection_set
+        .items
+        .iter()
+        .filter(|item| !matches!(item, SelectionItem::Field(field) if field.name == "__typename"))
+        .map(|item| match item {
+            SelectionItem::Field(field) => Some(KeyField {
+                name: field.name.clone(),
+                fields: if field.selections.items.is_empty() {
+                    None
+                } else {
+                    key_fields(&field.selections)
+                },
+            }),
+            _ => None,
+        })
+        .collect()
+}
 
 impl EntityKeys {
     pub fn new(supergraph: &SupergraphState) -> Self {
         let mut subgraphs: HashMap<String, KeysByType> = HashMap::default();
+        let mut shapes: HashMap<String, KeyShapesByType> = HashMap::default();
         for (type_name, definition) in &supergraph.definitions {
             for join_type in definition.join_types() {
                 let (true, Some(key)) = (join_type.resolvable, &join_type.key) else {
@@ -33,7 +71,7 @@ impl EntityKeys {
                 };
                 let selection =
                     FederationRules::parse_key(supergraph, &join_type.graph_id, type_name, key);
-                let fields = selection
+                let fields: KeyFields = selection
                     .selection_set
                     .items
                     .iter()
@@ -45,22 +83,66 @@ impl EntityKeys {
                     })
                     .collect();
 
+                // a top-level fragment can't be a key field, so only the nested ones can be
+                // taken whole
+                let mut shape = key_fields(&selection.selection_set)
+                    .unwrap_or_else(|| fields_without_shape(&fields));
+                sort_shape(&mut shape);
+
                 subgraphs
                     .entry(subgraph.clone())
                     .or_default()
                     .entry(type_name.clone())
                     .or_default()
                     .push(fields);
+                shapes
+                    .entry(subgraph.clone())
+                    .or_default()
+                    .entry(type_name.clone())
+                    .or_default()
+                    .push(shape);
             }
         }
 
-        Self(subgraphs)
+        Self {
+            keys: subgraphs,
+            shapes,
+        }
     }
 
     /// The keys of each entity type in `subgraph`.
     pub fn of_subgraph(&self, subgraph: &str) -> Option<&KeysByType> {
-        self.0.get(subgraph)
+        self.keys.get(subgraph)
     }
+
+    /// The keys of each entity type in `subgraph`, with their nested fields.
+    pub fn shapes_of_subgraph(&self, subgraph: &str) -> Option<&KeyShapesByType> {
+        self.shapes.get(subgraph)
+    }
+
+    /// Every subgraph's [`Self::shapes_of_subgraph`].
+    pub fn all_shapes(&self) -> impl Iterator<Item = &KeyShapesByType> {
+        self.shapes.values()
+    }
+}
+
+fn sort_shape(fields: &mut Vec<KeyField>) {
+    fields.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    fields.dedup_by(|a, b| a.name == b.name);
+    for nested in fields.iter_mut().filter_map(|field| field.fields.as_mut()) {
+        sort_shape(nested);
+    }
+}
+
+/// Top-level fields taken whole.
+fn fields_without_shape(fields: &[String]) -> Vec<KeyField> {
+    fields
+        .iter()
+        .map(|name| KeyField {
+            name: name.clone(),
+            fields: None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -103,6 +185,16 @@ mod tests {
         assert_eq!(keys_of(keys, "a", "A"), [["id"]]);
         // `id compositeId { two three }`
         assert_eq!(keys_of(keys, "b", "A"), [["compositeId", "id"]]);
+        let shape = &keys.shapes_of_subgraph("b").unwrap()["A"][0];
+        let composite = shape.iter().find(|f| f.name == "compositeId").unwrap();
+        let nested: Vec<&str> = composite
+            .fields
+            .iter()
+            .flatten()
+            .map(|f| f.name.as_str())
+            .collect();
+        // sorted by name, the order entity tags write them in
+        assert_eq!(nested, ["three", "two"]);
 
         // `B` is an entity in `b` only
         assert!(keys

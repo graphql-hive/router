@@ -1,6 +1,7 @@
 use std::{
     collections::hash_map::Entry,
     hash::{Hash, Hasher},
+    ops::Range,
     sync::Arc,
 };
 
@@ -46,6 +47,33 @@ pub(super) struct ContextGroup<'a> {
     pub variables: Vec<(&'a str, Vec<u8>)>,
     pub representations: Vec<u8>,
     pub count: usize,
+    /// Where each representation sits in `representations`, by entity index. Empty unless the
+    /// response cache is on for the subgraph, the only reader.
+    pub spans: Vec<Range<usize>>,
+}
+
+impl ContextGroup<'_> {
+    /// Keeps only the representations `keep` returns true for, by entity index.
+    pub fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        let mut representations = Vec::with_capacity(self.representations.len());
+        let mut spans = Vec::new();
+        representations.push(b'[');
+        for (index, span) in self.spans.iter().enumerate() {
+            if !keep(index) {
+                continue;
+            }
+            if !spans.is_empty() {
+                representations.push(b',');
+            }
+            let start = representations.len();
+            representations.extend_from_slice(&self.representations[span.clone()]);
+            spans.push(start..representations.len());
+        }
+        representations.push(b']');
+        self.representations = representations;
+        self.count = spans.len();
+        self.spans = spans;
+    }
 }
 
 /// What one fetch knows about an entity, by the hash of its representation.
@@ -158,6 +186,7 @@ impl<'a, 'd, 'v> ContextGroups<'a, 'd, 'v> {
                 variables: Vec::new(),
                 representations: vec![b'['],
                 count: 0,
+                spans: Vec::new(),
             });
         }
         Self {
@@ -232,6 +261,7 @@ impl<'a, 'd, 'v> ContextGroups<'a, 'd, 'v> {
                         .collect(),
                     representations: vec![b'['],
                     count: 0,
+                    spans: Vec::new(),
                 });
                 index
             });
@@ -251,7 +281,8 @@ pub(super) struct Collected<'a, 'v> {
 /// Walks every flatten path, deduplicates the entities by hash and projects their
 /// representations. Entities are grouped by the tuple of their context values (one request per
 /// group), without context variables there is at most one group. With `reuse`, entities already
-/// in the response are copied instead of sent.
+/// in the response are copied instead of sent. `spans` records where each representation sits,
+/// which only the response cache needs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_context_entities<'a, 'd, 'v>(
     data: &'d Value<'v>,
@@ -262,6 +293,7 @@ pub(super) fn collect_context_entities<'a, 'd, 'v>(
     possible_types: &PossibleTypes,
     subgraph_keys: Option<&KeysByType>,
     reuse: Option<&EntityReuse>,
+    spans: bool,
 ) -> Collected<'a, 'v> {
     let mut contexts = ContextGroups::new(context);
     // the planner keeps fetches with context from copying. the hashes below mix in the group
@@ -330,17 +362,24 @@ pub(super) fn collect_context_entities<'a, 'd, 'v>(
                 } else {
                     entity
                 };
+                let first = group.count == 0;
+                let start = group.representations.len();
                 project_requires(
                     possible_types,
                     required_selections,
                     projected,
                     &mut group.representations,
-                    group.count == 0,
+                    first,
                     None,
                     false,
                     subgraph_keys,
                 )
                 .then(|| {
+                    // every representation but the first starts with a comma
+                    if spans {
+                        let start = if first { start } else { start + 1 };
+                        group.spans.push(start..group.representations.len());
+                    }
                     group.count += 1;
                     EntityRef::Fetched {
                         context_group: group_index as u32,
@@ -565,6 +604,7 @@ mod tests {
             &PossibleTypes::default(),
             None,
             None,
+            false,
         );
         assert_eq!(groups.len(), 3);
         assert_eq!(
@@ -625,6 +665,7 @@ mod tests {
             &possible_types,
             None,
             Some(&reuse),
+            false,
         );
         assert_eq!(
             targets[0].as_slice(),
@@ -678,6 +719,7 @@ mod tests {
             &possible_types,
             None,
             Some(&reuse),
+            false,
         );
         assert_eq!(
             targets[0].as_slice(),
@@ -687,6 +729,50 @@ mod tests {
             sonic_rs::to_string(&copies).unwrap(),
             r#"[{"__typename":"P","name":"A"}]"#
         );
+    }
+
+    #[test]
+    fn spans_point_at_representations_and_survive_retain() {
+        let data: Value<'_> = sonic_rs::from_str(
+            r#"{"products":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"},{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"3"}]}"#,
+        )
+        .unwrap();
+        let path: FlattenNodePath =
+            vec![PathSegment::Field("products".into()), PathSegment::List].into();
+        let definition = parse_operation("{ __typename upc }").definitions.remove(0);
+        let graphql_tools::parser::query::Definition::Operation(
+            graphql_tools::parser::query::OperationDefinition::SelectionSet(selection),
+        ) = definition
+        else {
+            panic!("selection");
+        };
+        let requires = RequiresSelectionSet::from(&SelectionSet::from(selection));
+        let Collected { mut groups, .. } = collect_context_entities(
+            &data,
+            [path.as_ref()],
+            &requires,
+            None,
+            &None,
+            &PossibleTypes::default(),
+            None,
+            None,
+            true,
+        );
+        let group = &mut groups[0];
+        let text = |group: &ContextGroup, i: usize| {
+            String::from_utf8(group.representations[group.spans[i].clone()].to_vec()).unwrap()
+        };
+        assert_eq!(group.spans.len(), 3);
+        assert_eq!(text(group, 0), r#"{"__typename":"Product","upc":"1"}"#);
+        assert_eq!(text(group, 2), r#"{"__typename":"Product","upc":"3"}"#);
+
+        group.retain(|i| i != 1);
+        assert_eq!(
+            String::from_utf8(group.representations.clone()).unwrap(),
+            r#"[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"3"}]"#
+        );
+        assert_eq!(text(group, 1), r#"{"__typename":"Product","upc":"3"}"#);
+        assert_eq!(group.count, 2);
     }
 
     #[test]
@@ -745,6 +831,7 @@ mod tests {
             &possible_types,
             None,
             None,
+            false,
         );
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].variables[1].1, b"\"A\"");
@@ -850,6 +937,7 @@ mod tests {
             &PossibleTypes::default(),
             None,
             None,
+            false,
         );
         assert_eq!(
             groups
@@ -903,6 +991,7 @@ mod tests {
             &PossibleTypes::default(),
             Some(&keys),
             None,
+            false,
         );
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].variables, vec![("__context_0", b"null".to_vec())]);
@@ -943,6 +1032,7 @@ mod tests {
             &PossibleTypes::default(),
             None,
             None,
+            false,
         );
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].variables, vec![("__context_0", b"null".to_vec())]);

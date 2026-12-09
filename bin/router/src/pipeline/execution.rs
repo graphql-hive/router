@@ -18,6 +18,7 @@ use crate::executor::introspection::resolve::IntrospectionContext;
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::query_planner::planner::plan_nodes::QueryPlan;
+use crate::response_cache::SupergraphCache;
 use http::HeaderName;
 use sonic_rs::json;
 use std::sync::Arc;
@@ -177,6 +178,14 @@ pub async fn execute_plan<'exec>(
             error_masking_runtime: supergraph.runtime.error_masking.clone(),
             connection_fingerprint: planned_request.connection_fingerprint,
             defer: planned_request.defer,
+            response_cache: app_state
+                .response_cache
+                .as_ref()
+                .map(|cache| SupergraphCache {
+                    cache: Arc::clone(cache),
+                    hints: supergraph.runtime.response_cache_hints.clone(),
+                    supergraph_name: supergraph.snapshot.name.clone(),
+                }),
         })
         .await?;
 

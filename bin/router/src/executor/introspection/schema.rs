@@ -103,6 +103,10 @@ pub struct SchemaMetadata {
     /// Each subgraph's keys, from the supergraph: the consumer schema doesn't have them.
     /// The same `Arc` as the planner's `SupergraphState::entity_keys`, empty if not given.
     pub entity_keys: Arc<EntityKeys>,
+    /// A hash of each subgraph's part of the supergraph, for response cache keys.
+    pub subgraph_schema_hashes: crate::response_cache::schema_hash::SubgraphSchemaHashes,
+    /// `@cacheTag` formats, for response cache tags.
+    pub cache_tag_formats: crate::response_cache::tags::CacheTagFormats,
 }
 
 impl SchemaMetadata {
@@ -324,6 +328,8 @@ impl SchemaWithMetadata for ConsumerSchema {
             mutation_type_name,
             subscription_type_name,
             entity_keys: Arc::default(),
+            subgraph_schema_hashes: Default::default(),
+            cache_tag_formats: Default::default(),
         }
     }
 }

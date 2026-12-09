@@ -95,6 +95,8 @@ mod query_plan_cache;
 #[cfg(test)]
 mod read_deadline;
 #[cfg(test)]
+mod response_cache;
+#[cfg(test)]
 mod router_timeout;
 #[cfg(test)]
 mod skip_entity_fetch;

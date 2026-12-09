@@ -18,6 +18,12 @@ pub enum PlanExecutionErrorKind {
     #[error(transparent)]
     #[strum(serialize = "SUBGRAPH_EXECUTION_FAILURE")]
     SubgraphExecutor(#[from] SubgraphExecutorError),
+
+    #[error(
+        "Not in the response cache, and the request accepts only cached responses (only-if-cached)"
+    )]
+    #[strum(serialize = "NOT_IN_RESPONSE_CACHE")]
+    NotInResponseCache,
 }
 
 /// The central error type for all query plan execution failures.

@@ -20,6 +20,7 @@ pub mod override_subgraph_urls;
 pub mod persisted_documents;
 pub mod primitives;
 pub mod query_planner;
+pub mod response_cache;
 pub mod response_extensions;
 pub mod schema_from_env;
 pub mod storage;
@@ -194,6 +195,10 @@ pub struct HiveRouterConfig {
 
     #[serde(default)]
     pub cache: cache::CacheConfig,
+
+    /// Configuration for caching subgraph responses.
+    #[serde(default)]
+    pub response_cache: response_cache::ResponseCacheConfig,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

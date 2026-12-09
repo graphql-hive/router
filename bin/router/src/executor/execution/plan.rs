@@ -15,7 +15,7 @@ use crate::query_planner::ast::operation::{ContextAliasTemplate, SubgraphFetchOp
 use crate::query_planner::planner::plan_nodes::dependencies::{plan_fetches, PlanSchedule};
 use crate::query_planner::planner::plan_nodes::{
     BatchFetchNode, ConditionGroup, CustomScalarPaths, FetchContext, FetchNode, FlattenNode,
-    ResponsePathRef,
+    OperationDigest, ResponsePathRef, UnbatchedFetch,
 };
 use crate::query_planner::{
     ast::operation::OperationDefinition,
@@ -61,7 +61,10 @@ use crate::executor::{
         rewrites::FetchRewriteExt,
     },
     execution_context::ExecutionContext,
-    executors::{common::SubgraphExecutionRequest, map::SubgraphExecutorMap},
+    executors::{
+        common::{SubgraphExecutionRequest, SubgraphRequestExtensions},
+        map::SubgraphExecutorMap,
+    },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
     headers::{
         plan::HeaderRulesPlan,
@@ -97,6 +100,19 @@ use crate::executor::{
     utils::traverse::traverse_and_callback_mut,
 };
 use crate::query_planner::state::entity_keys::KeysByType;
+use crate::response_cache::{
+    cache_tag_strings, entity_hits_response,
+    key::CacheKeyPair,
+    key::FetchKind,
+    key::KeyBuilder,
+    policy::{IndexSet, SubgraphPolicy},
+    root_hit_response,
+    tags::{representation_entity_tags, write_canonical, RootTagPlan, Tag, UnmatchedTags},
+    EntityMiss, FetchCachePlans, HitLabels, JobCache, RequestCache, RootMiss, SupergraphCache,
+};
+
+mod response_cache;
+use response_cache::*;
 
 pub type VariablesMap = HashMap<String, sonic_rs::Value>;
 
@@ -164,6 +180,7 @@ pub struct QueryPlanExecutionOpts<'exec> {
     pub connection_fingerprint: Option<ConnectionFingerprint>,
     /// Set when the operation has an active `@defer` and the client takes an incremental response.
     pub defer: Option<DeferExecution>,
+    pub response_cache: Option<SupergraphCache>,
 }
 
 #[derive(Clone)]
@@ -469,6 +486,8 @@ pub async fn execute_query_plan<'exec>(
                     error_masking_runtime: opts.error_masking_runtime.clone(),
                     connection_fingerprint: opts.connection_fingerprint,
                     defer: None,
+                    // entity fetches of a subscription never use the cache
+                    response_cache: None,
                 };
                 match execute_query_plan_with_data(response.data, opts).await {
                     Ok(result) => yield result.body,
@@ -727,6 +746,7 @@ fn execute_deferred(
         error_masking_runtime,
         connection_fingerprint,
         defer: _,
+        response_cache,
     } = opts;
     let method = client_request.method.clone();
     let url = client_request.url.clone();
@@ -759,6 +779,11 @@ fn execute_deferred(
             path_params,
         };
         let plugin_state = owned_plugin_state.as_ref().map(OwnedPluginRequestState::borrow);
+        // fetches use the cache like any query's. No CDN labels or debug header: the response
+        // is `no-store` and its headers go out before the deferred fetches answer
+        let request_cache = response_cache
+            .as_ref()
+            .and_then(|cache| cache.for_request(&client_request, &operation_kind));
         // when a plugin answers for us, its answer is the only part
         let answered_by_plugin = |output: PlanExecutionOutput| {
             error_count.fetch_add(output.error_count, Ordering::Relaxed);
@@ -789,6 +814,7 @@ fn execute_deferred(
                 projection_plan: &projection_plan,
                 operation_type_name: operation_type_name.as_str(),
             }),
+            response_cache: request_cache.as_ref(),
         };
         let mut data = match &introspection_context.query {
             Some(query) => resolve_introspection(query, &introspection_context),
@@ -980,6 +1006,14 @@ fn execute_deferred(
                 errors
             },
         );
+        // an `only-if-cached` request the cache couldn't answer by the primary part
+        if status_code == StatusCode::OK
+            && request_cache
+                .as_ref()
+                .is_some_and(RequestCache::unsatisfied)
+        {
+            status_code = StatusCode::GATEWAY_TIMEOUT;
+        }
         match part_or_failure(primary, &error_masking_runtime) {
             Ok(part) => {
                 yield DeferredItem::Head(PartsHead {
@@ -1130,8 +1164,13 @@ async fn execute_query_plan_with_data<'exec>(
     mut data: Value<'exec>,
     mut opts: QueryPlanExecutionOpts<'exec>,
 ) -> Result<PlanExecutionOutput, PlanExecutionError> {
-    // declared first so it outlives everything that borrows from it
+    // declared first so they outlive everything that borrows from them
     let aliased_requests = AliasedRequests::default();
+    let response_cache = opts.response_cache.clone();
+    let client_request = Arc::clone(&opts.client_request);
+    let request_cache = response_cache
+        .as_ref()
+        .and_then(|cache| cache.for_request(client_request.as_ref(), &opts.operation_kind));
     let mut errors = opts.initial_errors;
 
     let dedupe_subgraph_requests = opts.operation_kind.is_query();
@@ -1176,6 +1215,7 @@ async fn execute_query_plan_with_data<'exec>(
     }
 
     let mut exec_ctx = ExecutionContext::new(data, errors);
+    exec_ctx.cdn_labels = request_cache.as_ref().and_then(RequestCache::cdn_labels);
     // No need for `new`, it has too many parameters
     // We can directly create `Executor` instance here
     let executor = Executor {
@@ -1196,6 +1236,7 @@ async fn execute_query_plan_with_data<'exec>(
             projection_plan: &opts.projection_plan,
             operation_type_name: opts.operation_type_name.as_str(),
         }),
+        response_cache: request_cache.as_ref(),
     };
 
     executor.execute_plan(&mut exec_ctx, opts.query_plan).await;
@@ -1249,6 +1290,12 @@ async fn execute_query_plan_with_data<'exec>(
         // invisible to both counters and cancels out (is safe to ignore)
         exec_ctx.response_storage.len(),
     );
+    if let Some(request_cache) = &request_cache {
+        request_cache.apply_headers(
+            &mut exec_ctx.response_headers_aggregator,
+            exec_ctx.cdn_labels.as_ref(),
+        );
+    }
 
     // stored into the sink only after the end callbacks, so plugin header writes
     // win over the merged cache-control and land in the shared (deduped) response
@@ -1303,11 +1350,19 @@ async fn execute_query_plan_with_data<'exec>(
 
     opts.response_header_sink.store(response_headers);
 
-    let (errors, status_code) = errors_for_client(
+    let (errors, mut status_code) = errors_for_client(
         opts.plugin_req_state.as_ref(),
         opts.error_masking_runtime.as_ref().as_ref(),
         errors,
     );
+    // an `only-if-cached` request the cache couldn't fully answer
+    if status_code == StatusCode::OK
+        && request_cache
+            .as_ref()
+            .is_some_and(RequestCache::unsatisfied)
+    {
+        status_code = StatusCode::GATEWAY_TIMEOUT;
+    }
 
     let body = project_by_operation(
         &data,
@@ -1347,6 +1402,7 @@ pub struct Executor<'exec> {
     pub aliased_requests: &'exec AliasedRequests,
     /// Set for a mutation, see `Executor::stops_mutation`.
     pub mutation_stop: Option<MutationStop<'exec>>,
+    pub response_cache: Option<&'exec RequestCache<'exec>>,
 }
 
 /// What a mutation needs to tell whether `data` is `null` already, see
@@ -1365,6 +1421,8 @@ pub enum ExecutionJob<'exec> {
         // By default, this job is merged at the root. When this is set, we merge at
         // a specific path instead of the root (used for root re-entry fetches)
         merge_path: Option<ResponsePathRef<'exec>>,
+        /// What the response cache needs from this job.
+        cache: Option<JobCache<RootMiss>>,
     },
     FlattenFetch {
         subgraph_name: &'exec str,
@@ -1373,17 +1431,26 @@ pub enum ExecutionJob<'exec> {
         flatten_node_path: &'exec FlattenNodePath,
         /// For each target, in walk order: which entity goes into it.
         target_entities: TargetEntities,
-        /// Where each context group's entities start in the response, if this request sent
-        /// the group.
-        context_group_offsets: Vec<Option<usize>>,
+        /// Where each entity sits in this job's response.
+        positions: EntityPositions,
         output_rewrites: Option<&'exec [FetchRewrite]>,
+        /// What the response cache needs from this job.
+        cache: Option<JobCache<EntityMiss>>,
     },
     BatchFetch {
         subgraph_name: &'exec str,
         operation: &'exec SubgraphFetchOperation,
         response: SubgraphResponse<'exec>,
         aliases: Vec<AliasBatchState<'exec>>,
+        /// What the response cache needs from this job. A miss's keys and tags are in alias
+        /// order, `entity_count` of each.
+        cache: Option<JobCache<EntityMiss>>,
     },
+    /// The jobs of one Flatten the response cache split into hits and misses.
+    /// `process_job_result` unpacks it before anything else reads the job: the accessors below
+    /// (`subgraph_name`, `response_ref` and the rest) hit `unreachable!` on a group. Unpack it
+    /// first in any new place that takes jobs.
+    Group(Vec<Result<ExecutionJob<'exec>, PlanExecutionError>>),
 }
 
 /// One subgraph request of a Flatten or BatchFetch, ready to be sent. `merge` is what its
@@ -1414,49 +1481,33 @@ impl<'exec> Unalias<'exec> {
     }
 }
 
-/// The variables of one wave of a BatchFetch, and what each alias sends in it.
-type BatchWave<'exec> = (Vec<(&'exec str, Vec<u8>)>, Vec<AliasBatchState<'exec>>);
+/// Each alias's context groups, and the entities of each of its paths.
+type BatchGroups<'exec> = Vec<(Vec<ContextGroup<'exec>>, Vec<TargetEntities>)>;
+
+/// One wave of a BatchFetch: the context group index it sends, its variables, and what each
+/// alias sends in it.
+struct BatchWave<'exec> {
+    wave: usize,
+    variables: Vec<(&'exec str, Vec<u8>)>,
+    aliases: Vec<AliasBatchState<'exec>>,
+}
+
+/// One request of a BatchFetch: every alias's state, and which of the waves handed to
+/// [`Executor::prepare_batch_requests`] it carries, by position.
+type BatchMerge<'exec> = (Vec<AliasBatchState<'exec>>, std::ops::Range<usize>);
 
 pub struct AliasBatchState<'exec> {
     alias_spec: &'exec EntityBatchAlias,
     /// How many representations we sent for this alias.
     entity_count: usize,
-    /// Where each context group's entities start in the alias's response, if this request
-    /// sent the group.
-    context_group_offsets: Vec<Option<usize>>,
+    /// Where each entity sits in the alias's response.
+    positions: EntityPositions,
     paths: Vec<AliasPathState<'exec>>,
 }
 
 struct AliasPathState<'exec> {
     merge_path: ResponsePathRef<'exec>,
     target_entities: TargetEntities,
-}
-
-/// Where an entity sits in an `_entities` response that carries the context groups in
-/// `context_group_offsets`.
-#[inline]
-fn entity_index(
-    entity: Option<EntityRef>,
-    context_group_offsets: &[Option<usize>],
-) -> Option<usize> {
-    let EntityRef::Fetched {
-        context_group,
-        index,
-    } = entity?
-    else {
-        return None;
-    };
-    Some((*context_group_offsets.get(context_group as usize)?)? + index as usize)
-}
-
-/// Offsets for a request that only carries `context_group`. All `None` when it's out of range.
-fn single_context_group_offsets(
-    context_group: usize,
-    context_group_count: usize,
-) -> Vec<Option<usize>> {
-    (0..context_group_count)
-        .map(|group| (group == context_group).then_some(0))
-        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1474,6 +1525,7 @@ impl<'exec> ExecutionJob<'exec> {
             ExecutionJob::Fetch { response, .. } => response,
             ExecutionJob::FlattenFetch { response, .. } => response,
             ExecutionJob::BatchFetch { response, .. } => response,
+            ExecutionJob::Group(_) => unreachable!("a group is unpacked before use"),
         }
     }
 
@@ -1482,6 +1534,16 @@ impl<'exec> ExecutionJob<'exec> {
             ExecutionJob::Fetch { response, .. } => response,
             ExecutionJob::FlattenFetch { response, .. } => response,
             ExecutionJob::BatchFetch { response, .. } => response,
+            ExecutionJob::Group(_) => unreachable!("a group is unpacked before use"),
+        }
+    }
+
+    fn response_mut(&mut self) -> &mut SubgraphResponse<'exec> {
+        match self {
+            ExecutionJob::Fetch { response, .. } => response,
+            ExecutionJob::FlattenFetch { response, .. } => response,
+            ExecutionJob::BatchFetch { response, .. } => response,
+            ExecutionJob::Group(_) => unreachable!("a group is unpacked before use"),
         }
     }
 
@@ -1490,6 +1552,7 @@ impl<'exec> ExecutionJob<'exec> {
             ExecutionJob::Fetch { subgraph_name, .. } => subgraph_name,
             ExecutionJob::FlattenFetch { subgraph_name, .. } => subgraph_name,
             ExecutionJob::BatchFetch { subgraph_name, .. } => subgraph_name,
+            ExecutionJob::Group(_) => unreachable!("a group is unpacked before use"),
         }
     }
 
@@ -1498,6 +1561,7 @@ impl<'exec> ExecutionJob<'exec> {
             ExecutionJob::Fetch { operation, .. } => operation,
             ExecutionJob::FlattenFetch { operation, .. } => operation,
             ExecutionJob::BatchFetch { operation, .. } => operation,
+            ExecutionJob::Group(_) => unreachable!("a group is unpacked before use"),
         }
     }
 
@@ -1507,7 +1571,27 @@ impl<'exec> ExecutionJob<'exec> {
             ExecutionJob::FlattenFetch {
                 flatten_node_path, ..
             } => Some(flatten_node_path.as_ref()),
-            ExecutionJob::BatchFetch { .. } => None,
+            ExecutionJob::BatchFetch { .. } | ExecutionJob::Group(_) => None,
+        }
+    }
+
+    /// For a cache miss, whether its subgraph request identified a user, and the fetch's
+    /// cache plans.
+    fn cache_miss(&self) -> Option<(bool, &Arc<FetchCachePlans>)> {
+        match self {
+            ExecutionJob::Fetch {
+                cache: Some(JobCache::Miss(miss)),
+                ..
+            } => Some((miss.had_credentials, &miss.plans)),
+            ExecutionJob::FlattenFetch {
+                cache: Some(JobCache::Miss(miss)),
+                ..
+            }
+            | ExecutionJob::BatchFetch {
+                cache: Some(JobCache::Miss(miss)),
+                ..
+            } => Some((miss.had_credentials, &miss.plans)),
+            _ => None,
         }
     }
 }
@@ -1531,6 +1615,8 @@ struct PrepareExecutionJobOpts<'exec> {
     raw_variable_values: Option<Vec<(&'exec str, Vec<u8>)>>,
     // and the path to the representations in the original response for error handling and normalization
     affected_path: Option<ResponsePathRef<'exec>>,
+    // The subgraph request headers, when the response cache already built them for its key
+    headers: Option<HeaderMap>,
 }
 
 type JobResult<'exec> = Result<ExecutionJob<'exec>, PlanExecutionError>;
@@ -1806,6 +1892,7 @@ impl<'exec> Executor<'exec> {
             custom_scalar_paths: fetch_node.custom_scalar_paths.as_ref(),
             raw_variable_values: None,
             affected_path: Some(flatten_node.path.as_ref()),
+            headers: None,
         })
         .boxed()
     }
@@ -1816,35 +1903,41 @@ impl<'exec> Executor<'exec> {
         &self,
         batch_fetch_node: &'exec BatchFetchNode,
         waves: Vec<BatchWave<'exec>>,
-    ) -> Vec<PreparedRequest<'exec, Vec<AliasBatchState<'exec>>>> {
+    ) -> Vec<PreparedRequest<'exec, BatchMerge<'exec>>> {
         let waves_per_request = batch_fetch_node.operation.max_context_groups();
         let mut requests = Vec::new();
         let mut waves = waves.into_iter().peekable();
+        let mut next_wave = 0;
         while waves.peek().is_some() {
             let chunk: Vec<_> = waves.by_ref().take(waves_per_request).collect();
+            let first_wave = next_wave;
+            next_wave += chunk.len();
             let template = if chunk.len() < 2 {
                 None
             } else {
                 batch_fetch_node.operation.context_alias_template()
             };
             let Some(template) = template else {
-                requests.extend(
-                    chunk
-                        .into_iter()
-                        .map(|(variables, aliases)| PreparedRequest {
-                            operation: &batch_fetch_node.operation,
-                            variables,
-                            custom_scalar_paths: batch_fetch_node.custom_scalar_paths.as_ref(),
-                            merge: aliases,
-                            unalias: None,
-                        }),
-                );
+                requests.extend(chunk.into_iter().enumerate().map(|(index, wave)| {
+                    PreparedRequest {
+                        operation: &batch_fetch_node.operation,
+                        variables: wave.variables,
+                        custom_scalar_paths: batch_fetch_node.custom_scalar_paths.as_ref(),
+                        merge: (wave.aliases, first_wave + index..first_wave + index + 1),
+                        unalias: None,
+                    }
+                }));
                 continue;
             };
             let wave_count = chunk.len();
             // the aliases of the first wave take in the entities of all the others
             let mut chunk = chunk.into_iter();
-            let Some((values, mut merged_aliases)) = chunk.next() else {
+            let Some(BatchWave {
+                variables: values,
+                aliases: mut merged_aliases,
+                ..
+            }) = chunk.next()
+            else {
                 continue;
             };
             let mut values_per_wave = Vec::with_capacity(wave_count);
@@ -1857,7 +1950,12 @@ impl<'exec> Executor<'exec> {
                 counts.push(vec![alias.entity_count]);
                 offsets.push(alias.entity_count);
             }
-            for (values, aliases) in chunk {
+            for BatchWave {
+                variables: values,
+                aliases,
+                ..
+            } in chunk
+            {
                 values_per_wave.push(values);
                 for (((merged, counts), offset), alias) in merged_aliases
                     .iter_mut()
@@ -1867,15 +1965,7 @@ impl<'exec> Executor<'exec> {
                 {
                     let count = alias.entity_count;
                     counts.push(count);
-                    for (merged_offset, group_offset) in merged
-                        .context_group_offsets
-                        .iter_mut()
-                        .zip(alias.context_group_offsets)
-                    {
-                        if let Some(group_offset) = group_offset {
-                            *merged_offset = Some(group_offset + *offset);
-                        }
-                    }
+                    merged.positions.absorb(alias.positions, *offset);
                     merged.entity_count += count;
                     *offset += count;
                 }
@@ -1900,7 +1990,7 @@ impl<'exec> Executor<'exec> {
                 operation,
                 variables,
                 custom_scalar_paths: template.custom_scalar_paths(),
-                merge: merged_aliases,
+                merge: (merged_aliases, first_wave..next_wave),
                 unalias: Some(Unalias {
                     template,
                     groups: wave_count,
@@ -2011,8 +2101,8 @@ impl<'exec> Executor<'exec> {
     ) -> Vec<BoxFuture<'wave, Result<ExecutionJob<'exec>, PlanExecutionError>>> {
         match node {
             PlanNode::Fetch(fetch_node) if !self.runs(fetch_node.run_if.as_deref()) => Vec::new(),
-            PlanNode::Fetch(fetch_node) => vec![self
-                .prepare_execution_job(PrepareExecutionJobOpts {
+            PlanNode::Fetch(fetch_node) => {
+                let opts = PrepareExecutionJobOpts {
                     subgraph_name: &fetch_node.service_name,
                     variable_usages: fetch_node.variable_usages.as_ref(),
                     operation_name: self
@@ -2024,17 +2114,53 @@ impl<'exec> Executor<'exec> {
                     custom_scalar_paths: fetch_node.custom_scalar_paths.as_ref(),
                     raw_variable_values: None,
                     affected_path: None,
-                })
-                .boxed()],
+                    headers: None,
+                };
+                match self.cache_for(&fetch_node.service_name) {
+                    Some(cache) => vec![self
+                        .prepare_cached_fetch_job(
+                            cache,
+                            fetch_node.response_cache.get(&fetch_node.operation),
+                            opts,
+                        )
+                        .boxed()],
+                    None => vec![self.prepare_execution_job(opts).boxed()],
+                }
+            }
             PlanNode::BatchFetch(batch_fetch_node) => {
-                let waves = self.prepare_batch_fetch_job_state(
+                let cache = self.cache_for(&batch_fetch_node.service_name);
+                let groups = self.collect_batch_groups(
                     &batch_fetch_node.entity_batch,
                     data,
                     self.schema_metadata
                         .entity_keys
                         .of_subgraph(&batch_fetch_node.service_name),
                     copy_into,
+                    cache.is_some(),
                 );
+                let has_entities = || {
+                    groups
+                        .iter()
+                        .any(|(groups, _)| groups.iter().any(|group| group.count > 0))
+                };
+                // keys come from the fetches the aliases were merged from. A plan made by
+                // hand may not have them, and isn't cached.
+                let unbatched = || -> Option<Vec<&UnbatchedFetch>> {
+                    batch_fetch_node
+                        .entity_batch
+                        .aliases
+                        .iter()
+                        .map(|alias| alias.unbatched.as_deref())
+                        .collect()
+                };
+                if let Some(cache) = cache.filter(|_| has_entities()) {
+                    if let Some(unbatched) = unbatched() {
+                        return vec![self
+                            .prepare_cached_batch_job(cache, batch_fetch_node, unbatched, groups)
+                            .boxed()];
+                    }
+                }
+                let waves = Self::batch_waves(&batch_fetch_node.entity_batch, groups, None);
 
                 if waves.is_empty() {
                     // All alias lists are empty, so nothing to fetch.
@@ -2048,41 +2174,7 @@ impl<'exec> Executor<'exec> {
 
                 self.prepare_batch_requests(batch_fetch_node, waves)
                     .into_iter()
-                    .map(|request| {
-                        let PreparedRequest {
-                            operation,
-                            variables,
-                            custom_scalar_paths,
-                            merge: aliases,
-                            unalias,
-                        } = request;
-                        self.prepare_execution_job(PrepareExecutionJobOpts {
-                            subgraph_name: &batch_fetch_node.service_name,
-                            variable_usages: batch_fetch_node.variable_usages.as_ref(),
-                            operation_name: self
-                                .operation_name_factory
-                                .generate(&batch_fetch_node.service_name, batch_fetch_node.id),
-                            operation_kind: batch_fetch_node.operation_kind.as_ref(),
-                            operation,
-                            output_rewrites: None,
-                            custom_scalar_paths,
-                            raw_variable_values: Some(variables),
-                            affected_path: None,
-                        })
-                        .map_ok(move |fetch_job| {
-                            let mut response = fetch_job.response();
-                            if let Some(unalias) = unalias {
-                                unalias.apply(&mut response);
-                            }
-                            ExecutionJob::BatchFetch {
-                                operation: &batch_fetch_node.operation,
-                                subgraph_name: &batch_fetch_node.service_name,
-                                response,
-                                aliases,
-                            }
-                        })
-                        .boxed()
-                    })
+                    .map(|request| self.batch_request_job(batch_fetch_node, request, None))
                     .collect()
             }
             PlanNode::Flatten(flatten_node) => {
@@ -2101,6 +2193,7 @@ impl<'exec> Executor<'exec> {
                     return vec![self.prepare_root_reentry_fetch_job(flatten_node, fetch_node)];
                 };
 
+                let cache = self.cache_for(&fetch_node.service_name);
                 let Collected {
                     groups,
                     mut targets,
@@ -2119,6 +2212,7 @@ impl<'exec> Executor<'exec> {
                         .entity_reuse
                         .as_deref()
                         .filter(|_| copy_into.is_some()),
+                    cache.is_some(),
                 );
                 let target_entities = targets.pop().unwrap_or_default();
                 if let Some(copy_into) = copy_into.filter(|_| !copies.is_empty()) {
@@ -2128,46 +2222,31 @@ impl<'exec> Executor<'exec> {
                     });
                 }
 
+                if let Some(cache) = cache.filter(|_| groups.iter().any(|group| group.count > 0)) {
+                    return vec![self
+                        .prepare_cached_flatten_job(
+                            cache,
+                            flatten_node,
+                            fetch_node,
+                            groups,
+                            target_entities,
+                        )
+                        .boxed()];
+                }
+
                 self.prepare_flatten_requests(fetch_node, groups)
                     .into_iter()
-                    .map(|request| {
-                        let PreparedRequest {
-                            operation,
-                            variables,
-                            custom_scalar_paths,
-                            merge: context_group_offsets,
-                            unalias,
-                        } = request;
-                        let target_entities = Arc::clone(&target_entities);
-                        self.prepare_execution_job(PrepareExecutionJobOpts {
-                            subgraph_name: &fetch_node.service_name,
-                            variable_usages: fetch_node.variable_usages.as_ref(),
-                            operation_name: self
-                                .operation_name_factory
-                                .generate(&fetch_node.service_name, fetch_node.id),
-                            operation_kind: fetch_node.operation_kind.as_ref(),
-                            operation,
-                            output_rewrites: fetch_node.output_rewrites.as_deref(),
-                            custom_scalar_paths,
-                            raw_variable_values: Some(variables),
-                            affected_path: Some(flatten_node.path.as_ref()),
-                        })
-                        .map_ok(move |fetch_job| {
-                            let mut response = fetch_job.response();
-                            if let Some(unalias) = unalias {
-                                unalias.apply(&mut response);
-                            }
-                            ExecutionJob::FlattenFetch {
-                                operation: &fetch_node.operation,
-                                flatten_node_path: &flatten_node.path,
-                                response,
-                                subgraph_name: fetch_node.service_name.as_str(),
-                                target_entities,
-                                context_group_offsets,
-                                output_rewrites: fetch_node.output_rewrites.as_deref(),
-                            }
-                        })
-                        .boxed()
+                    .map(|mut request| {
+                        let positions =
+                            EntityPositions::Offsets(std::mem::take(&mut request.merge));
+                        self.flatten_request_job(
+                            flatten_node,
+                            fetch_node,
+                            request,
+                            Arc::clone(&target_entities),
+                            positions,
+                            None,
+                        )
                     })
                     .collect()
             }
@@ -2188,6 +2267,11 @@ impl<'exec> Executor<'exec> {
         job: Result<ExecutionJob<'exec>, PlanExecutionError>,
     ) {
         match job {
+            Ok(ExecutionJob::Group(jobs)) => {
+                for job in jobs {
+                    self.process_job_result(ctx, job);
+                }
+            }
             Err(ref err) => {
                 if let (Some(subgraph_name), Some(subgraph_headers)) = (
                     err.subgraph_name().as_deref(),
@@ -2212,9 +2296,96 @@ impl<'exec> Executor<'exec> {
                 self.log_error(err);
                 ctx.errors.push(err.into());
             }
-            Ok(job) => {
+            Ok(mut job) => {
                 let subgraph_name = job.subgraph_name();
                 let affected_path = job.affected_path();
+
+                // decided before the response headers reach the client header merge
+                let miss = job
+                    .cache_miss()
+                    .map(|(had_credentials, plans)| (had_credentials, Arc::clone(plans)));
+                let mut fetch_hints = None;
+                let decision = match (self.response_cache, &miss) {
+                    (Some(cache), Some((had_credentials, plans))) => {
+                        let had_credentials = *had_credentials;
+                        fetch_hints = cache.fetch_hints(
+                            plans,
+                            subgraph_name,
+                            job.operation(),
+                            self.schema_metadata,
+                        );
+                        let (hints, entries) = match &job {
+                            ExecutionJob::FlattenFetch {
+                                cache: Some(JobCache::Miss(miss)),
+                                ..
+                            }
+                            | ExecutionJob::BatchFetch {
+                                cache: Some(JobCache::Miss(miss)),
+                                ..
+                            } => (
+                                RequestCache::entity_hints(fetch_hints, &miss.keys),
+                                miss.keys.iter().flatten().count(),
+                            ),
+                            _ => (RequestCache::root_hints(fetch_hints), 1),
+                        };
+                        Some(cache.decide(
+                            subgraph_name,
+                            had_credentials,
+                            job.response_ref(),
+                            hints,
+                            entries,
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(labels) = ctx.cdn_labels.as_mut() {
+                    labels.add_subgraph(subgraph_name);
+                    match &mut job {
+                        ExecutionJob::Fetch {
+                            cache: Some(JobCache::Hit(hit)),
+                            ..
+                        }
+                        | ExecutionJob::FlattenFetch {
+                            cache: Some(JobCache::Hit(hit)),
+                            ..
+                        }
+                        | ExecutionJob::BatchFetch {
+                            cache: Some(JobCache::Hit(hit)),
+                            ..
+                        } => {
+                            for type_name in &hit.type_names {
+                                labels.add_type(subgraph_name, type_name);
+                            }
+                            labels.add_cache_tags(std::mem::take(&mut hit.cache_tags));
+                        }
+                        ExecutionJob::Fetch {
+                            cache: Some(JobCache::Miss(miss)),
+                            ..
+                        } => labels.add_type(subgraph_name, &miss.key.type_name),
+                        ExecutionJob::FlattenFetch {
+                            cache: Some(JobCache::Miss(miss)),
+                            ..
+                        }
+                        | ExecutionJob::BatchFetch {
+                            cache: Some(JobCache::Miss(miss)),
+                            ..
+                        } => {
+                            for key in miss.keys.iter().flatten() {
+                                labels.add_type(subgraph_name, &key.type_name);
+                            }
+                        }
+                        // a fetch that skipped the cache adds only its subgraph. Nothing else
+                        // can purge it, and its own Cache-Control decides if the CDN keeps it
+                        _ => {}
+                    }
+                }
+
+                if let Some(value) = decision.as_ref().and_then(|d| d.client_header.clone()) {
+                    let response = job.response_mut();
+                    let mut headers = response.headers.as_deref().cloned().unwrap_or_default();
+                    headers.insert(http::header::CACHE_CONTROL, value);
+                    response.headers = Some(Arc::new(headers));
+                }
 
                 if let Some(demand_control) = &self.demand_control_context {
                     demand_control.record_subgraph_response_cost(
@@ -2254,8 +2425,43 @@ impl<'exec> Executor<'exec> {
                         mut response,
                         output_rewrites,
                         merge_path,
+                        cache,
+                        operation,
                         ..
                     } => {
+                        if let (Some(request_cache), Some(JobCache::Miss(miss)), Some(decision)) =
+                            (self.response_cache, &cache, &decision)
+                        {
+                            // a miss the router doesn't store can still be stored by a CDN,
+                            // so its tags are built for the CDN header all the same
+                            if request_cache.will_store(decision) || ctx.cdn_labels.is_some() {
+                                let tags = request_cache.root_entry_tags(
+                                    subgraph_name,
+                                    miss,
+                                    self.root_tags(
+                                        subgraph_name,
+                                        request_cache.indexes(subgraph_name),
+                                        &miss.plans,
+                                        operation,
+                                        &response,
+                                    ),
+                                );
+                                if let Some(labels) = ctx.cdn_labels.as_mut() {
+                                    match &tags {
+                                        Ok(tags) => labels.add_cache_tags(cache_tag_strings(tags)),
+                                        Err(_) => labels.mark_incomplete(),
+                                    }
+                                }
+                                request_cache.store_root(
+                                    subgraph_name,
+                                    miss,
+                                    decision,
+                                    fetch_hints,
+                                    &response,
+                                    tags,
+                                );
+                            }
+                        }
                         if let Some(response_bytes) = response.bytes {
                             ctx.response_storage.add_response(response_bytes);
                         }
@@ -2292,14 +2498,35 @@ impl<'exec> Executor<'exec> {
                         mut response,
                         flatten_node_path,
                         ref target_entities,
-                        ref context_group_offsets,
+                        ref positions,
                         output_rewrites,
+                        cache,
                         ..
                     } => {
                         if let Some(response_bytes) = response.bytes {
                             ctx.response_storage.add_response(response_bytes);
                         }
                         if let Some(mut entities) = response.data.take_entities() {
+                            if let (
+                                Some(request_cache),
+                                Some(JobCache::Miss(mut miss)),
+                                Some(decision),
+                            ) = (self.response_cache, cache, &decision)
+                            {
+                                let tags = std::mem::take(&mut miss.tags);
+                                if let Some(labels) = ctx.cdn_labels.as_mut() {
+                                    add_entity_cache_tags(labels, &tags);
+                                }
+                                request_cache.store_entities(
+                                    subgraph_name,
+                                    &miss.keys,
+                                    decision,
+                                    fetch_hints,
+                                    response.errors.as_deref(),
+                                    &entities,
+                                    tags,
+                                );
+                            }
                             if let Some(output_rewrites) = output_rewrites {
                                 for output_rewrite in output_rewrites {
                                     for entity in &mut entities {
@@ -2321,9 +2548,9 @@ impl<'exec> Executor<'exec> {
                                 .map(|_| HashMap::with_capacity(entities.len()));
                             let mut merger = EntityMerger::new(
                                 &mut entities,
-                                target_entities.iter().filter_map(|entity| {
-                                    entity_index(*entity, context_group_offsets)
-                                }),
+                                target_entities
+                                    .iter()
+                                    .filter_map(|entity| positions.get(*entity)),
                             );
                             traverse_and_callback_mut(
                                 &mut ctx.data,
@@ -2334,9 +2561,7 @@ impl<'exec> Executor<'exec> {
                                     let entity = target_entities.get(index).copied().flatten();
                                     index += 1;
 
-                                    if let Some(entity_index) =
-                                        entity_index(entity, context_group_offsets)
-                                    {
+                                    if let Some(entity_index) = positions.get(entity) {
                                         if let (Some(error_path), Some(entity_index_error_map)) =
                                             (error_path, entity_index_error_map.as_mut())
                                         {
@@ -2363,6 +2588,7 @@ impl<'exec> Executor<'exec> {
                     ExecutionJob::BatchFetch {
                         mut response,
                         aliases,
+                        cache,
                         ..
                     } => {
                         if let Some(response_bytes) = response.bytes {
@@ -2375,6 +2601,46 @@ impl<'exec> Executor<'exec> {
                         // Take returned entities per alias
                         let mut entities_by_alias =
                             Self::collect_batched_entities_by_alias(&mut response.data, &aliases);
+
+                        if let (
+                            Some(request_cache),
+                            Some(JobCache::Miss(mut miss)),
+                            Some(decision),
+                        ) = (self.response_cache, cache, &decision)
+                        {
+                            let mut tags = std::mem::take(&mut miss.tags).into_iter();
+                            if let Some(labels) = ctx.cdn_labels.as_mut() {
+                                add_entity_cache_tags(labels, tags.as_slice());
+                            }
+                            // an error that points to no alias could be about any entity
+                            if errors.unmatched.is_empty() {
+                                let mut keys = miss.keys.as_slice();
+                                for (alias_index, alias_state) in aliases.iter().enumerate() {
+                                    let count = alias_state.entity_count.min(keys.len());
+                                    let (alias_keys, rest) = keys.split_at(count);
+                                    keys = rest;
+                                    let alias_tags: Vec<_> = tags.by_ref().take(count).collect();
+                                    let alias_index = AliasIndex(alias_index);
+                                    let Some(entities) = entities_by_alias.get(&alias_index) else {
+                                        continue;
+                                    };
+                                    if count > 0 {
+                                        request_cache.store_entities(
+                                            subgraph_name,
+                                            alias_keys,
+                                            decision,
+                                            fetch_hints,
+                                            errors
+                                                .by_alias_index
+                                                .get(&alias_index)
+                                                .map(Vec::as_slice),
+                                            entities,
+                                            alias_tags,
+                                        );
+                                    }
+                                }
+                            }
+                        }
 
                         for (alias_index, alias_state) in aliases.iter().enumerate() {
                             let alias_index = AliasIndex(alias_index);
@@ -2414,6 +2680,7 @@ impl<'exec> Executor<'exec> {
                             "Patched entity batch alias results"
                         );
                     }
+                    ExecutionJob::Group(_) => unreachable!("a group is unpacked above"),
                 }
             }
         }
@@ -2542,7 +2809,7 @@ impl<'exec> Executor<'exec> {
                 .paths
                 .iter()
                 .flat_map(|path_state| path_state.target_entities.iter())
-                .filter_map(|entity| entity_index(*entity, &alias_state.context_group_offsets)),
+                .filter_map(|entity| alias_state.positions.get(*entity)),
         );
 
         // We walk each merge path
@@ -2563,9 +2830,7 @@ impl<'exec> Executor<'exec> {
                     let entity = path_state.target_entities.get(index).copied().flatten();
                     index += 1;
 
-                    if let Some(entity_index) =
-                        entity_index(entity, &alias_state.context_group_offsets)
-                    {
+                    if let Some(entity_index) = alias_state.positions.get(entity) {
                         // If this alias has errors, we also collect target paths
                         // so one subgraph error can be copied to all matching targets.
                         if let (Some(error_path), Some(entity_index_error_map)) =
@@ -2591,15 +2856,29 @@ impl<'exec> Executor<'exec> {
     //
     // Returns one request ("wave") per group of contextual argument values, without contexts
     // that's at most one.
-    #[allow(clippy::type_complexity)]
+    #[cfg(test)]
     fn prepare_batch_fetch_job_state(
         &self,
         entity_batch: &'exec EntityBatch,
         data: &Value<'exec>,
         subgraph_keys: Option<&KeysByType>,
-        mut copy_into: Option<&mut Vec<Copies<'exec, 'exec>>>,
+        copy_into: Option<&mut Vec<Copies<'exec, 'exec>>>,
     ) -> Vec<BatchWave<'exec>> {
-        let mut prepared: Vec<_> = entity_batch
+        let groups = self.collect_batch_groups(entity_batch, data, subgraph_keys, copy_into, false);
+        Self::batch_waves(entity_batch, groups, None)
+    }
+
+    /// Each alias's context groups and the entities of each of its paths. `spans` records where
+    /// each representation sits, which only the response cache needs.
+    fn collect_batch_groups(
+        &self,
+        entity_batch: &'exec EntityBatch,
+        data: &Value<'exec>,
+        subgraph_keys: Option<&KeysByType>,
+        mut copy_into: Option<&mut Vec<Copies<'exec, 'exec>>>,
+        spans: bool,
+    ) -> BatchGroups<'exec> {
+        entity_batch
             .aliases
             .iter()
             .map(|alias_spec| {
@@ -2623,6 +2902,7 @@ impl<'exec> Executor<'exec> {
                         .entity_reuse
                         .as_deref()
                         .filter(|_| copy_into.is_some()),
+                    spans,
                 );
                 if let Some(copy_into) = copy_into.as_deref_mut().filter(|_| !copies.is_empty()) {
                     copy_into.push(Copies {
@@ -2636,8 +2916,16 @@ impl<'exec> Executor<'exec> {
                 }
                 (groups, targets)
             })
-            .collect();
+            .collect()
+    }
 
+    /// One request ("wave") per context group index. With the response cache, `misses` says
+    /// which entities of each alias and group are still sent, by alias then group.
+    fn batch_waves(
+        entity_batch: &'exec EntityBatch,
+        mut prepared: BatchGroups<'exec>,
+        misses: Option<(&EntitySlots, &[u32])>,
+    ) -> Vec<BatchWave<'exec>> {
         let wave_count = prepared
             .iter()
             .map(|(groups, _)| groups.len())
@@ -2648,8 +2936,8 @@ impl<'exec> Executor<'exec> {
             let mut raw_variable_values: Vec<(&'exec str, Vec<u8>)> =
                 Vec::with_capacity(entity_batch.aliases.len());
             let mut aliases = Vec::with_capacity(entity_batch.aliases.len());
-            for (alias_spec, (groups, path_entities)) in
-                entity_batch.aliases.iter().zip(&mut prepared)
+            for (alias_index, (alias_spec, (groups, path_entities))) in
+                entity_batch.aliases.iter().zip(&mut prepared).enumerate()
             {
                 // an alias with fewer groups still needs its context variables, it just sends no
                 // representations. it borrows them from its first group, so that one is copied,
@@ -2673,6 +2961,7 @@ impl<'exec> Executor<'exec> {
                         }
                     }
                 }
+                let group_count = groups.len();
                 let mut group = groups.get_mut(wave);
                 let variable_name = alias_spec.representations_variable_name.as_str();
                 if !raw_variable_values
@@ -2685,10 +2974,20 @@ impl<'exec> Executor<'exec> {
                         .unwrap_or_else(|| b"[]".to_vec());
                     raw_variable_values.push((variable_name, representations));
                 }
+                let positions = match misses {
+                    None => {
+                        EntityPositions::Offsets(single_context_group_offsets(wave, group_count))
+                    }
+                    Some((slots, positions)) => EntityPositions::Table(PositionTable::only_group(
+                        group_count,
+                        wave,
+                        positions[slots.range(alias_index, wave..wave + 1)].to_vec(),
+                    )),
+                };
                 aliases.push(AliasBatchState {
                     alias_spec,
                     entity_count: group.map_or(0, |group| group.count),
-                    context_group_offsets: single_context_group_offsets(wave, groups.len()),
+                    positions,
                     paths: alias_spec
                         .merge_paths
                         .iter()
@@ -2701,11 +3000,119 @@ impl<'exec> Executor<'exec> {
                 });
             }
             if aliases.iter().any(|alias| alias.entity_count > 0) {
-                waves.push((raw_variable_values, aliases));
+                waves.push(BatchWave {
+                    wave,
+                    variables: raw_variable_values,
+                    aliases,
+                });
             }
         }
 
         waves
+    }
+
+    /// Sends one request of a BatchFetch and turns its response into a job. With the response
+    /// cache, `cache` holds the subgraph request headers its keys were built with, and
+    /// whether they identify a user.
+    fn batch_request_job<'wave>(
+        &'wave self,
+        batch_fetch_node: &'exec BatchFetchNode,
+        request: PreparedRequest<'exec, BatchMerge<'exec>>,
+        cache: Option<(HeaderMap, EntityMiss)>,
+    ) -> BoxFuture<'wave, Result<ExecutionJob<'exec>, PlanExecutionError>> {
+        let PreparedRequest {
+            operation,
+            variables,
+            custom_scalar_paths,
+            merge: (aliases, _),
+            unalias,
+        } = request;
+        let (headers, cache) = match cache {
+            Some((headers, miss)) => (Some(headers), Some(JobCache::Miss(miss))),
+            None => (None, None),
+        };
+        self.prepare_execution_job(PrepareExecutionJobOpts {
+            subgraph_name: &batch_fetch_node.service_name,
+            variable_usages: batch_fetch_node.variable_usages.as_ref(),
+            operation_name: self
+                .operation_name_factory
+                .generate(&batch_fetch_node.service_name, batch_fetch_node.id),
+            operation_kind: batch_fetch_node.operation_kind.as_ref(),
+            operation,
+            output_rewrites: None,
+            custom_scalar_paths,
+            raw_variable_values: Some(variables),
+            affected_path: None,
+            headers,
+        })
+        .map_ok(move |fetch_job| {
+            let mut response = fetch_job.response();
+            if let Some(unalias) = unalias {
+                unalias.apply(&mut response);
+            }
+            ExecutionJob::BatchFetch {
+                operation: &batch_fetch_node.operation,
+                subgraph_name: &batch_fetch_node.service_name,
+                response,
+                aliases,
+                cache,
+            }
+        })
+        .boxed()
+    }
+
+    /// Sends one request of a Flatten and turns its response into a job.
+    fn flatten_request_job<'wave>(
+        &'wave self,
+        flatten_node: &'exec FlattenNode,
+        fetch_node: &'exec FetchNode,
+        request: PreparedRequest<'exec, Vec<Option<usize>>>,
+        target_entities: TargetEntities,
+        positions: EntityPositions,
+        cache: Option<(HeaderMap, EntityMiss)>,
+    ) -> BoxFuture<'wave, Result<ExecutionJob<'exec>, PlanExecutionError>> {
+        let PreparedRequest {
+            operation,
+            variables,
+            custom_scalar_paths,
+            unalias,
+            ..
+        } = request;
+        let (headers, cache) = match cache {
+            Some((headers, cache)) => (Some(headers), Some(cache)),
+            None => (None, None),
+        };
+        self.prepare_execution_job(PrepareExecutionJobOpts {
+            subgraph_name: &fetch_node.service_name,
+            variable_usages: fetch_node.variable_usages.as_ref(),
+            operation_name: self
+                .operation_name_factory
+                .generate(&fetch_node.service_name, fetch_node.id),
+            operation_kind: fetch_node.operation_kind.as_ref(),
+            operation,
+            output_rewrites: fetch_node.output_rewrites.as_deref(),
+            custom_scalar_paths,
+            raw_variable_values: Some(variables),
+            affected_path: Some(flatten_node.path.as_ref()),
+            headers,
+        })
+        .map_ok(move |fetch_job| {
+            let mut response = fetch_job.response();
+            if let Some(unalias) = unalias {
+                unalias.apply(&mut response);
+            }
+            ExecutionJob::FlattenFetch {
+                operation: &fetch_node.operation,
+                flatten_node_path: &flatten_node.path,
+                response,
+                subgraph_name: fetch_node.service_name.as_str(),
+                target_entities,
+                positions,
+                output_rewrites: fetch_node.output_rewrites.as_deref(),
+                cache: cache.map(JobCache::Miss),
+            }
+        })
+        .boxed()
     }
 
     async fn prepare_execution_job(
@@ -2716,20 +3123,22 @@ impl<'exec> Executor<'exec> {
             GraphQLSubgraphOperationSpan::new(opts.subgraph_name, &opts.operation.document_str);
 
         async {
-            // TODO: We could optimize header map creation by caching them per service name
-            let mut headers_map = HeaderMap::new();
             let subgraph_name_factory = || Some(opts.subgraph_name.to_string());
             let affected_path_factory = || opts.affected_path.map(|p| p.to_string());
-            modify_subgraph_request_headers(
-                self.headers_plan,
-                opts.subgraph_name,
-                self.client_request,
-                &mut headers_map,
-            )
-            .with_plan_context(LazyPlanContext {
-                subgraph_name: subgraph_name_factory,
-                affected_path: affected_path_factory,
-            })?;
+            // a cache hit never gets here, so under `only-if-cached` this fetch can't be answered
+            if self.response_cache.is_some_and(RequestCache::refuse_fetch) {
+                return Err(PlanExecutionError::new(
+                    crate::executor::execution::error::PlanExecutionErrorKind::NotInResponseCache,
+                    LazyPlanContext {
+                        subgraph_name: subgraph_name_factory,
+                        affected_path: affected_path_factory,
+                    },
+                ));
+            }
+            let headers_map = match opts.headers {
+                Some(headers) => headers,
+                None => self.subgraph_request_headers(opts.subgraph_name, opts.affected_path)?,
+            };
             let variable_refs = select_fetch_variables(self.variable_values, opts.variable_usages);
 
             let mut subgraph_request = SubgraphExecutionRequest {
@@ -2804,6 +3213,7 @@ impl<'exec> Executor<'exec> {
                 response,
                 output_rewrites: opts.output_rewrites,
                 merge_path: opts.affected_path,
+                cache: None,
             })
         }
         .inspect_err(|err: &PlanExecutionError| {
@@ -3040,6 +3450,7 @@ mod tests {
         let executor = Executor {
             aliased_requests: &crate::executor::execution::context::AliasedRequests::default(),
             mutation_stop: None,
+            response_cache: None,
             variable_values: &None,
             schema_metadata: &SchemaMetadata::default(),
             executors: &executors,
@@ -3124,6 +3535,7 @@ mod tests {
                     context: None,
                     run_if: None,
                     entity_reuse: None,
+                    unbatched: None,
                 },
                 EntityBatchAlias {
                     alias: "_e1".to_string(),
@@ -3135,6 +3547,7 @@ mod tests {
                     context: None,
                     run_if: None,
                     entity_reuse: None,
+                    unbatched: None,
                 },
             ],
         };
@@ -3142,7 +3555,11 @@ mod tests {
         let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None);
 
         assert_eq!(waves.len(), 1);
-        let (raw_variable_values, aliases) = &waves[0];
+        let super::BatchWave {
+            variables: raw_variable_values,
+            aliases,
+            ..
+        } = &waves[0];
         assert_eq!(aliases.len(), 2);
         assert_eq!(raw_variable_values.len(), 1);
         assert_eq!(raw_variable_values[0].0, "__batch_reps_0");
@@ -3156,8 +3573,12 @@ mod tests {
         }
         let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None);
         assert_eq!(waves.len(), 1);
-        assert!(waves[0].0.contains(&("__context_0", b"null".to_vec())));
-        assert!(waves[0].0.contains(&("__context_1", b"null".to_vec())));
+        assert!(waves[0]
+            .variables
+            .contains(&("__context_0", b"null".to_vec())));
+        assert!(waves[0]
+            .variables
+            .contains(&("__context_1", b"null".to_vec())));
 
         // _e0 gets one group per product and _e1 a single group, so _e1 has fewer groups than
         // there are waves and must send its first group's values in every wave
@@ -3194,8 +3615,12 @@ mod tests {
         let waves = executor.prepare_batch_fetch_job_state(&entity_batch, &data, None, None);
         assert_eq!(waves.len(), 2);
         for (wave, upc) in waves.iter().zip(["\"1\"", "\"2\""]) {
-            assert!(wave.0.contains(&("__context_0", upc.as_bytes().to_vec())));
-            assert!(wave.0.contains(&("__context_1", b"\"USD\"".to_vec())));
+            assert!(wave
+                .variables
+                .contains(&("__context_0", upc.as_bytes().to_vec())));
+            assert!(wave
+                .variables
+                .contains(&("__context_1", b"\"USD\"".to_vec())));
         }
     }
 
@@ -3222,6 +3647,7 @@ mod tests {
         let executor = Executor {
             aliased_requests: &crate::executor::execution::context::AliasedRequests::default(),
             mutation_stop: None,
+            response_cache: None,
             variable_values: &None,
             schema_metadata: &SchemaMetadata::default(),
             executors: &SubgraphExecutorMap::from_http_endpoint_map(
@@ -3326,6 +3752,7 @@ mod tests {
                         variable_usages: None,
                         operation_kind: None,
                         entity_reuse: None,
+                        response_cache: Default::default(),
                     })),
                     PlanNode::Fetch(Box::new(FetchNode {
                         id: FetchId(2),
@@ -3347,6 +3774,7 @@ mod tests {
                         variable_usages: None,
                         operation_kind: None,
                         entity_reuse: None,
+                        response_cache: Default::default(),
                     })),
                 ],
             })),

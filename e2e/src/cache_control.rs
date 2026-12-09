@@ -509,12 +509,12 @@ mod cache_control_e2e_tests {
         );
     }
 
-    // scenario 8: public only when all subgraphs agree
+    // scenario 8: a subgraph without Cache-Control makes the response no-store
     // subgraph A (products): Cache-Control: public, max-age=200
     // subgraph B (inventory): no Cache-Control header (omitted)
-    // expected: not public (one subgraph did not assert public)
+    // expected: no-store (inventory never allowed caching its data)
     #[ntex::test]
-    async fn public_only_when_all_agree() {
+    async fn no_store_when_a_subgraph_sends_no_cache_control() {
         let subgraphs = TestSubgraphs::builder()
             .with_on_request(|req| {
                 if req.path.contains("products") {
@@ -560,12 +560,60 @@ mod cache_control_e2e_tests {
 
         assert_eq!(res.status(), 200);
 
-        let cc = cache_control(&res).unwrap_or_default();
-        assert!(!cc.contains("public"), "didnt expect public cache-control");
-        assert!(
-            cc.contains("max-age=200"),
-            "expected max-age=200 from products but got: {cc}"
-        )
+        assert_eq!(
+            cache_control(&res).as_deref(),
+            Some("no-store, no-cache, must-revalidate")
+        );
+    }
+
+    // scenario 8b: a `default` on the propagate rule fills in for the silent subgraph
+    // subgraph A (products): Cache-Control: public, max-age=200
+    // subgraph B (inventory): no Cache-Control header, gets the default
+    // expected: public, max-age=60 (the default's lifetime is the lowest)
+    #[ntex::test]
+    async fn propagate_default_fills_in_for_a_silent_subgraph() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                req.path.contains("products").then(|| {
+                    ResponseLike::new(
+                        StatusCode::OK,
+                        None,
+                        some_header_map! {
+                            http::header::CACHE_CONTROL => "public, max-age=200"
+                        },
+                    )
+                })
+            })
+            .build()
+            .start()
+            .await;
+
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                headers:
+                    all:
+                        response:
+                            - propagate:
+                                named: cache-control
+                                algorithm: append
+                                default: "public, max-age=60"
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(r#"{ topProducts(first: 1) { upc inStock } }"#, None, None)
+            .await;
+
+        assert_eq!(res.status(), 200);
+        assert_eq!(cache_control(&res).as_deref(), Some("public, max-age=60"));
     }
 
     // scenario 9: subgraph-level insert rule overrides what the subgraph sends
