@@ -1642,9 +1642,11 @@ pub(crate) async fn run_query_plan<'p>(
                     )
                     .with_plan_context(context());
                     if let Err(err) = applied {
+                        log_failure(&err);
                         run.error(&error_json(GraphQLError::from(&err), masking));
                     }
                 }
+                log_failure(&err);
                 let error = GraphQLError::from(&err);
                 span.record_error_count(1);
                 span.record_errors(|| vec![(&error).into()]);
@@ -1662,6 +1664,7 @@ pub(crate) async fn run_query_plan<'p>(
             )
             .with_plan_context(context());
             if let Err(err) = applied {
+                log_failure(&err);
                 run.error(&error_json(GraphQLError::from(&err), masking));
             }
         }
@@ -1713,6 +1716,7 @@ pub(crate) async fn run_query_plan<'p>(
                     .err()
                     .unwrap_or(SubgraphExecutorError::MalformedResponse(None));
                 let err = Err::<(), _>(err).with_plan_context(context()).unwrap_err();
+                log_failure(&err);
                 let error = GraphQLError::from(&err);
                 span.record_error_count(1);
                 span.record_errors(|| vec![(&error).into()]);
@@ -2118,6 +2122,20 @@ where
 
 /// Request `index` is a subscription's own: the router subscribes with it, each event is its
 /// answer
+/// A subgraph request that failed (sending it, its body, its headers), for the operators: it's
+/// in the response too
+fn log_failure(err: &crate::executor::execution::error::PlanExecutionError) {
+    match err.subgraph_name() {
+        Some(subgraph) => error!(
+            target: targets::GRAPHQL_EXECUTION,
+            subgraph = ?subgraph,
+            error = ?err,
+            "Error executing step",
+        ),
+        None => error!(target: targets::GRAPHQL_EXECUTION, error = ?err, "Error executing step"),
+    }
+}
+
 fn is_subscription(program: &Program, index: u32) -> bool {
     program.requests[index as usize]
         .head
