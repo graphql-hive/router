@@ -119,7 +119,8 @@ impl RouterPlugin for MultipartPlugin {
         &'exec self,
         mut payload: OnSubgraphHttpRequestHookPayload<'exec>,
     ) -> OnSubgraphHttpRequestHookResult<'exec> {
-        if let Some(variables) = &payload.execution_request.variables {
+        let variables = payload.variables();
+        if !variables.is_empty() {
             let multipart_ctx = payload.context.get_ref::<MultipartContext>();
             if let Some(multipart_ctx) = multipart_ctx {
                 let mut file_map: HashMap<String, Vec<String>> = HashMap::new();

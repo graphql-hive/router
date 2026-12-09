@@ -207,7 +207,7 @@ impl SubgraphExecutionRequest<'_> {
 /// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
 /// the text
 /// `variables` of a `{"query":…,"variables":{…}}` body, empty when there are none
-fn body_variables(body: &[u8]) -> HashMap<String, Value> {
+pub(crate) fn body_variables(body: &[u8]) -> HashMap<String, Value> {
     sonic_rs::get(body, &["variables"])
         .ok()
         .and_then(|v| sonic_rs::from_str(v.as_raw_str()).ok())
