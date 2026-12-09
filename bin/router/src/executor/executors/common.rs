@@ -197,11 +197,83 @@ impl SubgraphExecutionRequest<'_> {
         *body = rebuilt;
     }
 
+    /// The `operationName`, `variables` and `extensions` a plugin set go into the prebuilt
+    /// body. A prebuilt body leaves all three empty, so anything there is a plugin's.
+    pub(crate) fn write_plugin_fields_into_body(&mut self) {
+        use sonic_rs::{JsonValueMutTrait, JsonValueTrait};
+        let set =
+            self.operation_name.is_some() || self.variables.is_some() || self.extensions.is_some();
+        let Some(body) = self.body.as_mut().filter(|_| set) else {
+            return;
+        };
+        let Ok(mut object) = sonic_rs::from_slice::<sonic_rs::Object>(body) else {
+            return;
+        };
+        if let Some(name) = &self.operation_name {
+            object.insert("operationName", Value::from(name.as_str()));
+            // the text's operation takes the name too, or the subgraph can't find it
+            let named = object
+                .get(&"query")
+                .and_then(|q| q.as_str())
+                .map(|text| name_operation(text, name));
+            if let Some(named) = named {
+                object.insert("query", Value::from(named.as_str()));
+            }
+        }
+        let mut merge = |key: &str, entries: Vec<(String, Value)>| {
+            if !matches!(object.get(&key), Some(v) if v.is_object()) {
+                object.insert(key, sonic_rs::Object::new());
+            }
+            let Some(map) = object.get_mut(&key).and_then(|v| v.as_object_mut()) else {
+                return;
+            };
+            for (name, value) in entries {
+                map.insert(&name, value);
+            }
+        };
+        if let Some(variables) = &self.variables {
+            let entries = variables
+                .iter()
+                .map(|(name, value)| (name.to_string(), (*value).clone()))
+                .collect();
+            merge("variables", entries);
+        }
+        if let Some(extensions) = &self.extensions {
+            let entries = extensions
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            merge("extensions", entries);
+        }
+        if let Ok(rebuilt) = sonic_rs::to_vec(&object) {
+            *body = rebuilt;
+        }
+    }
+
     pub fn add_request_extensions_field(&mut self, key: String, value: Value) {
         self.extensions
             .get_or_insert_with(HashMap::new)
             .insert(key, value);
     }
+}
+
+/// `text` with its operation called `name`: `{…}` becomes `query name {…}`, a keyword gets
+/// the name after it, in place of the one it has
+fn name_operation(text: &str, name: &str) -> String {
+    let keyword = ["query", "mutation", "subscription"]
+        .into_iter()
+        .find(|k| text.starts_with(k) && !text[k.len()..].starts_with(is_name_char));
+    let (keyword, rest) = match keyword {
+        Some(k) => (k, text[k.len()..].trim_start()),
+        None => ("query", text),
+    };
+    // the name it had, if any
+    let rest = rest.trim_start_matches(is_name_char).trim_start();
+    format!("{keyword} {name}{rest}")
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
@@ -238,5 +310,18 @@ mod variables_tests {
         assert_eq!(vars["n"].as_i64(), Some(1));
         assert_eq!(vars["s"].as_str(), Some("x"));
         assert!(super::body_variables(br#"{"query":"{a}"}"#).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod name_operation_tests {
+    #[test]
+    fn names_the_operation() {
+        let name = |text| super::name_operation(text, "Op");
+        assert_eq!(name("{a}"), "query Op{a}");
+        assert_eq!(name("query{a}"), "query Op{a}");
+        assert_eq!(name("query($x:Int){a(x:$x)}"), "query Op($x:Int){a(x:$x)}");
+        assert_eq!(name("mutation Old__2 {a}"), "mutation Op{a}");
+        assert_eq!(name("subscription Old{a}"), "subscription Op{a}");
     }
 }

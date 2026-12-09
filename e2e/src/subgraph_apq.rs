@@ -149,8 +149,14 @@ mod subgraph_apq_e2e_tests {
             mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
         ) -> OnSubgraphExecuteStartHookResult<'exec> {
             use hive_router::plugins::plugin_trait::StartHookPayload;
-            if mode(&payload.execution_request.headers) == "rewrite" {
-                payload.execution_request.query = REWRITTEN;
+            match mode(&payload.execution_request.headers).as_str() {
+                "rewrite" => payload.execution_request.query = REWRITTEN,
+                "fields" => {
+                    let request = &mut payload.execution_request;
+                    request.operation_name = Some("Plugged".to_string());
+                    request.add_request_extensions_field("traceId".to_string(), "abc".into());
+                }
+                _ => {}
             }
             payload.proceed()
         }
@@ -329,6 +335,24 @@ mod subgraph_apq_e2e_tests {
             hashes,
             [&original, &original, &rewritten, &rewritten, &original].map(String::as_str)
         );
+    }
+
+    /// What a plugin sets besides the query goes into the request too
+    #[ntex::test]
+    async fn plugin_name_and_extensions_go_out() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = start_router(&subgraphs, "{}", true).await;
+        let body = router
+            .send_graphql_request("{ users { id } }", None, x_test("fields"))
+            .await
+            .json_body_string_pretty()
+            .await;
+        assert!(!body.contains("errors"), "{body}");
+        let requests = subgraphs.get_requests_log("accounts").unwrap();
+        let sent = body_json(&requests[0]);
+        assert_eq!(sent["operationName"], json!("Plugged"), "{sent}");
+        assert_eq!(sent["extensions"]["traceId"], json!("abc"), "{sent}");
+        assert!(sent["query"].as_str().unwrap().contains("users"), "{sent}");
     }
 
     #[ntex::test]
