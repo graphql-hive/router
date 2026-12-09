@@ -75,6 +75,35 @@ struct Annotation {
     inherit: bool,
 }
 
+impl Annotation {
+    /// What an abstract type gets from its members: the lowest `maxAge` when each has one or
+    /// says `inheritMaxAge`, `inheritMaxAge` when all of them do, and private when any is.
+    /// A member with neither would be `0`, so then there's no `maxAge` at all.
+    fn of_members(members: impl IntoIterator<Item = Annotation>) -> Option<Annotation> {
+        let mut max_age: Option<u32> = None;
+        let mut private = false;
+        let mut covered = true;
+        let mut all_inherit = true;
+        for member in members {
+            private |= member.hint.private;
+            all_inherit &= member.inherit;
+            match member.hint.max_age {
+                Some(age) => max_age = Some(max_age.map_or(age, |m| m.min(age))),
+                None => covered &= member.inherit,
+            }
+        }
+        let annotation = Annotation {
+            hint: Hint {
+                max_age: max_age.filter(|_| covered),
+                private,
+            },
+            inherit: covered && all_inherit,
+        };
+        let says_something = annotation.hint.max_age.is_some() || private || annotation.inherit;
+        says_something.then_some(annotation)
+    }
+}
+
 /// Every subgraph's hints. A subgraph missing here doesn't use the spec, and its fetches go
 /// by their `Cache-Control` header alone.
 #[derive(Debug, Default)]
@@ -99,6 +128,7 @@ impl CacheControlHints {
         }
         let graphs: AHashMap<String, String> = join_graphs(document).into_iter().collect();
         let mut hints = Self::default();
+        let mut unions = Vec::new();
         for definition in &document.definitions {
             let schema::Definition::TypeDefinition(type_definition) = definition else {
                 continue;
@@ -106,6 +136,10 @@ impl CacheControlHints {
             let (type_name, directives, fields) = match type_definition {
                 TypeDefinition::Object(t) => (&t.name, &t.directives, &t.fields),
                 TypeDefinition::Interface(t) => (&t.name, &t.directives, &t.fields),
+                TypeDefinition::Union(u) => {
+                    unions.push(u);
+                    continue;
+                }
                 _ => continue,
             };
             for (subgraph, args) in join_directives(directives, &graphs, &[DIRECTIVE_NAME]) {
@@ -127,7 +161,40 @@ impl CacheControlHints {
                 }
             }
         }
+        for union in unions {
+            hints.add_union(union, &graphs);
+        }
         Ok(Some(hints))
+    }
+
+    /// A union can't carry the directive, so it gets its members' hints, per subgraph. Only
+    /// subgraphs that use the spec, and only the members they have.
+    fn add_union(&mut self, union: &schema::UnionType, graphs: &AHashMap<String, String>) {
+        let mut members: AHashMap<&str, Vec<&str>> = AHashMap::default();
+        for directive in union
+            .directives
+            .iter()
+            .filter(|d| d.name == "join__unionMember")
+        {
+            let (Some(schema::Value::Enum(graph)), Some(schema::Value::String(member))) =
+                (argument(directive, "graph"), argument(directive, "member"))
+            else {
+                continue;
+            };
+            let Some(subgraph) = graphs.get(graph) else {
+                continue;
+            };
+            members.entry(subgraph).or_default().push(member);
+        }
+        for (subgraph, members) in members {
+            let Some(hints) = self.subgraphs.get_mut(subgraph) else {
+                continue;
+            };
+            let annotations = members.iter().map(|m| hints.type_annotation(m));
+            if let Some(annotation) = Annotation::of_members(annotations) {
+                hints.types.insert(union.name.as_str().into(), annotation);
+            }
+        }
     }
 
     fn subgraph_mut(&mut self, subgraph: String) -> &mut SubgraphHints {
@@ -475,6 +542,18 @@ interface Media
   title: String @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 10})
 }
 
+union SearchResult
+  @join__type(graph: PRODUCTS)
+  @join__unionMember(graph: PRODUCTS, member: "Book")
+  @join__unionMember(graph: PRODUCTS, member: "Movie")
+  = Book | Movie
+
+union Thing
+  @join__type(graph: PRODUCTS)
+  @join__unionMember(graph: PRODUCTS, member: "Book")
+  @join__unionMember(graph: PRODUCTS, member: "Shop")
+  = Book | Shop
+
 type Book implements Media
   @join__implements(graph: PRODUCTS, interface: "Media")
   @join__type(graph: PRODUCTS, key: "id")
@@ -544,6 +623,8 @@ type User @join__type(graph: ACCOUNTS, key: "id") {
 type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
   products: [Product] @join__field(graph: PRODUCTS) @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 60})
   media: [Media] @join__field(graph: PRODUCTS)
+  search: [SearchResult] @join__field(graph: PRODUCTS)
+  things: [Thing] @join__field(graph: PRODUCTS)
   shops: [Shop] @join__field(graph: PRODUCTS)
   storeHours: StoreHours @join__field(graph: PRODUCTS) @join__directive(graphs: [PRODUCTS], name: "hive__cacheControl", args: {maxAge: 3600})
   version: String @join__field(graph: PRODUCTS)
@@ -687,6 +768,16 @@ type Query @join__type(graph: ACCOUNTS) @join__type(graph: PRODUCTS) {
         // Media carries Movie's 60 and PRIVATE, whichever type comes back
         assert_eq!(root("{ media { id } }"), hint(60, true));
         assert_eq!(root("{ media { title } }"), hint(10, true));
+    }
+
+    #[test]
+    fn unions_get_their_members_hints() {
+        let (supergraph, hints) = setup();
+        let root = |operation| root(&supergraph, &hints, operation);
+        // Book's 300 and Movie's 60 and PRIVATE
+        assert_eq!(root("{ search { __typename } }"), hint(60, true));
+        // Shop has no maxAge, so the union has none either
+        assert_eq!(root("{ things { __typename } }"), hint(0, false));
     }
 
     #[test]
