@@ -7,8 +7,9 @@ use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{
-    defer_query_plan, run_query_plan, subscribe_query_plan, CoerceVariablesPayload, DeferRun,
-    Executed, PlanExecutionOutput, QueryPlanExecutionResult, SubscriptionRun,
+    defer_query_plan, run_query_plan, subscribe_query_plan, subscription_request,
+    CoerceVariablesPayload, DeferRun, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
+    SubscriptionRun,
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
@@ -157,8 +158,13 @@ pub async fn execute_plan<'exec>(
             Some(map) => sonic_rs::to_vec(map).unwrap_or_default(),
             None => Vec::new(),
         };
-        // plugins don't see subscriptions yet
-        if planned_request.client_request_details.operation.kind == "subscription" {
+        // plugins don't see subscriptions yet. One whose request doesn't run (its root field
+        // skipped) has nothing to subscribe to: it's answered once, like a query.
+        let subscription = (planned_request.client_request_details.operation.kind
+            == "subscription")
+            .then(|| subscription_request(&planned_request.program, fast.schema(), &variables))
+            .flatten();
+        if let Some(request) = subscription {
             let rejected = planned_request.rejected.take();
             let masking = supergraph.runtime.error_masking.clone();
             let sink = response_header_sink.clone();
@@ -178,6 +184,7 @@ pub async fn execute_plan<'exec>(
                 variables,
                 connection_fingerprint: planned_request.connection_fingerprint,
                 request_extensions,
+                request,
                 finish,
             };
             let output = subscribe_query_plan(sub, &planned_request.client_request_details).await?;

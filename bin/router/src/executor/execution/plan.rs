@@ -2109,8 +2109,26 @@ pub(crate) struct SubscriptionRun<F> {
     pub(crate) variables: Vec<u8>,
     pub(crate) connection_fingerprint: Option<ConnectionFingerprint>,
     pub(crate) request_extensions: Option<Vec<u8>>,
+    /// The subscription's request body, from [`subscription_request`]
+    pub(crate) request: Vec<u8>,
     /// Writes the response of one event
     pub(crate) finish: F,
+}
+
+/// The subscription's request body, as a run sends it. `None` when it doesn't run, like when
+/// its root field is skipped: then there's nothing to subscribe to.
+pub(crate) fn subscription_request(
+    program: &Program,
+    schema: &crate::query_planner::planner::schema::Schema,
+    variables: &[u8],
+) -> Option<Vec<u8>> {
+    let mut run = Run::new(program, schema, variables);
+    let mut outgoing = Vec::new();
+    run.ready(&mut outgoing);
+    let index = outgoing
+        .iter()
+        .position(|o| is_subscription(program, run.request_of(o.request)))?;
+    Some(outgoing.swap_remove(index).body)
 }
 
 /// Subscribes with the subscription's own request, then runs the rest of the plan for each
@@ -2123,20 +2141,8 @@ pub(crate) async fn subscribe_query_plan<F>(
 where
     F: Fn(Executed<'_, 'static>) -> Vec<u8> + Send + 'static,
 {
-    let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
     let runtime = &sub.supergraph.runtime;
-    let fast = &sub.supergraph.snapshot.fast_planner;
-    // the subscription's request, as a run sends it
-    let mut run = Run::new(&sub.program, fast.schema(), &sub.variables);
-    let mut outgoing = Vec::new();
-    run.ready(&mut outgoing);
-    let index = outgoing
-        .iter()
-        .map(|o| run.request_of(o.request))
-        .position(|i| is_subscription(&sub.program, i))
-        .ok_or_else(|| not_ported("a subscription without its own request"))?;
-    let mut body = outgoing.swap_remove(index).body;
-    drop(run);
+    let mut body = sub.request.clone();
     if let Some(members) = &sub.request_extensions {
         with_extensions(&mut body, members);
     }

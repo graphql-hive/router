@@ -341,6 +341,53 @@ mod subscriptions_e2e_tests {
         );
     }
 
+    /// With its root field skipped there's nothing to subscribe to: one response, no subgraph
+    /// call
+    #[ntex::test]
+    async fn subscription_with_skipped_root_field() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        for accept in ["text/event-stream", "multipart/mixed"] {
+            let res = router
+                .send_graphql_request(
+                    r#"
+                    subscription Reviews($on: Boolean!) {
+                        reviewAdded(intervalInMs: 0) @include(if: $on) {
+                            id
+                        }
+                    }
+                    "#,
+                    Some(sonic_rs::from_str(r#"{"on":false}"#).unwrap()),
+                    some_header_map! {
+                        http::header::ACCEPT => accept
+                    },
+                )
+                .await;
+            let status = res.status();
+            let body = res.body().await.unwrap();
+            let body_str = std::str::from_utf8(&body).unwrap();
+            assert!(status.is_success(), "{accept}: {body_str}");
+            assert!(body_str.contains(r#"{"data":{}}"#), "{accept}: {body_str}");
+        }
+        assert!(subgraphs
+            .get_requests_log("reviews")
+            .is_none_or(|r| r.is_empty()));
+    }
+
     #[ntex::test]
     async fn subscription_yes_entity_resolution_multipart_client_unquoted_spec() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
