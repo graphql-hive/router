@@ -141,51 +141,59 @@ impl HiveCDNResolver {
     pub fn from_storage_config(
         config: &PersistedDocumentsHiveStorageConfig,
     ) -> Result<Self, HiveResolverError> {
-        let endpoints: Vec<String> = std::env::var("HIVE_CDN_ENDPOINT")
-            .ok()
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty())
-            .or_else(|| config.endpoint.as_ref().map(|e| e.values().to_vec()))
-            .ok_or(HiveResolverError::MissingEndpoint)?;
-
-        let key = std::env::var("HIVE_CDN_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| config.key.clone())
-            .ok_or(HiveResolverError::MissingKey)?;
-        let circuit_breaker = CircuitBreakerBuilder::default()
-            .error_threshold(config.circuit_breaker.error_threshold)
-            .volume_threshold(config.circuit_breaker.volume_threshold)
-            .reset_timeout(config.circuit_breaker.reset_timeout);
-
-        let mut builder = PersistedDocumentsManager::builder()
-            .key(key)
-            .accept_invalid_certs(config.accept_invalid_certs)
-            .connect_timeout(config.connect_timeout)
-            .request_timeout(config.request_timeout)
-            .max_retries(config.retry_policy.max_retries)
-            .cache_size(config.cache_size)
-            .circuit_breaker(circuit_breaker)
-            .user_agent(format!("hive-router/{ROUTER_VERSION}"));
-
-        if let Some(negative_cache) = config.negative_cache.enabled_config() {
-            builder = builder.negative_cache_ttl(negative_cache.ttl);
-        }
-
-        for endpoint in endpoints {
-            builder = builder.add_endpoint(endpoint);
-        }
-
-        let manager = builder
-            .build()
-            .map_err(|err| HiveResolverError::ManagerInit(err.to_string()))?;
-        Ok(Self { manager })
+        Ok(Self {
+            manager: build_manager(config)?,
+        })
     }
+}
+
+/// A CDN client for the configured endpoints and key, `HIVE_CDN_ENDPOINT` / `HIVE_CDN_KEY` win.
+pub fn build_manager(
+    config: &PersistedDocumentsHiveStorageConfig,
+) -> Result<PersistedDocumentsManager, HiveResolverError> {
+    let endpoints: Vec<String> = std::env::var("HIVE_CDN_ENDPOINT")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .or_else(|| config.endpoint.as_ref().map(|e| e.values().to_vec()))
+        .ok_or(HiveResolverError::MissingEndpoint)?;
+
+    let key = std::env::var("HIVE_CDN_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| config.key.clone())
+        .ok_or(HiveResolverError::MissingKey)?;
+    let circuit_breaker = CircuitBreakerBuilder::default()
+        .error_threshold(config.circuit_breaker.error_threshold)
+        .volume_threshold(config.circuit_breaker.volume_threshold)
+        .reset_timeout(config.circuit_breaker.reset_timeout);
+
+    let mut builder = PersistedDocumentsManager::builder()
+        .key(key)
+        .accept_invalid_certs(config.accept_invalid_certs)
+        .connect_timeout(config.connect_timeout)
+        .request_timeout(config.request_timeout)
+        .max_retries(config.retry_policy.max_retries)
+        .cache_size(config.cache_size)
+        .circuit_breaker(circuit_breaker)
+        .user_agent(format!("hive-router/{ROUTER_VERSION}"));
+
+    if let Some(negative_cache) = config.negative_cache.enabled_config() {
+        builder = builder.negative_cache_ttl(negative_cache.ttl);
+    }
+
+    for endpoint in endpoints {
+        builder = builder.add_endpoint(endpoint);
+    }
+
+    builder
+        .build()
+        .map_err(|err| HiveResolverError::ManagerInit(err.to_string()))
 }
 
 #[async_trait]

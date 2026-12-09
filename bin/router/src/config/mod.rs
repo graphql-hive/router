@@ -15,6 +15,7 @@ pub mod jwt_auth;
 pub mod laboratory;
 pub mod limits;
 pub mod log;
+pub mod mcp;
 pub mod override_labels;
 pub mod override_subgraph_urls;
 pub mod persisted_documents;
@@ -194,6 +195,10 @@ pub struct HiveRouterConfig {
 
     #[serde(default)]
     pub cache: cache::CacheConfig,
+
+    /// Model Context Protocol (MCP) server for AI agents.
+    #[serde(default)]
+    pub mcp: mcp::McpConfig,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

@@ -1,0 +1,29 @@
+"""
+---
+annotations: { openWorldHint: false }
+---
+Look up one user by id.
+"""
+query GetUser("The user's id." $id: ID!) {
+  user(id: $id) {
+    id
+    name
+  }
+}
+
+"""
+---
+output_path: users
+---
+Every user.
+"""
+query ListUsers {
+  users {
+    ...UserFields
+  }
+}
+
+fragment UserFields on User {
+  id
+  username
+}

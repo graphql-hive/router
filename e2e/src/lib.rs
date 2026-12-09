@@ -81,6 +81,8 @@ mod max_directives;
 #[cfg(test)]
 mod max_tokens;
 #[cfg(test)]
+mod mcp;
+#[cfg(test)]
 mod mutation_stops_on_null;
 #[cfg(test)]
 mod operation_name;

@@ -119,6 +119,8 @@ notify = { workspace = true }
 memchr = "2.8.1"
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"] }
 percent-encoding = "2.3.2"
+# MCP tool metadata (front matter in GraphQL descriptions)
+serde_yaml_ng = "0.10"
 matchit = "0.9.2"
 
 moka = { workspace = true }
