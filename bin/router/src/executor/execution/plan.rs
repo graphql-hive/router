@@ -149,6 +149,27 @@ impl CoerceVariablesPayload {
     }
 }
 
+pub enum ExecutionRequestState<'req> {
+    WithPlugins(PluginRequestState<'req>),
+    WithoutPlugins(SharedRequestContext),
+}
+
+impl<'req> ExecutionRequestState<'req> {
+    fn plugins(&self) -> Option<&PluginRequestState<'req>> {
+        match self {
+            Self::WithPlugins(state) => Some(state),
+            Self::WithoutPlugins(_) => None,
+        }
+    }
+
+    fn request_context(&self) -> &SharedRequestContext {
+        match self {
+            Self::WithPlugins(state) => &state.request_context,
+            Self::WithoutPlugins(context) => context,
+        }
+    }
+}
+
 pub struct QueryPlanExecutionOpts<'exec> {
     pub query_plan: &'exec QueryPlan,
     pub operation_for_plan: Arc<OperationDefinition>,
@@ -167,8 +188,7 @@ pub struct QueryPlanExecutionOpts<'exec> {
     pub demand_control_context: Option<Arc<DemandControlExecutionContext>>,
     pub initial_errors: Vec<GraphQLError>,
     pub span: GraphQLOperationSpan,
-    pub plugin_req_state: Option<PluginRequestState<'exec>>,
-    pub request_context: SharedRequestContext,
+    pub request_state: ExecutionRequestState<'exec>,
     pub operation_name_factory: OperationNameFactory,
     pub response_header_sink: ResponseHeaderSink,
     pub error_masking_runtime: Arc<Option<ErrorMaskingRuntime>>,
@@ -462,7 +482,7 @@ pub async fn execute_query_plan<'exec>(
                 &fetch_node.service_name,
                 subgraph_request,
                 &opts.client_request,
-                opts.plugin_req_state.as_ref(),
+                opts.request_state.plugins(),
             )
             .await
             .with_plan_context(LazyPlanContext {
@@ -483,7 +503,8 @@ pub async fn execute_query_plan<'exec>(
                 let opts = QueryPlanExecutionOpts {
                     query_plan: &query_plan,
                     variable_values: opts.variable_values.clone(),
-                    plugin_req_state: None,
+                    // resolving a plugin's answer still needs the context for connector fetches
+                    request_state: ExecutionRequestState::WithoutPlugins(opts.request_state.request_context().clone()),
                     extensions: ExecutionResultExtensions::default(),
                     ..opts
                 };
@@ -513,6 +534,7 @@ pub async fn execute_query_plan<'exec>(
         let error_masking_runtime = opts.error_masking_runtime.clone();
 
         let operation_name_factory = opts.operation_name_factory.clone();
+        let request_context = opts.request_state.request_context().clone();
 
         let body_stream = Box::pin(async_stream::stream! {
             while let Some(stream_result) = response_stream.next().await {
@@ -598,8 +620,7 @@ pub async fn execute_query_plan<'exec>(
                     initial_errors,
                     span: GraphQLOperationSpan { span: opts.span.clone() },
                     // TODO: support per-event execution hooks
-                    plugin_req_state: None,
-                    request_context: opts.request_context.clone(),
+                    request_state: ExecutionRequestState::WithoutPlugins(request_context.clone()),
                     graphql_error_recorder: None,
                     operation_name_factory: operation_name_factory.clone(),
                     demand_control_context: opts.demand_control_context.clone(),
@@ -859,8 +880,7 @@ fn execute_deferred(
         demand_control_context,
         initial_errors,
         span,
-        plugin_req_state,
-        request_context,
+        request_state,
         operation_name_factory,
         response_header_sink,
         error_masking_runtime,
@@ -879,7 +899,8 @@ fn execute_deferred(
     let mut extensions_map = extensions.extensions;
     let variables = variable_values.variables_map.clone();
     // the plugin state borrows the request, the stream gets its own copy of what it needs
-    let owned_plugin_state = plugin_req_state.as_ref().map(OwnedPluginRequestState::from);
+    let owned_plugin_state = request_state.plugins().map(OwnedPluginRequestState::from);
+    let request_context = request_state.request_context().clone();
     let error_count = Arc::new(AtomicUsize::new(0));
     let error_count_out = error_count.clone();
 
@@ -919,7 +940,7 @@ fn execute_deferred(
             dedupe_subgraph_requests: operation_kind.is_query(),
             demand_control_context: demand_control_context.clone(),
             plugin_req_state: plugin_state.as_ref(),
-            connector_state: executors.connector_operation_state(request_context, &defer.query_plan),
+            connector_state: executors.connector_operation_state(&request_context, &defer.query_plan),
             operation_name_factory: &operation_name_factory,
             connection_fingerprint,
             aliased_requests: &aliased_requests,
@@ -1276,10 +1297,12 @@ async fn execute_query_plan_with_data<'exec>(
 
     let dedupe_subgraph_requests = opts.operation_kind.is_query();
 
+    let plugin_req_state = opts.request_state.plugins();
+    let request_context = opts.request_state.request_context();
     let mut on_end_callbacks = vec![];
 
     // TODO: coprocessor.on_execution_request
-    if let Some(plugin_req_state) = opts.plugin_req_state.as_ref() {
+    if let Some(plugin_req_state) = plugin_req_state {
         let start_payload = OnExecuteStartHookPayload {
             router_http_request: &plugin_req_state.router_http_request,
             context: &plugin_req_state.context,
@@ -1333,10 +1356,10 @@ async fn execute_query_plan_with_data<'exec>(
         jwt_forwarding_plan: opts.jwt_auth_forwarding,
         dedupe_subgraph_requests,
         demand_control_context: opts.demand_control_context.clone(),
-        plugin_req_state: opts.plugin_req_state.as_ref(),
+        plugin_req_state,
         connector_state: opts
             .executors
-            .connector_operation_state(opts.request_context, opts.query_plan),
+            .connector_operation_state(request_context, opts.query_plan),
         operation_name_factory: &opts.operation_name_factory,
         connection_fingerprint: opts.connection_fingerprint,
         aliased_requests: &aliased_requests,
@@ -1414,11 +1437,7 @@ async fn execute_query_plan_with_data<'exec>(
             errors,
             extensions: opts.extensions.extensions,
             response_size_estimate,
-            request_context: opts
-                .plugin_req_state
-                .as_ref()
-                .map(|state| state.request_context.for_plugin::<hooks::OnExecute>())
-                .expect("plugin state not available, but on_end_callbacks are present"),
+            request_context: request_context.for_plugin::<hooks::OnExecute>(),
             demand_control_cost,
             response_headers,
             has_next: false,
@@ -1455,7 +1474,7 @@ async fn execute_query_plan_with_data<'exec>(
     opts.response_header_sink.store(response_headers);
 
     let (errors, status_code) = errors_for_client(
-        opts.plugin_req_state.as_ref(),
+        plugin_req_state,
         opts.error_masking_runtime.as_ref().as_ref(),
         errors,
     );

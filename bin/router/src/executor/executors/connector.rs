@@ -200,7 +200,7 @@ impl ConnectorExecutor {
             Map::new()
         } else {
             let context = state
-                .request_context
+                .request_context()
                 .read_lock()
                 .map_err(|_| connector_error("Connector request context is unavailable"))?;
             self.header_variables
