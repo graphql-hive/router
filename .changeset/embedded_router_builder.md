@@ -128,6 +128,6 @@ So an application that wants subgraph spans under its own span, whatever its ver
 - `shutdown` refuses new operations, waits for the running ones to finish, then stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`. Running operations get `http.shutdown_timeout` to finish, as requests to the HTTP server do. Dropping the last `Router` clone stops the router without waiting for it.
 - The router doesn't install a tracing subscriber or global OpenTelemetry providers. Its logs go to the application's subscriber, and its metrics are still exported. For spans, see [Tracing](#tracing).
 
-The HTTP server now starts and stops through the same `RouterRuntime` as an embedded router, so its behavior doesn't change.
+The HTTP server now starts and stops through the same code as an embedded router, so its behavior doesn't change.
 
 Closes https://github.com/graphql-hive/router/issues/1964

@@ -49,6 +49,7 @@ use crate::{
         timeout::handle_timeout_on_tokio,
         usage_reporting,
     },
+    router_runtime::RouterRuntime,
     schema_state::SelectedSupergraph,
     telemetry::{
         logging::{
@@ -57,7 +58,7 @@ use crate::{
         traces::{spans::graphql::GraphQLOperationSpan, InProcessTracing, WithInProcessTracing},
         HeaderExtractor, Telemetry,
     },
-    PluginRegistry, RouterRuntime, RouterSharedState, SchemaState,
+    PluginRegistry, RouterSharedState, SchemaState,
 };
 
 /// A router running inside another application, without its own HTTP server.
@@ -82,9 +83,6 @@ struct RouterInner {
     /// coprocessors as a `POST` to it.
     graphql_uri: Url,
     graphql_path: Path<Url>,
-    /// `supergraph.source: plugin`: there's no configured supergraph, and each operation
-    /// brings its own with [`ExecutionRequest::supergraph`].
-    supergraph_per_operation: bool,
     /// [`RouterBuilder::spans`]
     spans: bool,
     shut_down: AtomicBool,
@@ -131,9 +129,15 @@ impl Router {
     /// supergraph with [`ExecutionRequest::supergraph`]. With `supergraph.source: plugin`
     /// there's nothing to load, and the router is ready once it's started.
     pub fn is_ready(&self) -> bool {
-        !self.inner.shut_down.load(Ordering::Relaxed)
-            && (self.inner.supergraph_per_operation
-                || self.inner.schema_state.has_configured_supergraph())
+        let inner = &*self.inner;
+        // there's no configured supergraph to wait for when each operation brings its own
+        let supergraph_per_operation = matches!(
+            inner.shared_state.router_config.supergraph,
+            SupergraphSource::Plugin
+        );
+
+        !inner.shut_down.load(Ordering::Relaxed)
+            && (supergraph_per_operation || inner.schema_state.has_configured_supergraph())
     }
 
     /// Waits for the operations that are running, then stops the background tasks, flushes
@@ -254,10 +258,6 @@ impl RouterBuilder {
                 shared_state,
                 schema_state,
                 graphql_path: Path::new(graphql_uri.clone()),
-                supergraph_per_operation: matches!(
-                    router_config.supergraph,
-                    SupergraphSource::Plugin
-                ),
                 graphql_uri,
                 spans,
                 shut_down: AtomicBool::new(false),

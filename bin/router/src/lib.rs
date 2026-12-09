@@ -15,7 +15,7 @@ mod jwt;
 pub mod pipeline;
 pub mod plugins;
 pub mod query_planner;
-pub mod router_runtime;
+mod router_runtime;
 mod schema_state;
 mod shared_state;
 mod storage;
@@ -88,7 +88,7 @@ pub use crate::pipeline::authorization::user_auth_context::{
     AuthorizationMetadataError, UserAuthContext,
 };
 pub use crate::plugins::registry::PluginRegistry;
-pub use crate::router_runtime::RouterRuntime;
+use crate::router_runtime::RouterRuntime;
 use crate::telemetry::external_wait::{ExternalWaitTracker, WithExternalWaitTracker};
 use crate::telemetry::logging::request_id::{self, REQUEST_IDENTIFIERS};
 use crate::telemetry::metrics::catalog::values::GraphQLResponseStatus;

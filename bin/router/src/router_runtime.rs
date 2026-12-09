@@ -10,16 +10,18 @@ use crate::{
 ///
 /// Shared by the HTTP server and the embedded [`Router`](crate::Router), so both start and
 /// stop the same way. Background tasks run on the ntex runtime of the thread that starts it.
-pub struct RouterRuntime {
-    pub shared_state: Arc<RouterSharedState>,
-    pub schema_state: Arc<SchemaState>,
+///
+/// Internal: applications run the router through its binary, or through `Router`.
+pub(crate) struct RouterRuntime {
+    pub(crate) shared_state: Arc<RouterSharedState>,
+    pub(crate) schema_state: Arc<SchemaState>,
     pub(crate) bg_tasks_manager: BackgroundTasksManager,
     telemetry: Telemetry,
 }
 
 impl RouterRuntime {
     /// Loads plugins, starts the background tasks and builds the router's state.
-    pub async fn start(
+    pub(crate) async fn start(
         router_config: &'static HiveRouterConfig,
         telemetry: Telemetry,
         plugin_registry: PluginRegistry,
@@ -41,13 +43,9 @@ impl RouterRuntime {
         })
     }
 
-    pub fn telemetry(&self) -> &Telemetry {
-        &self.telemetry
-    }
-
     /// Stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`,
     /// in that order.
-    pub async fn shutdown(mut self) {
+    pub(crate) async fn shutdown(mut self) {
         self.bg_tasks_manager.graceful_shutdown().await;
         self.telemetry.graceful_shutdown().await;
         invoke_shutdown_hooks(&self.shared_state).await;
