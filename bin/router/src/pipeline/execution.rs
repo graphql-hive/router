@@ -276,6 +276,11 @@ pub async fn execute_plan<'exec>(
                             max: dc.operation.operation_max_cost,
                         }
                     }),
+                    planned_request
+                        .rejected
+                        .as_ref()
+                        .map(|(_, errors)| errors.clone())
+                        .unwrap_or_default(),
                 );
                 match run_start_hooks(state, start).await {
                     Ok(started) => Some(started),
@@ -343,15 +348,8 @@ pub async fn execute_plan<'exec>(
         let output = match (plugins, &planned_request.plugin_req_state) {
             (Some((start, callbacks)), Some(state)) => finish_with_plugins(
                 executed,
-                // the filters' errors come first
-                planned_request
-                    .rejected
-                    .as_ref()
-                    .map(|(_, errors)| errors.clone())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .chain(start.errors)
-                    .collect(),
+                // the filters' errors, as the start hooks left them
+                start.errors,
                 start.extensions,
                 callbacks,
                 cost,
@@ -388,6 +386,8 @@ pub(crate) fn start_payload<'exec>(
     variables: &'exec CoerceVariablesPayload,
     supergraph: &'exec SelectedSupergraph,
     demand_control_estimate: Option<DemandControlEstimatedCost>,
+    // what authorization and the plugins' filters left out: plugins may read or drop them
+    errors: Vec<GraphQLError>,
 ) -> OnExecuteStartHookPayload<'exec> {
     let operation = operation.view(&supergraph.snapshot.metadata, &variables.variables_map);
     OnExecuteStartHookPayload {
@@ -395,7 +395,7 @@ pub(crate) fn start_payload<'exec>(
         context: &state.context,
         request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
         operation,
-        errors: Vec::new(),
+        errors,
         extensions: HashMap::new(),
         variable_values: &variables.variables_map,
         dedupe_subgraph_requests: operation.operation_type() == OperationType::Query,
@@ -746,7 +746,14 @@ pub async fn answer_locally(
             ..Default::default()
         };
     };
-    let start = start_payload(state, client_operation, &variables, supergraph, None);
+    let start = start_payload(
+        state,
+        client_operation,
+        &variables,
+        supergraph,
+        None,
+        Vec::new(),
+    );
     let (start, callbacks) = match run_start_hooks(state, start).await {
         Ok(started) => started,
         Err(response) => return on_execute_output(*response, response_header_sink),

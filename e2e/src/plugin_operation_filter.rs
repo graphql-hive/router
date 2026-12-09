@@ -114,6 +114,81 @@ mod plugin_operation_filter_e2e_tests {
             .is_none_or(|r| r.is_empty()));
     }
 
+    // takes out `User.name`, then drops the filter's error in on_execute's start, where
+    // plugins get the errors from before the run
+    #[derive(Default)]
+    struct QuietFilterPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for QuietFilterPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_quiet_filter"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_analysis<'exec>(
+            &'exec self,
+            payload: &mut OnGraphqlAnalysisHookPayload<'exec>,
+        ) -> OnGraphqlAnalysisHookResult {
+            payload.filter_operation(|selection| match selection {
+                Selection::Field(field)
+                    if (field.parent_type_name, field.field_name) == ("User", "name") =>
+                {
+                    selection.reject(GraphQLError::from_message_and_code("no name", "DENIED"))
+                }
+                _ => selection.keep(),
+            });
+            OnGraphqlAnalysisHookResult::Proceed
+        }
+
+        async fn on_execute<'exec>(
+            &'exec self,
+            mut payload: OnExecuteStartHookPayload<'exec>,
+        ) -> OnExecuteStartHookResult<'exec> {
+            let seen = payload.errors.len();
+            payload.errors.clear();
+            payload.on_end(move |mut payload| {
+                payload.add_extension("errors_at_start", seen);
+                payload.proceed()
+            })
+        }
+    }
+
+    #[ntex::test]
+    async fn on_execute_start_sees_and_drops_the_filter_errors() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_quiet_filter:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<QuietFilterPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let body = router
+            .send_graphql_request("{ me { id name } }", None, None)
+            .await
+            .json_body()
+            .await;
+        assert_eq!(body["data"], json!({ "me": { "id": "1", "name": null } }));
+        assert!(body["errors"].is_null(), "{body}");
+        assert_eq!(body["extensions"]["errors_at_start"], json!(1), "{body}");
+    }
+
     // a rule over the views: `topProducts(first:)` at most 3, variables filled in
     #[derive(Default)]
     struct RulePlugin;

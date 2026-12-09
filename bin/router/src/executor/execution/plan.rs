@@ -1913,10 +1913,11 @@ pub(crate) async fn defer_query_plan(
                 &p.variables,
                 &d.supergraph,
                 p.estimate,
+                std::mem::take(&mut errors),
             );
             match crate::pipeline::execution::run_start_hooks(state, start).await {
                 Ok((start, callbacks)) => {
-                    errors.extend(start.errors);
+                    errors = start.errors;
                     dedupe = start.dedupe_subgraph_requests;
                     started = Some((callbacks, start.extensions));
                 }
