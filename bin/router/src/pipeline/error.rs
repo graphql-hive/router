@@ -169,6 +169,15 @@ pub enum ClientPipelineError {
     #[strum(serialize = "GATEWAY_TIMEOUT")]
     TimeoutError,
 
+    /// Over `traffic_shaping.router.concurrency_limit`, with the configured status and
+    /// `Retry-After`
+    #[error("The router is overloaded, try again later")]
+    #[strum(serialize = "ROUTER_OVERLOADED")]
+    Overloaded {
+        status: StatusCode,
+        response_headers: PipelineErrorAdditionalHeaders,
+    },
+
     #[error("Operation estimated cost exceeds max cost")]
     #[strum(serialize = "COST_ESTIMATED_TOO_EXPENSIVE")]
     CostEstimatedTooExpensive {
@@ -375,6 +384,9 @@ impl ClientPipelineError {
     fn additional_response_headers(&self) -> Option<&PipelineErrorAdditionalHeaders> {
         match self {
             Self::CostEstimatedTooExpensive { response_headers } => Some(response_headers),
+            Self::Overloaded {
+                response_headers, ..
+            } => Some(response_headers),
             _ => None,
         }
     }
@@ -428,6 +440,7 @@ impl ClientPipelineError {
             (Self::DeferTransportNotSupported, _) => StatusCode::NOT_ACCEPTABLE,
             (Self::ReadBodyStreamError(err), _) => err.status_code(),
             (Self::TimeoutError, _) => StatusCode::GATEWAY_TIMEOUT,
+            (Self::Overloaded { status, .. }, _) => *status,
         }
     }
 }
@@ -515,7 +528,13 @@ pub fn handle_pipeline_error(
         s.set_error_count(error_count);
     });
 
-    let status = if matches!(response_mode, ResponseMode::StreamOnly(_)) {
+    // nothing is streamed before an overloaded rejection, so it keeps its 503/429 for load
+    // balancers and retries to see
+    let overloaded = matches!(
+        err,
+        PipelineError::Client(ClientPipelineError::Overloaded { .. })
+    );
+    let status = if matches!(response_mode, ResponseMode::StreamOnly(_)) && !overloaded {
         // alwats status OK for streaming response modes, because we accept
         // the stream and then stream the error from within the stream by default
         StatusCode::OK

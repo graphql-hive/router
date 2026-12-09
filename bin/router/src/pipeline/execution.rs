@@ -8,7 +8,7 @@ use crate::executor::execution::plan::{
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::response::ResponseHeaderSink;
-use crate::pipeline::error::{InternalPipelineError, PipelineError};
+use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
@@ -115,6 +115,26 @@ pub async fn execute_plan<'exec>(
             }));
         }
 
+        // taken before the run starts, so a waiting operation holds none of its state. A plan
+        // that calls no subgraph (`__typename`, introspection) is cheap and would only teach
+        // the limiter a baseline no subgraph call can match.
+        let calls_subgraphs =
+            planned_request.query_plan_payload.node().is_some() || planned_request.defer.is_some();
+        let permit = match &app_state.execution_limiter {
+            Some(limiter) if calls_subgraphs => {
+                Some(limiter.acquire().await.map_err(|rejected| {
+                    PipelineError::from(ClientPipelineError::Overloaded {
+                        status: rejected.status,
+                        response_headers: vec![(
+                            http::header::RETRY_AFTER,
+                            http::HeaderValue::from(rejected.retry_after),
+                        )],
+                    })
+                })?)
+            }
+            _ => None,
+        };
+
         let jwt_auth_forwarding: Option<JwtAuthForwardingPlan> = if app_state
             .router_config
             .jwt
@@ -141,7 +161,8 @@ pub async fn execute_plan<'exec>(
         };
 
         let operation_name = planned_request.client_request_details.operation.name;
-        let result = execute_query_plan(QueryPlanExecutionOpts {
+        // boxed, so the handler future doesn't carry the run's state while it waits for a permit
+        let result = Box::pin(execute_query_plan(QueryPlanExecutionOpts {
             query_plan: planned_request.query_plan_payload,
             operation_for_plan: planned_request
                 .normalized_payload
@@ -177,10 +198,14 @@ pub async fn execute_plan<'exec>(
             error_masking_runtime: supergraph.runtime.error_masking.clone(),
             connection_fingerprint: planned_request.connection_fingerprint,
             defer: planned_request.defer,
-        })
-        .await?;
+        }))
+        .await;
+        // the run finished, so it's timed; a run cut short drops the permit untimed
+        if let Some(permit) = permit {
+            permit.finish();
+        }
 
-        Ok(result)
+        Ok(result?)
     }
     .instrument(execute_span.span)
     .await

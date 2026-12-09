@@ -7,7 +7,7 @@ use serde::{de, Deserialize, Serialize};
 
 use crate::config::primitives::{
     file_path::FilePath, http_header::HttpHeaderName, percentage::Percentage,
-    single_or_multiple::SingleOrMultiple,
+    single_or_multiple::SingleOrMultiple, toggle::ToggleWith,
 };
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
@@ -903,6 +903,10 @@ pub struct TrafficShapingRouterConfig {
     /// compression between the router and subgraphs.
     #[serde(default)]
     pub compression: TrafficShapingRouterCompressionConfig,
+
+    /// Caps how many operations execute at once, see [`ConcurrencyLimitConfig`].
+    #[serde(default)]
+    pub concurrency_limit: ConcurrencyLimitConfig,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
@@ -1007,6 +1011,125 @@ fn default_router_body_read_timeout() -> Duration {
     Duration::from_secs(10)
 }
 
+/// Caps how many operations execute at once. The limit starts at `min` and grows while
+/// subgraph latency stays close to its usual level. When subgraphs slow down, it shrinks back
+/// toward `min`, so a burst doesn't pile up thousands of half-finished operations in memory
+/// when subgraphs can't keep up anyway. Operations over the limit wait in line or are
+/// rejected, see `queue`.
+///
+/// ```yaml
+/// traffic_shaping:
+///   router:
+///     concurrency_limit:
+///       min: 64
+///       max: 1024
+///       queue:
+///         max_wait: 5s
+///         max_size: 10000
+///       reject_status: 503
+/// ```
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ConcurrencyLimitConfig {
+    /// The fewest operations that run at once; the limit never drops below this.
+    /// Defaults to `0`, which turns the limit off and runs every operation as soon as it
+    /// arrives. 64 is a good start.
+    #[serde(default)]
+    pub min: usize,
+    /// The most operations that run at once; the limit never grows past this. Unset: no
+    /// bound but what latency allows. Below `min`, it counts as `min`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<usize>,
+    /// What happens to an operation over the limit.
+    /// Unset or `true` (default): it waits in line until `request_timeout`.
+    /// `false`: it's rejected right away with `reject_status`.
+    /// An object: it waits, but is rejected once it waited `max_wait` or the line already
+    /// holds `max_size` operations.
+    #[serde(default = "default_concurrency_limit_queue")]
+    pub queue: ToggleWith<ConcurrencyLimitQueueBounds>,
+    /// The status of a rejected operation: 503 (default) or 429.
+    #[serde(default)]
+    pub reject_status: RejectStatus,
+}
+
+impl Default for ConcurrencyLimitConfig {
+    fn default() -> Self {
+        Self {
+            min: 0,
+            max: None,
+            queue: default_concurrency_limit_queue(),
+            reject_status: Default::default(),
+        }
+    }
+}
+
+fn default_concurrency_limit_queue() -> ToggleWith<ConcurrencyLimitQueueBounds> {
+    ToggleWith::Enabled(Default::default())
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ConcurrencyLimitQueueBounds {
+    /// How long an operation may wait before it's rejected. Unset: until `request_timeout`.
+    #[serde(
+        default,
+        deserialize_with = "humantime_serde::deserialize",
+        serialize_with = "humantime_serde::serialize",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub max_wait: Option<Duration>,
+    /// How many operations may wait; one more is rejected right away. Unset: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub enum RejectStatus {
+    #[default]
+    ServiceUnavailable,
+    TooManyRequests,
+}
+
+impl RejectStatus {
+    pub fn status_code(self) -> StatusCode {
+        match self {
+            Self::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+        }
+    }
+}
+
+impl TryFrom<u16> for RejectStatus {
+    type Error = String;
+    fn try_from(code: u16) -> Result<Self, String> {
+        match code {
+            503 => Ok(Self::ServiceUnavailable),
+            429 => Ok(Self::TooManyRequests),
+            _ => Err(format!("reject_status must be 503 or 429, got {code}")),
+        }
+    }
+}
+
+impl From<RejectStatus> for u16 {
+    fn from(status: RejectStatus) -> u16 {
+        status.status_code().as_u16()
+    }
+}
+
+impl JsonSchema for RejectStatus {
+    fn schema_name() -> Cow<'static, str> {
+        "RejectStatus".into()
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "integer", "enum": [503, 429] })
+    }
+}
+
 impl Default for TrafficShapingRouterConfig {
     fn default() -> Self {
         Self {
@@ -1018,6 +1141,7 @@ impl Default for TrafficShapingRouterConfig {
             header_read_timeout: default_router_header_read_timeout(),
             body_read_timeout: default_router_body_read_timeout(),
             compression: Default::default(),
+            concurrency_limit: Default::default(),
         }
     }
 }
