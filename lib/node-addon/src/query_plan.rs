@@ -36,7 +36,7 @@ pub enum QueryPlanError {
     QueryParse(#[from] query::ParseError),
     #[error("Failed to normalize operation: {0}")]
     Normalization(#[from] NormalizationError),
-    #[error("Failed to plan query: the planner doesn't cover this operation yet (@defer, @fromContext, interface objects, a literal `if:` on @skip/@include, or more than one operation in the document)")]
+    #[error("Failed to plan query: the planner doesn't cover this operation yet (@fromContext, interface objects, a literal `if:` on @skip/@include, or more than one operation in the document)")]
     NotCovered,
     #[error("Failed to plan query: cancelled")]
     Cancelled,
@@ -117,7 +117,7 @@ pub fn query_plan(
     let labels = planner.fast.labels_on(&request_override_context);
     let plan = planner
         .fast
-        .plan(query, planner.supergraph(), labels)
+        .plan_with(query, planner.supergraph(), labels, true)
         .ok_or(QueryPlanError::NotCovered)?;
 
     // after planning, it fails for an operation without a root type, `from_operation` panics

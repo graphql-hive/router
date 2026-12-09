@@ -183,8 +183,20 @@ impl FastSchema {
         supergraph: &SupergraphState,
         labels: u64,
     ) -> Option<QueryPlan<Planning>> {
-        // not yet: `@defer`
-        if query.contains("@defer") {
+        self.plan_with(query, supergraph, labels, false)
+    }
+
+    /// Like `plan`, but with `flat_defer` a `@defer`red part is planned as plain fetches,
+    /// for one response with everything in it (`@defer` off, or the node addon)
+    pub fn plan_with(
+        &self,
+        query: &str,
+        supergraph: &SupergraphState,
+        labels: u64,
+        flat_defer: bool,
+    ) -> Option<QueryPlan<Planning>> {
+        // not yet: `@defer` as its own plan nodes
+        if !flat_defer && query.contains("@defer") {
             return None;
         }
         // the router's AST keeps only variable conditions, `if: false` would read as always
@@ -204,7 +216,7 @@ impl FastSchema {
             return None;
         }
         let p = plan::plan(s, &op);
-        if !p.spots.is_empty() || !p.defers.is_empty() {
+        if !p.spots.is_empty() || !flat_defer && !p.defers.is_empty() {
             return None;
         }
         let unsupported = p.fetches.iter().any(|x| {
@@ -742,6 +754,30 @@ mod tests {
             )
             .unwrap();
         insta::assert_snapshot!(plan.into_executable(&state).to_string());
+    }
+
+    /// With `flat_defer` the deferred part is planned as plain fetches, the same ones the
+    /// operation without `@defer` gets
+    #[test]
+    fn flat_defer_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let state = read_supergraph_state(path);
+        let deferred =
+            "{ topProducts { upc name ... @defer { reviews { body author { name } } } } }";
+        assert!(fast.plan(deferred, &state, 0).is_none());
+        let flat = fast.plan_with(deferred, &state, 0, true).unwrap();
+        let plain = fast
+            .plan(
+                "{ topProducts { upc name reviews { body author { name } } } }",
+                &state,
+                0,
+            )
+            .unwrap();
+        let count = |p: super::QueryPlan<super::Planning>| {
+            p.into_executable(&state).schedule().fetch_count()
+        };
+        assert_eq!(count(flat), count(plain));
     }
 }
 

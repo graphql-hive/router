@@ -827,7 +827,10 @@ pub async fn execute_pipeline<'exec>(
             let plan = graphql_params
                 .query
                 .as_deref()
-                .and_then(|query| fast.plan(query, &supergraph.snapshot.supergraph_state, labels))
+                .and_then(|query| {
+                    let flat = !supergraph.snapshot.options.query_planner.defer;
+                    fast.plan_with(query, &supergraph.snapshot.supergraph_state, labels, flat)
+                })
                 .ok_or_else(|| not_ported("showing this operation's plan"))?;
             let json = sonic_rs::to_vec(&plan)
                 .map_err(InternalPipelineError::QueryPlanSerializationFailed)?;
