@@ -116,7 +116,7 @@ So an application that wants subgraph spans under its own span, whatever its ver
 
 - Subscriptions. They get an error response.
 - `@defer`. An in-process response is a single one, so an operation that defers something gets a `406` error response (`DEFER_TRANSPORT_NOT_SUPPORTED`) before anything runs.
-- Subgraphs configured with `traffic_shaping` `websocket.execute_mode: websocket` (`build` returns an error).
+- Queries and mutations to a subgraph over WebSocket. A supergraph is refused when one of its subgraphs takes subscriptions over WebSocket (`subscriptions.websocket`) and resolves to `traffic_shaping` `websocket.execute_mode: websocket`. The setting alone is fine when no subgraph ends up with it, or when a subgraph overrides it with `http`. A configured supergraph that's refused isn't loaded: the error is logged, the one before it keeps serving, and when there's none the router stays not ready. One passed with the operation gets a `500` response (`SUPERGRAPH_RUNTIME_ERROR`), with the reason in the logs.
 - Plugin hooks that call `ntex::rt::spawn`. Hooks run on the application's runtime, so this panics. Background tasks plugins register aren't affected.
 - Trace exporters and the Prometheus endpoint. They're skipped with a warning.
 

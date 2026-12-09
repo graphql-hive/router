@@ -27,9 +27,7 @@ use tokio::sync::{oneshot, RwLock};
 use tracing::{error, info, warn, Instrument};
 
 use crate::{
-    config::{
-        supergraph::SupergraphSource, traffic_shaping::WebSocketExecuteMode, HiveRouterConfig,
-    },
+    config::{supergraph::SupergraphSource, HiveRouterConfig},
     error::RouterInitError,
     executor::{
         coprocessor::stages::graphql::GraphqlResponseParts,
@@ -105,8 +103,6 @@ pub enum RouterBuildError {
     ThreadSpawn(std::io::Error),
     #[error("the router thread stopped before the router started")]
     ThreadStopped,
-    #[error("not supported by an embedded router yet: {0}")]
-    UnsupportedConfig(&'static str),
     #[error("no rustls crypto provider is installed for the process: call `hive_router::init_rustls_crypto_provider()`, or install another one, before building the router")]
     NoCryptoProvider,
 }
@@ -128,6 +124,11 @@ impl Router {
     /// `Retry-After` header, as the HTTP server does, unless the operation brings its own
     /// supergraph with [`ExecutionRequest::supergraph`]. With `supergraph.source: plugin`
     /// there's nothing to load, and the router is ready once it's started.
+    ///
+    /// A supergraph the router can't use is logged as an error and not loaded: the one
+    /// before it keeps serving, and when there's none, the router stays not ready. That
+    /// covers a supergraph that sends queries and mutations to a subgraph over WebSocket
+    /// (see [`RouterBuilder::build`]).
     pub fn is_ready(&self) -> bool {
         let inner = &*self.inner;
         // there's no configured supergraph to wait for when each operation brings its own
@@ -207,10 +208,17 @@ impl RouterBuilder {
     /// [`init_rustls_crypto_provider`](crate::init_rustls_crypto_provider) installs AWS-LC,
     /// the one the router's binary uses. Fails with [`RouterBuildError::NoCryptoProvider`]
     /// when there's none.
+    ///
+    /// The supergraph isn't loaded yet when this returns, so what's wrong with it isn't
+    /// reported here: see [`Router::is_ready`]. One case is specific to a router that runs
+    /// in-process. Queries and mutations can't go to a subgraph over WebSocket yet, so a
+    /// supergraph is refused when one of its subgraphs takes subscriptions over WebSocket
+    /// (`subscriptions.websocket`) and resolves to `traffic_shaping`
+    /// `websocket.execute_mode: websocket`. The setting alone is fine when no subgraph ends
+    /// up with it, or when a subgraph overrides it with `http`.
     pub async fn build(self) -> Result<Router, RouterBuildError> {
         let tokio_handle =
             tokio::runtime::Handle::try_current().map_err(|_| RouterBuildError::NoTokioRuntime)?;
-        reject_unsupported_config(&self.config)?;
         // The router sets up TLS for its subgraph clients even when no subgraph uses it.
         // Without a provider, rustls panics on the first of those: the router's dependencies
         // enable both of its providers, so it can't pick one by itself.
@@ -269,27 +277,6 @@ impl RouterBuilder {
 }
 
 /// Refuses config an embedded router can't run yet, rather than failing on the first operation.
-fn reject_unsupported_config(config: &HiveRouterConfig) -> Result<(), RouterBuildError> {
-    // queries and mutations over a subgraph WebSocket run on the ntex runtime, and
-    // `execute` runs on the caller's
-    let traffic_shaping = &config.traffic_shaping;
-    let websocket_execution = std::iter::once(&traffic_shaping.all.websocket)
-        .chain(
-            traffic_shaping
-                .subgraphs
-                .values()
-                .filter_map(|subgraph| subgraph.websocket.as_ref()),
-        )
-        .any(|websocket| websocket.execute_mode == Some(WebSocketExecuteMode::Websocket));
-    if websocket_execution {
-        return Err(RouterBuildError::UnsupportedConfig(
-            "traffic_shaping websocket.execute_mode: websocket",
-        ));
-    }
-
-    Ok(())
-}
-
 type Started = Result<(Arc<RouterSharedState>, Arc<SchemaState>), RouterInitError>;
 
 /// Runs on the router thread: starts the router, then keeps its ntex runtime (and with it the
@@ -302,7 +289,7 @@ async fn run_router(
     in_flight: Arc<RwLock<()>>,
 ) {
     let started = match Telemetry::init_embedded(router_config) {
-        Ok(telemetry) => RouterRuntime::start(router_config, telemetry, plugins).await,
+        Ok(telemetry) => RouterRuntime::start(router_config, telemetry, plugins, true).await,
         Err(err) => Err(err.into()),
     };
     let runtime = match started {
@@ -431,6 +418,11 @@ impl ExecutionRequest {
     /// (or the supergraph itself, by reference). Keep the `Supergraph` alive for as long as
     /// operations should use it, as a plugin does: the router caches what it builds for it
     /// until it's dropped.
+    ///
+    /// A supergraph the router can't use gets a `500` response with the code
+    /// `SUPERGRAPH_RUNTIME_ERROR`, and the reason is logged as an error. That covers one
+    /// whose options send queries and mutations to a subgraph over WebSocket (see
+    /// [`RouterBuilder::build`]). The router checks it on every operation that passes it.
     pub fn supergraph(mut self, supergraph: impl Into<SupergraphSnapshot>) -> Self {
         self.supergraph = Some(supergraph.into());
         self
@@ -684,11 +676,23 @@ async fn prepare_and_execute<'a>(
         _ => None,
     };
 
-    let Some(supergraph) = inner.schema_state.select_supergraph_for(supergraph).await? else {
-        return Err(InternalPipelineError::NoSupergraphAvailable {
-            response_headers: vec![(RETRY_AFTER, HeaderValue::from_static("10"))],
+    let supergraph = match inner.schema_state.select_supergraph_for(supergraph).await {
+        Ok(Some(supergraph)) => supergraph,
+        Ok(None) => {
+            return Err(InternalPipelineError::NoSupergraphAvailable {
+                response_headers: vec![(RETRY_AFTER, HeaderValue::from_static("10"))],
+            }
+            .into())
         }
-        .into());
+        Err(err) => {
+            // the response only says "Internal server error", so the reason goes here
+            error!(
+                target: targets::SUPERGRAPH,
+                error = %err,
+                "the supergraph passed with the operation can't be used"
+            );
+            return Err(err.into());
+        }
     };
     let supergraph = selected.insert(supergraph);
 

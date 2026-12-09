@@ -762,21 +762,185 @@ mod embedded_router_e2e_tests {
         operation.abort();
     }
 
+    /// Every subgraph takes subscriptions over WebSocket, and queries and mutations go the
+    /// same way, except to the subgraphs in `over_http`.
+    fn websocket_execution(over_http: &[&str]) -> String {
+        let mut config = String::from(
+            "subscriptions:\n  enabled: true\n  websocket:\n    all:\n      path: /ws\ntraffic_shaping:\n  all:\n    websocket:\n      execute_mode: websocket\n",
+        );
+        if !over_http.is_empty() {
+            config.push_str("  subgraphs:\n");
+        }
+        for subgraph in over_http {
+            config.push_str(&format!(
+                "    {subgraph}:\n      websocket:\n        execute_mode: http\n"
+            ));
+        }
+        config
+    }
+
+    /// A supergraph for [`ExecutionRequest::supergraph`], with the options the config in
+    /// `extra` gives it.
+    fn supergraph_with_options(
+        name: &str,
+        subgraphs: &TestSubgraphs<crate::testkit::Started>,
+        extra: &str,
+    ) -> Supergraph {
+        let (config, _supergraph) = config_with_subgraphs(subgraphs, extra);
+        let sdl = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql"),
+        )
+        .expect("supergraph file");
+        Supergraph::from_sdl(
+            name,
+            &crate::testkit::supergraph_with_subgraphs(&sdl, &subgraphs.url()),
+            SupergraphOptions::try_from(&config).expect("valid options"),
+        )
+        .expect("valid supergraph")
+    }
+
+    /// The error logs of an operation, as an application's subscriber sees them.
+    #[derive(Clone, Default)]
+    struct ErrorLogs(Arc<Mutex<Vec<String>>>);
+
+    #[derive(Default)]
+    struct FieldsAsText(String);
+
+    impl tracing::field::Visit for FieldsAsText {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() != Level::ERROR {
+                return;
+            }
+            let mut fields = FieldsAsText::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rejects_websocket_execution_of_queries() {
+    async fn runs_over_http_when_no_subgraph_takes_websocket() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        // the execute mode only applies to subgraphs `subscriptions.websocket` names, and
+        // there are none
+        let (router, _supergraph) = router_with_subgraphs(
+            &subgraphs,
+            "traffic_shaping:\n  all:\n    websocket:\n      execute_mode: websocket\n",
+        )
+        .await;
+
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::OK);
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_over_http_when_every_subgraph_overrides_websocket_execution() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let over_http = websocket_execution(&["accounts", "inventory", "products", "reviews"]);
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, &over_http).await;
+        let passed = supergraph_with_options("over_http", &subgraphs, &over_http);
+
+        let configured = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+        let from_the_caller = router
+            .execute(ExecutionRequest::new("{ users { id } }").supergraph(&passed))
+            .await
+            .expect("executes");
+
+        assert_eq!(configured.status, StatusCode::OK);
+        assert_eq!(from_the_caller.status, StatusCode::OK);
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stays_unready_when_a_subgraph_executes_over_websocket() {
+        use hive_router::telemetry::metrics::catalog::{labels, names};
+
+        let otlp_collector = crate::testkit::otel::OtlpCollector::start()
+            .await
+            .expect("Failed to start OTLP collector");
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let (config, _supergraph) = config_with_subgraphs(
             &subgraphs,
-            "traffic_shaping:\n  all:\n    websocket:\n      execute_mode: websocket\n",
+            &format!(
+                "{}telemetry:\n  metrics:\n    exporters:\n      - kind: otlp\n        endpoint: {}\n        protocol: http\n        interval: 30ms\n        max_export_timeout: 2s\n",
+                websocket_execution(&["accounts", "inventory", "products"]),
+                otlp_collector.http_metrics_endpoint()
+            ),
         );
 
-        let result = router_builder(config).build().await;
+        // a supergraph is checked when it loads, which is after the router has started
+        let router = router_builder(config).build().await.expect("router starts");
 
+        let refused = [(labels::STATUS, "error")];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !otlp_collector
+            .metrics_view()
+            .await
+            .has_histogram(names::SUPERGRAPH_PROCESS_DURATION, &refused)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the supergraph to be refused"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(!router.is_ready());
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refuses_a_passed_supergraph_that_executes_over_websocket() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+        let over_websocket = supergraph_with_options(
+            "over_websocket",
+            &subgraphs,
+            &websocket_execution(&["inventory", "products"]),
+        );
+        let logs = ErrorLogs::default();
+
+        let refused = router
+            .execute(ExecutionRequest::new("{ users { id } }").supergraph(&over_websocket))
+            .with_subscriber(tracing_subscriber::registry().with(logs.clone()))
+            .await
+            .expect("executes");
+        let configured = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+
+        insta::assert_snapshot!(format!("{} {}", refused.status, body(&refused)), @r#"500 Internal Server Error {"errors":[{"message":"Internal server error","extensions":{"code":"SUPERGRAPH_RUNTIME_ERROR"}}]}"#);
+        // the response doesn't say why, the logs do
+        let logs = logs.0.lock().unwrap().join("\n");
         assert!(
-            matches!(result, Err(RouterBuildError::UnsupportedConfig(_))),
-            "unexpected result: {:?}",
-            result.err()
+            logs.contains("accounts, reviews") && logs.contains("execute_mode"),
+            "unexpected logs: {logs}"
         );
+        assert_eq!(configured.status, StatusCode::OK);
+        router.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

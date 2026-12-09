@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    background_tasks::BackgroundTasksManager, config::HiveRouterConfig, configure_app_from_config,
+    background_tasks::BackgroundTasksManager, config::HiveRouterConfig, configure_app,
     error::RouterInitError, invoke_shutdown_hooks, telemetry::Telemetry, PluginRegistry,
     RouterSharedState, SchemaState,
 };
@@ -21,17 +21,22 @@ pub(crate) struct RouterRuntime {
 
 impl RouterRuntime {
     /// Loads plugins, starts the background tasks and builds the router's state.
+    ///
+    /// `in_process`: the router is embedded in an application and runs operations on the
+    /// application's runtime, not behind the HTTP server.
     pub(crate) async fn start(
         router_config: &'static HiveRouterConfig,
         telemetry: Telemetry,
         plugin_registry: PluginRegistry,
+        in_process: bool,
     ) -> Result<Self, RouterInitError> {
         let mut bg_tasks_manager = BackgroundTasksManager::new();
-        let (shared_state, schema_state) = configure_app_from_config(
+        let (shared_state, schema_state) = configure_app(
             router_config,
             telemetry.context.clone(),
             &mut bg_tasks_manager,
             plugin_registry,
+            in_process,
         )
         .await?;
 

@@ -646,7 +646,8 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
     let websocket_path = router_config.websocket_path().map(|p| p.to_string());
     let callback_conf = router_config.callback_conf().cloned();
     let workers = resolve_http_workers(router_config.workers());
-    let mut runtime = RouterRuntime::start(router_config, telemetry, plugin_registry).await?;
+    let mut runtime =
+        RouterRuntime::start(router_config, telemetry, plugin_registry, false).await?;
     let shared_state = runtime.shared_state.clone();
 
     let shared_state_clone = shared_state.clone();
@@ -810,6 +811,25 @@ pub async fn configure_app_from_config(
     bg_tasks_manager: &mut background_tasks::BackgroundTasksManager,
     plugin_registry: PluginRegistry,
 ) -> Result<(Arc<RouterSharedState>, Arc<SchemaState>), RouterInitError> {
+    configure_app(
+        router_config,
+        telemetry_context,
+        bg_tasks_manager,
+        plugin_registry,
+        false,
+    )
+    .await
+}
+
+/// `in_process`: the router is embedded in an application and runs operations on the
+/// application's runtime, not behind the HTTP server.
+pub(crate) async fn configure_app(
+    router_config: &'static HiveRouterConfig,
+    telemetry_context: TelemetryContext,
+    bg_tasks_manager: &mut background_tasks::BackgroundTasksManager,
+    plugin_registry: PluginRegistry,
+    in_process: bool,
+) -> Result<(Arc<RouterSharedState>, Arc<SchemaState>), RouterInitError> {
     let jwt_runtime = match router_config.jwt.is_jwt_auth_enabled() {
         true => Some(JwtAuthRuntime::init(bg_tasks_manager, &router_config.jwt).await?),
         false => None,
@@ -838,6 +858,7 @@ pub async fn configure_app_from_config(
         storage_manager.clone(),
         persisted_documents_background_tasks,
         hive_usage_reporting_background_tasks,
+        in_process,
     )
     .await?;
     let schema_state_arc = Arc::new(schema_state);

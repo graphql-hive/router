@@ -1,7 +1,10 @@
 use crate::background_tasks::{BackgroundTask, BackgroundTasksManager};
 use crate::cache_state::build_cache;
 use crate::config::telemetry::hive::{is_slug_target_ref, is_uuid_target_ref, HiveTelemetryConfig};
-use crate::config::{cache::SupergraphCacheConfig, supergraph::SupergraphSource, HiveRouterConfig};
+use crate::config::{
+    cache::SupergraphCacheConfig, subscriptions::SubscriptionProtocol,
+    supergraph::SupergraphSource, traffic_shaping::WebSocketExecuteMode, HiveRouterConfig,
+};
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
 use crate::executor::executors::http_callback::{CallbackMessage, CallbackSubscriptionsMap};
 use crate::executor::response::graphql_error::GraphQLErrorExtensions;
@@ -86,6 +89,8 @@ pub enum RouterSupergraphRuntimeError {
     HiveTargetMissing,
     #[error("Invalid Hive Tracing target format: '{0}'. It must be either in slug format '$organizationSlug/$projectSlug/$targetSlug' or UUID format 'a0f4c605-6541-4350-8cfe-b31f21a4bf80'")]
     InvalidHiveTargetFormat(String),
+    #[error("Queries and mutations to these subgraphs go over WebSocket (`traffic_shaping` `websocket.execute_mode: websocket`), which a router that runs in-process doesn't support yet: {0}")]
+    WebSocketExecutionInProcess(String),
 }
 
 /// Router state derived from a supergraph and router configuration: subgraph executors,
@@ -161,11 +166,54 @@ fn warn_unknown_subgraphs<'a>(
     }
 }
 
+/// Refuses a supergraph that sends queries and mutations to a subgraph over WebSocket.
+///
+/// The WebSocket executor spawns its connection on the ntex runtime. An in-process operation
+/// runs on the caller's runtime, where that panics.
+///
+/// This resolves each subgraph of the supergraph the way the executor does when it picks a
+/// transport (see `SubgraphExecutorMap::execute`), so settings the executor never picks are
+/// accepted: an execute mode no subgraph ends up with, and a subgraph that overrides it with
+/// `http`. `reuse_existing` is accepted too. It only joins a connection a subscription
+/// opened, and in-process subscriptions are refused before they reach a subgraph.
+fn reject_websocket_execution(
+    snapshot: &SupergraphSnapshot,
+) -> Result<(), RouterSupergraphRuntimeError> {
+    let options = &snapshot.options;
+    // stays unallocated when there's nothing to report
+    let mut over_websocket: Vec<&str> = snapshot
+        .planner
+        .supergraph()
+        .subgraph_endpoint_map
+        .keys()
+        .map(String::as_str)
+        .filter(|subgraph| {
+            options.subscriptions.get_protocol_for_subgraph(subgraph)
+                == SubscriptionProtocol::WebSocket
+                && options.traffic_shaping.websocket_execute_mode(subgraph)
+                    == WebSocketExecuteMode::Websocket
+        })
+        .collect();
+    if over_websocket.is_empty() {
+        return Ok(());
+    }
+
+    over_websocket.sort_unstable();
+    Err(RouterSupergraphRuntimeError::WebSocketExecutionInProcess(
+        over_websocket.join(", "),
+    ))
+}
+
 impl RouterSupergraphRuntime {
     pub async fn build(
         snapshot: &SupergraphSnapshot,
         context: &RouterSupergraphRuntimeContext,
     ) -> Result<Self, RouterSupergraphRuntimeError> {
+        // first, before anything is set up for a supergraph that won't be used
+        if context.in_process {
+            reject_websocket_execution(snapshot)?;
+        }
+
         let known_subgraphs: HashSet<_> = snapshot
             .planner
             .supergraph()
@@ -348,6 +396,10 @@ pub struct RouterSupergraphRuntimeContext {
     hive: Option<HiveTelemetryConfig>,
     storage_manager: Arc<StorageManager>,
     graphql_endpoint: String,
+    /// The router is embedded in an application, and operations run on the application's
+    /// runtime, not on ntex's. A supergraph that needs the ntex runtime to run an operation
+    /// is refused when its runtime is built.
+    in_process: bool,
 }
 
 /// One selected supergraph for a request: the schema snapshot plus the router runtime built for
@@ -726,6 +778,7 @@ impl SchemaState {
         storage_manager: Arc<StorageManager>,
         persisted_documents_background_tasks: PersistedDocumentsBackgroundTaskController,
         hive_usage_reporting_background_tasks: HiveUsageReportingBackgroundTaskController,
+        in_process: bool,
     ) -> Result<Self, SupergraphManagerError> {
         let configured: Arc<ArcSwap<Option<ConfiguredSupergraph>>> =
             Arc::new(ArcSwap::from(Arc::new(None)));
@@ -745,6 +798,7 @@ impl SchemaState {
             hive: router_config.telemetry.hive.clone(),
             storage_manager: storage_manager.clone(),
             graphql_endpoint: router_config.http.graphql_endpoint.clone(),
+            in_process,
         });
 
         // `supergraph.source: plugin` has no configured source at all... no loader, no polling
@@ -1122,6 +1176,7 @@ mod plugin_runtime_cache_tests {
             hive: None,
             storage_manager: Arc::new(StorageManager::new(&Default::default()).unwrap()),
             graphql_endpoint: "/graphql".to_string(),
+            in_process: false,
         });
         SchemaState {
             configured: Arc::new(ArcSwap::from(Arc::new(None))),
@@ -1168,6 +1223,7 @@ mod plugin_runtime_cache_tests {
             }),
             storage_manager: state.runtime_context.storage_manager.clone(),
             graphql_endpoint: state.runtime_context.graphql_endpoint.clone(),
+            in_process: false,
         });
         state
     }
@@ -1202,6 +1258,7 @@ mod plugin_runtime_cache_tests {
             hive: context.hive.clone(),
             storage_manager: context.storage_manager.clone(),
             graphql_endpoint: context.graphql_endpoint.clone(),
+            in_process: false,
         });
         state
     }
@@ -1636,6 +1693,7 @@ mod plugin_runtime_cache_tests {
                     hive: None,
                     storage_manager: Arc::new(StorageManager::new(&Default::default()).unwrap()),
                     graphql_endpoint: "/graphql".to_string(),
+                    in_process: false,
                 },
             )
             .await
