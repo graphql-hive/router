@@ -282,7 +282,7 @@ impl<'a> Lex<'a> {
 
     // End of the token just consumed. We only call this right after bump(), so we
     // walk back over ignored bytes from the current start.
-    fn prev_end(&self) -> usize {
+    pub fn prev_end(&self) -> usize {
         let mut e = self.start;
         while e > 0 && matches!(self.s[e - 1], b' ' | b'\t' | b'\n' | b'\r' | b',') {
             e -= 1;

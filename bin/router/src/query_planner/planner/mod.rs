@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub mod check;
 pub mod cond;
 pub mod display;
+pub mod doc;
 pub mod error;
 pub mod lex;
 pub mod op;

@@ -120,7 +120,14 @@ pub async fn validate_operation_with_cache(
                     .or_insert_with(async {
                         // same errors either way, so both share the cache
                         let fast = untouched
-                            .then(|| fast_validation(supergraph, app_state, query))
+                            .then(|| {
+                                fast_validation(
+                                    supergraph,
+                                    app_state,
+                                    query,
+                                    parser_payload.fast_doc.as_deref(),
+                                )
+                            })
                             .flatten();
                         let res = fast.unwrap_or_else(|| {
                             validate(
@@ -218,13 +225,22 @@ fn fast_validation(
     supergraph: &SelectedSupergraph,
     app_state: &RouterSharedState,
     query: &str,
+    // the parse stage's, when it parsed this text
+    parsed: Option<&crate::query_planner::planner::doc::Parsed>,
 ) -> Option<Vec<ValidationError>> {
     let schema = supergraph.snapshot.fast_validation.as_ref()?;
     let config = app_state.router_config;
     if config.validation.disable_unknown_input_fields_validation {
         return None;
     }
-    let doc = crate::pipeline::validation::fast::parse(query).ok()?;
+    let held;
+    let doc = match parsed.filter(|p| p.text() == query) {
+        Some(parsed) => parsed.doc(),
+        None => {
+            held = crate::pipeline::validation::fast::parse(query).ok()?;
+            &held
+        }
+    };
     let limits = &config.limits;
     let options = crate::pipeline::validation::fast::Options {
         disable_int_value_range_validation: config.validation.disable_int_value_range_validation,
@@ -241,7 +257,7 @@ fn fast_validation(
         max_defers: limits.max_defers.as_ref().map(|c| c.n),
         max_aliases: limits.max_aliases.as_ref().map(|c| c.n),
     };
-    let errors = crate::pipeline::validation::fast::validate(schema, &doc, &options)
+    let errors = crate::pipeline::validation::fast::validate(schema, doc, &options)
         .into_iter()
         .map(|e| ValidationError {
             locations: e

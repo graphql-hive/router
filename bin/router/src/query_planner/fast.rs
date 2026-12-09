@@ -138,6 +138,8 @@ impl FastSchema {
         denied: Option<op::Denied>,
         // `@defer` makes parts (it's on)
         defer: bool,
+        // the parse stage's parse of `query`, when this request made it
+        parsed: Option<&super::planner::doc::Parsed>,
     ) -> Result<std::sync::Arc<crate::fast_exec::Program>, ProgramError> {
         let held;
         let s = if labels == 0 {
@@ -148,8 +150,12 @@ impl FastSchema {
             ))?;
             &*held
         };
-        let mut op = op::parse_named(query, s, operation_name)
-            .map_err(|_| ProgramError::NotPorted("the fast planner can't read the operation"))?;
+        let op = match parsed.filter(|p| p.text() == query) {
+            Some(parsed) => op::from_doc(parsed.doc(), s, operation_name),
+            None => op::parse_named(query, s, operation_name),
+        };
+        let mut op =
+            op.map_err(|_| ProgramError::NotPorted("the fast planner can't read the operation"))?;
         if let Some(denied) = denied {
             op.masked = op::mask_fields(s, &op, denied);
         }

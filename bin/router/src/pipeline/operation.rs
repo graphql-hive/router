@@ -406,6 +406,7 @@ pub(crate) async fn execute_operation<'exec>(
             response_header_sink.clone(),
             connection_fingerprint,
             deadline,
+            parser_payload.fast_doc.as_deref(),
         )
     };
 

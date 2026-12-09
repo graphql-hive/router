@@ -5,7 +5,7 @@
 //! still wants one.
 
 mod convert;
-pub mod doc;
+pub use crate::query_planner::planner::doc;
 mod fmt;
 mod overlap;
 pub mod schema;

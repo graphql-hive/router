@@ -7,6 +7,7 @@ use crate::pipeline::authorization::{
 use crate::pipeline::nullify::rebuilder::emptied_paths;
 use crate::pipeline::request_decompression::negotiate_request_encoding;
 use crate::pipeline::trie::Trie;
+use crate::query_planner::planner::doc::Parsed;
 use crate::query_planner::{
     ast::defer::has_defer, state::supergraph_state::OperationKind,
     utils::cancellation::CancellationToken,
@@ -388,6 +389,8 @@ pub async fn execute_planned_request<'exec>(
     connection_fingerprint: Option<ConnectionFingerprint>,
     // when the request times out, for the deferred parts that go out after the handler is done
     deadline: Option<Instant>,
+    // the parse stage's parse of the text, when this request made it
+    parsed: Option<&Parsed>,
 ) -> Result<SharedRouterResponse, PipelineError> {
     let jwt_request_details = match &shared_state.jwt_auth_runtime {
         Some(jwt_auth_runtime) => match jwt_auth_runtime
@@ -453,6 +456,7 @@ pub async fn execute_planned_request<'exec>(
         response_header_sink.clone(),
         connection_fingerprint,
         defer,
+        parsed,
     )
     .await?
     {
@@ -631,6 +635,7 @@ pub async fn execute_pipeline<'exec>(
     response_header_sink: ResponseHeaderSink,
     connection_fingerprint: Option<ConnectionFingerprint>,
     defer: Option<(Option<IncrementalFormat>, Option<Instant>)>,
+    parsed: Option<&Parsed>,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
     if normalize_payload.operation_for_introspection.is_some() {
@@ -797,6 +802,7 @@ pub async fn execute_pipeline<'exec>(
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
         denied.as_ref(),
+        parsed,
     )
     .await?;
     let prepared_query_plan = match prepared_query_plan {

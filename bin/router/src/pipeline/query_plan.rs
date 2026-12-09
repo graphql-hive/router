@@ -50,6 +50,8 @@ pub async fn plan_operation_with_cache(
     plugin_req_state: &Option<PluginRequestState<'_>>,
     // what authorization denies this request: left out of the plan
     denied: Option<&DeniedRules>,
+    // the parse stage's parse of the text, when this request made it
+    parsed: Option<&crate::query_planner::planner::doc::Parsed>,
 ) -> Result<QueryPlanResult, PipelineError> {
     let plan_span = GraphQLPlanSpan::new();
 
@@ -127,6 +129,7 @@ pub async fn plan_operation_with_cache(
                     crate::query_planner::ast::defer::has_defer(
                         &normalized_operation.operation_for_plan.selection_set,
                     ),
+                    parsed,
                 )?;
                 let demand_control =
                     supergraph

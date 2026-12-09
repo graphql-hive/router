@@ -1,6 +1,8 @@
-// Operation parser: keeps the query as written, in flat tables. No inlining.
+// The operation in the planner's flat tables, built from the parsed document (`doc`): the query
+// as written, no inlining.
 
-use super::lex::{FxMap, Interner, Lex, Tk};
+use super::doc::{self, Def, Doc, OpKind};
+use super::lex::{FxMap, Interner};
 use super::schema::{Schema, TypeId, NONE};
 
 #[derive(Clone, Copy, Debug)]
@@ -97,6 +99,13 @@ pub fn parse_named<'a>(
     schema: &Schema,
     name: Option<&str>,
 ) -> Result<Op<'a>, String> {
+    from_doc(&doc::parse(src)?, schema, name)
+}
+
+/// The operation called `name` (the only one, without a name) of a parsed document, in the
+/// planner's tables
+pub fn from_doc<'a>(doc: &Doc<'a>, schema: &Schema, name: Option<&str>) -> Result<Op<'a>, String> {
+    let src = doc.src;
     let mut op = Op {
         src,
         mutation: false,
@@ -114,60 +123,48 @@ pub fn parse_named<'a>(
         vars: Vec::new(),
         masked: Vec::new(),
     };
-    let mut frag_names: Vec<&str> = Vec::new();
-    let mut spread_names: Vec<&str> = Vec::new();
-    let mut lx = Lex::new(src);
-    let mut p = P {
+    let mut b = Build {
         schema,
+        doc,
         stack: Vec::new(),
         cons: FxMap::default(),
-        spread_names: &mut spread_names,
+        small: FxMap::default(),
+        spread_names: Vec::new(),
     };
-    while lx.tk != Tk::Eof {
-        if lx.is("fragment") {
-            lx.bump();
-            let name = span(&lx);
-            frag_names.push(lx.name()?);
-            if !lx.is("on") {
-                return Err(lx.err("expected 'on'"));
+    for &def in &doc.defs {
+        let o = match def {
+            Def::Frag(i) => {
+                let f = &doc.frags[i as usize];
+                let set = b.set(f.set, &mut op);
+                op.frags.push(Frag {
+                    name: span_of(src, f.name),
+                    cond: span_of(src, f.cond),
+                    set,
+                });
+                continue;
             }
-            lx.bump();
-            let cond = span(&lx);
-            lx.name()?;
-            lx.skip_directives();
-            let set = p.set(&mut lx, &mut op)?;
-            op.frags.push(Frag { name, cond, set });
-            continue;
-        }
-        if name.is_some() && !named(&lx, name) {
-            skip_operation(&mut lx);
+            Def::Op(i) => &doc.ops[i as usize],
+        };
+        if name.is_some() && o.name != name {
             continue;
         }
         if op.root != NONE {
             return Err("only one operation per document".into());
         }
-        if lx.tk == Tk::Name {
-            match lx.text() {
-                "query" => {}
-                "mutation" => op.mutation = true,
-                "subscription" => op.subscription = true,
-                other => return Err(format!("{other} operations are not supported")),
-            }
-            lx.bump();
-            if lx.tk == Tk::Name {
-                lx.bump();
-            }
-            if lx.tk == Tk::P(b'(') {
-                var_defs(&mut lx, &mut op)?;
-            }
-            lx.skip_directives();
-        }
-        op.root = p.set(&mut lx, &mut op)?;
+        op.mutation = o.kind == OpKind::Mutation;
+        op.subscription = o.kind == OpKind::Subscription;
+        op.vars.extend(
+            doc.vars(o.vars)
+                .iter()
+                .map(|v| (span_of(src, v.name), v.span)),
+        );
+        op.root = b.set(o.set, &mut op);
     }
-    for (i, name) in spread_names.iter().enumerate() {
-        let f = frag_names
+    for (i, name) in b.spread_names.iter().enumerate() {
+        let f = doc
+            .frags
             .iter()
-            .position(|n| n == name)
+            .position(|f| f.name == *name)
             .ok_or_else(|| format!("unknown fragment {name}"))?;
         op.spreads[i].frag = f as u32;
     }
@@ -177,77 +174,28 @@ pub fn parse_named<'a>(
     Ok(op)
 }
 
-/// Is the operation `lx` is at called `name`
-fn named(lx: &Lex, name: Option<&str>) -> bool {
-    if lx.tk != Tk::Name {
-        return false; // `{ … }`, no name
-    }
-    let mut ahead = lx.clone();
-    ahead.bump();
-    ahead.tk == Tk::Name && Some(ahead.text()) == name
+/// Where `s`, a slice of `src`, sits in it
+fn span_of(src: &str, s: &str) -> Span {
+    let at = (s.as_ptr() as usize - src.as_ptr() as usize) as u32;
+    (at, at + s.len() as u32)
 }
 
-/// Past the operation `lx` is at: keyword, name, variables, directives and selection set
-fn skip_operation(lx: &mut Lex) {
-    if lx.tk == Tk::Name {
-        lx.bump();
-        if lx.tk == Tk::Name {
-            lx.bump();
-        }
-    }
-    if lx.tk == Tk::P(b'(') {
-        lx.group_span();
-    }
-    lx.skip_directives();
-    if lx.tk == Tk::P(b'{') {
-        lx.group_span();
-    }
-}
-
-fn span(lx: &Lex) -> Span {
-    (lx.start as u32, lx.end as u32)
-}
-
-fn var_defs(lx: &mut Lex, op: &mut Op) -> Result<(), String> {
-    lx.expect(b'(')?;
-    while lx.tk == Tk::P(b'$') {
-        let start = lx.start as u32;
-        lx.bump();
-        let name = span(lx);
-        lx.name()?;
-        lx.expect(b':')?;
-        let mut end = lx.end;
-        // type, default value and directives run until the next '$' or ')'
-        let mut depth = 0;
-        loop {
-            match lx.tk {
-                Tk::P(b'$') | Tk::P(b')') if depth == 0 => break,
-                Tk::P(b'(') | Tk::P(b'[') | Tk::P(b'{') => depth += 1,
-                Tk::P(b')') | Tk::P(b']') | Tk::P(b'}') => depth -= 1,
-                Tk::Eof => return Err("unterminated variables".into()),
-                _ => {}
-            }
-            end = lx.end;
-            lx.bump();
-        }
-        op.vars.push((name, (start, end as u32)));
-    }
-    lx.expect(b')')
-}
-
-struct P<'s, 'n, 'a> {
+struct Build<'s, 'd, 'a> {
     schema: &'s Schema<'s>,
+    doc: &'d Doc<'a>,
     stack: Vec<(Sel, u64)>,
     cons: FxMap<Vec<u64>, u32>,
-    spread_names: &'n mut Vec<&'a str>,
+    /// `cons` for fields and inline fragments, keyed without an allocation. Ids are shared
+    /// with `cons`.
+    small: FxMap<[u64; 3], u32>,
+    spread_names: Vec<&'a str>,
 }
 
-impl<'s, 'n, 'a> P<'s, 'n, 'a> {
-    fn set(&mut self, lx: &mut Lex<'a>, op: &mut Op<'a>) -> Result<u32, String> {
-        lx.expect(b'{')?;
+impl<'a> Build<'_, '_, 'a> {
+    fn set(&mut self, r: doc::Range, op: &mut Op<'a>) -> u32 {
         let mark = self.stack.len();
-        while lx.tk != Tk::P(b'}') {
-            let sel = self.selection(lx, op)?;
+        for &sel in self.doc.set(r) {
+            let sel = self.selection(sel, op);
             let dirs = match sel.0 {
                 Sel::Field(i) => op.fields[i as usize].dirs,
                 Sel::Inline(i) => op.inlines[i as usize].dirs,
@@ -258,87 +206,82 @@ impl<'s, 'n, 'a> P<'s, 'n, 'a> {
             }
             self.stack.push(sel);
         }
-        lx.bump();
         let start = op.items.len() as u32;
         let codes: Vec<u64> = self.stack[mark..].iter().map(|x| x.1).collect();
         op.items.extend(self.stack.drain(mark..).map(|x| x.0));
         op.sets.push((start, op.items.len() as u32));
         let sig = self.cons(codes);
         op.set_sig.push(sig);
-        Ok(op.sets.len() as u32 - 1)
+        op.sets.len() as u32 - 1
     }
 
     fn cons(&mut self, v: Vec<u64>) -> u32 {
-        let n = self.cons.len() as u32;
+        let n = (self.cons.len() + self.small.len()) as u32;
         *self.cons.entry(v).or_insert(n)
     }
 
-    fn selection(&mut self, lx: &mut Lex<'a>, op: &mut Op<'a>) -> Result<(Sel, u64), String> {
-        if lx.tk == Tk::Spread {
-            lx.bump();
-            if lx.tk == Tk::Name && !lx.is("on") {
-                let start = lx.start;
-                self.spread_names.push(lx.name()?);
-                let dirs = lx.skip_directives();
-                let end = if dirs.0 == dirs.1 {
-                    start + self.spread_names.last().unwrap().len()
-                } else {
-                    dirs.1 as usize
-                };
-                let code = 3 << 60 | op.sigs.intern(&op.src[start..end]) as u64;
+    fn cons3(&mut self, k: [u64; 3]) -> u32 {
+        let n = (self.cons.len() + self.small.len()) as u32;
+        *self.small.entry(k).or_insert(n)
+    }
+
+    fn selection(&mut self, sel: doc::Sel, op: &mut Op<'a>) -> (Sel, u64) {
+        let src = op.src;
+        match sel {
+            doc::Sel::Spread(i) => {
+                let s = &self.doc.spreads[i as usize];
+                let name = span_of(src, s.name);
+                let dirs = s.dirs_span;
+                let end = if dirs.0 == dirs.1 { name.1 } else { dirs.1 };
+                let code = 3 << 60 | op.sigs.intern(&src[name.0 as usize..end as usize]) as u64;
+                self.spread_names.push(s.name);
                 op.spreads.push(Spread { frag: NONE, dirs });
-                return Ok((Sel::Spread(op.spreads.len() as u32 - 1), code));
+                (Sel::Spread(op.spreads.len() as u32 - 1), code)
             }
-            let mut cond = None;
-            if lx.is("on") {
-                lx.bump();
-                cond = Some(span(lx));
-                lx.name()?;
+            doc::Sel::Inline(i) => {
+                let inl = &self.doc.inlines[i as usize];
+                let cond = inl.cond.map(|c| span_of(src, c));
+                let dirs = inl.dirs_span;
+                let set = self.set(inl.set, op);
+                let c = op.sigs.intern(inl.cond.unwrap_or("")) as u64;
+                let d = op.sigs.intern(op.text(dirs)) as u64;
+                let code = 2 << 60 | self.cons3([c, d, op.set_sig[set as usize] as u64]) as u64;
+                op.inlines.push(Inline { cond, dirs, set });
+                (Sel::Inline(op.inlines.len() as u32 - 1), code)
             }
-            let dirs = lx.skip_directives();
-            let set = self.set(lx, op)?;
-            let c = op.sigs.intern(cond.map_or("", |c| op.text(c))) as u64;
-            let d = op.sigs.intern(op.text(dirs)) as u64;
-            let code = 2 << 60 | self.cons(vec![c, d, op.set_sig[set as usize] as u64]) as u64;
-            op.inlines.push(Inline { cond, dirs, set });
-            return Ok((Sel::Inline(op.inlines.len() as u32 - 1), code));
+            doc::Sel::Field(i) => self.field(i, op),
         }
-        let first = span(lx);
-        let first_text = lx.name()?;
-        let (alias, name_span, name_text) = if lx.tk == Tk::P(b':') {
-            lx.bump();
-            let ns = span(lx);
-            let nt = lx.name()?;
-            (Some(first), ns, nt)
-        } else {
-            (None, first, first_text)
-        };
-        let args = if lx.tk == Tk::P(b'(') {
-            lx.group_span()
-        } else {
-            (0, 0)
-        };
-        let dirs = lx.skip_directives();
-        let set = if lx.tk == Tk::P(b'{') {
-            self.set(lx, op)?
-        } else {
+    }
+
+    fn field(&mut self, i: u32, op: &mut Op<'a>) -> (Sel, u64) {
+        let src = op.src;
+        let f = &self.doc.fields[i as usize];
+        let name_span = span_of(src, f.name);
+        let alias = f.alias.map(|a| span_of(src, a));
+        let first = alias.unwrap_or(name_span);
+        let (args, dirs) = (f.args_span, f.dirs_span);
+        // a field always has a selection set range when it has a sub-selection, never (0, 0)
+        let set = if f.set == (0, 0) {
             NONE
+        } else {
+            self.set(f.set, op)
         };
-        let key = op.keys.intern(first_text);
+        let key = op.keys.intern(f.alias.unwrap_or(f.name));
         let end = [name_span, args, dirs]
             .iter()
             .filter(|s| s.0 != s.1)
             .map(|s| s.1)
             .max()
             .unwrap_or(name_span.1);
-        let sig = op.sigs.intern(&op.src[first.0 as usize..end as usize]);
-        let name = self.schema.names.get(name_text).unwrap_or(NONE);
+        let sig = op.sigs.intern(&src[first.0 as usize..end as usize]);
+        let name = self.schema.names.get(f.name).unwrap_or(NONE);
         let sub = if set == NONE {
             u64::MAX
         } else {
             op.set_sig[set as usize] as u64
         };
-        let full = self.cons(vec![1 << 60 | sig as u64, sub]);
+        // the tag keeps a field's key apart from an inline fragment's
+        let full = self.cons3([1 << 60 | sig as u64, sub, 0]);
         op.fields.push(Field {
             name,
             key,
@@ -350,10 +293,10 @@ impl<'s, 'n, 'a> P<'s, 'n, 'a> {
             sig,
             full,
         });
-        Ok((
+        (
             Sel::Field(op.fields.len() as u32 - 1),
             1 << 60 | full as u64,
-        ))
+        )
     }
 }
 

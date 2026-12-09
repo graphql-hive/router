@@ -1,9 +1,10 @@
-// Document parser on the planner's lexer. Keeps everything validation looks at: every operation and
+// The one parser for operations. Keeps everything validation looks at: every operation and
 // fragment, parsed argument values, directives, variable definitions with types and defaults.
 // Positions are byte offsets of the token graphql-tools reports for each node, turned into
-// line and column only when an error comes out.
+// line and column only when an error comes out. The planner builds its tables from it too
+// (`op::from_doc`), reading arguments and directives as the text spans kept here.
 
-use crate::query_planner::planner::lex::{Lex, Tk};
+use super::lex::{Lex, Tk};
 use std::fmt;
 
 pub type Range = (u32, u32);
@@ -108,6 +109,10 @@ pub struct Field<'a> {
     pub args: Range,
     pub dirs: Range,
     pub set: Range,
+    /// the text of `(...)`, `(0, 0)` without arguments
+    pub args_span: Range,
+    /// the text of the directives, empty without them
+    pub dirs_span: Range,
 }
 
 pub struct Inline<'a> {
@@ -116,6 +121,7 @@ pub struct Inline<'a> {
     pub cond: Option<&'a str>,
     pub dirs: Range,
     pub set: Range,
+    pub dirs_span: Range,
 }
 
 pub struct Spread<'a> {
@@ -123,6 +129,7 @@ pub struct Spread<'a> {
     pub pos: u32,
     pub name: &'a str,
     pub dirs: Range,
+    pub dirs_span: Range,
 }
 
 pub struct Dir<'a> {
@@ -143,6 +150,8 @@ pub struct VarDef<'a> {
     pub name: &'a str,
     pub ty: Ty,
     pub default: Option<Value<'a>>,
+    /// the text from the `$` to the end of the default value
+    pub span: Range,
 }
 
 #[derive(Default)]
@@ -179,6 +188,40 @@ impl<'a> Doc<'a> {
             Sel::Inline(i) => self.dirs(self.inlines[i as usize].dirs),
             Sel::Spread(i) => self.dirs(self.spreads[i as usize].dirs),
         }
+    }
+}
+
+/// A parsed document that owns its text, so it can travel from the parse stage to validation and
+/// the planner, which then don't parse the text again
+pub struct Parsed {
+    // before `src`: dropped first
+    doc: Doc<'static>,
+    src: std::sync::Arc<str>,
+}
+
+impl Parsed {
+    pub fn new(src: std::sync::Arc<str>) -> Result<Parsed, String> {
+        // SAFETY: the document points only into `src`'s heap bytes, which never move and live as
+        // long as `self`. `doc()` hands it out with `self`'s lifetime, never `'static`
+        let text: &'static str = unsafe { &*(src.as_ref() as *const str) };
+        Ok(Parsed {
+            doc: parse(text)?,
+            src,
+        })
+    }
+
+    pub fn doc(&self) -> &Doc<'_> {
+        &self.doc
+    }
+
+    pub fn text(&self) -> &str {
+        &self.src
+    }
+}
+
+impl std::fmt::Debug for Parsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Parsed").field(&self.src).finish()
     }
 }
 
@@ -313,6 +356,7 @@ impl<'a> P<'a> {
             if self.lx.tk == Tk::Str {
                 self.string()?;
             }
+            let dollar = self.at();
             self.lx.expect(b'$')?;
             let name = self.lx.name()?;
             self.lx.expect(b':')?;
@@ -328,6 +372,7 @@ impl<'a> P<'a> {
                 name,
                 ty,
                 default,
+                span: (dollar, self.lx.prev_end() as u32),
             });
             if self.lx.tk == Tk::P(b')') {
                 break;
@@ -354,7 +399,13 @@ impl<'a> P<'a> {
     }
 
     fn directives(&mut self) -> Result<Range, String> {
+        Ok(self.directives_spanned()?.0)
+    }
+
+    /// The directives and their text
+    fn directives_spanned(&mut self) -> Result<(Range, Range), String> {
         let start = self.doc.dirs.len() as u32;
+        let text_start = self.at();
         while self.lx.tk == Tk::P(b'@') {
             let pos = self.at();
             self.lx.bump();
@@ -362,7 +413,13 @@ impl<'a> P<'a> {
             let args = self.arguments()?;
             self.doc.dirs.push(Dir { pos, name, args });
         }
-        Ok((start, self.doc.dirs.len() as u32))
+        let end = self.doc.dirs.len() as u32;
+        let text_end = if end == start {
+            text_start
+        } else {
+            self.lx.prev_end() as u32
+        };
+        Ok(((start, end), (text_start, text_end)))
     }
 
     fn arguments(&mut self) -> Result<Range, String> {
@@ -416,12 +473,17 @@ impl<'a> P<'a> {
         };
         if cond.is_none() && self.lx.tk == Tk::Name {
             let name = self.lx.name()?;
-            let dirs = self.directives()?;
+            let (dirs, dirs_span) = self.directives_spanned()?;
             self.stack.push(Sel::Spread(self.doc.spreads.len() as u32));
-            self.doc.spreads.push(Spread { pos, name, dirs });
+            self.doc.spreads.push(Spread {
+                pos,
+                name,
+                dirs,
+                dirs_span,
+            });
             return Ok(());
         }
-        let dirs = self.directives()?;
+        let (dirs, dirs_span) = self.directives_spanned()?;
         let set = self.selection_set()?;
         self.stack.push(Sel::Inline(self.doc.inlines.len() as u32));
         self.doc.inlines.push(Inline {
@@ -429,6 +491,7 @@ impl<'a> P<'a> {
             cond,
             dirs,
             set,
+            dirs_span,
         });
         Ok(())
     }
@@ -442,8 +505,14 @@ impl<'a> P<'a> {
         } else {
             (None, first)
         };
+        let args_start = self.at();
         let args = self.arguments()?;
-        let dirs = self.directives()?;
+        let args_span = if args.0 == args.1 && self.lx.start as u32 == args_start {
+            (0, 0)
+        } else {
+            (args_start, self.lx.prev_end() as u32)
+        };
+        let (dirs, dirs_span) = self.directives_spanned()?;
         let set = if self.lx.tk == Tk::P(b'{') {
             self.selection_set()?
         } else {
@@ -457,6 +526,8 @@ impl<'a> P<'a> {
             args,
             dirs,
             set,
+            args_span,
+            dirs_span,
         });
         Ok(())
     }

@@ -9,6 +9,7 @@ use crate::executor::hooks::on_graphql_parse::{
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
+use crate::query_planner::planner::doc::Parsed;
 use crate::query_planner::state::supergraph_state::OperationKind;
 use crate::query_planner::utils::parsing::{
     safe_parse_operation, safe_parse_operation_with_token_limit, shrink_parsed_operation,
@@ -74,6 +75,9 @@ pub struct GraphQLParserPayload {
     pub cache_key: u64,
     pub cache_key_string: String,
     pub hive_operation_hash: Arc<String>,
+    /// The planner's parse of the text, when this request parsed it (a parse cache miss, no
+    /// plugins): validation and the planner read it instead of parsing again
+    pub fast_doc: Option<Arc<Parsed>>,
 }
 
 impl<'a> From<&'a GraphQLParserPayload> for GraphQLSpanOperationIdentity<'a> {
@@ -143,12 +147,16 @@ pub async fn parse_operation_with_cache(
 
         let query_str = graphql_params.get_query()?;
 
+        let mut fast_doc = None;
         let parse_cache_item = app_state
             .parse_cache
             .entry(cache_key)
             .or_try_insert_with::<_, ParserCacheError>(async {
                 let parsed = match fast_parse(app_state, query_str) {
-                    Some(parsed) => parsed,
+                    Some((parsed, doc)) => {
+                        fast_doc = Some(doc);
+                        parsed
+                    }
                     None => graphql_tools_parse(app_state, query_str)?,
                 };
                 let parsed_arc = Arc::new(parsed);
@@ -256,6 +264,7 @@ pub async fn parse_operation_with_cache(
             cache_key,
             cache_key_string,
             hive_operation_hash: parse_cache_item.hive_operation_hash.clone(),
+            fast_doc,
         };
 
         parse_span.record_operation_identity((&payload).into());
@@ -269,12 +278,16 @@ pub async fn parse_operation_with_cache(
 /// The graphql-tools document from the planner's lexer, when no plugins are registered (their hooks
 /// take graphql-tools types) and no token limit is set (graphql-tools' parser counts the tokens).
 /// `None` sends the text to graphql-tools, which gives the parse error.
-fn fast_parse(app_state: &RouterSharedState, query: &str) -> Option<Document<'static, String>> {
+fn fast_parse(
+    app_state: &RouterSharedState,
+    query: &str,
+) -> Option<(Document<'static, String>, Arc<Parsed>)> {
     if app_state.plugins.is_some() || app_state.router_config.limits.max_tokens.is_some() {
         return None;
     }
-    let doc = crate::pipeline::validation::fast::parse(query).ok()?;
-    Some(crate::pipeline::validation::fast::to_graphql_tools(&doc))
+    let parsed = Parsed::new(query.into()).ok()?;
+    let document = crate::pipeline::validation::fast::to_graphql_tools(parsed.doc());
+    Some((document, Arc::new(parsed)))
 }
 
 fn graphql_tools_parse(
