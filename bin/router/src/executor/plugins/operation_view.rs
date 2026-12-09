@@ -28,10 +28,13 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::response_data::DataKind;
 use crate::executor::utils::consts::TYPENAME_FIELD_NAME;
+use crate::query_planner::planner::doc::{
+    Dir as DocDir, Doc, Field as DocField, Op as DocOp, OpKind, Range as DocRange, Sel as DocSel,
+    Ty as DocTy, Value as DocValue, VarDef as DocVarDef,
+};
 use crate::query_planner::state::supergraph_state::OperationKind;
 
 type VariablesMap = HashMap<String, sonic_rs::Value>;
-type Variables = Option<VariablesMap>;
 
 /// What kind of operation it is
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +65,8 @@ pub struct OperationView<'a> {
 /// Where the operation comes from
 #[derive(Clone, Copy)]
 enum Source<'a> {
+    /// The client's text as the router parsed it (`doc::Doc`)
+    Parsed(&'a DocOp<'a>),
     /// As the client sent it
     Client {
         name: Option<&'a str>,
@@ -72,6 +77,39 @@ enum Source<'a> {
 }
 
 impl<'a> OperationView<'a> {
+    /// The operation `operation_name` picks in the router's parse of the client's text, like
+    /// `from_document` picks it. `without_introspection` leaves out `__schema` and `__type`,
+    /// for the operation the router runs.
+    pub(crate) fn parsed(
+        doc: &'a Doc<'a>,
+        operation_name: Option<&str>,
+        schema: &'a SchemaMetadata,
+        variables: Option<&'a VariablesMap>,
+        without_introspection: bool,
+    ) -> Option<Self> {
+        let mut operations = doc.ops.iter();
+        let op = match operation_name {
+            Some(wanted) => operations.find(|op| op.name == Some(wanted))?,
+            None => {
+                let only = operations.next()?;
+                if operations.next().is_some() {
+                    return None;
+                }
+                only
+            }
+        };
+        Some(Self {
+            source: Source::Parsed(op),
+            ctx: Ctx {
+                schema,
+                variables,
+                document: None,
+                doc: Some(doc),
+                without_introspection,
+            },
+        })
+    }
+
     /// An operation with nothing in it, for when the client's document doesn't have the one the
     /// router runs (a plugin replaced the document)
     pub(crate) fn empty(schema: &'a SchemaMetadata) -> Self {
@@ -86,22 +124,10 @@ impl<'a> OperationView<'a> {
                 schema,
                 variables: None,
                 document: None,
+                doc: None,
                 without_introspection: true,
             },
         }
-    }
-
-    /// The operation the router runs, read from the client's document: like `from_document`,
-    /// without the introspection fields, which the router answers on its own
-    pub(crate) fn planned(
-        document: &'a ClientDocument,
-        operation_name: Option<&str>,
-        schema: &'a SchemaMetadata,
-        variables: &'a Variables,
-    ) -> Option<Self> {
-        let mut view = Self::pick(document, operation_name, schema, variables.as_ref())?;
-        view.ctx.without_introspection = true;
-        Some(view)
     }
 
     /// The operation `operation_name` picks in `document`, like the router picks it: by name,
@@ -170,6 +196,7 @@ impl<'a> OperationView<'a> {
                 schema,
                 variables,
                 document: Some(document),
+                doc: None,
                 without_introspection: false,
             },
         })
@@ -178,12 +205,18 @@ impl<'a> OperationView<'a> {
     /// The operation's name, `None` for an anonymous one
     pub fn name(&self) -> Option<&'a str> {
         match self.source {
+            Source::Parsed(op) => op.name,
             Source::Client { name, .. } => name,
         }
     }
 
     pub fn operation_type(&self) -> OperationType {
         match self.source {
+            Source::Parsed(op) => match op.kind {
+                OpKind::Shorthand | OpKind::Query => OperationType::Query,
+                OpKind::Mutation => OperationType::Mutation,
+                OpKind::Subscription => OperationType::Subscription,
+            },
             Source::Client { operation_type, .. } => operation_type,
         }
     }
@@ -191,10 +224,11 @@ impl<'a> OperationView<'a> {
     /// The client's document as text: this operation, the others in the document and its
     /// fragments, printed the same way for the same document
     pub fn print(&self) -> String {
-        self.ctx
-            .document
-            .map(|document| document.to_string())
-            .unwrap_or_default()
+        match (self.ctx.doc, self.ctx.document) {
+            (Some(doc), _) => doc.src.to_string(),
+            (None, Some(document)) => document.to_string(),
+            (None, None) => String::new(),
+        }
     }
 
     /// The schema type the root fields are on, like `Query`
@@ -208,6 +242,14 @@ impl<'a> OperationView<'a> {
     pub fn variable_definitions(&self) -> Box<dyn Iterator<Item = VariableDefinitionRef<'a>> + 'a> {
         let ctx = self.ctx;
         match self.source {
+            Source::Parsed(op) => {
+                Box::new(self.ctx.doc_vars(op.vars).iter().map(move |definition| {
+                    VariableDefinitionRef {
+                        ctx,
+                        definition: VariableSource::Parsed(definition),
+                    }
+                }))
+            }
             Source::Client { variables, .. } => {
                 Box::new(
                     variables
@@ -230,6 +272,7 @@ impl<'a> OperationView<'a> {
     /// The root fields
     pub fn fields(&self) -> Fields<'a> {
         let items = match self.source {
+            Source::Parsed(op) => Items::Parsed(self.ctx.doc_set(op.set).iter()),
             Source::Client { selections, .. } => Items::Client(selections.iter()),
         };
         Fields::new(self.ctx, items, self.root_type(), true)
@@ -266,6 +309,7 @@ pub struct VariableDefinitionRef<'a> {
 
 #[derive(Clone, Copy)]
 enum VariableSource<'a> {
+    Parsed(&'a DocVarDef<'a>),
     Client(&'a ClientVariableDefinition),
 }
 
@@ -273,6 +317,7 @@ impl<'a> VariableDefinitionRef<'a> {
     /// The name, without the `$`
     pub fn name(&self) -> &'a str {
         match self.definition {
+            VariableSource::Parsed(definition) => definition.name,
             VariableSource::Client(definition) => &definition.name,
         }
     }
@@ -280,6 +325,7 @@ impl<'a> VariableDefinitionRef<'a> {
     /// The named type, without lists and Non-Null: `ID` for `[ID!]!`
     pub fn type_name(&self) -> &'a str {
         match self.definition {
+            VariableSource::Parsed(definition) => definition.ty.inner(),
             VariableSource::Client(definition) => {
                 let mut ty = &definition.var_type;
                 loop {
@@ -294,6 +340,7 @@ impl<'a> VariableDefinitionRef<'a> {
 
     pub fn is_non_null(&self) -> bool {
         match self.definition {
+            VariableSource::Parsed(definition) => definition.ty.is_non_null(),
             VariableSource::Client(definition) => {
                 matches!(definition.var_type, ClientType::NonNullType(_))
             }
@@ -303,6 +350,11 @@ impl<'a> VariableDefinitionRef<'a> {
     /// Whether the type is a list, Non-Null or not
     pub fn is_list(&self) -> bool {
         match self.definition {
+            VariableSource::Parsed(definition) => match &definition.ty {
+                DocTy::NonNull(inner) => matches!(**inner, DocTy::List(_)),
+                DocTy::List(_) => true,
+                DocTy::Named(_) => false,
+            },
             VariableSource::Client(definition) => match &definition.var_type {
                 ClientType::NonNullType(inner) => matches!(**inner, ClientType::ListType(_)),
                 ClientType::ListType(_) => true,
@@ -314,6 +366,7 @@ impl<'a> VariableDefinitionRef<'a> {
     /// The type as it's written in the operation, like `[ID!]!`
     pub fn type_signature(&self) -> String {
         match self.definition {
+            VariableSource::Parsed(definition) => definition.ty.to_string(),
             VariableSource::Client(definition) => definition.var_type.to_string(),
         }
     }
@@ -327,6 +380,14 @@ impl<'a> VariableDefinitionRef<'a> {
             .and_then(|variables| variables.get(self.name()))
             .map(|value| InputValueRef::json(self.ctx.variables, value));
         match self.definition {
+            VariableSource::Parsed(definition) => sent.or_else(|| {
+                let default = definition.default.as_ref()?;
+                Some(InputValueRef::doc(
+                    self.ctx.variables,
+                    self.ctx.doc?,
+                    default,
+                ))
+            }),
             VariableSource::Client(definition) => sent.or_else(|| {
                 let default = definition.default_value.as_ref()?;
                 Some(InputValueRef::gql(self.ctx.variables, default))
@@ -346,6 +407,7 @@ pub struct FieldRef<'a> {
 
 #[derive(Clone, Copy)]
 enum FieldSource<'a> {
+    Parsed(&'a DocField<'a>),
     Client(&'a ClientField),
 }
 
@@ -353,12 +415,14 @@ impl<'a> FieldRef<'a> {
     /// The field's name in the schema
     pub fn name(&self) -> &'a str {
         match self.field {
+            FieldSource::Parsed(field) => field.name,
             FieldSource::Client(field) => &field.name,
         }
     }
 
     pub fn alias(&self) -> Option<&'a str> {
         match self.field {
+            FieldSource::Parsed(field) => field.alias,
             FieldSource::Client(field) => field.alias.as_deref(),
         }
     }
@@ -397,6 +461,7 @@ impl<'a> FieldRef<'a> {
     /// Whether the field selects fields under it
     pub fn is_leaf(&self) -> bool {
         match self.field {
+            FieldSource::Parsed(field) => field.set.0 == field.set.1,
             FieldSource::Client(field) => field.selection_set.items.is_empty(),
         }
     }
@@ -417,6 +482,16 @@ impl<'a> FieldRef<'a> {
     pub fn arguments(&self) -> Box<dyn Iterator<Item = (&'a str, InputValueRef<'a>)> + 'a> {
         let variables = self.ctx.variables;
         match self.field {
+            FieldSource::Parsed(field) => {
+                let Some(doc) = self.ctx.doc else {
+                    return Box::new(std::iter::empty());
+                };
+                Box::new(
+                    doc.args(field.args)
+                        .iter()
+                        .map(move |arg| (arg.name, InputValueRef::doc(variables, doc, &arg.value))),
+                )
+            }
             FieldSource::Client(field) => {
                 Box::new(field.arguments.iter().map(move |(name, value)| {
                     (name.as_str(), InputValueRef::gql(variables, value))
@@ -428,6 +503,7 @@ impl<'a> FieldRef<'a> {
     /// The fields under this one
     pub fn fields(&self) -> Fields<'a> {
         let items = match self.field {
+            FieldSource::Parsed(field) => Items::Parsed(self.ctx.doc_set(field.set).iter()),
             FieldSource::Client(field) => Items::Client(field.selection_set.items.iter()),
         };
         Fields::new(
@@ -458,6 +534,7 @@ struct Frame<'a> {
 }
 
 enum Items<'a> {
+    Parsed(std::slice::Iter<'a, DocSel>),
     Client(std::slice::Iter<'a, ClientSelection>),
 }
 
@@ -484,6 +561,7 @@ impl<'a> Iterator for Fields<'a> {
             let frame = self.stack.last_mut()?;
             let (parent_type, included) = (frame.parent_type, frame.included);
             let next = match &mut frame.items {
+                Items::Parsed(items) => items.next().copied().map(Selected::Parsed),
                 Items::Client(items) => items.next().map(Selected::Client),
             };
             let Some(next) = next else {
@@ -491,6 +569,46 @@ impl<'a> Iterator for Fields<'a> {
                 continue;
             };
             match next {
+                Selected::Parsed(sel) => {
+                    let Some(doc) = ctx.doc else { continue };
+                    let runs = ctx.doc_directives_run(doc.sel_dirs(sel));
+                    let (condition, set, fragment) = match sel {
+                        DocSel::Field(i) => {
+                            let field = &doc.fields[i as usize];
+                            let introspection = field.name == "__schema" || field.name == "__type";
+                            if ctx.without_introspection && introspection {
+                                continue;
+                            }
+                            return Some(FieldRef {
+                                ctx,
+                                field: FieldSource::Parsed(field),
+                                parent_type,
+                                included: included && runs,
+                            });
+                        }
+                        DocSel::Inline(i) => {
+                            let inline = &doc.inlines[i as usize];
+                            (inline.cond, inline.set, None)
+                        }
+                        DocSel::Spread(i) => {
+                            let name = doc.spreads[i as usize].name;
+                            // the operation isn't validated yet, a fragment can spread itself
+                            let cycle = self.stack.iter().any(|frame| frame.fragment == Some(name));
+                            let Some(fragment) =
+                                doc.frags.iter().find(|f| f.name == name).filter(|_| !cycle)
+                            else {
+                                continue;
+                            };
+                            (Some(fragment.cond), fragment.set, Some(name))
+                        }
+                    };
+                    self.stack.push(Frame {
+                        items: Items::Parsed(doc.set(set).iter()),
+                        parent_type: condition.unwrap_or(parent_type),
+                        included: included && runs,
+                        fragment,
+                    });
+                }
                 // answered by the router on its own
                 Selected::Client(ClientSelection::Field(field))
                     if ctx.without_introspection
@@ -534,6 +652,7 @@ impl<'a> Iterator for Fields<'a> {
 }
 
 enum Selected<'a> {
+    Parsed(DocSel),
     Client(&'a ClientSelection),
 }
 
@@ -552,6 +671,8 @@ enum Inner<'a> {
     Json(&'a sonic_rs::Value),
     /// A value written in a client's operation or in the schema
     Gql(&'a GqlValue),
+    /// A value written in the client's text, as the router parsed it
+    Doc(&'a Doc<'a>, &'a DocValue<'a>),
     Null,
 }
 
@@ -576,6 +697,20 @@ impl<'a> InputValueRef<'a> {
                 (Self::variable_value(variables, name), Some(name.as_str()))
             }
             value => (Inner::Gql(value), None),
+        };
+        Self {
+            variables,
+            inner,
+            variable,
+        }
+    }
+
+    /// A value from the router's parse of the client's text, a variable in it read from
+    /// `variables`
+    fn doc(variables: Option<&'a VariablesMap>, doc: &'a Doc<'a>, value: &'a DocValue<'a>) -> Self {
+        let (inner, variable) = match value {
+            DocValue::Var(name) => (Self::variable_value(variables, name), Some(*name)),
+            value => (Inner::Doc(doc, value), None),
         };
         Self {
             variables,
@@ -611,6 +746,14 @@ impl<'a> InputValueRef<'a> {
             Inner::Gql(GqlValue::List(_)) => DataKind::List,
             Inner::Gql(GqlValue::Object(_)) => DataKind::Object,
             Inner::Gql(GqlValue::Null | GqlValue::Variable(_)) => DataKind::Null,
+            Inner::Doc(_, value) => match value {
+                DocValue::Bool(_) => DataKind::Boolean,
+                DocValue::Int(_) | DocValue::Float(_) => DataKind::Number,
+                DocValue::Str(_) | DocValue::Enum(_) => DataKind::String,
+                DocValue::List(_) => DataKind::List,
+                DocValue::Object(_) => DataKind::Object,
+                DocValue::Null | DocValue::Var(_) => DataKind::Null,
+            },
         }
     }
 
@@ -623,6 +766,8 @@ impl<'a> InputValueRef<'a> {
         match self.inner {
             Inner::Json(value) => value.as_str(),
             Inner::Gql(GqlValue::String(value) | GqlValue::Enum(value)) => Some(value),
+            Inner::Doc(doc, DocValue::Str(raw)) => Some(doc.string(raw)),
+            Inner::Doc(_, DocValue::Enum(value)) => Some(value),
             _ => None,
         }
     }
@@ -631,6 +776,7 @@ impl<'a> InputValueRef<'a> {
         match self.inner {
             Inner::Json(value) => value.as_bool(),
             Inner::Gql(GqlValue::Boolean(value)) => Some(*value),
+            Inner::Doc(_, DocValue::Bool(value)) => Some(*value),
             _ => None,
         }
     }
@@ -639,6 +785,7 @@ impl<'a> InputValueRef<'a> {
         match self.inner {
             Inner::Json(value) => value.as_i64(),
             Inner::Gql(GqlValue::Int(value)) => value.as_i64(),
+            Inner::Doc(_, DocValue::Int(value)) => Some(*value),
             _ => None,
         }
     }
@@ -648,6 +795,8 @@ impl<'a> InputValueRef<'a> {
             Inner::Json(value) => value.as_f64(),
             Inner::Gql(GqlValue::Float(value)) => Some(*value),
             Inner::Gql(GqlValue::Int(value)) => value.as_i64().map(|value| value as f64),
+            Inner::Doc(_, DocValue::Float(value)) => Some(*value),
+            Inner::Doc(_, DocValue::Int(value)) => Some(*value as f64),
             _ => None,
         }
     }
@@ -657,6 +806,7 @@ impl<'a> InputValueRef<'a> {
         match self.inner {
             Inner::Json(value) => value.as_array().map(|items| items.len()),
             Inner::Gql(GqlValue::List(items)) => Some(items.len()),
+            Inner::Doc(_, DocValue::List(items)) => Some(items.len()),
             _ => None,
         }
     }
@@ -671,6 +821,9 @@ impl<'a> InputValueRef<'a> {
                 .map(|item| Self::json(variables, item)),
             Inner::Gql(GqlValue::List(items)) => {
                 items.get(index).map(|item| Self::gql(variables, item))
+            }
+            Inner::Doc(doc, DocValue::List(items)) => {
+                items.get(index).map(|item| Self::doc(variables, doc, item))
             }
             _ => None,
         }
@@ -694,6 +847,10 @@ impl<'a> InputValueRef<'a> {
                 .iter()
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| Self::gql(variables, value)),
+            Inner::Doc(doc, DocValue::Object(fields)) => fields
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| Self::doc(variables, doc, value)),
             _ => None,
         }
     }
@@ -715,6 +872,11 @@ impl<'a> InputValueRef<'a> {
                     .iter()
                     .map(move |(key, value)| (key.as_str(), Self::gql(variables, value))),
             ),
+            Inner::Doc(doc, DocValue::Object(fields)) => Box::new(
+                fields
+                    .iter()
+                    .map(move |(key, value)| (*key, Self::doc(variables, doc, value))),
+            ),
             _ => Box::new(std::iter::empty()),
         }
     }
@@ -726,11 +888,37 @@ struct Ctx<'a> {
     variables: Option<&'a VariablesMap>,
     /// The client's document, for its fragments
     document: Option<&'a ClientDocument>,
+    /// The router's parse of the client's text, for `Source::Parsed`
+    doc: Option<&'a Doc<'a>>,
     /// Leave out `__schema` and `__type`: the operation the router runs doesn't plan them
     without_introspection: bool,
 }
 
 impl<'a> Ctx<'a> {
+    fn doc_set(&self, set: DocRange) -> &'a [DocSel] {
+        self.doc.map_or(&[], |doc| doc.set(set))
+    }
+
+    fn doc_vars(&self, vars: DocRange) -> &'a [DocVarDef<'a>] {
+        self.doc.map_or(&[], |doc| doc.vars(vars))
+    }
+
+    /// The same as `directives_run`, for directives in the router's parse
+    fn doc_directives_run(&self, directives: &[DocDir<'a>]) -> bool {
+        let Some(doc) = self.doc else { return true };
+        directives.iter().all(|directive| {
+            let condition = || {
+                let arg = doc.args(directive.args).iter().find(|a| a.name == "if")?;
+                InputValueRef::doc(self.variables, doc, &arg.value).as_bool()
+            };
+            match directive.name {
+                "skip" => condition() != Some(true),
+                "include" => condition() != Some(false),
+                _ => true,
+            }
+        })
+    }
+
     /// Whether `@skip` and `@include` written in a client's operation let a selection run
     fn directives_run(&self, directives: &[ClientDirective]) -> bool {
         directives.iter().all(|directive| {
@@ -780,11 +968,9 @@ mod tests {
     fn with_operation(operation: &str, variables: &str, check: impl FnOnce(OperationView<'_>)) {
         let supergraph = parse_schema(SCHEMA);
         let schema = ConsumerSchema::new_from_supergraph(&supergraph, false).schema_metadata();
-        let document = graphql_tools::parser::parse_query::<String>(operation)
-            .unwrap()
-            .into_static();
-        let variables: Variables = Some(sonic_rs::from_str(variables).unwrap());
-        check(OperationView::planned(&document, None, &schema, &variables).unwrap());
+        let variables: Option<VariablesMap> = Some(sonic_rs::from_str(variables).unwrap());
+        let doc = crate::query_planner::planner::doc::parse(operation).unwrap();
+        check(OperationView::parsed(&doc, None, &schema, variables.as_ref(), true).unwrap());
     }
 
     #[test]
@@ -951,6 +1137,30 @@ mod tests {
                 assert_eq!(first.variable_name(), Some("first"));
                 // the request didn't send it; the variable's default applies at coercion
                 assert!(first.is_null());
+            },
+        );
+    }
+
+    /// Strings read decoded: escapes and block strings, in arguments and in input objects
+    #[test]
+    fn reads_escaped_and_block_strings() {
+        with_operation(
+            r#"{ users(filter: { names: ["plain", "a\"b\u0041", """
+                 block
+                   text
+               """] }) { id } }"#,
+            "{}",
+            |operation| {
+                let users = operation.fields().next().unwrap();
+                let names: Vec<_> = users
+                    .argument("filter")
+                    .unwrap()
+                    .get("names")
+                    .unwrap()
+                    .items()
+                    .filter_map(|name| name.as_str())
+                    .collect();
+                assert_eq!(names, ["plain", "a\"bA", "block\n  text"]);
             },
         );
     }

@@ -167,9 +167,28 @@ pub struct Doc<'a> {
     pub dirs: Vec<Dir<'a>>,
     pub args: Vec<Arg<'a>>,
     pub vars: Vec<VarDef<'a>>,
+    /// Strings with escapes or in block quotes, decoded once, by where their token starts
+    decoded: Vec<(u32, Box<str>)>,
 }
 
 impl<'a> Doc<'a> {
+    /// A string value's text (`Value::Str` keeps the raw token): quotes taken off, escapes
+    /// decoded. Only strings that need decoding were copied, the rest are slices of the text.
+    pub fn string<'d>(&'d self, raw: &'d str) -> &'d str {
+        let at = (raw.as_ptr() as usize).wrapping_sub(self.src.as_ptr() as usize);
+        if let Ok(i) = self
+            .decoded
+            .binary_search_by_key(&at, |(at, _)| *at as usize)
+        {
+            return &self.decoded[i].1;
+        }
+        match crate::pipeline::validation::fast::fmt::unquote(raw) {
+            std::borrow::Cow::Borrowed(text) => text,
+            // a token from another document: never the case for values read off this one
+            std::borrow::Cow::Owned(_) => "",
+        }
+    }
+
     pub fn set(&self, r: Range) -> &[Sel] {
         &self.sels[r.0 as usize..r.1 as usize]
     }
@@ -538,6 +557,12 @@ impl<'a> P<'a> {
             check_string(raw).map_err(|e| self.lx.err(&e))?;
         } else if raw.len() < 6 || !raw.ends_with("\"\"\"") {
             return Err(self.lx.err("unterminated block string"));
+        }
+        if let std::borrow::Cow::Owned(text) = crate::pipeline::validation::fast::fmt::unquote(raw)
+        {
+            self.doc
+                .decoded
+                .push((self.lx.start as u32, text.into_boxed_str()));
         }
         self.lx.bump();
         Ok(raw)

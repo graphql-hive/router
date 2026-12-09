@@ -393,10 +393,11 @@ pub(crate) fn start_payload<'exec>(
     }
 }
 
-/// The operation as the client sent it, for what plugins read of it (see `OperationView`)
+/// The operation as the client sent it, for what plugins read of it (see `OperationView`):
+/// the router's parse of the client's text, kept when plugins are registered
 #[derive(Clone)]
 pub struct ClientOperation {
-    pub document: Arc<graphql_tools::static_graphql::query::Document>,
+    pub parsed: Option<Arc<crate::query_planner::planner::doc::Parsed>>,
     pub name: Option<String>,
 }
 
@@ -406,7 +407,17 @@ impl ClientOperation {
         schema: &'a crate::executor::introspection::schema::SchemaMetadata,
         variables: &'a Option<HashMap<String, sonic_rs::Value>>,
     ) -> OperationView<'a> {
-        OperationView::planned(&self.document, self.name.as_deref(), schema, variables)
+        self.parsed
+            .as_deref()
+            .and_then(|parsed| {
+                OperationView::parsed(
+                    parsed.doc(),
+                    self.name.as_deref(),
+                    schema,
+                    variables.as_ref(),
+                    true,
+                )
+            })
             .unwrap_or_else(|| OperationView::empty(schema))
     }
 }

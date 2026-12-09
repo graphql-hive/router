@@ -6,7 +6,7 @@
 
 mod convert;
 pub use crate::query_planner::planner::doc;
-mod fmt;
+pub(crate) mod fmt;
 mod overlap;
 pub mod schema;
 mod validate;

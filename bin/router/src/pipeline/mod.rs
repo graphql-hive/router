@@ -389,11 +389,9 @@ pub async fn execute_planned_request<'exec>(
     deadline: Option<Instant>,
     // the parse stage's parse of the text, when this request made it
     parsed: Option<&Parsed>,
-    // the client's document, what plugins read the operation from
-    document: &Arc<graphql_tools::static_graphql::query::Document>,
 ) -> Result<SharedRouterResponse, PipelineError> {
     let client_operation = ClientOperation {
-        document: document.clone(),
+        parsed: normalize_payload.parsed.clone(),
         name: graphql_params.operation_name.clone(),
     };
     let jwt_request_details = match &shared_state.jwt_auth_runtime {

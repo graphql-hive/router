@@ -402,7 +402,6 @@ pub(crate) async fn execute_operation<'exec>(
             connection_fingerprint,
             deadline,
             parser_payload.fast_doc.as_deref(),
-            &parser_payload.parsed_operation,
         )
     };
 
