@@ -83,8 +83,14 @@ pub struct ConnectorBuildContext<'a> {
 
 pub(crate) struct ConnectorOperationState<'a> {
     pub(super) parsed_fetches: Option<&'a ParsedFetches>,
-    pub(super) request_context: SharedRequestContext,
+    request_context: &'a SharedRequestContext,
     pub(super) admitted: Mutex<HashMap<BudgetKey, (usize, bool)>>,
+}
+
+impl ConnectorOperationState<'_> {
+    pub(super) fn request_context(&self) -> &SharedRequestContext {
+        self.request_context
+    }
 }
 
 #[derive(Default)]
@@ -437,7 +443,7 @@ impl SubgraphExecutorMap {
 
     pub(crate) fn connector_operation_state<'a>(
         &self,
-        request_context: SharedRequestContext,
+        request_context: &'a SharedRequestContext,
         plan: &'a QueryPlan,
     ) -> Option<ConnectorOperationState<'a>> {
         (!self.connectors.is_empty()).then(|| ConnectorOperationState {
@@ -519,13 +525,9 @@ impl SubgraphExecutorMap {
             };
             summary::record(|s| s.record_subgraph(&executor.service));
             let started = Instant::now();
+            let state = connector_state.expect("operation has connector state");
             let result = executor
-                .execute(
-                    execution_request,
-                    timeout,
-                    connector_state.expect("operation has connector state"),
-                    client_request,
-                )
+                .execute(execution_request, timeout, state, client_request)
                 .await;
             summary::record(|s| {
                 s.record_subgraph_call_duration(&executor.service, started.elapsed())

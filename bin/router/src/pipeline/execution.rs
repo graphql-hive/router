@@ -8,15 +8,14 @@ use crate::executor::execution::plan::{
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::response::ResponseHeaderSink;
-use crate::executor::request_context::SharedRequestContext;
 use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
 use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperationSpan};
 
+use crate::executor::execution::plan::ExecutionRequestState;
 use crate::executor::introspection::resolve::IntrospectionContext;
-use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::query_planner::planner::plan_nodes::QueryPlan;
 use http::HeaderName;
@@ -40,8 +39,7 @@ pub struct PlannedRequest<'req> {
     pub client_request_details: Arc<ClientRequestDetails<'req>>,
     pub initial_errors: Vec<GraphQLError>,
     pub demand_control_execution_context: Option<DemandControlExecutionContext>,
-    pub plugin_req_state: Option<PluginRequestState<'req>>,
-    pub request_context: &'req SharedRequestContext,
+    pub request_state: ExecutionRequestState<'req>,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
     /// Set when the operation has an active `@defer`.
     pub defer: Option<DeferExecution>,
@@ -191,8 +189,7 @@ pub async fn execute_plan<'exec>(
             executors: Arc::clone(&supergraph.runtime.subgraph_executor_map),
             initial_errors: planned_request.initial_errors,
             span,
-            plugin_req_state: planned_request.plugin_req_state,
-            request_context: planned_request.request_context.clone(),
+            request_state: planned_request.request_state,
             operation_name_factory: OperationNameFactory::new(
                 supergraph.runtime.operation_name_forward_config.clone(),
                 operation_name,
