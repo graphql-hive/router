@@ -423,6 +423,9 @@ pub async fn execute_planned_request<'exec>(
             .and_then(StreamContentType::defer_format);
         (format, deadline)
     });
+    if normalize_payload.defers_surely && defer.is_some_and(|(format, _)| format.is_none()) {
+        return Err(ClientPipelineError::DeferTransportNotSupported.into());
+    }
 
     let client_request_details = MutableClientRequestDetails {
         method,

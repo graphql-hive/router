@@ -34,6 +34,28 @@ async fn accept_json_only() {
     "#);
 }
 
+/// Refused before anything runs, also when the router would answer on its own
+#[ntex::test]
+async fn accept_json_only_refused_up_front() {
+    let query = "{ __typename ... @defer { __typename } }";
+    let raw = demo()
+        .await
+        .raw(query, None, Some("application/json"))
+        .await;
+    assert!(raw.starts_with("406 Not Acceptable"), "{raw}");
+    // `if:` from a variable: refused once the variables say it's deferred
+    let query = "query ($d: Boolean!) { me { id ... @defer(if: $d) { name } } }";
+    let raw = demo()
+        .await
+        .raw(
+            query,
+            Some(serde_json::json!({ "d": false })),
+            Some("application/json"),
+        )
+        .await;
+    assert!(raw.starts_with("200 OK"), "{raw}");
+}
+
 #[ntex::test]
 /// No `@defer`, but the client accepts multipart.
 /// One plain response, no `hasNext`.

@@ -162,6 +162,7 @@ impl SupergraphTestData {
             },
             variable_definitions: VariableDefinition::of_doc(parsed.doc(), None).into(),
             has_defer: false,
+            defers_surely: false,
             local_only: false,
             has_introspection: false,
             planned: None,

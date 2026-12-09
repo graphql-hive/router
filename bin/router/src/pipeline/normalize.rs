@@ -52,6 +52,9 @@ pub struct GraphQLNormalizationPayload {
     pub variable_definitions: Arc<[VariableDefinition]>,
     /// A `@defer` the variables can turn on, with `@defer` support on
     pub has_defer: bool,
+    /// A `@defer` that's on whatever the variables say: a client that can't take parts is
+    /// refused before anything runs
+    pub defers_surely: bool,
     /// Only introspection and the root type's `__typename`: nothing for the subgraphs
     pub local_only: bool,
     /// `__schema` or `__type` at the root
@@ -167,6 +170,8 @@ fn summarize(
     };
     let has_defer = supergraph.options.query_planner.defer && walk.defers(op.set);
     walk.seen.clear();
+    let defers_surely = has_defer && walk.defers_surely(op.set);
+    walk.seen.clear();
     let mut root = RootFields::default();
     walk.root(op.set, &mut root);
     // one operation only: the new variables would be undefined in the others' shared fragments
@@ -195,6 +200,7 @@ fn summarize(
         },
         variable_definitions: VariableDefinition::of_doc(variables_doc, name).into(),
         has_defer,
+        defers_surely,
         local_only: !root.subgraph,
         has_introspection: root.introspection,
         extracted,
@@ -269,6 +275,27 @@ impl<'d> Walk<'d> {
                 _ => self.inner(sel),
             };
             deferred || inner.is_some_and(|set| self.defers(set))
+        })
+    }
+
+    /// A `@defer` without `if:` (or `if: true`), under no `@skip`/`@include`: it's deferred
+    /// whatever the variables say
+    fn defers_surely(&mut self, set: Range) -> bool {
+        self.doc.set(set).iter().any(|&sel| {
+            let dirs = self.doc.sel_dirs(sel);
+            if dirs.iter().any(|d| d.name == "skip" || d.name == "include") {
+                return false;
+            }
+            let deferred = !matches!(sel, Sel::Field(_))
+                && dirs.iter().any(|dir| {
+                    let has_if = self.doc.args(dir.args).iter().any(|a| a.name == "if");
+                    dir.name == "defer" && (!has_if || literal_if(self.doc, dir) == Some(true))
+                });
+            let inner = match sel {
+                Sel::Field(i) => Some(self.doc.fields[i as usize].set),
+                _ => self.inner(sel),
+            };
+            deferred || inner.is_some_and(|set| self.defers_surely(set))
         })
     }
 
