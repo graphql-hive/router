@@ -1208,4 +1208,80 @@ mod embedded_router_e2e_tests {
 
         router.shutdown().await;
     }
+
+    /// The status and size each request summary logged, as an application's subscriber
+    /// sees them.
+    #[derive(Clone, Default)]
+    struct RequestSummaries(Arc<Mutex<Vec<(u64, i64)>>>);
+
+    #[derive(Default)]
+    struct StatusAndSize {
+        status_code: u64,
+        payload_bytes: i64,
+    }
+
+    impl tracing::field::Visit for StatusAndSize {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            match field.name() {
+                "status_code" => self.status_code = value,
+                "payload_bytes" => self.payload_bytes = value as i64,
+                _ => {}
+            }
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            if field.name() == "payload_bytes" {
+                self.payload_bytes = value;
+            }
+        }
+
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RequestSummaries {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() != hive_router::telemetry::logging::targets::SUMMARY {
+                return;
+            }
+            let mut summary = StatusAndSize::default();
+            event.record(&mut summary);
+            self.0
+                .lock()
+                .unwrap()
+                .push((summary.status_code, summary.payload_bytes));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn logs_the_status_and_size_of_the_response() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
+        let summaries = RequestSummaries::default();
+
+        let executed = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .with_subscriber(tracing_subscriber::registry().with(summaries.clone()))
+            .await
+            .expect("executes");
+        let refused = router
+            .execute(ExecutionRequest::new("{ nope }"))
+            .with_subscriber(tracing_subscriber::registry().with(summaries.clone()))
+            .await
+            .expect("executes");
+        assert_eq!(executed.status, StatusCode::OK);
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+
+        assert_eq!(
+            *summaries.0.lock().unwrap(),
+            vec![
+                (200, executed.body.len() as i64),
+                (400, refused.body.len() as i64)
+            ]
+        );
+        router.shutdown().await;
+    }
 }

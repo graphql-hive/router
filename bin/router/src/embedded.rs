@@ -529,7 +529,20 @@ impl Router {
 
         async {
             let _summary = summary::SummaryOnDrop::new(started_at);
-            run_in_process(inner, params, document_id, &headers, supergraph, started_at).await
+            let result =
+                run_in_process(inner, params, document_id, &headers, supergraph, started_at).await;
+            // what the caller gets, after the response header rules and the coprocessor
+            if let Ok(response) = &result {
+                summary::record(|s| {
+                    s.status_code
+                        .store(response.status.as_u16(), Ordering::Relaxed);
+                    s.payload_bytes.store(
+                        i64::try_from(response.body.len()).unwrap_or(i64::MAX),
+                        Ordering::Relaxed,
+                    );
+                });
+            }
+            result
         }
         .with_request_id(request_identifiers)
         .with_request_summary()
