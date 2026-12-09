@@ -135,7 +135,9 @@ mod authorization_directives_in_filter_mode_e2e_tests {
             .await;
         assert!(res.status().is_success(), "Expected 200 OK");
         let body = res.json_body_string_pretty().await;
-        assert!(subgraphs.get_requests_log("accounts").is_none_or(|r| r.is_empty()));
+        assert!(subgraphs
+            .get_requests_log("accounts")
+            .is_none_or(|r| r.is_empty()));
         assert!(body.contains("\"queryPlan\""), "{body}");
         assert!(body.contains("\"products\""), "{body}");
         assert!(!body.contains("\"accounts\""), "{body}");
