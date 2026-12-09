@@ -6,6 +6,7 @@
 // local part becomes a fragment "variant" printed as a named fragment, and the
 // parts that need another subgraph ("escapes") get replayed at each spread.
 
+use super::cond;
 use super::lex::FxMap;
 use super::op::{Op, Sel, Span};
 use super::schema::{KeySel, Schema, Sg, TypeId, F_LIST, F_REQUIRES, LIST_SHIFT, NONE};
@@ -24,6 +25,7 @@ pub enum PKind {
     Req(u32),            // planner-added field with arguments (index into `reqf`), aliased
     Typed(u32, TypeId), // written field aliased `key__Type` (the subgraph types it differently), renamed back
     Not(Span),          // `... @skip(..)` for a written `@include(..)` and back: one directive
+    NoneOf(u32),        // `... @include(if: $__none_k)`: on unless every atom of `nones[k]` holds
 }
 
 /// Alias of a written field a subgraph types differently, under `... on ty`.
@@ -541,6 +543,9 @@ pub struct Plan<'s, 'o> {
     pub spots: Vec<Spot>,
     pub stats: Stats,
     pub conds: Vec<(Span, u32)>,
+    /// What `PKind::NoneOf(k)` waits on: on unless all of `nones[k]` hold. The router works
+    /// each one out per request and sends it as the `Boolean!` variable `cond::none_name(k)`
+    pub nones: Vec<Vec<cond::Atom<'o>>>,
     /// planner-added fields with arguments: (name, arguments as written)
     /// (name, arguments, tag) of each `PKind::Req`, see `req_alias`
     pub reqf: Vec<(u32, String, u32)>,
@@ -780,6 +785,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         tmp: Vec::new(),
         max_wave: 0,
         mut_keys: Vec::new(),
+        nones: Vec::new(),
         alias_bits: alias_bits(s, op),
         cond_twins: cond_twins(op),
         apart_at: Vec::new(),
@@ -1220,9 +1226,28 @@ impl<'s, 'o> Plan<'s, 'o> {
             ));
             return self.root_walk(fetch, node, root_ty, conds, fid);
         };
-        // not (a and b) as exclusive branches: !a, a !b; for every earlier occurrence
+        // not (a and b) as exclusive branches: !a, a !b; for every earlier occurrence. Two
+        // directives or more would double the copies per occurrence, so those are one
+        // condition the router works out per request (`PKind::NoneOf`)
         let mut leaves = vec![node];
         for o in self.mut_keys[i].1.clone() {
+            if o.len() >= 2 {
+                let mut atoms = Vec::new();
+                // a literal `if:` that never holds: the earlier one is never on
+                if !o.iter().all(|&d| cond::push_dirs(op, d, false, &mut atoms)) {
+                    continue;
+                }
+                // every directive a literal that holds: the earlier one is always on
+                if atoms.is_empty() {
+                    leaves.clear();
+                    break;
+                }
+                let k = self.none_of(atoms);
+                for l in leaves.iter_mut() {
+                    *l = self.find_or_add(*l, PKind::NoneOf(k));
+                }
+                continue;
+            }
             let mut next = Vec::new();
             for &l in &leaves {
                 for j in 0..o.len() {
@@ -1240,6 +1265,17 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.mut_keys[i].2.push((fetch, n, dirs));
         }
         self.mut_keys[i].1.push(mine);
+    }
+
+    /// The `nones` entry for `atoms`, shared by equal ones
+    fn none_of(&mut self, mut atoms: Vec<cond::Atom<'o>>) -> u32 {
+        atoms.sort_unstable();
+        atoms.dedup();
+        if let Some(k) = self.nones.iter().position(|a| *a == atoms) {
+            return k as u32;
+        }
+        self.nones.push(atoms);
+        (self.nones.len() - 1) as u32
     }
 
     fn root_walk(&mut self, fetch: u32, node: u32, root_ty: TypeId, conds: u32, fid: u32) {
@@ -6423,7 +6459,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             // up through `... on` and conditions, to what holds the selection set
             while matches!(
                 self.nodes[*n as usize].kind,
-                PKind::On(_) | PKind::Cond(_) | PKind::Not(_) | PKind::Inline(_)
+                PKind::On(_) | PKind::Cond(_) | PKind::Not(_) | PKind::NoneOf(_) | PKind::Inline(_)
             ) {
                 let Some(up) = self.parent_of(*n) else { break };
                 *n = up;
@@ -6514,7 +6550,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     self.apart_level(c, t, seen, clashed);
                     (NONE, false)
                 }
-                PKind::Cond(_) | PKind::Not(_) => {
+                PKind::Cond(_) | PKind::Not(_) | PKind::NoneOf(_) => {
                     self.apart_level(c, ty, seen, clashed);
                     (NONE, false)
                 }

@@ -5,6 +5,19 @@ use super::op::{Op, Span};
 use super::plan::{cond_dirs, PKind, Plan};
 use super::schema::{TypeId, NONE};
 
+/// The variable the router fills in for `PKind::NoneOf(k)`
+// ponytail: names are leaked once per index and kept for good, as many as the biggest plan
+// ever needed
+pub fn none_name(k: u32) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    while names.len() <= k as usize {
+        let name = format!("__none_{}", names.len());
+        names.push(Box::leak(name.into_boxed_str()));
+    }
+    names[k as usize]
+}
+
 /// Holds when variable `var` is `want`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct Atom<'o> {
@@ -93,6 +106,13 @@ fn walk<'o, K: Fn(u32, u32) -> bool>(
             PKind::On(_) => walk(p, c, chain, out, keep),
             PKind::Cond(span) => push_dirs(op, span, false, chain) && walk(p, c, chain, out, keep),
             PKind::Not(span) => push_dirs(op, span, true, chain) && walk(p, c, chain, out, keep),
+            PKind::NoneOf(k) => {
+                chain.push(Atom {
+                    var: none_name(k),
+                    want: true,
+                });
+                walk(p, c, chain, out, keep)
+            }
             PKind::Spread(v, sid) => {
                 let root = p.variants[v as usize].root;
                 push_dirs(op, op.spreads[sid as usize].dirs, false, chain)
@@ -137,7 +157,7 @@ fn leaf<'o>(chain: &Chain<'o>, out: &mut Vec<Chain<'o>>) -> bool {
 
 /// Adds the conditions of the directives in `d` (flipped by `not`). `false`
 /// when one of them never holds (`@include(if: false)`).
-fn push_dirs<'o>(op: &Op<'o>, d: Span, not: bool, chain: &mut Chain<'o>) -> bool {
+pub(crate) fn push_dirs<'o>(op: &Op<'o>, d: Span, not: bool, chain: &mut Chain<'o>) -> bool {
     if d.0 == d.1 {
         return true;
     }

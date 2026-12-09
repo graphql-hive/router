@@ -315,6 +315,20 @@ impl<'p, 's> Run<'p, 's> {
         run
     }
 
+    /// What a request sends for variable `v`: the client's value, or the router's own for a
+    /// condition it works out. `None` when the client didn't send it.
+    fn var_value(&self, v: u16) -> Option<&'p [u8]> {
+        if self.program.vars[v as usize].none_of.is_some() {
+            return Some(if self.s.values[v as usize] {
+                b"true"
+            } else {
+                b"false"
+            });
+        }
+        let (a, b) = self.s.var_spans[v as usize]?;
+        Some(&self.variables[a as usize..b as usize])
+    }
+
     fn read_variables(&mut self) {
         if !self.variables.is_empty() {
             let vars = &self.program.vars;
@@ -337,6 +351,14 @@ impl<'p, 's> Run<'p, 's> {
                     None => v.default_bool.unwrap_or(false),
                 }),
         );
+        // the router's own, from the client's
+        for (i, v) in self.program.vars.iter().enumerate() {
+            if let Some(atoms) = &v.none_of {
+                let holds =
+                    |&(a, want): &(u16, bool)| s.values.get(a as usize).is_some_and(|&x| x == want);
+                s.values[i] = !atoms.iter().all(holds);
+            }
+        }
         if !self.program.blocks.is_empty() {
             return self.read_blocks();
         }
@@ -521,7 +543,7 @@ impl<'p, 's> Run<'p, 's> {
         body.extend_from_slice(&r.head);
         let mut comma = false;
         for &v in r.vars.iter() {
-            let Some((a, b)) = self.s.var_spans[v as usize] else {
+            let Some(value) = self.var_value(v) else {
                 continue;
             };
             if comma {
@@ -529,7 +551,7 @@ impl<'p, 's> Run<'p, 's> {
             }
             comma = true;
             body.extend_from_slice(&program.vars[v as usize].json_key);
-            body.extend_from_slice(&self.variables[a as usize..b as usize]);
+            body.extend_from_slice(value);
         }
         if let RequestKind::Entities(aliases) = &r.kind {
             let mut targets = std::mem::take(&mut self.s.targets[i as usize]);
@@ -850,12 +872,12 @@ impl<'p, 's> Run<'p, 's> {
         // the client's variables, the same in every request
         let mut client = Vec::new();
         for &v in r.vars.iter() {
-            let Some((a, b)) = self.s.var_spans[v as usize] else {
+            let Some(value) = self.var_value(v) else {
                 continue;
             };
             client.push(b',');
             client.extend_from_slice(&program.vars[v as usize].json_key);
-            client.extend_from_slice(&self.variables[a as usize..b as usize]);
+            client.extend_from_slice(value);
         }
         let n_aliases = aliases.len();
         let mut targets = vec![Vec::new(); waves * n_aliases];

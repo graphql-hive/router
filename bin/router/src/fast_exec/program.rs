@@ -89,6 +89,9 @@ pub struct Var {
     pub json_key: Box<[u8]>,
     /// The default when it's a literal boolean, for conditions
     pub default_bool: Option<bool>,
+    /// One the router works out (`PKind::NoneOf`): true unless all of these (variable id,
+    /// wanted value) hold. The client doesn't send it.
+    pub none_of: Option<Box<[(u16, bool)]>>,
 }
 
 pub struct Class {
@@ -929,9 +932,29 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     name: name.into(),
                     json_key: format!("\"{name}\":").into_bytes().into(),
                     default_bool,
+                    none_of: None,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // the router's own, right after: the printer numbers them so
+        let mut vars = vars;
+        for (k, atoms) in p.nones.iter().enumerate() {
+            let id = |name: &str| {
+                let at = op
+                    .vars
+                    .iter()
+                    .position(|&(n, _)| op.text(n).trim_start_matches('$') == name);
+                // not declared: never true, like `var_id`'s
+                at.map_or(u16::MAX, |i| i as u16)
+            };
+            let name = crate::query_planner::planner::cond::none_name(k as u32);
+            vars.push(Var {
+                name: name.into(),
+                json_key: format!("\"{name}\":").into_bytes().into(),
+                default_bool: None,
+                none_of: Some(atoms.iter().map(|a| (id(a.var), a.want)).collect()),
+            });
+        }
         // the builder's own maps, sized from the plan so they don't grow step by step (none of
         // them stays in the program)
         let nodes = p.nodes.len();
@@ -2221,6 +2244,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             name: name.into(),
             json_key: format!("\"{name}\":").into_bytes().into(),
             default_bool: None,
+            none_of: None,
         });
         (self.vars.len() - 1) as u16
     }

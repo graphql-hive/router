@@ -146,7 +146,9 @@ impl<'a> C<'a> {
         let (p, s, op) = (self.p, self.p.s, self.p.op);
         match p.nodes[n as usize].kind {
             PKind::Root => self.plan_children(n, sg, path, types, prov),
-            PKind::Cond(_) | PKind::Not(_) => self.plan_children(n, sg, path, types, prov),
+            PKind::Cond(_) | PKind::Not(_) | PKind::NoneOf(_) => {
+                self.plan_children(n, sg, path, types, prov)
+            }
             PKind::On(t) => {
                 let ts = self.filter(types, s.type_name(t));
                 self.plan_children(n, sg, path, &ts, prov);

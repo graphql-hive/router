@@ -1102,19 +1102,13 @@ fn field_selected_twice_in_a_conditional_fragment_runs_once() -> Result<(), Box<
       out
         {
           ... on Mutation @include(if: $a) {
-            ... on Mutation @skip(if: $a) {
-              create: addProduct(input: {name: "new", price: 1}) { ..._s18 }
-            }
-            ... on Mutation @include(if: $a) {
-              ... on Mutation @skip(if: $b) {
-                create: addProduct(input: {name: "new", price: 1}) { ..._s18 }
-              }
+            ... on Mutation @include(if: $__none_0) {
+              create: addProduct(input: {name: "new", price: 1}) { id }
             }
           }
         }
-        fragment _s18 on Product { id }
       vars
-        $a, $b
+        $a
       mutation
     "#);
 
@@ -1254,16 +1248,12 @@ fn field_selected_twice_with_another_between_runs_at_its_first_selection_that_is
     Ok(())
 }
 
-/// Each selection of `create` here has two conditions and another field after it. Saying
-/// "every one before is off" for the last one takes 2^20 copies, so the operation is turned
-/// down before any get made.
-#[test]
-#[ignore = "the fast planner takes over 30 s on this one, see docs/design/fast-planner/port.md"]
-fn field_selected_under_too_many_conditions_is_turned_down() {
-    init_logger();
+/// `create` written `n` times with two conditions each and another field after it, then once
+/// more with none
+fn repeated_create(n: usize) -> String {
     let mut variables = Vec::new();
     let mut selections = String::new();
-    for index in 0..20 {
+    for index in 0..n {
         variables.push(format!("$a{index}: Boolean!, $b{index}: Boolean!"));
         selections.push_str(&format!(
             r#"create: addProduct(input: {{ name: "new", price: 1 }}) @include(if: $a{index}) @skip(if: $b{index}) {{ id }}
@@ -1272,22 +1262,105 @@ fn field_selected_under_too_many_conditions_is_turned_down() {
         ));
     }
     selections.push_str(r#"create: addProduct(input: { name: "new", price: 1 }) { id }"#);
-    let document = parse_operation(&format!(
-        "mutation ({}) {{ {selections} }}",
-        variables.join(", ")
-    ));
+    format!("mutation ({}) {{ {selections} }}", variables.join(", "))
+}
 
+/// The last `create` runs on its own only when every one before is off: one condition per
+/// earlier selection that the router works out (`$__none_k`), not a copy of the field per
+/// combination
+#[test]
+fn field_selected_under_two_conditions_twice() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/mutations.supergraph.graphql",
+        parse_operation(&repeated_create(2)),
+    )?;
+    insta::assert_snapshot!(format!("{query_plan}"), @r#"
+    variables
+      $a0: Boolean!, $b0: Boolean!, $a1: Boolean!, $b1: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+      [1] c               -
+      [2] a               -
+      [3] c               -
+      [4] a               -
+
+    [0] a
+      out
+        {
+          create: addProduct(input: {name: "new", price: 1}) @include(if: $a0) @skip(if: $b0) { ..._s2 }
+          ... on Mutation @include(if: $a0) {
+            ... on Mutation @skip(if: $b0) {
+              create: addProduct(input: {name: "new", price: 1}) @include(if: $a1) @skip(if: $b1) {
+                ..._s2
+              }
+              create: addProduct(input: {name: "new", price: 1}) { ..._s2 }
+            }
+          }
+        }
+        fragment _s2 on Product { id }
+      vars
+        $a0, $b0, $a1, $b1
+      mutation
+
+    [1] c
+      out
+        { count0: add(num: 0) }
+      mutation
+
+    [2] a
+      out
+        {
+          ... on Mutation @include(if: $__none_0) {
+            create: addProduct(input: {name: "new", price: 1}) @include(if: $a1) @skip(if: $b1) {
+              ..._s2
+            }
+            ... on Mutation @include(if: $a1) {
+              ... on Mutation @skip(if: $b1) {
+                create: addProduct(input: {name: "new", price: 1}) { ..._s2 }
+              }
+            }
+          }
+        }
+        fragment _s2 on Product { id }
+      vars
+        $a1, $b1
+      mutation
+
+    [3] c
+      out
+        { count1: add(num: 1) }
+      mutation
+
+    [4] a
+      out
+        {
+          ... on Mutation @include(if: $__none_0) {
+            ... on Mutation @include(if: $__none_1) {
+              create: addProduct(input: {name: "new", price: 1}) { id }
+            }
+          }
+        }
+      mutation
+    "#);
+    Ok(())
+}
+
+/// The same with 20 earlier selections: 2^20 copies before, linear now
+#[test]
+fn field_selected_under_many_conditions() -> Result<(), Box<dyn Error>> {
+    init_logger();
     let started = std::time::Instant::now();
-    let error =
-        build_query_plan_with_defaults("fixture/tests/mutations.supergraph.graphql", document)
-            .expect_err("too many conditional copies");
-    assert!(
-        error
-            .to_string()
-            .contains("too many different @skip/@include conditions"),
-        "{error}"
-    );
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/mutations.supergraph.graphql",
+        parse_operation(&repeated_create(20)),
+    )?;
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let text = format!("{query_plan}");
+    assert!(text.contains("@include(if: $__none_19)"), "{text}");
+    Ok(())
 }
 
 /// The two `create`s sit in root fragments with the same condition, `count` between them.
@@ -1360,19 +1433,13 @@ fn equal_root_fragments_around_another_field_keep_their_order() -> Result<(), Bo
       out
         {
           ... on Mutation @include(if: $outer) {
-            ... on Mutation @skip(if: $outer) {
-              create: addProduct(input: {name: "new", price: 1}) { ..._s20 }
-            }
-            ... on Mutation @include(if: $outer) {
-              ... on Mutation @skip(if: $b) {
-                create: addProduct(input: {name: "new", price: 1}) { ..._s20 }
-              }
+            ... on Mutation @include(if: $__none_0) {
+              create: addProduct(input: {name: "new", price: 1}) { id }
             }
           }
         }
-        fragment _s20 on Product { id }
       vars
-        $outer, $b
+        $outer
       mutation
     "#);
 
@@ -1464,25 +1531,14 @@ fn equal_nested_root_fragments_around_another_field_keep_their_order() -> Result
         {
           ... on Mutation @include(if: $wrap) {
             ... on Mutation @include(if: $outer) {
-              ... on Mutation @skip(if: $wrap) {
-                create: addProduct(input: {name: "new", price: 1}) { ..._s24 }
-              }
-              ... on Mutation @include(if: $wrap) {
-                ... on Mutation @skip(if: $outer) {
-                  create: addProduct(input: {name: "new", price: 1}) { ..._s24 }
-                }
-                ... on Mutation @include(if: $outer) {
-                  ... on Mutation @skip(if: $b) {
-                    create: addProduct(input: {name: "new", price: 1}) { ..._s24 }
-                  }
-                }
+              ... on Mutation @include(if: $__none_0) {
+                create: addProduct(input: {name: "new", price: 1}) { id }
               }
             }
           }
         }
-        fragment _s24 on Product { id }
       vars
-        $wrap, $outer, $b
+        $wrap, $outer
       mutation
     "#);
 

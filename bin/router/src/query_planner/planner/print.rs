@@ -240,6 +240,14 @@ fn print_request(
             var_ids.push(i as u16);
         }
     }
+    // the ones the router works out (`PKind::NoneOf`), numbered after the operation's own
+    for k in 0..p.nones.len() as u32 {
+        let name = super::cond::none_name(k);
+        if used.contains(&name) {
+            vars.push(format!("${name}:Boolean!"));
+            var_ids.push((p.op.vars.len() as u32 + k) as u16);
+        }
+    }
     if !p.s.ctx_args.is_empty() {
         ctx_vars(p, r, &used, &mut vars);
     }
@@ -522,6 +530,7 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
             PKind::On(t) => (4, t as u64, sub),
             PKind::Cond(span) => (5, self.text(span), sub),
             PKind::Not(span) => (9, self.text(span), sub),
+            PKind::NoneOf(k) => (10, k as u64, sub),
             kind => {
                 let (root, ty, _, dirs) = shared_piece(p, kind).unwrap();
                 let rep = self.piece(root, ty, kind) as u64;
@@ -818,6 +827,15 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.on(ty);
                     self.out.push_str(to);
                     push_min(&mut self.out, rest);
+                    self.set(c, ty);
+                }
+                PKind::NoneOf(k) => {
+                    self.sep(first);
+                    self.out.push_str("...");
+                    self.on(ty);
+                    self.out.push_str(" @include(if:$");
+                    self.out.push_str(super::cond::none_name(k));
+                    self.out.push(')');
                     self.set(c, ty);
                 }
                 _ => unreachable!(),
