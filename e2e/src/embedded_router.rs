@@ -22,6 +22,9 @@ mod embedded_router_e2e_tests {
                     OnGraphQLParamsStartHookPayload, OnGraphQLParamsStartHookResult,
                 },
                 on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+                on_subgraph_execute::{
+                    OnSubgraphExecuteStartHookPayload, OnSubgraphExecuteStartHookResult,
+                },
                 on_supergraph_load::{Supergraph, SupergraphOptions},
             },
             plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
@@ -407,14 +410,58 @@ mod embedded_router_e2e_tests {
         }
     }
 
+    /// Tells each subgraph which tenant an operation is for. `on_subgraph_execute` reads the
+    /// `x-tenant` header passed with the operation, and sends `x-tenant-subgraph`.
+    struct TenantPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for TenantPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "embedded_tenant"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin(Self)
+        }
+
+        async fn on_subgraph_execute<'exec>(
+            &'exec self,
+            mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
+        ) -> OnSubgraphExecuteStartHookResult<'exec> {
+            let tenant = payload
+                .router_http_request
+                .headers
+                .get("x-tenant")
+                .and_then(|value| value.to_str().ok());
+            if let Some(tenant) = tenant {
+                let value = format!("{tenant}/{}", payload.subgraph_name);
+                payload.execution_request.headers.insert(
+                    "x-tenant-subgraph",
+                    hive_router::http::HeaderValue::from_str(&value).expect("valid header value"),
+                );
+            }
+            payload.proceed()
+        }
+    }
+
     /// A router config whose supergraph points at `subgraphs`. The returned path must outlive
     /// the router.
     fn config_with_subgraphs(
         subgraphs: &TestSubgraphs<crate::testkit::Started>,
         extra: &str,
     ) -> (hive_router::config::HiveRouterConfig, tempfile::TempPath) {
-        let supergraph =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+        config_with_supergraph("supergraph.graphql", subgraphs, extra)
+    }
+
+    /// As [`config_with_subgraphs`], for another of this crate's supergraphs.
+    fn config_with_supergraph(
+        supergraph_file: &str,
+        subgraphs: &TestSubgraphs<crate::testkit::Started>,
+        extra: &str,
+    ) -> (hive_router::config::HiveRouterConfig, tempfile::TempPath) {
+        let supergraph = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(supergraph_file);
         let supergraph =
             supergraph_temp_file_with_subgraphs(supergraph.to_str().unwrap(), &subgraphs.url());
         let config = parse_yaml_config(format!(
@@ -430,8 +477,13 @@ mod embedded_router_e2e_tests {
         extra: &str,
     ) -> (Router, tempfile::TempPath) {
         let (config, supergraph) = config_with_subgraphs(subgraphs, extra);
+        // each one runs only where the config turns it on
         let router = router_builder(config)
-            .plugins(PluginRegistry::new().register::<BlockPlugin>())
+            .plugins(
+                PluginRegistry::new()
+                    .register::<BlockPlugin>()
+                    .register::<TenantPlugin>(),
+            )
             .build()
             .await
             .expect("router starts");
@@ -571,6 +623,143 @@ mod embedded_router_e2e_tests {
                 .get("x-context")
                 .and_then(|value| value.to_str().ok()),
             Some("my-context-value")
+        );
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plugins_read_the_passed_headers_in_on_subgraph_execute() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(
+            &subgraphs,
+            "plugins:\n  embedded_tenant:\n    enabled: true\n",
+        )
+        .await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-tenant"),
+            HeaderValue::from_static("acme"),
+        );
+        let response = router
+            .execute(
+                ExecutionRequest::new(
+                    "{ topProducts(first: 1) { name reviews { author { name } } } }",
+                )
+                .headers(headers),
+            )
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+
+        for subgraph in ["products", "reviews", "accounts"] {
+            let requests = subgraphs
+                .get_requests_log(subgraph)
+                .unwrap_or_else(|| panic!("{subgraph} was called"));
+            let sent = |name: &str| {
+                requests[0]
+                    .headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+            };
+            assert_eq!(
+                sent("x-tenant-subgraph"),
+                Some(format!("acme/{subgraph}").as_str())
+            );
+            // no header rule passes it on, so only the plugin read it
+            assert_eq!(sent("x-tenant"), None);
+        }
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evaluates_override_labels_against_the_passed_headers() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        // in this supergraph `User.username` moves from accounts to reviews while the label
+        // is on, and the two subgraphs answer differently
+        let (config, _supergraph) = config_with_supergraph(
+            "supergraph-override.graphql",
+            &subgraphs,
+            "override_labels:\n  username_in_reviews:\n    expression: '.request.headers.\"x-username-in-reviews\" == \"true\"'\n",
+        );
+        let router = router_builder(config).build().await.expect("router starts");
+        wait_until_ready(&router).await;
+        let username = || {
+            ExecutionRequest::new("query User($id: ID!) { user(id: $id) { username } }")
+                .variable("id", "1")
+        };
+
+        let label_off = router.execute(username()).await.expect("executes");
+        insta::assert_snapshot!(body(&label_off), @r#"{"data":{"user":{"username":"urigo"}}}"#);
+        assert!(subgraphs.get_requests_log("reviews").is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-username-in-reviews"),
+            HeaderValue::from_static("true"),
+        );
+        let label_on = router
+            .execute(username().headers(headers))
+            .await
+            .expect("executes");
+        insta::assert_snapshot!(body(&label_on), @r#"{"data":{"user":{"username":"user"}}}"#);
+        assert!(subgraphs.get_requests_log("reviews").is_some());
+
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_usage_with_the_client_of_the_passed_headers() {
+        let usage = crate::telemetry::usage_reporting::MockUsageEndpoint::start();
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) = router_with_subgraphs(
+            &subgraphs,
+            &format!(
+                "telemetry:\n  hive:\n    token: test-token\n    usage_reporting:\n      enabled: true\n      endpoint: {}\n      buffer_size: 1\n      flush_interval: 100ms\n",
+                usage.address
+            ),
+        )
+        .await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("graphql-client-name"),
+            HeaderValue::from_static("mobile-app"),
+        );
+        headers.insert(
+            HeaderName::from_static("graphql-client-version"),
+            HeaderValue::from_static("1.4.0"),
+        );
+        let named = router
+            .execute(ExecutionRequest::new("{ users { id } }").headers(headers))
+            .await
+            .expect("executes");
+        assert_eq!(named.status, StatusCode::OK);
+        // one operation fills the buffer, so each gets a report of its own
+        usage.wait_for_reports(1).await;
+
+        let unnamed = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+        assert_eq!(unnamed.status, StatusCode::OK);
+        usage.wait_for_reports(2).await;
+
+        let reports = usage.reports().await;
+        for report in &reports[..2] {
+            let operations = report["operations"].as_array().expect("operations");
+            assert_eq!(operations.len(), 1, "unexpected report: {report}");
+        }
+        assert_eq!(
+            reports[0]["operations"][0]["metadata"]["client"],
+            serde_json::json!({ "name": "mobile-app", "version": "1.4.0" }),
+            "unexpected report: {}",
+            reports[0]
+        );
+        assert!(
+            reports[1]["operations"][0]["metadata"].is_null(),
+            "unexpected report: {}",
+            reports[1]
         );
         router.shutdown().await;
     }
