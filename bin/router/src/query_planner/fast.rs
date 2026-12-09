@@ -275,11 +275,6 @@ impl FastSchema {
         if !flat_defer && query.contains("@defer") {
             return no("@defer");
         }
-        // the router's AST keeps only variable conditions, `if: false` would read as always
-        let conditional = query.contains("@include") || query.contains("@skip");
-        if conditional && has_literal_if(query) {
-            return no("a literal `if:` on @skip/@include");
-        }
         let held;
         let s = if labels == 0 {
             &self.schema
@@ -333,16 +328,34 @@ impl FastSchema {
             }
         }
         let id = |i: u32| FetchId(i + 1);
+        // a request runs when one of its fetches can, under a parent that runs (requests come
+        // after the ones they read). One that never runs is left out, like the router does.
+        let mut runs = vec![false; requests.len()];
+        for (i, r) in requests.iter().enumerate() {
+            runs[i] = r.aliases.iter().flat_map(|a| &a.fetches).any(|&f| {
+                let parent = p.fetches[f as usize].parent;
+                run_if(&p, &[f]).is_some()
+                    && (parent == schema::NONE
+                        || owner[parent as usize] as usize == i
+                        || runs[owner[parent as usize] as usize])
+            });
+        }
 
         let mut waves: Vec<(u32, Vec<PlanNode<Planning>>)> = Vec::new();
         for (i, r) in requests.iter().enumerate() {
+            if !runs[i] {
+                continue;
+            }
             let i = i as u32;
             let first = &p.fetches[r.aliases[0].fetches[0] as usize];
             let mut depends_on = FetchIdList::new();
             for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
                 let x = &p.fetches[f as usize];
                 for &d in std::iter::once(&x.parent).chain(&x.deps) {
-                    if d == schema::NONE || owner[d as usize] == i {
+                    if d == schema::NONE
+                        || owner[d as usize] == i
+                        || !runs[owner[d as usize] as usize]
+                    {
                         continue;
                     }
                     let d = id(owner[d as usize]);
@@ -369,7 +382,7 @@ impl FastSchema {
                 let root = supergraph.expect_root_type_name(Some(&kind(&document)));
                 let mut fetch =
                     fetch_node(id(i), service_name, document, root, depends_on, supergraph);
-                fetch.run_if = run_if(&p, &r.aliases[0].fetches).ok_or(NEVER_RUNS)?;
+                fetch.run_if = run_if(&p, &r.aliases[0].fetches).flatten();
                 if at_root {
                     PlanNode::Fetch(Box::new(fetch))
                 } else {
@@ -385,7 +398,7 @@ impl FastSchema {
                     fetch_node(id(i), service_name, document, "", depends_on, supergraph);
                 let requires = requires(&p, &r.aliases[0].fetches).ok_or(REQUIRES)?;
                 fetch.requires = Some(RequiresSelectionSet::from(&requires));
-                fetch.run_if = run_if(&p, &r.aliases[0].fetches).ok_or(NEVER_RUNS)?;
+                fetch.run_if = run_if(&p, &r.aliases[0].fetches).flatten();
                 PlanNode::Flatten(FlattenNode {
                     path: path(&p, first.path),
                     node: Box::new(PlanNode::Fetch(Box::new(fetch))),
@@ -416,7 +429,9 @@ impl FastSchema {
                         }
                     }
                     let name = format!("_e{a}");
-                    let run_if = run_if(&p, &alias.fetches).ok_or(NEVER_RUNS)?;
+                    // an alias that never runs stays in the operation: no group holds for it, so
+                    // it sends no representations
+                    let run_if = run_if(&p, &alias.fetches).unwrap_or(Some(Vec::new()));
                     aliases.push(EntityBatchAlias {
                         alias: name,
                         representations_variable_name: p.batch_reps_name(a),
@@ -460,7 +475,6 @@ impl FastSchema {
 }
 
 const UNREADABLE: &str = "the router can't read its own subgraph operation back";
-const NEVER_RUNS: &str = "a fetch that never runs";
 const REQUIRES: &str = "a fetch's requires can't be written as a selection";
 
 /// `exposed_plan`'s arguments: query, operation name, labels, flat `@defer`, denied, rejected,
@@ -474,18 +488,6 @@ type PlanArgs<'a> = (
     &'a [u32],
     Option<&'a super::planner::doc::Parsed>,
 );
-
-/// Whether `query` has an `if:` with a literal value, `@include(if: true)`.
-pub(crate) fn has_literal_if(query: &str) -> bool {
-    query.match_indices("if").any(|(at, _)| {
-        let rest = query[at + 2..].trim_start();
-        let Some(rest) = rest.strip_prefix(':') else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        rest.starts_with("true") || rest.starts_with("false")
-    })
-}
 
 /// When the fetches run, from the planner's conditions. `None` (no plan) when they never would,
 /// the router leaves such fetches out and we don't yet.
@@ -868,6 +870,28 @@ mod tests {
             )
             .unwrap();
         insta::assert_snapshot!(plan.into_executable(&state).to_string());
+    }
+
+    /// A literal `if:` is planned like the router runs it: an always-off selection isn't
+    /// fetched, an always-on one is fetched without conditions. A fetch whose conditions can't
+    /// all hold is left out.
+    #[test]
+    fn literal_if_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let state = read_supergraph_state(path);
+        let plan = |query| {
+            fast.plan(query, &state, 0)
+                .unwrap()
+                .into_executable(&state)
+                .to_string()
+        };
+        insta::assert_snapshot!(plan(
+            "{ me { name @include(if: true) id @skip(if: true) reviews @skip(if: false) { body } } }"
+        ));
+        insta::assert_snapshot!(plan(
+            "query($x: Boolean!) { me { name ... @include(if: $x) { reviews @skip(if: $x) { product { name } } } } }"
+        ));
     }
 
     /// With `flat_defer` the deferred part is planned as plain fetches, the same ones the

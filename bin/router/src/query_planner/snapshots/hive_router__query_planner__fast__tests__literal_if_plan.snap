@@ -1,0 +1,23 @@
+---
+source: bin/router/src/query_planner/fast.rs
+assertion_line: 883
+expression: "plan(\"{ me { name @include(if: true) id @skip(if: true) reviews @skip(if: false) { body } } }\")"
+---
+QueryPlan {
+  Sequence {
+    Fetch(service: "accounts") {
+      {me{__typename name id}}
+    },
+    Flatten(path: "me") {
+      Fetch(service: "reviews") {
+        {
+          ... on User {
+            __typename
+            id
+          }
+        } =>
+        query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{body}}}}
+      },
+    },
+  },
+},
