@@ -17,8 +17,9 @@ use crate::query_planner::{
     federation_spec::join_field::OverrideLabel,
     planner::plan_nodes::{
         any_of, custom_scalar_paths_for_document, BatchFetchNode, ConditionGroup, EntityBatch,
-        EntityBatchAlias, FetchId, FetchIdList, FetchNode, FlattenNode, FlattenNodePath,
-        PathSegment, PlanNode, Planning, QueryPlan, TypeCondition,
+        EntityBatchAlias, FetchContext, FetchId, FetchIdList, FetchNode, FetchNodePathSegment,
+        FetchRewrite, FlattenNode, FlattenNodePath, KeyRenamer, PathSegment, PlanNode, Planning,
+        QueryPlan, SubscriptionNode, TypeCondition, ValueSetter,
     },
     state::supergraph_state::{OperationKind, SupergraphState},
     utils::parsing::safe_parse_operation,
@@ -299,9 +300,6 @@ impl FastSchema {
         if !rejected.is_empty() {
             op::mask_written(&mut op, doc, rejected);
         }
-        if op.subscription {
-            return no("a subscription");
-        }
         let p = plan::plan(s, &op);
         if !p.spots.is_empty() {
             return no("nothing can fetch some of the fields");
@@ -309,14 +307,12 @@ impl FastSchema {
         if !flat_defer && !p.defers.is_empty() {
             return no("@defer");
         }
-        let unsupported = p.fetches.iter().any(|x| {
-            !x.ctx.is_empty()
-                || x.reps
-                    .iter()
-                    .any(|r| !r.objs.is_empty() || s.is_iobj(r.ty, x.sg))
-        });
-        if unsupported {
-            return no("@fromContext or interface objects");
+        // a context value is read relative to an entity
+        if p.fetches
+            .iter()
+            .any(|x| !x.ctx.is_empty() && !x.is_entity())
+        {
+            return no("@fromContext on a field that isn't on an entity");
         }
         let requests = print::requests(&p);
 
@@ -383,7 +379,10 @@ impl FastSchema {
                 let mut fetch =
                     fetch_node(id(i), service_name, document, root, depends_on, supergraph);
                 fetch.run_if = run_if(&p, &r.aliases[0].fetches).flatten();
-                if at_root {
+                if at_root && op.subscription {
+                    // first in the plan: the executor runs what follows it on each event
+                    PlanNode::Subscription(Box::new(SubscriptionNode { primary: fetch }))
+                } else if at_root {
                     PlanNode::Fetch(Box::new(fetch))
                 } else {
                     // a root query merged in at a path
@@ -399,6 +398,8 @@ impl FastSchema {
                 let requires = requires(&p, &r.aliases[0].fetches).ok_or(REQUIRES)?;
                 fetch.requires = Some(RequiresSelectionSet::from(&requires));
                 fetch.run_if = run_if(&p, &r.aliases[0].fetches).flatten();
+                fetch.input_rewrites = input_rewrites(&p, &r.aliases[0].fetches);
+                fetch.context = context(&p, &r.aliases[0].fetches);
                 PlanNode::Flatten(FlattenNode {
                     path: path(&p, first.path),
                     node: Box::new(PlanNode::Fetch(Box::new(fetch))),
@@ -439,9 +440,9 @@ impl FastSchema {
                         requires: RequiresSelectionSet::from(
                             &requires(&p, &alias.fetches).ok_or(REQUIRES)?,
                         ),
-                        input_rewrites: None,
+                        input_rewrites: input_rewrites(&p, &alias.fetches),
                         output_rewrites: None,
-                        context: None,
+                        context: context(&p, &alias.fetches),
                         run_if,
                         entity_reuse: None,
                     });
@@ -488,6 +489,115 @@ type PlanArgs<'a> = (
     &'a [u32],
     Option<&'a super::planner::doc::Parsed>,
 );
+
+/// A representation of an interface object goes out as the interface: the subgraph only
+/// knows that type
+fn input_rewrites(p: &plan::Plan, fetches: &[u32]) -> Option<Vec<FetchRewrite>> {
+    let mut out = Vec::new();
+    for &f in fetches {
+        let x = &p.fetches[f as usize];
+        for r in x.reps.iter().filter(|r| p.s.is_iobj(r.ty, x.sg)) {
+            let name = p.s.type_name(r.ty);
+            let rewrite = FetchRewrite::ValueSetter(ValueSetter {
+                path: vec![
+                    FetchNodePathSegment::typename_equals_from_type(name.to_string()),
+                    FetchNodePathSegment::Key("__typename".to_string()),
+                ],
+                set_value_to: name.to_string(),
+            });
+            if !out.contains(&rewrite) {
+                out.push(rewrite);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The `@fromContext` values the fetches send: a variable each, and where it's read from,
+/// going up from the entity to the ancestor that set it
+fn context(p: &plan::Plan, fetches: &[u32]) -> Option<Box<FetchContext>> {
+    let s = p.s;
+    let mut variables = Vec::new();
+    let mut rewrites = Vec::new();
+    for &f in fetches {
+        let x = &p.fetches[f as usize];
+        for (k, &(field, arg, ancestor)) in x.ctx.iter().enumerate() {
+            let name = p.ctx_name(f, k);
+            if variables.contains(&name) {
+                continue;
+            }
+            let a = &s.ctx_args[&(field, x.sg)][arg as usize];
+            let parents = vec![FetchNodePathSegment::Parent; depth(p, x.path) - depth(p, ancestor)];
+            // an ancestor whose type doesn't set the context gives a value only when it's an
+            // object of a type that does, like the executor reads it
+            let sets = s
+                .ctx_of
+                .get(&p.path_type(ancestor))
+                .is_some_and(|c| c.contains(&a.ctx));
+            let mut fields_at = parents.clone();
+            if !sets {
+                let setters = s
+                    .ctx_of
+                    .iter()
+                    .filter(|(_, c)| c.contains(&a.ctx))
+                    .map(|(&t, _)| s.type_name(t).to_string())
+                    .collect();
+                fields_at.push(FetchNodePathSegment::TypenameEquals(setters));
+            }
+            context_rewrites(p, &a.sel, &fields_at, &parents, &name, &mut rewrites);
+            variables.push(name);
+        }
+    }
+    FetchContext::new(variables, (!rewrites.is_empty()).then_some(rewrites))
+}
+
+/// A rename to `variable` for each leaf of a context selection: its fields read from
+/// `fields_at`, its `... on T` parts from `on_at`
+fn context_rewrites(
+    p: &plan::Plan,
+    sel: &schema::KeySel,
+    fields_at: &[FetchNodePathSegment],
+    on_at: &[FetchNodePathSegment],
+    variable: &str,
+    out: &mut Vec<KeyRenamer>,
+) {
+    for (i, (n, sub)) in sel.fields.iter().enumerate() {
+        // where the planner wrote it: under its own name, or aliased
+        let args = sel.fargs.get(i).map_or("", |a| a.as_str());
+        let key = if !args.is_empty() || p.is_alias(*n) {
+            p.added_key(*n, args)
+        } else {
+            p.s.names.name(*n).to_string()
+        };
+        let mut path = fields_at.to_vec();
+        path.push(FetchNodePathSegment::Key(key));
+        if sub.fields.is_empty() && sub.on.is_empty() {
+            out.push(KeyRenamer {
+                path,
+                rename_key_to: variable.to_string(),
+            });
+            continue;
+        }
+        context_rewrites(p, sub, &path, &path, variable, out);
+    }
+    for (t, sub) in &sel.on {
+        let mut path = on_at.to_vec();
+        path.push(FetchNodePathSegment::typename_equals_from_type(
+            p.s.names.name(*t).to_string(),
+        ));
+        context_rewrites(p, sub, &path, &path, variable, out);
+    }
+}
+
+/// Field steps from the root to the path
+fn depth(p: &plan::Plan, mut at: u32) -> usize {
+    let mut n = 0;
+    while at != 0 {
+        n += 1;
+        at = p.paths.nodes[at as usize].0;
+    }
+    n
+}
 
 /// When the fetches run, from the planner's conditions. `None` (no plan) when they never would,
 /// the router leaves such fetches out and we don't yet.
@@ -891,6 +1001,30 @@ mod tests {
         ));
         insta::assert_snapshot!(plan(
             "query($x: Boolean!) { me { name ... @include(if: $x) { reviews @skip(if: $x) { product { name } } } } }"
+        ));
+    }
+
+    /// How a subscription, a `@fromContext` argument and an interface object show in an
+    /// exposed plan
+    #[test]
+    fn exposed_plan_shapes() {
+        let show = |path: &str, query: &str| {
+            let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+            let state = read_supergraph_state(path);
+            let plan = fast.plan(query, &state, 0).unwrap();
+            sonic_rs::to_string_pretty(&plan).unwrap()
+        };
+        insta::assert_snapshot!(show(
+            "../../e2e/supergraph.graphql",
+            "subscription { reviewAdded { body product { name } } }",
+        ));
+        insta::assert_snapshot!(show(
+            "fixture/tests/context-basic.supergraph.graphql",
+            "{ account { txs { fromInterface } } }",
+        ));
+        insta::assert_snapshot!(show(
+            "fixture/tests/simple-interface-object.supergraph.graphql",
+            "{ users { id username } }",
         ));
     }
 

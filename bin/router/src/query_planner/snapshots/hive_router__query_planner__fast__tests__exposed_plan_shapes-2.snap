@@ -1,0 +1,70 @@
+---
+source: bin/router/src/query_planner/fast.rs
+assertion_line: 1021
+expression: "show(\"fixture/tests/context-basic.supergraph.graphql\",\n\"{ account { txs { fromInterface } } }\",)"
+---
+{
+  "kind": "QueryPlan",
+  "node": {
+    "kind": "Sequence",
+    "nodes": [
+      {
+        "kind": "Fetch",
+        "serviceName": "a",
+        "operationKind": "query",
+        "operation": "{account{__typename txs{__typename id} currency}}"
+      },
+      {
+        "kind": "Flatten",
+        "path": [
+          {
+            "Field": "account"
+          },
+          {
+            "Field": "txs"
+          },
+          "@"
+        ],
+        "node": {
+          "kind": "Fetch",
+          "serviceName": "a",
+          "variableUsages": [
+            "__context_0"
+          ],
+          "operationKind": "query",
+          "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on Transaction{fromInterface(code: $__context_0)}}}",
+          "requires": [
+            {
+              "kind": "InlineFragment",
+              "typeCondition": "Transaction",
+              "selections": [
+                {
+                  "kind": "Field",
+                  "name": "__typename"
+                },
+                {
+                  "kind": "Field",
+                  "name": "id"
+                }
+              ]
+            }
+          ],
+          "contextVariables": [
+            "__context_0"
+          ],
+          "contextRewrites": [
+            {
+              "path": [
+                "Parent",
+                {
+                  "Key": "currency"
+                }
+              ],
+              "renameKeyTo": "__context_0"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+---
+source: bin/router/src/query_planner/fast.rs
+assertion_line: 1017
+expression: "show(\"../../e2e/supergraph.graphql\",\n\"subscription { reviewAdded { body product { name } } }\",)"
+---
+{
+  "kind": "QueryPlan",
+  "node": {
+    "kind": "Sequence",
+    "nodes": [
+      {
+        "kind": "Subscription",
+        "primary": {
+          "serviceName": "reviews",
+          "operationKind": "subscription",
+          "operation": "subscription{reviewAdded{body product{__typename upc}}}"
+        }
+      },
+      {
+        "kind": "Flatten",
+        "path": [
+          {
+            "Field": "reviewAdded"
+          },
+          {
+            "Field": "product"
+          }
+        ],
+        "node": {
+          "kind": "Fetch",
+          "serviceName": "products",
+          "operationKind": "query",
+          "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}}",
+          "requires": [
+            {
+              "kind": "InlineFragment",
+              "typeCondition": "Product",
+              "selections": [
+                {
+                  "kind": "Field",
+                  "name": "__typename"
+                },
+                {
+                  "kind": "Field",
+                  "name": "upc"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,67 @@
+---
+source: bin/router/src/query_planner/fast.rs
+assertion_line: 1025
+expression: "show(\"fixture/tests/simple-interface-object.supergraph.graphql\",\n\"{ users { id username } }\",)"
+---
+{
+  "kind": "QueryPlan",
+  "node": {
+    "kind": "Sequence",
+    "nodes": [
+      {
+        "kind": "Fetch",
+        "serviceName": "a",
+        "operationKind": "query",
+        "operation": "{users{__typename id}}"
+      },
+      {
+        "kind": "Flatten",
+        "path": [
+          {
+            "Field": "users"
+          },
+          "@"
+        ],
+        "node": {
+          "kind": "Fetch",
+          "serviceName": "b",
+          "operationKind": "query",
+          "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{username}}}",
+          "requires": [
+            {
+              "kind": "InlineFragment",
+              "typeCondition": "NodeWithName",
+              "selections": [
+                {
+                  "kind": "Field",
+                  "name": "__typename"
+                },
+                {
+                  "kind": "Field",
+                  "name": "id"
+                }
+              ]
+            }
+          ],
+          "inputRewrites": [
+            {
+              "ValueSetter": {
+                "path": [
+                  {
+                    "TypenameEquals": [
+                      "NodeWithName"
+                    ]
+                  },
+                  {
+                    "Key": "__typename"
+                  }
+                ],
+                "setValueTo": "NodeWithName"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
