@@ -513,6 +513,8 @@ async fn handle_text_frame(
                       supergraph,
                       &plugin_req_state,
                       payload,
+                      // a subscribe message carries its document id in `extensions`
+                      None,
                       client_name,
                       client_version,
                   )

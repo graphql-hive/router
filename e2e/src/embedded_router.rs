@@ -35,6 +35,7 @@ mod embedded_router_e2e_tests {
 
     use crate::testkit::{supergraph_temp_file_with_subgraphs, TestSubgraphs};
     use serde::Deserialize;
+    use sonic_rs::JsonValueTrait;
 
     /// A builder for a router in a process that has a crypto provider, as an application
     /// installs one before it builds the router.
@@ -1093,6 +1094,81 @@ mod embedded_router_e2e_tests {
             .expect("executes");
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(traceparent_sent_to(&subgraphs, "accounts"), None);
+
+        router.shutdown().await;
+    }
+
+    const PERSISTED_DOCUMENT_ID: &str = "sha256:abc123";
+
+    /// A manifest with one persisted document, and the config that requires an id from it.
+    /// `selectors` says where an HTTP request carries the id.
+    fn require_a_persisted_document(selectors: &str) -> (tempfile::NamedTempFile, String) {
+        let manifest = tempfile::NamedTempFile::new().expect("manifest file");
+        std::fs::write(
+            manifest.path(),
+            format!(r#"{{"{PERSISTED_DOCUMENT_ID}": "{{ users {{ id }} }}"}}"#),
+        )
+        .expect("manifest written");
+        let config = format!(
+            "persisted_documents:\n  enabled: true\n  require_id: true\n  storage:\n    type: file\n    path: \"{}\"\n{selectors}",
+            manifest.path().display()
+        );
+        (manifest, config)
+    }
+
+    fn error_code(response: &hive_router::ExecutionResponse) -> String {
+        let body: sonic_rs::Value = response.json().expect("json body");
+        body["errors"][0]["extensions"]["code"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no error code in {body}"))
+            .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refuses_operation_text_when_a_document_id_is_required() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (_manifest, config) = require_a_persisted_document("");
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, &config).await;
+
+        let response = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(&response), "PERSISTED_DOCUMENT_ID_REQUIRED");
+        assert!(
+            subgraphs.get_requests_log("accounts").is_none(),
+            "a subgraph was called"
+        );
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_a_persisted_document_by_its_id() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        // an HTTP request would carry the id in its URL. The caller names it here, so where
+        // a request carries it doesn't matter
+        let (_manifest, config) = require_a_persisted_document(
+            "  selectors:\n    - type: url_query_param\n      name: id\n",
+        );
+        let (router, _supergraph) = router_with_subgraphs(&subgraphs, &config).await;
+
+        let response = router
+            .execute(ExecutionRequest::document_id(PERSISTED_DOCUMENT_ID))
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK, "{}", body(&response));
+        let data: sonic_rs::Value = response.json().expect("json body");
+        assert!(data["data"]["users"].is_array(), "{data}");
+
+        // the safelist still decides what runs
+        let unknown = router
+            .execute(ExecutionRequest::document_id("sha256:unknown"))
+            .await
+            .expect("executes");
+        assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(&unknown), "PERSISTED_DOCUMENT_NOT_FOUND");
 
         router.shutdown().await;
     }

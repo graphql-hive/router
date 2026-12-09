@@ -348,12 +348,16 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
             },
             metrics: shared_state.telemetry_context.metrics.clone(),
         }
-        .extract_and_resolve(None)
+        .extract_and_resolve(None, None)
         .await
     }
 
     /// Prepares an operation whose GraphQL params arrived without an HTTP body, like a
     /// WebSocket subscribe message or an in-process call.
+    ///
+    /// `document_id` is the persisted document the caller asks for, when it names one
+    /// itself. The configured selectors don't apply to it: they say where an HTTP request
+    /// carries the id.
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_with_params(
         request: RequestView<'a>,
@@ -362,6 +366,7 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
         supergraph: &'a SelectedSupergraph,
         plugin_req_state: &'p Option<PluginRequestState<'a>>,
         graphql_params: GraphQLParams,
+        document_id: Option<PersistedDocumentId>,
         client_name: Option<&'a str>,
         client_version: Option<&'a str>,
     ) -> Result<OperationPreparationResult, PipelineError> {
@@ -383,7 +388,7 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
             },
             metrics: shared_state.telemetry_context.metrics.clone(),
         }
-        .extract_and_resolve(Some(graphql_params))
+        .extract_and_resolve(Some(graphql_params), document_id)
         .await
     }
 }
@@ -392,6 +397,7 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
     async fn extract_and_resolve(
         mut self,
         mut graphql_params: Option<GraphQLParams>,
+        document_id: Option<PersistedDocumentId>,
     ) -> Result<OperationPreparationResult, PipelineError> {
         let mut graphql_params_end_callbacks = Vec::new();
 
@@ -425,7 +431,7 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
             self.body = deserialization_payload.body;
         }
 
-        let mut operation = self.decode_or_use_graphql_params(graphql_params)?;
+        let mut operation = self.decode_or_use_graphql_params(graphql_params, document_id)?;
 
         if self.persisted_documents_enabled && operation.resolved_document_id.is_none() {
             self.metrics.persisted_documents.record_missing_id();
@@ -486,8 +492,17 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
     fn decode_or_use_graphql_params(
         &self,
         graphql_params_override: Option<GraphQLParams>,
+        document_id: Option<PersistedDocumentId>,
     ) -> Result<PreparedOperation, PipelineError> {
         if let Some(graphql_params) = graphql_params_override {
+            if document_id.is_some() {
+                // the caller named the document, so there's nothing to look for
+                return Ok(PreparedOperation {
+                    graphql_params,
+                    resolved_document_id: document_id,
+                });
+            }
+
             return Ok(PreparedOperation::from_graphql_params(
                 graphql_params,
                 &self.persisted_documents_runtime.document_id_resolver,

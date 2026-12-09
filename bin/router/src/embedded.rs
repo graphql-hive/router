@@ -44,6 +44,7 @@ use crate::{
         execution_request::{OperationPreparation, OperationPreparationResult},
         header::{ResponseMode, SingleContentType},
         operation::{execute_operation, OperationOutcome, OperationRequest, Transport},
+        persisted_documents::types::PersistedDocumentId,
         request_view::RequestView,
         timeout::handle_timeout_on_tokio,
         usage_reporting,
@@ -358,19 +359,35 @@ async fn run_router(
 #[derive(Default)]
 pub struct ExecutionRequest {
     params: GraphQLParams,
+    document_id: Option<String>,
     headers: HeaderMap,
     supergraph: Option<SupergraphSnapshot>,
 }
 
 impl ExecutionRequest {
+    /// A request for an operation, by its text.
+    ///
+    /// With `persisted_documents.require_id`, the router refuses it, as it does over HTTP: see
+    /// [`ExecutionRequest::document_id`].
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             params: GraphQLParams {
                 query: Some(query.into()),
                 ..Default::default()
             },
-            headers: HeaderMap::new(),
-            supergraph: None,
+            ..Default::default()
+        }
+    }
+
+    /// A request for a persisted document, by its id, in place of an operation's text.
+    ///
+    /// The router looks the id up in the storage `persisted_documents` configures. The
+    /// `selectors` configured there don't apply: they say where an HTTP request carries the
+    /// id, and here the caller names it.
+    pub fn document_id(document_id: impl Into<String>) -> Self {
+        Self {
+            document_id: Some(document_id.into()),
+            ..Default::default()
         }
     }
 
@@ -459,8 +476,11 @@ impl Router {
     /// header propagation, progressive override, planning, execution, the request timeout,
     /// deduplication and usage reporting. What doesn't: the HTTP server's own work (CORS, CSRF
     /// prevention, content negotiation, body limits), `on_http_request`, and the coprocessor
-    /// `router.*` stages. `persisted_documents.require_id` doesn't apply either, because the
-    /// caller sends the query text.
+    /// `router.*` stages.
+    ///
+    /// Persisted documents apply as they do over HTTP, `require_id` included: an operation
+    /// sent as text is refused then, and [`ExecutionRequest::document_id`] runs a persisted
+    /// one.
     ///
     /// Plugins and coprocessors see the operation as a `POST` to the configured GraphQL
     /// endpoint. It runs against the router's configured supergraph, or the one passed with
@@ -494,6 +514,7 @@ impl Router {
 
         let ExecutionRequest {
             params,
+            document_id,
             headers,
             supergraph,
         } = request;
@@ -508,7 +529,7 @@ impl Router {
 
         async {
             let _summary = summary::SummaryOnDrop::new(started_at);
-            run_in_process(inner, params, &headers, supergraph, started_at).await
+            run_in_process(inner, params, document_id, &headers, supergraph, started_at).await
         }
         .with_request_id(request_identifiers)
         .with_request_summary()
@@ -523,6 +544,7 @@ impl Router {
 async fn run_in_process(
     inner: &RouterInner,
     params: GraphQLParams,
+    document_id: Option<String>,
     headers: &HeaderMap,
     supergraph: Option<SupergraphSnapshot>,
     started_at: Instant,
@@ -555,6 +577,7 @@ async fn run_in_process(
                 request,
                 &request_context,
                 params,
+                document_id,
                 supergraph,
                 plugin_context.as_ref(),
                 &response_mode,
@@ -608,6 +631,7 @@ async fn prepare_and_execute<'a>(
     request: RequestView<'a>,
     request_context: &'a SharedRequestContext,
     params: GraphQLParams,
+    document_id: Option<String>,
     supergraph: Option<SupergraphSnapshot>,
     plugin_context: Option<&Arc<PluginContext>>,
     response_mode: &'a ResponseMode,
@@ -616,9 +640,6 @@ async fn prepare_and_execute<'a>(
     selected: &mut Option<SelectedSupergraph>,
 ) -> Result<web::HttpResponse, PipelineError> {
     let shared_state = &inner.shared_state;
-
-    // the caller sends the query text, so `persisted_documents.require_id` doesn't apply
-    request_context.update(|ctx| ctx.persisted_documents.skip_enforcement = Some(true))?;
 
     let client = identify_client(
         request.headers,
@@ -671,6 +692,10 @@ async fn prepare_and_execute<'a>(
             supergraph,
             &plugin_req_state,
             params,
+            // an empty id names nothing, as in an HTTP request
+            document_id
+                .filter(|id| !id.is_empty())
+                .map(PersistedDocumentId::new),
             client_name,
             client_version,
         )

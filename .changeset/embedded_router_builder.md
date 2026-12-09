@@ -37,6 +37,7 @@ router.shutdown().await;
 - JWT authentication, from the passed headers
 - Plugin hooks, from `on_graphql_params` on: parse, validation, analysis, query plan, execute, subgraph execute, subgraph HTTP request and `on_graphql_error`
 - Coprocessor stages `graphql.request`, `graphql.analysis` and `graphql.response`
+- Persisted documents, including `require_id` (see [Persisted documents](#persisted-documents))
 - Parsing, validation (including operation limits) and normalization, with their caches
 - Introspection policy and authorization
 - Progressive override
@@ -62,7 +63,19 @@ These belong to the router's HTTP server, so the application handles them:
 - The `on_http_request` plugin hook, so a plugin's `set_supergraph` doesn't apply (see [Choosing the supergraph](#choosing-the-supergraph))
 - Coprocessor stages `router.request` and `router.response`
 
-`persisted_documents.require_id` doesn't apply either, because the caller sends the query text.
+## Persisted documents
+
+`persisted_documents` applies as it does over HTTP. With `require_id`, an operation sent as text gets the `PERSISTED_DOCUMENT_ID_REQUIRED` error response, so an application that passes its clients' operations on keeps its safelist.
+
+`ExecutionRequest::document_id` runs a persisted document:
+
+```rust
+let response = router
+    .execute(ExecutionRequest::document_id("sha256:abc123").variable("id", "1"))
+    .await?;
+```
+
+The router looks the id up in the configured storage. The configured `selectors` don't apply to it: they say where an HTTP request carries the id, and here the application names it. An id in `extensions`, such as `persistedQuery.sha256Hash`, is found through the selectors, as over HTTP.
 
 ## Choosing the supergraph
 
