@@ -80,6 +80,7 @@ With `supergraph.source: plugin`, the router has no supergraph of its own: every
 ## Not supported yet
 
 - Subscriptions. They get an error response.
+- `@defer`. An in-process response is a single one, so an operation that defers something gets a `406` error response (`DEFER_TRANSPORT_NOT_SUPPORTED`) before anything runs.
 - Subgraphs configured with `traffic_shaping` `websocket.execute_mode: websocket` (`build` returns an error).
 - Plugin hooks that call `ntex::rt::spawn`. Hooks run on the application's runtime, so this panics. Background tasks plugins register aren't affected.
 - Trace exporters and the Prometheus endpoint. They're skipped with a warning.
@@ -88,7 +89,7 @@ With `supergraph.source: plugin`, the router has no supergraph of its own: every
 
 - `build` returns once plugins are initialized and background tasks are running. The router's startup and background work (supergraph polling, JWKS refresh, usage reporting, and plugin background tasks) run on one thread the router owns, which runs an ntex runtime on the application's Tokio runtime. No second Tokio runtime is created.
 - The configured supergraph loads in the background after `build` returns. `Router::is_ready` reports when it has. Until then, `execute` responds with `503 Service Unavailable` and a `Retry-After` header, as the HTTP server does, unless the operation brings its own supergraph. With `supergraph.source: plugin` there's nothing to load, so the router is ready once `build` returns.
-- `shutdown` stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`. Dropping the last `Router` clone stops the router without waiting.
+- `shutdown` refuses new operations, waits for the running ones to finish, then stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`. Running operations get `http.shutdown_timeout` to finish, as requests to the HTTP server do. Dropping the last `Router` clone stops the router without waiting for it.
 - The router doesn't install a tracing subscriber or global OpenTelemetry providers. Its logs go to the application's subscriber, its metrics are still exported, and it creates no spans of its own.
 
 The HTTP server now starts and stops through the same `RouterRuntime` as an embedded router, so its behavior doesn't change.

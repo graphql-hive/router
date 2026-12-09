@@ -17,13 +17,14 @@ mod embedded_router_e2e_tests {
         },
         plugins::{
             hooks::{
+                on_execute::{OnExecuteStartHookPayload, OnExecuteStartHookResult},
                 on_graphql_params::{
                     OnGraphQLParamsStartHookPayload, OnGraphQLParamsStartHookResult,
                 },
                 on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
                 on_supergraph_load::{Supergraph, SupergraphOptions},
             },
-            plugin_trait::{RouterPlugin, StartHookPayload},
+            plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
             registry::PluginRegistryError,
         },
         ExecuteError, ExecutionRequest, GraphQLError, PluginRegistry, Router, RouterBuildError,
@@ -45,7 +46,7 @@ mod embedded_router_e2e_tests {
     }
 
     async fn wait_for(name: &str, event: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !happened(name, event) {
             assert!(
                 Instant::now() < deadline,
@@ -60,7 +61,8 @@ mod embedded_router_e2e_tests {
         name: String,
     }
 
-    /// Registers a background task that spawns on ntex, and records its shutdown.
+    /// Registers a background task that spawns on ntex, and records its shutdown. For each
+    /// operation, records whether its `on_execute` end hook ran before or after that shutdown.
     struct ProbePlugin {
         name: String,
     }
@@ -97,6 +99,23 @@ mod embedded_router_e2e_tests {
                 name: config.name.clone(),
             });
             payload.initialize_plugin(Self { name: config.name })
+        }
+
+        async fn on_execute<'exec>(
+            &'exec self,
+            payload: OnExecuteStartHookPayload<'exec>,
+        ) -> OnExecuteStartHookResult<'exec> {
+            let name = self.name.clone();
+            // runs once the subgraphs have answered
+            payload.on_end(move |payload| {
+                let event = if happened(&name, "shutdown") {
+                    "hook_after_shutdown"
+                } else {
+                    "hook_before_shutdown"
+                };
+                record(&name, event);
+                payload.proceed()
+            })
         }
 
         async fn on_shutdown<'exec>(&'exec self) {
@@ -313,9 +332,14 @@ mod embedded_router_e2e_tests {
             .build()
             .await
             .expect("router starts");
+        wait_until_ready(&router).await;
+        (router, supergraph)
+    }
 
-        // the supergraph loads in the background
-        let deadline = Instant::now() + Duration::from_secs(5);
+    /// The supergraph loads in the background, after `build` returns. Building it takes a few
+    /// seconds in a debug build, and longer on a busy machine.
+    async fn wait_until_ready(router: &Router) {
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !router.is_ready() {
             assert!(
                 Instant::now() < deadline,
@@ -323,6 +347,26 @@ mod embedded_router_e2e_tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// A router with the probe plugin, whose supergraph points at `subgraphs`.
+    async fn router_with_probe(
+        name: &str,
+        subgraphs: &TestSubgraphs<crate::testkit::Started>,
+        extra: &str,
+    ) -> (Router, tempfile::TempPath) {
+        let (config, supergraph) = config_with_subgraphs(
+            subgraphs,
+            &format!(
+                "plugins:\n  embedded_probe:\n    enabled: true\n    config:\n      name: {name}\n{extra}"
+            ),
+        );
+        let router = Router::builder(config)
+            .plugins(probe_plugins())
+            .build()
+            .await
+            .expect("router starts");
+        wait_until_ready(&router).await;
         (router, supergraph)
     }
 
@@ -500,6 +544,36 @@ mod embedded_router_e2e_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_deferred_operations() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let (router, _supergraph) =
+            router_with_subgraphs(&subgraphs, "defer:\n  enabled: true\n").await;
+
+        // an in-process response is a single one, so there's nowhere for the parts to go
+        let response = router
+            .execute(ExecutionRequest::new("{ me { id ... @defer { name } } }"))
+            .await
+            .expect("executes");
+
+        insta::assert_snapshot!(format!("{} {}", response.status, body(&response)), @r#"406 Not Acceptable {"errors":[{"message":"The operation uses @defer, but the client doesn't accept an incremental response. Accept multipart/mixed or text/event-stream.","extensions":{"code":"DEFER_TRANSPORT_NOT_SUPPORTED"}}]}"#);
+        assert!(
+            subgraphs.get_requests_log("accounts").is_none(),
+            "refused before any subgraph call"
+        );
+
+        // with `if: false` nothing is deferred, and it runs as a plain query
+        let response = router
+            .execute(ExecutionRequest::new(
+                "{ me { id ... @defer(if: false) { name } } }",
+            ))
+            .await
+            .expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fails_after_shutdown() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
@@ -510,6 +584,117 @@ mod embedded_router_e2e_tests {
             .await;
 
         assert!(matches!(result, Err(ExecuteError::ShutDown)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_running_operations() {
+        let name = "shutdown_waits";
+        let subgraphs = TestSubgraphs::builder()
+            .with_delay(Duration::from_secs(1))
+            .build()
+            .start()
+            .await;
+        let (router, _supergraph) = router_with_probe(name, &subgraphs, "").await;
+
+        let operation = tokio::spawn({
+            let router = router.clone();
+            async move {
+                router
+                    .execute(ExecutionRequest::new("{ users { id } }"))
+                    .await
+            }
+        });
+        // the operation is now waiting for the subgraph
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let shutdown = tokio::spawn({
+            let router = router.clone();
+            async move { router.shutdown().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // while the operation runs, new ones are refused and the plugins aren't shut down
+        let refused = router
+            .execute(ExecutionRequest::new("{ users { id } }"))
+            .await;
+        assert!(matches!(refused, Err(ExecuteError::ShutDown)));
+        assert!(!operation.is_finished());
+        assert!(!happened(name, "shutdown"));
+
+        shutdown.await.unwrap();
+
+        // `shutdown` returned after the operation: its hooks ran before `on_shutdown`
+        let response = operation.await.unwrap().expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+        assert!(happened(name, "hook_before_shutdown"));
+        assert!(!happened(name, "hook_after_shutdown"));
+        assert!(happened(name, "shutdown"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_goes_on_when_the_caller_stops_waiting_for_it() {
+        let name = "shutdown_cancelled";
+        let subgraphs = TestSubgraphs::builder()
+            .with_delay(Duration::from_secs(1))
+            .build()
+            .start()
+            .await;
+        let (router, _supergraph) = router_with_probe(name, &subgraphs, "").await;
+
+        let operation = tokio::spawn({
+            let router = router.clone();
+            async move {
+                router
+                    .execute(ExecutionRequest::new("{ users { id } }"))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // the caller gives up on `shutdown` while the operation is still running
+        let gave_up = tokio::time::timeout(Duration::from_millis(100), router.shutdown()).await;
+        assert!(gave_up.is_err());
+        assert!(!happened(name, "shutdown"));
+
+        // the router still waits for the operation, and then stops
+        let response = operation.await.unwrap().expect("executes");
+        assert_eq!(response.status, StatusCode::OK);
+        wait_for(name, "shutdown").await;
+        assert!(happened(name, "hook_before_shutdown"));
+        assert!(!happened(name, "hook_after_shutdown"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_stops_waiting_after_the_shutdown_timeout() {
+        let name = "shutdown_timeout";
+        let subgraphs = TestSubgraphs::builder()
+            .with_delay(Duration::from_secs(5))
+            .build()
+            .start()
+            .await;
+        let (router, _supergraph) =
+            router_with_probe(name, &subgraphs, "http:\n  shutdown_timeout: 500ms\n").await;
+
+        let operation = tokio::spawn({
+            let router = router.clone();
+            async move {
+                router
+                    .execute(ExecutionRequest::new("{ users { id } }"))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let started = Instant::now();
+        router.shutdown().await;
+        let waited = started.elapsed();
+
+        // it waited for the operation, but no longer than `http.shutdown_timeout`
+        assert!(waited >= Duration::from_millis(500), "waited {waited:?}");
+        assert!(waited < Duration::from_secs(4), "waited {waited:?}");
+        assert!(!operation.is_finished());
+        assert!(happened(name, "shutdown"));
+        operation.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

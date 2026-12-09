@@ -23,8 +23,8 @@ use ntex::{
 };
 use serde::de::DeserializeOwned;
 use sonic_rs::Value;
-use tokio::sync::oneshot;
-use tracing::{error, info, Instrument};
+use tokio::sync::{oneshot, RwLock};
+use tracing::{error, info, warn, Instrument};
 
 use crate::{
     config::{
@@ -85,6 +85,10 @@ struct RouterInner {
     /// brings its own with [`ExecutionRequest::supergraph`].
     supergraph_per_operation: bool,
     shut_down: AtomicBool,
+    /// Tracks the operations that are running, so shutdown can wait for them. Each one holds
+    /// a read lock for as long as it runs. The router thread takes the write lock before it
+    /// stops the router, and nothing else does.
+    in_flight: Arc<RwLock<()>>,
     /// Asks the router thread to shut down, with a sender for its acknowledgement. Dropped
     /// with the last `Router`, which also tells the thread to shut down.
     shutdown: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
@@ -126,10 +130,16 @@ impl Router {
                 || self.inner.schema_state.has_configured_supergraph())
     }
 
-    /// Stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`,
-    /// then returns. Calling it again, or from another clone, returns right away.
+    /// Waits for the operations that are running, then stops the background tasks, flushes
+    /// telemetry and runs the plugins' `on_shutdown`, and returns. Calling it again, or from
+    /// another clone, returns right away.
     ///
-    /// [`Router::execute`] fails with [`ExecuteError::ShutDown`] from then on.
+    /// [`Router::execute`] fails with [`ExecuteError::ShutDown`] from the moment this is
+    /// called. Running operations get `http.shutdown_timeout` to finish, as requests to the
+    /// HTTP server do. The router stops when that passes, even if some are still running.
+    ///
+    /// The router thread does the waiting and the stopping. Dropping this future doesn't
+    /// interrupt them.
     pub async fn shutdown(&self) {
         self.inner.shut_down.store(true, Ordering::Relaxed);
         let shutdown = self
@@ -179,6 +189,8 @@ impl RouterBuilder {
 
         let (started_tx, started_rx) = oneshot::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<oneshot::Sender<()>>();
+        let in_flight = Arc::new(RwLock::new(()));
+        let router_in_flight = in_flight.clone();
 
         std::thread::Builder::new()
             .name("hive-router".into())
@@ -188,7 +200,13 @@ impl RouterBuilder {
                 ntex::rt::System::build()
                     .name("hive-router")
                     .build(ntex::rt::DefaultRuntime)
-                    .block_on(run_router(router_config, plugins, started_tx, shutdown_rx));
+                    .block_on(run_router(
+                        router_config,
+                        plugins,
+                        started_tx,
+                        shutdown_rx,
+                        router_in_flight,
+                    ));
             })
             .map_err(RouterBuildError::ThreadSpawn)?;
 
@@ -212,6 +230,7 @@ impl RouterBuilder {
                 ),
                 graphql_uri,
                 shut_down: AtomicBool::new(false),
+                in_flight,
                 shutdown: Mutex::new(Some(shutdown_tx)),
             }),
         })
@@ -249,6 +268,7 @@ async fn run_router(
     plugins: PluginRegistry,
     started_tx: oneshot::Sender<Started>,
     shutdown_rx: oneshot::Receiver<oneshot::Sender<()>>,
+    in_flight: Arc<RwLock<()>>,
 ) {
     let started = match Telemetry::init_embedded(router_config) {
         Ok(telemetry) => RouterRuntime::start(router_config, telemetry, plugins).await,
@@ -278,6 +298,25 @@ async fn run_router(
 
     // `Err` when the last `Router` was dropped without `shutdown`
     let done = shutdown_rx.await.ok();
+
+    // Running operations finish first, so none of them calls a plugin hook or reports usage
+    // after the router has stopped. The write lock is granted once they're all done, and
+    // holding it keeps new ones out. This happens here and not in `Router::shutdown`, so a
+    // caller that stops waiting for `shutdown` can't leave the router half stopped.
+    info!(target: targets::CORE, "embedded router stopping, waiting for running operations");
+    let drain_timeout = router_config.http.shutdown_timeout;
+    let _no_operations = match tokio::time::timeout(drain_timeout, in_flight.write()).await {
+        Ok(guard) => Some(guard),
+        Err(_) => {
+            warn!(
+                target: targets::CORE,
+                timeout = ?drain_timeout,
+                "operations are still running after `http.shutdown_timeout`, stopping the embedded router anyway"
+            );
+            None
+        }
+    };
+
     info!(target: targets::CORE, "embedded router stopping, clearing background tasks");
     runtime.shutdown().await;
     if let Some(done) = done {
@@ -371,6 +410,8 @@ impl ExecutionResponse {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExecuteError {
+    /// [`Router::shutdown`] was called. The router is waiting for running operations to
+    /// finish, or has stopped.
     #[error("the router is shut down")]
     ShutDown,
     /// A plugin or coprocessor ended the operation with a streamed body, which an in-process
@@ -403,6 +444,14 @@ impl Router {
         request: ExecutionRequest,
     ) -> Result<ExecutionResponse, ExecuteError> {
         let inner = &*self.inner;
+        // Held until the operation is done, response and summary included, so shutdown waits
+        // for it. Only shutdown takes the write lock, so when the read lock isn't free the
+        // router is waiting for running operations, or stopping.
+        let Ok(_in_flight) = inner.in_flight.try_read() else {
+            return Err(ExecuteError::ShutDown);
+        };
+        // checked under the lock: `shutdown` was called, and the router thread hasn't asked
+        // for the write lock yet, or gave up waiting for it
         if inner.shut_down.load(Ordering::Relaxed) {
             return Err(ExecuteError::ShutDown);
         }

@@ -46,7 +46,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
 
-    // stops the router's background tasks, flushes telemetry and runs plugins' `on_shutdown`
+    // waits for running operations, then stops the router's background tasks, flushes
+    // telemetry and runs plugins' `on_shutdown`
     router.shutdown().await;
     Ok(())
 }
