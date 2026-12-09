@@ -42,8 +42,6 @@ pub async fn plan_operation_with_cache(
     supergraph: &SelectedSupergraph,
     schema_state: &SchemaState,
     normalized_operation: &GraphQLNormalizationPayload,
-    // the client's text: plans keep argument values, so they're made and cached by it
-    client_query: Option<&str>,
     operation_name: Option<&str>,
     request_override_context: &mut RequestOverrideContext,
     cancellation_token: &CancellationToken,
@@ -52,8 +50,9 @@ pub async fn plan_operation_with_cache(
     denied: Option<&DeniedRules>,
     // written fields the plugins' filters took out: left out of the plan too
     rejected_fields: &[u32],
-    // the parse stage's parse of the text, when this request made it
-    parsed: Option<&crate::query_planner::planner::doc::Parsed>,
+    // the parse stage's parse of the client's text: plans keep argument values, so they're
+    // made and cached by the text
+    parsed: &crate::query_planner::planner::doc::Parsed,
     // what the plugins' `on_query_plan` reads, when there are plugins
     operation: Option<crate::executor::operation_view::OperationView<'_>>,
 ) -> Result<QueryPlanResult, PipelineError> {
@@ -89,7 +88,7 @@ pub async fn plan_operation_with_cache(
         let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
         let options = &supergraph.snapshot.options.query_planner;
         let fast = &supergraph.snapshot.fast_planner;
-        let query = client_query.ok_or_else(|| not_ported("an operation without its text"))?;
+        let query = parsed.text();
         let labels = if fast.has_labels() {
             fast.labels_on(request_override_context)
         } else {
@@ -133,28 +132,16 @@ pub async fn plan_operation_with_cache(
                         .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
                     rejected_fields,
                     normalized_operation.has_defer,
-                    parsed,
+                    Some(parsed),
                 )?;
                 let demand_control = supergraph
                     .runtime
                     .demand_control_runtime
                     .as_ref()
                     .map(|runtime| {
-                        // the actual cost along the operation's fields reads its parse: the
-                        // parse stage's when it's this text, else parsed here (a plan cache
-                        // miss)
-                        let shared = parsed.filter(|p| p.text() == query).map(|p| p.doc());
-                        let local = match shared {
-                            None if runtime.reads_operation() => {
-                                Some(crate::query_planner::planner::doc::parse(query).map_err(
-                                    |_| ProgramError::Unplannable("the text doesn't parse"),
-                                )?)
-                            }
-                            _ => None,
-                        };
                         Ok::<_, ProgramError>(Arc::new(runtime.compile_program(
                             &program,
-                            shared.or(local.as_ref()),
+                            parsed.doc(),
                             operation_name,
                             &normalized_operation.root_type_name,
                             &supergraph.snapshot.supergraph_state,

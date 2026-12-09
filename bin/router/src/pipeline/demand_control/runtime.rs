@@ -41,11 +41,6 @@ pub struct DemandControlRuntime {
 }
 
 impl DemandControlRuntime {
-    /// The actual cost is counted along the operation's fields, read off its parse.
-    pub(crate) fn reads_operation(&self) -> bool {
-        self.config.actual_cost_mode != DemandControlActualCostMode::BySubgraph
-    }
-
     pub fn from_config(
         config: Option<&DemandControlConfig>,
         metrics: Arc<Metrics>,
@@ -241,7 +236,7 @@ impl DemandControlRuntime {
     pub(crate) fn compile_program(
         &self,
         program: &Program,
-        doc: Option<&Doc>,
+        doc: &Doc,
         operation_name: Option<&str>,
         root_type_name: &str,
         supergraph_state: &SupergraphState,
@@ -285,7 +280,7 @@ impl DemandControlRuntime {
         } else {
             CompiledActualCostPlan::ByResponseShape(
                 compile_actual_response_shape_cost_plan_from_doc(
-                    doc.expect("a parse when the actual cost reads the operation"),
+                    doc,
                     operation_name,
                     root_type_name,
                     supergraph_state,

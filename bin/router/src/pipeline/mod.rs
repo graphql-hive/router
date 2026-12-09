@@ -804,14 +804,13 @@ pub async fn execute_pipeline<'exec>(
         supergraph,
         schema_state,
         normalize_payload,
-        Some(normalize_payload.planned().text()),
         graphql_params.operation_name.as_deref(),
         &mut progressive_override_ctx,
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
         denied.as_ref(),
         &rejected_fields,
-        Some(normalize_payload.planned()),
+        normalize_payload.planned(),
         plugin_req_state.is_some().then(|| {
             client_operation.view(
                 &supergraph.snapshot.metadata,
@@ -845,9 +844,8 @@ pub async fn execute_pipeline<'exec>(
         mode => {
             let fast = &supergraph.snapshot.fast_planner;
             let labels = fast.labels_on(&progressive_override_ctx);
-            let plan = graphql_params
-                .query
-                .as_deref()
+            let query = normalize_payload.parsed.text();
+            let plan = Some(query)
                 .and_then(|query| {
                     let flat = !supergraph.snapshot.options.query_planner.defer;
                     let deny = denied
