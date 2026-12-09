@@ -9,9 +9,7 @@ use crate::query_planner::ast::{
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::response::graphql_error::GraphQLError;
-use crate::query_planner::planner::doc::{
-    Dir as DocDir, Doc, Field as DocField, Sel as DocSel, Value as DocValue,
-};
+use crate::query_planner::planner::doc::{Dir as DocDir, Doc, Sel as DocSel, Value as DocValue};
 use sonic_rs::JsonValueTrait;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -95,6 +93,9 @@ pub struct OperationFilterOutput<'exec> {
     /// Errors to report to the client, one per denied field or fragment.
     pub errors: Vec<GraphQLError>,
     pub rejected_paths: Vec<Vec<PathSegment<'exec>>>,
+    /// The written fields the request goes without everywhere they're used, as indexes into
+    /// the parse's field table, sorted. The planner leaves them out of the subgraph requests.
+    pub(crate) rejected_fields: Vec<u32>,
 }
 
 impl<'exec> OperationFilterOutput<'exec> {
@@ -376,8 +377,15 @@ pub fn filter_doc<'exec>(
         seen: ahash::HashSet::default(),
         path: Vec::new(),
         result: OperationFilterOutput::default(),
+        out: vec![false; doc.fields.len()],
+        kept: vec![false; doc.fields.len()],
     };
     ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
+    // a field out at one place and in at another (a fragment spread twice) stays in the
+    // requests, the writer nulls it where it's out
+    ctx.result.rejected_fields = (0..doc.fields.len() as u32)
+        .filter(|&i| ctx.out[i as usize] && !ctx.kept[i as usize])
+        .collect();
     Ok(ctx.result)
 }
 
@@ -390,6 +398,9 @@ struct DocContext<'exec> {
     seen: ahash::HashSet<Vec<PathSegment<'exec>>>,
     path: Vec<PathSegment<'exec>>,
     result: OperationFilterOutput<'exec>,
+    /// Per written field: rejected at some place, kept at some place
+    out: Vec<bool>,
+    kept: Vec<bool>,
 }
 
 /// What a walk of a selection set found: whether a null has to go up, and whether anything of
@@ -420,7 +431,7 @@ impl<'exec> DocContext<'exec> {
             }
             let (cond, inner) = match sel {
                 DocSel::Field(i) => {
-                    let w = self.field(&doc.fields[i as usize], parent, visitor)?;
+                    let w = self.field(i, parent, visitor)?;
                     out.null = out.null.or(w.null);
                     out.left |= w.left;
                     continue;
@@ -511,14 +522,16 @@ impl<'exec> DocContext<'exec> {
 
     fn field(
         &mut self,
-        field: &'exec DocField<'exec>,
+        i: u32,
         parent: &'exec str,
         visitor: &mut impl FnMut(&Selection<'exec>) -> FilterDecision,
     ) -> Result<Walked, OperationFilterError> {
+        let field = &self.doc.fields[i as usize];
         let field_name = field.name;
         let response_key = field.alias.unwrap_or(field_name);
         // introspection fields are answered by the router, not planned
         if field_name == "__typename" || field_name == "__schema" || field_name == "__type" {
+            self.kept[i as usize] = true;
             return Ok(Walked {
                 null: NullPropagation::None,
                 left: true,
@@ -564,6 +577,11 @@ impl<'exec> DocContext<'exec> {
             }
         };
         self.path.pop();
+        if gone {
+            self.out[i as usize] = true;
+        } else {
+            self.kept[i as usize] = true;
+        }
         Ok(Walked {
             null: if gone && is_non_null {
                 NullPropagation::Propagate
@@ -585,6 +603,7 @@ impl<'exec> DocContext<'exec> {
                         .push(PathSegment::Field(f.alias.unwrap_or(f.name)));
                     self.reject_here();
                     self.path.pop();
+                    self.out[i as usize] = true;
                     continue;
                 }
                 DocSel::Inline(i) => doc.inlines[i as usize].set,

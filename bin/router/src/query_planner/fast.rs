@@ -136,6 +136,9 @@ impl FastSchema {
         max_aliases: impl Fn(&str) -> usize,
         // the types and fields the request may not see, see `op::mask_fields`
         denied: Option<op::Denied>,
+        // written fields the plugins' filters took out, as indexes into the parse's field
+        // table (`OperationFilterOutput::rejected_fields`)
+        rejected: &[u32],
         // `@defer` makes parts (it's on)
         defer: bool,
         // the parse stage's parse of `query`, when this request made it
@@ -150,14 +153,21 @@ impl FastSchema {
             ))?;
             &*held
         };
-        let op = match parsed.filter(|p| p.text() == query) {
-            Some(parsed) => op::from_doc(parsed.doc(), s, operation_name),
-            None => op::parse_named(query, s, operation_name),
+        let unreadable = |_| ProgramError::NotPorted("the fast planner can't read the operation");
+        let held_doc;
+        let doc = match parsed.filter(|p| p.text() == query) {
+            Some(parsed) => parsed.doc(),
+            None => {
+                held_doc = super::planner::doc::parse(query).map_err(unreadable)?;
+                &held_doc
+            }
         };
-        let mut op =
-            op.map_err(|_| ProgramError::NotPorted("the fast planner can't read the operation"))?;
+        let mut op = op::from_doc(doc, s, operation_name).map_err(unreadable)?;
         if let Some(denied) = denied {
             op.masked = op::mask_fields(s, &op, denied);
+        }
+        if !rejected.is_empty() {
+            op::mask_written(&mut op, doc, rejected);
         }
         let p = plan::plan_with(s, &op, reuse);
         // nothing can fetch what the operation asks for there

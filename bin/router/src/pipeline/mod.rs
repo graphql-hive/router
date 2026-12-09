@@ -726,6 +726,7 @@ pub async fn execute_pipeline<'exec>(
     let client_request_details = Arc::new(client_request_details.freeze());
 
     let mut plugin_filtered = None;
+    let mut rejected_fields = Vec::new();
     if let Some(plugin_req_state) = &plugin_req_state {
         let doc = normalize_payload.doc();
         let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
@@ -756,10 +757,11 @@ pub async fn execute_pipeline<'exec>(
                 }
             }
         }
-        let filtered = analysis_payload.run_operation_filters()?;
+        let mut filtered = analysis_payload.run_operation_filters()?;
         if filtered.has_changes() {
-            // ponytail: the subgraphs still get the rejected fields, the writer nulls them.
-            // A planner mask would leave them out of the requests too
+            // the planner leaves these out of the subgraph requests, the writer nulls their
+            // paths and adds the errors
+            rejected_fields = std::mem::take(&mut filtered.rejected_fields);
             let paths: Vec<Vec<RejectedSegment>> = filtered
                 .rejected_paths
                 .iter()
@@ -806,6 +808,7 @@ pub async fn execute_pipeline<'exec>(
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
         denied.as_ref(),
+        &rejected_fields,
         Some(normalize_payload.planned()),
         plugin_req_state.is_some().then(|| {
             client_operation.view(

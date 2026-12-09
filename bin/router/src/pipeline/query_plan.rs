@@ -50,6 +50,8 @@ pub async fn plan_operation_with_cache(
     plugin_req_state: &Option<PluginRequestState<'_>>,
     // what authorization denies this request: left out of the plan
     denied: Option<&DeniedRules>,
+    // written fields the plugins' filters took out: left out of the plan too
+    rejected_fields: &[u32],
     // the parse stage's parse of the text, when this request made it
     parsed: Option<&crate::query_planner::planner::doc::Parsed>,
     // what the plugins' `on_query_plan` reads, when there are plugins
@@ -102,6 +104,7 @@ pub async fn plan_operation_with_cache(
             options.entity_reuse,
             labels,
             denied.map_or(0, DeniedRules::key),
+            rejected_fields,
         );
 
         // the name is part of the request text
@@ -128,6 +131,7 @@ pub async fn plan_operation_with_cache(
                     |sg| options.max_aliases_per_request(sg),
                     deny.as_ref()
                         .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
+                    rejected_fields,
                     normalized_operation.has_defer,
                     parsed,
                 )?;
@@ -216,6 +220,8 @@ pub fn calculate_cache_key(
     labels: u64,
     // `DeniedRules::key`, 0 when nothing's denied
     denied: u64,
+    // `OperationFilterOutput::rejected_fields`, empty when no plugin filter took anything out
+    rejected_fields: &[u32],
 ) -> u128 {
     let mut hasher = Blake3Hasher::default();
     query.hash(&mut hasher);
@@ -223,5 +229,9 @@ pub fn calculate_cache_key(
     entity_reuse.hash(&mut hasher);
     labels.hash(&mut hasher);
     denied.hash(&mut hasher);
+    // an empty list hashes to nothing: the key stays what it was without plugins
+    if !rejected_fields.is_empty() {
+        rejected_fields.hash(&mut hasher);
+    }
     hasher.finish_u128()
 }

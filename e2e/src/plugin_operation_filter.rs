@@ -98,6 +98,20 @@ mod plugin_operation_filter_e2e_tests {
             .map(|e| e["message"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(codes, ["no name", "no upc"], "{body}");
+
+        // what the filter took out isn't asked for: no `name` for accounts, and nothing left
+        // for products (`topProducts` went with its non-null `upc`)
+        let accounts: Vec<String> = subgraphs
+            .get_requests_log("accounts")
+            .unwrap_or_default()
+            .iter()
+            .map(|r| String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).into_owned())
+            .collect();
+        assert_eq!(accounts.len(), 1, "{accounts:?}");
+        assert!(accounts[0].contains("me{id}"), "{accounts:?}");
+        assert!(subgraphs
+            .get_requests_log("products")
+            .is_none_or(|r| r.is_empty()));
     }
 
     // a rule over the views: `topProducts(first:)` at most 3, variables filled in

@@ -340,6 +340,23 @@ pub fn mask_fields(schema: &Schema, op: &Op, denied: Denied) -> Vec<bool> {
     m.out.iter().zip(&m.kept).map(|(&o, &k)| o && !k).collect()
 }
 
+/// Adds the written fields `rejected` (indexes into `doc`'s field table, `op` built from `doc`)
+/// to `op.masked`. A field and its `op` twin sit at the same place in the text.
+pub fn mask_written(op: &mut Op, doc: &Doc, rejected: &[u32]) {
+    let at: FxMap<u32, u32> = (0..op.fields.len() as u32)
+        .map(|fid| (op.fields[fid as usize].name_span.0, fid))
+        .collect();
+    op.masked.resize(op.fields.len(), false);
+    for &i in rejected {
+        let Some(field) = doc.fields.get(i as usize) else {
+            continue;
+        };
+        if let Some(&fid) = at.get(&span_of(op.src, field.name).0) {
+            op.masked[fid as usize] = true;
+        }
+    }
+}
+
 /// Whether a type (`None`) or a field on it is denied, see `mask_fields`
 pub type Denied<'a> = &'a dyn Fn(&str, Option<&str>) -> bool;
 
