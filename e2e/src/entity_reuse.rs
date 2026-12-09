@@ -232,4 +232,48 @@ mod entity_reuse_e2e_tests {
             [r#"1: "Table""#, "2: null", r#"1: "Table""#]
         );
     }
+
+    // without `name` at the top nothing is copied: products 1, 2 and 1 go out as 1 and 2, and an
+    // error on entity 0 belongs to both places product 1 went
+    #[ntex::test]
+    async fn an_entity_error_goes_to_every_place_of_the_entity() {
+        const QUERY: &str =
+            "{ topProducts(first: 1) { reviews { author { reviews { product { upc name } } } } } }";
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                let body = req
+                    .body
+                    .as_ref()
+                    .map(|body| String::from_utf8_lossy(body).to_string())
+                    .unwrap_or_default();
+                let response = if req.path == "/reviews" && body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"reviews":[{"author":{"reviews":[
+                        {"product":{"__typename":"Product","upc":"1"}},
+                        {"product":{"__typename":"Product","upc":"2"}},
+                        {"product":{"__typename":"Product","upc":"1"}}
+                    ]}}]}]}}"#
+                } else if req.path == "/products" && body.contains("_entities") {
+                    r#"{"data":{"_entities":[{"__typename":"Product","name":null},{"__typename":"Product","name":"Couch"}]},"errors":[{"message":"name lookup failed","path":["_entities",0,"name"]}]}"#
+                } else {
+                    return None;
+                };
+                Some(ResponseLike::new(
+                    StatusCode::OK,
+                    Some(response.to_string()),
+                    some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let body = send(&subgraphs, QUERY).await;
+        let calls = entity_calls(&subgraphs, "products");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains(r#""representations":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"2"}]"#),
+            "{}",
+            calls[0]
+        );
+        insta::assert_snapshot!(body["errors"].to_string(), @r#"[{"message":"Unexpected error","path":["topProducts",0,"reviews",0,"author","reviews",0,"product","name"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products","affectedPath":"topProducts.@.reviews.@.author.reviews.@.product"}},{"message":"Unexpected error","path":["topProducts",0,"reviews",0,"author","reviews",2,"product","name"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products","affectedPath":"topProducts.@.reviews.@.author.reviews.@.product"}}]"#);
+    }
 }

@@ -612,14 +612,15 @@ impl<'p, 's> Run<'p, 's> {
     }
 
     /// Where entity `index` of an entity request's alias (`_entities`, or `_e<n>` when there are
-    /// several) landed in the response: keys and list indexes from the root. For errors only,
-    /// it walks the alias's paths again.
-    pub fn entity_target_path(
+    /// several) landed in the response: keys and list indexes from the root, one path per place
+    /// (an entity asked for at several places is sent once). For errors only, it walks the
+    /// alias's paths again.
+    pub fn entity_target_paths(
         &self,
         ticket: u32,
         alias: &str,
         index: u32,
-    ) -> Option<Vec<PathSeg<'p>>> {
+    ) -> Option<Vec<Vec<PathSeg<'p>>>> {
         let (request, group) = self.part_of(ticket);
         let RequestKind::Entities(aliases) = &self.program.requests[request as usize].kind else {
             return None;
@@ -643,14 +644,18 @@ impl<'p, 's> Run<'p, 's> {
             wave * aliases.len() + a
         };
         let targets = self.s.targets.get(request as usize)?.get(at)?;
-        let &(first, _) = targets.iter().find(|t| t.1 == index)?;
-        let mut path = Vec::new();
-        for steps in aliases.get(a)?.paths.iter() {
-            if self.find_path(self.root, steps, first, &mut path) {
-                return Some(path);
+        let alias_paths = &aliases.get(a)?.paths;
+        let mut paths = Vec::new();
+        for &(first, _) in targets.iter().filter(|t| t.1 == index) {
+            let mut path = Vec::new();
+            if alias_paths
+                .iter()
+                .any(|steps| self.find_path(self.root, steps, first, &mut path))
+            {
+                paths.push(path);
             }
         }
-        None
+        Some(paths)
     }
 
     fn find_path(
@@ -2427,20 +2432,44 @@ fn subgraph_errors(
         span.record_error_count(errors.len());
         span.record_errors(|| errors.iter().map(|e| e.into()).collect());
     }
-    for mut error in errors {
-        // `_entities.<i>.…` points at the entity target it's for
-        if let Some(request) = entity {
-            error.path = error.path.take().and_then(|p| target_path(run, request, p));
+    for error in errors {
+        // `_entities.<i>.…` points at the places entity `i` went, an error for each. One that
+        // doesn't point at an entity keeps its path as the subgraph sent it.
+        let mapped = entity.and_then(|request| {
+            let path = error.path.as_ref()?;
+            let paths = target_paths(run, request, path)?;
+            (!paths.is_empty()).then_some(paths)
+        });
+        let Some(paths) = mapped else {
+            // a root request's path is from the root
+            let from_root = entity.is_none();
+            push_subgraph_error(run, error, sg, affected, masking, cut && from_root);
+            continue;
+        };
+        for path in paths {
+            let mut error = error.clone();
+            error.path = Some(path);
+            push_subgraph_error(run, error, sg, affected, masking, cut);
         }
-        if cut {
-            crate::executor::projection::defer::cut_to_selection(run, &mut error);
-        }
-        error = error.add_subgraph_name(sg);
-        if let Some(path) = affected {
-            error = error.add_affected_path(path);
-        }
-        run.error(&error_json(error, masking));
     }
+}
+
+fn push_subgraph_error(
+    run: &mut crate::fast_exec::Run,
+    mut error: GraphQLError,
+    sg: &str,
+    affected: Option<&str>,
+    masking: Option<&ErrorMaskingRuntime>,
+    cut: bool,
+) {
+    if cut {
+        crate::executor::projection::defer::cut_to_selection(run, &mut error);
+    }
+    error = error.add_subgraph_name(sg);
+    if let Some(path) = affected {
+        error = error.add_affected_path(path);
+    }
+    run.error(&error_json(error, masking));
 }
 
 /// `extensions` (a JSON object, empty for none) with `queryPlan` first
@@ -2481,25 +2510,33 @@ fn merged_extensions(plan: &ExtensionsPlan, bodies: &[(Bytes, u32, u32)]) -> Vec
     sonic_rs::to_vec(&merged).unwrap_or_default()
 }
 
-/// An entity error's path, `["_entities", i, …]`, as the place in the response entity `i` went
-fn target_path(
+/// An entity error's path, `["_entities", i, …]`, as the places in the response entity `i` went
+fn target_paths(
     run: &crate::fast_exec::Run,
     request: u32,
-    path: GraphQLErrorPath,
-) -> Option<GraphQLErrorPath> {
+    path: &GraphQLErrorPath,
+) -> Option<Vec<GraphQLErrorPath>> {
     let [GraphQLErrorPathSegment::String(alias), GraphQLErrorPathSegment::Index(i), rest @ ..] =
         path.segments.as_slice()
     else {
         return None;
     };
-    let target = run.entity_target_path(request, alias, *i as u32)?;
-    let mut segments: Vec<GraphQLErrorPathSegment> = target
+    let targets = run.entity_target_paths(request, alias, *i as u32)?;
+    let paths = targets
         .into_iter()
-        .map(|s| match s {
-            crate::fast_exec::PathSeg::Key(k) => GraphQLErrorPathSegment::String(k.to_string()),
-            crate::fast_exec::PathSeg::Index(i) => GraphQLErrorPathSegment::Index(i),
+        .map(|target| {
+            let mut segments: Vec<GraphQLErrorPathSegment> = target
+                .into_iter()
+                .map(|s| match s {
+                    crate::fast_exec::PathSeg::Key(k) => {
+                        GraphQLErrorPathSegment::String(k.to_string())
+                    }
+                    crate::fast_exec::PathSeg::Index(i) => GraphQLErrorPathSegment::Index(i),
+                })
+                .collect();
+            segments.extend_from_slice(rest);
+            GraphQLErrorPath { segments }
         })
         .collect();
-    segments.extend_from_slice(rest);
-    Some(GraphQLErrorPath { segments })
+    Some(paths)
 }
