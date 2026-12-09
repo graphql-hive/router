@@ -1567,7 +1567,9 @@ pub(crate) async fn run_query_plan<'p>(
                 with_extensions(&mut body, members);
             }
             let sg = &*program.requests[run.request_of(request) as usize].sg_name;
-            let span = subgraph_span(sg, &body, program.mutation);
+            let span = subgraph_span(sg, &body);
+            // a mutation's entity calls are queries: APQ retries them with the full text
+            let is_query = !body.starts_with(b"{\"query\":\"mutation");
             let mut headers = HeaderMap::new();
             modify_subgraph_request_headers(headers_plan, sg, client_request, &mut headers)
                 .with_plan_context(LazyPlanContext {
@@ -1587,7 +1589,7 @@ pub(crate) async fn run_query_plan<'p>(
                 response_shape: None,
                 connection_fingerprint,
                 query_hash: None,
-                is_query: !program.mutation,
+                is_query,
                 body: Some(body),
                 unparsed_body: true,
             };
@@ -2471,24 +2473,45 @@ fn response_cost(
 
 /// The span of one subgraph request. Its document and identity are read from the body, only
 /// when the span is on.
-fn subgraph_span(sg: &str, body: &[u8], mutation: bool) -> GraphQLSubgraphOperationSpan {
+fn subgraph_span(sg: &str, body: &[u8]) -> GraphQLSubgraphOperationSpan {
     let span = GraphQLSubgraphOperationSpan::without_document(sg);
     if span.is_disabled() {
         return span;
     }
-    let text = body_query(body).map(|(_, text)| text).unwrap_or_default();
+    let (end, text) = body_query(body).unwrap_or_default();
+    // a forwarded name comes right after the text
+    let name = body
+        .get(end..)
+        .and_then(|rest| rest.strip_prefix(b",\"operationName\":"))
+        .and_then(leading_string);
     // an anonymous query reads the same without `query`, as clients most often write it
     let text = match text.strip_prefix("query") {
         Some(rest) if rest.starts_with('{') => rest,
         _ => &text,
     };
     span.record_document(text);
+    let operation_type = ["mutation", "subscription"]
+        .into_iter()
+        .find(|k| text.starts_with(k))
+        .unwrap_or("query");
     span.record_operation_identity(GraphQLSpanOperationIdentity {
-        name: None,
-        operation_type: if mutation { "mutation" } else { "query" },
+        name: name.as_deref(),
+        operation_type,
         client_document_hash: &hash_minified_query(text).to_string(),
     });
     span
+}
+
+/// The JSON string `bytes` starts with
+fn leading_string(bytes: &[u8]) -> Option<String> {
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() && bytes[i] != b'"' {
+        i += if bytes[i] == b'\\' { 2 } else { 1 };
+    }
+    sonic_rs::from_slice(bytes.get(..=i)?).ok()
 }
 
 /// The error as the client gets it: masked as configured
