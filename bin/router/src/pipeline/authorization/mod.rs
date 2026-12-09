@@ -12,29 +12,20 @@ pub mod metadata;
 pub mod user_auth_context;
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use crate::pipeline::authorization::user_auth_context::UserAuthContext;
-use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
+use crate::pipeline::error::PipelineError;
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
-use crate::pipeline::nullify::rebuilder::rebuild_nulled_operation;
-use crate::pipeline::trie::Trie;
 use crate::utils::StrByAddr;
 
-use crate::config::authorization::UnauthorizedMode;
 use crate::config::HiveRouterConfig;
 use crate::executor::execution::client_request_details::JwtRequestDetails;
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::operation_filter::{filter_doc, OperationFilterOutput, Selection};
-use crate::executor::projection::plan::ProjectionPlan;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::pipeline::authorization::metadata::{AuthorizationMetadata, AuthorizationRule};
-use crate::query_planner::ast::operation::OperationDefinition;
-use crate::telemetry::logging::targets;
 use ahash::HashMap;
-
-use crate::telemetry::traces::spans::graphql::GraphQLAuthorizeSpan;
 
 /// Error representing an unauthorized field access.
 ///
@@ -44,21 +35,6 @@ use crate::telemetry::traces::spans::graphql::GraphQLAuthorizeSpan;
 pub struct AuthorizationError {
     /// Dot-separated path from root to unauthorized field (e.g., "user.posts.title")
     pub path: String,
-}
-
-/// The result of authorization enforcement on a GraphQL operation.
-#[derive(Debug)]
-pub enum AuthorizationDecision {
-    /// The operation is fully authorized. Continue with the original operation.
-    NoChange,
-    /// The operation was modified to remove unauthorized parts. Continue with the new operation.
-    Modified {
-        new_operation_definition: OperationDefinition,
-        new_projection_plan: Arc<ProjectionPlan>,
-        errors: Vec<AuthorizationError>,
-    },
-    /// The operation should be aborted due to unauthorized access and reject mode being enabled.
-    Reject { errors: Vec<AuthorizationError> },
 }
 
 impl From<&AuthorizationError> for GraphQLError {
@@ -202,7 +178,7 @@ pub fn collect_required_policies(
         }
     };
 
-    let doc = operation_doc(normalized_payload)?;
+    let doc = normalized_payload.doc();
     filter_doc(
         schema_metadata,
         doc,
@@ -234,123 +210,6 @@ pub fn collect_required_policies(
     Ok(required)
 }
 
-/// Main entry point for authorization enforcement.
-///
-/// Checks if authorization is enabled and delegates to the authorization pipeline
-/// if needed. Returns a decision indicating whether the operation should proceed
-/// unchanged, be modified, or be rejected.
-pub fn enforce_operation_authorization(
-    router_config: &HiveRouterConfig,
-    normalized_payload: &Arc<GraphQLNormalizationPayload>,
-    auth_metadata: &AuthorizationMetadata,
-    schema_metadata: &SchemaMetadata,
-    variable_payload: &CoerceVariablesPayload,
-    jwt_request_details: &JwtRequestDetails,
-    granted_policies: &HashSet<String>,
-) -> Result<(Arc<GraphQLNormalizationPayload>, Vec<AuthorizationError>), PipelineError> {
-    if !router_config.authorization.directives.enabled {
-        return Ok((normalized_payload.clone(), vec![]));
-    }
-
-    // Without JWT authentication there is nothing to enforce, unless the schema also
-    // carries `@policy` requirements, which are resolved externally.
-    if !router_config.jwt.enabled && !auth_metadata.has_policies() {
-        return Ok((normalized_payload.clone(), vec![]));
-    }
-
-    let span = GraphQLAuthorizeSpan::new();
-    let _guard = span.span.enter();
-
-    let reject_mode =
-        router_config.authorization.directives.unauthorized.mode == UnauthorizedMode::Reject;
-
-    let decision = apply_authorization_to_operation(
-        normalized_payload,
-        auth_metadata,
-        schema_metadata,
-        variable_payload,
-        jwt_request_details,
-        granted_policies,
-        router_config.jwt.enabled,
-        reject_mode,
-    )?;
-
-    Ok(match decision {
-        AuthorizationDecision::NoChange => (normalized_payload.clone(), vec![]),
-        AuthorizationDecision::Modified {
-            new_operation_definition,
-            new_projection_plan,
-            errors,
-        } => (
-            normalized_payload.with_operation(new_operation_definition, new_projection_plan),
-            errors,
-        ),
-        AuthorizationDecision::Reject { errors } => {
-            return Err(ClientPipelineError::AuthorizationFailed(errors).into());
-        }
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn apply_authorization_to_operation(
-    normalized_payload: &GraphQLNormalizationPayload,
-    auth_metadata: &AuthorizationMetadata,
-    schema_metadata: &SchemaMetadata,
-    variable_payload: &CoerceVariablesPayload,
-    jwt_request_details: &JwtRequestDetails,
-    // The `@policy` policies granted for this request by a coprocessor or a plugin.
-    granted_policies: &HashSet<String>,
-    // When JWT authentication is not configured there is no way for a request to
-    // authenticate, so `@authenticated`/`@requiresScopes` are not enforced.
-    // `@policy` is decided outside of the router and stays enforced either way.
-    enforce_jwt_rules: bool,
-    reject_mode: bool,
-) -> Result<AuthorizationDecision, PipelineError> {
-    let Some(operation_filter_output) = filter_unauthorized(
-        normalized_payload,
-        auth_metadata,
-        schema_metadata,
-        variable_payload,
-        jwt_request_details,
-        granted_policies,
-        enforce_jwt_rules,
-    )?
-    else {
-        return Ok(AuthorizationDecision::NoChange);
-    };
-
-    let errors: Vec<AuthorizationError> = operation_filter_output
-        .errors
-        .iter()
-        .map(AuthorizationError::from)
-        .collect();
-
-    if reject_mode {
-        tracing::warn!(target: targets::AUTHORIZATION, "request rejected due to unauthorized fields and reject mode being set");
-        return Ok(AuthorizationDecision::Reject { errors });
-    }
-
-    // Phase 3: Reconstruct the operation without unauthorized paths
-
-    let nulled_field_trie = Trie::from_paths(&operation_filter_output.rejected_paths);
-
-    let new_operation =
-        rebuild_nulled_operation(&normalized_payload.operation_for_plan, &nulled_field_trie);
-    let new_projection_plan = normalized_payload
-        .projection_plan
-        .as_ref()
-        .expect("authorization rules turn the normalization shortcut off")
-        .rewrite(&nulled_field_trie);
-
-    Ok(AuthorizationDecision::Modified {
-        new_operation_definition: new_operation,
-        new_projection_plan,
-        errors,
-    })
-}
-
-/// What this request may not see of the operation: the rejected paths, with an error each.
-/// `None` when it may see all of it.
 pub fn filter_unauthorized<'op>(
     normalized_payload: &'op GraphQLNormalizationPayload,
     auth_metadata: &AuthorizationMetadata,
@@ -386,7 +245,7 @@ pub fn filter_unauthorized<'op>(
         cache: HashMap::default(),
     };
 
-    let doc = operation_doc(normalized_payload)?;
+    let doc = normalized_payload.doc();
     let operation_filter_output = filter_doc(
         schema_metadata,
         doc,
@@ -427,18 +286,6 @@ pub fn filter_unauthorized<'op>(
         return Ok(None);
     }
     Ok(Some(operation_filter_output))
-}
-
-/// The operation's parse, kept on the payload when authorization rules exist
-fn operation_doc(
-    payload: &GraphQLNormalizationPayload,
-) -> Result<&crate::query_planner::planner::doc::Doc<'_>, PipelineError> {
-    let parsed = payload.parsed.as_deref().ok_or_else(|| {
-        PipelineError::from(InternalPipelineError::NotPortedYet(
-            "authorization without the operation's parse",
-        ))
-    })?;
-    Ok(parsed.doc())
 }
 
 /// The types and fields a request may not see, by name, for the planner to leave out of its

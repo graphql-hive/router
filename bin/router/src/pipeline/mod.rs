@@ -5,10 +5,8 @@ use crate::pipeline::authorization::{
     collect_required_policies, filter_unauthorized, AuthorizationError, DeniedRules,
 };
 use crate::pipeline::request_decompression::negotiate_request_encoding;
-use crate::query_planner::planner::doc::Parsed;
 use crate::query_planner::{
-    ast::defer::has_defer, state::supergraph_state::OperationKind,
-    utils::cancellation::CancellationToken,
+    state::supergraph_state::OperationKind, utils::cancellation::CancellationToken,
 };
 use crate::telemetry::traces::spans::graphql::GraphQLAuthorizeSpan;
 use crate::telemetry::{
@@ -112,7 +110,6 @@ pub mod limiter;
 pub mod long_lived_client_limit;
 pub mod multipart_subscribe;
 pub mod normalize;
-pub mod nullify;
 pub(crate) mod operation;
 pub mod parser;
 pub mod persisted_documents;
@@ -387,8 +384,6 @@ pub async fn execute_planned_request<'exec>(
     connection_fingerprint: Option<ConnectionFingerprint>,
     // when the request times out, for the deferred parts that go out after the handler is done
     deadline: Option<Instant>,
-    // the parse stage's parse of the text, when this request made it
-    parsed: Option<&Parsed>,
 ) -> Result<SharedRouterResponse, PipelineError> {
     let client_operation = ClientOperation {
         parsed: normalize_payload.parsed.clone(),
@@ -421,7 +416,7 @@ pub async fn execute_planned_request<'exec>(
     // decided before anything runs, so a client that can't take the parts costs no subgraph calls
     // the format goes with the plans it's for
     // a client that can't take parts is refused once the variables say something is deferred
-    let defer = has_defer(&normalize_payload.operation_for_plan.selection_set).then(|| {
+    let defer = normalize_payload.has_defer.then(|| {
         let format = response_mode
             .stream_content_type()
             .and_then(StreamContentType::defer_format);
@@ -433,11 +428,11 @@ pub async fn execute_planned_request<'exec>(
         url,
         headers,
         operation: OperationDetails {
-            name: normalize_payload.operation_for_plan.name.as_deref(),
-            kind: match normalize_payload.operation_for_plan.operation_kind {
-                None | Some(OperationKind::Query) => "query",
-                Some(OperationKind::Mutation) => "mutation",
-                Some(OperationKind::Subscription) => "subscription",
+            name: normalize_payload.op().name,
+            kind: match normalize_payload.operation_kind {
+                OperationKind::Query => "query",
+                OperationKind::Mutation => "mutation",
+                OperationKind::Subscription => "subscription",
             },
             query: graphql_params.get_query()?,
         },
@@ -458,7 +453,6 @@ pub async fn execute_planned_request<'exec>(
         response_header_sink.clone(),
         connection_fingerprint,
         defer,
-        parsed,
         client_operation,
     )
     .await?
@@ -638,11 +632,10 @@ pub async fn execute_pipeline<'exec>(
     response_header_sink: ResponseHeaderSink,
     connection_fingerprint: Option<ConnectionFingerprint>,
     defer: Option<(Option<IncrementalFormat>, Option<Instant>)>,
-    parsed: Option<&Parsed>,
     client_operation: ClientOperation,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     let not_ported = |what| PipelineError::from(InternalPipelineError::NotPortedYet(what));
-    if normalize_payload.operation_for_introspection.is_some() {
+    if normalize_payload.has_introspection {
         handle_introspection_policy(&shared_state.introspection_policy, &client_request_details)?;
     }
 
@@ -712,11 +705,7 @@ pub async fn execute_pipeline<'exec>(
         }
     }
     // nothing for the subgraphs: introspection and the root type's `__typename` only
-    if normalize_payload
-        .operation_for_plan
-        .selection_set
-        .is_empty()
-    {
+    if normalize_payload.local_only {
         let output = answer_locally(
             normalize_payload,
             &client_operation,
@@ -729,7 +718,7 @@ pub async fn execute_pipeline<'exec>(
         .await;
         return Ok(QueryPlanExecutionResult::Single(output));
     }
-    if normalize_payload.operation_for_introspection.is_some() {
+    if normalize_payload.has_introspection {
         return Err(not_ported("introspection next to other fields"));
     }
 
@@ -737,11 +726,7 @@ pub async fn execute_pipeline<'exec>(
 
     let mut plugin_filtered = None;
     if let Some(plugin_req_state) = &plugin_req_state {
-        let doc = normalize_payload
-            .parsed
-            .as_deref()
-            .ok_or_else(|| not_ported("plugins without the operation's parse"))?
-            .doc();
+        let doc = normalize_payload.doc();
         let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
             &plugin_req_state.router_http_request,
             &plugin_req_state.context,
@@ -814,13 +799,13 @@ pub async fn execute_pipeline<'exec>(
         supergraph,
         schema_state,
         normalize_payload,
-        graphql_params.query.as_deref(),
+        Some(normalize_payload.parsed.text()),
         graphql_params.operation_name.as_deref(),
         &mut progressive_override_ctx,
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
         denied.as_ref(),
-        parsed,
+        Some(&normalize_payload.parsed),
         plugin_req_state.is_some().then(|| {
             client_operation.view(
                 &supergraph.snapshot.metadata,

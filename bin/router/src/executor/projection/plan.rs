@@ -8,7 +8,6 @@ mod encode;
 mod ir;
 pub mod layout;
 mod merge;
-mod rewrite;
 mod tables;
 
 use crate::executor::projection::plan::collect::Collector;
@@ -181,21 +180,6 @@ impl FieldRecord {
     #[inline]
     pub fn is_null_value(&self) -> bool {
         self.meta.0 & FieldMeta::VALUE_KIND == FieldMeta::NULL
-    }
-
-    #[inline]
-    fn set_value_kind(&mut self, kind: u32) {
-        self.meta.0 = (self.meta.0 & !FieldMeta::VALUE_KIND) | kind;
-    }
-
-    #[inline]
-    pub(crate) fn set_null(&mut self) {
-        self.set_value_kind(FieldMeta::NULL);
-    }
-
-    #[inline]
-    pub(crate) fn set_passthrough(&mut self) {
-        self.set_value_kind(0);
     }
 
     #[inline]

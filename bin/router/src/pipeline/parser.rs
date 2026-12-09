@@ -9,7 +9,9 @@ use crate::executor::hooks::on_graphql_parse::{
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
-use crate::query_planner::planner::doc::Parsed;
+use crate::pipeline::validation::fast::to_graphql_tools;
+use crate::query_planner::planner::doc::{OpKind, Parsed};
+use crate::query_planner::planner::lex::{Lex, Tk};
 use crate::query_planner::state::supergraph_state::OperationKind;
 use crate::query_planner::utils::parsing::{
     safe_parse_operation, safe_parse_operation_with_token_limit, shrink_parsed_operation,
@@ -18,7 +20,7 @@ use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::{GraphQLParseSpan, GraphQLSpanOperationIdentity};
 use combine::easy::Info;
 use graphql_tools::parser::minify_query;
-use graphql_tools::parser::query::{Definition, Document, OperationDefinition};
+use graphql_tools::parser::query::Document;
 use graphql_tools::validation::utils::ValidationError;
 use hive_console_sdk::agent::utils::normalize_operation as hive_sdk_normalize_operation;
 use xxhash_rust::xxh3::Xxh3;
@@ -31,53 +33,26 @@ use tracing::{debug, error, warn, Instrument};
 
 #[derive(Clone)]
 pub struct ParseCacheEntry {
-    document: Arc<Document<'static, String>>,
+    parsed: Arc<Parsed>,
+    /// graphql-tools' document, only when plugins are registered: their parse and validation
+    /// hooks take it
+    document: Option<Arc<Document<'static, String>>>,
     document_minified_string: Arc<String>,
     hive_operation_hash: Arc<String>,
 }
 
-impl ParseCacheEntry {
-    #[inline]
-    pub fn try_new(
-        parsed_arc: Arc<Document<'static, String>>,
-        query_str: &str,
-    ) -> Result<Self, PipelineError> {
-        let minified_arc = {
-            Arc::new(minify_query(query_str).map_err(|err| {
-                error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify parsed GraphQL operation");
-                InternalPipelineError::FailedToMinifyParsedOperation(err.to_string())
-            })?)
-        };
-        let hive_normalized_operation = hive_sdk_normalize_operation(&parsed_arc);
-        let hive_minified =
-            minify_query(hive_normalized_operation.to_string().as_ref()).map_err(|err| {
-                error!(
-                    target: targets::GRAPHQL_PARSING,
-                    error = ?err,
-                    "failed to minify GraphQL operation normalized for Hive SDK"
-                );
-                InternalPipelineError::FailedToMinifyParsedOperation(err.to_string())
-            })?;
-        Ok(ParseCacheEntry {
-            document: parsed_arc,
-            document_minified_string: minified_arc,
-            hive_operation_hash: Arc::new(format!("{:x}", md5::compute(hive_minified))),
-        })
-    }
-}
-
 #[derive(Debug)]
 pub struct GraphQLParserPayload {
-    pub parsed_operation: Arc<Document<'static, String>>,
+    /// The client's text parsed, what every later stage reads the operation from
+    pub parsed: Arc<Parsed>,
+    /// graphql-tools' document, only when plugins are registered (see `ParseCacheEntry`)
+    pub document: Option<Arc<Document<'static, String>>>,
     pub minified_document: Arc<String>,
     pub operation_name: Option<String>,
     pub operation_type: OperationKind,
     pub cache_key: u64,
     pub cache_key_string: String,
     pub hive_operation_hash: Arc<String>,
-    /// The planner's parse of the text, when this request parsed it (a parse cache miss, no
-    /// plugins): validation and the planner read it instead of parsing again
-    pub fast_doc: Option<Arc<Parsed>>,
 }
 
 impl<'a> From<&'a GraphQLParserPayload> for GraphQLSpanOperationIdentity<'a> {
@@ -147,36 +122,32 @@ pub async fn parse_operation_with_cache(
 
         let query_str = graphql_params.get_query()?;
 
-        let mut fast_doc = None;
         let parse_cache_item = app_state
             .parse_cache
             .entry(cache_key)
             .or_try_insert_with::<_, ParserCacheError>(async {
-                let parsed = match fast_parse(app_state, query_str) {
-                    Some((parsed, doc)) => {
-                        fast_doc = Some(doc);
-                        parsed
-                    }
-                    None => graphql_tools_parse(app_state, query_str)?,
-                };
-                let parsed_arc = Arc::new(parsed);
+                let parsed = parse_text(app_state, query_str)?;
+                let document = app_state
+                    .plugins
+                    .is_some()
+                    .then(|| Arc::new(to_graphql_tools(parsed.doc())));
                 let minified_arc = Arc::new(minify_query(query_str).map_err(|err| {
                     error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify parsed GraphQL operation");
 
                     ParserCacheError::MinifyError(err.to_string())
                 })?);
-                let hive_normalized_operation = hive_sdk_normalize_operation(&parsed_arc);
-                let hive_minified = minify_query(hive_normalized_operation.to_string().as_ref())
-                    .map_err(|err| {
-                        error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify GraphQL operation normalized for Hive SDK");
-
-                        ParserCacheError::MinifyError(err.to_string())
-                    })?;
+                // the Hive hash is worked out on graphql-tools' document, built just for it
+                // when no plugin needs it kept
+                let hive_operation_hash = match &document {
+                    Some(document) => hive_hash(document)?,
+                    None => hive_hash(&to_graphql_tools(parsed.doc()))?,
+                };
 
                 Ok(ParseCacheEntry {
-                    document: parsed_arc,
+                    parsed,
+                    document,
                     document_minified_string: minified_arc,
-                    hive_operation_hash: Arc::new(format!("{:x}", md5::compute(hive_minified))),
+                    hive_operation_hash: Arc::new(hive_operation_hash),
                 })
             })
             .await
@@ -193,11 +164,12 @@ pub async fn parse_operation_with_cache(
                 }
             })?;
 
-        let mut parsed_operation = parse_cache_item.document;
+        let mut parsed = parse_cache_item.parsed;
+        let mut document = parse_cache_item.document;
 
-        if !on_end_callbacks.is_empty() {
+        if let (false, Some(original)) = (on_end_callbacks.is_empty(), document.clone()) {
             let mut end_payload = OnGraphQLParseEndHookPayload {
-                document: parsed_operation,
+                document: original.clone(),
                 cache_hint,
                 request_context: plugin_req_state
                     .as_ref()
@@ -221,50 +193,38 @@ pub async fn parse_operation_with_cache(
                     }
                 }
             }
-            // Give the ownership back to variables
-            parsed_operation = end_payload.document;
+            // a plugin put in a document of its own: the later stages read its parse
+            if !Arc::ptr_eq(&original, &end_payload.document) {
+                parsed = Parsed::new(end_payload.document.to_string().into())
+                    .map(Arc::new)
+                    .map_err(|_| {
+                        PipelineError::from(InternalPipelineError::NotPortedYet(
+                            "a document from a parse hook the router's parser doesn't take",
+                        ))
+                    })?;
+            }
+            document = Some(end_payload.document);
         }
 
         let cache_key_string = cache_key.to_string();
 
-        let (operation_type, operation_name) =
-            match parsed_operation
-                .definitions
-                .iter()
-                .find_map(|def| match def {
-                    Definition::Operation(op) => Some(op),
-                    _ => None,
-                }) {
-                Some(OperationDefinition::Query(def)) => (
-                    OperationKind::Query,
-                    def.name.as_ref().map(|s| s.to_string()),
-                ),
-                Some(OperationDefinition::Mutation(def)) => (
-                    OperationKind::Mutation,
-                    def.name.as_ref().map(|s| s.to_string()),
-                ),
-                Some(OperationDefinition::Subscription(def)) => (
-                    OperationKind::Subscription,
-                    def.name.as_ref().map(|s| s.to_string()),
-                ),
-                Some(OperationDefinition::SelectionSet(_)) => (OperationKind::Query, None),
-                None => {
-                    // This should not happen as we must have at least one operation definition
-                    // but just in case, we handle it gracefully,
-                    // the error will be caught later in the pipeline, specifically in the validation stage
-                    (OperationKind::Query, None)
-                }
-            };
+        let first = parsed.doc().ops.first();
+        let operation_type = match first.map(|op| op.kind) {
+            Some(OpKind::Mutation) => OperationKind::Mutation,
+            Some(OpKind::Subscription) => OperationKind::Subscription,
+            _ => OperationKind::Query,
+        };
+        let operation_name = first.and_then(|op| op.name).map(str::to_string);
 
         let payload = GraphQLParserPayload {
-            parsed_operation,
+            parsed,
+            document,
             minified_document: parse_cache_item.document_minified_string,
             operation_name,
             operation_type,
             cache_key,
             cache_key_string,
             hive_operation_hash: parse_cache_item.hive_operation_hash.clone(),
-            fast_doc,
         };
 
         parse_span.record_operation_identity((&payload).into());
@@ -275,19 +235,42 @@ pub async fn parse_operation_with_cache(
     .await
 }
 
-/// The graphql-tools document from the planner's lexer, when no plugins are registered (their hooks
-/// take graphql-tools types) and no token limit is set (graphql-tools' parser counts the tokens).
-/// `None` sends the text to graphql-tools, which gives the parse error.
-fn fast_parse(
-    app_state: &RouterSharedState,
-    query: &str,
-) -> Option<(Document<'static, String>, Arc<Parsed>)> {
-    if app_state.plugins.is_some() || app_state.router_config.limits.max_tokens.is_some() {
-        return None;
+/// The text parsed by the router's parser. graphql-tools' parser still has the last word on a
+/// text it turns down, or one near the token limit: it gives the same errors as before.
+fn parse_text(app_state: &RouterSharedState, query: &str) -> Result<Arc<Parsed>, ParserCacheError> {
+    let near_limit = app_state
+        .router_config
+        .limits
+        .max_tokens
+        .as_ref()
+        .is_some_and(|cfg| token_count(query) + 2 >= cfg.n);
+    match Parsed::new(query.into()) {
+        Ok(parsed) if !near_limit => Ok(Arc::new(parsed)),
+        parsed => {
+            graphql_tools_parse(app_state, query)?;
+            parsed.map(Arc::new).map_err(ParserCacheError::Unsupported)
+        }
     }
-    let parsed = Parsed::new(query.into()).ok()?;
-    let document = crate::pipeline::validation::fast::to_graphql_tools(parsed.doc());
-    Some((document, Arc::new(parsed)))
+}
+
+fn token_count(query: &str) -> usize {
+    let mut lexer = Lex::new(query);
+    let mut count = 0;
+    while lexer.tk != Tk::Eof {
+        count += 1;
+        lexer.bump();
+    }
+    count
+}
+
+fn hive_hash(document: &Document<'static, String>) -> Result<String, ParserCacheError> {
+    let normalized = hive_sdk_normalize_operation(document);
+    let minified = minify_query(normalized.to_string().as_ref()).map_err(|err| {
+        error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify GraphQL operation normalized for Hive SDK");
+
+        ParserCacheError::MinifyError(err.to_string())
+    })?;
+    Ok(format!("{:x}", md5::compute(minified)))
 }
 
 fn graphql_tools_parse(

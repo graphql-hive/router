@@ -26,7 +26,6 @@ use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
 use crate::executor::projection::defer::IncrementalFormat;
 use crate::executor::response::graphql_error::GraphQLError;
-use crate::executor::response::value::Value;
 use crate::executor::response_data::ResponseData;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
@@ -397,7 +396,7 @@ pub(crate) fn start_payload<'exec>(
 /// the router's parse of the client's text, kept when plugins are registered
 #[derive(Clone)]
 pub struct ClientOperation {
-    pub parsed: Option<Arc<crate::query_planner::planner::doc::Parsed>>,
+    pub parsed: Arc<crate::query_planner::planner::doc::Parsed>,
     pub name: Option<String>,
 }
 
@@ -407,18 +406,14 @@ impl ClientOperation {
         schema: &'a crate::executor::introspection::schema::SchemaMetadata,
         variables: &'a Option<HashMap<String, sonic_rs::Value>>,
     ) -> OperationView<'a> {
-        self.parsed
-            .as_deref()
-            .and_then(|parsed| {
-                OperationView::parsed(
-                    parsed.doc(),
-                    self.name.as_deref(),
-                    schema,
-                    variables.as_ref(),
-                    true,
-                )
-            })
-            .unwrap_or_else(|| OperationView::empty(schema))
+        OperationView::parsed(
+            self.parsed.doc(),
+            self.name.as_deref(),
+            schema,
+            variables.as_ref(),
+            true,
+        )
+        .unwrap_or_else(|| OperationView::empty(schema))
     }
 }
 
@@ -787,46 +782,13 @@ fn local_data(
     variables: Arc<CoerceVariablesPayload>,
 ) -> Vec<u8> {
     let ctx = IntrospectionContext {
-        query: payload.operation_for_introspection.clone(),
         schema: Arc::clone(&supergraph.snapshot.consumer_schema.document),
         metadata: Arc::clone(&supergraph.snapshot.metadata),
         variables,
     };
-    let resolved = match &ctx.query {
-        Some(query) => resolve_introspection(query, &ctx),
-        None => Value::Object(Vec::new()),
-    };
-    let fields = match &resolved {
-        Value::Object(fields) => &fields[..],
-        _ => &[],
-    };
-    let Some(plan) = payload.projection_plan.as_deref() else {
-        return b"{}".to_vec();
-    };
-    let mut body = b"{".to_vec();
-    let mut written: Vec<&str> = Vec::new();
-    for field in plan.root_fields() {
-        let key = plan.response_key(field);
-        if written.contains(&key) {
-            continue;
-        }
-        let value = if field.is_typename() {
-            Value::String(payload.root_type_name.as_str().into())
-        } else {
-            // a field `@skip` turned off isn't there
-            match fields.iter().find(|(k, _)| *k == key) {
-                Some((_, value)) => value.clone(),
-                None => continue,
-            }
-        };
-        if !written.is_empty() {
-            body.push(b',');
-        }
-        written.push(key);
-        crate::fast_exec::program::json_string(&mut body, key);
-        body.push(b':');
-        sonic_rs::to_writer(&mut body, &value).expect("introspection values are JSON values");
-    }
-    body.push(b'}');
+    let resolved =
+        resolve_introspection(payload.doc(), payload.op(), &payload.root_type_name, &ctx);
+    let mut body = Vec::new();
+    sonic_rs::to_writer(&mut body, &resolved).expect("introspection values are JSON values");
     body
 }

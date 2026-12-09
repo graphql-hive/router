@@ -360,6 +360,9 @@ pub enum ParserCacheError {
     MinifyError(String),
     #[error("Validation errors")]
     ValidationErrors(Arc<Vec<ValidationError>>),
+    /// graphql-tools' parser takes the text, the router's doesn't
+    #[error("Unsupported GraphQL document: {0}")]
+    Unsupported(String),
 }
 
 impl From<Arc<ParserCacheError>> for PipelineError {
@@ -373,6 +376,9 @@ impl From<Arc<ParserCacheError>> for PipelineError {
             }
             ParserCacheError::ValidationErrors(errs) => {
                 ClientPipelineError::ValidationErrors(errs.clone()).into()
+            }
+            ParserCacheError::Unsupported(_) => {
+                InternalPipelineError::NotPortedYet("a document only graphql-tools parses").into()
             }
         }
     }

@@ -128,9 +128,7 @@ pub async fn plan_operation_with_cache(
                     |sg| options.max_aliases_per_request(sg),
                     deny.as_ref()
                         .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
-                    crate::query_planner::ast::defer::has_defer(
-                        &normalized_operation.operation_for_plan.selection_set,
-                    ),
+                    normalized_operation.has_defer,
                     parsed,
                 )?;
                 let demand_control = supergraph

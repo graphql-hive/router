@@ -174,7 +174,7 @@ pub(crate) async fn execute_operation<'exec>(
         schema_state,
         shared_state,
         &parser_payload,
-        graphql_params.query.as_deref().unwrap_or_default(),
+        parser_payload.parsed.text(),
         &graphql_params.variables,
         &plugin_req_state,
     )
@@ -238,17 +238,12 @@ pub(crate) async fn execute_operation<'exec>(
         }
     }
 
-    let auth = &supergraph.runtime.authorization;
-    // authorization and plugins' `filter_operation` walk the operation's parse
-    let keep_parse = plugin_req_state.is_some()
-        || (shared_state.router_config.authorization.directives.enabled && !auth.is_empty());
     let normalize_payload = normalize_request_with_cache(
         &supergraph.snapshot,
         &supergraph.runtime,
         schema_state,
         &graphql_params,
         &parser_payload,
-        keep_parse,
     )
     .await?;
 
@@ -269,21 +264,16 @@ pub(crate) async fn execute_operation<'exec>(
         })?;
     }
 
-    if method == Method::GET {
-        if let Some(OperationKind::Mutation) = normalize_payload.operation_for_plan.operation_kind {
-            warn!(
-                target: targets::GRAPHQL_VALIDATION,
-                "Mutation is not allowed over GET, stopping"
-            );
+    if method == Method::GET && normalize_payload.operation_kind == OperationKind::Mutation {
+        warn!(
+            target: targets::GRAPHQL_VALIDATION,
+            "Mutation is not allowed over GET, stopping"
+        );
 
-            return Err(ClientPipelineError::MutationNotAllowedOverHttpGet.into());
-        }
+        return Err(ClientPipelineError::MutationNotAllowedOverHttpGet.into());
     }
 
-    let is_subscription = matches!(
-        normalize_payload.operation_for_plan.operation_kind,
-        Some(OperationKind::Subscription)
-    );
+    let is_subscription = normalize_payload.operation_kind == OperationKind::Subscription;
 
     if is_subscription
         && (!shared_state.router_config.subscriptions.enabled || !response_mode.can_stream())
@@ -345,11 +335,9 @@ pub(crate) async fn execute_operation<'exec>(
     });
 
     let fingerprint = if request_dedupe_enabled
-        && matches!(
-            normalize_payload.operation_for_plan.operation_kind,
-            // same deduplication applies for queries and subscriptions
-            None | Some(OperationKind::Query) | Some(OperationKind::Subscription)
-        ) {
+        // same deduplication applies for queries and subscriptions
+        && normalize_payload.operation_kind != OperationKind::Mutation
+    {
         let variables_hash = hash_graphql_variables(&graphql_params.variables);
         let extensions_hash = graphql_params
             .extensions
@@ -401,7 +389,6 @@ pub(crate) async fn execute_operation<'exec>(
             response_header_sink.clone(),
             connection_fingerprint,
             deadline,
-            parser_payload.fast_doc.as_deref(),
         )
     };
 
@@ -443,8 +430,8 @@ pub(crate) async fn execute_operation<'exec>(
                 started_at,
                 client_name: client_name.map(str::to_string),
                 client_version: client_version.map(str::to_string),
-                operation_name: normalize_payload.operation_for_plan.name.clone(),
-                operation_kind: normalize_payload.operation_for_plan.operation_kind.clone(),
+                operation_name: normalize_payload.op().name.map(str::to_string),
+                operation_kind: Some(normalize_payload.operation_kind.clone()),
                 document: parser_payload.minified_document.clone(),
                 request_details: usage_request_details,
                 persisted_document_id: resolved_document_id.map(str::to_string),

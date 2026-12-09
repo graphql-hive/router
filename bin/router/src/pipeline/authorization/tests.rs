@@ -1,9 +1,10 @@
 use std::{collections::HashSet, fmt::Display, sync::Arc};
 
+use crate::executor::operation_filter::PathSegment;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::query_planner::{
-    ast::normalization::normalize_operation,
     consumer_schema::ConsumerSchema,
+    planner::doc::Parsed,
     state::supergraph_state::{OperationKind, SupergraphState},
     utils::parsing::parse_schema,
 };
@@ -11,66 +12,52 @@ use crate::{
     config::HiveRouterConfig,
     executor::{
         execution::client_request_details::JwtRequestDetails,
-        introspection::{
-            partition::partition_operation,
-            schema::{SchemaMetadata, SchemaWithMetadata},
-        },
-        projection::plan::ProjectionPlan,
+        introspection::schema::{SchemaMetadata, SchemaWithMetadata},
         response::graphql_error::GraphQLError,
+        variables::VariableDefinition,
     },
 };
-use graphql_tools::parser::parse_query;
 
 use crate::pipeline::{
-    authorization::{
-        apply_authorization_to_operation, collect_required_policies, filter_unauthorized,
-        AuthorizationDecision, AuthorizationError,
-    },
-    normalize::{hash_normalized_operation, GraphQLNormalizationPayload, OperationIdentity},
+    authorization::{collect_required_policies, filter_unauthorized, AuthorizationError},
+    normalize::{GraphQLNormalizationPayload, OperationIdentity},
 };
 
 struct SupergraphTestData {
-    pub supergraph_state: SupergraphState,
     pub auth_metadata: AuthorizationMetadata,
     pub schema_metadata: SchemaMetadata,
 }
 
+/// What authorization makes of an operation: the paths it leaves out (the planner keeps them
+/// out of the subgraph requests, the writer nulls them) and the errors it reports
+enum AuthorizationDecision {
+    NoChange,
+    Modified {
+        rejected: Vec<String>,
+        errors: Vec<AuthorizationError>,
+    },
+}
+
 impl Display for AuthorizationDecision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fn print_errors(errors: &[AuthorizationError]) -> Vec<String> {
-            errors
-                .iter()
-                .map(GraphQLError::from)
-                .map(|e| {
-                    format!(
-                        "{} @ {}",
-                        e.message,
-                        e.extensions.affected_path.as_deref().unwrap_or_default()
-                    )
-                })
-                .collect()
-        }
-
         match self {
             AuthorizationDecision::NoChange => write!(f, "[NoChange]"),
-            AuthorizationDecision::Modified {
-                new_operation_definition,
-                errors,
-                ..
-            } => {
+            AuthorizationDecision::Modified { rejected, errors } => {
+                let errors: Vec<String> = errors
+                    .iter()
+                    .map(GraphQLError::from)
+                    .map(|e| {
+                        format!(
+                            "{} @ {}",
+                            e.message,
+                            e.extensions.affected_path.as_deref().unwrap_or_default()
+                        )
+                    })
+                    .collect();
                 write!(
                     f,
-                    "[Modified]\nOperation: {}\nErrors:    {:?}",
-                    if new_operation_definition.selection_set.is_empty() {
-                        "<empty>".to_string()
-                    } else {
-                        new_operation_definition.to_string()
-                    },
-                    print_errors(errors)
+                    "[Modified]\nRejected: {rejected:?}\nErrors:   {errors:?}"
                 )
-            }
-            AuthorizationDecision::Reject { errors } => {
-                write!(f, "[Reject]\n\nErrors: {:?}", print_errors(errors))
             }
         }
     }
@@ -100,21 +87,40 @@ impl SupergraphTestData {
             JwtRequestDetails::Unauthenticated
         };
 
-        // TODO: Fix this
         let granted_policies: HashSet<String> =
             granted_policies.iter().map(|s| s.to_string()).collect();
 
-        apply_authorization_to_operation(
+        let variables = Default::default();
+        let output = filter_unauthorized(
             &payload,
             &self.auth_metadata,
             &self.schema_metadata,
-            &Default::default(),
+            &variables,
             &jwt,
             &granted_policies,
             true,
-            false,
         )
-        .expect("test schema/operation should only reference fields declared in the schema")
+        .expect("test schema/operation should only reference fields declared in the schema");
+        let Some(output) = output else {
+            return AuthorizationDecision::NoChange;
+        };
+        let rejected = output
+            .rejected_paths
+            .iter()
+            .map(|path| {
+                path.iter()
+                    .map(|segment| match segment {
+                        PathSegment::Field(name) => name.to_string(),
+                        PathSegment::Fragment(type_name) => format!("<{type_name}>"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(".")
+            })
+            .collect();
+        AuthorizationDecision::Modified {
+            rejected,
+            errors: output.errors.iter().map(AuthorizationError::from).collect(),
+        }
     }
 
     /// Returns the policies the operation requires, sorted for stable assertions.
@@ -137,57 +143,28 @@ impl SupergraphTestData {
     }
 
     fn normalize(&self, operation: &'static str) -> GraphQLNormalizationPayload {
-        let text = operation;
-        let parsed_query = parse_query(operation).unwrap();
-        let doc = normalize_operation(&self.supergraph_state, &parsed_query, None).unwrap();
-        let operation = doc.operation;
-        let operation_kind = operation
-            .operation_kind
-            .clone()
-            .unwrap_or(OperationKind::Query);
-        let (root_type_name, projection_plan) =
-            ProjectionPlan::from_operation(&operation, &self.schema_metadata);
-        let root_type_name = root_type_name.to_string();
-        let partitioned_operation = partition_operation(operation);
-        let operation_for_plan = Arc::new(partitioned_operation.downstream_operation);
-        let operation_for_introspection =
-            partitioned_operation.introspection_operation.map(Arc::new);
-
-        let hashes = hash_normalized_operation(
-            &operation_for_plan,
-            operation_for_introspection.as_deref(),
-            &[],
-        );
-
-        let variable_definitions = operation_for_plan
-            .variable_definitions
-            .iter()
-            .flatten()
-            .map(|v| crate::executor::variables::VariableDefinition {
-                name: v.name.clone(),
-                ty: v.variable_type.clone(),
-                default: v.default_value.as_ref().map(Into::into),
-            })
-            .collect();
+        let parsed = Arc::new(Parsed::new(operation.into()).unwrap());
+        let (operation_kind, root_type_name) = match parsed.doc().ops[0].kind {
+            crate::query_planner::planner::doc::OpKind::Mutation => {
+                (OperationKind::Mutation, "Mutation")
+            }
+            _ => (OperationKind::Query, "Query"),
+        };
         GraphQLNormalizationPayload {
-            root_type_name,
-            operation_kind,
-            projection_plan: Some(Arc::new(projection_plan)),
-            operation_for_plan,
-            operation_for_plan_hash: hashes.operation_for_plan_hash,
-            operation_for_introspection,
-            operation_for_introspection_hash: hashes.operation_for_introspection_hash,
-            normalized_operation_hash: hashes.combined_operation_hash,
+            operation_name: None,
+            operation_kind: operation_kind.clone(),
+            root_type_name: root_type_name.to_string(),
+            normalized_operation_hash: 0,
             operation_identity: OperationIdentity {
-                name: doc.operation_name.clone(),
-                operation_type: OperationKind::Query,
+                name: None,
+                operation_type: operation_kind,
                 client_document_hash: "".to_string(),
             },
-            extracted_variables: Default::default(),
-            variable_definitions,
-            parsed: Some(Arc::new(
-                crate::query_planner::planner::doc::Parsed::new(text.into()).unwrap(),
-            )),
+            variable_definitions: VariableDefinition::of_doc(parsed.doc(), None).into(),
+            has_defer: false,
+            local_only: false,
+            has_introspection: false,
+            parsed,
         }
     }
 }
@@ -200,7 +177,6 @@ fn build_supergraph_data(supergraph_sdl: &str) -> SupergraphTestData {
     let auth_metadata = AuthorizationMetadata::build(&supergraph_state, &schema_metadata).unwrap();
 
     SupergraphTestData {
-        supergraph_state,
         auth_metadata,
         schema_metadata,
     }
@@ -292,8 +268,8 @@ mod field_authorization {
 
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {posts{title}}
-            Errors:    ["Unauthorized field or type @ me"]
+            Rejected: ["me"]
+            Errors:   ["Unauthorized field or type @ me"]
             "#);
         }
 
@@ -316,8 +292,8 @@ mod field_authorization {
 
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {posts{title}}
-            Errors:    ["Unauthorized field or type @ my_account"]
+            Rejected: ["my_account"]
+            Errors:   ["Unauthorized field or type @ my_account"]
             "#);
         }
 
@@ -338,8 +314,8 @@ mod field_authorization {
 
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {posts{title}}
-            Errors:    ["Unauthorized field or type @ posts.internalNotes"]
+            Rejected: ["posts.internalNotes"]
+            Errors:   ["Unauthorized field or type @ posts.internalNotes"]
             "#);
         }
 
@@ -365,8 +341,8 @@ mod field_authorization {
 
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {posts{title}}
-            Errors:    ["Unauthorized field or type @ posts.comments"]
+            Rejected: ["posts.comments"]
+            Errors:   ["Unauthorized field or type @ posts.comments"]
             "#);
         }
     }
@@ -413,8 +389,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ node"]
+            Rejected: ["node"]
+            Errors:   ["Unauthorized field or type @ node"]
             "#);
         }
 
@@ -432,8 +408,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(Some(vec!["a"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ node"]
+            Rejected: ["node"]
+            Errors:   ["Unauthorized field or type @ node"]
             "#);
         }
 
@@ -468,8 +444,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ node"]
+            Rejected: ["node"]
+            Errors:   ["Unauthorized field or type @ node"]
             "#);
         }
 
@@ -492,8 +468,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ node"]
+            Rejected: ["node"]
+            Errors:   ["Unauthorized field or type @ node"]
             "#);
         }
 
@@ -516,15 +492,15 @@ mod type_authorization {
             let decision = supergraph_data.decide(Some(vec!["a"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ node"]
+            Rejected: ["node"]
+            Errors:   ["Unauthorized field or type @ node"]
             "#);
 
             let decision = supergraph_data.decide(Some(vec!["a", "b"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ node"]
+            Rejected: ["node"]
+            Errors:   ["Unauthorized field or type @ node"]
             "#);
         }
 
@@ -591,8 +567,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {media{score}}
-            Errors:    ["Unauthorized field or type @ media.id"]
+            Rejected: ["media.id"]
+            Errors:   ["Unauthorized field or type @ media.id"]
             "#);
         }
 
@@ -617,8 +593,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {media{...on Book{score} ...on Movie{score}}}
-            Errors:    ["Unauthorized field or type @ media.id", "Unauthorized field or type @ media.id"]
+            Rejected: ["media.<Book>.id", "media.<Movie>.id"]
+            Errors:   ["Unauthorized field or type @ media.id", "Unauthorized field or type @ media.id"]
             "#);
         }
 
@@ -637,8 +613,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ media.id", "Unauthorized field or type @ media.title"]
+            Rejected: ["media.id", "media.title", "media"]
+            Errors:   ["Unauthorized field or type @ media.id", "Unauthorized field or type @ media.title"]
             "#);
         }
 
@@ -681,8 +657,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(Some(vec!["profile"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ post"]
+            Rejected: ["post"]
+            Errors:   ["Unauthorized field or type @ post"]
             "#);
         }
 
@@ -704,8 +680,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ post"]
+            Rejected: ["post"]
+            Errors:   ["Unauthorized field or type @ post"]
             "#);
         }
 
@@ -723,8 +699,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ post"]
+            Rejected: ["post"]
+            Errors:   ["Unauthorized field or type @ post"]
             "#);
         }
 
@@ -742,8 +718,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(Some(vec!["b"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ post.title"]
+            Rejected: ["post.title", "post"]
+            Errors:   ["Unauthorized field or type @ post.title"]
             "#);
         }
 
@@ -823,8 +799,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ media", "Unauthorized field or type @ media"]
+            Rejected: ["media.<Book>.title", "media.<Movie>.title", "media"]
+            Errors:   ["Unauthorized field or type @ media", "Unauthorized field or type @ media"]
             "#);
         }
 
@@ -872,15 +848,15 @@ mod type_authorization {
             let decision = supergraph_data.decide(Some(vec!["a", "b"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {media{...on Book{author}}}
-            Errors:    ["Unauthorized field or type @ media"]
+            Rejected: ["media.<Movie>.director"]
+            Errors:   ["Unauthorized field or type @ media"]
             "#);
 
             let decision = supergraph_data.decide(Some(vec!["c", "d"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {media{...on Movie{director}}}
-            Errors:    ["Unauthorized field or type @ media"]
+            Rejected: ["media.<Book>.author"]
+            Errors:   ["Unauthorized field or type @ media"]
             "#);
         }
 
@@ -908,8 +884,8 @@ mod type_authorization {
             let decision = supergraph_data.decide(Some(vec!["a", "b"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {media{...on Book{title}}}
-            Errors:    ["Unauthorized field or type @ media"]
+            Rejected: ["media.<Movie>.title"]
+            Errors:   ["Unauthorized field or type @ media"]
             "#);
         }
 
@@ -997,8 +973,8 @@ mod fragments {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {posts{title}}
-            Errors:    ["Unauthorized field or type @ node"]
+            Rejected: ["node"]
+            Errors:   ["Unauthorized field or type @ node"]
             "#);
         }
 
@@ -1023,8 +999,8 @@ mod fragments {
             let decision = supergraph_data.decide(Some(vec!["read:user"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {posts{title} node(id: "id"){id ...on User{uid: id}}}
-            Errors:    ["Unauthorized field or type @ node.username"]
+            Rejected: ["node.<User>.username"]
+            Errors:   ["Unauthorized field or type @ node.username"]
             "#);
         }
 
@@ -1077,8 +1053,8 @@ mod fragments {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {posts{title}}
-            Errors:    ["Unauthorized field or type @ posts.comments"]
+            Rejected: ["posts.comments"]
+            Errors:   ["Unauthorized field or type @ posts.comments"]
             "#);
         }
 
@@ -1105,8 +1081,8 @@ mod fragments {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {posts{title}}
-            Errors:    ["Unauthorized field or type @ node"]
+            Rejected: ["node"]
+            Errors:   ["Unauthorized field or type @ node"]
             "#);
         }
 
@@ -1133,8 +1109,8 @@ mod fragments {
             let decision = supergraph_data.decide(Some(vec!["read:user"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {posts{title} node(id: "id"){id ...on User{uid: id}}}
-            Errors:    ["Unauthorized field or type @ node.username"]
+            Rejected: ["node.<User>.username"]
+            Errors:   ["Unauthorized field or type @ node.username"]
             "#);
         }
 
@@ -1206,8 +1182,8 @@ mod variable_cleanup {
         let decision = supergraph_data.decide(None, query);
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: {version}
-        Errors:    ["Unauthorized field or type @ node"]
+        Rejected: ["node"]
+        Errors:   ["Unauthorized field or type @ node"]
         "#);
     }
 }
@@ -1266,8 +1242,8 @@ mod mutations {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ createPost"]
+            Rejected: ["createPost"]
+            Errors:   ["Unauthorized field or type @ createPost"]
             "#);
         }
 
@@ -1286,8 +1262,8 @@ mod mutations {
             let decision = supergraph_data.decide(Some(vec!["user:write"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ createPost"]
+            Rejected: ["createPost"]
+            Errors:   ["Unauthorized field or type @ createPost"]
             "#);
         }
 
@@ -1306,8 +1282,8 @@ mod mutations {
             let decision = supergraph_data.decide(Some(vec!["user:write"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: mutation{deletePost(id: "1")}
-            Errors:    ["Unauthorized field or type @ createPost"]
+            Rejected: ["createPost"]
+            Errors:   ["Unauthorized field or type @ createPost"]
             "#);
         }
 
@@ -1329,8 +1305,8 @@ mod mutations {
             let decision = supergraph_data.decide(Some(vec!["user:write"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: mutation{deletePost(id: "2")}
-            Errors:    ["Unauthorized field or type @ createPost", "Unauthorized field or type @ publishPost"]
+            Rejected: ["createPost", "publishPost"]
+            Errors:   ["Unauthorized field or type @ createPost", "Unauthorized field or type @ publishPost"]
             "#);
         }
     }
@@ -1420,8 +1396,8 @@ mod mutations {
             let decision = supergraph_data.decide(Some(vec!["user:write", "post:write"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: mutation{createPost(content: "World", title: "Hello"){id title} deletePost(id: "2")}
-            Errors:    ["Unauthorized field or type @ publishPost"]
+            Rejected: ["publishPost"]
+            Errors:   ["Unauthorized field or type @ publishPost"]
             "#);
         }
     }
@@ -1445,8 +1421,8 @@ mod mutations {
             let decision = supergraph_data.decide(Some(vec!["user:write"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: mutation($id:ID!){deletePost(id: $id)}
-            Errors:    ["Unauthorized field or type @ createPost"]
+            Rejected: ["createPost"]
+            Errors:   ["Unauthorized field or type @ createPost"]
             "#);
         }
 
@@ -1508,8 +1484,8 @@ mod mutations {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ createUser"]
+            Rejected: ["createUser"]
+            Errors:   ["Unauthorized field or type @ createUser"]
             "#);
         }
 
@@ -1550,8 +1526,8 @@ mod mutations {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: mutation{createPost(content: "World", title: "Hello"){id title}}
-            Errors:    ["Unauthorized field or type @ createUser"]
+            Rejected: ["createUser"]
+            Errors:   ["Unauthorized field or type @ createUser"]
             "#);
         }
     }
@@ -1614,8 +1590,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {publicPosts{id title}}
-            Errors:    ["Unauthorized field or type @ me"]
+            Rejected: ["me"]
+            Errors:   ["Unauthorized field or type @ me"]
             "#);
         }
 
@@ -1656,8 +1632,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ profile"]
+            Rejected: ["profile"]
+            Errors:   ["Unauthorized field or type @ profile"]
             "#);
         }
     }
@@ -1684,8 +1660,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {publicPosts{id title}}
-            Errors:    ["Unauthorized field or type @ publicPosts.author"]
+            Rejected: ["publicPosts.author"]
+            Errors:   ["Unauthorized field or type @ publicPosts.author"]
             "#);
         }
 
@@ -1750,8 +1726,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ createPost"]
+            Rejected: ["createPost"]
+            Errors:   ["Unauthorized field or type @ createPost"]
             "#);
         }
 
@@ -1791,8 +1767,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ createPost", "Unauthorized field or type @ updateProfile"]
+            Rejected: ["createPost", "updateProfile"]
+            Errors:   ["Unauthorized field or type @ createPost", "Unauthorized field or type @ updateProfile"]
             "#);
         }
     }
@@ -1832,8 +1808,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ posts"]
+            Rejected: ["posts"]
+            Errors:   ["Unauthorized field or type @ posts"]
             "#);
         }
 
@@ -1873,8 +1849,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ posts", "Unauthorized field or type @ me"]
+            Rejected: ["posts", "me"]
+            Errors:   ["Unauthorized field or type @ posts", "Unauthorized field or type @ me"]
             "#);
         }
     }
@@ -1954,8 +1930,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ user"]
+            Rejected: ["user"]
+            Errors:   ["Unauthorized field or type @ user"]
             "#);
         }
 
@@ -1974,8 +1950,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, mutation);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ createUser"]
+            Rejected: ["createUser"]
+            Errors:   ["Unauthorized field or type @ createUser"]
             "#);
         }
 
@@ -2004,8 +1980,8 @@ mod authenticated_directive {
             // due to requiredUser and requiredPosts being non-nullable
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ requiredUser", "Unauthorized field or type @ optionalUser", "Unauthorized field or type @ requiredPosts", "Unauthorized field or type @ optionalPosts"]
+            Rejected: ["requiredUser", "optionalUser", "requiredPosts", "optionalPosts"]
+            Errors:   ["Unauthorized field or type @ requiredUser", "Unauthorized field or type @ optionalUser", "Unauthorized field or type @ requiredPosts", "Unauthorized field or type @ optionalPosts"]
             "#);
         }
 
@@ -2045,8 +2021,8 @@ mod authenticated_directive {
             // Both fields should be removed, user being non-nullable triggers the flag
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ user", "Unauthorized field or type @ posts"]
+            Rejected: ["user", "posts"]
+            Errors:   ["Unauthorized field or type @ user", "Unauthorized field or type @ posts"]
             "#);
         }
 
@@ -2062,8 +2038,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, mutation);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ deletePost"]
+            Rejected: ["deletePost"]
+            Errors:   ["Unauthorized field or type @ deletePost"]
             "#);
         }
 
@@ -2103,8 +2079,8 @@ mod authenticated_directive {
             // optionalUser is nullable and unauthorized - should be marked as UnauthorizedNullable
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {publicData}
-            Errors:    ["Unauthorized field or type @ privateUser", "Unauthorized field or type @ optionalUser"]
+            Rejected: ["privateUser", "optionalUser"]
+            Errors:   ["Unauthorized field or type @ privateUser", "Unauthorized field or type @ optionalUser"]
             "#);
         }
 
@@ -2142,8 +2118,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {me{id} publicData}
-            Errors:    ["Unauthorized field or type @ me.posts.title"]
+            Rejected: ["me.posts.title", "me.posts"]
+            Errors:   ["Unauthorized field or type @ me.posts.title"]
             "#);
         }
     }
@@ -2186,8 +2162,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ publicPosts"]
+            Rejected: ["publicPosts"]
+            Errors:   ["Unauthorized field or type @ publicPosts"]
             "#);
 
             let mutation = "
@@ -2201,8 +2177,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, mutation);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ createPost"]
+            Rejected: ["createPost"]
+            Errors:   ["Unauthorized field or type @ createPost"]
             "#);
         }
 
@@ -2287,8 +2263,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {publicPosts{id title}}
-            Errors:    ["Unauthorized field or type @ adminPanel"]
+            Rejected: ["adminPanel"]
+            Errors:   ["Unauthorized field or type @ adminPanel"]
             "#);
         }
 
@@ -2311,8 +2287,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(Some(vec![]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {publicPosts{id}}
-            Errors:    ["Unauthorized field or type @ adminPanel"]
+            Rejected: ["adminPanel"]
+            Errors:   ["Unauthorized field or type @ adminPanel"]
             "#);
         }
 
@@ -2357,8 +2333,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(Some(vec!["admin"]), query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {adminPanel{settings{theme}}}
-            Errors:    ["Unauthorized field or type @ adminPanel.users"]
+            Rejected: ["adminPanel.users"]
+            Errors:   ["Unauthorized field or type @ adminPanel.users"]
             "#);
         }
 
@@ -2406,8 +2382,8 @@ mod authenticated_directive {
             let decision = supergraph_data.decide(None, query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {publicPosts{id}}
-            Errors:    ["Unauthorized field or type @ profile"]
+            Rejected: ["profile"]
+            Errors:   ["Unauthorized field or type @ profile"]
             "#);
         }
     }
@@ -2465,8 +2441,8 @@ mod policy_directive {
         );
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: {publicPosts{id}}
-        Errors:    ["Unauthorized field or type @ profile"]
+        Rejected: ["profile"]
+        Errors:   ["Unauthorized field or type @ profile"]
         "#);
     }
 
@@ -2493,8 +2469,8 @@ mod policy_directive {
         );
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: {profile{name}}
-        Errors:    ["Unauthorized field or type @ profile.email"]
+        Rejected: ["profile.email"]
+        Errors:   ["Unauthorized field or type @ profile.email"]
         "#);
     }
 
@@ -2505,8 +2481,8 @@ mod policy_directive {
         let decision = supergraph_data.decide_with_policies(None, &[], "{ billing { plan } }");
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: <empty>
-        Errors:    ["Unauthorized field or type @ billing"]
+        Rejected: ["billing"]
+        Errors:   ["Unauthorized field or type @ billing"]
         "#);
     }
 
@@ -2527,8 +2503,8 @@ mod policy_directive {
         let decision = supergraph_data.decide_with_policies(None, &[], "{ secretVault }");
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: <empty>
-        Errors:    ["Unauthorized field or type @ secretVault"]
+        Rejected: ["secretVault"]
+        Errors:   ["Unauthorized field or type @ secretVault"]
         "#);
 
         let decision =
@@ -2546,8 +2522,8 @@ mod policy_directive {
             supergraph_data.decide_with_policies(None, &[], "{ publicPosts { id secretNotes } }");
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: {publicPosts{id}}
-        Errors:    ["Unauthorized field or type @ publicPosts.secretNotes"]
+        Rejected: ["publicPosts.secretNotes"]
+        Errors:   ["Unauthorized field or type @ publicPosts.secretNotes"]
         "#);
 
         let decision = supergraph_data.decide_with_policies(
@@ -2567,8 +2543,8 @@ mod policy_directive {
             supergraph_data.decide_with_policies(None, &[], "{ myProfile: profile { name } }");
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: <empty>
-        Errors:    ["Unauthorized field or type @ myProfile"]
+        Rejected: ["myProfile"]
+        Errors:   ["Unauthorized field or type @ myProfile"]
         "#);
 
         let decision = supergraph_data.decide_with_policies(
@@ -2591,8 +2567,8 @@ mod policy_directive {
         );
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: <empty>
-        Errors:    ["Unauthorized field or type @ createPost", "Unauthorized field or type @ ping"]
+        Rejected: ["createPost", "ping"]
+        Errors:   ["Unauthorized field or type @ createPost", "Unauthorized field or type @ ping"]
         "#);
     }
 
@@ -2610,8 +2586,8 @@ mod policy_directive {
         );
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: mutation{ping}
-        Errors:    ["Unauthorized field or type @ createPost"]
+        Rejected: ["createPost"]
+        Errors:   ["Unauthorized field or type @ createPost"]
         "#);
 
         let decision = supergraph_data.decide_with_policies(
@@ -2643,8 +2619,8 @@ mod policy_directive {
             supergraph_data.decide_with_policies(None, &["auditor"], "{ audit { entries } }");
         insta::assert_snapshot!(granted_partial, @r#"
         [Modified]
-        Operation: <empty>
-        Errors:    ["Unauthorized field or type @ audit"]
+        Rejected: ["audit"]
+        Errors:   ["Unauthorized field or type @ audit"]
         "#);
     }
 
@@ -2668,8 +2644,8 @@ mod policy_directive {
             let decision = supergraph_data.decide_with_policies(None, &[], "{ customer { id } }");
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ customer"]
+            Rejected: ["customer"]
+            Errors:   ["Unauthorized field or type @ customer"]
             "#);
         }
 
@@ -2695,8 +2671,8 @@ mod policy_directive {
                 supergraph_data.decide_with_policies(None, &["read_user"], "{ customer { id } }");
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: <empty>
-            Errors:    ["Unauthorized field or type @ customer"]
+            Rejected: ["customer"]
+            Errors:   ["Unauthorized field or type @ customer"]
             "#);
         }
 
@@ -2723,16 +2699,16 @@ mod policy_directive {
             supergraph_data.decide_with_policies(None, &["read_secret"], "{ secret }");
         insta::assert_snapshot!(policy_only, @r#"
         [Modified]
-        Operation: <empty>
-        Errors:    ["Unauthorized field or type @ secret"]
+        Rejected: ["secret"]
+        Errors:   ["Unauthorized field or type @ secret"]
         "#);
 
         let authenticated_only =
             supergraph_data.decide_with_policies(Some(vec![]), &[], "{ secret }");
         insta::assert_snapshot!(authenticated_only, @r#"
         [Modified]
-        Operation: <empty>
-        Errors:    ["Unauthorized field or type @ secret"]
+        Rejected: ["secret"]
+        Errors:   ["Unauthorized field or type @ secret"]
         "#);
 
         let both =
@@ -2749,8 +2725,8 @@ mod policy_directive {
             supergraph_data.decide_with_policies(None, &["not_a_policy"], "{ profile { name } }");
         insta::assert_snapshot!(decision, @r#"
         [Modified]
-        Operation: <empty>
-        Errors:    ["Unauthorized field or type @ profile"]
+        Rejected: ["profile"]
+        Errors:   ["Unauthorized field or type @ profile"]
         "#);
     }
 
@@ -2840,15 +2816,15 @@ mod policy_directive {
             let decision = supergraph_data.decide_with_policies(None, &["read_book"], query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {media{...on Book{author}}}
-            Errors:    ["Unauthorized field or type @ media"]
+            Rejected: ["media.<Movie>.director"]
+            Errors:   ["Unauthorized field or type @ media"]
             "#);
 
             let decision = supergraph_data.decide_with_policies(None, &["read_movie"], query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {media{...on Movie{director}}}
-            Errors:    ["Unauthorized field or type @ media"]
+            Rejected: ["media.<Book>.author"]
+            Errors:   ["Unauthorized field or type @ media"]
             "#);
 
             let decision =
@@ -2885,8 +2861,8 @@ mod policy_directive {
             let decision = supergraph_data.decide_with_policies(None, &["read_book"], query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {media{...on Book{title}}}
-            Errors:    ["Unauthorized field or type @ media"]
+            Rejected: ["media.<Movie>.title"]
+            Errors:   ["Unauthorized field or type @ media"]
             "#);
         }
 
@@ -2922,8 +2898,8 @@ mod policy_directive {
             let decision = supergraph_data.decide_with_policies(None, &["read_post"], query);
             insta::assert_snapshot!(decision, @r#"
             [Modified]
-            Operation: {itf{...on Post{title}}}
-            Errors:    ["Unauthorized field or type @ itf"]
+            Rejected: ["itf.<Comment>.body"]
+            Errors:   ["Unauthorized field or type @ itf"]
             "#);
 
             let decision =

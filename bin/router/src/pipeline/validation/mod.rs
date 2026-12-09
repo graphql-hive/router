@@ -12,6 +12,7 @@ use crate::executor::plugins::hooks;
 use crate::executor::schema_view::SchemaView;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::parser::GraphQLParserPayload;
+use crate::pipeline::validation::fast::to_graphql_tools;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
 use crate::telemetry::logging::targets;
@@ -46,7 +47,8 @@ pub async fn validate_operation_with_cache(
         let mut errors = None;
         let mut on_end_callbacks = vec![];
         let mut validation_schema = supergraph.snapshot.consumer_schema.clone();
-        let mut validation_operation = parser_payload.parsed_operation.clone();
+        // graphql-tools' document, there when plugins are registered
+        let mut validation_operation = parser_payload.document.clone();
         let mut validation_plan = app_state.validation_plan.clone();
         let mut rules = Vec::new();
         // plugins that leave graphql-tools' inputs alone get the fast validation
@@ -60,7 +62,9 @@ pub async fn validate_operation_with_cache(
                     .request_context
                     .for_plugin::<hooks::OnGraphqlValidation>(),
                 schema: validation_schema,
-                document: validation_operation,
+                document: validation_operation
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(to_graphql_tools(parser_payload.parsed.doc()))),
                 validation_plan,
                 errors,
                 metadata: &supergraph.snapshot.metadata,
@@ -89,10 +93,12 @@ pub async fn validate_operation_with_cache(
             }
 
             untouched = Arc::ptr_eq(&supergraph.snapshot.consumer_schema, &start_payload.schema)
-                && Arc::ptr_eq(&parser_payload.parsed_operation, &start_payload.document)
+                && validation_operation
+                    .as_ref()
+                    .is_some_and(|document| Arc::ptr_eq(document, &start_payload.document))
                 && Arc::ptr_eq(&app_state.validation_plan, &start_payload.validation_plan);
             validation_schema = start_payload.schema;
-            validation_operation = start_payload.document;
+            validation_operation = Some(start_payload.document);
             validation_plan = start_payload.validation_plan;
             errors = start_payload.errors;
             rules = start_payload.rules;
@@ -125,16 +131,15 @@ pub async fn validate_operation_with_cache(
                                     supergraph,
                                     app_state,
                                     query,
-                                    parser_payload.fast_doc.as_deref(),
+                                    Some(&parser_payload.parsed),
                                 )
                             })
                             .flatten();
                         let res = fast.unwrap_or_else(|| {
-                            validate(
-                                &validation_schema.document,
-                                &validation_operation,
-                                &validation_plan,
-                            )
+                            let document = validation_operation.clone().unwrap_or_else(|| {
+                                Arc::new(to_graphql_tools(parser_payload.parsed.doc()))
+                            });
+                            validate(&validation_schema.document, &document, &validation_plan)
                         });
                         Arc::new(res)
                     })
@@ -154,16 +159,17 @@ pub async fn validate_operation_with_cache(
         };
 
         // the plugins' rules, after the router's own; not cached, they may read the request
-        let view = (!rules.is_empty() && errors.is_empty())
-            .then(|| {
+        let view = validation_operation
+            .as_deref()
+            .filter(|_| !rules.is_empty() && errors.is_empty())
+            .and_then(|document| {
                 OperationView::from_document(
-                    &validation_operation,
+                    document,
                     parser_payload.operation_name.as_deref(),
                     &supergraph.snapshot.metadata,
                     variables,
                 )
-            })
-            .flatten();
+            });
         if let Some(operation) = view {
             let schema = SchemaView::new(&validation_schema.document);
             let mut found = Vec::new();
@@ -207,7 +213,7 @@ pub async fn validate_operation_with_cache(
 
         if !errors.is_empty() {
             warn!(target: targets::GRAPHQL_VALIDATION, total_errors = errors.len(), "GraphQL validation failed");
-            debug!(target: targets::GRAPHQL_VALIDATION, errors = ?errors, document = %validation_operation, "validation errors");
+            debug!(target: targets::GRAPHQL_VALIDATION, errors = ?errors, document = parser_payload.parsed.text(), "validation errors");
 
             return Err(ClientPipelineError::ValidationErrors(errors).into());
         }
