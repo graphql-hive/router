@@ -1127,6 +1127,11 @@ impl<'s, 'o> Plan<'s, 'o> {
             return; // answered by the gateway itself
         }
         let Some(fd) = s.field(root_ty, name) else {
+            // introspection: answered by the router next to the subgraphs' data
+            let written = op.text(op.fields[fid as usize].name_span);
+            if matches!(written, "__schema" | "__type") {
+                return;
+            }
             self.spot("unknown field", root_ty, name);
             return;
         };

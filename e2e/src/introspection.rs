@@ -1,6 +1,57 @@
 #[cfg(test)]
 mod introspection_e2e_tests {
-    use crate::testkit::{ClientResponseExt, TestRouter};
+    use crate::testkit::{ClientResponseExt, TestRouter, TestSubgraphs};
+
+    #[ntex::test]
+    async fn introspection_next_to_subgraph_fields() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let resp = router
+            .send_graphql_request(
+                r#"query ($t: Boolean!) { __typename me { id } kind: __type(name: "User") { name } top: topProducts(first: 1) { upc } __schema @include(if: $t) { queryType { name } } __typename }"#,
+                Some(sonic_rs::json!({ "t": true })),
+                None,
+            )
+            .await;
+
+        assert!(resp.status().is_success(), "Expected 200 OK");
+        // every root key in the client's order, the router's and the subgraphs' mixed
+        insta::assert_snapshot!(resp.json_body_string_pretty().await, @r#"
+        {
+          "data": {
+            "__typename": "Query",
+            "me": {
+              "id": "1"
+            },
+            "kind": {
+              "name": "User"
+            },
+            "top": [
+              {
+                "upc": "1"
+              }
+            ],
+            "__schema": {
+              "queryType": {
+                "name": "Query"
+              }
+            }
+          }
+        }
+        "#);
+    }
 
     #[ntex::test]
     async fn should_work_correctly_for_repeatable_directives() {

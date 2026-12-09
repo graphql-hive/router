@@ -18,7 +18,9 @@ use crate::executor::hooks::on_execute::{
     OnExecuteResponse, OnExecuteStartHookPayload,
 };
 use crate::executor::hooks::on_graphql_error::handle_graphql_errors_with_plugins;
-use crate::executor::introspection::resolve::{resolve_introspection, IntrospectionContext};
+use crate::executor::introspection::resolve::{
+    resolve_introspection, subgraph_root_keys, IntrospectionContext,
+};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::operation_view::{OperationType, OperationView};
 use crate::executor::plugin_context::{OwnedPluginRequestState, PluginRequestState};
@@ -772,6 +774,83 @@ pub(crate) fn plugin_errors(
         errors.iter_mut().for_each(|error| masking.apply(error));
     }
     (errors, status_code)
+}
+
+/// A response from the subgraphs with the introspection fields next to their fields put in:
+/// `__schema`, `__type` and `__typename` resolved here, every root key in the client's order.
+/// The body is left as it is when its `data` isn't an object (a null that went up to it).
+pub(crate) fn with_introspection(
+    body: Vec<u8>,
+    payload: &GraphQLNormalizationPayload,
+    supergraph: &SelectedSupergraph,
+    variables: Arc<CoerceVariablesPayload>,
+) -> Vec<u8> {
+    let ctx = IntrospectionContext {
+        schema: Arc::clone(&supergraph.snapshot.consumer_schema.document),
+        metadata: Arc::clone(&supergraph.snapshot.metadata),
+        variables,
+    };
+    let local = resolve_introspection(payload.doc(), payload.op(), &payload.root_type_name, &ctx);
+    let crate::executor::response::value::Value::Object(local) = local else {
+        return body;
+    };
+    let from_subgraphs = subgraph_root_keys(payload.doc(), payload.op(), &ctx);
+    splice_root_fields(&body, &local, &from_subgraphs).unwrap_or(body)
+}
+
+/// `body` with its `data` object rewritten as `local`'s keys in order: the subgraphs' value
+/// for the keys in `from_subgraphs`, `local`'s for the others. `None` when `data` isn't an
+/// object.
+fn splice_root_fields(
+    body: &[u8],
+    local: &[(&str, crate::executor::response::value::Value<'_>)],
+    from_subgraphs: &[&str],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(body.len() + 256);
+    out.push(b'{');
+    let mut first = true;
+    for entry in sonic_rs::to_object_iter(body) {
+        let (key, value) = entry.ok()?;
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        sonic_rs::to_writer(&mut out, &*key).ok()?;
+        out.push(b':');
+        if key != "data" {
+            out.extend_from_slice(value.as_raw_str().as_bytes());
+            continue;
+        }
+        if !value.as_raw_str().trim_start().starts_with('{') {
+            return None;
+        }
+        let mut data = Vec::new();
+        for field in sonic_rs::to_object_iter(value.as_raw_str()) {
+            data.push(field.ok()?);
+        }
+        out.push(b'{');
+        for (i, (key, local_value)) in local.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            sonic_rs::to_writer(&mut out, key).ok()?;
+            out.push(b':');
+            if !from_subgraphs.contains(key) {
+                sonic_rs::to_writer(&mut out, local_value).ok()?;
+                continue;
+            }
+            match data
+                .iter()
+                .find(|(k, _): &&(std::borrow::Cow<'_, str>, _)| k == key)
+            {
+                Some((_, raw)) => out.extend_from_slice(raw.as_raw_str().as_bytes()),
+                None => out.extend_from_slice(b"null"),
+            }
+        }
+        out.push(b'}');
+    }
+    out.push(b'}');
+    Some(out)
 }
 
 /// The data of an operation the router answers on its own: introspection fields, resolved from

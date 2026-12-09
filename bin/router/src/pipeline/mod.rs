@@ -719,8 +719,10 @@ pub async fn execute_pipeline<'exec>(
         .await;
         return Ok(QueryPlanExecutionResult::Single(output));
     }
-    if normalize_payload.has_introspection {
-        return Err(not_ported("introspection next to other fields"));
+    // introspection next to subgraph fields: planned without it, answered here and put in
+    // after (`with_introspection`)
+    if normalize_payload.has_introspection && normalize_payload.has_defer {
+        return Err(not_ported("introspection next to @defer"));
     }
 
     let client_request_details = Arc::new(client_request_details.freeze());
@@ -860,9 +862,13 @@ pub async fn execute_pipeline<'exec>(
         }
     };
 
+    let variable_payload = Arc::new(variable_payload);
+    let introspection_variables = normalize_payload
+        .has_introspection
+        .then(|| Arc::clone(&variable_payload));
     let planned_request = PlannedRequest {
         program: prepared_query_plan.program,
-        variable_payload: Arc::new(variable_payload),
+        variable_payload,
         client_request_details,
         connection_fingerprint,
         exposed_plan,
@@ -873,14 +879,23 @@ pub async fn execute_pipeline<'exec>(
         defer,
     };
 
-    execute_plan(
+    let result = execute_plan(
         supergraph,
         shared_state,
         planned_request,
         operation_span,
         response_header_sink,
     )
-    .await
+    .await?;
+    let Some(variables) = introspection_variables else {
+        return Ok(result);
+    };
+    let QueryPlanExecutionResult::Single(mut output) = result else {
+        return Ok(result);
+    };
+    output.body =
+        execution::with_introspection(output.body, normalize_payload, supergraph, variables);
+    Ok(QueryPlanExecutionResult::Single(output))
 }
 
 pub fn connection_fingerprint(

@@ -540,6 +540,21 @@ pub fn resolve_introspection<'exec>(
     data
 }
 
+/// The root keys the subgraphs answer: everything but introspection and `__typename`, for
+/// putting the subgraphs' values next to `resolve_introspection`'s
+pub fn subgraph_root_keys<'exec>(
+    doc: &'exec Doc<'exec>,
+    op: &'exec Op<'exec>,
+    ctx: &IntrospectionContext,
+) -> Vec<&'exec str> {
+    let set = Set { doc, range: op.set };
+    items(set, ctx)
+        .into_iter()
+        .filter(|field| !matches!(field.name(), "__schema" | "__type" | "__typename"))
+        .map(|field| field.key())
+        .collect()
+}
+
 fn resolve_root_introspection_selections<'exec>(
     root_type_name: &'exec str,
     set: Set<'exec>,

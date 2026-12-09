@@ -419,7 +419,6 @@ mod plugin_operation_filter_e2e_tests {
 
         let query =
             "query Me { me { ...U } __schema { queryType { name } } } fragment U on User { name }";
-        // introspection next to other fields isn't answered yet, only the hook matters here
         router.send_graphql_request(query, None, None).await;
         let parsed = PARSED.lock().unwrap().clone();
         assert_eq!(
