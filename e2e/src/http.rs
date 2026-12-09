@@ -195,6 +195,40 @@ mod http_tests {
         assert_eq!(res.status(), 404);
     }
 
+    /// A plan that takes longer than `query_planner.timeout` fails, like a planner error
+    #[ntex::test]
+    async fn should_fail_planning_past_the_timeout() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                query_planner:
+                    timeout: 0s
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ topProducts { name } }", None, None)
+            .await;
+        assert_eq!(res.status(), 500);
+        let body = res.string_body().await;
+        assert!(body.contains("QUERY_PLAN_BUILD_FAILED"), "{body}");
+        assert_eq!(
+            subgraphs
+                .get_requests_log("products")
+                .unwrap_or_default()
+                .len(),
+            0
+        );
+    }
+
     #[ntex::test]
     async fn should_not_expose_query_plan_when_disabled() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
