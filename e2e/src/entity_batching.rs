@@ -6,7 +6,7 @@ mod entity_batching_e2e_tests {
     use sonic_rs::JsonValueTrait;
 
     use crate::testkit::{
-        mock_subgraphs::mock_subgraphs, ClientResponseExt, TestRouter, TestSubgraphs,
+        mock_subgraphs::mock_subgraphs, ClientResponseExt, ResponseLike, TestRouter, TestSubgraphs,
     };
 
     #[ntex::test]
@@ -194,6 +194,73 @@ mod entity_batching_e2e_tests {
         let body: serde_json::Value =
             serde_json::from_str(&send(false, false).await.string_body().await).unwrap();
         assert_eq!(body, json!({ "data": { "first": user, "second": user } }));
+        assert_eq!(subgraphs.get_requests_log("c").unwrap_or_default().len(), 1);
+    }
+
+    #[ntex::test]
+    /// `c` is down. Its one batched call fills `cName`, a non-null field, in two places. Both
+    /// users go null, and the fetch's own error explains them: no extra error per user.
+    async fn failed_batch_fetch_explains_its_nulls() {
+        let mock = mock_subgraphs(json!({
+            "b": {
+                "query": { "userInB": { "__typename": "User", "id": "u1", "name": "Ann" } }
+            }
+        }));
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(move |req| {
+                if req.path == "/c" {
+                    return Some(ResponseLike {
+                        status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        headers: http::HeaderMap::new(),
+                        body: None,
+                    });
+                }
+                mock(req)
+            })
+            .build()
+            .start()
+            .await;
+        let urls: String = ["a", "b", "c"]
+            .iter()
+            .map(|name| format!("    {name}:\n      url: \"{}/{name}\"\n", subgraphs.url()))
+            .collect();
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                "supergraph:\n  source: file\n  path: ../bin/router/fixture/tests/override_requires.supergraph.graphql\noverride_subgraph_urls:\n  subgraphs:\n{urls}"
+            ))
+            .build()
+            .start()
+            .await;
+
+        let body: serde_json::Value = serde_json::from_str(
+            &router
+                .send_graphql_request(
+                    "{ first: userInB { id cName } second: userInB { id cName } }",
+                    None,
+                    None,
+                )
+                .await
+                .string_body()
+                .await,
+        )
+        .unwrap();
+        assert_eq!(
+            body["data"],
+            json!({ "first": null, "second": null }),
+            "{body}"
+        );
+        let errors = body["errors"]
+            .as_array()
+            .expect("an error for the failed fetch");
+        assert!(!errors.is_empty(), "{body}");
+        assert!(
+            errors.iter().all(|error| !error["message"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("Cannot return null")),
+            "{body}"
+        );
         assert_eq!(subgraphs.get_requests_log("c").unwrap_or_default().len(), 1);
     }
 }

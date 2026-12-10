@@ -181,8 +181,8 @@ pub struct Request {
     pub kind: RequestKind,
     /// Where it merges, as errors name it (`users.@.reviews`); `None` at the root
     pub affected_path: Option<Box<str>>,
-    /// A mutation's root request: the root cells its fields fill. The next one only goes when
-    /// these didn't make `data` null.
+    /// A root request: the root cells its fields fill. In a mutation the next one only goes
+    /// when these didn't make `data` null; a failed one explains the nulls under them.
     pub root_cells: Box<[u16]>,
     /// An entity request with @fromContext values: how it goes out when they make several
     /// groups of entities
@@ -1890,7 +1890,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             head.extend_from_slice(b",\"variables\":{");
             // declared ones only, as the printer listed them: `vars` starts with them, in order
             let vars: Box<[u16]> = r.vars.as_slice().into();
-            let root_cells = if at_root && p.op.mutation {
+            let root_cells = if at_root {
                 self.root_cells(r)
             } else {
                 Box::default()

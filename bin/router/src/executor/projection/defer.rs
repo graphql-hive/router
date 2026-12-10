@@ -8,7 +8,7 @@ use crate::executor::execution::plan::{write_cell_raw, Run};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, NO_DUP};
 use crate::executor::projection::response::{
-    entry_key, object_type, put, valid_enum, Change, Patch,
+    entry_key, explained, failed_places, object_type, put, valid_enum, Change, Found, Patch,
 };
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
@@ -50,24 +50,24 @@ impl Instance {
 }
 
 /// A null where the type says non-null reached the part's own object, or an object an earlier
-/// part sent: the part has no data
-pub(crate) struct Failed;
+/// part sent: the part has no data. With the nulls it found on the way
+pub(crate) struct Failed<'p>(Vec<Found<'p>>);
 
-/// What a written part found: the parts it announced, and how many invalid enum values it
-/// nulled
-pub(crate) struct Written {
+/// What a written part found: the parts it announced, and the nulls in non-null places and
+/// invalid enum values it wrote
+pub(crate) struct Written<'p> {
     pub(crate) found: Vec<Instance>,
-    pub(crate) enum_errors: u32,
+    pub(crate) nulls: Vec<Found<'p>>,
 }
 
 /// The primary part's `data`
 /// `patches`: what plugins changed in it
-pub(crate) fn primary(
-    run: &Run,
+pub(crate) fn primary<'p>(
+    run: &Run<'p, '_>,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
-) -> Written {
+) -> Written<'p> {
     let mut w = PartWriter::new(run, rejected, NONE, Vec::new());
     if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
         out.extend_from_slice(b"null");
@@ -107,14 +107,14 @@ fn patch_at<'a>(patches: &'a Patch, path: &[u8]) -> Option<&'a Patch> {
 /// A deferred part's `data`, its object's fields
 /// `patches`: what plugins changed in the primary part, from the root. `path`: a buffer for the
 /// writer's path, kept between parts
-pub(crate) fn part(
-    run: &Run,
+pub(crate) fn part<'p>(
+    run: &Run<'p, '_>,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     at: &Instance,
     path: &mut Vec<u8>,
     out: &mut Vec<u8>,
-) -> Result<Written, Failed> {
+) -> Result<Written<'p>, Failed<'p>> {
     let mut buf = std::mem::take(path);
     buf.clear();
     buf.extend_from_slice(&at.path);
@@ -129,7 +129,7 @@ pub(crate) fn part(
     *path = std::mem::take(&mut w.path);
     if written.is_err() {
         out.truncate(mark);
-        return Err(Failed);
+        return Err(Failed(w.nulls));
     }
     Ok(w.done())
 }
@@ -189,7 +189,11 @@ struct PartWriter<'r, 'p, 's> {
     found: Vec<Instance>,
     /// Entries this part wrote so far
     owned: usize,
-    enum_errors: u32,
+    /// The object type, field name and object (its first cell) of each key on `path`
+    fields: Vec<(TypeId, &'p str, u32)>,
+    nulls: Vec<Found<'p>>,
+    /// The next null is one a plugin or authorization put there: not this writer's to explain
+    forced: bool,
 }
 
 impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
@@ -201,15 +205,45 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             path,
             found: Vec::new(),
             owned: 0,
-            enum_errors: 0,
+            fields: Vec::new(),
+            nulls: Vec::new(),
+            forced: false,
         }
     }
 
-    fn done(self) -> Written {
+    fn done(self) -> Written<'p> {
         Written {
             found: self.found,
-            enum_errors: self.enum_errors,
+            nulls: self.nulls,
         }
+    }
+
+    /// A null starts here, `bad_enum` when it's an enum value the schema doesn't have
+    fn origin(&mut self, non_null: bool, bad_enum: bool) {
+        let forced = std::mem::take(&mut self.forced);
+        if (non_null && !forced) || bad_enum {
+            self.record(bad_enum);
+        }
+    }
+
+    #[cold]
+    fn record(&mut self, bad_enum: bool) {
+        let path = self
+            .path
+            .split(|&b| b == b',')
+            .skip(1)
+            .map(|item| match item {
+                [b'"', key @ .., b'"'] => Seg::String(String::from_utf8_lossy(key).into()),
+                digits => {
+                    Seg::Index(std::str::from_utf8(digits).map_or(0, |d| d.parse().unwrap_or(0)))
+                }
+            })
+            .collect();
+        self.nulls.push(Found {
+            path,
+            field: self.fields.last().map(|f| (f.0, f.1)).filter(|_| !bad_enum),
+            objects: self.fields.iter().map(|f| f.2).collect(),
+        });
     }
 
     /// Whether part `o` went out before this one: the primary part, or a part this one is
@@ -308,8 +342,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         patch: Option<&Patch>,
         out: &mut Vec<u8>,
     ) -> Result<(), ()> {
-        let program = self.run.program;
-        let l: &Layout = &program.layouts[layout as usize];
+        let program: &'p crate::fast_exec::program::Program = self.run.program;
+        let l: &'p Layout = &program.layouts[layout as usize];
         let mark = out.len();
         let found_mark = self.found.len();
         if !l.anchors.is_empty() {
@@ -336,7 +370,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
             }
         }
-        for e in l.entries.iter() {
+        for (n, e) in l.entries.iter().enumerate() {
             let status = self.status(e, ty);
             if status == Status::Skip {
                 continue;
@@ -370,10 +404,14 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 self.run.arena.cells[(first + e.field as u32) as usize]
             };
             let mut below = None;
+            let mut forced = false;
             if let (true, Some(trie), Some(at)) = (CHANGED, self.rejected, at) {
                 for pos in [Some(at), typed].into_iter().flatten() {
                     match trie.find_segment_at_position(pos, PathSegment::Field(entry_key(e))) {
-                        Some((_, true)) => cell = Cell::Missing,
+                        Some((_, true)) => {
+                            cell = Cell::Missing;
+                            forced = true;
+                        }
                         Some((child, false)) => below = Some(child),
                         None => {}
                     }
@@ -382,7 +420,10 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             let mut changed = None;
             if let Some(p) = patch.filter(|_| CHANGED).and_then(|p| p.key(entry_key(e))) {
                 match &p.change {
-                    Some(Change::Null) => cell = Cell::Missing,
+                    Some(Change::Null) => {
+                        cell = Cell::Missing;
+                        forced = true;
+                    }
                     // only scalars change, an earlier part's aren't written again
                     Some(Change::Json(json)) if status == Status::Owned => {
                         out.extend_from_slice(json);
@@ -396,8 +437,11 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             let path_mark = self.path.len();
             self.path.extend_from_slice(b",");
             json_string(&mut self.path, entry_key(e));
+            self.fields.push((ty, l.field_name(n, e), first));
+            self.forced = forced;
             let result =
                 self.value::<CHANGED>(e, cell, 0, status == Status::Sent, below, changed, out);
+            self.fields.pop();
             self.path.truncate(path_mark);
             if result.is_err() {
                 out.truncate(mark);
@@ -443,20 +487,28 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 Ok(())
             }
         };
+        // a null that starts here, not one coming up from below
+        let start = |w: &mut Self, out: &mut Vec<u8>| {
+            w.origin(non_null, false);
+            null(out)
+        };
         match cell {
-            Cell::Missing | Cell::Null => null(out),
-            Cell::List { start, len } if level < e.depth => {
+            Cell::Missing | Cell::Null => start(self, out),
+            Cell::List { start: first, len } if level < e.depth => {
                 let mark = out.len();
                 out.push(b'[');
                 for i in 0..len {
                     if i > 0 {
                         out.push(b',');
                     }
-                    let mut item = self.run.arena.items[(start + i) as usize];
+                    let mut item = self.run.arena.items[(first + i) as usize];
                     let mut changed = None;
                     if let Some(p) = patch.filter(|_| CHANGED).and_then(|p| p.index(i)) {
                         match &p.change {
-                            Some(Change::Null) => item = Cell::Missing,
+                            Some(Change::Null) => {
+                                item = Cell::Missing;
+                                self.forced = true;
+                            }
                             Some(Change::Json(json)) if !sent => {
                                 out.extend_from_slice(json);
                                 continue;
@@ -482,10 +534,10 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 out.push(b']');
                 Ok(())
             }
-            _ if level < e.depth => null(out),
+            _ if level < e.depth => start(self, out),
             Cell::Object { class, first } if e.kind == EntryKind::Object => {
                 let Some((layout, ty)) = object_type(self.run, e, class, first) else {
-                    return null(out);
+                    return start(self, out);
                 };
                 let mark = out.len();
                 match self.object::<CHANGED>(layout, ty, first, at, patch, out) {
@@ -502,7 +554,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     write_cell_raw(&self.run.arena, cell, out);
                     Ok(())
                 } else {
-                    self.enum_errors += 1;
+                    self.origin(non_null, true);
                     null(out)
                 }
             }
@@ -514,8 +566,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 write_cell_raw(&self.run.arena, cell, out);
                 Ok(())
             }
-            Cell::Object { .. } | Cell::List { .. } => null(out),
-            _ if e.kind == EntryKind::Object => null(out),
+            Cell::Object { .. } | Cell::List { .. } => start(self, out),
+            _ if e.kind == EntryKind::Object => start(self, out),
             _ => {
                 write_cell_raw(&self.run.arena, cell, out);
                 Ok(())
@@ -828,9 +880,10 @@ impl<'a> Incremental<'a> {
         let errors = std::mem::take(&mut self.errors[0]);
         let Some(hooks) = hooks else {
             let written = primary(run, self.rejected, None, &mut body);
+            let nulls = self.null_errors(run, written.nulls, &[&errors]);
             self.announce(written.found);
             let mut errors = self.route(run, errors);
-            errors.extend((0..written.enum_errors).map(|_| enum_error()));
+            errors.extend(nulls);
             return Some(self.finish_primary(run, body, &errors, &extensions));
         };
         // the hooks run before the part is written, so what they change in the data is
@@ -858,11 +911,12 @@ impl<'a> Incremental<'a> {
         let (mut errors, members, patches) = (hooks.primary)(run, own, members, has_next)?;
         self.patches = patches;
         let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
+        let nulls = self.null_errors(run, written.nulls, &[&errors, &later]);
         self.announce(written.found);
         // a later part's error whose object a plugin nulled stays here, like errors under a
-        // null do. Those and enum errors didn't go through the hooks: `on_graphql_error` then
+        // null do. Those and null errors didn't go through the hooks: `on_graphql_error` then
         let mut left = self.route(run, later);
-        left.extend((0..written.enum_errors).map(|_| enum_error()));
+        left.extend(nulls);
         if !left.is_empty() {
             errors.extend((hooks.errors)(left));
         }
@@ -872,6 +926,35 @@ impl<'a> Incremental<'a> {
             extensions.extend_from_slice(&members);
         }
         Some(self.finish_primary(run, body, &errors, &extensions))
+    }
+
+    /// The errors for the nulls a part found: each invalid enum value, and the nulls no error
+    /// explains (`own`, the errors still waiting for any part, or a failed request)
+    fn null_errors(
+        &self,
+        run: &Run,
+        found: Vec<Found>,
+        own: &[&[GraphQLError]],
+    ) -> Vec<GraphQLError> {
+        if found.is_empty() {
+            return Vec::new();
+        }
+        let waiting = self.errors.iter().map(|e| &e[..]);
+        let pending = self.pending.iter().map(|p| &p.errors[..]);
+        let paths: Vec<&[Seg]> = own
+            .iter()
+            .copied()
+            .chain(waiting)
+            .chain(pending)
+            .flatten()
+            .filter_map(error_path)
+            .collect();
+        let failed = failed_places(run);
+        found
+            .iter()
+            .filter(|f| f.field.is_none() || !explained(f, &paths, &failed))
+            .map(|f| f.error(run))
+            .collect()
     }
 
     /// Gives errors on fields a pending part delivers to that part, gives back the others with
@@ -977,9 +1060,8 @@ impl<'a> Incremental<'a> {
                 &mut datas,
             ) {
                 Ok(written) => {
-                    for _ in 0..written.enum_errors {
-                        p.errors.push(enum_error());
-                    }
+                    let nulls = self.null_errors(run, written.nulls, &[&p.errors]);
+                    p.errors.extend(nulls);
                     let first_child = self.pending.len();
                     self.announce(written.found);
                     // errors on what a nested part delivers go with that part
@@ -997,7 +1079,11 @@ impl<'a> Incremental<'a> {
                     p.errors = kept;
                     delivered.push((p, Some(start..datas.len())));
                 }
-                Err(Failed) => delivered.push((p, None)),
+                Err(Failed(found)) => {
+                    let nulls = self.null_errors(run, found, &[&p.errors]);
+                    p.errors.extend(nulls);
+                    delivered.push((p, None));
+                }
             }
         }
         if let Some(hooks) = hooks {
@@ -1178,10 +1264,6 @@ fn write_id(out: &mut Vec<u8>, id: u32) {
     out.extend_from_slice(b"{\"id\":\"");
     out.extend_from_slice(itoa::Buffer::new().format(id).as_bytes());
     out.push(b'"');
-}
-
-fn enum_error() -> GraphQLError {
-    GraphQLError::from("Value is not a valid enum value".to_string())
 }
 
 fn write_errors(out: &mut Vec<u8>, errors: &[GraphQLError]) {

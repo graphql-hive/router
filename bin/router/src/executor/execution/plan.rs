@@ -239,6 +239,9 @@ pub struct Scratch {
     pub(crate) error_count: usize,
     /// Something failed in this run, even when `@defer` already sent its errors
     pub(crate) failed: bool,
+    /// Requests that failed, or sent errors the router couldn't place: the nulls under them
+    /// are theirs, they get no error of their own
+    pub(crate) failed_requests: Vec<u32>,
     pub(crate) seen: FxMap<u64, u32>,
     /// Entity reuse: source objects by representation fingerprint, (source << 32) | first
     pub(crate) sources: FxMap<u64, u64>,
@@ -269,6 +272,7 @@ impl Scratch {
         self.errors.clear();
         self.error_count = 0;
         self.failed = false;
+        self.failed_requests.clear();
         self.seen.clear();
         self.parts.clear();
         self.parts_left.clear();
@@ -443,7 +447,8 @@ impl<'p, 's> Run<'p, 's> {
                 continue;
             }
             // a mutation stops at the field that made `data` null: the rest never run
-            let next_field = !self.program.requests[i].root_cells.is_empty()
+            let next_field = self.program.mutation
+                && !self.program.requests[i].root_cells.is_empty()
                 && !self.program.requests[i].deps.is_empty();
             if next_field && !self.s.stopped {
                 // the fields so far are final once everything not after this one is in
@@ -510,6 +515,9 @@ impl<'p, 's> Run<'p, 's> {
 
     /// Whether the mutation fields done so far make `data` null
     fn data_is_null(&self) -> bool {
+        if !self.program.mutation {
+            return false;
+        }
         let done = |cell: u16| {
             self.program
                 .requests
@@ -815,6 +823,9 @@ impl<'p, 's> Run<'p, 's> {
             }
             None => Completion::Invalid,
         };
+        if matches!(done, Completion::Invalid) {
+            self.request_failed(i);
+        }
         self.finish_part(i);
         done
     }
@@ -849,6 +860,7 @@ impl<'p, 's> Run<'p, 's> {
     pub fn fail(&mut self, ticket: u32, message: &str) {
         let (i, _) = self.part_of(ticket);
         self.add_error(i, message);
+        self.request_failed(i);
         self.finish_part(i);
     }
 
@@ -856,7 +868,26 @@ impl<'p, 's> Run<'p, 's> {
     pub fn fail_with(&mut self, ticket: u32, error: &[u8]) {
         let (i, _) = self.part_of(ticket);
         self.error(error);
+        self.request_failed(i);
         self.finish_part(i);
+    }
+
+    /// The objects entity request `i` was sent for (where their cells start)
+    pub(crate) fn target_objects(&self, i: u32) -> impl Iterator<Item = u32> + '_ {
+        self.s
+            .targets
+            .get(i as usize)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|t| t.0)
+    }
+
+    /// Request `i` failed, or sent an error the router couldn't place
+    pub(crate) fn request_failed(&mut self, i: u32) {
+        if !self.s.failed_requests.contains(&i) {
+            self.s.failed_requests.push(i);
+        }
     }
 
     /// The request an `Outgoing::request` ticket is for. Requests sent in parts (one per
@@ -1741,6 +1772,7 @@ pub(crate) async fn run_query_plan<'p>(
                     &span,
                     &bytes[a as usize..b as usize],
                     sg,
+                    index as u32,
                     affected,
                     entity.then_some(request),
                     masking,
@@ -1767,6 +1799,7 @@ pub(crate) async fn run_query_plan<'p>(
             }
         }
         if let Some(status) = response.status.filter(|s| !s.is_success()) {
+            run.request_failed(index as u32);
             let mut error = GraphQLError::create_from_status_code(&status, sg);
             if let Some(path) = affected {
                 error = error.add_affected_path(path);
@@ -2580,6 +2613,8 @@ fn subgraph_errors(
     span: &GraphQLSubgraphOperationSpan,
     errors: &[u8],
     sg: &str,
+    // the request they came with
+    index: u32,
     affected: Option<&str>,
     entity: Option<u32>,
     masking: Option<&ErrorMaskingRuntime>,
@@ -2605,6 +2640,10 @@ fn subgraph_errors(
         let Some(paths) = mapped else {
             // a root request's path is from the root
             let from_root = entity.is_none();
+            // nowhere to put it: the nulls this request left are its
+            if !from_root || error.path.is_none() {
+                run.request_failed(index);
+            }
             push_subgraph_error(run, error, sg, affected, masking, cut && from_root);
             continue;
         };

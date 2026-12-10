@@ -157,7 +157,7 @@ async fn null_in_a_list_item_fragment_stops_at_the_fragment() {
         .await;
     assert_snapshot!(deferred.text, @r#"
     {"data":{"me":{"favoriteProduct":{"id":"0","relatedProducts":[{"id":"1"},{"id":"2"},{"id":"3"}]}}},"pending":[{"id":"0","path":["me","favoriteProduct","relatedProducts",0]},{"id":"1","path":["me","favoriteProduct","relatedProducts",1]},{"id":"2","path":["me","favoriteProduct","relatedProducts",2]}],"hasNext":true}
-    {"incremental":[{"id":"1","data":{"sku":"SKU-2"}}],"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["me","favoriteProduct","relatedProducts",0]}]},{"id":"1"},{"id":"2","errors":[{"message":"Cannot return null for non-nullable field.","path":["me","favoriteProduct","relatedProducts",2]}]}]}
+    {"incremental":[{"id":"1","data":{"sku":"SKU-2"}}],"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field Product.sku.","path":["me","favoriteProduct","relatedProducts",0,"sku"],"extensions":{"code":"NON_NULL_VIOLATION"}}]},{"id":"1"},{"id":"2","errors":[{"message":"Cannot return null for non-nullable field Product.sku.","path":["me","favoriteProduct","relatedProducts",2,"sku"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}]}
     accounts: {me{favoriteProduct{id __typename}}}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{relatedProducts{id __typename}}}} {"representations":[{"__typename":"Product","id":"0"}]}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{sku}}} {"representations":[{"__typename":"Product","id":"1"},{"__typename":"Product","id":"2"},{"__typename":"Product","id":"3"}]}
@@ -292,7 +292,7 @@ async fn discard_patches_below_a_nulled_parent() {
         .collect();
     assert_snapshot!(text.join("\n"), @r#"
     {"data":{"me":{"name":"Ada"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
-    {"incremental":[{"id":"0","data":{"favorite":null}}],"completed":[{"id":"0"}]}
+    {"incremental":[{"id":"0","data":{"favorite":null},"errors":[{"message":"Cannot return null for non-nullable field Product.sku.","path":["me","favorite","sku"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}],"completed":[{"id":"0"}]}
     accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{favorite:favoriteProduct{id __typename}}}} {"representations":[{"__typename":"User","id":"1"}]}
     accounts: {me{name __typename id}}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{createdBy{__typename id}}}} {"representations":[{"__typename":"Product","id":"2"}]}
@@ -417,7 +417,7 @@ async fn inaccessible_type_nulls_the_pending_ancestor() {
         .await;
     assert_snapshot!(parts, @r#"
     {"data":{"category":{"id":"1","banner":{"title":"Summer"}}},"pending":[{"id":"0","path":["category","banner"],"label":"hidden"}],"hasNext":true}
-    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["category","banner"]}]}]}
+    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field Banner.badge.","path":["category","banner","badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}]}
     products: {category{id banner{title badge{__typename label}}}}
     "#);
 }
@@ -441,7 +441,7 @@ async fn inaccessible_type_in_a_list_gives_one_null_patch() {
         .await;
     assert_snapshot!(parts, @r#"
     {"data":{"categories":[{"id":"1"},{"id":"2"},{"id":"3"}]},"pending":[{"id":"0","path":["categories",0],"label":"hidden"},{"id":"1","path":["categories",1],"label":"hidden"},{"id":"2","path":["categories",2],"label":"hidden"}],"hasNext":true}
-    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["categories",0]}]},{"id":"1","errors":[{"message":"Cannot return null for non-nullable field.","path":["categories",1]}]},{"id":"2","errors":[{"message":"Cannot return null for non-nullable field.","path":["categories",2]}]}]}
+    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field Category.badge.","path":["categories",0,"badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]},{"id":"1","errors":[{"message":"Cannot return null for non-nullable field Category.badge.","path":["categories",1,"badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]},{"id":"2","errors":[{"message":"Cannot return null for non-nullable field Category.badge.","path":["categories",2,"badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}]}
     products: {categories{id badge{__typename label}}}
     "#);
 }
@@ -470,7 +470,7 @@ async fn null_above_the_pending_path_drops_the_patch() {
         .await;
     assert_snapshot!(parts, @r#"
     {"data":{"catalog":{"shelf":{"title":"Garden","section":{"title":"Tools"}}}},"pending":[{"id":"0","path":["catalog","shelf","section"],"label":"hidden"}],"hasNext":true}
-    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["catalog","shelf","section"]}]}]}
+    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field Section.badge.","path":["catalog","shelf","section","badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}]}
     products: {catalog{shelf{title section{title badge{__typename label}}}}}
     "#);
 }

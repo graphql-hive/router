@@ -1627,9 +1627,84 @@ mod issues_e2e_tests {
         // `email: String!` is `null`, so it bubbles `email -> user -> Order`, then all the way up to `data`.
         insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
         {
-          "data": null
+          "data": null,
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field User.email.",
+              "path": [
+                "orders",
+                0,
+                "user",
+                "email"
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
+    }
+
+    #[ntex::test]
+    /// Same as above, but `users` says why the entity is null: its error is the one the client
+    /// gets, at the client's path, and the null needs no error of its own.
+    async fn subgraph_error_explains_the_null() {
+        let mut server = mockito::Server::new_async().await;
+        let host = server.host_with_port();
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                  supergraph:
+                    source: file
+                    path: src/issues/supergraph.1110.graphql
+                  override_subgraph_urls:
+                    subgraphs:
+                      orders:
+                        url: "http://{host}/orders"
+                      users:
+                        url: "http://{host}/users"
+                  "#
+            ))
+            .build()
+            .start()
+            .await;
+
+        let _orders = server
+            .mock("POST", "/orders")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"data":{"orders":[{"id":"1","user":{"__typename":"User","id":"5"}}]}}"#)
+            .create();
+        let _users = server
+            .mock("POST", "/users")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"data":{"_entities":[null]},"errors":[{"message":"no such user","path":["_entities",0,"email"]}]}"#,
+            )
+            .create();
+
+        let res = router
+            .send_graphql_request("{ orders { id user { id name email } } }", None, None)
+            .await;
+        assert!(res.status().is_success(), "Expected 200 OK");
+
+        let body: serde_json::Value = serde_json::from_str(&res.string_body().await).unwrap();
+        assert_eq!(body["data"], serde_json::Value::Null, "{body}");
+        // the message is masked, the code says it's the subgraph's
+        let errors = body["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{body}");
+        assert_eq!(
+            errors[0]["extensions"]["code"], "DOWNSTREAM_SERVICE_ERROR",
+            "{body}"
+        );
+        assert_eq!(
+            errors[0]["path"],
+            serde_json::json!(["orders", 0, "user", "email"]),
+            "{body}"
+        );
     }
 
     #[ntex::test]
@@ -1683,7 +1758,20 @@ mod issues_e2e_tests {
                 3
               ]
             ]
-          }
+          },
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Query.grid.",
+              "path": [
+                "grid",
+                0,
+                1
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }
@@ -1798,7 +1886,20 @@ mod issues_e2e_tests {
                 ]
               ]
             ]
-          }
+          },
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Query.cube.",
+              "path": [
+                "cube",
+                0,
+                1
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }
@@ -1870,7 +1971,22 @@ mod issues_e2e_tests {
                 ]
               }
             ]
-          }
+          },
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Product.measurements.",
+              "path": [
+                "products",
+                0,
+                "measurements",
+                0,
+                1
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
 
@@ -1878,12 +1994,22 @@ mod issues_e2e_tests {
             .send_graphql_request("{ productsNoNulls { id measurements } }", None, None)
             .await;
         assert!(res.status().is_success(), "Expected 200 OK");
-        // Product 1's `null` bubbles `Int! -> inner list -> outer list -> measurements ->
-        // Product`, collapsing it to `null` (kept, since the list element is nullable).
-        // Product 2 is unaffected.
+        // the mock has no `productsNoNulls`, so the non-null root field is missing and `data`
+        // goes null, with the error pointing at that field
         insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
         {
-          "data": null
+          "data": null,
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Query.productsNoNulls.",
+              "path": [
+                "productsNoNulls"
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }
@@ -2453,7 +2579,20 @@ mod issues_e2e_tests {
                 "caption": "beach"
               }
             ]
-          }
+          },
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Photo.caption.",
+              "path": [
+                "feedNullable",
+                0,
+                "caption"
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }
@@ -2796,7 +2935,20 @@ mod issues_e2e_tests {
         assert!(res.status().is_success(), "Expected 200 OK");
         insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
         {
-          "data": null
+          "data": null,
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Photo.caption.",
+              "path": [
+                "feed",
+                0,
+                "caption"
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }

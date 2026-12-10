@@ -17,6 +17,18 @@ pub struct Layout {
     pub dups: u16,
     /// The `@defer` fragments written right in this object
     pub anchors: Box<[Anchor]>,
+    /// (entry, field name) for the entries whose key is an alias: null errors name the field
+    pub aliased: Box<[(u16, Box<str>)]>,
+}
+
+impl Layout {
+    /// The field name of entry `i`, its key when it isn't aliased
+    pub fn field_name<'a>(&'a self, i: usize, e: &'a Entry) -> &'a str {
+        match self.aliased.iter().find(|a| a.0 as usize == i) {
+            Some(a) => &a.1,
+            None => e.response_key(),
+        }
+    }
 }
 
 /// A `@defer` fragment in an object: each object it applies to is one deferred part
@@ -314,9 +326,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             entries: Box::new([]),
             dups: 0,
             anchors,
+            aliased: Box::new([]),
         });
         ents.clear();
         placed.clear();
+        let mut aliased: Vec<(u32, &str)> = Vec::new();
         // each key once, with all its places in document order: (key, place) sorted. Entries
         // are put back in place order at the end, so the keys' order here doesn't matter.
         by_key.clear();
@@ -568,7 +582,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 else {
                     continue;
                 };
+                // the root's introspection fields have no name in the schema
+                let alias = s
+                    .names
+                    .names
+                    .get(f.name as usize)
+                    .copied()
+                    .filter(|&n| n != name);
                 for &i in places.iter().take(written) {
+                    if let Some(a) = alias {
+                        aliased.push((ents.len() as u32, a));
+                    }
                     let mut e = template.clone_entry();
                     e.cond = occ[i].1;
                     e.types = guard;
@@ -579,7 +603,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
         }
         placed.sort_unstable();
+        // entries move to place order: their aliases go with them
+        let aliased: Box<[(u16, Box<str>)]> = placed
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &(_, x))| {
+                let a = aliased.iter().find(|a| a.0 == x)?;
+                Some((at as u16, a.1.into()))
+            })
+            .collect();
         let l = &mut self.layouts[id as usize];
+        l.aliased = aliased;
         l.entries = placed
             .iter()
             .map(|&(_, x)| ents[x as usize].take().unwrap())
