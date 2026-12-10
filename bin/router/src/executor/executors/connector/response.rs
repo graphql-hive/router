@@ -65,7 +65,12 @@ pub(super) async fn read_http_body(
 }
 
 pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, String> {
-    if body.is_empty() {
+    if body.is_empty()
+        || headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+            == Some(0)
+    {
         return Ok(Value::Null);
     }
     let media = headers
@@ -218,5 +223,28 @@ mod tests {
         assert_eq!(decode(&headers, b"true").unwrap(), json!(true));
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
         assert_eq!(decode(&headers, b"opaque").unwrap(), Value::Null);
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-amz-json-1.0"),
+        );
+        assert_eq!(decode(&headers, br#"{"ok":true}"#).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn raw_selection_maps_plain_text_and_empty_responses() {
+        use crate::query_planner::connectors::{mapping::Selection, ConnectVersion};
+
+        let selection = Selection::parse("$", ConnectVersion::V0_3).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        let map = |headers: &HeaderMap, body: &[u8]| {
+            selection
+                .apply(&decode(headers, body).unwrap(), &Variables::new())
+                .0
+        };
+        assert_eq!(map(&headers, b"plain text"), Some(json!("plain text")));
+        assert_eq!(map(&headers, b""), Some(Value::Null));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        assert_eq!(map(&headers, b"ignored"), Some(Value::Null));
     }
 }
