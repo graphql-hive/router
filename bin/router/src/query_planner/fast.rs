@@ -234,7 +234,6 @@ impl<'s> FastSchema<'s> {
         &self,
         query: &str,
         name: Option<&str>,
-        supergraph: &SupergraphState,
         labels: u64,
         flat_defer: bool,
         denied: Option<op::Denied<'_>>,
@@ -242,9 +241,9 @@ impl<'s> FastSchema<'s> {
         parsed: Option<&super::planner::doc::Parsed>,
     ) -> Result<display::FetchPlan, String> {
         let args = (query, name, labels, flat_defer, denied, rejected, parsed);
-        self.with_plan(supergraph, args, &|_| usize::MAX, |_, p, reqs, _| {
+        self.with_requests(args, &|_| usize::MAX, |_, p, reqs| {
             if flat_defer {
-                return display::fetch_plan(p, reqs, None);
+                return Ok(display::fetch_plan(p, reqs, None));
             }
             let selections = defer_layout(p).display.parts;
             let defers: Vec<display::DeferInfo> = p
@@ -261,7 +260,7 @@ impl<'s> FastSchema<'s> {
                     }
                 })
                 .collect();
-            display::fetch_plan(p, reqs, Some(&defers))
+            Ok(display::fetch_plan(p, reqs, Some(&defers)))
         })
     }
 
@@ -298,9 +297,23 @@ impl<'s> FastSchema<'s> {
     fn with_plan<R>(
         &self,
         supergraph: &SupergraphState,
-        (query, name, labels, flat_defer, denied, rejected, parsed): PlanArgs<'_>,
+        args: PlanArgs<'_>,
         max_aliases: &dyn Fn(&str) -> usize,
         then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request], QueryPlan<Planning>) -> R,
+    ) -> Result<R, String> {
+        let flat_defer = args.3;
+        self.with_requests(args, max_aliases, |s, p, requests| {
+            let plan = plan_nodes(s, p, requests, flat_defer, supergraph)?;
+            Ok(then(s, p, requests, plan))
+        })
+    }
+
+    /// The planner's plan and requests for `exposed_plan`'s arguments, handed to `then`
+    fn with_requests<R>(
+        &self,
+        (query, name, labels, _, denied, rejected, parsed): PlanArgs<'_>,
+        max_aliases: &dyn Fn(&str) -> usize,
+        then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request]) -> Result<R, String>,
     ) -> Result<R, String> {
         let no = |why: &str| Err(why.to_string());
         let held;
@@ -334,168 +347,173 @@ impl<'s> FastSchema<'s> {
         // the planner reads context values only in entity fetches
         debug_assert!(p.fetches.iter().all(|x| x.ctx.is_empty() || x.is_entity()));
         let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
+        then(s, &p, &requests)
+    }
+}
 
-        // the request each fetch went into
-        let mut owner = vec![0u32; p.fetches.len()];
-        for (i, r) in requests.iter().enumerate() {
-            for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
-                owner[f as usize] = i as u32;
+/// The router's plan nodes for the planner's `p` and its `requests`
+fn plan_nodes(
+    s: &schema::Schema,
+    p: &plan::Plan,
+    requests: &[print::Request],
+    flat_defer: bool,
+    supergraph: &SupergraphState,
+) -> Result<QueryPlan<Planning>, String> {
+    // the request each fetch went into
+    let mut owner = vec![0u32; p.fetches.len()];
+    for (i, r) in requests.iter().enumerate() {
+        for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
+            owner[f as usize] = i as u32;
+        }
+    }
+    let id = |i: u32| FetchId(i + 1);
+    // a request runs when one of its fetches can, under a parent that runs (requests come
+    // after the ones they read). One that never runs is left out, like the router does.
+    let mut runs = vec![false; requests.len()];
+    for (i, r) in requests.iter().enumerate() {
+        runs[i] = r.aliases.iter().flat_map(|a| &a.fetches).any(|&f| {
+            let parent = p.fetches[f as usize].parent;
+            run_if(p, &[f]).is_some()
+                && (parent == schema::NONE
+                    || owner[parent as usize] as usize == i
+                    || runs[owner[parent as usize] as usize])
+        });
+    }
+
+    let mut waves: Vec<(u32, Vec<PlanNode<Planning>>)> = Vec::new();
+    for (i, r) in requests.iter().enumerate() {
+        if !runs[i] {
+            continue;
+        }
+        let i = i as u32;
+        let first = &p.fetches[r.aliases[0].fetches[0] as usize];
+        let mut depends_on = FetchIdList::new();
+        for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
+            let x = &p.fetches[f as usize];
+            for &d in std::iter::once(&x.parent).chain(&x.deps) {
+                if d == schema::NONE || owner[d as usize] == i || !runs[owner[d as usize] as usize]
+                {
+                    continue;
+                }
+                let d = id(owner[d as usize]);
+                if !depends_on.contains(&d) {
+                    depends_on.push(d);
+                }
             }
         }
-        let id = |i: u32| FetchId(i + 1);
-        // a request runs when one of its fetches can, under a parent that runs (requests come
-        // after the ones they read). One that never runs is left out, like the router does.
-        let mut runs = vec![false; requests.len()];
-        for (i, r) in requests.iter().enumerate() {
-            runs[i] = r.aliases.iter().flat_map(|a| &a.fetches).any(|&f| {
-                let parent = p.fetches[f as usize].parent;
-                run_if(&p, &[f]).is_some()
-                    && (parent == schema::NONE
-                        || owner[parent as usize] as usize == i
-                        || runs[owner[parent as usize] as usize])
-            });
+        let at_root = !r.entity && !first.query;
+        // a mutation field starts once everything before it is done, its whole value
+        // included: the planner gives it the wave after all of that
+        if at_root && p.op.mutation {
+            for (j, earlier) in requests[..i as usize].iter().enumerate() {
+                let j = id(j as u32);
+                if earlier.wave < r.wave && !depends_on.contains(&j) {
+                    depends_on.push(j);
+                }
+            }
         }
 
-        let mut waves: Vec<(u32, Vec<PlanNode<Planning>>)> = Vec::new();
-        for (i, r) in requests.iter().enumerate() {
-            if !runs[i] {
-                continue;
-            }
-            let i = i as u32;
-            let first = &p.fetches[r.aliases[0].fetches[0] as usize];
-            let mut depends_on = FetchIdList::new();
-            for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
-                let x = &p.fetches[f as usize];
-                for &d in std::iter::once(&x.parent).chain(&x.deps) {
-                    if d == schema::NONE
-                        || owner[d as usize] == i
-                        || !runs[owner[d as usize] as usize]
-                    {
-                        continue;
-                    }
-                    let d = id(owner[d as usize]);
-                    if !depends_on.contains(&d) {
-                        depends_on.push(d);
-                    }
-                }
-            }
-            let at_root = !r.entity && !first.query;
-            // a mutation field starts once everything before it is done, its whole value
-            // included: the planner gives it the wave after all of that
-            if at_root && op.mutation {
-                for (j, earlier) in requests[..i as usize].iter().enumerate() {
-                    let j = id(j as u32);
-                    if earlier.wave < r.wave && !depends_on.contains(&j) {
-                        depends_on.push(j);
-                    }
-                }
-            }
-
-            let service_name = s.sg_names[r.sg as usize].to_string();
-            let node = if !r.entity {
-                let document = document(&r.text).ok_or(UNREADABLE)?;
-                let root = supergraph.expect_root_type_name(Some(&kind(&document)));
-                let mut fetch =
-                    fetch_node(id(i), service_name, document, root, depends_on, supergraph);
-                fetch.run_if = run_if(&p, &r.aliases[0].fetches).flatten();
-                if at_root && op.subscription {
-                    // first in the plan: the executor runs what follows it on each event
-                    PlanNode::Subscription(Box::new(SubscriptionNode { primary: fetch }))
-                } else if at_root {
-                    PlanNode::Fetch(Box::new(fetch))
-                } else {
-                    // a root query merged in at a path
-                    PlanNode::Flatten(FlattenNode {
-                        path: path(&p, first.path),
-                        node: Box::new(PlanNode::Fetch(Box::new(fetch))),
-                    })
-                }
-            } else if r.aliases.len() == 1 && r.aliases[0].fetches.len() == 1 {
-                let document = document(&r.text).ok_or(UNREADABLE)?;
-                let mut fetch =
-                    fetch_node(id(i), service_name, document, "", depends_on, supergraph);
-                let requires = requires(&p, &r.aliases[0].fetches).ok_or(REQUIRES)?;
-                fetch.requires = Some(RequiresSelectionSet::from(&requires));
-                fetch.run_if = run_if(&p, &r.aliases[0].fetches).flatten();
-                fetch.input_rewrites = input_rewrites(&p, &r.aliases[0].fetches);
-                fetch.context = context(&p, &r.aliases[0].fetches);
+        let service_name = s.sg_names[r.sg as usize].to_string();
+        let node = if !r.entity {
+            let document = document(&r.text).ok_or(UNREADABLE)?;
+            let root = supergraph.expect_root_type_name(Some(&kind(&document)));
+            let mut fetch = fetch_node(id(i), service_name, document, root, depends_on, supergraph);
+            fetch.run_if = run_if(p, &r.aliases[0].fetches).flatten();
+            if at_root && p.op.subscription {
+                // first in the plan: the executor runs what follows it on each event
+                PlanNode::Subscription(Box::new(SubscriptionNode { primary: fetch }))
+            } else if at_root {
+                PlanNode::Fetch(Box::new(fetch))
+            } else {
+                // a root query merged in at a path
                 PlanNode::Flatten(FlattenNode {
-                    path: path(&p, first.path),
+                    path: path(p, first.path),
                     node: Box::new(PlanNode::Fetch(Box::new(fetch))),
                 })
+            }
+        } else if r.aliases.len() == 1 && r.aliases[0].fetches.len() == 1 {
+            let document = document(&r.text).ok_or(UNREADABLE)?;
+            let mut fetch = fetch_node(id(i), service_name, document, "", depends_on, supergraph);
+            let requires = requires(p, &r.aliases[0].fetches).ok_or(REQUIRES)?;
+            fetch.requires = Some(RequiresSelectionSet::from(&requires));
+            fetch.run_if = run_if(p, &r.aliases[0].fetches).flatten();
+            fetch.input_rewrites = input_rewrites(p, &r.aliases[0].fetches);
+            fetch.context = context(p, &r.aliases[0].fetches);
+            PlanNode::Flatten(FlattenNode {
+                path: path(p, first.path),
+                node: Box::new(PlanNode::Fetch(Box::new(fetch))),
+            })
+        } else {
+            // one alias at several paths is written as a single `_entities` call
+            let text = if r.aliases.len() == 1 {
+                let reps = p.batch_reps_name(0);
+                r.text
+                    .replacen("$representations:", &format!("${reps}:"), 1)
+                    .replacen(
+                        "_entities(representations:$representations)",
+                        &format!("_e0:_entities(representations:${reps})"),
+                        1,
+                    )
             } else {
-                // one alias at several paths is written as a single `_entities` call
-                let text = if r.aliases.len() == 1 {
-                    let reps = p.batch_reps_name(0);
-                    r.text
-                        .replacen("$representations:", &format!("${reps}:"), 1)
-                        .replacen(
-                            "_entities(representations:$representations)",
-                            &format!("_e0:_entities(representations:${reps})"),
-                            1,
-                        )
-                } else {
-                    r.text.clone()
-                };
-                let document = document(&text).ok_or(UNREADABLE)?;
-                let fetch = fetch_node(id(i), service_name, document, "", depends_on, supergraph);
-                let mut aliases = Vec::with_capacity(r.aliases.len());
-                for (a, alias) in r.aliases.iter().enumerate() {
-                    let mut merge_paths: Vec<FlattenNodePath> = Vec::new();
-                    for &f in &alias.fetches {
-                        let at = path(&p, p.fetches[f as usize].path);
-                        if !merge_paths.contains(&at) {
-                            merge_paths.push(at);
-                        }
-                    }
-                    let name = format!("_e{a}");
-                    // an alias that never runs stays in the operation: no group holds for it, so
-                    // it sends no representations
-                    let run_if = run_if(&p, &alias.fetches).unwrap_or(Some(Vec::new()));
-                    aliases.push(EntityBatchAlias {
-                        alias: name,
-                        representations_variable_name: p.batch_reps_name(a),
-                        merge_paths: merge_paths.into(),
-                        requires: RequiresSelectionSet::from(
-                            &requires(&p, &alias.fetches).ok_or(REQUIRES)?,
-                        ),
-                        input_rewrites: input_rewrites(&p, &alias.fetches),
-                        output_rewrites: None,
-                        context: context(&p, &alias.fetches),
-                        run_if,
-                        entity_reuse: None,
-                    });
-                }
-                PlanNode::BatchFetch(Box::new(BatchFetchNode {
-                    id: fetch.id,
-                    service_name: fetch.service_name,
-                    variable_usages: fetch.variable_usages,
-                    operation_kind: fetch.operation_kind,
-                    operation: fetch.operation,
-                    custom_scalar_paths: fetch.custom_scalar_paths,
-                    entity_batch: EntityBatch { aliases },
-                    defer: None,
-                    depends_on: fetch.depends_on,
-                    completes: FetchIdList::from_slice(&[fetch.id]),
-                }))
+                r.text.clone()
             };
-            let mut node = node;
-            if !flat_defer && r.defer != schema::NONE {
-                set_defer(&mut node, DeferId::from_index(r.defer as usize));
+            let document = document(&text).ok_or(UNREADABLE)?;
+            let fetch = fetch_node(id(i), service_name, document, "", depends_on, supergraph);
+            let mut aliases = Vec::with_capacity(r.aliases.len());
+            for (a, alias) in r.aliases.iter().enumerate() {
+                let mut merge_paths: Vec<FlattenNodePath> = Vec::new();
+                for &f in &alias.fetches {
+                    let at = path(p, p.fetches[f as usize].path);
+                    if !merge_paths.contains(&at) {
+                        merge_paths.push(at);
+                    }
+                }
+                let name = format!("_e{a}");
+                // an alias that never runs stays in the operation: no group holds for it, so
+                // it sends no representations
+                let run_if = run_if(p, &alias.fetches).unwrap_or(Some(Vec::new()));
+                aliases.push(EntityBatchAlias {
+                    alias: name,
+                    representations_variable_name: p.batch_reps_name(a),
+                    merge_paths: merge_paths.into(),
+                    requires: RequiresSelectionSet::from(
+                        &requires(p, &alias.fetches).ok_or(REQUIRES)?,
+                    ),
+                    input_rewrites: input_rewrites(p, &alias.fetches),
+                    output_rewrites: None,
+                    context: context(p, &alias.fetches),
+                    run_if,
+                    entity_reuse: None,
+                });
             }
-            match waves.last_mut() {
-                Some((wave, nodes)) if *wave == r.wave => nodes.push(node),
-                _ => waves.push((r.wave, vec![node])),
-            }
+            PlanNode::BatchFetch(Box::new(BatchFetchNode {
+                id: fetch.id,
+                service_name: fetch.service_name,
+                variable_usages: fetch.variable_usages,
+                operation_kind: fetch.operation_kind,
+                operation: fetch.operation,
+                custom_scalar_paths: fetch.custom_scalar_paths,
+                entity_batch: EntityBatch { aliases },
+                defer: None,
+                depends_on: fetch.depends_on,
+                completes: FetchIdList::from_slice(&[fetch.id]),
+            }))
+        };
+        let mut node = node;
+        if !flat_defer && r.defer != schema::NONE {
+            set_defer(&mut node, DeferId::from_index(r.defer as usize));
         }
-        let nodes = waves
-            .into_iter()
-            .map(|(_, nodes)| PlanNode::parallel(nodes))
-            .collect::<Vec<_>>();
-        let node = (!nodes.is_empty()).then(|| PlanNode::sequence(nodes));
-        let plan = QueryPlan::new(node).map_err(|e| e.to_string())?;
-        Ok(then(s, &p, &requests, plan))
+        match waves.last_mut() {
+            Some((wave, nodes)) if *wave == r.wave => nodes.push(node),
+            _ => waves.push((r.wave, vec![node])),
+        }
     }
+    let nodes = waves
+        .into_iter()
+        .map(|(_, nodes)| PlanNode::parallel(nodes))
+        .collect::<Vec<_>>();
+    let node = (!nodes.is_empty()).then(|| PlanNode::sequence(nodes));
+    QueryPlan::new(node).map_err(|e| e.to_string())
 }
 
 const UNREADABLE: &str = "the router can't read its own subgraph operation back";
@@ -1088,10 +1106,9 @@ mod tests {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
         let fast = FastSchema::new(&sdl).unwrap();
-        let state = read_supergraph_state(path);
         let show = |query| {
             let plan = fast
-                .exposed_plan(query, None, &state, 0, false, None, &[], None)
+                .exposed_plan(query, None, 0, false, None, &[], None)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };
@@ -1135,9 +1152,8 @@ mod tests {
         let show = |path: &str, query: &str| {
             let sdl = std::fs::read_to_string(path).unwrap();
             let fast = FastSchema::new(&sdl).unwrap();
-            let state = read_supergraph_state(path);
             let plan = fast
-                .exposed_plan(query, None, &state, 0, false, None, &[], None)
+                .exposed_plan(query, None, 0, false, None, &[], None)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };
