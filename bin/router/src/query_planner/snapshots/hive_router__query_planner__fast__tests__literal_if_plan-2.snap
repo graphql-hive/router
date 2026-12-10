@@ -1,10 +1,9 @@
 ---
 source: bin/router/src/query_planner/fast.rs
-assertion_line: 890
 expression: "plan(\"query($x: Boolean!) { me { name ... @include(if: $x) { reviews @skip(if: $x) { product { name } } } } }\")"
 ---
 QueryPlan {
   Fetch(service: "accounts") {
-    query($x:Boolean!){me{name ...on User @include(if: $x){__typename id}}}
+    query($x:Boolean!){me{name ...on User @include(if:$x){__typename id}}}
   },
 },

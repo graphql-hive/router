@@ -1,9 +1,6 @@
 use crate::query_planner::ast::requires::RequiresSelectionSet;
+use crate::query_planner::planner::doc::{Doc, Range as DocRange, Sel};
 use crate::query_planner::{
-    ast::{
-        document::Document, fragment::FragmentDefinition, operation::split_group,
-        selection_item::SelectionItem, selection_set::SelectionSet,
-    },
     state::supergraph_state::{OperationKind, SupergraphState},
     utils::pretty_display::{get_indent, PrettyDisplay},
 };
@@ -330,20 +327,11 @@ pub struct CustomScalarPaths {
     pub children: BTreeMap<String, CustomScalarPaths>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
-    /// Set on the paths of a context-aliased request, where every key here has a group number
-    /// added, so `_entities_3` reads the paths of `_entities`
-    #[serde(skip)]
-    pub group_suffixed: bool,
 }
 
 impl CustomScalarPaths {
     /// The paths under `key`.
     pub fn child(&self, key: &str) -> Option<&Self> {
-        let key = if self.group_suffixed {
-            split_group(key)?.0
-        } else {
-            key
-        };
         self.children.get(key)
     }
 
@@ -395,143 +383,99 @@ impl CustomScalarPathState {
         }
 
         let terminal = self.custom_scalar_seen && !self.standard_scalar_seen && children.is_empty();
-        let paths = CustomScalarPaths {
-            children,
-            terminal,
-            group_suffixed: false,
-        };
+        let paths = CustomScalarPaths { children, terminal };
 
         (!paths.is_empty()).then_some(paths)
     }
 }
 
-/// Marks what `selections` read under `node`, the state at their spot in the response.
-/// `fragments` are the document's, for its fragment spreads.
+/// Marks what `set` reads under `node`, the state at its spot in the response
 fn collect_custom_scalar_path_state(
     node: &mut CustomScalarPathState,
     parent_type_name: &str,
-    selections: &SelectionSet,
-    fragments: &[FragmentDefinition],
+    doc: &Doc,
+    set: DocRange,
     supergraph: &SupergraphState,
 ) {
     let Some(parent_def) = supergraph.definitions.get(parent_type_name) else {
         return;
     };
-
     let parent_fields = parent_def.fields();
-
-    for item in &selections.items {
-        match item {
-            SelectionItem::Field(field) => {
-                let Some(field_def) = parent_fields.get(field.name.as_str()) else {
+    for &sel in doc.set(set) {
+        match sel {
+            Sel::Field(i) => {
+                let field = &doc.fields[i as usize];
+                let Some(field_def) = parent_fields.get(field.name) else {
                     continue;
                 };
-
                 let field_type_name = field_def.field_type.inner();
-                let child = node.child(field.selection_identifier());
-
+                let child = node.child(field.alias.unwrap_or(field.name));
                 if supergraph.is_custom_scalar_type(field_type_name) {
                     child.custom_scalar_seen = true;
-                } else {
-                    child.standard_scalar_seen = true;
-
-                    if !field.selections.is_empty() {
-                        collect_custom_scalar_path_state(
-                            child,
-                            field_type_name,
-                            &field.selections,
-                            fragments,
-                            supergraph,
-                        );
-                    }
+                    continue;
                 }
-            }
-            SelectionItem::InlineFragment(fragment) => {
+                child.standard_scalar_seen = true;
                 collect_custom_scalar_path_state(
-                    node,
-                    &fragment.type_condition,
-                    &fragment.selections,
-                    fragments,
+                    child,
+                    field_type_name,
+                    doc,
+                    field.set,
                     supergraph,
                 );
             }
-            SelectionItem::FragmentSpread(name) => {
-                if let Some(fragment) = fragments.iter().find(|f| f.name == *name) {
-                    collect_custom_scalar_path_state(
-                        node,
-                        &fragment.type_condition,
-                        &fragment.selection_set,
-                        fragments,
-                        supergraph,
-                    );
+            Sel::Inline(i) => {
+                let inline = &doc.inlines[i as usize];
+                let ty = inline.cond.unwrap_or(parent_type_name);
+                collect_custom_scalar_path_state(node, ty, doc, inline.set, supergraph);
+            }
+            Sel::Spread(i) => {
+                let name = doc.spreads[i as usize].name;
+                if let Some(frag) = doc.frags.iter().find(|f| f.name == name) {
+                    collect_custom_scalar_path_state(node, frag.cond, doc, frag.set, supergraph);
                 }
             }
         }
     }
 }
 
-/// A dedicated function to produce custom scalar paths based on a `_entities` selection set.
-///
-/// Why? The regular `custom_scalar_paths_for_type_selection` requires a starting type name,
-/// which is not available for `_entities` selections.
-///
-/// The entity calls are always built from top-level `... on Type` fragments,
-/// so the starting type name is not needed.
-///
-/// Each fragment is visited using its own type condition.
-pub fn custom_scalar_paths_for_entities_selection(
-    selection_set: &SelectionSet,
-    supergraph: &SupergraphState,
-) -> Option<CustomScalarPaths> {
-    let mut state = CustomScalarPathState::default();
-
-    for item in &selection_set.items {
-        if let SelectionItem::InlineFragment(fragment) = item {
-            collect_custom_scalar_path_state(
-                &mut state,
-                &fragment.type_condition,
-                &fragment.selections,
-                &[],
-                supergraph,
-            );
-        }
-    }
-
-    state.into_custom_scalar_paths()
-}
-
-/// The custom scalar paths of a whole written-out `document`, fragments included. A root fetch
+/// The custom scalar paths of a whole written-out operation, fragments included. A root fetch
 /// starts at `root_type_name`; without one, each root field is an `_entities` call, read through
 /// the type conditions of its fragments.
 pub fn custom_scalar_paths_for_document(
-    document: &Document,
+    doc: &Doc,
     root_type_name: Option<&str>,
     supergraph: &SupergraphState,
 ) -> Option<CustomScalarPaths> {
     let mut state = CustomScalarPathState::default();
-    let (selections, fragments) = (&document.operation.selection_set, &document.fragments);
+    let set = doc.ops.first()?.set;
     if let Some(root) = root_type_name {
-        collect_custom_scalar_path_state(&mut state, root, selections, fragments, supergraph);
+        collect_custom_scalar_path_state(&mut state, root, doc, set, supergraph);
         return state.into_custom_scalar_paths();
     }
-    for item in &selections.items {
-        let SelectionItem::Field(field) = item else {
+    for &sel in doc.set(set) {
+        let Sel::Field(i) = sel else {
             continue;
         };
-        let node = state.child(field.selection_identifier());
+        let field = &doc.fields[i as usize];
+        let node = state.child(field.alias.unwrap_or(field.name));
         // `_Entity`-like position, every item is a typed fragment or a spread
-        for item in &field.selections.items {
-            let (type_name, set) = match item {
-                SelectionItem::InlineFragment(f) => (&f.type_condition, &f.selections),
-                SelectionItem::FragmentSpread(name) => {
-                    match fragments.iter().find(|f| f.name == *name) {
-                        Some(f) => (&f.type_condition, &f.selection_set),
+        for &sel in doc.set(field.set) {
+            let (type_name, set) = match sel {
+                Sel::Inline(i) => {
+                    let inline = &doc.inlines[i as usize];
+                    let Some(cond) = inline.cond else { continue };
+                    (cond, inline.set)
+                }
+                Sel::Spread(i) => {
+                    let name = doc.spreads[i as usize].name;
+                    match doc.frags.iter().find(|f| f.name == name) {
+                        Some(f) => (f.cond, f.set),
                         None => continue,
                     }
                 }
-                SelectionItem::Field(_) => continue,
+                Sel::Field(_) => continue,
             };
-            collect_custom_scalar_path_state(node, type_name, set, fragments, supergraph);
+            collect_custom_scalar_path_state(node, type_name, doc, set, supergraph);
         }
     }
     state.into_custom_scalar_paths()
@@ -922,12 +866,12 @@ mod stored_size_tests {
             // keep no dependency ids, the plan's schedule has them by position. `defer` is an
             // `Option<DeferId>`
             // +16 B for the operation's cached APQ hash
-            ("FetchNode", size_of::<FetchNode>(), 288),
-            ("BatchFetchNode", size_of::<BatchFetchNode>(), 184),
+            ("FetchNode", size_of::<FetchNode>(), 280),
+            ("BatchFetchNode", size_of::<BatchFetchNode>(), 176),
             (
                 "SubgraphFetchOperation",
                 size_of::<crate::query_planner::ast::operation::SubgraphFetchOperation>(),
-                56,
+                48,
             ),
         ] {
             assert_eq!(

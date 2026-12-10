@@ -1,6 +1,5 @@
 ---
 source: bin/router/src/query_planner/fast.rs
-assertion_line: 1017
 expression: "show(\"../../e2e/supergraph.graphql\",\n\"subscription { reviewAdded { body product { name } } }\",)"
 ---
 {
@@ -30,7 +29,7 @@ expression: "show(\"../../e2e/supergraph.graphql\",\n\"subscription { reviewAdde
           "kind": "Fetch",
           "serviceName": "products",
           "operationKind": "query",
-          "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}}",
+          "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}}",
           "requires": [
             {
               "kind": "InlineFragment",

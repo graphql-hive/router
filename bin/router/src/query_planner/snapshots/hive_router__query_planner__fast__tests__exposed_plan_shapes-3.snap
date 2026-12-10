@@ -1,6 +1,5 @@
 ---
 source: bin/router/src/query_planner/fast.rs
-assertion_line: 1025
 expression: "show(\"fixture/tests/simple-interface-object.supergraph.graphql\",\n\"{ users { id username } }\",)"
 ---
 {
@@ -12,7 +11,7 @@ expression: "show(\"fixture/tests/simple-interface-object.supergraph.graphql\",\
         "kind": "Fetch",
         "serviceName": "a",
         "operationKind": "query",
-        "operation": "{users{__typename id}}"
+        "operation": "{users{id __typename}}"
       },
       {
         "kind": "Flatten",
@@ -26,7 +25,7 @@ expression: "show(\"fixture/tests/simple-interface-object.supergraph.graphql\",\
           "kind": "Fetch",
           "serviceName": "b",
           "operationKind": "query",
-          "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{username}}}",
+          "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on NodeWithName{username}}}",
           "requires": [
             {
               "kind": "InlineFragment",

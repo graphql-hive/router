@@ -4,6 +4,6 @@ expression: "plan(r#\"mutation { create(name: \"x\") { id name } double: multipl
 ---
 QueryPlan {
   Fetch(service: "a") {
-    mutation{create(name: "x"){id name} double: multiply(by: 2)}
+    mutation{create(name:"x"){id name} double:multiply(by:2)}
   },
 },

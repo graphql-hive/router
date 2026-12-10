@@ -17,6 +17,7 @@ use serde::{
     Serialize,
 };
 
+use crate::query_planner::planner::doc::{Doc, Range, Sel};
 use crate::query_planner::{
     ast::{
         selection_item::SelectionItem,
@@ -208,6 +209,80 @@ impl From<&SelectionSet> for RequiresSelectionSet {
             nodes: builder.nodes.into_boxed_slice(),
             root_len: roots.len,
         }
+    }
+}
+
+impl RequiresSelectionSet {
+    /// The selections of `set` in `doc`: fields (aliased or not) and typed inline fragments.
+    /// `None` for what requires don't have: a fragment spread, an untyped inline fragment or a
+    /// directive.
+    pub fn from_doc(doc: &Doc, set: Range) -> Option<Self> {
+        let mut names: Vec<Box<str>> = Vec::new();
+        let mut nodes: Vec<StoredSelection> = Vec::new();
+        let mut pending: Vec<(usize, Range)> = Vec::new();
+        let mut intern = |value: &str| match names.iter().position(|n| &**n == value) {
+            Some(i) => NameId::new(i),
+            None => {
+                names.push(value.into());
+                NameId::new(names.len() - 1)
+            }
+        };
+        let mut append = |nodes: &mut Vec<StoredSelection>,
+                          pending: &mut Vec<(usize, Range)>,
+                          set: Range|
+         -> Option<SelectionRange> {
+            let start = u32::try_from(nodes.len()).expect("node array outgrew u32");
+            for &sel in doc.set(set) {
+                if !doc.sel_dirs(sel).is_empty() {
+                    return None;
+                }
+                let at = nodes.len();
+                let (node, children) = match sel {
+                    Sel::Field(i) => {
+                        let field = &doc.fields[i as usize];
+                        let node = StoredSelection::Field {
+                            name: intern(field.name),
+                            alias: field.alias.map(&mut intern),
+                            children: SelectionRange::default(),
+                            omit_from_response: false,
+                        };
+                        (node, (field.set.0 < field.set.1).then_some(field.set))
+                    }
+                    Sel::Inline(i) => {
+                        let inline = &doc.inlines[i as usize];
+                        let node = StoredSelection::InlineFragment {
+                            type_condition: intern(inline.cond?),
+                            skip_if: None,
+                            include_if: None,
+                            children: SelectionRange::default(),
+                        };
+                        (node, Some(inline.set))
+                    }
+                    Sel::Spread(_) => return None,
+                };
+                nodes.push(node);
+                if let Some(children) = children {
+                    pending.push((at, children));
+                }
+            }
+            let end = u32::try_from(nodes.len()).expect("node array outgrew u32");
+            Some(SelectionRange {
+                start,
+                len: end - start,
+            })
+        };
+        let roots = append(&mut nodes, &mut pending, set)?;
+        let mut cursor = 0;
+        while let Some(&(at, set)) = pending.get(cursor) {
+            cursor += 1;
+            let children = append(&mut nodes, &mut pending, set)?;
+            nodes[at].set_children(children);
+        }
+        Some(Self {
+            names: names.into_boxed_slice(),
+            nodes: nodes.into_boxed_slice(),
+            root_len: roots.len,
+        })
     }
 }
 

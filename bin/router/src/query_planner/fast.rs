@@ -14,8 +14,8 @@ use crate::query_planner::planner::{cond, display, op, plan, print, schema};
 use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::query_planner::{
     ast::{
-        document::Document, from_doc, operation::PlanningFetchOperation,
-        requires::RequiresSelectionSet, selection_set::SelectionSet,
+        document::Document, from_doc, operation::SubgraphFetchOperation,
+        requires::RequiresSelectionSet,
     },
     federation_spec::join_field::JoinFieldDirective,
     federation_spec::join_field::OverrideLabel,
@@ -415,9 +415,10 @@ fn plan_nodes(
 
         let service_name = s.sg_names[r.sg as usize].to_string();
         let node = if !r.entity {
-            let document = document(&r.text).ok_or(UNREADABLE)?;
-            let root = supergraph.expect_root_type_name(Some(&kind(&document)));
-            let mut fetch = fetch_node(id(i), service_name, document, root, depends_on, supergraph);
+            let parsed = doc::parse(&r.text).map_err(|_| UNREADABLE)?;
+            let root = supergraph.expect_root_type_name(Some(&kind(&parsed)));
+            let mut fetch = fetch_node(id(i), service_name, &r.text, root, depends_on, supergraph)
+                .ok_or(UNREADABLE)?;
             fetch.run_if = run_if(p, &r.aliases[0].fetches).flatten();
             if at_root && p.op.subscription {
                 // first in the plan: the executor runs what follows it on each event
@@ -432,10 +433,9 @@ fn plan_nodes(
                 })
             }
         } else if r.aliases.len() == 1 && r.aliases[0].fetches.len() == 1 {
-            let document = document(&r.text).ok_or(UNREADABLE)?;
-            let mut fetch = fetch_node(id(i), service_name, document, "", depends_on, supergraph);
-            let requires = requires(p, &r.aliases[0].fetches).ok_or(REQUIRES)?;
-            fetch.requires = Some(RequiresSelectionSet::from(&requires));
+            let mut fetch = fetch_node(id(i), service_name, &r.text, "", depends_on, supergraph)
+                .ok_or(UNREADABLE)?;
+            fetch.requires = Some(requires(p, &r.aliases[0].fetches).ok_or(REQUIRES)?);
             fetch.run_if = run_if(p, &r.aliases[0].fetches).flatten();
             fetch.input_rewrites = input_rewrites(p, &r.aliases[0].fetches);
             fetch.context = context(p, &r.aliases[0].fetches);
@@ -457,8 +457,8 @@ fn plan_nodes(
             } else {
                 r.text.clone()
             };
-            let document = document(&text).ok_or(UNREADABLE)?;
-            let fetch = fetch_node(id(i), service_name, document, "", depends_on, supergraph);
+            let fetch = fetch_node(id(i), service_name, &text, "", depends_on, supergraph)
+                .ok_or(UNREADABLE)?;
             let mut aliases = Vec::with_capacity(r.aliases.len());
             for (a, alias) in r.aliases.iter().enumerate() {
                 let mut merge_paths: Vec<FlattenNodePath> = Vec::new();
@@ -476,9 +476,7 @@ fn plan_nodes(
                     alias: name,
                     representations_variable_name: p.batch_reps_name(a),
                     merge_paths: merge_paths.into(),
-                    requires: RequiresSelectionSet::from(
-                        &requires(p, &alias.fetches).ok_or(REQUIRES)?,
-                    ),
+                    requires: requires(p, &alias.fetches).ok_or(REQUIRES)?,
                     input_rewrites: input_rewrites(p, &alias.fetches),
                     output_rewrites: None,
                     context: context(p, &alias.fetches),
@@ -833,43 +831,43 @@ fn run_if(p: &plan::Plan, fetches: &[u32]) -> Option<Option<Vec<ConditionGroup>>
     }
 }
 
-fn kind(document: &Document) -> OperationKind {
-    document
-        .operation
-        .operation_kind
-        .clone()
-        .unwrap_or(OperationKind::Query)
+fn kind(document: &doc::Doc) -> OperationKind {
+    match document.ops.first().map(|op| op.kind) {
+        Some(doc::OpKind::Mutation) => OperationKind::Mutation,
+        Some(doc::OpKind::Subscription) => OperationKind::Subscription,
+        _ => OperationKind::Query,
+    }
 }
 
-/// A fetch of `document`. `root` is the type it starts at, empty for an entity call.
+/// A fetch that sends `text`. `root` is the type it starts at, empty for an entity call.
 fn fetch_node(
     id: FetchId,
     service_name: String,
-    document: Document,
+    text: &str,
     root: &str,
     depends_on: FetchIdList,
     supergraph: &SupergraphState,
-) -> FetchNode<Planning> {
+) -> Option<FetchNode<Planning>> {
+    let document = doc::parse(text).ok()?;
+    let op = document.ops.first()?;
     let variable_usages = document
-        .operation
-        .variable_definitions
+        .vars(op.vars)
         .iter()
-        .flatten()
-        .map(|v| v.name.clone())
-        .filter(|name| name != "representations" && !name.starts_with("__batch_reps_"))
+        .map(|v| v.name)
+        .filter(|name| *name != "representations" && !name.starts_with("__batch_reps_"))
+        .map(String::from)
         .collect::<std::collections::BTreeSet<_>>();
     let root = (!root.is_empty()).then_some(root);
     let custom_scalar_paths = custom_scalar_paths_for_document(&document, root, supergraph);
-    let operation_kind = kind(&document);
-    FetchNode {
+    Some(FetchNode {
         id,
         service_name,
         variable_usages: (!variable_usages.is_empty()).then_some(variable_usages),
-        operation_kind: Some(operation_kind),
-        operation: PlanningFetchOperation::from_anonymous_operation(document),
+        operation_kind: Some(kind(&document)),
+        operation: SubgraphFetchOperation::from_text(text),
         custom_scalar_paths,
         requires: None,
-        planner_requires: None,
+        planner_requires: (),
         input_rewrites: None,
         output_rewrites: None,
         context: None,
@@ -878,12 +876,7 @@ fn fetch_node(
         depends_on,
         reuse_waits: FetchIdList::new(),
         entity_reuse: None,
-    }
-}
-
-// ponytail: parses our own printed text back into the router's AST, build it directly later
-fn document(text: &str) -> Option<Document> {
-    from_doc::document(&doc::parse(text).ok()?, false)
+    })
 }
 
 /// The client's document in the router's AST, as written, for a request that skips
@@ -894,7 +887,7 @@ pub fn client_document(parsed: &doc::Doc<'_>) -> Option<Document> {
 }
 
 /// What the entity calls of `fetches` send: `... on T { __typename key required }` per type.
-fn requires(p: &plan::Plan, fetches: &[u32]) -> Option<SelectionSet> {
+fn requires(p: &plan::Plan, fetches: &[u32]) -> Option<RequiresSelectionSet> {
     let mut parts: Vec<String> = Vec::new();
     for &f in fetches {
         let x = &p.fetches[f as usize];
@@ -916,7 +909,7 @@ fn requires(p: &plan::Plan, fetches: &[u32]) -> Option<SelectionSet> {
     let text = format!("{{{}}}", parts.join(" "));
     let parsed = doc::parse(&text).ok()?;
     let op = parsed.ops.first()?;
-    from_doc::selection_set(&parsed, op.set)
+    RequiresSelectionSet::from_doc(&parsed, op.set)
 }
 
 /// `sel` as the router's requires read it: `name: key` reads the response at `key` (the alias

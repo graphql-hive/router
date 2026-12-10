@@ -1,6 +1,5 @@
 ---
 source: bin/router/src/query_planner/fast.rs
-assertion_line: 1021
 expression: "show(\"fixture/tests/context-basic.supergraph.graphql\",\n\"{ account { txs { fromInterface } } }\",)"
 ---
 {
@@ -12,7 +11,7 @@ expression: "show(\"fixture/tests/context-basic.supergraph.graphql\",\n\"{ accou
         "kind": "Fetch",
         "serviceName": "a",
         "operationKind": "query",
-        "operation": "{account{__typename txs{__typename id} currency}}"
+        "operation": "{account{txs{__typename id} __typename currency}}"
       },
       {
         "kind": "Flatten",
@@ -32,7 +31,7 @@ expression: "show(\"fixture/tests/context-basic.supergraph.graphql\",\n\"{ accou
             "__context_0"
           ],
           "operationKind": "query",
-          "operation": "query($representations:[_Any!]!, $__context_0:String){_entities(representations: $representations){...on Transaction{fromInterface(code: $__context_0)}}}",
+          "operation": "query($representations:[_Any!]!,$__context_0:String){_entities(representations:$representations){...on Transaction{fromInterface(code:$__context_0)}}}",
           "requires": [
             {
               "kind": "InlineFragment",

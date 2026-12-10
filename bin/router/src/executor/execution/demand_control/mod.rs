@@ -859,7 +859,7 @@ mod tests {
         let Some(PlanNode::Fetch(fetch)) = query_plan.node() else {
             panic!("expected a single fetch, got {query_plan}");
         };
-        let text = fetch.operation.document.to_string();
+        let text = fetch.operation.document_str.to_string();
         let doc = crate::query_planner::planner::doc::parse(&text).unwrap();
         let plan = compile_actual_subgraph_cost_plan(&doc, "Query", &supergraph);
         let by_subgraph = estimate_actual_subgraph_response_cost_with_compiled_plan(

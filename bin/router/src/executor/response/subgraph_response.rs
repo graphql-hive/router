@@ -77,7 +77,6 @@ impl<'de> de::Deserialize<'de> for SubgraphResponse<'de> {
 static EMPTY_CUSTOM_SCALAR_PATHS: CustomScalarPaths = CustomScalarPaths {
     children: std::collections::BTreeMap::new(),
     terminal: false,
-    group_suffixed: false,
 };
 
 struct SubgraphResponseSeed<'a> {

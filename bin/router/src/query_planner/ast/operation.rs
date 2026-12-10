@@ -1,16 +1,8 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Display,
-    hash::{Hash, Hasher},
-};
+use std::fmt::Display;
 
 use crate::executor::executors::common::QueryHash;
-use crate::pipeline::operation_text::minify;
-use crate::query_planner::planner::doc;
-use crate::query_planner::planner::lex::{Lex, Tk};
 use crate::query_planner::{
-    ast::{document::Document, hash::ast_hash},
-    planner::plan_nodes::{hash_minified_query, CustomScalarPaths},
+    ast::hash::ast_hash, planner::plan_nodes::hash_minified_query,
     state::supergraph_state::TypeNode,
 };
 use serde::{Deserialize, Serialize};
@@ -65,455 +57,18 @@ pub struct SubgraphFetchOperation {
     ///
     /// The value is the position in the document where the operation name should be written.
     pub name_write_position: usize,
-    /// How this operation is written out for several groups of contextual argument values.
-    /// Compiled by the planner on fetches with contextual arguments, boxed so the field stays one
-    /// pointer wide.
-    #[serde(skip)]
-    context_template: Option<Box<ContextAliasTemplate>>,
     #[serde(skip)]
     query_hash: QueryHash,
 }
 
-/// An entity fetch operation cut into the parts every group of contextual argument values
-/// shares and the parts each group gets its own copy of (top-level fields, fragments and the
-/// per-group variables), so it can be written out for any number of groups. A group's copies get
-/// `_{group}` added to their names.
-///
-/// For two groups, `query($representations:[_Any!]!$c:ID){_entities(representations:$representations){...on T{f(a:$c)}}}`
-/// becomes `query($representations_0:[_Any!]!$c_0:ID$representations_1:[_Any!]!$c_1:ID){_entities_0:_entities(representations:$representations_0){...on T{f(a:$c_0)}} _entities_1:_entities(representations:$representations_1){...on T{f(a:$c_1)}}}`.
-///
-/// It's compiled once with the plan and is about as big as the operation. The copies are written
-/// per request and dropped with it, so they don't pile up in the plan cache.
-#[derive(Debug, Clone)]
-pub struct ContextAliasTemplate {
-    /// The most groups one request may carry
-    max_groups: usize,
-    /// The hash of the operation it's compiled from
-    hash: u64,
-    /// `query(` and the variables all groups share
-    head: Box<str>,
-    /// The parts every group gets its own copy of
-    variables: TemplateSection,
-    fields: TemplateSection,
-    fragments: TemplateSection,
-    /// The original names of the per-group variables
-    group_variables: Box<[String]>,
-    /// The original response key of every top-level field
-    pub response_keys: Box<[String]>,
-    /// The fetch's custom-scalar paths, read through the group number of every response key, so
-    /// one copy works for any number of groups
-    custom_scalar_paths: Option<CustomScalarPaths>,
-}
-
-/// Text every group gets a copy of, with the byte offsets where the group number goes.
-#[derive(Debug, Clone)]
-struct TemplateSection {
-    text: Box<str>,
-    group_positions: Box<[u32]>,
-}
-
-impl TemplateSection {
-    fn write(&self, document: &mut String, group: &str) {
-        let mut start = 0;
-        for &position in &self.group_positions {
-            document.push_str(&self.text[start..position as usize]);
-            document.push_str(group);
-            start = position as usize;
-        }
-        document.push_str(&self.text[start..]);
-    }
-
-    /// The length of one copy, with a group number of `digits` digits.
-    fn len(&self, digits: usize) -> usize {
-        self.text.len() + self.group_positions.len() * digits
-    }
-}
-
-impl ContextAliasTemplate {
-    /// Writes the operation out for `groups` groups.
-    pub fn operation(&self, groups: usize) -> SubgraphFetchOperation {
-        let digits = groups.max(1).ilog10() as usize + 1;
-        let copy =
-            self.variables.len(digits) + self.fields.len(digits) + self.fragments.len(digits);
-        let mut document = String::with_capacity(self.head.len() + 3 + groups * (copy + 1));
-        let mut number = itoa::Buffer::new();
-        document.push_str(&self.head);
-        for group in 0..groups {
-            self.variables.write(&mut document, number.format(group));
-        }
-        document.push_str("){");
-        for group in 0..groups {
-            // fields can end and start with a name, like `a:b c:d`
-            if group > 0 {
-                document.push(' ');
-            }
-            self.fields.write(&mut document, number.format(group));
-        }
-        document.push('}');
-        for group in 0..groups {
-            self.fragments.write(&mut document, number.format(group));
-        }
-        // what's written only depends on the template and the group count, so there's no need to
-        // hash all of it
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        (self.hash, groups).hash(&mut hasher);
-        SubgraphFetchOperation {
-            hash: hasher.finish(),
-            name_write_position: name_write_position(&document),
-            document_str: document.into_boxed_str(),
-            context_template: None,
-            query_hash: QueryHash::default(),
-        }
-    }
-
-    /// The name of the variable `name` in the group `group`, if it is a per-group variable.
-    pub fn variable(&self, name: &str, group: usize) -> Option<String> {
-        self.group_variables
-            .iter()
-            .any(|variable| variable == name)
-            .then(|| format!("{name}_{group}"))
-    }
-
-    /// Turns a response key like `_entities_3` into the index of its original key and its group.
-    pub fn response_key(&self, alias: &str) -> Option<(usize, usize)> {
-        let (key, group) = split_group(alias)?;
-        let key = self
-            .response_keys
-            .iter()
-            .position(|original| original == key)?;
-        Some((key, group))
-    }
-
-    /// The custom-scalar paths of the requests it writes, for any number of groups.
-    pub fn custom_scalar_paths(&self) -> Option<&CustomScalarPaths> {
-        self.custom_scalar_paths.as_ref()
-    }
-}
-
-/// Splits a name like `c_12` into `c` and `12`.
-pub(crate) fn split_group(name: &str) -> Option<(&str, usize)> {
-    let (name, group) = name.rsplit_once('_')?;
-    if group.is_empty() || !group.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some((name, group.parse().ok()?))
-}
-
 impl SubgraphFetchOperation {
-    /// Lets up to `max_groups` groups of contextual argument values go in one request, each with
-    /// its own copy of `group_variables`, by compiling a [`ContextAliasTemplate`]. Called by the
-    /// planner once the operation is final, with the fetch's `custom_scalar_paths`. A `max_groups`
-    /// below 2, or an operation that can't be written out per group, leaves aliasing off.
-    /// `usize::MAX` means no limit.
-    pub fn set_max_context_groups(
-        &mut self,
-        max_groups: usize,
-        group_variables: Vec<String>,
-        custom_scalar_paths: Option<&CustomScalarPaths>,
-    ) {
-        self.context_template = (max_groups >= 2)
-            .then(|| {
-                let mut template = compile_context_alias_template(
-                    &self.document_str,
-                    max_groups,
-                    group_variables,
-                )?;
-                template.custom_scalar_paths = custom_scalar_paths.map(|paths| CustomScalarPaths {
-                    group_suffixed: true,
-                    ..paths.clone()
-                });
-                Some(Box::new(template))
-            })
-            .flatten();
-    }
-
-    /// The most groups of contextual argument values one request may carry, at least 1.
-    pub fn max_context_groups(&self) -> usize {
-        self.context_template
-            .as_ref()
-            .map_or(1, |template| template.max_groups)
-    }
-
-    /// The template to write this operation out for several groups, `None` when aliasing is off.
-    pub fn context_alias_template(&self) -> Option<&ContextAliasTemplate> {
-        self.context_template.as_deref()
-    }
-
     pub fn query_hash(&self) -> &QueryHash {
         &self.query_hash
     }
 }
 
-/// Compiles `document_str` into a [`ContextAliasTemplate`]. The `variables` get a separate copy
-/// per group, all other variables are shared.
-///
-/// Every name that gets a group number is swapped for a placeholder name that isn't a name in the
-/// operation, and the result is minified. The placeholders are then found among the tokens of
-/// the output, so they only ever match whole names. A string is a single token, so nothing in
-/// one is taken for a placeholder.
-fn compile_context_alias_template(
-    document_str: &str,
-    max_groups: usize,
-    variables: Vec<String>,
-) -> Option<ContextAliasTemplate> {
-    let arena = bumpalo::Bump::new();
-    let mut document = doc::parse(document_str).ok()?;
-    // one `query`, printed first, and its fragments
-    let mut ops = document.defs.iter().filter_map(|d| match d {
-        doc::Def::Op(i) => Some(*i as usize),
-        doc::Def::Frag(_) => None,
-    });
-    let op_index = ops.next()?;
-    if ops.next().is_some() {
-        return None;
-    }
-    let op = &document.ops[op_index];
-    // directives would be written between the variables and the fields, the planner never adds any
-    if op.kind != doc::OpKind::Query || op.dirs.0 != op.dirs.1 {
-        return None;
-    }
-    let (op_vars, op_set) = (op.vars, op.set);
-
-    // placeholders are short numbered names, skipping any that's already a name in the operation,
-    // so each one matches nothing but itself
-    let original_tokens = tokens(document_str);
-    let taken: HashSet<&str> = original_tokens
-        .iter()
-        .filter(|(kind, _)| *kind == Tok::Name)
-        .map(|(_, span)| &document_str[span.clone()])
-        .collect();
-    // what every placeholder stands for, the group number goes after it
-    let mut placeholders: HashMap<String, String> = HashMap::new();
-    let mut next = 0usize;
-    let mut placeholder = |replacement: String| -> &str {
-        let name = loop {
-            let candidate = format!("__hive_tpl_{next}");
-            next += 1;
-            if !taken.contains(candidate.as_str()) {
-                break candidate;
-            }
-        };
-        let name = arena.alloc_str(&name);
-        placeholders.insert(name.to_string(), replacement);
-        name
-    };
-
-    let (start, end) = (op_vars.0 as usize, op_vars.1 as usize);
-    let mut shared = Vec::new();
-    let mut grouped = Vec::new();
-    let mut renamed_variables: Vec<(&str, &str)> = Vec::new();
-    for definition in &document.vars[start..end] {
-        if variables.iter().any(|v| v == definition.name) {
-            let name = placeholder(format!("{}_", definition.name));
-            renamed_variables.push((definition.name, name));
-            grouped.push(doc::VarDef {
-                name,
-                ..definition.clone()
-            });
-        } else {
-            shared.push(definition.clone());
-        }
-    }
-    if grouped.is_empty() {
-        return None;
-    }
-    // a shared `$c_1` next to a per-group `$c` would clash with the copy for group 1
-    if shared.iter().any(|definition| {
-        split_group(definition.name)
-            .is_some_and(|(name, _)| renamed_variables.iter().any(|(v, _)| *v == name))
-    }) {
-        return None;
-    }
-    let shared_count = shared.len();
-    document
-        .vars
-        .splice(start..end, shared.into_iter().chain(grouped));
-
-    let renamed_fragments: Vec<(&str, &str)> = document
-        .frags
-        .iter()
-        .map(|fragment| (fragment.name, placeholder(format!("{}_", fragment.name))))
-        .collect();
-    let mut response_keys = Vec::with_capacity((op_set.1 - op_set.0) as usize);
-    for i in op_set.0..op_set.1 {
-        let doc::Sel::Field(field) = document.sels[i as usize] else {
-            return None;
-        };
-        let field = &mut document.fields[field as usize];
-        let key = field.alias.unwrap_or(field.name);
-        field.alias = Some(placeholder(format!("{key}_")));
-        response_keys.push(key.to_string());
-    }
-    for fragment in &mut document.frags {
-        fragment.name = renamed(&renamed_fragments, fragment.name)?;
-    }
-    for spread in &mut document.spreads {
-        if let Some(name) = renamed(&renamed_fragments, spread.name) {
-            spread.name = name;
-        }
-    }
-    for arg in &mut document.args {
-        rename_value(&mut arg.value, &renamed_variables);
-    }
-    let op_def = document
-        .defs
-        .iter()
-        .position(|d| matches!(d, doc::Def::Op(_)))?;
-    let op_def = document.defs.remove(op_def);
-    document.defs.insert(0, op_def);
-    let printed = minify(&doc::print(&document));
-
-    // query(<shared><per-group>){<fields>}<fragments>
-    let tokens = tokens(&printed);
-    let is = |index: usize, text: &str| {
-        tokens
-            .get(index)
-            .is_some_and(|(kind, span)| *kind == Tok::Punct && &printed[span.clone()] == text)
-    };
-    let open_variables = (1..=2).find(|index| is(*index, "("))?;
-    let close_variables = closing_token(&printed, &tokens, open_variables)?;
-    // defaults are constants, so every `$` in here starts a definition
-    let grouped_start = (open_variables + 1..close_variables)
-        .filter(|index| is(*index, "$"))
-        .nth(shared_count)?;
-    let open_fields = close_variables + 1;
-    if !is(open_fields, "{") {
-        return None;
-    }
-    let close_fields = closing_token(&printed, &tokens, open_fields)?;
-
-    // the text of the tokens in `range`, from the end of the token before it
-    let section = |range: std::ops::Range<usize>| -> Option<TemplateSection> {
-        let start = tokens[range.start - 1].1.end;
-        let end = tokens
-            .get(range.end)
-            .map_or(printed.len(), |(_, span)| span.start);
-        let mut text = String::with_capacity(end - start);
-        let mut group_positions = Vec::new();
-        let mut copied = start;
-        for (kind, span) in &tokens[range] {
-            if *kind != Tok::Name {
-                continue;
-            }
-            let Some(replacement) = placeholders.get(&printed[span.clone()]) else {
-                continue;
-            };
-            text.push_str(&printed[copied..span.start]);
-            text.push_str(replacement);
-            group_positions.push(u32::try_from(text.len()).ok()?);
-            copied = span.end;
-        }
-        text.push_str(&printed[copied..end]);
-        Some(TemplateSection {
-            text: text.into(),
-            group_positions: group_positions.into(),
-        })
-    };
-    // nothing shared should have had a placeholder
-    if tokens[..grouped_start]
-        .iter()
-        .any(|(kind, span)| *kind == Tok::Name && placeholders.contains_key(&printed[span.clone()]))
-    {
-        return None;
-    }
-    Some(ContextAliasTemplate {
-        max_groups,
-        hash: hash_minified_query(document_str),
-        head: printed[..tokens[grouped_start - 1].1.end].into(),
-        variables: section(grouped_start..close_variables)?,
-        fields: section(open_fields + 1..close_fields)?,
-        fragments: section(close_fields + 1..tokens.len())?,
-        group_variables: renamed_variables
-            .into_iter()
-            .map(|(name, _)| name.to_string())
-            .collect(),
-        response_keys: response_keys.into(),
-        custom_scalar_paths: None,
-    })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Tok {
-    Name,
-    Punct,
-    Other,
-}
-
-/// Every token of `text` with its byte span
-fn tokens(text: &str) -> Vec<(Tok, std::ops::Range<usize>)> {
-    let mut out = Vec::new();
-    let mut lexer = Lex::new(text);
-    while lexer.tk != Tk::Eof {
-        let kind = match lexer.tk {
-            Tk::Name => Tok::Name,
-            Tk::P(_) | Tk::Spread => Tok::Punct,
-            _ => Tok::Other,
-        };
-        out.push((kind, lexer.start..lexer.end));
-        lexer.bump();
-    }
-    out
-}
-
-/// The index of the token that closes the bracket at `open`.
-fn closing_token(
-    printed: &str,
-    tokens: &[(Tok, std::ops::Range<usize>)],
-    open: usize,
-) -> Option<usize> {
-    let mut depth = 0usize;
-    for (index, (kind, span)) in tokens.iter().enumerate().skip(open) {
-        if *kind != Tok::Punct {
-            continue;
-        }
-        match &printed[span.clone()] {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn renamed<'a>(names: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
-    names
-        .iter()
-        .find(|(original, _)| *original == name)
-        .map(|(_, new)| *new)
-}
-
-/// Points the variables in `value` to their new names
-fn rename_value<'a>(value: &mut doc::Value<'a>, variables: &[(&str, &'a str)]) {
-    match value {
-        doc::Value::Var(name) => {
-            if let Some(new) = renamed(variables, name) {
-                *name = new;
-            }
-        }
-        doc::Value::List(items) => {
-            for item in items {
-                rename_value(item, variables);
-            }
-        }
-        doc::Value::Object(fields) => {
-            for (_, item) in fields {
-                rename_value(item, variables);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Finds the operation name write position by looking for the operation kind prefix in the
-/// document. If no prefix is found, falls back to the start of the document.
-///
-/// IMPORTANT NOTE:
-/// Documents produced by `Display` impl of `OperationDefinition` always have the operation definition printed first, before fragments.
+/// Where the operation name goes: right after the operation kind, or at the start for a
+/// shorthand query. The operation comes before its fragments.
 fn name_write_position(document_str: &str) -> usize {
     ["query", "mutation", "subscription"]
         .into_iter()
@@ -531,81 +86,21 @@ fn name_write_position(document_str: &str) -> usize {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct PlanningFetchOperation {
-    pub document: Box<Document>,
-    #[serde(flatten)]
-    pub operation: SubgraphFetchOperation,
-}
-
 impl AsRef<SubgraphFetchOperation> for SubgraphFetchOperation {
     fn as_ref(&self) -> &SubgraphFetchOperation {
         self
     }
 }
 
-impl AsRef<SubgraphFetchOperation> for PlanningFetchOperation {
-    fn as_ref(&self) -> &SubgraphFetchOperation {
-        &self.operation
-    }
-}
-
-/// Skips the `_entities` wrapper when printing a selection that is sent to a subgraph.
-pub(crate) fn inner_selection_set(document: &Document) -> &SelectionSet {
-    if document.operation.selection_set.items.len() == 1 {
-        if let SelectionItem::Field(field) = &document.operation.selection_set.items[0] {
-            if field.name == "_entities" && field.alias.is_none() {
-                return &field.selections;
-            }
-        }
-    }
-
-    &document.operation.selection_set
-}
-
-/// Puts `__typename` first in every selection set, so the response parser knows an object's type
-/// before reading its other fields. The router projects the final response by the client's
-/// operation, so the order of fields in a subgraph query doesn't matter.
-fn typename_first(set: &mut SelectionSet) {
-    let typename = set.items.iter().position(|item| {
-        matches!(item, SelectionItem::Field(field) if field.is_typename() && field.alias.is_none())
-    });
-    if let Some(index) = typename {
-        set.items[..=index].rotate_right(1);
-    }
-    for item in &mut set.items {
-        match item {
-            SelectionItem::Field(field) => typename_first(&mut field.selections),
-            SelectionItem::InlineFragment(fragment) => typename_first(&mut fragment.selections),
-            SelectionItem::FragmentSpread(_) => {}
-        }
-    }
-}
-
-impl PlanningFetchOperation {
-    pub fn from_anonymous_operation(mut document: Document) -> Self {
-        typename_first(&mut document.operation.selection_set);
-        for fragment in &mut document.fragments {
-            typename_first(&mut fragment.selection_set);
-        }
-        let document_str = document.to_string();
-        let hash = hash_minified_query(&document_str);
-        let name_write_position = name_write_position(&document_str);
-
+impl SubgraphFetchOperation {
+    /// The operation that sends `text` as written
+    pub fn from_text(text: &str) -> Self {
         Self {
-            document: Box::new(document),
-            operation: SubgraphFetchOperation {
-                document_str: document_str.into_boxed_str(),
-                hash,
-                name_write_position,
-                context_template: None,
-                query_hash: QueryHash::default(),
-            },
+            hash: hash_minified_query(text),
+            name_write_position: name_write_position(text),
+            document_str: text.into(),
+            query_hash: QueryHash::default(),
         }
-    }
-
-    pub fn into_executable(self) -> SubgraphFetchOperation {
-        self.operation
     }
 }
 
@@ -618,73 +113,9 @@ impl Serialize for SubgraphFetchOperation {
     }
 }
 
-impl Serialize for PlanningFetchOperation {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.operation.serialize(serializer)
-    }
-}
-
 impl PrettyDisplay for SubgraphFetchOperation {
     fn pretty_fmt(&self, f: &mut std::fmt::Formatter<'_>, depth: usize) -> std::fmt::Result {
         writeln!(f, "{}  {}", get_indent(depth), self.document_str)
-    }
-}
-
-impl PrettyDisplay for PlanningFetchOperation {
-    fn pretty_fmt(&self, f: &mut std::fmt::Formatter<'_>, depth: usize) -> std::fmt::Result {
-        let indent = get_indent(depth);
-        let document = &self.document;
-        // TODO: improve
-        let has_variables = document
-            .operation
-            .variable_definitions
-            .as_ref()
-            .is_some_and(|defs| {
-                !defs.is_empty() && defs.iter().all(|v| v.variable_type.inner_type() != "_Any")
-            });
-        let kind: &str = match &document.operation.operation_kind {
-            Some(kind) => match kind {
-                OperationKind::Query => match has_variables {
-                    true => "query ",
-                    false => "",
-                },
-                OperationKind::Mutation => "mutation ",
-                OperationKind::Subscription => "subscription ",
-            },
-            None => "",
-        };
-        let variables = if let Some(variables) = document.operation.variable_definitions.as_ref() {
-            let representationless = variables
-                .iter()
-                .filter(|v| v.variable_type.inner_type() != "_Any")
-                .collect::<Vec<_>>();
-
-            if representationless.is_empty() {
-                "".to_string()
-            } else {
-                format!(
-                    "({}) ",
-                    representationless
-                        .iter()
-                        .map(|v| v.to_string())
-                        .collect::<Vec<String>>()
-                        .join(",")
-                )
-            }
-        } else {
-            "".to_string()
-        };
-        writeln!(f, "{indent}  {kind}{variables}{{")?;
-        inner_selection_set(document).pretty_fmt(f, depth + 2)?;
-        writeln!(f, "{indent}  }}")?;
-
-        if !document.fragments.is_empty() {
-            for fragment in &document.fragments {
-                fragment.pretty_fmt(f, depth)?;
-            }
-        }
-
-        Ok(())
     }
 }
 
@@ -793,21 +224,12 @@ impl Display for VariableDefinition {
 
 #[cfg(test)]
 mod tests {
-    use super::{CustomScalarPaths, PlanningFetchOperation};
+    use super::SubgraphFetchOperation;
     use crate::pipeline::operation_text::minify;
-    use crate::query_planner::{ast::document::Document, planner::doc};
     use std::fmt;
 
-    fn strings(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| name.to_string()).collect()
-    }
-
-    fn parse_document(query: &str) -> Document {
-        crate::query_planner::ast::from_doc::parse_document(query)
-    }
-
-    fn parse_subgraph_fetch_operation(query: &str) -> PlanningFetchOperation {
-        PlanningFetchOperation::from_anonymous_operation(parse_document(query))
+    fn parse_subgraph_fetch_operation(query: &str) -> SubgraphFetchOperation {
+        SubgraphFetchOperation::from_text(&minify(query))
     }
 
     struct InsertPosition<'a> {
@@ -816,8 +238,7 @@ mod tests {
     }
 
     impl<'a> InsertPosition<'a> {
-        fn new(operation: &'a PlanningFetchOperation) -> Self {
-            let operation = operation.as_ref();
+        fn new(operation: &'a SubgraphFetchOperation) -> Self {
             Self {
                 document: &operation.document_str,
                 start: operation.name_write_position,
@@ -851,9 +272,9 @@ mod tests {
         insta::assert_snapshot!(
             InsertPosition::new(&operation),
             @r"
-            ↓ 0
-            {query mutation: subscription}
-            "
+        ↓ 0
+        {query mutation:subscription}
+        "
         );
 
         let operation = parse_subgraph_fetch_operation(
@@ -863,7 +284,7 @@ mod tests {
             InsertPosition::new(&operation),
             @r"
              ↓ 5
-        query($id:ID!){node(id: $id){aliasQuery: query}}
+        query($id:ID!){node(id:$id){aliasQuery:query}}
         "
         );
 
@@ -871,9 +292,9 @@ mod tests {
         insta::assert_snapshot!(
             InsertPosition::new(&operation),
             @r"
-                    ↓ 8
-            mutation{updateUser(id: 1){name}}
-            "
+                ↓ 8
+        mutation{updateUser(id:1){name}}
+        "
         );
 
         let operation = parse_subgraph_fetch_operation("subscription { onMessage { text } }");
@@ -890,9 +311,9 @@ mod tests {
         insta::assert_snapshot!(
             InsertPosition::new(&operation),
             @r"
-                    ↓ 8
-            mutation($x:Int!){updateUser(x: $x){name}}
-            "
+                ↓ 8
+        mutation($x:Int!){updateUser(x:$x){name}}
+        "
         );
 
         let operation = parse_subgraph_fetch_operation(
@@ -901,9 +322,9 @@ mod tests {
         insta::assert_snapshot!(
             InsertPosition::new(&operation),
             @r"
-                        ↓ 12
-            subscription($channel:String!){onMessage(channel: $channel){text}}
-            "
+                    ↓ 12
+        subscription($channel:String!){onMessage(channel:$channel){text}}
+        "
         );
 
         let operation = parse_subgraph_fetch_operation(
@@ -912,9 +333,9 @@ mod tests {
         insta::assert_snapshot!(
             InsertPosition::new(&operation),
             @r"
-                    ↓ 8
-            mutation{query mutation subscription query: update mutation: updateAlias subscription: updateSubscription}
-            "
+                ↓ 8
+        mutation{query mutation subscription query:update mutation:updateAlias subscription:updateSubscription}
+        "
         );
 
         let operation = parse_subgraph_fetch_operation(
@@ -923,9 +344,9 @@ mod tests {
         insta::assert_snapshot!(
             InsertPosition::new(&operation),
             @r"
-                        ↓ 12
-            subscription{query mutation subscription query: onQuery mutation: onMutation subscription: onSubscription}
-            "
+                    ↓ 12
+        subscription{query mutation subscription query:onQuery mutation:onMutation subscription:onSubscription}
+        "
         );
 
         let operation = parse_subgraph_fetch_operation(
@@ -934,390 +355,18 @@ mod tests {
         insta::assert_snapshot!(
             InsertPosition::new(&operation),
             @r"
-                 ↓ 5
-            query($id:ID!){node(id: $id){...QueryFields}}
-
-            fragment QueryFields on Node {query mutation: subscription}
-            "
-        );
-
-        let operation = parse_subgraph_fetch_operation(
-            "fragment QueryFields on Node { query mutation: subscription } query($id: ID!) { node(id: $id) { ...QueryFields } }",
-        );
-        insta::assert_snapshot!(
-            InsertPosition::new(&operation),
-            @r"
-                 ↓ 5
-            query($id:ID!){node(id: $id){...QueryFields}}
-
-            fragment QueryFields on Node {query mutation: subscription}
-            "
+             ↓ 5
+        query($id:ID!){node(id:$id){...QueryFields}}fragment QueryFields on Node{query mutation:subscription}
+        "
         );
 
         let operation = parse_subgraph_fetch_operation("query query { field }");
         insta::assert_snapshot!(
             InsertPosition::new(&operation),
             @r"
-            ↓ 0
-            query query {field}
-            "
+        ↓ 0
+        query query{field}
+        "
         );
-    }
-
-    #[test]
-    fn context_alias_template_rejects_generated_variable_collisions() {
-        for shared in ["__context_0_0", "representations_0", "representations_17"] {
-            let mut operation = parse_subgraph_fetch_operation(&format!(
-                "query($representations: [_Any!]!, $__context_0: String, ${shared}: Int) {{ _entities(representations: $representations) {{ ... on T {{ f(a: $__context_0, b: ${shared}) }} }} }}",
-            ))
-            .operation;
-            operation.set_max_context_groups(
-                usize::MAX,
-                strings(&["representations", "__context_0"]),
-                None,
-            );
-            assert!(operation.context_alias_template().is_none());
-        }
-    }
-
-    #[test]
-    fn context_alias_template_preserves_custom_scalars_under_generated_aliases() {
-        use crate::executor::response::{subgraph_response::SubgraphResponse, value::Value};
-
-        for key in ["_entities", "_e0"] {
-            let mut operation = parse_subgraph_fetch_operation(&format!(
-                "query($representations: [_Any!]!, $c: ID) {{ {key}: _entities(representations: $representations) {{ ... on T {{ json(a: $c) }} }} }}",
-            ))
-            .operation;
-            let mut original = CustomScalarPaths::default();
-            original.insert_path([key, "json"]);
-            operation.set_max_context_groups(
-                2,
-                strings(&["representations", "c"]),
-                Some(&original),
-            );
-            let template = operation.context_alias_template().unwrap();
-            let paths = template.custom_scalar_paths().unwrap();
-            // the group number is never read as part of the key
-            assert_eq!(paths.child(key), None);
-            // more groups than the limit, the paths don't depend on the count
-            for group in [0, 1, 12] {
-                let alias = format!("{key}_{group}");
-                assert_eq!(paths.child(&alias), original.children.get(key));
-                let response = SubgraphResponse::deserialize_from_bytes(
-                    bytes::Bytes::from(format!(
-                        r#"{{"data":{{"{alias}":[{{"json":{{"escaped\tkey":1}}}}]}}}}"#,
-                    )),
-                    Some(paths),
-                )
-                .unwrap();
-                let Value::Object(fields) = response.data else {
-                    panic!("object")
-                };
-                let Value::Array(entities) = &fields[0].1 else {
-                    panic!("array")
-                };
-                let Value::Object(entity) = &entities[0] else {
-                    panic!("entity")
-                };
-                assert!(matches!(entity[0].1, Value::RawJson(_)));
-            }
-            assert!(original.children.contains_key(key));
-        }
-    }
-
-    #[test]
-    fn context_alias_template_repeats_fields_variables_and_fragments_per_group() {
-        let operation = parse_subgraph_fetch_operation(
-            "query($representations: [_Any!]!, $c: ID, $shared: Int) { _entities(representations: $representations) { ...F ... on T @include(if: $c) { g(a: [{x: $c}], b: $shared) } } } fragment F on T { f(a: $c) }",
-        );
-        let mut operation = operation.operation;
-        // not enabled by the planner
-        assert!(operation.context_alias_template().is_none());
-        operation.set_max_context_groups(usize::MAX, strings(&["representations", "c"]), None);
-        assert_eq!(operation.max_context_groups(), usize::MAX);
-
-        let template = operation.context_alias_template().unwrap();
-        let aliased = template.operation(2);
-        insta::assert_snapshot!(aliased.document_str, @"query($shared:Int$representations_0:[_Any!]!$c_0:ID$representations_1:[_Any!]!$c_1:ID){_entities_0:_entities(representations:$representations_0){...F_0...on T@include(if:$c_0){g(a:[{x:$c_0}]b:$shared)}} _entities_1:_entities(representations:$representations_1){...F_1...on T@include(if:$c_1){g(a:[{x:$c_1}]b:$shared)}}}fragment F_0 on T{f(a:$c_0)}fragment F_1 on T{f(a:$c_1)}");
-        assert_eq!(aliased.name_write_position, 5);
-        // one hash per group count
-        assert_eq!(aliased.hash, template.operation(2).hash);
-        assert_ne!(aliased.hash, template.operation(3).hash);
-        assert_ne!(aliased.hash, operation.hash);
-        assert_eq!(template.variable("c", 1).as_deref(), Some("c_1"));
-        assert_eq!(template.variable("shared", 1), None);
-        assert_eq!(&*template.response_keys, ["_entities".to_string()]);
-        assert_eq!(template.response_key("_entities_12"), Some((0, 12)));
-        assert_eq!(template.response_key("_entities_"), None);
-        assert_eq!(template.response_key("other_1"), None);
-        // one template for every group count
-        assert!(std::ptr::eq(
-            template,
-            operation.context_alias_template().unwrap()
-        ));
-        // no limit on the group count
-        let aliased = template.operation(40);
-        assert!(doc::parse(&aliased.document_str).is_ok());
-        assert!(aliased
-            .document_str
-            .contains("_entities_39:_entities(representations:$representations_39)"));
-        assert!(aliased
-            .document_str
-            .ends_with("fragment F_39 on T{f(a:$c_39)}"));
-    }
-
-    /// `text` minified the way the template writes, through our printer
-    fn reprint(text: &str) -> String {
-        minify(&doc::print(&doc::parse(text).unwrap()))
-    }
-
-    /// Writes `document_str` out for `groups` groups by renaming a fresh copy of it for every
-    /// group and gluing the copies together, the slow and obvious way. A template has to come
-    /// out the same.
-    fn expand_by_copying(document_str: &str, variables: &[&str], groups: usize) -> String {
-        let source = doc::parse(document_str).unwrap();
-        let op = &source.ops[0];
-        let defs = source.vars(op.vars);
-        let var_def = |v: &doc::VarDef<'_>, name: &str| match &v.default {
-            Some(default) => format!("${name}: {} = {default}", v.ty),
-            None => format!("${name}: {}", v.ty),
-        };
-        let mut header: Vec<String> = defs
-            .iter()
-            .filter(|v| !variables.contains(&v.name))
-            .map(|v| var_def(v, v.name))
-            .collect();
-        let mut fields = String::new();
-        let mut fragments = String::new();
-        for group in 0..groups {
-            let arena = bumpalo::Bump::new();
-            let suffixed = |name: &str| -> &str { arena.alloc_str(&format!("{name}_{group}")) };
-            let mut copy = doc::parse(document_str).unwrap();
-            for v in defs.iter().filter(|v| variables.contains(&v.name)) {
-                header.push(var_def(v, suffixed(v.name)));
-            }
-            for arg in &mut copy.args {
-                rename(&mut arg.value, variables, &suffixed);
-            }
-            let names: Vec<&str> = copy.frags.iter().map(|f| f.name).collect();
-            for f in &mut copy.frags {
-                f.name = suffixed(f.name);
-            }
-            for s in &mut copy.spreads {
-                if names.contains(&s.name) {
-                    s.name = suffixed(s.name);
-                }
-            }
-            let set = copy.ops[0].set;
-            for i in set.0..set.1 {
-                let doc::Sel::Field(f) = copy.sels[i as usize] else {
-                    panic!("only fields at the top")
-                };
-                let f = &mut copy.fields[f as usize];
-                f.alias = Some(suffixed(f.alias.unwrap_or(f.name)));
-            }
-            copy.ops[0].vars = (0, 0);
-            // `{ <fields> }` then the fragments
-            let printed = minify(&doc::print(&copy));
-            let open = printed.find('{').unwrap();
-            let tokens = super::tokens(&printed);
-            let open_token = tokens.iter().position(|(_, s)| s.start == open).unwrap();
-            let close = tokens[super::closing_token(&printed, &tokens, open_token).unwrap()]
-                .1
-                .start;
-            fields.push_str(&printed[open + 1..close]);
-            fields.push(' ');
-            fragments.push_str(&printed[close + 1..]);
-            fragments.push(' ');
-        }
-        minify(&format!(
-            "query({}) {{{fields}}} {fragments}",
-            header.join(", ")
-        ))
-    }
-
-    fn rename<'a>(
-        value: &mut doc::Value<'a>,
-        variables: &[&str],
-        suffixed: &impl Fn(&str) -> &'a str,
-    ) {
-        match value {
-            doc::Value::Var(name) if variables.contains(name) => *name = suffixed(name),
-            doc::Value::List(items) => items
-                .iter_mut()
-                .for_each(|i| rename(i, variables, suffixed)),
-            doc::Value::Object(fields) => {
-                for (_, v) in fields {
-                    rename(v, variables, suffixed);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Checks that the template's output parses and matches [`expand_by_copying`], ignoring
-    /// formatting, for group counts that cross digit boundaries. Returns the template's output.
-    fn assert_template_matches_copying(document_str: &str, variables: &[&str]) -> Vec<String> {
-        let mut operation = parse_subgraph_fetch_operation(document_str).operation;
-        operation.set_max_context_groups(usize::MAX, strings(variables), None);
-        let template = operation
-            .context_alias_template()
-            .unwrap_or_else(|| panic!("no template for {document_str}"));
-        [1, 2, 3, 9, 10, 11, 99, 100, 101]
-            .into_iter()
-            .map(|groups| {
-                let written = template.operation(groups).document_str.into_string();
-                if let Err(error) = doc::parse(&written) {
-                    panic!("{groups} groups don't parse: {error:?}\n{written}")
-                }
-                assert_eq!(
-                    reprint(&written),
-                    expand_by_copying(&operation.document_str, variables, groups),
-                    "{groups} groups of {document_str}"
-                );
-                written
-            })
-            .collect()
-    }
-
-    /// Every string field argument value in `document`, decoded, in text order
-    fn string_arguments(document: &str) -> Vec<String> {
-        let parsed = doc::parse(document).unwrap();
-        let mut strings: Vec<(usize, String)> = Vec::new();
-        for field in &parsed.fields {
-            for arg in parsed.args(field.args) {
-                if let doc::Value::Str(raw) = &arg.value {
-                    let at = raw.as_ptr() as usize - document.as_ptr() as usize;
-                    strings.push((at, parsed.string(raw).to_string()));
-                }
-            }
-        }
-        strings.sort();
-        strings.into_iter().map(|(_, s)| s).collect()
-    }
-
-    #[test]
-    fn context_alias_template_keeps_control_characters_in_strings() {
-        // a newline makes the minifier write a block string, with the control character raw.
-        // these used to be the group placeholder and the section markers.
-        for character in ['\0', '\u{1}', '\u{2}', '\u{3}'] {
-            let value = format!("x{character}y\nz");
-            let escaped = format!("\"x\\u000{}y\\nz\"", character as u32);
-            let written = assert_template_matches_copying(
-                &format!(
-                    "query($r: [_Any!]!) {{ _entities(representations: $r) {{ ... on T {{ f(s: {escaped}) }} }} }}"
-                ),
-                &["r"],
-            );
-            for written in &written {
-                let strings = string_arguments(written);
-                assert!(!strings.is_empty());
-                assert!(strings.iter().all(|string| *string == value), "{written:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn context_alias_template_leaves_names_in_strings_alone() {
-        let written = assert_template_matches_copying(
-            r#"query($r: [_Any!]!, $c: ID) { _entities(representations: $r) { ...F ... on T { f(a: $c, s: "$c __hive_tpl_0 _entities_0 ...F", t: "$r\n__hive_tpl_1:") } } } fragment F on T { g(s: "fragment F_0 on T __hive_tpl_2") }"#,
-            &["r", "c"],
-        );
-        let strings = string_arguments(&written[1]);
-        assert_eq!(
-            strings,
-            [
-                "$c __hive_tpl_0 _entities_0 ...F",
-                "$r\n__hive_tpl_1:",
-                "$c __hive_tpl_0 _entities_0 ...F",
-                "$r\n__hive_tpl_1:",
-                "fragment F_0 on T __hive_tpl_2",
-                "fragment F_0 on T __hive_tpl_2",
-            ]
-        );
-    }
-
-    #[test]
-    fn context_alias_template_avoids_names_that_look_like_placeholders() {
-        // a field, an argument, an enum value, a type and a shared variable all start like the
-        // first placeholder candidate
-        assert_template_matches_copying(
-            "query($r: [_Any!]!, $__hive_tpl_3: __hive_tpl_T) { _entities(representations: $r) { ... on T { __hive_tpl_0(__hive_tpl_1: __hive_tpl_2, x: $__hive_tpl_3) __hive_tpl_: a __hive_tpl__0: b } } }",
-            &["r"],
-        );
-    }
-
-    #[test]
-    fn context_alias_template_handles_long_names_that_look_like_placeholders() {
-        // this used to grow the placeholder prefix one `_` at a time, comparing it to every name
-        let alias = format!("__hive_tpl_{}", "_".repeat(200_000));
-        let query = format!(
-            "query($r: [_Any!]!) {{ _entities(representations: $r) {{ ... on T {{ {alias}: x __hive_tpl_0 }} }} }}"
-        );
-        let mut operation = parse_subgraph_fetch_operation(&query).operation;
-        operation.set_max_context_groups(usize::MAX, strings(&["r"]), None);
-        let template = operation.context_alias_template().unwrap();
-        // the placeholders stayed short, so the template is no bigger than the operation
-        let size = template.head.len()
-            + [&template.variables, &template.fields, &template.fragments]
-                .iter()
-                .map(|section| section.text.len())
-                .sum::<usize>();
-        assert!(size < operation.document_str.len() + 100);
-        let written = template.operation(2).document_str;
-        assert_eq!(
-            reprint(&written),
-            expand_by_copying(&operation.document_str, &["r"], 2)
-        );
-    }
-
-    #[test]
-    fn context_alias_template_handles_defaults_directives_and_fragments() {
-        assert_template_matches_copying(
-            r#"query($representations: [_Any!]!, $c: In = {a: [1, {b: "x)", c: [[]]}]}, $shared: In = {x: ["(", {y: 2}]}) { _entities(representations: $representations) { ...F @include(if: $c) ... on T @skip(if: $c) { g(a: [{x: $c, y: [$c, {z: $shared}]}], b: $shared) @dir(a: {b: [$c]}) } } } fragment F on T @dir(a: $c) { f(a: $c) ...G } fragment G on T { h(b: $c, d: $shared) }"#,
-            &["representations", "c"],
-        );
-    }
-
-    #[test]
-    fn context_alias_template_handles_several_top_level_fields_and_aliases() {
-        assert_template_matches_copying(
-            "query($r: [_Any!]!, $s: [_Any!]!) { a: _entities(representations: $r) { ... on T { x } } _entities(representations: $s) { __typename } b: __typename }",
-            &["r", "s"],
-        );
-    }
-
-    #[test]
-    fn context_alias_template_falls_back_when_it_cant_be_compiled() {
-        for (query, variables) in [
-            // a top-level fragment spread has no response key to alias
-            ("query($r: [_Any!]!) { ...F } fragment F on Query { _entities(representations: $r) { __typename } }", &["r"][..]),
-            // nothing gets its own copy
-            ("query($r: [_Any!]!) { _entities(representations: $r) { __typename } }", &["other"][..]),
-        ] {
-            let mut operation = parse_subgraph_fetch_operation(query).operation;
-            operation.set_max_context_groups(15, strings(variables), None);
-            assert!(operation.context_alias_template().is_none(), "{query}");
-            // so every group goes in a request of its own
-            assert_eq!(operation.max_context_groups(), 1, "{query}");
-        }
-        let mut operation = parse_subgraph_fetch_operation(
-            "query($r: [_Any!]!) { _entities(representations: $r) { __typename } }",
-        )
-        .operation;
-        operation.set_max_context_groups(1, strings(&["r"]), None);
-        assert!(operation.context_alias_template().is_none());
-        operation.set_max_context_groups(15, strings(&["r"]), None);
-        assert_eq!(operation.max_context_groups(), 15);
-    }
-
-    #[test]
-    fn context_alias_template_separates_fields_that_end_with_a_name() {
-        let mut operation =
-            parse_subgraph_fetch_operation("query($r: [_Any!]!) { a(x: $r) b }").operation;
-        operation.set_max_context_groups(usize::MAX, strings(&["r"]), None);
-        let template = operation.context_alias_template().unwrap();
-        insta::assert_snapshot!(template.operation(2).document_str, @"query($r_0:[_Any!]!$r_1:[_Any!]!){a_0:a(x:$r_0)b_0:b a_1:a(x:$r_1)b_1:b}");
     }
 }

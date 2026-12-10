@@ -1,11 +1,11 @@
 ---
 source: bin/router/src/query_planner/fast.rs
-expression: plan.into_executable(&state).to_string()
+expression: plan.into_executable().to_string()
 ---
 QueryPlan {
   Sequence {
     Fetch(service: "accounts") {
-      {me{__typename name id}}
+      {me{name __typename id}}
     },
     Flatten(path: "me") {
       Fetch(service: "reviews") {
@@ -15,7 +15,7 @@ QueryPlan {
             id
           }
         } =>
-        query($representations:[_Any!]!, $skip:Boolean!, $include:Boolean!){_entities(representations: $representations){...on User{reviews{product{upc ...on Product @skip(if: $skip) @include(if: $include){__typename upc}}}}}}
+        query($representations:[_Any!]!,$skip:Boolean!,$include:Boolean!){_entities(representations:$representations){...on User{reviews{product{upc ...on Product @skip(if:$skip) @include(if:$include){__typename upc}}}}}}
       },
     },
     Flatten(path: "me.reviews.@.product") {
@@ -26,7 +26,7 @@ QueryPlan {
             upc
           }
         } =>
-        query($representations:[_Any!]!, $skip:Boolean!, $include:Boolean!){_entities(representations: $representations){...on Product{...on Product @skip(if: $skip) @include(if: $include){name}}}}
+        query($representations:[_Any!]!,$skip:Boolean!,$include:Boolean!){_entities(representations:$representations){...on Product{...on Product @skip(if:$skip) @include(if:$include){name}}}}
       },
     },
   },
