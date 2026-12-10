@@ -5,7 +5,6 @@ use std::{
     mem,
 };
 
-use graphql_tools::parser::query::{Text as ParserText, Value as ParserValue};
 use serde::{Deserialize, Serialize};
 use sonic_rs::Value as SonicValue;
 
@@ -99,56 +98,6 @@ impl Value {
             Value::List(values) => values.iter().flat_map(Value::variable_usages).collect(),
             Value::Object(map) => map.values().flat_map(Value::variable_usages).collect(),
             _ => BTreeSet::new(),
-        }
-    }
-}
-
-impl<'a, T: ParserText<'a>> From<&ParserValue<'a, T>> for Value {
-    fn from(value: &ParserValue<'a, T>) -> Self {
-        match value {
-            ParserValue::Variable(name) => Value::Variable(name.as_ref().to_string()),
-            // TODO: Consider `TryFrom` and handle this in a better way
-            ParserValue::Int(i) => {
-                Value::Int(i.as_i64().expect("GraphQL integer value out of i64 range"))
-            }
-            ParserValue::Float(f) => Value::Float(*f),
-            ParserValue::String(s) => Value::String(s.to_string()),
-            ParserValue::Boolean(b) => Value::Boolean(*b),
-            ParserValue::Null => Value::Null,
-            ParserValue::Enum(e) => Value::Enum(e.as_ref().to_string()),
-            ParserValue::List(l) => Value::List(l.iter().map(Value::from).collect()),
-            ParserValue::Object(o) => {
-                let mut map = BTreeMap::new();
-                for (k, v) in o {
-                    map.insert(k.as_ref().to_string(), Value::from(v));
-                }
-                Value::Object(map)
-            }
-        }
-    }
-}
-
-impl<'a, T: ParserText<'a>> From<&mut ParserValue<'a, T>> for Value {
-    fn from(value: &mut ParserValue<'a, T>) -> Self {
-        match value {
-            ParserValue::Variable(name) => Value::Variable(name.as_ref().to_owned()),
-            // TODO: Consider `TryFrom` and handle this in a better way
-            ParserValue::Int(i) => {
-                Value::Int(i.as_i64().expect("GraphQL integer value out of i64 range"))
-            }
-            ParserValue::Float(f) => Value::Float(mem::take(f)),
-            ParserValue::String(s) => Value::String(mem::take(s)),
-            ParserValue::Boolean(b) => Value::Boolean(mem::take(b)),
-            ParserValue::Null => Value::Null,
-            ParserValue::Enum(e) => Value::Enum(e.as_ref().to_owned()),
-            ParserValue::List(l) => Value::List(l.iter_mut().map(Value::from).collect()),
-            ParserValue::Object(o) => {
-                let mut map = BTreeMap::new();
-                for (k, v) in o {
-                    map.insert(k.as_ref().to_string(), Value::from(v));
-                }
-                Value::Object(map)
-            }
         }
     }
 }

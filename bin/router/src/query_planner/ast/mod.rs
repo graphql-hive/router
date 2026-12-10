@@ -2,6 +2,7 @@ pub mod defer;
 pub mod document;
 pub mod fragment;
 pub mod fragment_expansion;
+pub mod from_doc;
 pub mod hash;
 pub mod operation;
 pub mod requires;

@@ -4,7 +4,7 @@ use super::harness::{
     assert_coerced, assert_forwarded, assert_invalid_json, assert_rejected,
     assert_rejected_by_validation, coerce_with_options, Outcome,
 };
-use graphql_tools::validation::rules::ValidationOptions;
+use crate::executor::variables::ValidationOptions;
 
 /// `query ($v: <variable_type>) { <field>(input: $v) }`
 fn operation(variable_type: &str, field: &str) -> String {

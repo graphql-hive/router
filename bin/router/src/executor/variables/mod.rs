@@ -2,13 +2,19 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::pipeline::validation::fast::doc::{Doc, Ty};
-use crate::pipeline::validation::fast::to_graphql_tools_value;
 use crate::query_planner::state::supergraph_state::TypeNode;
-use graphql_tools::parser::query as q;
 use sonic_rs::{JsonNumberTrait, Value, ValueRef};
 
 use crate::executor::introspection::schema::{InputObjectInfo, SchemaMetadata};
-use graphql_tools::validation::rules::ValidationOptions;
+
+/// How strictly variable values are checked
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ValidationOptions {
+    pub disable_int_value_range_validation: bool,
+    /// Accept input object variables with fields their type doesn't define. Only used when
+    /// coercing variable values, inline values are still checked by validation.
+    pub disable_unknown_input_fields_validation: bool,
+}
 
 /// A request error raised while coercing an operation's variable values
 /// (spec: "Coercing Variable Values"). Messages follow graphql-js.
@@ -173,41 +179,7 @@ impl VariableDefinition {
             .map(|v| VariableDefinition {
                 name: v.name.to_string(),
                 ty: type_node(&v.ty),
-                default: v.default.as_ref().map(|d| json(&to_graphql_tools_value(d))),
-            })
-            .collect()
-    }
-
-    /// Same as `of_doc`, from graphql-tools' document: the one plugins see, and may change
-    pub fn of_document(
-        document: &q::Document<'static, String>,
-        operation_name: Option<&str>,
-    ) -> Vec<VariableDefinition> {
-        let found = document.definitions.iter().find_map(|d| {
-            let q::Definition::Operation(op) = d else {
-                return None;
-            };
-            let (name, vars) = match op {
-                q::OperationDefinition::SelectionSet(_) => (None, &[][..]),
-                q::OperationDefinition::Query(o) => {
-                    (o.name.as_deref(), &o.variable_definitions[..])
-                }
-                q::OperationDefinition::Mutation(o) => {
-                    (o.name.as_deref(), &o.variable_definitions[..])
-                }
-                q::OperationDefinition::Subscription(o) => {
-                    (o.name.as_deref(), &o.variable_definitions[..])
-                }
-            };
-            (operation_name.is_none() || name == operation_name).then_some(vars)
-        });
-        found
-            .unwrap_or_default()
-            .iter()
-            .map(|v| VariableDefinition {
-                name: v.name.clone(),
-                ty: (&v.var_type).into(),
-                default: v.default_value.as_ref().map(json),
+                default: v.default.as_ref().map(|d| json(doc, d)),
             })
             .collect()
     }
@@ -221,8 +193,8 @@ fn type_node(ty: &Ty) -> TypeNode {
     }
 }
 
-fn json(value: &q::Value<'static, String>) -> Value {
-    (&crate::query_planner::ast::value::Value::from(value)).into()
+fn json(doc: &Doc, value: &crate::pipeline::validation::fast::doc::Value) -> Value {
+    (&crate::query_planner::ast::from_doc::value(doc, value)).into()
 }
 
 #[inline]

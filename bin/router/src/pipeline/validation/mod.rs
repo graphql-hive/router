@@ -19,13 +19,7 @@ use crate::telemetry::traces::spans::graphql::GraphQLValidateSpan;
 use crate::SchemaState;
 use tracing::{debug, warn, Instrument};
 use xxhash_rust::xxh3::Xxh3;
-pub mod defer_in_subscription_rule;
 pub mod fast;
-pub mod max_aliases_rule;
-pub mod max_defers_rule;
-pub mod max_depth_rule;
-pub mod max_directives_rule;
-mod shared;
 
 /// An error that fails validation, from the router's own rules or a plugin's
 #[derive(Debug, Clone, PartialEq, Eq)]

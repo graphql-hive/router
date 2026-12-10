@@ -1,5 +1,4 @@
 use graphql_differential::{merge_incremental, GeneratorConfig, QueryGenerator};
-use graphql_tools::parser::schema::parse_schema;
 use reqwest::Client;
 use serde_json::Value as JsonValue;
 use std::time::Duration;
@@ -74,8 +73,8 @@ async fn main() {
         }
     };
 
-    let schema = match parse_schema::<String>(&schema_str) {
-        Ok(doc) => doc.into_static(),
+    let schema = match hive_graphql_doc::sdl::parse(&schema_str) {
+        Ok(doc) => doc,
         Err(e) => {
             eprintln!("Failed to parse schema: {}", e);
             return;

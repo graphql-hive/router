@@ -4,22 +4,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
-use graphql_tools::validation::rules::default_rules_validation_plan;
-use graphql_tools::validation::rules::ValidationOptions;
-use graphql_tools::validation::validate::validate;
 use sonic_rs::Value;
 
 use crate::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
 use crate::executor::variables::{
-    collect_variables_with_options, VariableCoercionError, VariableDefinition,
+    collect_variables_with_options, ValidationOptions, VariableCoercionError, VariableDefinition,
 };
+use crate::pipeline::validation::fast;
 use crate::query_planner::consumer_schema::ConsumerSchema;
-use crate::query_planner::utils::parsing::safe_parse_operation;
 
 struct TestSchema {
     metadata: SchemaMetadata<'static>,
-    /// the consumer schema as graphql-tools reads it, for its validator
-    validation_document: graphql_tools::static_graphql::schema::Document,
+    /// the consumer schema as the router's validator reads it
+    validation_schema: fast::Schema<'static>,
 }
 
 static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
@@ -29,14 +26,13 @@ static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
     ));
     let consumer_schema = ConsumerSchema::new(text, false).unwrap();
     let metadata = consumer_schema.schema_metadata();
-    let validation_document =
-        graphql_tools::parser::parse_schema::<String>(&consumer_schema.sdl().to_string())
-            .unwrap()
-            .into_static();
+    // leaked once for the whole test run, the schema borrows its names from the text
+    let sdl: &'static str = consumer_schema.sdl().to_string().leak();
+    let validation_schema = fast::Schema::new(&crate::sdl::parse(sdl).unwrap());
 
     TestSchema {
         metadata,
-        validation_document,
+        validation_schema,
     }
 });
 
@@ -59,16 +55,9 @@ pub(super) fn coerce_with_options(
     variables: &str,
     options: ValidationOptions,
 ) -> Outcome {
-    let document = safe_parse_operation(operation)
-        .unwrap_or_else(|err| panic!("failed to parse operation: {err}\n{operation}"));
-    let definitions = VariableDefinition::of_document(&document, None);
-    // the parse stage's document gives the same definitions
-    let doc = crate::pipeline::validation::fast::parse(operation).expect("to parse");
-    let from_doc = VariableDefinition::of_doc(&doc, None);
-    assert_eq!(definitions.len(), from_doc.len());
-    for (a, b) in definitions.iter().zip(&from_doc) {
-        assert_eq!((&a.name, &a.ty, &a.default), (&b.name, &b.ty, &b.default));
-    }
+    let doc = fast::parse(operation)
+        .unwrap_or_else(|err| panic!("failed to parse operation: {err:?}\n{operation}"));
+    let definitions = VariableDefinition::of_doc(&doc, None);
 
     let mut variables: HashMap<String, Value> = sonic_rs::from_str(variables)
         .unwrap_or_else(|err| panic!("variables must be a JSON object: {err}\n{variables}"));
@@ -158,18 +147,14 @@ pub(super) fn assert_rejected(operation: &str, variables: &str, expected: &str) 
 }
 
 /// Asserts that the router's validation rejects `operation` with an error from `rule`
-/// (a graphql-tools error code, e.g. `ValuesOfCorrectType`).
+/// (an error code, e.g. `ValuesOfCorrectType`).
 #[track_caller]
 pub(super) fn assert_rejected_by_validation(operation: &str, rule: &str) {
-    let document = safe_parse_operation(operation)
-        .unwrap_or_else(|err| panic!("failed to parse operation: {err}\n{operation}"));
-    let errors = validate(
-        &SCHEMA.validation_document,
-        &document,
-        &default_rules_validation_plan(),
-    );
+    let doc = fast::parse(operation)
+        .unwrap_or_else(|err| panic!("failed to parse operation: {err:?}\n{operation}"));
+    let errors = fast::validate(&SCHEMA.validation_schema, &doc, &fast::Options::default());
     assert!(
-        errors.iter().any(|error| error.error_code == rule),
+        errors.iter().any(|error| error.code == rule),
         "expected a {rule} validation error\noperation: {operation}\nerrors: {errors:#?}"
     );
 }

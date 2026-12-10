@@ -446,7 +446,7 @@ impl<'a> Run<'a> {
         let mut document =
             doc::parse(source).unwrap_or_else(|err| panic!("invalid field set {fields:?}: {err}"));
         self.operation_names(&mut document);
-        let printed = print_operations(&document);
+        let printed = doc::print(&document);
         // strings are hashed by now, so there's no whitespace inside a value to break
         let mut output = bumpalo::collections::String::with_capacity_in(printed.len(), self.arena);
         for word in printed.split_whitespace() {
@@ -803,7 +803,7 @@ impl<'a> Run<'a> {
     fn operation_document(&self, source: &'a str) -> Result<String, String> {
         let mut document = doc::parse(source).map_err(|err| err.to_string())?;
         self.operation_names(&mut document);
-        Ok(print_operations(&document))
+        Ok(doc::print(&document))
     }
 }
 
@@ -812,118 +812,6 @@ fn string<'v>(value: &'v Value<'_>) -> Option<std::borrow::Cow<'v, str>> {
     match value {
         Value::Str(raw) => Some(unquote(raw)),
         _ => None,
-    }
-}
-
-/// Operations and fragments, two spaces of indentation, a blank line between definitions
-fn print_operations(document: &Doc<'_>) -> String {
-    let mut out = String::new();
-    for (i, def) in document.defs.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        match *def {
-            doc::Def::Op(i) => {
-                let op = &document.ops[i as usize];
-                let keyword = match op.kind {
-                    doc::OpKind::Shorthand => "",
-                    doc::OpKind::Query => "query",
-                    doc::OpKind::Mutation => "mutation",
-                    doc::OpKind::Subscription => "subscription",
-                };
-                out.push_str(keyword);
-                if let Some(name) = op.name {
-                    let _ = write!(out, " {name}");
-                }
-                let vars = document.vars(op.vars);
-                for (i, var) in vars.iter().enumerate() {
-                    out.push_str(if i == 0 { "(" } else { ", " });
-                    let _ = write!(out, "${}: {}", var.name, var.ty);
-                    if let Some(default) = &var.default {
-                        let _ = write!(out, " = {default}");
-                    }
-                }
-                if !vars.is_empty() {
-                    out.push(')');
-                }
-                print_directives(&mut out, document, op.dirs);
-                if !keyword.is_empty() {
-                    out.push(' ');
-                }
-                print_set(&mut out, document, op.set, 0);
-            }
-            doc::Def::Frag(i) => {
-                let fragment = &document.frags[i as usize];
-                let _ = write!(out, "fragment {} on {}", fragment.name, fragment.cond);
-                print_directives(&mut out, document, fragment.dirs);
-                out.push(' ');
-                print_set(&mut out, document, fragment.set, 0);
-            }
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn print_set(out: &mut String, document: &Doc<'_>, set: doc::Range, depth: usize) {
-    out.push_str("{\n");
-    let indent = "  ".repeat(depth + 1);
-    for sel in document.set(set) {
-        out.push_str(&indent);
-        match *sel {
-            doc::Sel::Field(i) => {
-                let field = &document.fields[i as usize];
-                if let Some(alias) = field.alias {
-                    let _ = write!(out, "{alias}: ");
-                }
-                out.push_str(field.name);
-                let args = document.args(field.args);
-                for (i, arg) in args.iter().enumerate() {
-                    out.push_str(if i == 0 { "(" } else { ", " });
-                    let _ = write!(out, "{}: {}", arg.name, arg.value);
-                }
-                if !args.is_empty() {
-                    out.push(')');
-                }
-                print_directives(out, document, field.dirs);
-                if field.set.0 != field.set.1 {
-                    out.push(' ');
-                    print_set(out, document, field.set, depth + 1);
-                }
-            }
-            doc::Sel::Spread(i) => {
-                let spread = &document.spreads[i as usize];
-                let _ = write!(out, "...{}", spread.name);
-                print_directives(out, document, spread.dirs);
-            }
-            doc::Sel::Inline(i) => {
-                let inline = &document.inlines[i as usize];
-                out.push_str("...");
-                if let Some(cond) = inline.cond {
-                    let _ = write!(out, " on {cond}");
-                }
-                print_directives(out, document, inline.dirs);
-                out.push(' ');
-                print_set(out, document, inline.set, depth + 1);
-            }
-        }
-        out.push('\n');
-    }
-    out.push_str(&"  ".repeat(depth));
-    out.push('}');
-}
-
-fn print_directives(out: &mut String, document: &Doc<'_>, dirs: doc::Range) {
-    for dir in document.dirs(dirs) {
-        let _ = write!(out, " @{}", dir.name);
-        let args = document.args(dir.args);
-        for (i, arg) in args.iter().enumerate() {
-            out.push_str(if i == 0 { "(" } else { ", " });
-            let _ = write!(out, "{}: {}", arg.name, arg.value);
-        }
-        if !args.is_empty() {
-            out.push(')');
-        }
     }
 }
 

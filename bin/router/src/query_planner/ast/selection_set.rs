@@ -1,4 +1,3 @@
-use graphql_tools::parser::query as query_ast;
 use serde::{ser::SerializeSeq, Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -17,14 +16,6 @@ use super::{arguments::ArgumentsMap, selection_item::SelectionItem, shrink::Shri
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SelectionSet {
     pub items: Vec<SelectionItem>,
-}
-
-impl<'a, T: query_ast::Text<'a>> From<query_ast::SelectionSet<'a, T>> for SelectionSet {
-    fn from(selection_set: query_ast::SelectionSet<'a, T>) -> Self {
-        let mut items = Vec::with_capacity(selection_set.items.len());
-        items.extend(selection_set.items.into_iter().map(SelectionItem::from));
-        Self { items }
-    }
 }
 
 impl PartialEq for SelectionSet {
@@ -1259,17 +1250,7 @@ mod tests {
 
     #[test]
     fn merge_selection_set_refuses_two_fields_under_one_key() {
-        let parse = |query: &str| -> SelectionSet {
-            match crate::query_planner::utils::parsing::parse_operation(query)
-                .definitions
-                .first()
-            {
-                Some(query_ast::Definition::Operation(
-                    query_ast::OperationDefinition::SelectionSet(s),
-                )) => s.clone().into(),
-                _ => panic!("expected a selection set"),
-            }
-        };
+        let parse = crate::query_planner::ast::from_doc::parse_selection_set;
         let mut target = parse(r#"{ me { price(currency: "GBP") } }"#);
 
         // Other arguments, or another field, under `price` on the same object.
@@ -1363,15 +1344,7 @@ mod tests {
     }
 
     fn parse(query: &str) -> SelectionSet {
-        use graphql_tools::parser::query::{Definition, OperationDefinition};
-
-        match crate::query_planner::utils::parsing::parse_operation(query)
-            .definitions
-            .first()
-        {
-            Some(Definition::Operation(OperationDefinition::SelectionSet(s))) => s.clone().into(),
-            _ => panic!("expected a selection set"),
-        }
+        crate::query_planner::ast::from_doc::parse_selection_set(query)
     }
 
     /// Another argument, alias or condition is another value, and the same field under the

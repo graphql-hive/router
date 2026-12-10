@@ -61,7 +61,6 @@ harness = false
 
 [dependencies]
 hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.24" }
-graphql-tools =  { path = "../../lib/graphql-tools", version = "0.5.15" }
 hive-graphql-doc = { path = "../../lib/graphql-doc", version = "0.1.0" }
 
 tokio = { workspace = true }

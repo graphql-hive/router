@@ -1,18 +1,9 @@
 //! Makes random operations for a schema, see `QueryGenerator`.
 
-use graphql_tools::ast::TypeDefinitionFields;
-use graphql_tools::parser::Pos;
-use graphql_tools::parser::Style;
-use graphql_tools::static_graphql::query::{
-    self as q, Directive as QueryDirective, Document as QueryDocument, Field as QueryField,
-    FragmentDefinition, FragmentSpread, InlineFragment, OperationDefinition, Selection,
-    SelectionSet, Value as QueryValue, VariableDefinition,
-};
-use graphql_tools::static_graphql::schema::{
-    self as s, Document as SchemaDocument, Type as SchemaType,
-};
+use hive_graphql_doc::sdl::{Document, Field, Kind, Ty, TypeDef};
 use rand::{prelude::IndexedRandom, rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
 
 #[derive(Debug, Clone)]
 pub struct GeneratorConfig {
@@ -87,11 +78,171 @@ pub struct FeatureCoverage {
     pub max_depth: usize,
 }
 
+/// A value in a generated argument or directive.
+#[derive(Debug, Clone)]
+enum Val<'a> {
+    Bool(bool),
+    Int(i32),
+    Float(f64),
+    Str(String),
+    Enum(&'a str),
+    Var(String),
+    List(Vec<Val<'a>>),
+}
+
+impl Val<'_> {
+    fn write(&self, out: &mut String) {
+        match self {
+            Val::Bool(b) => _ = write!(out, "{b}"),
+            Val::Int(n) => _ = write!(out, "{n}"),
+            Val::Float(n) => _ = write!(out, "{n:?}"),
+            // generated strings are plain, nothing to escape
+            Val::Str(s) => _ = write!(out, "\"{s}\""),
+            Val::Enum(e) => out.push_str(e),
+            Val::Var(v) => _ = write!(out, "${v}"),
+            Val::List(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    item.write(out);
+                }
+                out.push(']');
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Directive<'a> {
+    name: &'static str,
+    args: Vec<(&'static str, Val<'a>)>,
+}
+
+fn write_directives(out: &mut String, directives: &[Directive]) {
+    for directive in directives {
+        _ = write!(out, " @{}", directive.name);
+        if directive.args.is_empty() {
+            continue;
+        }
+        out.push('(');
+        for (i, (name, value)) in directive.args.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            _ = write!(out, "{name}: ");
+            value.write(out);
+        }
+        out.push(')');
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Selection<'a> {
+    Field {
+        alias: Option<String>,
+        name: &'a str,
+        args: Vec<(&'a str, Val<'a>)>,
+        directives: Vec<Directive<'a>>,
+        selections: Vec<Selection<'a>>,
+    },
+    Inline {
+        type_condition: Option<String>,
+        directives: Vec<Directive<'a>>,
+        selections: Vec<Selection<'a>>,
+    },
+    Spread {
+        name: String,
+        directives: Vec<Directive<'a>>,
+    },
+}
+
+impl<'a> Selection<'a> {
+    fn typename() -> Self {
+        Selection::Field {
+            alias: None,
+            name: "__typename",
+            args: Vec::new(),
+            directives: Vec::new(),
+            selections: Vec::new(),
+        }
+    }
+
+    fn write(&self, out: &mut String) {
+        match self {
+            Selection::Field {
+                alias,
+                name,
+                args,
+                directives,
+                selections,
+            } => {
+                if let Some(alias) = alias {
+                    _ = write!(out, "{alias}: ");
+                }
+                out.push_str(name);
+                if !args.is_empty() {
+                    out.push('(');
+                    for (i, (arg, value)) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        _ = write!(out, "{arg}: ");
+                        value.write(out);
+                    }
+                    out.push(')');
+                }
+                write_directives(out, directives);
+                write_selections(out, selections);
+            }
+            Selection::Inline {
+                type_condition,
+                directives,
+                selections,
+            } => {
+                out.push_str("...");
+                if let Some(ty) = type_condition {
+                    _ = write!(out, " on {ty}");
+                }
+                write_directives(out, directives);
+                write_selections(out, selections);
+            }
+            Selection::Spread { name, directives } => {
+                _ = write!(out, "...{name}");
+                write_directives(out, directives);
+            }
+        }
+    }
+}
+
+fn write_selections(out: &mut String, selections: &[Selection]) {
+    if selections.is_empty() {
+        return;
+    }
+    out.push_str(" { ");
+    for (i, selection) in selections.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        selection.write(out);
+    }
+    out.push_str(" }");
+}
+
+#[derive(Debug, Clone)]
+struct Fragment<'a> {
+    name: String,
+    type_condition: String,
+    selections: Vec<Selection<'a>>,
+}
+
 pub struct QueryGenerator<'a> {
-    schema: &'a SchemaDocument,
+    schema: &'a Document<'a>,
+    types: HashMap<&'a str, &'a TypeDef<'a>>,
     rng: StdRng,
     config: GeneratorConfig,
-    fragments: Vec<FragmentDefinition>,
+    fragments: Vec<Fragment<'a>>,
     variable_defs: BTreeMap<String, VariableDef>,
     variables: BTreeMap<String, bool>,
     /// The `@defer(if:)` variables, nullable `Boolean`s. `None` isn't sent, so it's `true`.
@@ -125,10 +276,23 @@ enum SelectionContext {
     InlineFragment,
 }
 
+fn is_composite(def: &TypeDef) -> bool {
+    matches!(def.kind, Kind::Object | Kind::Interface | Kind::Union)
+}
+
+fn is_abstract(def: &TypeDef) -> bool {
+    matches!(def.kind, Kind::Interface | Kind::Union)
+}
+
 impl<'a> QueryGenerator<'a> {
-    pub fn new(schema: &'a SchemaDocument, seed: u64, config: GeneratorConfig) -> Self {
+    pub fn new(schema: &'a Document<'a>, seed: u64, config: GeneratorConfig) -> Self {
+        let mut types = HashMap::new();
+        for def in schema.type_defs() {
+            types.entry(def.name).or_insert(def);
+        }
         Self {
             schema,
+            types,
             rng: StdRng::seed_from_u64(seed),
             config,
             fragments: Vec::new(),
@@ -144,10 +308,9 @@ impl<'a> QueryGenerator<'a> {
         let operation_name = "GeneratedQuery".to_string();
         let root = self
             .schema
-            .query_type_name()
-            .expect("schema must have a query type")
-            .to_string();
-        let selections = self.selection_set_for_type(&root, 0, SelectionContext::Root);
+            .root_type("query", "Query")
+            .expect("schema must have a query type");
+        let selections = self.selection_set_for_type(root, 0, SelectionContext::Root);
 
         let document = self.render(&operation_name, selections.clone(), true);
         let variables_json = self.render_variables_json(true);
@@ -170,45 +333,40 @@ impl<'a> QueryGenerator<'a> {
         if !defer {
             strip_defer(&mut selections);
             for fragment in &mut fragments {
-                strip_defer(&mut fragment.selection_set.items);
+                strip_defer(&mut fragment.selections);
             }
         }
 
-        let mut query_vars = Vec::new();
+        let mut vars = Vec::new();
         for def in self.variable_defs.values() {
-            query_vars.push(VariableDefinition {
-                position: Pos::default(),
-                name: def.name.clone(),
-                var_type: q::Type::NonNullType(Box::new(q::Type::NamedType("Boolean".to_string()))),
-                default_value: def.default_value.map(QueryValue::Boolean),
-            });
+            let default = def
+                .default_value
+                .map(|v| format!(" = {v}"))
+                .unwrap_or_default();
+            vars.push(format!("${}: Boolean!{default}", def.name));
         }
         if defer {
-            for name in self.defer_variables.keys() {
-                query_vars.push(VariableDefinition {
-                    position: Pos::default(),
-                    name: name.clone(),
-                    var_type: q::Type::NamedType("Boolean".to_string()),
-                    default_value: None,
-                });
-            }
+            vars.extend(
+                self.defer_variables
+                    .keys()
+                    .map(|name| format!("${name}: Boolean")),
+            );
         }
 
-        let mut defs = vec![q::Definition::Operation(OperationDefinition::Query(
-            q::Query {
-                position: Pos::default(),
-                name: Some(operation_name.to_string()),
-                variable_definitions: query_vars,
-                directives: Vec::new(),
-                selection_set: SelectionSet {
-                    span: (Pos::default(), Pos::default()),
-                    items: selections,
-                },
-            },
-        ))];
-        defs.extend(fragments.into_iter().map(q::Definition::Fragment));
-
-        QueryDocument { definitions: defs }.format(&Style::default())
+        let mut out = format!("query {operation_name}");
+        if !vars.is_empty() {
+            _ = write!(out, "({})", vars.join(", "));
+        }
+        write_selections(&mut out, &selections);
+        for fragment in &fragments {
+            _ = write!(
+                out,
+                "\nfragment {} on {}",
+                fragment.name, fragment.type_condition
+            );
+            write_selections(&mut out, &fragment.selections);
+        }
+        out
     }
 
     fn selection_set_for_type(
@@ -216,49 +374,36 @@ impl<'a> QueryGenerator<'a> {
         type_name: &str,
         depth: usize,
         context: SelectionContext,
-    ) -> Vec<Selection> {
+    ) -> Vec<Selection<'a>> {
         self.features.max_depth = self.features.max_depth.max(depth);
 
         if depth >= self.config.max_depth {
             return self.leafish_selection_set(type_name);
         }
 
-        let type_def_opt = self.schema.type_by_name(type_name);
+        let type_def_opt = self.types.get(type_name).copied();
         let mut selections = Vec::new();
 
         if let Some(type_def) = type_def_opt {
-            if type_def.is_composite_type()
-                && (self.rng.random_bool(0.55) || type_def.is_union_type())
-            {
-                selections.push(Selection::Field(QueryField {
-                    position: Pos::default(),
-                    alias: None,
-                    name: "__typename".to_string(),
-                    arguments: Vec::new(),
-                    directives: Vec::new(),
-                    selection_set: SelectionSet {
-                        span: (Pos::default(), Pos::default()),
-                        items: Vec::new(),
-                    },
-                }));
+            let union = type_def.kind == Kind::Union;
+            if is_composite(type_def) && (self.rng.random_bool(0.55) || union) {
+                selections.push(Selection::typename());
             }
 
-            if !type_def.is_union_type() {
-                if let Some(TypeDefinitionFields::Fields(fields_slice)) = type_def.fields() {
-                    let mut fields = fields_slice.to_vec();
-                    fields.shuffle(&mut self.rng);
+            if !union {
+                let mut fields: Vec<&'a Field<'a>> = type_def.fields.iter().collect();
+                fields.shuffle(&mut self.rng);
 
-                    let width = self.rng.random_range(1..=self.config.max_width.max(1));
-                    for field in fields.into_iter().take(width) {
-                        selections.push(self.field_selection(&field, depth));
+                let width = self.rng.random_range(1..=self.config.max_width.max(1));
+                for field in fields.into_iter().take(width) {
+                    selections.push(self.field_selection(field, depth));
 
-                        if self
-                            .rng
-                            .random_bool(self.config.duplicate_field_probability)
-                        {
-                            selections.push(self.field_selection(&field, depth));
-                            self.features.duplicated_response_keys += 1;
-                        }
+                    if self
+                        .rng
+                        .random_bool(self.config.duplicate_field_probability)
+                    {
+                        selections.push(self.field_selection(field, depth));
+                        self.features.duplicated_response_keys += 1;
                     }
                 }
             }
@@ -266,110 +411,63 @@ impl<'a> QueryGenerator<'a> {
 
         if self.should_make_inline_fragment(context) {
             if let Some(inline_fragment) = self.inline_fragment(type_name, depth) {
-                selections.push(Selection::InlineFragment(inline_fragment));
+                selections.push(inline_fragment);
             }
         }
 
         if self.should_make_fragment_spread(context) {
             if let Some(fragment_spread) = self.fragment_spread(type_name, depth) {
-                selections.push(Selection::FragmentSpread(fragment_spread));
+                selections.push(fragment_spread);
             }
         }
 
         if selections.is_empty() {
-            selections.push(Selection::Field(QueryField {
-                position: Pos::default(),
-                alias: None,
-                name: "__typename".to_string(),
-                arguments: Vec::new(),
-                directives: Vec::new(),
-                selection_set: SelectionSet {
-                    span: (Pos::default(), Pos::default()),
-                    items: Vec::new(),
-                },
-            }));
+            selections.push(Selection::typename());
         }
 
         selections.shuffle(&mut self.rng);
         selections
     }
 
-    fn leafish_selection_set(&mut self, type_name: &str) -> Vec<Selection> {
-        let type_def_opt = self.schema.type_by_name(type_name);
+    fn leafish_selection_set(&mut self, type_name: &str) -> Vec<Selection<'a>> {
+        let type_def_opt = self.types.get(type_name).copied();
 
-        if let Some(type_def) = type_def_opt {
-            if type_def.is_union_type() {
-                return vec![Selection::Field(QueryField {
-                    position: Pos::default(),
-                    alias: None,
-                    name: "__typename".to_string(),
-                    arguments: Vec::new(),
-                    directives: Vec::new(),
-                    selection_set: SelectionSet {
-                        span: (Pos::default(), Pos::default()),
-                        items: Vec::new(),
-                    },
-                })];
-            }
+        if type_def_opt.is_some_and(|def| def.kind == Kind::Union) {
+            return vec![Selection::typename()];
         }
 
         let mut selections = Vec::new();
 
         if self.rng.random_bool(0.60) {
-            selections.push(Selection::Field(QueryField {
-                position: Pos::default(),
-                alias: None,
-                name: "__typename".to_string(),
-                arguments: Vec::new(),
-                directives: Vec::new(),
-                selection_set: SelectionSet {
-                    span: (Pos::default(), Pos::default()),
-                    items: Vec::new(),
-                },
-            }));
+            selections.push(Selection::typename());
         }
 
         if let Some(type_def) = type_def_opt {
-            if let Some(TypeDefinitionFields::Fields(fields_slice)) = type_def.fields() {
-                let mut scalar_fields = fields_slice
-                    .iter()
-                    .filter(|field| self.is_leaf_output_type(&field.field_type))
-                    .collect::<Vec<_>>();
-                scalar_fields.shuffle(&mut self.rng);
+            let mut scalar_fields = type_def
+                .fields
+                .iter()
+                .filter(|field| self.is_leaf_output_type(&field.ty))
+                .collect::<Vec<_>>();
+            scalar_fields.shuffle(&mut self.rng);
 
-                for field in scalar_fields
-                    .into_iter()
-                    .take(self.config.max_width.clamp(1, 3))
-                {
-                    selections.push(self.field_selection(field, self.config.max_depth));
-                }
+            for field in scalar_fields
+                .into_iter()
+                .take(self.config.max_width.clamp(1, 3))
+            {
+                selections.push(self.field_selection(field, self.config.max_depth));
             }
         }
 
         if selections.is_empty() {
-            selections.push(Selection::Field(QueryField {
-                position: Pos::default(),
-                alias: None,
-                name: "__typename".to_string(),
-                arguments: Vec::new(),
-                directives: Vec::new(),
-                selection_set: SelectionSet {
-                    span: (Pos::default(), Pos::default()),
-                    items: Vec::new(),
-                },
-            }));
+            selections.push(Selection::typename());
         }
 
         selections
     }
 
-    fn field_selection(&mut self, field: &s::Field, depth: usize) -> Selection {
-        let named = field.field_type.inner_type().to_string();
-        let is_composite = self
-            .schema
-            .type_by_name(&named)
-            .map(|t| t.is_composite_type())
-            .unwrap_or(false);
+    fn field_selection(&mut self, field: &'a Field<'a>, depth: usize) -> Selection<'a> {
+        let named = field.ty.inner();
+        let composite = self.types.get(named).is_some_and(|t| is_composite(t));
 
         let alias = if self.rng.random_bool(self.config.alias_probability) {
             self.features.aliases += 1;
@@ -381,82 +479,66 @@ impl<'a> QueryGenerator<'a> {
 
         let args = self.args_for_field(field);
         let directives = self.maybe_directives();
-        let selection_set = if is_composite {
-            self.selection_set_for_type(&named, depth + 1, SelectionContext::Field)
+        let selections = if composite {
+            self.selection_set_for_type(named, depth + 1, SelectionContext::Field)
         } else {
             Vec::new()
         };
 
-        Selection::Field(QueryField {
-            position: Pos::default(),
+        Selection::Field {
             alias,
-            name: field.name.clone(),
-            arguments: args,
+            name: field.name,
+            args,
             directives,
-            selection_set: SelectionSet {
-                span: (Pos::default(), Pos::default()),
-                items: selection_set,
-            },
-        })
+            selections,
+        }
     }
 
-    fn args_for_field(&mut self, field: &s::Field) -> Vec<(String, QueryValue)> {
+    fn args_for_field(&mut self, field: &'a Field<'a>) -> Vec<(&'a str, Val<'a>)> {
         let mut args = Vec::new();
 
-        for arg in &field.arguments {
-            let required = arg.value_type.is_non_null() && arg.default_value.is_none();
-
-            if required || self.rng.random_bool(0.35) {
-                if let Some(value) = self.literal_for_input_type(&arg.value_type) {
-                    args.push((arg.name.clone(), value));
-                }
+        for arg in &field.args {
+            let required = arg.ty.is_non_null() && arg.default.is_none();
+            if !required && !self.rng.random_bool(0.35) {
+                continue;
+            }
+            if let Some(value) = self.literal_for_input_type(&arg.ty) {
+                args.push((arg.name, value));
             }
         }
 
         args
     }
 
-    fn literal_for_input_type(&mut self, ty: &SchemaType) -> Option<QueryValue> {
-        match ty {
-            SchemaType::NonNullType(inner) => self.literal_for_input_type(inner),
-            SchemaType::ListType(inner) => {
+    fn literal_for_input_type(&mut self, ty: &Ty<'a>) -> Option<Val<'a>> {
+        let name = match ty {
+            Ty::NonNull(inner) => return self.literal_for_input_type(inner),
+            Ty::List(inner) => {
                 let len = self.rng.random_range(0..=3);
                 let mut values = Vec::new();
                 for _ in 0..len {
-                    if let Some(v) = self.literal_for_input_type(inner) {
-                        values.push(v);
-                    }
+                    values.extend(self.literal_for_input_type(inner));
                 }
-                Some(QueryValue::List(values))
+                return Some(Val::List(values));
             }
-            SchemaType::NamedType(name) => match name.as_str() {
-                "ID" => Some(QueryValue::String(format!(
-                    "id-{}",
-                    self.rng.random_range(0..1000)
-                ))),
-                "String" => Some(QueryValue::String(format!(
-                    "s{}",
-                    self.rng.random_range(0..1000)
-                ))),
-                "Int" => Some(QueryValue::Int(self.rng.random_range(0..100).into())),
-                "Float" => Some(QueryValue::Float(self.rng.random_range(0.0..100.0))),
-                "Boolean" => Some(QueryValue::Boolean(self.rng.random_bool(0.5))),
-                other => {
-                    let type_def = self.schema.type_by_name(other);
-                    if let Some(type_def) = type_def {
-                        if type_def.is_enum_type() {
-                            if let Some(TypeDefinitionFields::EnumValues(values)) =
-                                type_def.fields()
-                            {
-                                if let Some(v) = values.choose(&mut self.rng) {
-                                    return Some(QueryValue::Enum(v.name.clone()));
-                                }
-                            }
-                        }
-                    }
-                    None
+            Ty::Named(name) => *name,
+        };
+        match name {
+            "ID" => Some(Val::Str(format!("id-{}", self.rng.random_range(0..1000)))),
+            "String" => Some(Val::Str(format!("s{}", self.rng.random_range(0..1000)))),
+            "Int" => Some(Val::Int(self.rng.random_range(0..100))),
+            "Float" => Some(Val::Float(self.rng.random_range(0.0..100.0))),
+            "Boolean" => Some(Val::Bool(self.rng.random_bool(0.5))),
+            other => {
+                let type_def = self.types.get(other).copied()?;
+                if type_def.kind != Kind::Enum {
+                    return None;
                 }
-            },
+                type_def
+                    .values
+                    .choose(&mut self.rng)
+                    .map(|v| Val::Enum(v.name))
+            }
         }
     }
 
@@ -476,7 +558,7 @@ impl<'a> QueryGenerator<'a> {
         probability > 0.0
     }
 
-    fn fragment_spread(&mut self, current_type: &str, depth: usize) -> Option<FragmentSpread> {
+    fn fragment_spread(&mut self, current_type: &str, depth: usize) -> Option<Selection<'a>> {
         if !self.rng.random_bool(self.config.named_fragment_probability) {
             return None;
         }
@@ -488,33 +570,27 @@ impl<'a> QueryGenerator<'a> {
         self.counters.fragment += 1;
         let name = format!("GeneratedFragment{}", self.counters.fragment);
 
-        let fragment_selection_set = self.selection_set_for_type(
+        let selections = self.selection_set_for_type(
             &type_condition,
             depth + 1,
             SelectionContext::FragmentDefinition,
         );
 
         self.record_type_condition_feature(&type_condition);
-        self.fragments.push(FragmentDefinition {
-            position: Pos::default(),
+        self.fragments.push(Fragment {
             name: name.clone(),
-            type_condition: q::TypeCondition::On(type_condition),
-            directives: Vec::new(),
-            selection_set: SelectionSet {
-                span: (Pos::default(), Pos::default()),
-                items: fragment_selection_set,
-            },
+            type_condition,
+            selections,
         });
         self.features.named_fragments += 1;
 
-        Some(FragmentSpread {
-            position: Pos::default(),
-            fragment_name: name,
+        Some(Selection::Spread {
+            name,
             directives: self.maybe_directives(),
         })
     }
 
-    fn inline_fragment(&mut self, current_type: &str, depth: usize) -> Option<InlineFragment> {
+    fn inline_fragment(&mut self, current_type: &str, depth: usize) -> Option<Selection<'a>> {
         if !self
             .rng
             .random_bool(self.config.inline_fragment_probability)
@@ -536,59 +612,62 @@ impl<'a> QueryGenerator<'a> {
         };
 
         let scoped_type = type_condition
-            .clone()
-            .unwrap_or_else(|| current_type.to_string());
-        let selection_set =
+            .as_deref()
+            .unwrap_or(current_type)
+            .to_string();
+        let selections =
             self.selection_set_for_type(&scoped_type, depth + 1, SelectionContext::InlineFragment);
 
         let mut directives = self.maybe_directives();
         directives.extend(self.maybe_defer());
-        Some(InlineFragment {
-            position: Pos::default(),
-            type_condition: type_condition.map(q::TypeCondition::On),
+        Some(Selection::Inline {
+            type_condition,
             directives,
-            selection_set: SelectionSet {
-                span: (Pos::default(), Pos::default()),
-                items: selection_set,
-            },
+            selections,
         })
     }
 
     fn compatible_type_condition(&mut self, current_type: &str) -> Option<String> {
-        let current_def = self.schema.type_by_name(current_type)?;
+        let current_def = self.types.get(current_type).copied()?;
 
-        if current_def.is_object_type() {
-            Some(current_type.to_string())
-        } else if current_def.is_abstract_type() {
-            let mut candidates: Vec<String> = current_def
-                .possible_types(self.schema)
-                .iter()
-                .map(|t| t.name().to_string())
-                .collect();
-
-            if matches!(current_def, s::TypeDefinition::Interface(_)) {
-                candidates.push(current_type.to_string());
-            }
-
-            candidates.sort();
-            candidates.dedup();
-            candidates.choose(&mut self.rng).cloned()
-        } else {
-            None
+        if current_def.kind == Kind::Object {
+            return Some(current_type.to_string());
         }
+        if !is_abstract(current_def) {
+            return None;
+        }
+        let mut candidates: Vec<&str> = match current_def.kind {
+            Kind::Union => current_def.members.clone(),
+            _ => self
+                .schema
+                .type_defs()
+                .filter(|t| t.kind == Kind::Object && t.interfaces.contains(&current_type))
+                .map(|t| t.name)
+                .collect(),
+        };
+        if current_def.kind == Kind::Interface {
+            candidates.push(current_def.name);
+        }
+
+        candidates.sort();
+        candidates.dedup();
+        candidates
+            .choose(&mut self.rng)
+            .map(|name| name.to_string())
     }
 
     fn record_type_condition_feature(&mut self, type_condition: &str) {
-        if let Some(def) = self.schema.type_by_name(type_condition) {
-            if def.is_abstract_type() {
-                self.features.abstract_type_conditions += 1;
-            } else if def.is_object_type() {
-                self.features.concrete_type_conditions += 1;
-            }
+        let Some(def) = self.types.get(type_condition) else {
+            return;
+        };
+        if is_abstract(def) {
+            self.features.abstract_type_conditions += 1;
+        } else if def.kind == Kind::Object {
+            self.features.concrete_type_conditions += 1;
         }
     }
 
-    fn maybe_directives(&mut self) -> Vec<QueryDirective> {
+    fn maybe_directives(&mut self) -> Vec<Directive<'a>> {
         if self.counters.directives >= self.config.max_directives {
             return Vec::new();
         }
@@ -618,7 +697,7 @@ impl<'a> QueryGenerator<'a> {
         directives
     }
 
-    fn directive(&mut self, name: &'static str) -> QueryDirective {
+    fn directive(&mut self, name: &'static str) -> Directive<'a> {
         self.counters.directives += 1;
 
         match name {
@@ -638,20 +717,19 @@ impl<'a> QueryGenerator<'a> {
             .random_bool(self.config.variable_directive_probability)
         {
             self.features.directive_variables += 1;
-            QueryValue::Variable(self.bool_variable(value))
+            Val::Var(self.bool_variable(value))
         } else {
-            QueryValue::Boolean(value)
+            Val::Bool(value)
         };
 
-        QueryDirective {
-            position: Pos::default(),
-            name: name.to_string(),
-            arguments: vec![("if".to_string(), arg)],
+        Directive {
+            name,
+            args: vec![("if", arg)],
         }
     }
 
     /// `@defer`, maybe with `if` (a variable, sent or not, or a literal) and a label.
-    fn maybe_defer(&mut self) -> Option<QueryDirective> {
+    fn maybe_defer(&mut self) -> Option<Directive<'a>> {
         // no draw at all when it's off, so the other choices stay the same
         if self.config.defer_probability <= 0.0
             || self.counters.defers >= self.config.max_defers
@@ -662,7 +740,7 @@ impl<'a> QueryGenerator<'a> {
         self.counters.defers += 1;
         self.features.defers += 1;
 
-        let mut arguments = Vec::new();
+        let mut args = Vec::new();
         match self.rng.random_range(0..4) {
             0 | 1 => {
                 let name = format!("d{}", self.counters.defers);
@@ -671,23 +749,18 @@ impl<'a> QueryGenerator<'a> {
                     n => Some(n == 1),
                 };
                 self.defer_variables.insert(name.clone(), value);
-                arguments.push(("if".to_string(), QueryValue::Variable(name)));
+                args.push(("if", Val::Var(name)));
             }
-            2 => arguments.push((
-                "if".to_string(),
-                QueryValue::Boolean(self.rng.random_bool(0.5)),
-            )),
+            2 => args.push(("if", Val::Bool(self.rng.random_bool(0.5)))),
             _ => {}
         }
         if self.rng.random_bool(0.3) {
-            let label = format!("l{}", self.counters.defers);
-            arguments.push(("label".to_string(), QueryValue::String(label)));
+            args.push(("label", Val::Str(format!("l{}", self.counters.defers))));
         }
 
-        Some(QueryDirective {
-            position: Pos::default(),
-            name: "defer".to_string(),
-            arguments,
+        Some(Directive {
+            name: "defer",
+            args,
         })
     }
 
@@ -713,12 +786,10 @@ impl<'a> QueryGenerator<'a> {
         name
     }
 
-    fn is_leaf_output_type(&self, ty: &SchemaType) -> bool {
-        let named = ty.inner_type();
-        if let Some(def) = self.schema.type_by_name(named) {
-            return def.is_scalar_type() || def.is_enum_type();
-        }
-        false
+    fn is_leaf_output_type(&self, ty: &Ty) -> bool {
+        self.types
+            .get(ty.inner())
+            .is_some_and(|def| matches!(def.kind, Kind::Scalar | Kind::Enum))
     }
 
     fn render_variables_json(&self, defer: bool) -> String {
@@ -744,17 +815,17 @@ impl<'a> QueryGenerator<'a> {
 fn strip_defer(items: &mut [Selection]) {
     for item in items {
         match item {
-            Selection::Field(field) => strip_defer(&mut field.selection_set.items),
-            Selection::InlineFragment(fragment) => {
-                fragment
-                    .directives
-                    .retain(|directive| directive.name != "defer");
-                strip_defer(&mut fragment.selection_set.items);
+            Selection::Field { selections, .. } => strip_defer(selections),
+            Selection::Inline {
+                directives,
+                selections,
+                ..
+            } => {
+                directives.retain(|directive| directive.name != "defer");
+                strip_defer(selections);
             }
-            Selection::FragmentSpread(spread) => {
-                spread
-                    .directives
-                    .retain(|directive| directive.name != "defer");
+            Selection::Spread { directives, .. } => {
+                directives.retain(|directive| directive.name != "defer");
             }
         }
     }
@@ -883,7 +954,7 @@ fn deep_merge(target: &mut serde_json::Value, new: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::{merge_incremental, GeneratorConfig, QueryGenerator};
-    use graphql_tools::parser::schema::parse_schema;
+    use hive_graphql_doc::sdl::parse;
     use serde_json::json;
 
     #[test]
@@ -931,9 +1002,7 @@ mod tests {
 
     #[test]
     fn plain_document_has_no_defer() {
-        let schema = parse_schema::<String>("type Query { a: A } type A { b: String c: A }")
-            .unwrap()
-            .into_static();
+        let schema = parse("type Query { a: A } type A { b: String c: A }").unwrap();
         let config = GeneratorConfig {
             defer_probability: 1.0,
             inline_fragment_probability: 1.0,

@@ -2019,8 +2019,8 @@ dependencies = [
  "futures-util",
  "gag",
  "graphql-differential",
- "graphql-tools",
  "hex",
+ "hive-graphql-doc",
  "hive-router",
  "http",
  "insta",
@@ -2592,7 +2592,7 @@ checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 name = "graphql-differential"
 version = "0.0.0"
 dependencies = [
- "graphql-tools",
+ "hive-graphql-doc",
  "rand 0.10.4",
  "reqwest 0.12.28",
  "serde_json",
@@ -2854,7 +2854,6 @@ dependencies = [
  "futures",
  "futures-timer",
  "futures-util",
- "graphql-tools",
  "headers-accept",
  "hive-console-sdk",
  "hive-graphql-doc",
@@ -4686,7 +4685,6 @@ dependencies = [
 name = "node-addon"
 version = "0.0.63"
 dependencies = [
- "graphql-tools",
  "hive-router",
  "napi",
  "napi-build",
@@ -6204,7 +6202,6 @@ dependencies = [
 name = "qp-dev-cli"
 version = "0.0.0"
 dependencies = [
- "graphql-tools",
  "hive-router",
  "serde_json",
 ]

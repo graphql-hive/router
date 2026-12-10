@@ -18,7 +18,6 @@ pub mod query_planner;
 mod schema_state;
 pub mod schemas;
 pub use hive_graphql_doc::sdl;
-mod sdl_matches_graphql_tools;
 mod shared_state;
 mod storage;
 mod supergraph;
@@ -78,6 +77,7 @@ pub use crate::executor::execution::plan::PlanExecutionOutput;
 pub use crate::executor::executors::http::SubgraphHttpResponse;
 use crate::executor::headers::response::ResponseHeaderSink;
 pub use crate::executor::response::graphql_error::GraphQLError;
+use crate::executor::variables::ValidationOptions;
 pub use crate::pipeline::authorization::user_auth_context::{
     AuthorizationMetadataError, UserAuthContext,
 };
@@ -99,7 +99,6 @@ pub use allocator::RouterGlobalAllocator;
 pub use arc_swap::ArcSwap;
 pub use async_trait::async_trait;
 pub use dashmap::DashMap;
-use graphql_tools::validation::rules::ValidationOptions;
 pub use http;
 pub use ntex;
 pub use ntex::main;

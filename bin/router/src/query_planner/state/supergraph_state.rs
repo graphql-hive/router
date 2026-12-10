@@ -620,18 +620,6 @@ impl Display for TypeNode {
     }
 }
 
-use graphql_tools::parser::schema as input;
-
-impl<'a, T: input::Text<'a>> From<&input::Type<'a, T>> for TypeNode {
-    fn from(input_type: &input::Type<'a, T>) -> Self {
-        match input_type {
-            input::Type::ListType(inner) => TypeNode::List(Box::new(inner.as_ref().into())),
-            input::Type::NonNullType(inner) => TypeNode::NonNull(Box::new(inner.as_ref().into())),
-            input::Type::NamedType(name) => TypeNode::Named(name.as_ref().to_string()),
-        }
-    }
-}
-
 impl From<&crate::sdl::Ty<'_>> for TypeNode {
     fn from(ty: &crate::sdl::Ty<'_>) -> Self {
         match ty {

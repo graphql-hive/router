@@ -570,10 +570,8 @@ mod tests {
     /// different operations and must not share a plan.
     #[test]
     fn test_hash_distinguishes_inline_fragment_boundaries() {
-        use graphql_tools::parser::parse_query;
-
         let operation = |query: &str| {
-            let parsed = parse_query(query).expect("to parse").into_static();
+            let parsed = crate::query_planner::planner::doc::parse(query).expect("to parse");
             crate::query_planner::fast::client_document(&parsed)
                 .expect("the router's AST to hold it")
                 .operation

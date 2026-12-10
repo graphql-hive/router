@@ -6,12 +6,14 @@ use std::{
 
 use crate::executor::executors::common::QueryHash;
 use crate::executor::response::shaped::ResponseShape;
+use crate::pipeline::operation_text::minify;
+use crate::query_planner::planner::doc;
+use crate::query_planner::planner::lex::{Lex, Tk};
 use crate::query_planner::{
     ast::{document::Document, hash::ast_hash},
     planner::plan_nodes::{hash_minified_query, CustomScalarPaths},
     state::supergraph_state::{SupergraphState, TypeNode},
 };
-use graphql_tools::parser::query as parser;
 use serde::{Deserialize, Serialize};
 
 use crate::query_planner::{
@@ -258,40 +260,36 @@ fn compile_context_alias_template(
     max_groups: usize,
     variables: Vec<String>,
 ) -> Option<ContextAliasTemplate> {
-    use graphql_tools::parser::{spanned_tokens, TokenKind};
-
-    let document = parser::parse_query::<String>(document_str).ok()?;
-    let mut query = None;
-    let mut fragments = Vec::new();
-    for definition in document.definitions {
-        match definition {
-            parser::Definition::Operation(parser::OperationDefinition::Query(operation))
-                if query.is_none() =>
-            {
-                query = Some(operation)
-            }
-            parser::Definition::Fragment(fragment) => fragments.push(fragment),
-            _ => return None,
-        }
-    }
-    let mut query = query?;
-    // they'd be written between the variables and the fields, the planner never adds any
-    if !query.directives.is_empty() {
+    let arena = bumpalo::Bump::new();
+    let mut document = doc::parse(document_str).ok()?;
+    // one `query`, printed first, and its fragments
+    let mut ops = document.defs.iter().filter_map(|d| match d {
+        doc::Def::Op(i) => Some(*i as usize),
+        doc::Def::Frag(_) => None,
+    });
+    let op_index = ops.next()?;
+    if ops.next().is_some() {
         return None;
     }
+    let op = &document.ops[op_index];
+    // directives would be written between the variables and the fields, the planner never adds any
+    if op.kind != doc::OpKind::Query || op.dirs.0 != op.dirs.1 {
+        return None;
+    }
+    let (op_vars, op_set) = (op.vars, op.set);
 
     // placeholders are short numbered names, skipping any that's already a name in the operation,
     // so each one matches nothing but itself
-    let original_tokens = spanned_tokens(document_str).ok()?;
+    let original_tokens = tokens(document_str);
     let taken: HashSet<&str> = original_tokens
         .iter()
-        .filter(|(kind, _)| *kind == TokenKind::Name)
+        .filter(|(kind, _)| *kind == Tok::Name)
         .map(|(_, span)| &document_str[span.clone()])
         .collect();
     // what every placeholder stands for, the group number goes after it
     let mut placeholders: HashMap<String, String> = HashMap::new();
     let mut next = 0usize;
-    let mut placeholder = |replacement: String| {
+    let mut placeholder = |replacement: String| -> &str {
         let name = loop {
             let candidate = format!("__hive_tpl_{next}");
             next += 1;
@@ -299,20 +297,25 @@ fn compile_context_alias_template(
                 break candidate;
             }
         };
-        placeholders.insert(name.clone(), replacement);
+        let name = arena.alloc_str(&name);
+        placeholders.insert(name.to_string(), replacement);
         name
     };
 
+    let (start, end) = (op_vars.0 as usize, op_vars.1 as usize);
     let mut shared = Vec::new();
     let mut grouped = Vec::new();
-    let mut renamed_variables = Vec::new();
-    for definition in std::mem::take(&mut query.variable_definitions) {
-        if variables.contains(&definition.name) {
+    let mut renamed_variables: Vec<(&str, &str)> = Vec::new();
+    for definition in &document.vars[start..end] {
+        if variables.iter().any(|v| v == definition.name) {
             let name = placeholder(format!("{}_", definition.name));
-            renamed_variables.push((definition.name.clone(), name.clone()));
-            grouped.push(parser::VariableDefinition { name, ..definition });
+            renamed_variables.push((definition.name, name));
+            grouped.push(doc::VarDef {
+                name,
+                ..definition.clone()
+            });
         } else {
-            shared.push(definition);
+            shared.push(definition.clone());
         }
     }
     if grouped.is_empty() {
@@ -320,54 +323,56 @@ fn compile_context_alias_template(
     }
     // a shared `$c_1` next to a per-group `$c` would clash with the copy for group 1
     if shared.iter().any(|definition| {
-        split_group(&definition.name)
-            .is_some_and(|(name, _)| renamed_variables.iter().any(|(v, _)| v == name))
+        split_group(definition.name)
+            .is_some_and(|(name, _)| renamed_variables.iter().any(|(v, _)| *v == name))
     }) {
         return None;
     }
+    let shared_count = shared.len();
+    document
+        .vars
+        .splice(start..end, shared.into_iter().chain(grouped));
 
-    let renamed_fragments: Vec<(String, String)> = fragments
+    let renamed_fragments: Vec<(&str, &str)> = document
+        .frags
         .iter()
-        .map(|fragment| {
-            (
-                fragment.name.clone(),
-                placeholder(format!("{}_", fragment.name)),
-            )
-        })
+        .map(|fragment| (fragment.name, placeholder(format!("{}_", fragment.name))))
         .collect();
-    let mut response_keys = Vec::with_capacity(query.selection_set.items.len());
-    for selection in &mut query.selection_set.items {
-        let parser::Selection::Field(field) = selection else {
+    let mut response_keys = Vec::with_capacity((op_set.1 - op_set.0) as usize);
+    for i in op_set.0..op_set.1 {
+        let doc::Sel::Field(field) = document.sels[i as usize] else {
             return None;
         };
-        let key = field.alias.take().unwrap_or_else(|| field.name.clone());
+        let field = &mut document.fields[field as usize];
+        let key = field.alias.unwrap_or(field.name);
         field.alias = Some(placeholder(format!("{key}_")));
-        response_keys.push(key);
-        rename_selection(selection, &renamed_variables, &renamed_fragments);
+        response_keys.push(key.to_string());
     }
-    for (fragment, (_, name)) in fragments.iter_mut().zip(&renamed_fragments) {
-        fragment.name = name.clone();
-        rename_directives(&mut fragment.directives, &renamed_variables);
-        for selection in &mut fragment.selection_set.items {
-            rename_selection(selection, &renamed_variables, &renamed_fragments);
+    for fragment in &mut document.frags {
+        fragment.name = renamed(&renamed_fragments, fragment.name)?;
+    }
+    for spread in &mut document.spreads {
+        if let Some(name) = renamed(&renamed_fragments, spread.name) {
+            spread.name = name;
         }
     }
-
-    let shared_count = shared.len();
-    query.variable_definitions = shared;
-    query.variable_definitions.extend(grouped);
-    let mut definitions = vec![parser::Definition::Operation(
-        parser::OperationDefinition::Query(query),
-    )];
-    definitions.extend(fragments.into_iter().map(parser::Definition::Fragment));
-    let printed = parser::minify_query_document(&parser::Document { definitions });
+    for arg in &mut document.args {
+        rename_value(&mut arg.value, &renamed_variables);
+    }
+    let op_def = document
+        .defs
+        .iter()
+        .position(|d| matches!(d, doc::Def::Op(_)))?;
+    let op_def = document.defs.remove(op_def);
+    document.defs.insert(0, op_def);
+    let printed = minify(&doc::print(&document));
 
     // query(<shared><per-group>){<fields>}<fragments>
-    let tokens = spanned_tokens(&printed).ok()?;
+    let tokens = tokens(&printed);
     let is = |index: usize, text: &str| {
-        tokens.get(index).is_some_and(|(kind, span)| {
-            *kind == TokenKind::Punctuator && &printed[span.clone()] == text
-        })
+        tokens
+            .get(index)
+            .is_some_and(|(kind, span)| *kind == Tok::Punct && &printed[span.clone()] == text)
     };
     let open_variables = (1..=2).find(|index| is(*index, "("))?;
     let close_variables = closing_token(&printed, &tokens, open_variables)?;
@@ -391,7 +396,7 @@ fn compile_context_alias_template(
         let mut group_positions = Vec::new();
         let mut copied = start;
         for (kind, span) in &tokens[range] {
-            if *kind != TokenKind::Name {
+            if *kind != Tok::Name {
                 continue;
             }
             let Some(replacement) = placeholders.get(&printed[span.clone()]) else {
@@ -409,9 +414,10 @@ fn compile_context_alias_template(
         })
     };
     // nothing shared should have had a placeholder
-    if tokens[..grouped_start].iter().any(|(kind, span)| {
-        *kind == TokenKind::Name && placeholders.contains_key(&printed[span.clone()])
-    }) {
+    if tokens[..grouped_start]
+        .iter()
+        .any(|(kind, span)| *kind == Tok::Name && placeholders.contains_key(&printed[span.clone()]))
+    {
         return None;
     }
     Some(ContextAliasTemplate {
@@ -423,22 +429,45 @@ fn compile_context_alias_template(
         fragments: section(close_fields + 1..tokens.len())?,
         group_variables: renamed_variables
             .into_iter()
-            .map(|(name, _)| name)
+            .map(|(name, _)| name.to_string())
             .collect(),
         response_keys: response_keys.into(),
         custom_scalar_paths: None,
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tok {
+    Name,
+    Punct,
+    Other,
+}
+
+/// Every token of `text` with its byte span
+fn tokens(text: &str) -> Vec<(Tok, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let mut lexer = Lex::new(text);
+    while lexer.tk != Tk::Eof {
+        let kind = match lexer.tk {
+            Tk::Name => Tok::Name,
+            Tk::P(_) | Tk::Spread => Tok::Punct,
+            _ => Tok::Other,
+        };
+        out.push((kind, lexer.start..lexer.end));
+        lexer.bump();
+    }
+    out
+}
+
 /// The index of the token that closes the bracket at `open`.
 fn closing_token(
     printed: &str,
-    tokens: &[(graphql_tools::parser::TokenKind, std::ops::Range<usize>)],
+    tokens: &[(Tok, std::ops::Range<usize>)],
     open: usize,
 ) -> Option<usize> {
     let mut depth = 0usize;
     for (index, (kind, span)) in tokens.iter().enumerate().skip(open) {
-        if *kind != graphql_tools::parser::TokenKind::Punctuator {
+        if *kind != Tok::Punct {
             continue;
         }
         match &printed[span.clone()] {
@@ -455,69 +484,27 @@ fn closing_token(
     None
 }
 
-fn renamed<'a>(names: &'a [(String, String)], name: &str) -> Option<&'a String> {
+fn renamed<'a>(names: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
     names
         .iter()
-        .find(|(original, _)| original == name)
-        .map(|(_, new)| new)
+        .find(|(original, _)| *original == name)
+        .map(|(_, new)| *new)
 }
 
-/// Points the variables and fragment spreads in `selection` to new names. `variables` and
-/// `fragments` pair every old name with its new one.
-fn rename_selection(
-    selection: &mut parser::Selection<'_, String>,
-    variables: &[(String, String)],
-    fragments: &[(String, String)],
-) {
-    let items = match selection {
-        parser::Selection::Field(field) => {
-            for (_, value) in &mut field.arguments {
-                rename_value(value, variables);
-            }
-            rename_directives(&mut field.directives, variables);
-            &mut field.selection_set.items
-        }
-        parser::Selection::FragmentSpread(spread) => {
-            if let Some(name) = renamed(fragments, &spread.fragment_name) {
-                spread.fragment_name = name.clone();
-            }
-            rename_directives(&mut spread.directives, variables);
-            return;
-        }
-        parser::Selection::InlineFragment(fragment) => {
-            rename_directives(&mut fragment.directives, variables);
-            &mut fragment.selection_set.items
-        }
-    };
-    for item in items {
-        rename_selection(item, variables, fragments);
-    }
-}
-
-fn rename_directives(
-    directives: &mut [parser::Directive<'_, String>],
-    variables: &[(String, String)],
-) {
-    for directive in directives {
-        for (_, value) in &mut directive.arguments {
-            rename_value(value, variables);
-        }
-    }
-}
-
-fn rename_value(value: &mut parser::Value<'_, String>, variables: &[(String, String)]) {
+/// Points the variables in `value` to their new names
+fn rename_value<'a>(value: &mut doc::Value<'a>, variables: &[(&str, &'a str)]) {
     match value {
-        parser::Value::Variable(name) => {
+        doc::Value::Var(name) => {
             if let Some(new) = renamed(variables, name) {
-                *name = new.clone();
+                *name = new;
             }
         }
-        parser::Value::List(items) => {
+        doc::Value::List(items) => {
             for item in items {
                 rename_value(item, variables);
             }
         }
-        parser::Value::Object(fields) => {
+        doc::Value::Object(fields) => {
             for (_, item) in fields {
                 rename_value(item, variables);
             }
@@ -820,89 +807,11 @@ impl Display for VariableDefinition {
     }
 }
 
-impl<'a, T: parser::Text<'a>> From<parser::OperationDefinition<'a, T>> for OperationDefinition {
-    fn from(value: parser::OperationDefinition<'a, T>) -> Self {
-        match value {
-            parser::OperationDefinition::Query(query) => OperationDefinition {
-                name: query.name.map(|n| n.as_ref().to_string()),
-                operation_kind: Some(OperationKind::Query),
-                variable_definitions: match query.variable_definitions.len() {
-                    0 => None,
-                    _ => Some(
-                        query
-                            .variable_definitions
-                            .into_iter()
-                            .map(|v| v.into())
-                            .collect(),
-                    ),
-                },
-                selection_set: query.selection_set.into(),
-            },
-            parser::OperationDefinition::SelectionSet(s) => OperationDefinition {
-                name: None,
-                operation_kind: Some(OperationKind::Query),
-                variable_definitions: None,
-                selection_set: s.into(),
-            },
-            parser::OperationDefinition::Mutation(mutation) => OperationDefinition {
-                name: mutation.name.map(|n| n.as_ref().to_string()),
-                operation_kind: Some(OperationKind::Mutation),
-                variable_definitions: match mutation.variable_definitions.len() {
-                    0 => None,
-                    _ => Some(
-                        mutation
-                            .variable_definitions
-                            .into_iter()
-                            .map(|v| v.into())
-                            .collect(),
-                    ),
-                },
-                selection_set: mutation.selection_set.into(),
-            },
-            parser::OperationDefinition::Subscription(subscription) => OperationDefinition {
-                name: subscription.name.map(|n| n.as_ref().to_string()),
-                operation_kind: Some(OperationKind::Subscription),
-                variable_definitions: match subscription.variable_definitions.len() {
-                    0 => None,
-                    _ => Some(
-                        subscription
-                            .variable_definitions
-                            .into_iter()
-                            .map(|v| v.into())
-                            .collect(),
-                    ),
-                },
-                selection_set: subscription.selection_set.into(),
-            },
-        }
-    }
-}
-
-impl<'a, T: parser::Text<'a>> From<&parser::VariableDefinition<'a, T>> for VariableDefinition {
-    fn from(value: &parser::VariableDefinition<'a, T>) -> Self {
-        VariableDefinition {
-            name: value.name.as_ref().to_string(),
-            variable_type: (&value.var_type).into(),
-            default_value: value.default_value.as_ref().map(|v| v.into()),
-        }
-    }
-}
-
-impl<'a, T: parser::Text<'a>> From<parser::VariableDefinition<'a, T>> for VariableDefinition {
-    fn from(value: parser::VariableDefinition<'a, T>) -> Self {
-        VariableDefinition {
-            name: value.name.as_ref().to_string(),
-            variable_type: (&value.var_type).into(),
-            default_value: value.default_value.as_ref().map(|v| v.into()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{CustomScalarPaths, PlanningFetchOperation};
-    use crate::query_planner::{ast::document::Document, utils::parsing::parse_operation};
-    use graphql_tools::parser::query::Definition;
+    use crate::pipeline::operation_text::minify;
+    use crate::query_planner::{ast::document::Document, planner::doc};
     use std::fmt;
 
     fn strings(names: &[&str]) -> Vec<String> {
@@ -910,25 +819,7 @@ mod tests {
     }
 
     fn parse_document(query: &str) -> Document {
-        let document = parse_operation(query);
-        let mut operation = None;
-        let mut fragments = Vec::new();
-
-        for definition in document.definitions {
-            match definition {
-                Definition::Operation(current_operation) => {
-                    if operation.is_none() {
-                        operation = Some(current_operation.into());
-                    }
-                }
-                Definition::Fragment(fragment) => fragments.push(fragment.into()),
-            }
-        }
-
-        Document {
-            operation: operation.expect("operation definition should exist"),
-            fragments,
-        }
+        crate::query_planner::ast::from_doc::parse_document(query)
     }
 
     fn parse_subgraph_fetch_operation(query: &str) -> PlanningFetchOperation {
@@ -1183,7 +1074,7 @@ mod tests {
         ));
         // no limit on the group count
         let aliased = template.operation(40);
-        assert!(graphql_tools::parser::parse_query::<String>(&aliased.document_str).is_ok());
+        assert!(doc::parse(&aliased.document_str).is_ok());
         assert!(aliased
             .document_str
             .contains("_entities_39:_entities(representations:$representations_39)"));
@@ -1192,71 +1083,98 @@ mod tests {
             .ends_with("fragment F_39 on T{f(a:$c_39)}"));
     }
 
-    /// Writes `document_str` out for `groups` groups by copying its AST for every group, the slow
-    /// and obvious way. A template has to come out the same.
-    fn expand_by_copying(document_str: &str, variables: &[&str], groups: usize) -> String {
-        use super::{parser, rename_directives, rename_selection};
+    /// `text` minified the way the template writes, through our printer
+    fn reprint(text: &str) -> String {
+        minify(&doc::print(&doc::parse(text).unwrap()))
+    }
 
-        let document = parser::parse_query::<String>(document_str).unwrap();
-        let mut query = None;
-        let mut fragments = Vec::new();
-        for definition in document.definitions {
-            match definition {
-                parser::Definition::Operation(parser::OperationDefinition::Query(operation)) => {
-                    query = Some(operation)
-                }
-                parser::Definition::Fragment(fragment) => fragments.push(fragment),
-                _ => panic!("only queries and fragments"),
-            }
-        }
-        let mut query = query.unwrap();
-        let (grouped, shared): (Vec<_>, Vec<_>) = std::mem::take(&mut query.variable_definitions)
-            .into_iter()
-            .partition(|definition| variables.contains(&definition.name.as_str()));
-        let fields = std::mem::take(&mut query.selection_set.items);
-        query.variable_definitions = shared;
-        let mut copies = Vec::new();
+    /// Writes `document_str` out for `groups` groups by renaming a fresh copy of it for every
+    /// group and gluing the copies together, the slow and obvious way. A template has to come
+    /// out the same.
+    fn expand_by_copying(document_str: &str, variables: &[&str], groups: usize) -> String {
+        let source = doc::parse(document_str).unwrap();
+        let op = &source.ops[0];
+        let defs = source.vars(op.vars);
+        let var_def = |v: &doc::VarDef<'_>, name: &str| match &v.default {
+            Some(default) => format!("${name}: {} = {default}", v.ty),
+            None => format!("${name}: {}", v.ty),
+        };
+        let mut header: Vec<String> = defs
+            .iter()
+            .filter(|v| !variables.contains(&v.name))
+            .map(|v| var_def(v, v.name))
+            .collect();
+        let mut fields = String::new();
+        let mut fragments = String::new();
         for group in 0..groups {
-            let suffixed = |name: &str| (name.to_string(), format!("{name}_{group}"));
-            let renamed_variables: Vec<_> = grouped.iter().map(|d| suffixed(&d.name)).collect();
-            let renamed_fragments: Vec<_> = fragments.iter().map(|f| suffixed(&f.name)).collect();
-            for definition in &grouped {
-                query.variable_definitions.push(parser::VariableDefinition {
-                    name: format!("{}_{group}", definition.name),
-                    ..definition.clone()
-                });
+            let arena = bumpalo::Bump::new();
+            let suffixed = |name: &str| -> &str { arena.alloc_str(&format!("{name}_{group}")) };
+            let mut copy = doc::parse(document_str).unwrap();
+            for v in defs.iter().filter(|v| variables.contains(&v.name)) {
+                header.push(var_def(v, suffixed(v.name)));
             }
-            for field in &fields {
-                let mut selection = field.clone();
-                if let parser::Selection::Field(field) = &mut selection {
-                    let key = field.alias.take().unwrap_or_else(|| field.name.clone());
-                    field.alias = Some(format!("{key}_{group}"));
+            for arg in &mut copy.args {
+                rename(&mut arg.value, variables, &suffixed);
+            }
+            let names: Vec<&str> = copy.frags.iter().map(|f| f.name).collect();
+            for f in &mut copy.frags {
+                f.name = suffixed(f.name);
+            }
+            for s in &mut copy.spreads {
+                if names.contains(&s.name) {
+                    s.name = suffixed(s.name);
                 }
-                rename_selection(&mut selection, &renamed_variables, &renamed_fragments);
-                query.selection_set.items.push(selection);
             }
-            for fragment in &fragments {
-                let mut fragment = fragment.clone();
-                fragment.name = format!("{}_{group}", fragment.name);
-                rename_directives(&mut fragment.directives, &renamed_variables);
-                for selection in &mut fragment.selection_set.items {
-                    rename_selection(selection, &renamed_variables, &renamed_fragments);
-                }
-                copies.push(parser::Definition::Fragment(fragment));
+            let set = copy.ops[0].set;
+            for i in set.0..set.1 {
+                let doc::Sel::Field(f) = copy.sels[i as usize] else {
+                    panic!("only fields at the top")
+                };
+                let f = &mut copy.fields[f as usize];
+                f.alias = Some(suffixed(f.alias.unwrap_or(f.name)));
             }
+            copy.ops[0].vars = (0, 0);
+            // `{ <fields> }` then the fragments
+            let printed = minify(&doc::print(&copy));
+            let open = printed.find('{').unwrap();
+            let tokens = super::tokens(&printed);
+            let open_token = tokens.iter().position(|(_, s)| s.start == open).unwrap();
+            let close = tokens[super::closing_token(&printed, &tokens, open_token).unwrap()]
+                .1
+                .start;
+            fields.push_str(&printed[open + 1..close]);
+            fields.push(' ');
+            fragments.push_str(&printed[close + 1..]);
+            fragments.push(' ');
         }
-        let mut definitions = vec![parser::Definition::Operation(
-            parser::OperationDefinition::Query(query),
-        )];
-        definitions.extend(copies);
-        parser::minify_query_document(&parser::Document { definitions })
+        minify(&format!(
+            "query({}) {{{fields}}} {fragments}",
+            header.join(", ")
+        ))
+    }
+
+    fn rename<'a>(
+        value: &mut doc::Value<'a>,
+        variables: &[&str],
+        suffixed: &impl Fn(&str) -> &'a str,
+    ) {
+        match value {
+            doc::Value::Var(name) if variables.contains(name) => *name = suffixed(name),
+            doc::Value::List(items) => items
+                .iter_mut()
+                .for_each(|i| rename(i, variables, suffixed)),
+            doc::Value::Object(fields) => {
+                for (_, v) in fields {
+                    rename(v, variables, suffixed);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Checks that the template's output parses and matches [`expand_by_copying`], ignoring
     /// formatting, for group counts that cross digit boundaries. Returns the template's output.
     fn assert_template_matches_copying(document_str: &str, variables: &[&str]) -> Vec<String> {
-        use super::parser;
-
         let mut operation = parse_subgraph_fetch_operation(document_str).operation;
         operation.set_max_context_groups(usize::MAX, strings(variables), None);
         let template = operation
@@ -1266,11 +1184,11 @@ mod tests {
             .into_iter()
             .map(|groups| {
                 let written = template.operation(groups).document_str.into_string();
-                let parsed = parser::parse_query::<String>(&written).unwrap_or_else(|error| {
-                    panic!("{groups} groups don't parse: {error}\n{written}")
-                });
+                if let Err(error) = doc::parse(&written) {
+                    panic!("{groups} groups don't parse: {error:?}\n{written}")
+                }
                 assert_eq!(
-                    parser::minify_query_document(&parsed),
+                    reprint(&written),
                     expand_by_copying(&operation.document_str, variables, groups),
                     "{groups} groups of {document_str}"
                 );
@@ -1279,41 +1197,20 @@ mod tests {
             .collect()
     }
 
-    /// Every string argument value in `document`, decoded.
+    /// Every string field argument value in `document`, decoded, in text order
     fn string_arguments(document: &str) -> Vec<String> {
-        use super::parser;
-
-        fn collect(selection: &parser::Selection<'_, String>, strings: &mut Vec<String>) {
-            let items = match selection {
-                parser::Selection::Field(field) => {
-                    for (_, value) in &field.arguments {
-                        if let parser::Value::String(string) = value {
-                            strings.push(string.clone());
-                        }
-                    }
-                    &field.selection_set.items
+        let parsed = doc::parse(document).unwrap();
+        let mut strings: Vec<(usize, String)> = Vec::new();
+        for field in &parsed.fields {
+            for arg in parsed.args(field.args) {
+                if let doc::Value::Str(raw) = &arg.value {
+                    let at = raw.as_ptr() as usize - document.as_ptr() as usize;
+                    strings.push((at, parsed.string(raw).to_string()));
                 }
-                parser::Selection::InlineFragment(fragment) => &fragment.selection_set.items,
-                parser::Selection::FragmentSpread(_) => return,
-            };
-            for item in items {
-                collect(item, strings);
             }
         }
-        let mut strings = Vec::new();
-        for definition in parser::parse_query::<String>(document).unwrap().definitions {
-            let selections = match definition {
-                parser::Definition::Operation(parser::OperationDefinition::Query(query)) => {
-                    query.selection_set.items
-                }
-                parser::Definition::Fragment(fragment) => fragment.selection_set.items,
-                _ => continue,
-            };
-            for selection in &selections {
-                collect(selection, &mut strings);
-            }
-        }
-        strings
+        strings.sort();
+        strings.into_iter().map(|(_, s)| s).collect()
     }
 
     #[test]
@@ -1386,9 +1283,7 @@ mod tests {
         assert!(size < operation.document_str.len() + 100);
         let written = template.operation(2).document_str;
         assert_eq!(
-            super::parser::minify_query_document(
-                &super::parser::parse_query::<String>(&written).unwrap()
-            ),
+            reprint(&written),
             expand_by_copying(&operation.document_str, &["r"], 2)
         );
     }

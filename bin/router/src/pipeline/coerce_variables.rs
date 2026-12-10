@@ -8,9 +8,9 @@ use crate::telemetry::traces::spans::graphql::GraphQLVariableCoercionSpan;
 use sonic_rs::Value;
 use tracing::{debug, warn};
 
+use crate::executor::variables::ValidationOptions;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
-use graphql_tools::validation::rules::ValidationOptions;
 
 #[inline]
 pub fn coerce_request_variables(

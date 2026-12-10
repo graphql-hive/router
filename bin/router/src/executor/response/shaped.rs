@@ -1288,39 +1288,19 @@ mod tests {
     use ahash::{HashSet, HashSetExt};
 
     use bytes::Bytes;
-    use graphql_tools::parser::query;
 
     use super::{parse_response, ResponseShape, MAX_DEPTH};
     use crate::executor::response::subgraph_response::SubgraphResponse;
     use crate::executor::response::value::Value;
     use crate::query_planner::ast::{
-        document::Document, fragment::FragmentDefinition, operation::OperationDefinition,
+        document::Document, from_doc::parse_document, operation::OperationDefinition,
     };
     use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
-    use crate::query_planner::utils::parsing::parse_operation;
 
     fn shape(source: &str, paths: Option<&CustomScalarPaths>) -> ResponseShape {
-        let mut selection_set = None;
-        let mut fragments = Vec::new();
-        for definition in parse_operation(source).definitions {
-            match definition {
-                query::Definition::Operation(query::OperationDefinition::SelectionSet(set)) => {
-                    selection_set = Some(set.into())
-                }
-                query::Definition::Operation(query::OperationDefinition::Query(q)) => {
-                    selection_set = Some(q.selection_set.into())
-                }
-                query::Definition::Fragment(fragment) => {
-                    let query::TypeCondition::On(type_condition) = fragment.type_condition;
-                    fragments.push(FragmentDefinition {
-                        name: fragment.name,
-                        selection_set: fragment.selection_set.into(),
-                        type_condition,
-                    });
-                }
-                query::Definition::Operation(_) => {}
-            }
-        }
+        let parsed = parse_document(source);
+        let selection_set = Some(parsed.operation.selection_set);
+        let fragments = parsed.fragments;
         // `I` is an interface. A and C implement it.
         let mut interface = HashSet::new();
         interface.extend(["A", "C"]);
@@ -1634,17 +1614,12 @@ mod tests {
     #[test]
     fn has_no_shape_for_keys_too_long_to_index() {
         let query = format!("{{ {} }}", "k".repeat(300));
-        let document = parse_operation(&query);
-        let Some(query::Definition::Operation(query::OperationDefinition::SelectionSet(set))) =
-            document.definitions.into_iter().next()
-        else {
-            panic!("a selection set")
-        };
+        let set = parse_document(&query).operation.selection_set;
         let document = Document {
             operation: OperationDefinition {
                 name: None,
                 operation_kind: None,
-                selection_set: set.into(),
+                selection_set: set,
                 variable_definitions: None,
             },
             fragments: Vec::new(),

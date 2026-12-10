@@ -375,28 +375,10 @@ impl RequiresSelectionSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query_planner::utils::parsing::parse_operation;
-    use graphql_tools::parser::query;
     use std::fmt::Display;
 
     fn selection_set_from_str(requires: &str) -> SelectionSet {
-        let operation = parse_operation(&format!("query {{ {requires} }}"));
-        let selection_set = operation
-            .definitions
-            .into_iter()
-            .find_map(|def| {
-                let query::Definition::Operation(op) = def else {
-                    return None;
-                };
-                match op {
-                    query::OperationDefinition::SelectionSet(sel) => Some(sel),
-                    query::OperationDefinition::Query(q) => Some(q.selection_set),
-                    query::OperationDefinition::Mutation(m) => Some(m.selection_set),
-                    query::OperationDefinition::Subscription(s) => Some(s.selection_set),
-                }
-            })
-            .expect("operation must contain a selection set");
-        selection_set.into()
+        crate::query_planner::ast::from_doc::parse_selection_set(&format!("query {{ {requires} }}"))
     }
 
     fn json<T: Serialize>(value: &T) -> String {

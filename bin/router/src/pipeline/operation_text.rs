@@ -8,8 +8,6 @@
 use std::cmp::Ordering;
 use std::mem::size_of;
 
-use graphql_tools::parser::query as gt;
-
 use crate::query_planner::planner::doc::{Def, Dir, Doc, OpKind, Range, Sel, Ty, Value};
 use crate::query_planner::planner::lex::{Lex, Tk};
 
@@ -265,15 +263,17 @@ impl<T, const PAD: usize> Slot<T, PAD> {
     }
 }
 
-const SEL_PAD: usize = size_of::<gt::Selection<'static, String>>() - size_of::<Sel>();
-const DEF_PAD: usize = size_of::<gt::Definition<'static, String>>() - size_of::<Def>();
-const DIR_PAD: usize = size_of::<gt::Directive<'static, String>>() - size_of::<&Dir<'static>>();
+// `size_of` of graphql-tools 0.5's `Selection`, `Definition` and `Directive` (`String` text)
+const SELECTION_SIZE: usize = 168;
+const DEFINITION_SIZE: usize = 152;
+const DIRECTIVE_SIZE: usize = 64;
+const SEL_PAD: usize = SELECTION_SIZE - size_of::<Sel>();
+const DEF_PAD: usize = DEFINITION_SIZE - size_of::<Def>();
+const DIR_PAD: usize = DIRECTIVE_SIZE - size_of::<&Dir<'static>>();
 const _: () = {
-    assert!(size_of::<Slot<Sel, SEL_PAD>>() == size_of::<gt::Selection<'static, String>>());
-    assert!(size_of::<Slot<Def, DEF_PAD>>() == size_of::<gt::Definition<'static, String>>());
-    assert!(
-        size_of::<Slot<&Dir<'static>, DIR_PAD>>() == size_of::<gt::Directive<'static, String>>()
-    );
+    assert!(size_of::<Slot<Sel, SEL_PAD>>() == SELECTION_SIZE);
+    assert!(size_of::<Slot<Def, DEF_PAD>>() == DEFINITION_SIZE);
+    assert!(size_of::<Slot<&Dir<'static>, DIR_PAD>>() == DIRECTIVE_SIZE);
 };
 
 /// graphql-tools' order between kinds of selections
@@ -289,7 +289,6 @@ fn kind(sel: &Sel) -> u8 {
 mod tests {
     use super::{minify, normalized};
     use crate::query_planner::planner::doc::parse;
-    use graphql_tools::parser::minify_query;
     use hive_console_sdk::agent::utils::normalize_operation;
 
     /// The SDK's normalized text, the way the hash was taken of it before: the SDK used to
@@ -306,7 +305,14 @@ mod tests {
 
     fn same(text: &str) {
         assert_eq!(normalized(&parse(text).unwrap()), sdk_normalized(text));
-        assert_eq!(minify(text), minify_query(text).unwrap());
+    }
+
+    #[test]
+    fn minify_keeps_a_space_only_between_words() {
+        assert_eq!(
+            minify("# c\nquery Q($a: Int = 1) { a(x: $a, y: \"s t\") ...F ... on T { b } }"),
+            "query Q($a:Int=1){a(x:$a y:\"s t\")...F...on T{b}}"
+        );
     }
 
     #[test]

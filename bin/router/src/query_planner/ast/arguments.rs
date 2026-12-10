@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use super::shrink::ShrinkMemory;
 use super::value::Value;
-use graphql_tools::parser::query::{Text as ParserText, Value as ParserValue};
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct ArgumentsMap {
@@ -60,19 +59,6 @@ impl From<Vec<(String, Value)>> for ArgumentsMap {
         Self {
             arguments_map: args.into_iter().collect(),
         }
-    }
-}
-
-impl<'a, T: ParserText<'a>> From<Vec<(T::Value, ParserValue<'a, T>)>> for ArgumentsMap
-where
-    T::Value: AsRef<str>,
-{
-    fn from(args: Vec<(T::Value, ParserValue<'a, T>)>) -> Self {
-        let arguments_map = args
-            .into_iter()
-            .map(|(key, value)| (key.as_ref().to_string(), (&value).into()))
-            .collect();
-        Self { arguments_map }
     }
 }
 
@@ -177,9 +163,6 @@ mod tests {
         // End-to-end check that a string argument whose decoded value contains
         // GraphQL-special characters (quotes, backslashes, newlines) round-trips
         // through parse + render without losing its escapes on the way out.
-        use crate::query_planner::ast::operation::OperationDefinition;
-        use crate::query_planner::utils::parsing::parse_operation;
-        use graphql_tools::parser::query::Definition;
 
         let input = r#"
             mutation {
@@ -200,15 +183,7 @@ mod tests {
             }
         "#;
 
-        let document = parse_operation(input);
-        let op_def = document
-            .definitions
-            .into_iter()
-            .find_map(|def| match def {
-                Definition::Operation(op) => Some(OperationDefinition::from(op)),
-                _ => None,
-            })
-            .expect("mutation operation");
+        let op_def = crate::query_planner::ast::from_doc::parse_document(input).operation;
 
         let rendered = op_def.to_string();
 

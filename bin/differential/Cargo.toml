@@ -11,7 +11,7 @@ name = "graphql-diff"
 path = "src/main.rs"
 
 [dependencies]
-graphql-tools =  { path = "../../lib/graphql-tools" }
+hive-graphql-doc = { path = "../../lib/graphql-doc" }
 rand = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }

@@ -21,13 +21,7 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use graphql_tools::parser::{
-    parse_query,
-    query::{
-        Definition, Directive, Field, FragmentDefinition, OperationDefinition, Selection,
-        SelectionSet, Value,
-    },
-};
+use hive_graphql_doc::doc::{self, Doc, Field, OpKind, Range, Sel, Value};
 use serde_json::{json, Value as JsonValue};
 
 use super::{RequestLike, ResponseLike};
@@ -110,43 +104,19 @@ impl SubgraphMock {
             .unwrap_or_else(|| json!({}));
         let operation_name = request.get("operationName").and_then(|n| n.as_str());
 
-        let document = match parse_query::<String>(query_str) {
+        let document = match doc::parse(query_str) {
             Ok(d) => d,
-            Err(e) => return error_response(format!("parse error: {e}")),
+            Err(e) => return error_response(format!("parse error: {e:?}")),
         };
-
-        let fragments: BTreeMap<String, FragmentDefinition<'_, String>> = document
-            .definitions
-            .iter()
-            .filter_map(|def| match def {
-                Definition::Fragment(f) => Some((f.name.clone(), f.clone())),
-                _ => None,
-            })
-            .collect();
-
-        let operation = document.definitions.iter().find_map(|def| match def {
-            Definition::Operation(op) => Some(op),
-            _ => None,
-        });
-
-        let operation = match operation {
-            Some(op) => op,
-            None => return error_response("no operation in subgraph query"),
+        // the mock harness doesn't pick by `operationName`, the first operation it is
+        let _ = operation_name;
+        let Some(operation) = document.ops.first() else {
+            return error_response("no operation in subgraph query");
         };
-
-        let (is_mutation, selection_set) = match operation {
-            OperationDefinition::Query(q) => {
-                if let Some(name) = operation_name {
-                    if q.name.as_deref() != Some(name) {
-                        // Mock harness does not support multi-operation
-                        // documents; fall through anyway.
-                    }
-                }
-                (false, &q.selection_set)
-            }
-            OperationDefinition::SelectionSet(ss) => (false, ss),
-            OperationDefinition::Mutation(m) => (true, &m.selection_set),
-            OperationDefinition::Subscription(_) => {
+        let is_mutation = match operation.kind {
+            OpKind::Shorthand | OpKind::Query => false,
+            OpKind::Mutation => true,
+            OpKind::Subscription => {
                 return error_response("subscription not supported in mock harness");
             }
         };
@@ -160,41 +130,38 @@ impl SubgraphMock {
             &self.query
         };
 
-        let data = self.resolve_selection_set(selection_set, root, &variables, &fragments);
+        let ctx = Ctx {
+            doc: &document,
+            variables: &variables,
+        };
+        let data = self.resolve_selection_set(&ctx, operation.set, root);
 
         json!({ "data": data })
     }
 
-    fn resolve_selection_set(
-        &self,
-        selection_set: &SelectionSet<'_, String>,
-        parent: &JsonValue,
-        variables: &JsonValue,
-        fragments: &BTreeMap<String, FragmentDefinition<'_, String>>,
-    ) -> JsonValue {
+    fn resolve_selection_set(&self, ctx: &Ctx, set: Range, parent: &JsonValue) -> JsonValue {
         let mut out = serde_json::Map::new();
-        for sel in &selection_set.items {
-            self.collect_selection(sel, parent, variables, fragments, &mut out);
+        for &sel in ctx.doc.set(set) {
+            self.collect_selection(ctx, sel, parent, &mut out);
         }
         JsonValue::Object(out)
     }
 
     fn collect_selection(
         &self,
-        selection: &Selection<'_, String>,
+        ctx: &Ctx,
+        selection: Sel,
         parent: &JsonValue,
-        variables: &JsonValue,
-        fragments: &BTreeMap<String, FragmentDefinition<'_, String>>,
         out: &mut serde_json::Map<String, JsonValue>,
     ) {
+        if !is_included(ctx, ctx.doc.sel_dirs(selection)) {
+            return;
+        }
         match selection {
-            Selection::Field(field) if !is_included(&field.directives, variables) => {}
-            Selection::InlineFragment(fragment)
-                if !is_included(&fragment.directives, variables) => {}
-            Selection::FragmentSpread(spread) if !is_included(&spread.directives, variables) => {}
-            Selection::Field(field) => {
-                let key = field.alias.clone().unwrap_or_else(|| field.name.clone());
-                let value = self.resolve_field(field, parent, variables, fragments);
+            Sel::Field(i) => {
+                let field = &ctx.doc.fields[i as usize];
+                let key = field.alias.unwrap_or(field.name).to_string();
+                let value = self.resolve_field(ctx, field, parent);
                 // a key selected twice is one field with both selections, like a real subgraph
                 match out.get_mut(&key) {
                     Some(existing) => merge_json(existing, value),
@@ -203,47 +170,38 @@ impl SubgraphMock {
                     }
                 }
             }
-            Selection::InlineFragment(frag) => {
-                for sel in &frag.selection_set.items {
-                    self.collect_selection(sel, parent, variables, fragments, out);
+            Sel::Inline(i) => {
+                for &sel in ctx.doc.set(ctx.doc.inlines[i as usize].set) {
+                    self.collect_selection(ctx, sel, parent, out);
                 }
             }
-            Selection::FragmentSpread(spread) => {
-                if let Some(frag) = fragments.get(&spread.fragment_name) {
-                    for sel in &frag.selection_set.items {
-                        self.collect_selection(sel, parent, variables, fragments, out);
+            Sel::Spread(i) => {
+                let name = ctx.doc.spreads[i as usize].name;
+                if let Some(frag) = ctx.doc.frags.iter().find(|f| f.name == name) {
+                    for &sel in ctx.doc.set(frag.set) {
+                        self.collect_selection(ctx, sel, parent, out);
                     }
                 }
             }
         }
     }
 
-    fn resolve_field(
-        &self,
-        field: &Field<'_, String>,
-        parent: &JsonValue,
-        variables: &JsonValue,
-        fragments: &BTreeMap<String, FragmentDefinition<'_, String>>,
-    ) -> JsonValue {
+    fn resolve_field(&self, ctx: &Ctx, field: &Field<'_>, parent: &JsonValue) -> JsonValue {
         // Federation entity resolver: `_entities(representations: [...]) { ... on T { ... } }`
         if field.name == "_entities" {
-            let representations = field
-                .arguments
+            let representations = ctx
+                .doc
+                .args(field.args)
                 .iter()
-                .find(|(name, _)| name == "representations")
-                .map(|(_, v)| coerce_value(v, variables))
+                .find(|a| a.name == "representations")
+                .map(|a| coerce_value(ctx, &a.value))
                 .unwrap_or(JsonValue::Null);
             let representations = representations.as_array().cloned().unwrap_or_default();
 
             let entities: Vec<JsonValue> = representations
                 .iter()
                 .map(|repr| match self.find_entity(repr) {
-                    Some(entity) => self.resolve_selection_set(
-                        &field.selection_set,
-                        entity,
-                        variables,
-                        fragments,
-                    ),
+                    Some(entity) => self.resolve_selection_set(ctx, field.set, entity),
                     None => JsonValue::Null,
                 })
                 .collect();
@@ -255,38 +213,30 @@ impl SubgraphMock {
             return parent.get("__typename").cloned().unwrap_or(JsonValue::Null);
         }
 
-        let raw = arguments_key(field, variables)
+        let raw = arguments_key(ctx, field)
             .and_then(|key| parent.get(&key))
-            .or_else(|| parent.get(field.name.as_str()))
+            .or_else(|| parent.get(field.name))
             .cloned();
         let value = match raw {
             Some(v) => v,
             None => return JsonValue::Null,
         };
 
-        if field.selection_set.items.is_empty() {
+        if field.set.0 == field.set.1 {
             return value;
         }
-        self.walk_value(&value, &field.selection_set, variables, fragments)
+        self.walk_value(ctx, &value, field.set)
     }
 
-    fn walk_value(
-        &self,
-        value: &JsonValue,
-        selection_set: &SelectionSet<'_, String>,
-        variables: &JsonValue,
-        fragments: &BTreeMap<String, FragmentDefinition<'_, String>>,
-    ) -> JsonValue {
+    fn walk_value(&self, ctx: &Ctx, value: &JsonValue, set: Range) -> JsonValue {
         match value {
             JsonValue::Array(items) => JsonValue::Array(
                 items
                     .iter()
-                    .map(|item| self.walk_value(item, selection_set, variables, fragments))
+                    .map(|item| self.walk_value(ctx, item, set))
                     .collect(),
             ),
-            JsonValue::Object(_) => {
-                self.resolve_selection_set(selection_set, value, variables, fragments)
-            }
+            JsonValue::Object(_) => self.resolve_selection_set(ctx, set, value),
             JsonValue::Null => JsonValue::Null,
             other => other.clone(),
         }
@@ -304,6 +254,12 @@ impl SubgraphMock {
                 .all(|(k, v)| entity_obj.get(k).is_some_and(|ev| is_a_match(ev, v)))
         })
     }
+}
+
+/// The request being answered
+struct Ctx<'d, 'a> {
+    doc: &'d Doc<'a>,
+    variables: &'d JsonValue,
 }
 
 /// Merges the value of a key's second selection into its first: objects key by key, lists
@@ -330,29 +286,30 @@ fn merge_json(into: &mut JsonValue, from: JsonValue) {
 }
 
 /// Applies `@skip` and `@include` like a real subgraph.
-fn is_included(directives: &[Directive<'_, String>], variables: &JsonValue) -> bool {
+fn is_included(ctx: &Ctx, directives: &[doc::Dir<'_>]) -> bool {
     directives.iter().all(|directive| {
-        let condition = directive
-            .arguments
+        let condition = ctx
+            .doc
+            .args(directive.args)
             .iter()
-            .find(|(name, _)| name == "if")
-            .map(|(_, value)| coerce_value(value, variables));
+            .find(|a| a.name == "if")
+            .map(|a| coerce_value(ctx, &a.value));
         !matches!(
-            (directive.name.as_str(), condition),
+            (directive.name, condition),
             ("skip", Some(JsonValue::Bool(true))) | ("include", Some(JsonValue::Bool(false)))
         )
     })
 }
 
 /// Renders an argument-bearing field as `name(arg: value, ...)` for keyed mock lookup.
-fn arguments_key(field: &Field<'_, String>, variables: &JsonValue) -> Option<String> {
-    if field.arguments.is_empty() {
+fn arguments_key(ctx: &Ctx, field: &Field<'_>) -> Option<String> {
+    let args = ctx.doc.args(field.args);
+    if args.is_empty() {
         return None;
     }
-    let arguments: Vec<String> = field
-        .arguments
+    let arguments: Vec<String> = args
         .iter()
-        .map(|(name, value)| format!("{name}: {}", coerce_value(value, variables)))
+        .map(|a| format!("{}: {}", a.name, coerce_value(ctx, &a.value)))
         .collect();
     Some(format!("{}({})", field.name, arguments.join(", ")))
 }
@@ -374,25 +331,22 @@ fn is_a_match(entity: &JsonValue, repr: &JsonValue) -> bool {
     }
 }
 
-fn coerce_value(value: &Value<'_, String>, variables: &JsonValue) -> JsonValue {
+fn coerce_value(ctx: &Ctx, value: &Value<'_>) -> JsonValue {
     match value {
-        Value::Variable(name) => variables
-            .get(name.as_str())
-            .cloned()
-            .unwrap_or(JsonValue::Null),
-        Value::Int(i) => json!(i.as_i64()),
+        Value::Var(name) => ctx.variables.get(*name).cloned().unwrap_or(JsonValue::Null),
+        Value::Int(i) => json!(i),
         Value::Float(f) => json!(*f),
-        Value::String(s) => JsonValue::String(s.clone()),
-        Value::Boolean(b) => JsonValue::Bool(*b),
+        Value::Str(raw) => JsonValue::String(ctx.doc.string(raw).to_string()),
+        Value::Bool(b) => JsonValue::Bool(*b),
         Value::Null => JsonValue::Null,
-        Value::Enum(e) => JsonValue::String(e.clone()),
+        Value::Enum(e) => JsonValue::String(e.to_string()),
         Value::List(items) => {
-            JsonValue::Array(items.iter().map(|v| coerce_value(v, variables)).collect())
+            JsonValue::Array(items.iter().map(|v| coerce_value(ctx, v)).collect())
         }
-        Value::Object(map) => {
+        Value::Object(fields) => {
             let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                out.insert(k.clone(), coerce_value(v, variables));
+            for (k, v) in fields {
+                out.insert(k.to_string(), coerce_value(ctx, v));
             }
             JsonValue::Object(out)
         }

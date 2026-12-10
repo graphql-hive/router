@@ -2,8 +2,6 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
 
-use graphql_tools::parser::query as query_ast;
-
 use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::query_planner::fast::FastSchema;
 use crate::query_planner::state::supergraph_state::SupergraphState;
@@ -73,7 +71,7 @@ impl std::fmt::Display for QueryPlan {
 
 pub fn build_query_plan(
     fixture_path: &str,
-    query: query_ast::Document<'static, String>,
+    query: String,
     override_context: PlannerOverrideContext,
     options: QueryPlannerOptions,
 ) -> Result<QueryPlan, Box<dyn Error>> {
@@ -87,7 +85,7 @@ pub fn build_query_plan(
 
 pub fn build_query_plan_from_sdl(
     supergraph_sdl: &str,
-    query: query_ast::Document<'static, String>,
+    query: String,
     override_context: PlannerOverrideContext,
     options: QueryPlannerOptions,
 ) -> Result<QueryPlan, Box<dyn Error>> {
@@ -99,7 +97,7 @@ pub fn build_query_plan_from_sdl(
 
 pub fn build_query_plan_with_defaults(
     fixture_path: &str,
-    query: query_ast::Document<'static, String>,
+    query: String,
 ) -> Result<QueryPlan, Box<dyn Error>> {
     build_query_plan(
         fixture_path,
@@ -112,7 +110,7 @@ pub fn build_query_plan_with_defaults(
 /// `@defer` plans read the same as any other: the fast plan's text shows each deferred part
 pub fn build_defer_display_plan(
     fixture_path: &str,
-    query: query_ast::Document<'static, String>,
+    query: String,
 ) -> Result<QueryPlan, Box<dyn Error>> {
     build_query_plan_with_defaults(fixture_path, query)
 }
