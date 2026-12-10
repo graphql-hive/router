@@ -1,0 +1,18 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.10")
+  @link(url: "https://specs.apollo.dev/connect/v0.2", import: ["@connect"])
+
+type Query {
+  issue: Issue
+    @connect(http: {GET: "https://issues.example.com/issue"}, selection: "reporter { id }")
+}
+
+type Issue {
+  reporter: User
+    @connect(http: {GET: "https://issues.example.com/user/{$this.reporter.id}"}, selection: "id displayName")
+}
+
+type User {
+  id: ID!
+  displayName: String
+}

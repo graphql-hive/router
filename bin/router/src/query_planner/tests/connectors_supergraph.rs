@@ -26,6 +26,8 @@ const NODES: &str = "src/query_planner/tests/fixtures/connectors/nodes/supergrap
 const BATCH: &str = "src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql";
 const NAMESPACES: &str =
     "src/query_planner/tests/fixtures/connectors/namespaces/supergraph.graphql";
+const NESTED_KEY: &str =
+    "src/query_planner/tests/fixtures/connectors/nested-key/supergraph.graphql";
 
 #[test]
 fn plans_interface_entities_and_interface_only_results() -> Result<(), Box<dyn Error>> {
@@ -242,6 +244,51 @@ fn plans_connector_path_local_fields() -> Result<(), Box<dyn Error>> {
         build_query_plan_with_defaults(INVENTORY, parse_operation("{ stock { visible } }"))
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn plans_connector_field_with_partially_overlapping_key() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation("{ issue { reporter { id displayName } } }");
+    let query_plan = build_query_plan_with_defaults(NESTED_KEY, document)?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "issues_Query_issue_0") {
+          {
+            issue {
+              __typename
+              reporter {
+                id
+              }
+            }
+          }
+        },
+        Flatten(path: "issue") {
+          Fetch(service: "issues_Issue_reporter_0") {
+            {
+              ... on Issue {
+                __typename
+                reporter {
+                  id
+                }
+              }
+            } =>
+            {
+              ... on Issue {
+                reporter {
+                  displayName
+                  id
+                }
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
     Ok(())
 }
 
