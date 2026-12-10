@@ -176,7 +176,7 @@ mod tls_tests {
             generated_key_pair1.cert_pem, generated_key_pair2.cert_pem
         );
         combined_ca_file
-            .write(combined_ca_pem.as_bytes())
+            .write_all(combined_ca_pem.as_bytes())
             .expect("Failed to write combined certificate to temporary file");
         let router = TestRouter::builder()
             .inline_config(format!(
@@ -396,7 +396,7 @@ mod tls_tests {
         let mut ca_file =
             NamedTempFile::new().expect("Failed to create temporary file for certificate");
         ca_file
-            .write(ca_contains_both_pem.as_bytes())
+            .write_all(ca_contains_both_pem.as_bytes())
             .expect("Failed to write combined certificate to temporary file");
 
         let router = TestRouter::builder()
