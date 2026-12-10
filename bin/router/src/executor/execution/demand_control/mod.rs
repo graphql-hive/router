@@ -856,7 +856,8 @@ mod tests {
 
         let by_response_shape = response_shape_cost(query);
 
-        let query_plan = FastSchema::new(read_supergraph(FIXTURE))
+        let sdl = read_supergraph(FIXTURE);
+        let query_plan = FastSchema::new(&sdl)
             .unwrap()
             .plan(query, &supergraph, 0)
             .unwrap();

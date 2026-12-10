@@ -9,8 +9,6 @@ use crate::config::{
     persisted_documents::PersistedDocumentsConfig, subscriptions::SupergraphSubscriptionsConfig,
     traffic_shaping::SupergraphTrafficShapingConfig, HiveRouterConfig,
 };
-use crate::query_planner::consumer_schema::ConsumerSchema;
-use crate::query_planner::fast::FastSchema;
 use crate::query_planner::planner::QueryPlannerOptions;
 use crate::query_planner::state::supergraph_state::SupergraphState;
 use crate::query_planner::utils::parsing::safe_parse_schema;
@@ -22,10 +20,10 @@ use crate::executor::schema_filter::{filter_document, SchemaElement};
 use crate::executor::schema_view::SchemaView;
 
 use crate::executor::{
-    introspection::schema::{SchemaMetadata, SchemaWithMetadata},
     plugin_trait::{EndHookPayload, FromGraphQLErrorToResponse, StartHookPayload},
     response::graphql_error::GraphQLError,
 };
+use crate::schemas::{LoadedSchemas, SchemaOptions, Schemas};
 
 pub struct PublicSchema {
     /// The AST of the public schema document exposed by the router.
@@ -133,20 +131,20 @@ pub struct SupergraphData {
     /// even when both have identical consumer schemas.
     pub cache_id: u64,
     pub options: SupergraphOptions,
-    pub metadata: Arc<SchemaMetadata>,
     /// The supergraph's types, subgraphs and keys, as normalization and the executor read them
     pub supergraph_state: Arc<SupergraphState>,
-    /// What clients see of the supergraph
-    pub consumer_schema: Arc<ConsumerSchema>,
     pub supergraph_schema: Arc<Document>,
     pub public_schema: PublicSchema,
-    /// The query planner's view of the supergraph
-    pub fast_planner: FastSchema,
-    /// The consumer schema the way `pipeline::validation::fast` reads it
-    pub fast_validation: crate::pipeline::validation::fast::Schema,
+    schemas: LoadedSchemas,
 }
 
 impl SupergraphData {
+    /// What clients see of the supergraph (`consumer_schema`, `metadata`), the planner's view
+    /// (`fast_planner`) and the validator's (`fast_validation`)
+    pub fn schemas(&self) -> &Schemas<'_> {
+        self.schemas.get()
+    }
+
     /// A new supergraph built from this one (an owner or a snapshot of one), without the types,
     /// fields, arguments, input fields and enum values `keep` says no to, and without what
     /// removing them leaves dangling. It builds a planner and a public schema, as costly as
@@ -272,25 +270,20 @@ impl Supergraph {
         options: SupergraphOptions,
     ) -> Result<Self, SupergraphBuildError> {
         let supergraph_state = Arc::new(SupergraphState::new(&document));
-        let consumer_schema = Arc::new(ConsumerSchema::new_from_supergraph(
+        let schemas = LoadedSchemas::new(
             &document,
-            options.query_planner.defer,
-        ));
-        let metadata = Arc::new(SchemaMetadata {
-            entity_keys: Arc::clone(&supergraph_state.entity_keys),
-            ..consumer_schema.schema_metadata()
-        });
-
+            SchemaOptions {
+                defer: options.query_planner.defer,
+                abstract_type_folding: options.query_planner.experimental_abstract_type_folding,
+                entity_keys: Arc::clone(&supergraph_state.entity_keys),
+            },
+        )
+        .map_err(SupergraphBuildError::PlannerError)?;
+        let consumer_document = &schemas.get().consumer_schema.document;
         let public_schema = PublicSchema {
-            document: consumer_schema.document.clone(),
-            sdl: Arc::<str>::from(consumer_schema.document.to_string()),
+            document: Arc::clone(consumer_document),
+            sdl: Arc::<str>::from(consumer_document.to_string()),
         };
-
-        let fast_planner = FastSchema::new(document.to_string())
-            .map_err(SupergraphBuildError::PlannerError)?
-            .with_abstract_type_folding(options.query_planner.experimental_abstract_type_folding);
-
-        let fast_validation = crate::pipeline::validation::fast::Schema::new(consumer_schema.sdl());
 
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -299,13 +292,10 @@ impl Supergraph {
             name: name.into(),
             cache_id,
             options,
-            metadata,
             supergraph_state,
-            consumer_schema,
             supergraph_schema: Arc::new(document),
             public_schema,
-            fast_planner,
-            fast_validation,
+            schemas,
         };
 
         Ok(Self {

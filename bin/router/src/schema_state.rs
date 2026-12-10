@@ -235,7 +235,7 @@ impl RouterSupergraphRuntime {
             snapshot.supergraph_state.known_subgraphs.values(),
         ));
         let authorization =
-            AuthorizationMetadata::build(&snapshot.supergraph_state, &snapshot.metadata)?;
+            AuthorizationMetadata::build(&snapshot.supergraph_state, &snapshot.schemas().metadata)?;
         let demand_control_runtime = DemandControlRuntime::from_config(
             snapshot.options.demand_control.as_ref(),
             context.telemetry.metrics.clone(),

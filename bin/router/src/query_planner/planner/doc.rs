@@ -23,16 +23,16 @@ pub enum Value<'a> {
     Object(Vec<(&'a str, Value<'a>)>),
 }
 
-/// A type reference, owned so schema types and variable types mix freely.
+/// A type reference, names borrowed from the text it was read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Ty {
-    Named(Box<str>),
-    List(Box<Ty>),
-    NonNull(Box<Ty>),
+pub enum Ty<'a> {
+    Named(&'a str),
+    List(Box<Ty<'a>>),
+    NonNull(Box<Ty<'a>>),
 }
 
-impl Ty {
-    pub fn inner(&self) -> &str {
+impl<'a> Ty<'a> {
+    pub fn inner(&self) -> &'a str {
         match self {
             Ty::Named(n) => n,
             Ty::List(t) | Ty::NonNull(t) => t.inner(),
@@ -45,7 +45,7 @@ impl Ty {
         matches!(self, Ty::List(_))
     }
     /// what's inside a list or non-null, a named type is its own
-    pub fn of(&self) -> &Ty {
+    pub fn of(&self) -> &Ty<'a> {
         match self {
             Ty::List(t) | Ty::NonNull(t) => t,
             Ty::Named(_) => self,
@@ -53,7 +53,7 @@ impl Ty {
     }
 }
 
-impl fmt::Display for Ty {
+impl fmt::Display for Ty<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Ty::Named(n) => f.write_str(n),
@@ -148,7 +148,7 @@ pub struct VarDef<'a> {
     /// the `$`, or the description string in front of it
     pub pos: u32,
     pub name: &'a str,
-    pub ty: Ty,
+    pub ty: Ty<'a>,
     pub default: Option<Value<'a>>,
     /// the text from the `$` to the end of the default value
     pub span: Range,
@@ -461,14 +461,14 @@ impl<'a> P<'a> {
         Ok((start, self.doc.vars.len() as u32))
     }
 
-    fn ty(&mut self) -> Result<Ty, String> {
+    fn ty(&mut self) -> Result<Ty<'a>, String> {
         let t = if self.lx.tk == Tk::P(b'[') {
             self.open(b'[')?;
             let t = self.ty()?;
             self.close(b']')?;
             Ty::List(Box::new(t))
         } else {
-            Ty::Named(self.lx.name()?.into())
+            Ty::Named(self.lx.name()?)
         };
         if self.lx.tk != Tk::P(b'!') {
             return Ok(t);

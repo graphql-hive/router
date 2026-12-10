@@ -583,7 +583,7 @@ pub(crate) struct Hooks<'h, 'p> {
     /// `None` when a plugin answered instead: then nothing more goes out
     #[allow(clippy::type_complexity)]
     pub(crate) primary: &'h mut (dyn FnMut(
-        &mut Run<'p, 'static>,
+        &mut Run<'p, 'p>,
         Vec<GraphQLError>,
         Vec<u8>,
         bool,
@@ -690,7 +690,7 @@ impl<'a> Incremental<'a> {
     /// The payloads that can go out now, into `out`. True once the last one is out.
     pub(crate) fn step<'p>(
         &mut self,
-        run: &mut Run<'p, 'static>,
+        run: &mut Run<'p, 'p>,
         mut hooks: Option<Hooks<'_, 'p>>,
         out: &mut Vec<Vec<u8>>,
     ) -> bool {
@@ -819,7 +819,7 @@ impl<'a> Incremental<'a> {
 
     fn primary<'p>(
         &mut self,
-        run: &mut Run<'p, 'static>,
+        run: &mut Run<'p, 'p>,
         hooks: Option<&mut Hooks<'_, 'p>>,
     ) -> Option<Vec<u8>> {
         let mut body = b"{\"data\":".to_vec();

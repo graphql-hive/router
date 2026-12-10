@@ -5,7 +5,7 @@ use ntex::http::Response;
 use crate::executor::{
     execution::plan::VariablesMap,
     hooks::on_graphql_params::GraphQLParams,
-    introspection::schema::SchemaMetadata,
+    hooks::on_supergraph_load::SupergraphSnapshot,
     operation_view::OperationView,
     plugin_context::{PluginContext, RouterHttpRequest},
     plugin_trait::{CacheHint, EndHookPayload, EndHookResult, StartHookPayload, StartHookResult},
@@ -58,7 +58,8 @@ pub struct OnGraphQLParseEndHookPayload {
     /// - If this is `CacheHint::Miss`, it means the parsing process happened and the result was not retrieved from the cache.
     pub cache_hint: CacheHint,
     pub request_context: RequestContextApi,
-    pub(crate) metadata: Arc<SchemaMetadata>,
+    /// the schema the operation view reads types from
+    pub(crate) supergraph: SupergraphSnapshot,
     pub(crate) operation_name: Option<String>,
     pub(crate) variables: VariablesMap,
 }
@@ -71,7 +72,7 @@ impl OnGraphQLParseEndHookPayload {
         OperationView::parsed(
             self.parsed.doc(),
             self.operation_name.as_deref(),
-            &self.metadata,
+            &self.supergraph.schemas().metadata,
             Some(&self.variables),
             false,
         )

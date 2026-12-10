@@ -7,7 +7,7 @@ use std::time::Duration;
 
 /// The planner and the supergraph it plans over
 struct Planner {
-    fast: FastSchema,
+    fast: FastSchema<'static>,
     supergraph: SupergraphState,
 }
 
@@ -16,7 +16,8 @@ impl Planner {
         let sdl = std::fs::read_to_string(schema_path).expect("Unable to read supergraph");
         Self {
             supergraph: SupergraphState::new(&parse_schema(&sdl)),
-            fast: FastSchema::new(sdl).expect("failed to create planner"),
+            // kept for the whole run
+            fast: FastSchema::new(sdl.leak()).expect("failed to create planner"),
         }
     }
 }

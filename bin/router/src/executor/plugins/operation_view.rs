@@ -283,7 +283,7 @@ impl<'a> FieldRef<'a> {
             .schema
             .get_type_fields(self.parent_type)?
             .get(self.name())
-            .map(|field| field.output_type_name.as_str())
+            .map(|field| field.output_type_name)
     }
 
     /// Whether the field selects fields under it
@@ -643,7 +643,7 @@ impl<'a> InputValueRef<'a> {
 
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
-    schema: &'a SchemaMetadata,
+    schema: &'a SchemaMetadata<'a>,
     variables: Option<&'a VariablesMap>,
     /// The router's parse of the client's text, for `Source::Parsed`
     doc: Option<&'a Doc<'a>>,
@@ -696,7 +696,8 @@ mod tests {
 
     fn with_operation(operation: &str, variables: &str, check: impl FnOnce(OperationView<'_>)) {
         let supergraph = parse_schema(SCHEMA);
-        let schema = ConsumerSchema::new_from_supergraph(&supergraph, false).schema_metadata();
+        let schema =
+            ConsumerSchema::new_from_supergraph(&supergraph, SCHEMA, false).schema_metadata();
         let variables: Option<VariablesMap> = Some(sonic_rs::from_str(variables).unwrap());
         let doc = crate::query_planner::planner::doc::parse(operation).unwrap();
         check(OperationView::parsed(&doc, None, &schema, variables.as_ref(), true).unwrap());
@@ -800,7 +801,8 @@ mod tests {
         check: impl FnOnce(Option<OperationView<'_>>),
     ) {
         let supergraph = parse_schema(SCHEMA);
-        let schema = ConsumerSchema::new_from_supergraph(&supergraph, false).schema_metadata();
+        let schema =
+            ConsumerSchema::new_from_supergraph(&supergraph, SCHEMA, false).schema_metadata();
         let doc = crate::query_planner::planner::doc::parse(document).unwrap();
         let variables: VariablesMap = sonic_rs::from_str(variables).unwrap();
         check(OperationView::parsed(

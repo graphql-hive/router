@@ -8,7 +8,7 @@ use crate::fast_exec::program::{defer_dir, SPREAD};
 use crate::query_planner::ast::defer::{
     DeferDisplay, DeferId, DeferLayout, DeferPart, PartPathSegment,
 };
-use crate::query_planner::planner::lex::push_min;
+use crate::query_planner::planner::lex::{push_min, FxMap};
 use crate::query_planner::planner::{cond, display, op, plan, print, schema};
 use graphql_tools::parser::query as parser;
 
@@ -31,24 +31,24 @@ use crate::query_planner::{
 };
 
 /// The supergraph as the fast planner reads it. It borrows the SDL it was loaded from.
-pub struct FastSchema {
+pub struct FastSchema<'s> {
     /// the schema per set of progressive override labels that are on (bit i: label i of
     /// `schema.override_labels`), loaded the first time a request has that set
-    variants: moka::sync::Cache<u64, std::sync::Arc<schema::Schema<'static>>>,
+    // a Mutex: under threads it beats RwLock (~20x) and moka (~9x) on hits
+    variants: std::sync::Mutex<FxMap<u64, std::sync::Arc<schema::Schema<'s>>>>,
     /// `schema.override_labels` as the router reads them
     labels: Vec<OverrideLabel>,
-    // declared before the SDL, so they're dropped before the SDL they point into.
-    // `schema` has every label off
-    schema: schema::Schema<'static>,
-    _sdl: Box<str>,
+    /// every label off
+    schema: schema::Schema<'s>,
+    sdl: &'s str,
 }
 
-impl FastSchema {
-    pub fn new(sdl: String) -> Result<Self, String> {
-        let sdl = sdl.into_boxed_str();
-        // SAFETY: the box's contents never move and outlive `schema`, see the field order
-        let text: &'static str = unsafe { &*(sdl.as_ref() as *const str) };
-        let schema = schema::load(text)?;
+/// label sets kept at once, see `FastSchema::schema_on`
+const VARIANTS: usize = 64;
+
+impl<'s> FastSchema<'s> {
+    pub fn new(sdl: &'s str) -> Result<Self, String> {
+        let schema = schema::load(sdl)?;
         if schema.override_labels.len() > 64 {
             return Err("more than 64 progressive override labels".into());
         }
@@ -58,10 +58,10 @@ impl FastSchema {
             .map(|l| JoinFieldDirective::parse_override_label(l))
             .collect();
         Ok(Self {
-            variants: moka::sync::Cache::new(64),
+            variants: Default::default(),
             labels,
             schema,
-            _sdl: sdl,
+            sdl,
         })
     }
 
@@ -93,21 +93,29 @@ impl FastSchema {
 
     /// The schema with labels `on`, None when it can't load (it loaded with all of them off,
     /// so it shouldn't happen).
-    fn schema_on(&self, on: u64) -> Option<std::sync::Arc<schema::Schema<'static>>> {
-        self.variants.optionally_get_with(on, || {
-            // SAFETY: as in `new`, the SDL outlives every schema loaded from it
-            let text: &'static str = unsafe { &*(self._sdl.as_ref() as *const str) };
-            let labels = (0..self.labels.len())
-                .filter(|i| on & (1 << i) != 0)
-                .map(|i| self.schema.override_labels[i])
-                .collect();
-            let mut schema = schema::load_with(text, labels).ok()?;
-            schema.fold = self.schema.fold;
-            Some(std::sync::Arc::new(schema))
-        })
+    fn schema_on(&self, on: u64) -> Option<std::sync::Arc<schema::Schema<'s>>> {
+        if let Some(schema) = self.variants.lock().ok()?.get(&on) {
+            return Some(std::sync::Arc::clone(schema));
+        }
+        let labels = (0..self.labels.len())
+            .filter(|i| on & (1 << i) != 0)
+            .map(|i| self.schema.override_labels[i])
+            .collect();
+        let mut schema = schema::load_with(self.sdl, labels).ok()?;
+        schema.fold = self.schema.fold;
+        let mut variants = self.variants.lock().ok()?;
+        // ponytail: forgets every set at the cap, an LRU if requests cycle through more sets
+        if variants.len() >= VARIANTS {
+            variants.clear();
+        }
+        Some(std::sync::Arc::clone(
+            variants
+                .entry(on)
+                .or_insert_with(|| std::sync::Arc::new(schema)),
+        ))
     }
 
-    pub fn schema(&self) -> &schema::Schema<'static> {
+    pub fn schema(&self) -> &schema::Schema<'s> {
         &self.schema
     }
 
@@ -1104,7 +1112,7 @@ mod tests {
         for (supergraph, operation) in cases {
             let sdl = std::fs::read_to_string(supergraph).unwrap();
             let state = read_supergraph_state(supergraph);
-            let fast = FastSchema::new(sdl).unwrap();
+            let fast = FastSchema::new(&sdl).unwrap();
             let query = std::fs::read_to_string(operation).unwrap();
             let plan = fast
                 .plan(&query, &state, 0)
@@ -1119,7 +1127,8 @@ mod tests {
     #[test]
     fn mutation_plan() {
         let path = "fixture/tests/mutation-stops-on-null.supergraph.graphql";
-        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = FastSchema::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = |query| {
             fast.plan(query, &state, 0)
@@ -1140,7 +1149,8 @@ mod tests {
     #[test]
     fn run_if_plan() {
         let path = "../../bench/supergraph.graphql";
-        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = FastSchema::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = fast
             .plan(
@@ -1155,7 +1165,8 @@ mod tests {
     #[test]
     fn products_plan() {
         let path = "../../bench/supergraph.graphql";
-        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = FastSchema::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = fast
             .plan(
@@ -1173,7 +1184,8 @@ mod tests {
     #[test]
     fn literal_if_plan() {
         let path = "../../bench/supergraph.graphql";
-        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = FastSchema::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = |query| {
             fast.plan(query, &state, 0)
@@ -1193,7 +1205,8 @@ mod tests {
     #[test]
     fn exposed_defer_plan() {
         let path = "../../bench/supergraph.graphql";
-        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = FastSchema::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let show = |query| {
             let plan = fast
@@ -1214,7 +1227,8 @@ mod tests {
     #[test]
     fn exposed_plan_shapes() {
         let show = |path: &str, query: &str| {
-            let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+            let sdl = std::fs::read_to_string(path).unwrap();
+            let fast = FastSchema::new(&sdl).unwrap();
             let state = read_supergraph_state(path);
             let plan = fast.plan(query, &state, 0).unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
@@ -1238,7 +1252,8 @@ mod tests {
     #[test]
     fn exposed_fetch_kinds() {
         let show = |path: &str, query: &str| {
-            let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+            let sdl = std::fs::read_to_string(path).unwrap();
+            let fast = FastSchema::new(&sdl).unwrap();
             let state = read_supergraph_state(path);
             let plan = fast
                 .exposed_plan(query, None, &state, 0, false, None, &[], None)
@@ -1268,7 +1283,8 @@ mod tests {
     #[test]
     fn flat_defer_plan() {
         let path = "../../bench/supergraph.graphql";
-        let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = FastSchema::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let deferred =
             "{ topProducts { upc name ... @defer { reviews { body author { name } } } } }";

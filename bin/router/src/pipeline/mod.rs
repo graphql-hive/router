@@ -648,7 +648,7 @@ pub async fn execute_pipeline<'exec>(
         shared_state.router_config,
         normalize_payload,
         &supergraph.runtime.authorization,
-        &supergraph.snapshot.metadata,
+        &supergraph.snapshot.schemas().metadata,
         &variable_payload,
     )?;
     if !required_policies.is_empty() {
@@ -720,12 +720,12 @@ pub async fn execute_pipeline<'exec>(
                 .request_context
                 .for_plugin::<hooks::OnGraphqlAnalysis>(),
             client_operation.view(
-                &supergraph.snapshot.metadata,
+                &supergraph.snapshot.schemas().metadata,
                 &variable_payload.variables_map,
             ),
             client_request_details.clone(),
             graphql_params,
-            &supergraph.snapshot.metadata,
+            &supergraph.snapshot.schemas().metadata,
             &variable_payload,
             (
                 doc,
@@ -760,7 +760,7 @@ pub async fn execute_pipeline<'exec>(
         shared_state.router_config,
         normalize_payload,
         &supergraph.runtime.authorization,
-        &supergraph.snapshot.metadata,
+        &supergraph.snapshot.schemas().metadata,
         &variable_payload,
         &client_request_details.jwt,
         request_context,
@@ -795,7 +795,7 @@ pub async fn execute_pipeline<'exec>(
         normalize_payload.planned(),
         plugin_req_state.is_some().then(|| {
             client_operation.view(
-                &supergraph.snapshot.metadata,
+                &supergraph.snapshot.schemas().metadata,
                 &variable_payload.variables_map,
             )
         }),
@@ -824,7 +824,7 @@ pub async fn execute_pipeline<'exec>(
     let exposed_plan = match expose_mode(shared_state, &client_request_details) {
         ExposeQueryPlanMode::No => None,
         mode => {
-            let fast = &supergraph.snapshot.fast_planner;
+            let fast = &supergraph.snapshot.schemas().fast_planner;
             let labels = fast.labels_on(&progressive_override_ctx);
             let flat = !supergraph.snapshot.options.query_planner.defer;
             let deny = denied

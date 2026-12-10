@@ -36,7 +36,7 @@ struct Conflict {
 struct Entry<'x> {
     parent: u32,
     field: u32,
-    def: Option<&'x FieldDef>,
+    def: Option<&'x FieldDef<'x>>,
 }
 
 /// response name -> fields, in the order names were first seen
@@ -53,7 +53,7 @@ impl<'a, 'x> FieldMap<'a, 'x> {
 }
 
 struct Cx<'v, 'x, 'a> {
-    s: &'x Schema,
+    s: &'x Schema<'x>,
     v: &'v V<'x, 'a>,
 }
 
@@ -314,7 +314,7 @@ impl<'x, 'a> Overlap<'x, 'a> {
 impl<'x, 'a> Cx<'_, 'x, 'a> {
     fn collect(&self, parent: u32, r: Range, map: &mut FieldMap<'a, 'x>, names: &mut Vec<&'a str>) {
         let d = self.v.d;
-        let pt: Option<&'x TypeDef> = self.s.ty(parent);
+        let pt: Option<&'x TypeDef<'x>> = self.s.ty(parent);
         for &sel in d.set(r) {
             match sel {
                 Sel::Field(fi) => {

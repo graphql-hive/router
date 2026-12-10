@@ -44,9 +44,9 @@ pub struct OnGraphQLValidationStartHookPayload<'exec> {
 
     /// For [`operation`](OnGraphQLValidationStartHookPayload::operation) and
     /// [`schema`](OnGraphQLValidationStartHookPayload::schema)
-    pub(crate) schema: Arc<ConsumerSchema>,
+    pub(crate) schema: &'exec ConsumerSchema<'exec>,
     pub(crate) doc: &'exec Doc<'exec>,
-    pub(crate) metadata: &'exec SchemaMetadata,
+    pub(crate) metadata: &'exec SchemaMetadata<'exec>,
     pub(crate) operation_name: Option<&'exec str>,
     pub(crate) variables: &'exec HashMap<String, sonic_rs::Value>,
     pub(crate) rules: Vec<ValidationRuleFn>,

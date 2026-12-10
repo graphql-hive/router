@@ -27,7 +27,7 @@ pub struct OnGraphqlAnalysisHookPayload<'exec> {
     operation: OperationView<'exec>,
     pub client_request_details: Arc<ClientRequestDetails<'exec>>,
     pub graphql_params: &'exec GraphQLParams,
-    schema_metadata: &'exec SchemaMetadata,
+    schema_metadata: &'exec SchemaMetadata<'exec>,
     variable_payload: &'exec CoerceVariablesPayload,
     /// What `filter_operation` walks: the client's text as parsed, the operation in it and the
     /// type its root fields are on
@@ -44,7 +44,7 @@ impl<'exec> OnGraphqlAnalysisHookPayload<'exec> {
         operation: OperationView<'exec>,
         client_request_details: Arc<ClientRequestDetails<'exec>>,
         graphql_params: &'exec GraphQLParams,
-        schema_metadata: &'exec SchemaMetadata,
+        schema_metadata: &'exec SchemaMetadata<'exec>,
         variable_payload: &'exec CoerceVariablesPayload,
         filter_target: (&'exec Doc<'exec>, Option<&'exec str>, &'exec str),
     ) -> Self {

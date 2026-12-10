@@ -268,13 +268,13 @@ struct Pending<'a> {
     labels: Vec<&'a str>,
 }
 
-pub fn load(src: &'static str) -> Result<Schema<'static>, String> {
+pub fn load(src: &str) -> Result<Schema<'_>, String> {
     load_with(src, Vec::new())
 }
 
 /// Ownership of fields with an override label depends on which labels are on,
 /// so a schema is loaded for one set of labels (a plan is per label set anyway).
-pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<'static>, String> {
+pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, String> {
     let mut s = Schema {
         names: Interner::default(),
         types: Vec::new(),

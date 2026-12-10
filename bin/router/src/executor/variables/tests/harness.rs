@@ -17,16 +17,17 @@ use crate::query_planner::consumer_schema::ConsumerSchema;
 use crate::query_planner::utils::parsing::{parse_schema, safe_parse_operation};
 
 struct TestSchema {
-    consumer_schema: ConsumerSchema,
-    metadata: SchemaMetadata,
+    consumer_schema: ConsumerSchema<'static>,
+    metadata: SchemaMetadata<'static>,
 }
 
 static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
-    let supergraph = parse_schema(include_str!(concat!(
+    let text = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/fixture/variables_coercion/supergraph.graphql"
-    )));
-    let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+    ));
+    let supergraph = parse_schema(text);
+    let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, text, false);
     let metadata = consumer_schema.schema_metadata();
 
     TestSchema {

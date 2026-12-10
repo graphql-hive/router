@@ -142,8 +142,11 @@ mod tests {
                 continue;
             }
             for defer in [false, true] {
-                let old =
-                    super::super::ConsumerSchema::new_from_supergraph(&parse_schema(&text), defer);
+                let old = super::super::ConsumerSchema::new_from_supergraph(
+                    &parse_schema(&text),
+                    &text,
+                    defer,
+                );
                 let new = super::consumer_document(&crate::sdl::parse(&text).unwrap(), defer);
                 let printed = new.to_string();
                 let new = graphql_tools::parser::parse_schema::<String>(&printed).unwrap();

@@ -1,4 +1,5 @@
-// Compact validation schema, built once from the consumer schema's document. Lookups follow
+// Compact validation schema, built once from the consumer schema's document, borrowing its
+// names. Lookups follow
 // graphql-tools: a type or a field by name is the first one defined, the directive map the
 // validator keeps is the last one, `directive_by_name` the first. Type extensions don't count,
 // as in graphql-tools.
@@ -19,50 +20,50 @@ pub enum Kind {
     InputObject,
 }
 
-pub struct InputValue {
-    pub name: Box<str>,
-    pub ty: Ty,
+pub struct InputValue<'s> {
+    pub(crate) name: &'s str,
+    pub(crate) ty: Ty<'s>,
     pub has_default: bool,
 }
 
-impl InputValue {
+impl<'s> InputValue<'s> {
     pub fn is_required(&self) -> bool {
         self.ty.is_non_null() && !self.has_default
     }
 }
 
-pub struct FieldDef {
-    pub name: Box<str>,
-    pub ty: Ty,
-    pub args: Vec<InputValue>,
+pub struct FieldDef<'s> {
+    pub(crate) name: &'s str,
+    pub(crate) ty: Ty<'s>,
+    pub(crate) args: Vec<InputValue<'s>>,
 }
 
-pub struct TypeDef {
-    pub name: Box<str>,
+pub struct TypeDef<'s> {
+    pub(crate) name: &'s str,
     pub kind: Kind,
     /// object and interface fields
-    pub fields: Vec<FieldDef>,
-    field_ids: FxMap<Box<str>, u32>,
+    pub(crate) fields: Vec<FieldDef<'s>>,
+    field_ids: FxMap<&'s str, u32>,
     /// interfaces an object or interface says it implements
-    pub interfaces: Vec<Box<str>>,
+    pub(crate) interfaces: Vec<&'s str>,
     /// union members, as written
-    pub members: Vec<Box<str>>,
-    pub enum_values: Vec<Box<str>>,
-    pub input_fields: Vec<InputValue>,
+    pub(crate) members: Vec<&'s str>,
+    pub(crate) enum_values: Vec<&'s str>,
+    pub(crate) input_fields: Vec<InputValue<'s>>,
     pub one_of: bool,
     /// interface: every type implementing it, union: its members the schema defines
     pub possible: Vec<u32>,
 }
 
-impl TypeDef {
-    pub fn field(&self, name: &str) -> Option<&FieldDef> {
+impl<'s> TypeDef<'s> {
+    pub fn field(&self, name: &str) -> Option<&FieldDef<'_>> {
         self.field_ids.get(name).map(|&i| &self.fields[i as usize])
     }
-    pub fn input_field(&self, name: &str) -> Option<&InputValue> {
+    pub fn input_field(&self, name: &str) -> Option<&InputValue<'_>> {
         if self.kind != Kind::InputObject {
             return None;
         }
-        self.input_fields.iter().find(|f| &*f.name == name)
+        self.input_fields.iter().find(|f| f.name == name)
     }
     pub fn is_leaf(&self) -> bool {
         matches!(self.kind, Kind::Scalar | Kind::Enum)
@@ -77,13 +78,13 @@ impl TypeDef {
         matches!(self.kind, Kind::Interface | Kind::Union)
     }
     pub fn implements(&self, interface: &str) -> bool {
-        self.interfaces.iter().any(|i| &**i == interface)
+        self.interfaces.contains(&interface)
     }
 }
 
-pub struct DirDef {
-    pub name: Box<str>,
-    pub args: Vec<InputValue>,
+pub struct DirDef<'s> {
+    pub(crate) name: &'s str,
+    pub(crate) args: Vec<InputValue<'s>>,
     pub repeatable: bool,
     /// bit per `Loc`
     pub locations: u32,
@@ -117,37 +118,37 @@ impl Loc {
     }
 }
 
-pub struct Schema {
-    pub types: Vec<TypeDef>,
-    type_ids: FxMap<Box<str>, u32>,
+pub struct Schema<'s> {
+    pub(crate) types: Vec<TypeDef<'s>>,
+    type_ids: FxMap<&'s str, u32>,
     pub query: u32,
     pub mutation: u32,
     pub subscription: u32,
-    pub dirs: Vec<DirDef>,
-    dir_first: FxMap<Box<str>, u32>,
-    dir_last: FxMap<Box<str>, u32>,
+    pub(crate) dirs: Vec<DirDef<'s>>,
+    dir_first: FxMap<&'s str, u32>,
+    dir_last: FxMap<&'s str, u32>,
 }
 
-impl Schema {
+impl<'s> Schema<'s> {
     pub fn type_id(&self, name: &str) -> u32 {
         self.type_ids.get(name).copied().unwrap_or(NONE)
     }
-    pub fn ty(&self, id: u32) -> Option<&TypeDef> {
+    pub fn ty(&self, id: u32) -> Option<&TypeDef<'_>> {
         self.types.get(id as usize)
     }
-    pub fn type_by_name(&self, name: &str) -> Option<&TypeDef> {
+    pub fn type_by_name(&self, name: &str) -> Option<&TypeDef<'_>> {
         self.ty(self.type_id(name))
     }
     /// the first `directive` with that name
-    pub fn directive_by_name(&self, name: &str) -> Option<&DirDef> {
+    pub fn directive_by_name(&self, name: &str) -> Option<&DirDef<'_>> {
         self.dir_first.get(name).map(|&i| &self.dirs[i as usize])
     }
     /// the last one, what graphql-tools' context map holds
-    pub fn directive(&self, name: &str) -> Option<&DirDef> {
+    pub fn directive(&self, name: &str) -> Option<&DirDef<'_>> {
         self.dir_last.get(name).map(|&i| &self.dirs[i as usize])
     }
 
-    pub fn new(doc: &sdl::Document) -> Schema {
+    pub fn new(doc: &sdl::Document<'s>) -> Schema<'s> {
         let mut s = Schema {
             types: Vec::new(),
             type_ids: FxMap::default(),
@@ -163,15 +164,15 @@ impl Schema {
                 sdl::Def::Type(t) if !t.extend => {
                     let id = s.types.len() as u32;
                     let t = type_def(t);
-                    s.type_ids.entry(t.name.clone()).or_insert(id);
+                    s.type_ids.entry(t.name).or_insert(id);
                     s.types.push(t);
                 }
                 sdl::Def::Directive(d) => {
                     let id = s.dirs.len() as u32;
-                    s.dir_first.entry(d.name.into()).or_insert(id);
-                    s.dir_last.insert(d.name.into(), id);
+                    s.dir_first.entry(d.name).or_insert(id);
+                    s.dir_last.insert(d.name, id);
                     s.dirs.push(DirDef {
-                        name: d.name.into(),
+                        name: d.name,
                         args: d.args.iter().map(input_value).collect(),
                         repeatable: d.repeatable,
                         locations: d
@@ -200,18 +201,27 @@ impl Schema {
         s.query = q;
         s.mutation = m;
         s.subscription = sub;
+        // interface name -> every distinct type name implementing it (the way graphql-tools'
+        // type map has them), in definition order: one pass over the types
+        let mut implementers: FxMap<&'s str, Vec<u32>> = FxMap::default();
+        for (o, t) in s.types.iter().enumerate() {
+            if s.type_ids.get(t.name) != Some(&(o as u32)) {
+                continue;
+            }
+            for &interface in &t.interfaces {
+                let list = implementers.entry(interface).or_default();
+                // an interface listed twice counts once
+                if list.last() != Some(&(o as u32)) {
+                    list.push(o as u32);
+                }
+            }
+        }
         for id in 0..s.types.len() {
             let possible = match s.types[id].kind {
-                Kind::Interface => {
-                    let name = &s.types[id].name;
-                    // every distinct type name, the way graphql-tools' type map has them
-                    (0..s.types.len() as u32)
-                        .filter(|&o| {
-                            let t = &s.types[o as usize];
-                            s.type_ids.get(&t.name) == Some(&o) && t.implements(name)
-                        })
-                        .collect()
-                }
+                Kind::Interface => implementers
+                    .get(s.types[id].name)
+                    .cloned()
+                    .unwrap_or_default(),
                 Kind::Union => s.types[id]
                     .members
                     .iter()
@@ -277,7 +287,7 @@ impl Schema {
 /// an interface or union `abs` has `other` among its types
 pub fn has_sub_type(abs: &TypeDef, other: &TypeDef) -> bool {
     match abs.kind {
-        Kind::Interface => other.implements(&abs.name),
+        Kind::Interface => other.implements(abs.name),
         Kind::Union => abs.members.contains(&other.name),
         _ => false,
     }
@@ -296,23 +306,23 @@ fn loc(l: &str) -> Option<Loc> {
     })
 }
 
-fn input_value(v: &sdl::InputValue) -> InputValue {
+fn input_value<'s>(v: &sdl::InputValue<'s>) -> InputValue<'s> {
     InputValue {
-        name: v.name.into(),
+        name: v.name,
         ty: v.ty.clone(),
         has_default: v.default.is_some(),
     }
 }
 
-fn fields(list: &[sdl::Field]) -> (Vec<FieldDef>, FxMap<Box<str>, u32>) {
+fn fields<'s>(list: &[sdl::Field<'s>]) -> (Vec<FieldDef<'s>>, FxMap<&'s str, u32>) {
     let mut ids = FxMap::default();
     let defs = list
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            ids.entry(f.name.into()).or_insert(i as u32);
+            ids.entry(f.name).or_insert(i as u32);
             FieldDef {
-                name: f.name.into(),
+                name: f.name,
                 ty: f.ty.clone(),
                 args: f.args.iter().map(input_value).collect(),
             }
@@ -321,13 +331,9 @@ fn fields(list: &[sdl::Field]) -> (Vec<FieldDef>, FxMap<Box<str>, u32>) {
     (defs, ids)
 }
 
-fn names(list: &[&str]) -> Vec<Box<str>> {
-    list.iter().map(|&n| n.into()).collect()
-}
-
-fn type_def(t: &sdl::TypeDef) -> TypeDef {
+fn type_def<'s>(t: &sdl::TypeDef<'s>) -> TypeDef<'s> {
     let mut d = TypeDef {
-        name: t.name.into(),
+        name: t.name,
         kind: Kind::Scalar,
         fields: Vec::new(),
         field_ids: FxMap::default(),
@@ -347,15 +353,15 @@ fn type_def(t: &sdl::TypeDef) -> TypeDef {
                 Kind::Interface
             };
             (d.fields, d.field_ids) = fields(&t.fields);
-            d.interfaces = names(&t.interfaces);
+            d.interfaces = t.interfaces.clone();
         }
         sdl::Kind::Union => {
             d.kind = Kind::Union;
-            d.members = names(&t.members);
+            d.members = t.members.clone();
         }
         sdl::Kind::Enum => {
             d.kind = Kind::Enum;
-            d.enum_values = t.values.iter().map(|v| v.name.into()).collect();
+            d.enum_values = t.values.iter().map(|v| v.name).collect();
         }
         sdl::Kind::InputObject => {
             d.kind = Kind::InputObject;

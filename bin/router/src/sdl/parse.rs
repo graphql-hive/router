@@ -211,13 +211,13 @@ impl<'a> P<'a> {
         })
     }
 
-    fn ty(&mut self) -> Result<Ty, String> {
+    fn ty(&mut self) -> Result<Ty<'a>, String> {
         let t = if self.eat(b'[') {
             let t = self.ty()?;
             self.lx.expect(b']')?;
             Ty::List(Box::new(t))
         } else {
-            Ty::Named(self.lx.name()?.into())
+            Ty::Named(self.lx.name()?)
         };
         if !self.eat(b'!') {
             return Ok(t);

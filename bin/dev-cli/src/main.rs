@@ -17,15 +17,15 @@ fn main() {
     let read = |path: &str| std::fs::read_to_string(path).expect("Unable to read input file");
     match args[1].as_str() {
         "consumer_schema" => {
+            let text = read(&args[2]);
             let consumer_schema =
-                ConsumerSchema::new_from_supergraph(&parse_schema(&read(&args[2])), false);
+                ConsumerSchema::new_from_supergraph(&parse_schema(&text), &text, false);
             println!("{}", consumer_schema.document);
         }
         "plan" => {
             let supergraph_sdl = read(&args[2]);
             let query = read(&args[3]);
-            let fast =
-                FastSchema::new(supergraph_sdl.clone()).expect("failed to load the supergraph");
+            let fast = FastSchema::new(&supergraph_sdl).expect("failed to load the supergraph");
             if args.contains(&"--json".into()) {
                 // the router's plan format, for what it covers so far
                 let supergraph = SupergraphState::new(&parse_schema(&supergraph_sdl));

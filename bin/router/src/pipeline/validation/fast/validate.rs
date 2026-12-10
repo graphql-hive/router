@@ -132,7 +132,7 @@ enum ArgParent<'x> {
 }
 
 /// (variable, type expected there, whether the spot has a default, the OneOf input around it)
-type Usage<'x> = (&'x str, &'x Ty, bool, Option<&'x str>);
+type Usage<'x> = (&'x str, &'x Ty<'x>, bool, Option<&'x str>);
 
 enum Visited {
     Counted(usize),
@@ -147,7 +147,7 @@ enum Node {
 }
 
 pub(crate) struct V<'x, 'a> {
-    pub s: &'x Schema,
+    pub s: &'x Schema<'x>,
     pub d: &'x Doc<'a>,
     opts: &'x Options,
     /// fragments by name, the last definition wins like graphql-tools' map
@@ -155,10 +155,10 @@ pub(crate) struct V<'x, 'a> {
     pub errors: Vec<E>,
 
     type_stack: Vec<u32>,
-    lit_stack: Vec<Option<&'x Ty>>,
+    lit_stack: Vec<Option<&'x Ty<'x>>>,
     parent_stack: Vec<u32>,
     in_type: Vec<u32>,
-    in_lit: Vec<Option<&'x Ty>>,
+    in_lit: Vec<Option<&'x Ty<'x>>>,
     in_default: Vec<bool>,
 
     // UniqueOperationNames, UniqueFragmentNames
@@ -182,7 +182,7 @@ pub(crate) struct V<'x, 'a> {
     // KnownDirectives
     location: Option<Loc>,
     // KnownArgumentNames
-    known_args: Option<(ArgParent<'x>, &'x [InputValue])>,
+    known_args: Option<(ArgParent<'x>, &'x [InputValue<'x>])>,
     // VariablesInAllowedPosition
     viap_scope: Option<Scope<'a>>,
     viap_spreads: Scopes<'a, Vec<&'a str>>,
@@ -195,7 +195,7 @@ pub(crate) struct V<'x, 'a> {
 }
 
 impl<'x, 'a> V<'x, 'a> {
-    fn new(s: &'x Schema, d: &'x Doc<'a>, opts: &'x Options) -> Self {
+    fn new(s: &'x Schema<'x>, d: &'x Doc<'a>, opts: &'x Options) -> Self {
         let mut frags = FxMap::default();
         for (i, f) in d.frags.iter().enumerate() {
             frags.insert(f.name, i as u32);
@@ -241,19 +241,19 @@ impl<'x, 'a> V<'x, 'a> {
         self.errors.push(E { code, msg, locs });
     }
 
-    fn cur_type(&self) -> Option<&'x TypeDef> {
+    fn cur_type(&self) -> Option<&'x TypeDef<'x>> {
         self.s.ty(*self.type_stack.last().unwrap_or(&NONE))
     }
-    fn parent_type(&self) -> Option<&'x TypeDef> {
+    fn parent_type(&self) -> Option<&'x TypeDef<'x>> {
         self.s.ty(*self.parent_stack.last().unwrap_or(&NONE))
     }
-    fn cur_in_lit(&self) -> Option<&'x Ty> {
+    fn cur_in_lit(&self) -> Option<&'x Ty<'x>> {
         *self.in_lit.last().unwrap_or(&None)
     }
-    fn cur_in_type(&self) -> Option<&'x TypeDef> {
+    fn cur_in_type(&self) -> Option<&'x TypeDef<'x>> {
         self.s.ty(*self.in_type.last().unwrap_or(&NONE))
     }
-    fn push_in(&mut self, t: Option<&'x Ty>, has_default: bool) {
+    fn push_in(&mut self, t: Option<&'x Ty<'x>>, has_default: bool) {
         self.in_type
             .push(t.map_or(NONE, |t| self.s.type_id(t.inner())));
         self.in_lit.push(t);
@@ -325,10 +325,10 @@ impl<'x, 'a> V<'x, 'a> {
         }
     }
 
-    fn arguments(&mut self, defs: Option<&'x [InputValue]>, r: Range) {
+    fn arguments(&mut self, defs: Option<&'x [InputValue<'x>]>, r: Range) {
         let d = self.d;
         for arg in d.args(r) {
-            let def = defs.and_then(|defs| defs.iter().find(|a| &*a.name == arg.name));
+            let def = defs.and_then(|defs| defs.iter().find(|a| a.name == arg.name));
             self.push_in(def.map(|a| &a.ty), def.is_some_and(|a| a.has_default));
             self.enter_argument(arg.name, &arg.value);
             self.value(&arg.value);
@@ -612,7 +612,7 @@ impl<'x, 'a> V<'x, 'a> {
         let s = self.s;
         let dir = &self.d.dirs[di as usize];
         if let Some(def) = s.directive_by_name(dir.name) {
-            self.known_args = Some((ArgParent::Directive(&def.name), &def.args));
+            self.known_args = Some((ArgParent::Directive(def.name), &def.args));
         }
         self.unique_arguments(dir.args, dir.pos);
         let def = s.directive(dir.name);
@@ -621,7 +621,7 @@ impl<'x, 'a> V<'x, 'a> {
             for missing in def
                 .args
                 .iter()
-                .filter(|a| a.is_required() && !args.iter().any(|x| x.name == &*a.name))
+                .filter(|a| a.is_required() && !args.iter().any(|x| x.name == a.name))
             {
                 let msg = format!(
                     "Directive \"@{}\" argument \"{}\" of type \"{}\" is required, but it was not provided.",
@@ -661,7 +661,7 @@ impl<'x, 'a> V<'x, 'a> {
         let Some((parent, args)) = &self.known_args else {
             return;
         };
-        if args.iter().any(|a| &*a.name == name) {
+        if args.iter().any(|a| a.name == name) {
             return;
         }
         let msg = match parent {
@@ -685,7 +685,7 @@ impl<'x, 'a> V<'x, 'a> {
         self.overlap = overlap;
     }
 
-    fn enter_field(&mut self, i: u32, def: Option<&'x FieldDef>) {
+    fn enter_field(&mut self, i: u32, def: Option<&'x FieldDef<'x>>) {
         let d = self.d;
         let f = &d.fields[i as usize];
         // LeafFieldSelections
@@ -714,7 +714,7 @@ impl<'x, 'a> V<'x, 'a> {
             }
         }
         if let (Some(p), Some(def)) = (parent, def) {
-            self.known_args = Some((ArgParent::Field(&def.name, &p.name), &def.args));
+            self.known_args = Some((ArgParent::Field(def.name, p.name), &def.args));
         }
         self.unique_arguments(f.args, f.pos);
         if let Some(def) = def {
@@ -722,7 +722,7 @@ impl<'x, 'a> V<'x, 'a> {
             for missing in def
                 .args
                 .iter()
-                .filter(|a| a.is_required() && !args.iter().any(|x| x.name == &*a.name))
+                .filter(|a| a.is_required() && !args.iter().any(|x| x.name == a.name))
             {
                 let msg = format!(
                     "Field \"{}\" argument \"{}\" of type \"{}\" is required, but it was not provided.",
@@ -828,7 +828,7 @@ impl<'x, 'a> V<'x, 'a> {
         match t {
             Some(t) => {
                 for f in &t.input_fields {
-                    if f.is_required() && !fields.iter().any(|(k, _)| *k == &*f.name) {
+                    if f.is_required() && !fields.iter().any(|(k, _)| *k == f.name) {
                         let msg = format!(
                             "Field \"{}.{}\" of required type \"{}\" was not provided.",
                             t.name, f.name, f.ty
@@ -837,7 +837,7 @@ impl<'x, 'a> V<'x, 'a> {
                     }
                 }
                 for (k, _) in fields {
-                    if !t.input_fields.iter().any(|f| &*f.name == *k) {
+                    if !t.input_fields.iter().any(|f| f.name == *k) {
                         let msg = format!("Field \"{}\" is not defined by type \"{}\".", k, t.name);
                         self.err("ValuesOfCorrectType", msg, vec![]);
                     }
@@ -887,7 +887,7 @@ impl<'x, 'a> V<'x, 'a> {
             self.err(CODE, msg, vec![]);
         }
         match t.kind {
-            Kind::Scalar => match (&*t.name, v) {
+            Kind::Scalar => match (t.name, v) {
                 ("Int", Value::Int(n))
                     if !self.opts.disable_int_value_range_validation
                         && i32::try_from(*n).is_err() =>
@@ -945,7 +945,7 @@ impl<'x, 'a> V<'x, 'a> {
             .checked_sub(2)
             .and_then(|i| self.s.ty(self.in_type[i]))
             .filter(|t| t.one_of)
-            .map(|t| &*t.name);
+            .map(|t| t.name);
         self.viap_usages
             .entry(scope)
             .push((name, t, has_default, one_of));
@@ -1061,7 +1061,7 @@ impl<'x, 'a> V<'x, 'a> {
             return true;
         }
         match ct.kind {
-            Kind::Interface => parent.implements(&ct.name),
+            Kind::Interface => parent.implements(ct.name),
             Kind::Union => ct.members.contains(&parent.name),
             _ => false,
         }
@@ -1296,7 +1296,7 @@ impl<'x, 'a> V<'x, 'a> {
         };
         let Some(root) = self.s.ty(root) else { return };
         let mut visited = Vec::new();
-        if self.defer_root_walk(op.set, kind, &root.name, &mut visited) {
+        if self.defer_root_walk(op.set, kind, root.name, &mut visited) {
             self.defer_checked.extend(visited);
         }
     }

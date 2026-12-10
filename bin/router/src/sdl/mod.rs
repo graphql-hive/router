@@ -7,8 +7,6 @@ mod print;
 pub use crate::query_planner::planner::doc::{Ty, Value};
 pub use parse::parse;
 
-use std::sync::Arc;
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Document<'a> {
     pub defs: Vec<Def<'a>>,
@@ -64,7 +62,7 @@ pub struct Field<'a> {
     pub desc: Option<&'a str>,
     pub name: &'a str,
     pub args: Vec<InputValue<'a>>,
-    pub ty: Ty,
+    pub ty: Ty<'a>,
     pub dirs: Vec<Dir<'a>>,
 }
 
@@ -72,7 +70,7 @@ pub struct Field<'a> {
 pub struct InputValue<'a> {
     pub desc: Option<&'a str>,
     pub name: &'a str,
-    pub ty: Ty,
+    pub ty: Ty<'a>,
     pub default: Option<Value<'a>>,
     pub dirs: Vec<Dir<'a>>,
 }
@@ -136,39 +134,6 @@ impl<'a> Document<'a> {
 /// The text of a string token: quotes off, escapes and block indentation worked out
 pub fn unquote(raw: &str) -> std::borrow::Cow<'_, str> {
     crate::pipeline::validation::fast::fmt::unquote(raw)
-}
-
-/// A schema document together with the text it borrows from
-pub struct Schema {
-    // before `src`: dropped first
-    doc: Document<'static>,
-    src: Arc<str>,
-}
-
-impl Schema {
-    pub fn parse(src: Arc<str>) -> Result<Self, String> {
-        // SAFETY: the document points only into `src`'s heap bytes, which never move and live
-        // as long as `self`. `doc()` hands it out with `self`'s lifetime, never `'static`
-        let text: &'static str = unsafe { &*(src.as_ref() as *const str) };
-        Ok(Schema {
-            doc: parse(text)?,
-            src,
-        })
-    }
-
-    pub fn doc(&self) -> &Document<'_> {
-        &self.doc
-    }
-
-    pub fn text(&self) -> &str {
-        &self.src
-    }
-}
-
-impl std::fmt::Debug for Schema {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Schema").field(&self.src.len()).finish()
-    }
 }
 
 #[cfg(test)]

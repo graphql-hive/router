@@ -3,6 +3,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use graphql_tools::parser::schema;
+use hive_router::schemas::LoadedSchemas;
 use hive_router::{
     executor::projection::plan::layout::EntryKind,
     fast_exec::{
@@ -43,7 +44,7 @@ pub enum QueryPlanError {
 
 /// The supergraph as the planner reads it
 pub struct Planner {
-    pub fast: FastSchema,
+    pub schemas: LoadedSchemas,
     pub supergraph: SupergraphState,
     /// `maxAliasesPerRequest`, then per subgraph
     pub max_aliases: Option<usize>,
@@ -51,6 +52,10 @@ pub struct Planner {
 }
 
 impl Planner {
+    pub fn fast(&self) -> &FastSchema<'_> {
+        &self.schemas.get().fast_planner
+    }
+
     /// The subgraph's alias limit, `None` without one. 0 counts as 1
     fn alias_limit(&self, subgraph: &str) -> Option<usize> {
         let limit = self
@@ -67,7 +72,7 @@ impl Planner {
 
     /// The override labels the request turns on
     fn labels(&self, active_labels: HashSet<String>, percentage_value: f64) -> u64 {
-        self.fast.labels_on(&RequestOverrideContext {
+        self.fast().labels_on(&RequestOverrideContext {
             active_flags: active_labels,
             percentage_value: (percentage_value * (PERCENTAGE_SCALE_FACTOR as f64)) as u64,
         })
@@ -114,7 +119,7 @@ pub fn query_plan(
     // one plan and one response, like a router without `@defer`: the deferred fields are
     // planned and written with the rest
     let (plan, program) = planner
-        .fast
+        .fast()
         .plan_and_program(
             &parsed,
             operation_name,
@@ -123,7 +128,7 @@ pub fn query_plan(
             &|sg| planner.alias_limit(sg).unwrap_or(usize::MAX),
         )
         .map_err(QueryPlanError::Plan)?;
-    let schema = planner.fast.schema();
+    let schema = planner.fast().schema();
     let context_groups = program
         .requests
         .iter()

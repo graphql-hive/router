@@ -155,7 +155,7 @@ pub async fn execute_plan<'exec>(
         } else {
             None
         };
-        let fast = &supergraph.snapshot.fast_planner;
+        let fast = &supergraph.snapshot.schemas().fast_planner;
 
         // the coerced values, defaults included
         let variables = match &planned_request.variable_payload.variables_map {
@@ -184,7 +184,7 @@ pub async fn execute_plan<'exec>(
                 })
                 .collect();
             let sink = response_header_sink.clone();
-            let finish = move |mut executed: Executed<'_, 'static>| {
+            let finish = move |mut executed: Executed<'_, '_>| {
                 let trie = rejected
                     .as_ref()
                     .map(|(paths, _)| Trie::from_paths(&segments(paths)));
@@ -411,7 +411,10 @@ pub(crate) fn start_payload<'exec>(
     // what authorization and the plugins' filters left out: plugins may read or drop them
     errors: Vec<GraphQLError>,
 ) -> OnExecuteStartHookPayload<'exec> {
-    let operation = operation.view(&supergraph.snapshot.metadata, &variables.variables_map);
+    let operation = operation.view(
+        &supergraph.snapshot.schemas().metadata,
+        &variables.variables_map,
+    );
     OnExecuteStartHookPayload {
         router_http_request: &state.router_http_request,
         context: &state.context,
@@ -519,7 +522,7 @@ pub(crate) fn defer_end_hooks<'exec>(
     callbacks: Vec<OnExecuteEndCallback<'exec>>,
     mut extensions: HashMap<String, sonic_rs::Value>,
     masking: Option<&ErrorMaskingRuntime>,
-    run: &mut Run<'exec, 'static>,
+    run: &mut Run<'exec, 'exec>,
     rejected: Option<&'exec Trie<'exec>>,
     errors: Vec<GraphQLError>,
     members: &[u8],
@@ -641,7 +644,7 @@ fn prepend_errors(
 /// and the response is written with the plugins' changes.
 #[allow(clippy::too_many_arguments)]
 fn finish_with_plugins<'exec>(
-    mut executed: Executed<'exec, 'static>,
+    mut executed: Executed<'exec, 'exec>,
     mut errors: Vec<GraphQLError>,
     mut extensions: HashMap<String, sonic_rs::Value>,
     callbacks: Vec<OnExecuteEndCallback<'exec>>,
@@ -777,8 +780,8 @@ pub(crate) fn introspection_body(
     variables: Arc<CoerceVariablesPayload>,
 ) -> Option<bytes::Bytes> {
     let ctx = IntrospectionContext {
-        schema: Arc::clone(&supergraph.snapshot.consumer_schema),
-        metadata: Arc::clone(&supergraph.snapshot.metadata),
+        schema: &supergraph.snapshot.schemas().consumer_schema,
+        metadata: &supergraph.snapshot.schemas().metadata,
         variables,
     };
     let local = resolve_introspection(payload.doc(), payload.op(), &payload.root_type_name, &ctx);

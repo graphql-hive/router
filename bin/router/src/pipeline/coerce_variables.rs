@@ -30,7 +30,7 @@ pub fn coerce_request_variables(
     match collect_variables_with_options(
         &normalized_operation.variable_definitions,
         variables,
-        &supergraph.metadata,
+        &supergraph.schemas().metadata,
         validation_options,
     ) {
         Ok(values) => {

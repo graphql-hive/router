@@ -1117,15 +1117,15 @@ mod tests {
         let anonymizer = anonymizer(7);
         for path in supergraph_fixtures() {
             let sdl = std::fs::read_to_string(&path).unwrap();
-            let Ok(expected) = FastSchema::new(sdl.clone()) else {
+            let Ok(expected) = FastSchema::new(&sdl) else {
                 continue;
             };
             let anonymous = anonymizer
                 .anonymize_supergraph(&sdl)
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-            let actual = FastSchema::new(anonymous)
+            let actual = FastSchema::new(&anonymous)
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-            let size = |f: &FastSchema| (f.schema().types.len(), f.schema().fields.len());
+            let size = |f: &FastSchema<'_>| (f.schema().types.len(), f.schema().fields.len());
             assert_eq!(size(&expected), size(&actual), "{}", path.display());
         }
     }

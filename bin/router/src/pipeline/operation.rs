@@ -145,7 +145,7 @@ pub(crate) async fn execute_operation<'exec>(
         shared_state,
         &graphql_params,
         &plugin_req_state,
-        &supergraph.snapshot.metadata,
+        &supergraph.snapshot,
     )
     .await?
     {
@@ -218,7 +218,7 @@ pub(crate) async fn execute_operation<'exec>(
                 shared_state,
                 &graphql_params,
                 &plugin_req_state,
-                &supergraph.snapshot.metadata,
+                &supergraph.snapshot,
             )
             .await?
             {

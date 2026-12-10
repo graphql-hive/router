@@ -1,4 +1,4 @@
-use crate::executor::introspection::schema::SchemaMetadata;
+use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -63,7 +63,7 @@ pub async fn parse_operation_with_cache(
     graphql_params: &GraphQLParams,
     plugin_req_state: &Option<PluginRequestState<'_>>,
     // the schema the parse end hooks' operation view reads types from
-    metadata: &Arc<SchemaMetadata>,
+    supergraph: &SupergraphSnapshot,
 ) -> Result<ParseResult, PipelineError> {
     let parse_span = GraphQLParseSpan::new();
 
@@ -148,7 +148,7 @@ pub async fn parse_operation_with_cache(
                     .as_ref()
                     .map(|state| state.request_context.for_plugin::<hooks::OnGraphqlParse>())
                     .unwrap(),
-                metadata: Arc::clone(metadata),
+                supergraph: supergraph.clone(),
                 operation_name: graphql_params.operation_name.clone(),
                 variables: graphql_params.variables.clone(),
             };

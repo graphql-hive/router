@@ -11,17 +11,15 @@ use graphql_tools::static_graphql::schema::{Definition, Document, TypeDefinition
 use prune_inacessible::PruneInaccessible;
 use strip_schema_internals::StripSchemaInternals;
 
-pub struct ConsumerSchema {
+pub struct ConsumerSchema<'s> {
     pub document: Arc<Document>,
     pub hash: u64,
-    // before `_text`: dropped first
-    sdl: crate::sdl::Document<'static>,
+    sdl: crate::sdl::Document<'s>,
     /// type name -> its definition's index in `sdl.defs`, the first definition of a name
-    type_index: crate::query_planner::planner::lex::FxMap<&'static str, usize>,
-    _text: Arc<str>,
+    type_index: crate::query_planner::planner::lex::FxMap<&'s str, usize>,
 }
 
-impl std::fmt::Debug for ConsumerSchema {
+impl std::fmt::Debug for ConsumerSchema<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsumerSchema")
             .field("hash", &self.hash)
@@ -29,21 +27,18 @@ impl std::fmt::Debug for ConsumerSchema {
     }
 }
 
-impl ConsumerSchema {
+impl<'s> ConsumerSchema<'s> {
+    /// `text` is the supergraph's SDL, `supergraph` the same schema as graphql-tools reads it.
     /// `defer` adds the `@defer` directive, so operations that use it pass validation
     /// and introspection shows it.
-    pub fn new_from_supergraph(supergraph: &Document, defer: bool) -> Self {
+    pub fn new_from_supergraph(supergraph: &Document, text: &'s str, defer: bool) -> Self {
         let document: Arc<Document> = Self::create_consumer_schema(supergraph, defer).into();
         let hash = {
             let mut hasher = xxhash_rust::xxh3::Xxh3::new();
             document.hash(&mut hasher);
             hasher.finish()
         };
-        let text: Arc<str> = supergraph.to_string().into();
-        // SAFETY: the document points only into `text`'s heap bytes and static text; `text`
-        // never moves and lives as long as `self`. `sdl()` hands it out with `self`'s lifetime
-        let src: &'static str = unsafe { &*(text.as_ref() as *const str) };
-        let supergraph_sdl = crate::sdl::parse(src).expect("a printed schema reads back");
+        let supergraph_sdl = crate::sdl::parse(text).expect("the supergraph parsed already");
         let sdl = build::consumer_document(&supergraph_sdl, defer);
         let mut type_index = crate::query_planner::planner::lex::FxMap::default();
         for (i, def) in sdl.defs.iter().enumerate() {
@@ -58,17 +53,16 @@ impl ConsumerSchema {
             hash,
             sdl,
             type_index,
-            _text: text,
         }
     }
 
     /// The consumer schema as [`crate::sdl`] reads it
-    pub fn sdl(&self) -> &crate::sdl::Document<'_> {
+    pub fn sdl(&self) -> &crate::sdl::Document<'s> {
         &self.sdl
     }
 
     /// The first definition of a type by that name, extensions left out
-    pub fn type_by_name(&self, name: &str) -> Option<&crate::sdl::TypeDef<'_>> {
+    pub fn type_by_name(&self, name: &str) -> Option<&crate::sdl::TypeDef<'s>> {
         match &self.sdl.defs[*self.type_index.get(name)?] {
             crate::sdl::Def::Type(t) => Some(t),
             _ => None,
@@ -193,7 +187,8 @@ mod test {
             "#,
         );
 
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+        let text = supergraph.to_string();
+        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, &text, false);
         let directive_count = |name: &str| {
             consumer_schema
                 .document

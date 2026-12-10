@@ -1,13 +1,11 @@
 #![deny(clippy::all)]
 
 mod query_plan;
-use hive_router::executor::introspection::schema::SchemaWithMetadata;
-use hive_router::query_planner::consumer_schema::ConsumerSchema;
-use hive_router::query_planner::fast::FastSchema;
 use hive_router::query_planner::federation_spec::join_field::PERCENTAGE_SCALE_FACTOR;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
 use hive_router::query_planner::utils::cancellation::CancellationToken;
 use hive_router::query_planner::utils::parsing::safe_parse_schema;
+use hive_router::schemas::{LoadedSchemas, SchemaOptions};
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -81,21 +79,25 @@ impl QueryPlanner {
             }
         }
 
-        let fast = FastSchema::new(supergraph_sdl.clone())
-            .map_err(|err| {
-                napi::Error::from_reason(format!("Failed to create query planner: {}", err))
-            })?
-            .with_abstract_type_folding(fold);
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&parsed_supergraph, false);
+        let schemas = LoadedSchemas::new(
+            &parsed_supergraph,
+            SchemaOptions {
+                abstract_type_folding: fold,
+                ..Default::default()
+            },
+        )
+        .map_err(|err| {
+            napi::Error::from_reason(format!("Failed to create query planner: {}", err))
+        })?;
         let planner = Planner {
-            fast,
+            schemas,
             supergraph: SupergraphState::new(&parsed_supergraph),
             max_aliases,
             subgraph_max_aliases,
         };
 
-        let metadata = consumer_schema.schema_metadata();
-        let consumer_schema = consumer_schema.document.to_string();
+        let metadata = &planner.schemas.get().metadata;
+        let consumer_schema = planner.schemas.get().consumer_schema.document.to_string();
         let override_labels = planner
             .supergraph()
             .progressive_overrides
@@ -133,10 +135,10 @@ impl QueryPlanner {
                 let mut types: Vec<String> = metadata
                     .get_possible_types(abstract_type)?
                     .iter()
-                    .cloned()
+                    .map(|t| t.to_string())
                     .collect();
                 types.sort_unstable();
-                Some((abstract_type.clone(), types))
+                Some((abstract_type.to_string(), types))
             })
             .collect();
 

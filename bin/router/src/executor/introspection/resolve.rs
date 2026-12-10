@@ -12,9 +12,9 @@ use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::response::value::Value;
 
-pub struct IntrospectionContext {
-    pub schema: Arc<ConsumerSchema>,
-    pub metadata: Arc<SchemaMetadata>,
+pub struct IntrospectionContext<'s> {
+    pub schema: &'s ConsumerSchema<'s>,
+    pub metadata: &'s SchemaMetadata<'s>,
     pub variables: Arc<CoerceVariablesPayload>,
 }
 
@@ -282,10 +282,9 @@ fn resolve_type_definition<'exec>(
                 Value::Array(
                     ctx.metadata
                         .possible_types
-                        .get_possible_types(type_def.name)
-                        .into_iter()
-                        .filter(|v| v != type_def.name)
-                        .filter_map(|name| ctx.schema.type_by_name(name.as_str()))
+                        .of(type_def.name)
+                        .filter(|&v| v != type_def.name)
+                        .filter_map(|name| ctx.schema.type_by_name(name))
                         .map(|t| resolve_type_definition(t, field.selections(), ctx))
                         .collect(),
                 )

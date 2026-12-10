@@ -105,11 +105,11 @@ impl<'exec> OperationFilterOutput<'exec> {
 }
 
 pub struct OperationFilter<'exec> {
-    schema_metadata: &'exec SchemaMetadata,
+    schema_metadata: &'exec SchemaMetadata<'exec>,
 }
 
 impl<'exec> OperationFilter<'exec> {
-    pub fn new(schema_metadata: &'exec SchemaMetadata) -> Self {
+    pub fn new(schema_metadata: &'exec SchemaMetadata<'exec>) -> Self {
         Self { schema_metadata }
     }
 
@@ -135,7 +135,7 @@ impl<'exec> OperationFilter<'exec> {
 }
 
 struct FilteringContext<'exec> {
-    schema_metadata: &'exec SchemaMetadata,
+    schema_metadata: &'exec SchemaMetadata<'exec>,
     variable_payload: &'exec CoerceVariablesPayload,
     decisions: HashMap<(&'exec str, &'exec str), FilterDecision>,
     path: Vec<PathSegment<'exec>>,
@@ -199,7 +199,7 @@ impl<'exec> FilteringContext<'exec> {
                 parent_type_name: parent_type_name.to_string(),
                 field_name: field_name.to_string(),
             })?;
-        let output_type_name = field_type_info.output_type_name.as_str();
+        let output_type_name = field_type_info.output_type_name;
         let is_non_null = field_type_info.nullability.is_non_null();
 
         let decision = match self.decisions.entry((parent_type_name, field_name)) {
@@ -355,7 +355,7 @@ impl<'exec> FilteringContext<'exec> {
 /// against, so a fragment on an interface or union stands for each of its object types. A field
 /// with nothing left under it is a rejected path too (without an error).
 pub fn filter_doc<'exec>(
-    schema_metadata: &'exec SchemaMetadata,
+    schema_metadata: &'exec SchemaMetadata<'exec>,
     doc: &'exec Doc<'exec>,
     operation_name: Option<&str>,
     root_type_name: &'exec str,
@@ -390,7 +390,7 @@ pub fn filter_doc<'exec>(
 }
 
 struct DocContext<'exec> {
-    schema_metadata: &'exec SchemaMetadata,
+    schema_metadata: &'exec SchemaMetadata<'exec>,
     doc: &'exec Doc<'exec>,
     variable_payload: &'exec CoerceVariablesPayload,
     decisions: HashMap<(&'exec str, &'exec str), FilterDecision>,
@@ -545,7 +545,7 @@ impl<'exec> DocContext<'exec> {
                 parent_type_name: parent.to_string(),
                 field_name: field_name.to_string(),
             })?;
-        let output_type_name = info.output_type_name.as_str();
+        let output_type_name = info.output_type_name;
         let is_non_null = info.nullability.is_non_null();
         let decision = match self.decisions.entry((parent, field_name)) {
             Entry::Occupied(entry) => entry.get().clone(),
@@ -639,7 +639,7 @@ impl<'exec> DocContext<'exec> {
                 .flat_map(|p| {
                     possible.iter().map(move |t| {
                         let mut p = p.clone();
-                        p.push(PathSegment::Fragment(t.as_str()));
+                        p.push(PathSegment::Fragment(t));
                         p
                     })
                 })

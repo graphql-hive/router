@@ -1378,8 +1378,8 @@ impl<'a, T: input::Text<'a>> From<&input::Type<'a, T>> for TypeNode {
     }
 }
 
-impl From<&crate::sdl::Ty> for TypeNode {
-    fn from(ty: &crate::sdl::Ty) -> Self {
+impl From<&crate::sdl::Ty<'_>> for TypeNode {
+    fn from(ty: &crate::sdl::Ty<'_>) -> Self {
         match ty {
             crate::sdl::Ty::List(inner) => TypeNode::List(Box::new(inner.as_ref().into())),
             crate::sdl::Ty::NonNull(inner) => TypeNode::NonNull(Box::new(inner.as_ref().into())),

@@ -1538,7 +1538,7 @@ impl Executed<'_, '_> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_query_plan<'p>(
     program: &'p Program,
-    fast: &'p FastSchema,
+    fast: &'p FastSchema<'_>,
     variables: &'p [u8],
     supergraph: &SelectedSupergraph,
     shared_state: &RouterSharedState,
@@ -1560,7 +1560,7 @@ pub(crate) async fn run_query_plan<'p>(
     dedupe: bool,
     // the root fields the router answers itself, see `Run::answer_root`
     local: Option<Bytes>,
-) -> Result<Executed<'p, 'static>, PipelineError> {
+) -> Result<Executed<'p, 'p>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
     // with plugins, errors are masked after their hooks saw them
@@ -1823,7 +1823,7 @@ fn actual_cost(
 fn one_run<'p, F>(f: F) -> F
 where
     F: FnMut(
-        &mut Run<'p, 'static>,
+        &mut Run<'p, 'p>,
         Option<u32>,
         &[(Bytes, u32, u32)],
         &mut ResponseHeaderAggregator,
@@ -1838,7 +1838,7 @@ where
 fn one_run_hook<'p, F>(f: F) -> F
 where
     F: FnMut(
-        &mut Run<'p, 'static>,
+        &mut Run<'p, 'p>,
         Vec<GraphQLError>,
         Vec<u8>,
         bool,
@@ -1855,7 +1855,7 @@ where
 /// (the run, the request that just finished, the bodies with `extensions` so far, the
 /// response headers so far, what the subgraphs' responses cost so far)
 pub(crate) type Progress<'a, 'p> = dyn FnMut(
-        &mut Run<'p, 'static>,
+        &mut Run<'p, 'p>,
         Option<u32>,
         &[(Bytes, u32, u32)],
         &mut ResponseHeaderAggregator,
@@ -1933,7 +1933,7 @@ pub(crate) async fn defer_query_plan(
             jwt,
             path_params,
         };
-        let fast = &d.supergraph.snapshot.fast_planner;
+        let fast = &d.supergraph.snapshot.schemas().fast_planner;
         let masking = d.supergraph.runtime.error_masking.as_ref().as_ref();
         let sink = &d.response_header_sink;
         // the fields to write as null, borrowed by the plugins' views too
@@ -2322,7 +2322,7 @@ pub(crate) async fn subscribe_query_plan<F>(
     client_request: &ClientRequestDetails<'_>,
 ) -> Result<PlanSubscriptionOutput, PipelineError>
 where
-    F: Fn(Executed<'_, 'static>) -> Vec<u8> + Send + 'static,
+    F: Fn(Executed<'_, '_>) -> Vec<u8> + Send + 'static,
 {
     let runtime = &sub.supergraph.runtime;
     let mut body = sub.request.clone();
@@ -2386,7 +2386,7 @@ where
             }
             FailedExecutionResult { errors: vec![error] }.serialize()
         };
-        let fast = &sub.supergraph.snapshot.fast_planner;
+        let fast = &sub.supergraph.snapshot.schemas().fast_planner;
         let recorder = sub
             .shared_state
             .telemetry_context

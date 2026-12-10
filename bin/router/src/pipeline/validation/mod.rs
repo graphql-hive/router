@@ -43,7 +43,7 @@ pub async fn validate_operation_with_cache(
     async {
         let mut errors = None;
         let mut on_end_callbacks = vec![];
-        let validation_schema = &supergraph.snapshot.consumer_schema;
+        let validation_schema = &supergraph.snapshot.schemas().consumer_schema;
         let doc = parser_payload.parsed.doc();
         let mut rules = Vec::new();
 
@@ -54,10 +54,10 @@ pub async fn validate_operation_with_cache(
                 request_context: plugin_req_state
                     .request_context
                     .for_plugin::<hooks::OnGraphqlValidation>(),
-                schema: validation_schema.clone(),
+                schema: validation_schema,
                 doc,
                 errors,
-                metadata: &supergraph.snapshot.metadata,
+                metadata: &supergraph.snapshot.schemas().metadata,
                 operation_name: parser_payload.operation_name.as_deref(),
                 variables,
                 rules: Vec::new(),
@@ -128,7 +128,7 @@ pub async fn validate_operation_with_cache(
                 OperationView::parsed(
                     doc,
                     parser_payload.operation_name.as_deref(),
-                    &supergraph.snapshot.metadata,
+                    &supergraph.snapshot.schemas().metadata,
                     Some(variables),
                     false,
                 )
@@ -196,7 +196,7 @@ fn fast_validation(
     app_state: &RouterSharedState,
     doc: &crate::pipeline::validation::fast::doc::Doc,
 ) -> Vec<ValidationError> {
-    let schema = &supergraph.snapshot.fast_validation;
+    let schema = &supergraph.snapshot.schemas().fast_validation;
     let config = app_state.router_config;
     let limits = &config.limits;
     let options = crate::pipeline::validation::fast::Options {

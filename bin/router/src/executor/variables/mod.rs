@@ -313,7 +313,7 @@ fn validate_runtime_value(
     }
     match type_node {
         TypeNode::Named(name) => {
-            if let Some(enum_values) = schema_metadata.enum_values.get(name) {
+            if let Some(enum_values) = schema_metadata.enum_values.get(name.as_str()) {
                 if let ValueRef::String(s) = value {
                     if !enum_values.contains(s) {
                         return Err(InvalidValue::new(InvalidValueReason::InvalidEnumValue {
@@ -327,7 +327,7 @@ fn validate_runtime_value(
                         value: inspect(value),
                     }));
                 }
-            } else if let Some(input_object) = schema_metadata.input_objects.get(name) {
+            } else if let Some(input_object) = schema_metadata.input_objects.get(name.as_str()) {
                 validate_input_object(value, name, input_object, schema_metadata, options)?;
             } else {
                 validate_scalar(name, value, options).map_err(InvalidValue::new)?;
@@ -407,7 +407,7 @@ fn validate_input_object(
             .map_err(|mut invalid| {
                 invalid
                     .reversed_path
-                    .push(PathSegment::Field(field.name.clone()));
+                    .push(PathSegment::Field(field.name.to_string()));
                 invalid
             })?,
             // A field is required only when it is non-null and has no default.
@@ -415,7 +415,7 @@ fn validate_input_object(
                 return Err(InvalidValue::new(
                     InvalidValueReason::MissingRequiredField {
                         type_name: type_name.to_string(),
-                        field_name: field.name.clone(),
+                        field_name: field.name.to_string(),
                         value: inspect(value),
                     },
                 ));

@@ -25,7 +25,7 @@ use crate::pipeline::{
 
 struct SupergraphTestData {
     pub auth_metadata: AuthorizationMetadata,
-    pub schema_metadata: SchemaMetadata,
+    pub schema_metadata: SchemaMetadata<'static>,
 }
 
 /// What authorization makes of an operation: the paths it leaves out (the planner keeps them
@@ -172,9 +172,11 @@ impl SupergraphTestData {
 }
 
 fn build_supergraph_data(supergraph_sdl: &str) -> SupergraphTestData {
-    let parsed_schema = parse_schema(&build_supergraph_sdl(supergraph_sdl));
+    // kept for the whole test
+    let text = build_supergraph_sdl(supergraph_sdl).leak();
+    let parsed_schema = parse_schema(text);
     let supergraph_state = SupergraphState::new(&parsed_schema);
-    let consumer_schema = ConsumerSchema::new_from_supergraph(&parsed_schema, false);
+    let consumer_schema = ConsumerSchema::new_from_supergraph(&parsed_schema, text, false);
     let schema_metadata = consumer_schema.schema_metadata();
     let auth_metadata = AuthorizationMetadata::build(&supergraph_state, &schema_metadata).unwrap();
 

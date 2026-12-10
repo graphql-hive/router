@@ -16,6 +16,7 @@ pub mod pipeline;
 pub mod plugins;
 pub mod query_planner;
 mod schema_state;
+pub mod schemas;
 pub mod sdl;
 mod shared_state;
 mod storage;
