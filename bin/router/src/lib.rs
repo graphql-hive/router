@@ -58,11 +58,6 @@ use crate::{
         response_compression::ResponseCompressionService,
         timeout::handle_timeout,
         usage_reporting::HiveUsageReportingBackgroundTasks,
-        validation::{
-            defer_in_subscription_rule::DeferInSubscriptionRule, max_aliases_rule::MaxAliasesRule,
-            max_defers_rule::MaxDefersRule, max_depth_rule::MaxDepthRule,
-            max_directives_rule::MaxDirectivesRule,
-        },
         websocket_server::ws_index,
     },
     plugins::plugins_service::PluginService,
@@ -101,10 +96,7 @@ pub use arc_swap::ArcSwap;
 pub use async_trait::async_trait;
 pub use dashmap::DashMap;
 pub use graphql_tools;
-use graphql_tools::validation::rules::{
-    default_rules_validation_plan_with_options, DeferDirectiveLabel, DeferDirectiveOnRootField,
-    ValidationOptions,
-};
+use graphql_tools::validation::rules::ValidationOptions;
 pub use http;
 pub use ntex;
 pub use ntex::main;
@@ -852,38 +844,10 @@ pub async fn configure_app_from_config(
             .validation
             .disable_unknown_input_fields_validation,
     };
-    let mut validation_plan = default_rules_validation_plan_with_options(validation_options);
-    if let Some(max_depth_config) = &router_config.limits.max_depth {
-        validation_plan.add_rule(Box::new(MaxDepthRule {
-            config: max_depth_config.clone(),
-        }));
-    }
-    if let Some(max_directives_config) = &router_config.limits.max_directives {
-        validation_plan.add_rule(Box::new(MaxDirectivesRule {
-            config: max_directives_config.clone(),
-        }));
-    }
-    // with `@defer` off it isn't in the schema, and `KnownDirectives` rejects it
-    if router_config.defer.enabled {
-        validation_plan.add_rule(Box::new(DeferDirectiveOnRootField::new()));
-        validation_plan.add_rule(Box::new(DeferInSubscriptionRule));
-        validation_plan.add_rule(Box::new(DeferDirectiveLabel::new()));
-        if let Some(config) = &router_config.limits.max_defers {
-            validation_plan.add_rule(Box::new(MaxDefersRule {
-                config: config.clone(),
-            }));
-        }
-    }
-    if let Some(max_aliases_config) = &router_config.limits.max_aliases {
-        validation_plan.add_rule(Box::new(MaxAliasesRule {
-            config: max_aliases_config.clone(),
-        }));
-    }
     let metrics_enabled = router_config.telemetry.metrics.is_enabled();
     let shared_state = Arc::new(RouterSharedState::new(
         router_config,
         jwt_runtime,
-        validation_plan,
         validation_options,
         telemetry_context_arc.clone(),
         plugins_arc,

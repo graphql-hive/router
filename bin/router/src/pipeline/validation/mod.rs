@@ -12,7 +12,6 @@ use crate::executor::plugins::hooks;
 use crate::executor::schema_view::SchemaView;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::parser::GraphQLParserPayload;
-use crate::pipeline::validation::fast::to_graphql_tools;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
 use crate::telemetry::logging::targets;
@@ -20,7 +19,6 @@ use crate::telemetry::traces::spans::graphql::GraphQLValidateSpan;
 use crate::SchemaState;
 use graphql_tools::parser::Pos;
 use graphql_tools::validation::utils::ValidationError;
-use graphql_tools::validation::validate::validate;
 use tracing::{debug, warn, Instrument};
 use xxhash_rust::xxh3::Xxh3;
 pub mod defer_in_subscription_rule;
@@ -37,7 +35,6 @@ pub async fn validate_operation_with_cache(
     schema_state: &SchemaState,
     app_state: &RouterSharedState,
     parser_payload: &GraphQLParserPayload,
-    query: &str,
     variables: &std::collections::HashMap<String, sonic_rs::Value>,
     plugin_req_state: &Option<PluginRequestState<'_>>,
 ) -> Result<Option<ntex::http::Response>, PipelineError> {
@@ -47,7 +44,6 @@ pub async fn validate_operation_with_cache(
         let mut errors = None;
         let mut on_end_callbacks = vec![];
         let validation_schema = &supergraph.snapshot.consumer_schema;
-        let validation_plan = &app_state.validation_plan;
         let doc = parser_payload.parsed.doc();
         let mut rules = Vec::new();
 
@@ -93,7 +89,6 @@ pub async fn validate_operation_with_cache(
         let cache_key = {
             let mut hasher = Xxh3::new();
             validation_schema.hash.hash(&mut hasher);
-            validation_plan.hash.hash(&mut hasher);
             parser_payload.cache_key.hash(&mut hasher);
             hasher.finish()
         };
@@ -110,18 +105,7 @@ pub async fn validate_operation_with_cache(
                     .validate_cache
                     .entry(cache_key)
                     .or_insert_with(async {
-                        // graphql-tools only for config the router's validation doesn't cover
-                        let fast = fast_validation(
-                            supergraph,
-                            app_state,
-                            query,
-                            Some(&parser_payload.parsed),
-                        );
-                        let res = fast.unwrap_or_else(|| {
-                            let document = to_graphql_tools(doc);
-                            validate(&validation_schema.document, &document, validation_plan)
-                        });
-                        Arc::new(res)
+                        Arc::new(fast_validation(supergraph, app_state, doc))
                     })
                     .await
                     .into_value_with_hit_miss(|r| match r {
@@ -210,23 +194,10 @@ pub async fn validate_operation_with_cache(
 fn fast_validation(
     supergraph: &SelectedSupergraph,
     app_state: &RouterSharedState,
-    query: &str,
-    // the parse stage's, when it parsed this text
-    parsed: Option<&crate::query_planner::planner::doc::Parsed>,
-) -> Option<Vec<ValidationError>> {
-    let schema = supergraph.snapshot.fast_validation.as_ref()?;
+    doc: &crate::pipeline::validation::fast::doc::Doc,
+) -> Vec<ValidationError> {
+    let schema = &supergraph.snapshot.fast_validation;
     let config = app_state.router_config;
-    if config.validation.disable_unknown_input_fields_validation {
-        return None;
-    }
-    let held;
-    let doc = match parsed.filter(|p| p.text() == query) {
-        Some(parsed) => parsed.doc(),
-        None => {
-            held = crate::pipeline::validation::fast::parse(query).ok()?;
-            &held
-        }
-    };
     let limits = &config.limits;
     let options = crate::pipeline::validation::fast::Options {
         disable_int_value_range_validation: config.validation.disable_int_value_range_validation,
@@ -243,7 +214,7 @@ fn fast_validation(
         max_defers: limits.max_defers.as_ref().map(|c| c.n),
         max_aliases: limits.max_aliases.as_ref().map(|c| c.n),
     };
-    let errors = crate::pipeline::validation::fast::validate(schema, doc, &options)
+    crate::pipeline::validation::fast::validate(schema, doc, &options)
         .into_iter()
         .map(|e| ValidationError {
             locations: e
@@ -254,6 +225,5 @@ fn fast_validation(
             message: e.message,
             error_code: e.code,
         })
-        .collect();
-    Some(errors)
+        .collect()
 }

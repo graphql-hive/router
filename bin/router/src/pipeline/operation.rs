@@ -174,7 +174,6 @@ pub(crate) async fn execute_operation<'exec>(
         schema_state,
         shared_state,
         &parser_payload,
-        parser_payload.parsed.text(),
         &graphql_params.variables,
         &plugin_req_state,
     )

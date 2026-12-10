@@ -68,10 +68,6 @@ pub struct SupergraphOptions {
     /// Cache limits for this supergraph.
     /// Anything left unset inherits the router config's `cache.supergraph` value.
     pub cache: SupergraphCacheOverrides,
-    /// Validate operations with `pipeline::validation::fast` instead of graphql-tools. Requests
-    /// whose plugins change the schema, the document or the rules graphql-tools validates with
-    /// still go through graphql-tools.
-    pub fast_validation: bool,
 }
 
 impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
@@ -116,7 +112,6 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
             hive_target,
             // configured supergraph inherits `cache.supergraph` by default
             cache: Default::default(),
-            fast_validation: true,
         })
     }
 }
@@ -147,8 +142,8 @@ pub struct SupergraphData {
     pub public_schema: PublicSchema,
     /// The query planner's view of the supergraph
     pub fast_planner: FastSchema,
-    /// The consumer schema the way `pipeline::validation::fast` reads it, see `SupergraphOptions::fast_validation`.
-    pub fast_validation: Option<crate::pipeline::validation::fast::Schema>,
+    /// The consumer schema the way `pipeline::validation::fast` reads it
+    pub fast_validation: crate::pipeline::validation::fast::Schema,
 }
 
 impl SupergraphData {
@@ -295,9 +290,8 @@ impl Supergraph {
             .map_err(SupergraphBuildError::PlannerError)?
             .with_abstract_type_folding(options.query_planner.experimental_abstract_type_folding);
 
-        let fast_validation = options
-            .fast_validation
-            .then(|| crate::pipeline::validation::fast::Schema::new(&consumer_schema.document));
+        let fast_validation =
+            crate::pipeline::validation::fast::Schema::new(&consumer_schema.document);
 
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
