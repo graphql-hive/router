@@ -24,7 +24,7 @@ use crate::query_planner::{
 // directive @inaccessible on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ENUM | ENUM_VALUE | SCALAR | INPUT_OBJECT | INPUT_FIELD_DEFINITION | ARGUMENT_DEFINITION
 pub(crate) struct StripSchemaInternals;
 
-static DIRECTIVES_TO_STRIP: [&str; 19] = [
+pub(crate) static DIRECTIVES_TO_STRIP: [&str; 19] = [
     JoinTypeDirective::NAME,
     JoinEnumValueDirective::NAME,
     JoinFieldDirective::NAME,
@@ -46,7 +46,7 @@ static DIRECTIVES_TO_STRIP: [&str; 19] = [
     ContextDirective::FROM_CONTEXT_NAME,
 ];
 
-static DEFINITIONS_TO_STRIP: [&str; 11] = [
+pub(crate) static DEFINITIONS_TO_STRIP: [&str; 11] = [
     LinkPurposeEnum::NAME,
     LinkImportScalar::NAME,
     JoinGraphEnum::NAME,

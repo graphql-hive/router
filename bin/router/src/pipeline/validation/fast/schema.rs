@@ -1,10 +1,11 @@
-// Compact validation schema, built once from a graphql-tools schema document. Lookups follow
+// Compact validation schema, built once from the consumer schema's document. Lookups follow
 // graphql-tools: a type or a field by name is the first one defined, the directive map the
-// validator keeps is the last one, `directive_by_name` the first.
+// validator keeps is the last one, `directive_by_name` the first. Type extensions don't count,
+// as in graphql-tools.
 
 use super::doc::Ty;
 use crate::query_planner::planner::lex::FxMap;
-use graphql_tools::static_graphql::schema as gs;
+use crate::sdl;
 
 pub const NONE: u32 = u32::MAX;
 
@@ -146,7 +147,7 @@ impl Schema {
         self.dir_last.get(name).map(|&i| &self.dirs[i as usize])
     }
 
-    pub fn new(doc: &gs::Document) -> Schema {
+    pub fn new(doc: &sdl::Document) -> Schema {
         let mut s = Schema {
             types: Vec::new(),
             type_ids: FxMap::default(),
@@ -157,29 +158,34 @@ impl Schema {
             dir_first: FxMap::default(),
             dir_last: FxMap::default(),
         };
-        for def in &doc.definitions {
+        for def in &doc.defs {
             match def {
-                gs::Definition::TypeDefinition(t) => {
+                sdl::Def::Type(t) if !t.extend => {
                     let id = s.types.len() as u32;
                     let t = type_def(t);
                     s.type_ids.entry(t.name.clone()).or_insert(id);
                     s.types.push(t);
                 }
-                gs::Definition::DirectiveDefinition(d) => {
+                sdl::Def::Directive(d) => {
                     let id = s.dirs.len() as u32;
-                    s.dir_first.entry(d.name.as_str().into()).or_insert(id);
-                    s.dir_last.insert(d.name.as_str().into(), id);
+                    s.dir_first.entry(d.name.into()).or_insert(id);
+                    s.dir_last.insert(d.name.into(), id);
                     s.dirs.push(DirDef {
-                        name: d.name.as_str().into(),
-                        args: d.arguments.iter().map(input_value).collect(),
+                        name: d.name.into(),
+                        args: d.args.iter().map(input_value).collect(),
                         repeatable: d.repeatable,
-                        locations: d.locations.iter().filter_map(loc).map(Loc::bit).sum(),
+                        locations: d
+                            .locations
+                            .iter()
+                            .filter_map(|l| loc(l))
+                            .map(Loc::bit)
+                            .sum(),
                     });
                 }
                 _ => {}
             }
         }
-        let object = |name: Option<&String>| {
+        let object = |name: Option<&str>| {
             let id = name.map_or(NONE, |n| s.type_id(n));
             match s.ty(id) {
                 Some(t) if t.kind == Kind::Object => id,
@@ -187,9 +193,9 @@ impl Schema {
             }
         };
         let (q, m, sub) = (
-            object(doc.query_type_name()),
-            object(doc.mutation_type_name()),
-            object(doc.subscription_type_name()),
+            object(root_type(doc, "query", "Query")),
+            object(root_type(doc, "mutation", "Mutation")),
+            object(root_type(doc, "subscription", "Subscription")),
         );
         s.query = q;
         s.mutation = m;
@@ -277,59 +283,65 @@ pub fn has_sub_type(abs: &TypeDef, other: &TypeDef) -> bool {
     }
 }
 
-fn loc(l: &gs::DirectiveLocation) -> Option<Loc> {
+/// graphql-tools' root type lookup: the first schema definition naming one, else the first
+/// object type called `fallback`
+fn root_type<'a>(doc: &sdl::Document<'a>, op: &str, fallback: &str) -> Option<&'a str> {
+    let named = doc.defs.iter().find_map(|d| match d {
+        sdl::Def::Schema(s) if !s.extend => s.ops.iter().find(|(o, _)| *o == op).map(|(_, t)| *t),
+        _ => None,
+    });
+    named.or_else(|| {
+        doc.types()
+            .find(|t| !t.extend && t.kind == sdl::Kind::Object && t.name == fallback)
+            .map(|t| t.name)
+    })
+}
+
+fn loc(l: &str) -> Option<Loc> {
     Some(match l {
-        gs::DirectiveLocation::Query => Loc::Query,
-        gs::DirectiveLocation::Mutation => Loc::Mutation,
-        gs::DirectiveLocation::Subscription => Loc::Subscription,
-        gs::DirectiveLocation::Field => Loc::Field,
-        gs::DirectiveLocation::FragmentDefinition => Loc::FragmentDefinition,
-        gs::DirectiveLocation::FragmentSpread => Loc::FragmentSpread,
-        gs::DirectiveLocation::InlineFragment => Loc::InlineFragment,
+        "QUERY" => Loc::Query,
+        "MUTATION" => Loc::Mutation,
+        "SUBSCRIPTION" => Loc::Subscription,
+        "FIELD" => Loc::Field,
+        "FRAGMENT_DEFINITION" => Loc::FragmentDefinition,
+        "FRAGMENT_SPREAD" => Loc::FragmentSpread,
+        "INLINE_FRAGMENT" => Loc::InlineFragment,
         _ => return None,
     })
 }
 
-pub fn ty(t: &gs::Type) -> Ty {
-    match t {
-        gs::Type::NamedType(n) => Ty::Named(n.as_str().into()),
-        gs::Type::ListType(t) => Ty::List(Box::new(ty(t))),
-        gs::Type::NonNullType(t) => Ty::NonNull(Box::new(ty(t))),
-    }
-}
-
-fn input_value(v: &gs::InputValue) -> InputValue {
+fn input_value(v: &sdl::InputValue) -> InputValue {
     InputValue {
-        name: v.name.as_str().into(),
-        ty: ty(&v.value_type),
-        has_default: v.default_value.is_some(),
+        name: v.name.into(),
+        ty: v.ty.clone(),
+        has_default: v.default.is_some(),
     }
 }
 
-fn fields(list: &[gs::Field]) -> (Vec<FieldDef>, FxMap<Box<str>, u32>) {
+fn fields(list: &[sdl::Field]) -> (Vec<FieldDef>, FxMap<Box<str>, u32>) {
     let mut ids = FxMap::default();
     let defs = list
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            ids.entry(f.name.as_str().into()).or_insert(i as u32);
+            ids.entry(f.name.into()).or_insert(i as u32);
             FieldDef {
-                name: f.name.as_str().into(),
-                ty: ty(&f.field_type),
-                args: f.arguments.iter().map(input_value).collect(),
+                name: f.name.into(),
+                ty: f.ty.clone(),
+                args: f.args.iter().map(input_value).collect(),
             }
         })
         .collect();
     (defs, ids)
 }
 
-fn names(list: &[String]) -> Vec<Box<str>> {
-    list.iter().map(|n| n.as_str().into()).collect()
+fn names(list: &[&str]) -> Vec<Box<str>> {
+    list.iter().map(|&n| n.into()).collect()
 }
 
-fn type_def(t: &gs::TypeDefinition) -> TypeDef {
+fn type_def(t: &sdl::TypeDef) -> TypeDef {
     let mut d = TypeDef {
-        name: t.name().into(),
+        name: t.name.into(),
         kind: Kind::Scalar,
         fields: Vec::new(),
         field_ids: FxMap::default(),
@@ -337,32 +349,31 @@ fn type_def(t: &gs::TypeDefinition) -> TypeDef {
         members: Vec::new(),
         enum_values: Vec::new(),
         input_fields: Vec::new(),
-        one_of: t.is_one_of(),
+        one_of: t.kind == sdl::Kind::InputObject && t.dirs.iter().any(|d| d.name == "oneOf"),
         possible: Vec::new(),
     };
-    match t {
-        gs::TypeDefinition::Scalar(_) => {}
-        gs::TypeDefinition::Object(o) => {
-            d.kind = Kind::Object;
-            (d.fields, d.field_ids) = fields(&o.fields);
-            d.interfaces = names(&o.implements_interfaces);
+    match t.kind {
+        sdl::Kind::Scalar => {}
+        sdl::Kind::Object | sdl::Kind::Interface => {
+            d.kind = if t.kind == sdl::Kind::Object {
+                Kind::Object
+            } else {
+                Kind::Interface
+            };
+            (d.fields, d.field_ids) = fields(&t.fields);
+            d.interfaces = names(&t.interfaces);
         }
-        gs::TypeDefinition::Interface(i) => {
-            d.kind = Kind::Interface;
-            (d.fields, d.field_ids) = fields(&i.fields);
-            d.interfaces = names(&i.implements_interfaces);
-        }
-        gs::TypeDefinition::Union(u) => {
+        sdl::Kind::Union => {
             d.kind = Kind::Union;
-            d.members = names(&u.types);
+            d.members = names(&t.members);
         }
-        gs::TypeDefinition::Enum(e) => {
+        sdl::Kind::Enum => {
             d.kind = Kind::Enum;
-            d.enum_values = e.values.iter().map(|v| v.name.as_str().into()).collect();
+            d.enum_values = t.values.iter().map(|v| v.name.into()).collect();
         }
-        gs::TypeDefinition::InputObject(i) => {
+        sdl::Kind::InputObject => {
             d.kind = Kind::InputObject;
-            d.input_fields = i.fields.iter().map(input_value).collect();
+            d.input_fields = t.inputs.iter().map(input_value).collect();
         }
     }
     d

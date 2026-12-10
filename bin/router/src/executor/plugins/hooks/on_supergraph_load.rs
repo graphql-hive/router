@@ -290,8 +290,7 @@ impl Supergraph {
             .map_err(SupergraphBuildError::PlannerError)?
             .with_abstract_type_folding(options.query_planner.experimental_abstract_type_folding);
 
-        let fast_validation =
-            crate::pipeline::validation::fast::Schema::new(&consumer_schema.document);
+        let fast_validation = crate::pipeline::validation::fast::Schema::new(consumer_schema.sdl());
 
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))

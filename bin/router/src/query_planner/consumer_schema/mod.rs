@@ -1,3 +1,4 @@
+pub(crate) mod build;
 pub(crate) mod prune_inacessible;
 pub(crate) mod strip_schema_internals;
 
@@ -10,20 +11,19 @@ use graphql_tools::static_graphql::schema::{Definition, Document, TypeDefinition
 use prune_inacessible::PruneInaccessible;
 use strip_schema_internals::StripSchemaInternals;
 
-#[derive(Debug)]
 pub struct ConsumerSchema {
     pub document: Arc<Document>,
     pub hash: u64,
+    // before `_text`: dropped first
+    sdl: crate::sdl::Document<'static>,
+    _text: Arc<str>,
 }
 
-impl From<Arc<Document>> for ConsumerSchema {
-    fn from(document: Arc<Document>) -> Self {
-        let hash = {
-            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-            document.hash(&mut hasher);
-            hasher.finish()
-        };
-        Self { document, hash }
+impl std::fmt::Debug for ConsumerSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumerSchema")
+            .field("hash", &self.hash)
+            .finish()
     }
 }
 
@@ -32,7 +32,28 @@ impl ConsumerSchema {
     /// and introspection shows it.
     pub fn new_from_supergraph(supergraph: &Document, defer: bool) -> Self {
         let document: Arc<Document> = Self::create_consumer_schema(supergraph, defer).into();
-        document.into()
+        let hash = {
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            document.hash(&mut hasher);
+            hasher.finish()
+        };
+        let text: Arc<str> = supergraph.to_string().into();
+        // SAFETY: the document points only into `text`'s heap bytes and static text; `text`
+        // never moves and lives as long as `self`. `sdl()` hands it out with `self`'s lifetime
+        let src: &'static str = unsafe { &*(text.as_ref() as *const str) };
+        let supergraph_sdl = crate::sdl::parse(src).expect("a printed schema reads back");
+        let sdl = build::consumer_document(&supergraph_sdl, defer);
+        Self {
+            document,
+            hash,
+            sdl,
+            _text: text,
+        }
+    }
+
+    /// The consumer schema as [`crate::sdl`] reads it
+    pub fn sdl(&self) -> &crate::sdl::Document<'_> {
+        &self.sdl
     }
 
     fn create_consumer_schema(supergraph: &Document, defer: bool) -> Document {

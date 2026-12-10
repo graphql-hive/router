@@ -119,7 +119,8 @@ struct Schemas {
 
 impl Schemas {
     fn new(gt: SchemaDoc) -> Self {
-        let fast = Schema::new(&gt);
+        let text = gt.to_string();
+        let fast = Schema::new(&hive_router::sdl::parse(&text).unwrap());
         Schemas { gt, fast }
     }
 }
