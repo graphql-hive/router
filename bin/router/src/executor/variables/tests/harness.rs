@@ -14,7 +14,7 @@ use crate::executor::variables::{
     collect_variables_with_options, VariableCoercionError, VariableDefinition,
 };
 use crate::query_planner::consumer_schema::ConsumerSchema;
-use crate::query_planner::utils::parsing::{parse_schema, safe_parse_operation};
+use crate::query_planner::utils::parsing::safe_parse_operation;
 
 struct TestSchema {
     metadata: SchemaMetadata<'static>,
@@ -29,7 +29,10 @@ static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
     ));
     let consumer_schema = ConsumerSchema::new(text, false).unwrap();
     let metadata = consumer_schema.schema_metadata();
-    let validation_document = parse_schema(&consumer_schema.sdl().to_string());
+    let validation_document =
+        graphql_tools::parser::parse_schema::<String>(&consumer_schema.sdl().to_string())
+            .unwrap()
+            .into_static();
 
     TestSchema {
         metadata,

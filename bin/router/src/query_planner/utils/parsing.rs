@@ -1,22 +1,7 @@
 use graphql_tools::parser::query;
 use graphql_tools::parser::query::Text;
-use graphql_tools::parser::schema;
 
 use crate::query_planner::ast::shrink::ShrinkMemory;
-
-#[inline]
-pub fn parse_schema(sdl: &str) -> schema::Document<'static, String> {
-    graphql_tools::parser::parse_schema(sdl)
-        .unwrap()
-        .into_static()
-}
-
-#[inline]
-pub fn safe_parse_schema(
-    sdl: &str,
-) -> Result<schema::Document<'static, String>, schema::ParseError> {
-    graphql_tools::parser::parse_schema(sdl).map(|schema| schema.into_static())
-}
 
 #[inline]
 pub fn parse_operation(operation: &str) -> query::Document<'static, String> {

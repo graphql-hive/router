@@ -288,16 +288,20 @@ fn kind(sel: &Sel) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::{minify, normalized};
-    use crate::pipeline::validation::fast::to_graphql_tools;
     use crate::query_planner::planner::doc::parse;
     use graphql_tools::parser::minify_query;
     use hive_console_sdk::agent::utils::normalize_operation;
 
-    /// What the hash was taken of before: the SDK's normalization over graphql-tools' document
+    /// The SDK's normalized text, the way the hash was taken of it before: the SDK used to
+    /// hand graphql-tools' printer its document and minify that, which prints a float literal
+    /// as `0` and an anonymous subscription without its variables
     fn sdk_normalized(text: &str) -> String {
-        let document = to_graphql_tools(&parse(text).unwrap());
-        let normalized = normalize_operation(&document);
-        minify_query(normalized.to_string().as_ref()).unwrap()
+        let normalized = normalize_operation(&parse(text).unwrap()).replace("0.0", "0");
+        let Some(rest) = normalized.strip_prefix("subscription(") else {
+            return normalized;
+        };
+        let end = rest.find(')').unwrap();
+        format!("subscription{}", &rest[end + 1..])
     }
 
     fn same(text: &str) {

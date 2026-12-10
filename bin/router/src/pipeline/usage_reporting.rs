@@ -17,12 +17,12 @@ use crate::telemetry::logging::targets;
 use crate::telemetry::utils::resolve_value_or_expression;
 use async_trait::async_trait;
 use futures::{stream::FuturesUnordered, StreamExt};
-use graphql_tools::parser::schema::Document;
 use hive_console_sdk::agent::usage_agent::{
     AgentError, ExecutionReport, OperationType, RequestDetails, SamplingKey, UsageAgent,
     UsageAgentExt,
 };
 use hive_console_sdk::agent::utils::ReportVariables;
+use hive_console_sdk::schema::Schema;
 use tokio::sync::{mpsc, Mutex};
 use tracing::error;
 
@@ -107,7 +107,7 @@ pub fn usage_report_variables(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub async fn collect_usage_report<'a>(
-    schema: Arc<Document<'static, String>>,
+    schema: Arc<Schema>,
     duration: Duration,
     client_name: Option<&str>,
     client_version: Option<&str>,
@@ -275,7 +275,7 @@ impl BackgroundTask for HiveUsageReportingBackgroundTasks {
 pub struct CompletionUsage {
     /// Keeps the runtime's usage worker around until the report is in.
     pub runtime: Arc<crate::schema_state::RouterSupergraphRuntime>,
-    pub schema: Arc<Document<'static, String>>,
+    pub schema: Arc<Schema>,
     pub started_at: std::time::Instant,
     pub client_name: Option<String>,
     pub client_version: Option<String>,
@@ -343,7 +343,6 @@ async fn report(usage: Option<CompletionUsage>, error_count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use graphql_tools::parser::schema::parse_schema;
 
     // Regression test for https://github.com/graphql-hive/router/issues/1439: the router runs on
     // ntex's current-thread runtime, so dropping the last `UsageAgent` reference must not abort
@@ -378,11 +377,7 @@ mod tests {
         agent
             .add_report_with_request(
                 ExecutionReport {
-                    schema: Arc::new(
-                        parse_schema::<String>("type Query { hello: String }")
-                            .unwrap()
-                            .to_owned(),
-                    ),
+                    schema: Arc::new(Schema::new("type Query { hello: String }").unwrap()),
                     client_name: None,
                     client_version: None,
                     timestamp: 0,

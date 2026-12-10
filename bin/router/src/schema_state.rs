@@ -288,7 +288,7 @@ impl RouterSupergraphRuntime {
                 })
                 .transpose()?;
             if hive_usage_agent.is_some() {
-                // usage reports read the graphql-tools supergraph: parse it now, not on a request
+                // usage reports read the supergraph on their own: parse it now, not on a request
                 let snapshot = snapshot.clone();
                 ntex::rt::spawn_blocking(move || {
                     snapshot.supergraph_schema();

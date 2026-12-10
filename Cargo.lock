@@ -2791,7 +2791,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
- "graphql-tools",
  "hive-graphql-doc",
  "http",
  "http-serde",

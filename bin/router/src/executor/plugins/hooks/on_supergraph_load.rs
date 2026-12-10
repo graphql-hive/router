@@ -10,9 +10,8 @@ use crate::config::{
     traffic_shaping::SupergraphTrafficShapingConfig, HiveRouterConfig,
 };
 use crate::query_planner::planner::QueryPlannerOptions;
-use crate::query_planner::utils::parsing::parse_schema;
 use crate::telemetry::{error::TelemetryError, utils::resolve_value_or_expression};
-use graphql_tools::static_graphql::schema::Document;
+use hive_console_sdk::schema::Schema as UsageSchema;
 use tokio_util::sync::CancellationToken;
 
 use crate::executor::schema_filter::{filter_document, SchemaElement};
@@ -127,17 +126,19 @@ pub struct SupergraphData {
     pub options: SupergraphOptions,
     pub public_schema: PublicSchema,
     schemas: LoadedSchemas,
-    /// The supergraph as graphql-tools reads it, parsed on first use: only usage reporting
-    /// needs it, and it's the biggest thing a supergraph would keep
-    supergraph_schema: OnceLock<Arc<Document>>,
+    /// The supergraph as usage reporting reads it, parsed on first use: nothing else needs
+    /// it. It shares the text with `schemas`
+    supergraph_schema: OnceLock<Arc<UsageSchema>>,
 }
 
 impl SupergraphData {
-    /// The supergraph as graphql-tools reads it. Parsed from the text on the first call, then
-    /// kept: costly on a big supergraph, so call it off the request path first.
-    pub fn supergraph_schema(&self) -> &Arc<Document> {
-        self.supergraph_schema
-            .get_or_init(|| Arc::new(parse_schema(self.schemas.text())))
+    /// The supergraph as usage reporting reads it. Parsed from the text on the first call,
+    /// then kept: costly on a big supergraph, so call it off the request path first.
+    pub fn supergraph_schema(&self) -> &Arc<UsageSchema> {
+        self.supergraph_schema.get_or_init(|| {
+            let schema = UsageSchema::new(Arc::clone(self.schemas.shared_text()));
+            Arc::new(schema.expect("the supergraph parsed once already"))
+        })
     }
 
     /// What clients see of the supergraph (`consumer_schema`, `metadata`), the planner's view

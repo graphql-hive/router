@@ -2,7 +2,6 @@
 // how values print, how strings unescape.
 
 use super::doc::Value;
-use std::borrow::Cow;
 use std::fmt::Write;
 
 /// Line and column (1-based) of each offset, counted the way graphql-tools' tokenizer counts:

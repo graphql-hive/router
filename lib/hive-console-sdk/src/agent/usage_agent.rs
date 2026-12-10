@@ -1,4 +1,4 @@
-use graphql_tools::parser::schema::Document;
+use crate::schema::Schema;
 use rand::prelude::*;
 use recloser::AsyncRecloser;
 use reqwest_middleware::ClientWithMiddleware;
@@ -37,7 +37,7 @@ pub enum OperationType {
 
 #[derive(Debug, Default, Clone)]
 pub struct ExecutionReport {
-    pub schema: Arc<Document<'static, String>>,
+    pub schema: Arc<Schema>,
     pub client_name: Option<String>,
     pub client_version: Option<String>,
     pub timestamp: u64,
@@ -582,7 +582,7 @@ pub fn get_vrl_value_from_execution_report_and_request(
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use graphql_tools::parser::{parse_query, parse_schema};
+    use crate::schema::Schema;
     use reqwest::{
         header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT},
         Method,
@@ -703,7 +703,7 @@ mod tests {
             .with_status(200)
             .create_async()
             .await;
-        let schema: graphql_tools::static_graphql::schema::Document = parse_schema(
+        let schema = Schema::new(
             r#"
                 type Query {
                     project(selector: ProjectSelectorInput!): Project
@@ -758,8 +758,7 @@ mod tests {
         "#,
         )?;
 
-        let op: graphql_tools::static_graphql::query::Document = parse_query(
-            r#"
+        let op: &str = r#"
                 mutation deleteProject($selector: ProjectSelectorInput!) {
                     deleteProject(selector: $selector) {
                     selector {
@@ -778,8 +777,7 @@ mod tests {
                     name
                     type
                 }
-        "#,
-        )?;
+        "#;
 
         // Testing async drop
         {
@@ -827,8 +825,7 @@ mod tests {
         operation_type: OperationType,
         operation_body: &str,
     ) -> ExecutionReport {
-        let schema: graphql_tools::static_graphql::schema::Document =
-            parse_schema("type Query { hello: String }").unwrap();
+        let schema = Schema::new("type Query { hello: String }").unwrap();
 
         ExecutionReport {
             schema: Arc::new(schema),
@@ -1358,16 +1355,17 @@ mod process_variables_tests {
     use crate::agent::utils::ReportVariables;
 
     use super::*;
-    use graphql_tools::parser::{parse_query, parse_schema};
+    use crate::schema::Schema;
+    use hive_graphql_doc::doc;
     use serde_json::json;
 
     const SCHEMA: &str = "type Query { random(a: A): String } input A { x: Int, y: Int }";
     const OPERATION: &str = "query Random($a: A) { random(a: $a) }";
 
-    fn setup(process_variables: bool) -> (UsageAgent, Arc<Document<'static, String>>) {
-        let schema = Arc::new(parse_schema::<String>(SCHEMA).unwrap());
+    fn setup(process_variables: bool) -> (UsageAgent, Arc<Schema>) {
+        let schema = Arc::new(Schema::new(SCHEMA).unwrap());
         // the operation must parse; the agent parses it again at flush time
-        parse_query::<String>(OPERATION).unwrap();
+        doc::parse(OPERATION).unwrap();
         let agent = UsageAgent::builder()
             .token("token".into())
             .process_variables(process_variables)
@@ -1380,10 +1378,7 @@ mod process_variables_tests {
         sonic_rs::from_str(&value.to_string()).unwrap()
     }
 
-    fn report(
-        schema: &Arc<Document<'static, String>>,
-        variables: Option<ReportVariables>,
-    ) -> ExecutionReport {
+    fn report(schema: &Arc<Schema>, variables: Option<ReportVariables>) -> ExecutionReport {
         ExecutionReport {
             schema: schema.clone(),
             operation_body: OPERATION.to_string(),
@@ -1527,7 +1522,7 @@ mod process_variables_tests {
 mod js_parity_tests {
     use super::*;
     use crate::agent::utils::ReportVariables;
-    use graphql_tools::parser::parse_schema;
+    use crate::schema::Schema;
     use serde_json::{json, Value};
 
     /// Mirrors `collectSchemaCoordinates({ documentNode, schema, processVariables, variables })`:
@@ -1538,7 +1533,7 @@ mod js_parity_tests {
         process_variables: bool,
         variables: Option<Value>,
     ) -> Vec<String> {
-        let schema = Arc::new(parse_schema::<String>(schema).unwrap());
+        let schema = Arc::new(Schema::new(schema).unwrap());
         let agent = UsageAgent::builder()
             .token("token".into())
             .process_variables(process_variables)

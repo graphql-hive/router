@@ -86,6 +86,11 @@ impl LoadedSchemas {
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    /// The same text, for whatever else reads it without a copy
+    pub fn shared_text(&self) -> &Arc<str> {
+        &self.text
+    }
 }
 
 #[cfg(test)]
