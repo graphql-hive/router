@@ -419,19 +419,15 @@ fn field_plan<'v>(
 
     let mut input_object_arguments = Vec::new();
     let (return_type_name, field_type, field_base_cost) = if let Some(definition) = field_def {
-        let mut base = definition
-            .cost
-            .as_ref()
-            .map(|cost| cost.weight)
-            .unwrap_or(0);
+        let mut base = definition.cost().map(|cost| cost.weight).unwrap_or(0);
 
         for (key, value) in arguments {
-            if let Some(cost) = definition.cost_by_arguments.get(key) {
+            if let Some(cost) = definition.argument_cost(key) {
                 base = base.saturating_add(cost.weight);
             }
             // `@cost` on input object fields counts too, like in the estimated cost.
             // It depends on the value, so it's worked out per request.
-            if let Some(arg_type) = definition.argument_types.get(key) {
+            if let Some(arg_type) = definition.argument_type(key) {
                 if is_input_object_typed(arg_type, supergraph_state) {
                     input_object_arguments.push(InputCost::of(value, arg_type, supergraph_state));
                 }

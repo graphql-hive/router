@@ -162,7 +162,7 @@ impl<'a> Extractor<'_, 'a> {
             printed.push_str(": ");
             let mut vars = Vec::new();
             vars_in(&arg.value, &mut vars);
-            let ty = definition.argument_types.get(arg.name);
+            let ty = definition.argument_type(arg.name);
             // `{ id: $id, name: "a" }` stays as it is, pulling out the literal parts one by one
             // isn't worth it
             let (Some(ty), true) = (ty, vars.is_empty()) else {

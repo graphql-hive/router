@@ -210,7 +210,7 @@ impl SupergraphState {
         let abstract_possible_types =
             Self::create_abstract_possible_types(&definitions, &interface_to_object_types);
 
-        let progressive_overrides = Self::extract_progressive_overrides(&definitions);
+        let progressive_overrides = Self::extract_progressive_overrides(schema);
         let contexts = Self::extract_contexts(&schema.definitions);
 
         let known_scalars = Self::extract_known_scalars(schema);
@@ -297,21 +297,36 @@ impl SupergraphState {
         all
     }
 
-    fn extract_progressive_overrides(definitions: &DefinitionMap) -> ProgressiveOverrides {
+    /// Every `@override(label:)` on a field of the supergraph
+    fn extract_progressive_overrides(schema: &SchemaDocument) -> ProgressiveOverrides {
         let mut overrides = ProgressiveOverrides::default();
-
-        for definition in definitions.values() {
-            for field in definition.fields().values() {
-                for join_field in &field.join_field {
-                    if let Some(label) = &join_field.override_label {
-                        match label {
-                            OverrideLabel::Custom(flag) => {
-                                overrides.flags.insert(flag.clone());
-                            }
-                            OverrideLabel::Percentage(p) => {
-                                overrides.percentages.insert(*p);
-                            }
+        for definition in &schema.definitions {
+            let input::Definition::TypeDefinition(definition) = definition else {
+                continue;
+            };
+            let directives: Box<dyn Iterator<Item = &[Directive<'static, String>]>> =
+                match definition {
+                    input::TypeDefinition::Object(t) => {
+                        Box::new(t.fields.iter().map(|f| f.directives.as_slice()))
+                    }
+                    input::TypeDefinition::Interface(t) => {
+                        Box::new(t.fields.iter().map(|f| f.directives.as_slice()))
+                    }
+                    input::TypeDefinition::InputObject(t) => {
+                        Box::new(t.fields.iter().map(|f| f.directives.as_slice()))
+                    }
+                    _ => continue,
+                };
+            for directives in directives {
+                for join_field in Self::extract_directives::<JoinFieldDirective>(directives) {
+                    match join_field.override_label {
+                        Some(OverrideLabel::Custom(flag)) => {
+                            overrides.flags.insert(flag);
                         }
+                        Some(OverrideLabel::Percentage(p)) => {
+                            overrides.percentages.insert(p);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -556,26 +571,24 @@ impl SupergraphState {
                     SupergraphField {
                         name: field.name.to_string(),
                         field_type: (&field.field_type).into(),
-                        join_field: Self::extract_directives::<JoinFieldDirective>(
-                            &field.directives,
-                        ),
-                        authenticated: linked_specs
-                            .extract_authenticated_directives(&field.directives),
-                        requires_scopes: linked_specs
-                            .extract_requires_scopes_directives(&field.directives),
-                        policy: linked_specs.extract_policy_directives(&field.directives),
-                        cost: linked_specs.extract_cost_directive(&field.directives),
-                        list_size: linked_specs.extract_list_size_directive(&field.directives),
-                        cost_by_arguments: field
-                            .arguments
-                            .iter()
-                            .filter_map(|arg| {
-                                let cost_directive =
-                                    linked_specs.extract_cost_directive(&arg.directives);
-
-                                cost_directive.map(|cost| (arg.name.to_string(), cost))
-                            })
-                            .collect(),
+                        directives: FieldDirectives {
+                            authenticated: linked_specs
+                                .extract_authenticated_directives(&field.directives),
+                            requires_scopes: linked_specs
+                                .extract_requires_scopes_directives(&field.directives),
+                            policy: linked_specs.extract_policy_directives(&field.directives),
+                            cost: linked_specs.extract_cost_directive(&field.directives),
+                            list_size: linked_specs.extract_list_size_directive(&field.directives),
+                            cost_by_arguments: field
+                                .arguments
+                                .iter()
+                                .filter_map(|arg| {
+                                    let cost = linked_specs.extract_cost_directive(&arg.directives);
+                                    cost.map(|cost| (arg.name.to_string(), cost))
+                                })
+                                .collect(),
+                        }
+                        .boxed(),
                         argument_types: field
                             .arguments
                             .iter()
@@ -599,17 +612,13 @@ impl SupergraphState {
                     SupergraphField {
                         name: field.name.to_string(),
                         field_type: (&field.value_type).into(),
-                        join_field: Self::extract_directives::<JoinFieldDirective>(
-                            &field.directives,
-                        ),
-                        authenticated: Default::default(),
-                        requires_scopes: Default::default(),
-                        policy: Default::default(),
-                        cost: Self::extract_directives::<CostDirective>(&field.directives)
-                            .into_iter()
-                            .next(),
-                        list_size: None,
-                        cost_by_arguments: Default::default(),
+                        directives: FieldDirectives {
+                            cost: Self::extract_directives::<CostDirective>(&field.directives)
+                                .into_iter()
+                                .next(),
+                            ..Default::default()
+                        }
+                        .boxed(),
                         argument_types: Default::default(),
                     },
                 )
@@ -902,14 +911,73 @@ impl SupergraphDefinition {
 pub struct SupergraphField {
     pub name: String,
     pub field_type: TypeNode,
-    pub join_field: Vec<JoinFieldDirective>,
-    pub requires_scopes: Vec<RequiresScopesDirective>,
-    pub policy: Vec<PolicyDirective>,
-    pub authenticated: Vec<AuthenticatedDirective>,
-    pub cost: Option<CostDirective>,
-    pub list_size: Option<ListSizeDirective>,
-    pub cost_by_arguments: HashMap<String, CostDirective>,
-    pub argument_types: HashMap<String, TypeNode>,
+    /// (name, type) of each argument, in the order they're defined
+    pub argument_types: Box<[(String, TypeNode)]>,
+    /// Set only on the few fields with auth or cost directives, kept out of line so the rest
+    /// stay small: a supergraph has 100k+ fields
+    directives: Option<Box<FieldDirectives>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FieldDirectives {
+    requires_scopes: Vec<RequiresScopesDirective>,
+    policy: Vec<PolicyDirective>,
+    authenticated: Vec<AuthenticatedDirective>,
+    cost: Option<CostDirective>,
+    list_size: Option<ListSizeDirective>,
+    cost_by_arguments: Vec<(String, CostDirective)>,
+}
+
+impl FieldDirectives {
+    fn is_empty(&self) -> bool {
+        self.requires_scopes.is_empty()
+            && self.policy.is_empty()
+            && self.authenticated.is_empty()
+            && self.cost.is_none()
+            && self.list_size.is_none()
+            && self.cost_by_arguments.is_empty()
+    }
+
+    fn boxed(self) -> Option<Box<Self>> {
+        (!self.is_empty()).then(|| Box::new(self))
+    }
+}
+
+impl SupergraphField {
+    pub fn requires_scopes(&self) -> &[RequiresScopesDirective] {
+        self.directives.as_ref().map_or(&[], |d| &d.requires_scopes)
+    }
+
+    pub fn policy(&self) -> &[PolicyDirective] {
+        self.directives.as_ref().map_or(&[], |d| &d.policy)
+    }
+
+    pub fn authenticated(&self) -> &[AuthenticatedDirective] {
+        self.directives.as_ref().map_or(&[], |d| &d.authenticated)
+    }
+
+    pub fn cost(&self) -> Option<&CostDirective> {
+        self.directives.as_ref()?.cost.as_ref()
+    }
+
+    pub fn list_size(&self) -> Option<&ListSizeDirective> {
+        self.directives.as_ref()?.list_size.as_ref()
+    }
+
+    /// The `@cost` on the argument `name`
+    pub fn argument_cost(&self, name: &str) -> Option<&CostDirective> {
+        let directives = self.directives.as_ref()?;
+        directives
+            .cost_by_arguments
+            .iter()
+            .find_map(|(argument, cost)| (argument == name).then_some(cost))
+    }
+
+    pub fn argument_type(&self, name: &str) -> Option<&TypeNode> {
+        self.argument_types
+            .iter()
+            .find_map(|(argument, ty)| (argument == name).then_some(ty))
+    }
 }
 
 impl SupergraphField {}

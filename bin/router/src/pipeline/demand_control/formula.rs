@@ -134,7 +134,7 @@ impl InputCost {
                     let Some(field) = input.fields.get(*name) else {
                         continue;
                     };
-                    let weight = field.cost.as_ref().map(|c| c.weight).unwrap_or(0);
+                    let weight = field.cost().map(|c| c.weight).unwrap_or(0);
                     self.constant = self.constant.saturating_add(weight);
                     self.add(v, &field.field_type, s);
                 }
@@ -521,14 +521,14 @@ impl<'d> CostWalk<'d> {
         let mut base_parts: Vec<CostExpr> = Vec::new();
         let mut own_list_size_expr = override_list_size;
         let return_type_name = if let Some(def) = field_def {
-            let mut base_cost = def.cost.as_ref().map(|c| c.weight).unwrap_or(0);
+            let mut base_cost = def.cost().map(|c| c.weight).unwrap_or(0);
             for a in args {
-                if let Some(cost) = def.cost_by_arguments.get(a.name) {
+                if let Some(cost) = def.argument_cost(a.name) {
                     base_cost = base_cost.saturating_add(cost.weight);
                 }
                 // only `input Something` arguments can have `@cost` on their fields: scalars,
                 // enums and scalar lists always cost 0
-                let Some(arg_type) = def.argument_types.get(a.name) else {
+                let Some(arg_type) = def.argument_type(a.name) else {
                     continue;
                 };
                 if is_input_object_typed(arg_type, self.s) {
@@ -540,7 +540,7 @@ impl<'d> CostWalk<'d> {
             if base_cost > 0 {
                 base_parts.insert(0, CostExpr::Const(base_cost));
             }
-            if let Some(directive) = &def.list_size {
+            if let Some(directive) = def.list_size() {
                 let size_expr = compile_cost_expr_for_list_size(
                     directive,
                     field.name,
@@ -719,11 +719,7 @@ where
     fields
         .filter_map(|(field_name, field_value)| {
             let input_field = input_object.fields.get(field_name)?;
-            let field_cost = input_field
-                .cost
-                .as_ref()
-                .map(|cost| cost.weight)
-                .unwrap_or(0);
+            let field_cost = input_field.cost().map(|cost| cost.weight).unwrap_or(0);
             Some(field_cost.saturating_add(nested_cost(field_value, &input_field.field_type)))
         })
         .sum::<u64>()

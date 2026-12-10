@@ -274,9 +274,9 @@ impl AuthorizationMetadata {
             let mut type_field_rules = FieldRulesMap::default();
             for (field_name, field_def) in fields {
                 let maybe_field_rules = Self::extract_rule_from_directives(
-                    &field_def.authenticated,
-                    &field_def.requires_scopes,
-                    &field_def.policy,
+                    field_def.authenticated(),
+                    field_def.requires_scopes(),
+                    field_def.policy(),
                     scopes_interner,
                     policies_interner,
                 )?;
