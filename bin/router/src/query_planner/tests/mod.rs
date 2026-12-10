@@ -100,34 +100,15 @@ fn test_bench_operation() -> Result<(), Box<dyn std::error::Error>> {
         ... on Product { name price weight }
 
     [5] inventory   after [1], [2], [4]
-      alias _e0
-        merge
-          users.@.reviews.@.product
-          users.@.reviews.@.product.reviews.@.author.reviews.@.product
-          topProducts.@.reviews.@.author.reviews.@.product
-        in
-          ... on Product { __typename upc }
-        out
-          ... on Product { ..._u50 }
-      alias _e1
-        merge
-          users.@.reviews.@.product
-          users.@.reviews.@.product.reviews.@.author.reviews.@.product
-          topProducts.@.reviews.@.author.reviews.@.product
-        in
-          ... on Product { __typename upc price weight }
-        out
-          ... on Product { ..._u68 }
-      alias _e2
-        merge
-          topProducts.@
-        in
-          ... on Product { __typename upc price weight }
-        out
-          ... on Product { ..._u50 ..._u68 }
-      fragments
-        fragment _u50 on Product { inStock }
-        fragment _u68 on Product { shippingEstimate }
+      merge
+        users.@.reviews.@.product
+        users.@.reviews.@.product.reviews.@.author.reviews.@.product
+        topProducts.@
+        topProducts.@.reviews.@.author.reviews.@.product
+      in
+        ... on Product { __typename upc price weight }
+      out
+        ... on Product { inStock shippingEstimate }
     ");
 
     Ok(())

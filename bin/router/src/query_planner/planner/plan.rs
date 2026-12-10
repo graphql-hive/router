@@ -806,7 +806,9 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         p.check_apart();
     }
     p.compute_waves();
+    p.join_same_place();
     p.delay_to_batch(entity_reuse);
+    p.join_same_place();
     p
 }
 
@@ -5164,6 +5166,152 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// subgraph runs there, so the two merge. Never past the last wave, never
     /// past anything waiting on it.
     // ponytail: skipped for mutations (keeping root order is simpler that way)
+    /// Entity fetches to one subgraph at the same place, in the same wave: one
+    /// `_entities` call, not two (mostly a field kept apart for its @requires
+    /// and the plain fetch next to it).
+    fn join_same_place(&mut self) {
+        let mut keys: Vec<(Sg, u32, u32, u32, u32, u32)> = self
+            .fetches
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.is_entity() && x.ctx.is_empty())
+            .map(|(i, x)| (x.sg, x.path, x.parent, x.defer, x.wave, i as u32))
+            .collect();
+        if keys.len() < 2 {
+            return;
+        }
+        keys.sort_unstable();
+        let mut dead: Vec<bool> = Vec::new();
+        let mut a = 0;
+        for i in 1..keys.len() {
+            let (k, f) = (
+                (keys[i].0, keys[i].1, keys[i].2, keys[i].3, keys[i].4),
+                keys[i].5,
+            );
+            let ka = (keys[a].0, keys[a].1, keys[a].2, keys[a].3, keys[a].4);
+            if k != ka {
+                a = i;
+                continue;
+            }
+            let to = keys[a].5;
+            if !self.can_join(to, f) {
+                continue;
+            }
+            self.join(to, f);
+            if dead.is_empty() {
+                dead = vec![false; self.fetches.len()];
+            }
+            dead[f as usize] = true;
+        }
+        if !dead.is_empty() {
+            self.drop_fetches(&dead);
+        }
+    }
+
+    /// Representations that can go as one: same key per type, sent for the same
+    /// objects, and @requires fields that don't need one field two ways. One that
+    /// waits on other fetches may read fields those got only under @skip/@include:
+    /// an entity missing one isn't sent at all, so that's only safe without them.
+    fn can_join(&self, a: u32, b: u32) -> bool {
+        let (x, y) = (&self.fetches[a as usize], &self.fetches[b as usize]);
+        let same_deps = x.deps.len() == y.deps.len() && x.deps.iter().all(|d| y.deps.contains(d));
+        if !same_deps && self.op_has_dirs() {
+            return false;
+        }
+        y.reps.iter().all(|rb| {
+            let Some(ra) = x.reps.iter().find(|r| r.ty == rb.ty) else {
+                return true;
+            };
+            ra.key == rb.key
+                && ra.objs == rb.objs
+                && !rb.reqs.iter().any(|&q| {
+                    ra.reqs.iter().any(|&p| {
+                        p != q
+                            && sels_clash(
+                                &self.s.requires[&(p, x.sg)],
+                                &self.s.requires[&(q, x.sg)],
+                            )
+                    })
+                })
+        })
+    }
+
+    /// Any directive written in the operation (@skip/@include, mostly).
+    fn op_has_dirs(&self) -> bool {
+        let op = self.op;
+        op.fields.iter().any(|f| f.dirs.0 != f.dirs.1)
+            || op.inlines.iter().any(|f| f.dirs.0 != f.dirs.1)
+            || op.spreads.iter().any(|f| f.dirs.0 != f.dirs.1)
+    }
+
+    /// Fetch `b` into `a`: its representations, waits, selection and
+    /// everything that pointed at it.
+    fn join(&mut self, a: u32, b: u32) {
+        for r in std::mem::take(&mut self.fetches[b as usize].reps) {
+            let reps = &mut self.fetches[a as usize].reps;
+            match reps.iter_mut().find(|x| x.ty == r.ty) {
+                Some(x) => {
+                    for q in r.reqs {
+                        if !x.reqs.contains(&q) {
+                            x.reqs.push(q);
+                        }
+                    }
+                }
+                None => reps.push(r),
+            }
+        }
+        let deps = std::mem::take(&mut self.fetches[b as usize].deps);
+        self.add_deps(a, deps);
+        self.fetches[a as usize].req |= self.fetches[b as usize].req;
+        let (ra, rb) = (self.fetches[a as usize].root, self.fetches[b as usize].root);
+        self.graft(ra, rb);
+        for x in &mut self.fetches {
+            if x.parent == b {
+                x.parent = a;
+            }
+            if let Some(i) = x.deps.iter().position(|&d| d == b) {
+                if x.deps.contains(&a) {
+                    x.deps.remove(i);
+                } else {
+                    x.deps[i] = a;
+                }
+            }
+        }
+        for x in &mut self.defer_reads {
+            if x.0 == b {
+                x.0 = a;
+            }
+        }
+        self.defer_reads.sort_unstable();
+        self.defer_reads.dedup();
+    }
+
+    /// The children of `src` into `dst`, the same selection merged.
+    fn graft(&mut self, dst: u32, src: u32) {
+        let mut c = self.nodes[src as usize].first;
+        while c != NONE {
+            let next = self.nodes[c as usize].next;
+            let kind = self.nodes[c as usize].kind;
+            match self
+                .children(dst)
+                .find(|&d| self.nodes[d as usize].kind == kind)
+            {
+                Some(d) => self.graft(d, c),
+                None => {
+                    self.nodes[c as usize].next = NONE;
+                    let last = self.nodes[dst as usize].last;
+                    if last == NONE {
+                        self.nodes[dst as usize].first = c;
+                    } else {
+                        self.nodes[last as usize].next = c;
+                    }
+                    self.nodes[dst as usize].last = c;
+                }
+            }
+            c = next;
+        }
+    }
+
     fn delay_to_batch(&mut self, entity_reuse: bool) {
         // mutation fields run one after another: nothing moves past the next one
         if self.op.mutation && self.fetches.iter().filter(|x| !x.is_entity()).count() > 1 {

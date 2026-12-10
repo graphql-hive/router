@@ -144,20 +144,12 @@ fn one_with_one_local() -> Result<(), Box<dyn Error>> {
         ... on Product { isExpensiveWithDiscount }
 
     [2] d   after [0], [1]
-      alias _e0
-        merge
-          product
-        in
-          ... on Product { __typename id }
-        out
-          ... on Product { fieldInD }
-      alias _e1
-        merge
-          product
-        in
-          ... on Product { __typename id isExpensiveWithDiscount }
-        out
-          ... on Product { canAffordWithDiscount }
+      merge
+        product
+      in
+        ... on Product { __typename id isExpensiveWithDiscount }
+      out
+        ... on Product { fieldInD canAffordWithDiscount }
     ");
 
     Ok(())
@@ -490,20 +482,12 @@ fn many() -> Result<(), Box<dyn Error>> {
         ... on Product { price }
 
     [2] c   after [0], [1]
-      alias _e0
-        merge
-          product
-        in
-          ... on Product { __typename id price hasDiscount }
-        out
-          ... on Product { isExpensive isExpensiveWithDiscount }
-      alias _e1
-        merge
-          product
-        in
-          ... on Product { __typename id hasDiscount }
-        out
-          ... on Product { isExpensiveWithDiscount }
+      merge
+        product
+      in
+        ... on Product { __typename id price hasDiscount }
+      out
+        ... on Product { isExpensive isExpensiveWithDiscount }
 
     [3] d   after [0], [2]
       merge

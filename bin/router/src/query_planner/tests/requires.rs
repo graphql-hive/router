@@ -1163,20 +1163,12 @@ fn requires_field_in_a_subgraph_without_a_resolvable_key() -> Result<(), Box<dyn
         ... on Order { weight }
 
     [2] pricing   after [0], [1]
-      alias _e0
-        merge
-          orders.@
-        in
-          ... on Order { __typename id }
-        out
-          ... on Order { total }
-      alias _e1
-        merge
-          orders.@
-        in
-          ... on Order { __typename id weight }
-        out
-          ... on Order { shippingCost }
+      merge
+        orders.@
+      in
+        ... on Order { __typename id weight }
+      out
+        ... on Order { total shippingCost }
     ");
 
     let query_plan = build_query_plan_with_defaults(

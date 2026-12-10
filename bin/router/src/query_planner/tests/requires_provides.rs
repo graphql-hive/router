@@ -707,20 +707,12 @@ fn provides_on_field_returning_its_own_type() -> Result<(), Box<dyn Error>> {
         ... on User { name }
 
     [2] social   after [0], [1]
-      alias _e0
-        merge
-          user
-        in
-          ... on User { __typename id }
-        out
-          ... on User { related { name label related { name label } } }
-      alias _e1
-        merge
-          user
-        in
-          ... on User { __typename id name }
-        out
-          ... on User { label }
+      merge
+        user
+      in
+        ... on User { __typename id name }
+      out
+        ... on User { related { name label related { name label } } label }
     ");
 
     Ok(())
