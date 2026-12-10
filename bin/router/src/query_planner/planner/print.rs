@@ -707,7 +707,8 @@ impl<'a, 'p> Printer<'a, 'p> {
     }
 
     /// `{...}` for the children of `n`, at a position of type `ty`.
-    fn set(&mut self, n: u32, ty: TypeId) {
+    /// False when nothing went in it (`{}`).
+    fn set(&mut self, n: u32, ty: TypeId) -> bool {
         self.out.push('{');
         let start = self.out.len();
         let mut seen = Leaves::default();
@@ -717,6 +718,24 @@ impl<'a, 'p> Printer<'a, 'p> {
             self.fold(start);
         }
         self.out.push('}');
+        self.out.len() > start + 1
+    }
+
+    /// `...on T` and the like over `{…}`, taken back (with the space before it) when nothing
+    /// went in: `{}` isn't valid. A type node can end up empty when what's under it comes from
+    /// other subgraphs (a `@requires` input of abstract type).
+    fn fragment_set(
+        &mut self,
+        n: u32,
+        ty: TypeId,
+        (mark, was_first, keys): (usize, bool, usize),
+        first: &mut bool,
+    ) {
+        if !self.set(n, ty) {
+            self.out.truncate(mark);
+            self.keys.truncate(keys);
+            *first = was_first;
+        }
     }
 
     /// `query_planner.experimental_abstract_type_folding`: the `...on T{…}` fragments written
@@ -872,6 +891,7 @@ impl<'a, 'p> Printer<'a, 'p> {
         let (p, op, s) = (self.p, self.p.op, self.p.s);
         for c in p.children(n) {
             let kind = p.nodes[c as usize].kind;
+            let undo = (self.out.len(), *first, self.keys.len());
             if let Some((root, fty, name, dirs)) = shared_piece(p, kind) {
                 let rep = self.cls.rep[root as usize];
                 let name = if rep == root {
@@ -901,7 +921,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.out.push_str("...on ");
                     self.out.push_str(s.type_name(fty));
                     self.dirs(dirs);
-                    self.set(root, fty);
+                    self.fragment_set(root, fty, undo, first);
                 }
                 continue;
             }
@@ -999,7 +1019,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                         self.on(ty);
                     }
                     self.dirs(inl.dirs);
-                    self.set(c, cty);
+                    self.fragment_set(c, cty, undo, first);
                 }
                 PKind::On(t) => {
                     if t == ty {
@@ -1009,14 +1029,14 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.sep(first);
                     self.out.push_str("...on ");
                     self.out.push_str(s.type_name(t));
-                    self.set(c, t);
+                    self.fragment_set(c, t, undo, first);
                 }
                 PKind::Cond(span) => {
                     self.sep(first);
                     self.out.push_str("...");
                     self.on(ty);
                     self.dirs(span);
-                    self.set(c, ty);
+                    self.fragment_set(c, ty, undo, first);
                 }
                 PKind::Not(span) => {
                     self.sep(first);
@@ -1029,7 +1049,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.on(ty);
                     self.out.push_str(to);
                     push_min(&mut self.out, rest);
-                    self.set(c, ty);
+                    self.fragment_set(c, ty, undo, first);
                 }
                 PKind::NoneOf(k) => {
                     self.sep(first);
@@ -1038,7 +1058,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.out.push_str(" @include(if:$");
                     self.out.push_str(super::cond::none_name(k));
                     self.out.push(')');
-                    self.set(c, ty);
+                    self.fragment_set(c, ty, undo, first);
                 }
                 _ => unreachable!(),
             }
