@@ -834,7 +834,13 @@ fn ctx_sels<'s>(s: &'s Schema<'s>, op: &Op) -> Vec<(u32, &'s KeySel)> {
 /// bits by name id.
 fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
     let mut out = Vec::new();
-    for f in &op.fields {
+    let at_root = root_fields(s, op);
+    for (i, f) in op.fields.iter().enumerate() {
+        // the planner adds nothing to the root type (no keys, no @requires): `x(a: 1)` there
+        // can't meet an added `x`, which sits on some object further down
+        if at_root[i] {
+            continue;
+        }
         // `x(a: 1)` takes key `x` too: an added `x` without them can't merge with it
         let key = op.text(f.alias.unwrap_or(f.name_span));
         if key == op.text(f.name_span) && f.args.0 == f.args.1 {
@@ -846,6 +852,49 @@ fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
             out.resize(w + 1, 0);
         }
         out[w] |= 1 << (n % 64);
+    }
+    out
+}
+
+/// Per written field: is it right in the root type's selection (through fragments on it)?
+/// All false when a context is set on the root type, the planner may add fields there then.
+fn root_fields(s: &Schema, op: &Op) -> Vec<bool> {
+    let mut out = vec![false; op.fields.len()];
+    let root = if op.mutation {
+        s.mutation
+    } else if op.subscription {
+        s.subscription
+    } else {
+        s.query
+    };
+    if root == NONE || s.ctx_of.contains_key(&root) {
+        return out;
+    }
+    let name = s.type_name(root);
+    let mut todo = vec![op.root];
+    let mut seen = vec![false; op.sets.len()];
+    while let Some(set) = todo.pop() {
+        if std::mem::replace(&mut seen[set as usize], true) {
+            continue;
+        }
+        let (a, b) = op.sets[set as usize];
+        for item in &op.items[a as usize..b as usize] {
+            match *item {
+                Sel::Field(f) => out[f as usize] = true,
+                Sel::Inline(i) => {
+                    let inl = &op.inlines[i as usize];
+                    if inl.cond.is_none_or(|c| op.text(c) == name) {
+                        todo.push(inl.set);
+                    }
+                }
+                Sel::Spread(sp) => {
+                    let frag = &op.frags[op.spreads[sp as usize].frag as usize];
+                    if op.text(frag.cond) == name {
+                        todo.push(frag.set);
+                    }
+                }
+            }
+        }
     }
     out
 }
