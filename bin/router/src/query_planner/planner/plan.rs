@@ -1796,12 +1796,28 @@ impl<'s, 'o> Plan<'s, 'o> {
         let mut dead = vec![false; n];
         for f in 0..n {
             let x = &self.fetches[f];
-            let p = x.parent;
-            dead[f] = (p != NONE && dead[p as usize])
-                || (x.is_entity()
-                    && self
-                        .typed_exact
-                        .contains_key(&self.paths.plain[x.path as usize]));
+            dead[f] = x.is_entity()
+                && self
+                    .typed_exact
+                    .contains_key(&self.paths.plain[x.path as usize]);
+        }
+        // and what hangs under them or reads from them (a @requires input from another
+        // branch): those are placed again too, so they read from the new fetches
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for f in 0..n {
+                if dead[f] {
+                    continue;
+                }
+                let x = &self.fetches[f];
+                if (x.parent != NONE && dead[x.parent as usize])
+                    || x.deps.iter().any(|&d| dead[d as usize])
+                {
+                    dead[f] = true;
+                    changed = true;
+                }
+            }
         }
         self.fetch_memo.retain(|_, f| !dead[*f as usize]);
         self.unit_keys.clear();
