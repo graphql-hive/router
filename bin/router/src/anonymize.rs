@@ -15,9 +15,9 @@ use std::fmt::Write;
 use std::path::Path;
 
 use bumpalo::Bump;
-use hive_graphql_doc::doc::{self, Doc};
-use hive_graphql_doc::sdl::{self, Def, Dir, Document, Field, InputValue, Ty, TypeDef, Value};
-use hive_graphql_doc::unquote;
+use graphql_tools::doc::{self, Doc};
+use graphql_tools::sdl::{self, Def, Dir, Document, Field, InputValue, Ty, TypeDef, Value};
+use graphql_tools::unquote;
 use rand::TryRng;
 
 const KEY_ENV: &str = "HIVE_ANON_KEY";
@@ -871,8 +871,8 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
-    use hive_graphql_doc::doc;
-    use hive_graphql_doc::sdl::{self, Def, Kind as TypeKind};
+    use graphql_tools::doc;
+    use graphql_tools::sdl::{self, Def, Kind as TypeKind};
 
     use super::{is_kept_directive, is_spec, Anonymizer, Kind, KEPT_TYPES};
     use crate::query_planner::fast::FastSchema;

@@ -1859,12 +1859,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "diff"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2019,8 +2013,8 @@ dependencies = [
  "futures-util",
  "gag",
  "graphql-differential",
+ "graphql-tools",
  "hex",
- "hive-graphql-doc",
  "hive-router",
  "http",
  "insta",
@@ -2592,7 +2586,7 @@ checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 name = "graphql-differential"
 version = "0.0.0"
 dependencies = [
- "hive-graphql-doc",
+ "graphql-tools",
  "rand 0.10.4",
  "reqwest 0.12.28",
  "serde_json",
@@ -2602,20 +2596,6 @@ dependencies = [
 [[package]]
 name = "graphql-tools"
 version = "0.5.15"
-dependencies = [
- "combine",
- "criterion",
- "insta",
- "itoa",
- "lazy_static",
- "pretty_assertions",
- "ryu",
- "serde",
- "serde_json",
- "serde_with",
- "thiserror 2.0.21",
- "xxhash-rust",
-]
 
 [[package]]
 name = "grok"
@@ -2791,7 +2771,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
- "hive-graphql-doc",
+ "graphql-tools",
  "http",
  "http-serde",
  "humantime",
@@ -2819,10 +2799,6 @@ dependencies = [
  "vrl",
  "xxhash-rust",
 ]
-
-[[package]]
-name = "hive-graphql-doc"
-version = "0.1.0"
 
 [[package]]
 name = "hive-router"
@@ -2854,9 +2830,9 @@ dependencies = [
  "futures",
  "futures-timer",
  "futures-util",
+ "graphql-tools",
  "headers-accept",
  "hive-console-sdk",
- "hive-graphql-doc",
  "http",
  "http-body-util",
  "http-serde",
@@ -5949,16 +5925,6 @@ name = "precomputed-hash"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
-
-[[package]]
-name = "pretty_assertions"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ae130e2f271fbc2ac3a40fb1d07180839cdbbe443c7a27e1e3c13c5cac0116d"
-dependencies = [
- "diff",
- "yansi",
-]
 
 [[package]]
 name = "prettyplease"
@@ -9639,12 +9605,6 @@ dependencies = [
  "encoding_rs",
  "hashlink",
 ]
-
-[[package]]
-name = "yansi"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "yasna"

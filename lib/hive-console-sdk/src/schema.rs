@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use hive_graphql_doc::sdl::{self, Document, Kind, TypeDef};
+use graphql_tools::sdl::{self, Document, Kind, TypeDef};
 
 /// A schema that owns its SDL text. Pass the same `Arc<str>` the rest of your app keeps and the
 /// text isn't copied, only the parsed document is new.

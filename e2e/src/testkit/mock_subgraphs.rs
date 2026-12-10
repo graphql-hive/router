@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use hive_graphql_doc::doc::{self, Doc, Field, OpKind, Range, Sel, Value};
+use graphql_tools::doc::{self, Doc, Field, OpKind, Range, Sel, Value};
 use serde_json::{json, Value as JsonValue};
 
 use super::{RequestLike, ResponseLike};

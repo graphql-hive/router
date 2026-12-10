@@ -17,9 +17,9 @@ use crate::shared_state::RouterSharedState;
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::GraphQLValidateSpan;
 use crate::SchemaState;
+pub use graphql_tools::validation as fast;
 use tracing::{debug, warn, Instrument};
 use xxhash_rust::xxh3::Xxh3;
-pub mod fast;
 
 /// An error that fails validation, from the router's own rules or a plugin's
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,6 +1,6 @@
 //! Makes random operations for a schema, see `QueryGenerator`.
 
-use hive_graphql_doc::sdl::{Document, Field, Kind, Ty, TypeDef};
+use graphql_tools::sdl::{Document, Field, Kind, Ty, TypeDef};
 use rand::{prelude::IndexedRandom, rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
@@ -954,7 +954,7 @@ fn deep_merge(target: &mut serde_json::Value, new: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::{merge_incremental, GeneratorConfig, QueryGenerator};
-    use hive_graphql_doc::sdl::parse;
+    use graphql_tools::sdl::parse;
     use serde_json::json;
 
     #[test]

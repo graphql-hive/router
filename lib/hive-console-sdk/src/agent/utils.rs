@@ -13,8 +13,8 @@ use std::hash::Hasher;
 use std::mem::size_of;
 use xxhash_rust::xxh3::Xxh3;
 
-use hive_graphql_doc::doc::{self, Arg, Def, Dir, Doc, OpKind, Sel, Ty, Value};
-use hive_graphql_doc::sdl::{Field as FieldDef, Kind, TypeDef};
+use graphql_tools::doc::{self, Arg, Def, Dir, Doc, OpKind, Sel, Ty, Value};
+use graphql_tools::sdl::{Field as FieldDef, Kind, TypeDef};
 
 use crate::schema::Schema;
 
@@ -913,7 +913,7 @@ mod tests {
     use std::collections::HashSet;
 
     use crate::schema::Schema;
-    use hive_graphql_doc::doc;
+    use graphql_tools::doc;
 
     use super::collect_schema_coordinates;
 
@@ -2519,7 +2519,7 @@ mod tests {
 #[cfg(test)]
 mod normalize_tests {
     use super::normalize_operation;
-    use hive_graphql_doc::doc;
+    use graphql_tools::doc;
 
     /// Selections that compare equal keep the order graphql-tools' sort left them in, the
     /// expected text is what the SDK reported before it moved off graphql-tools

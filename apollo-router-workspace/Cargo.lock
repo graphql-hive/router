@@ -2966,6 +2966,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "graphql-tools"
+version = "0.5.15"
+
+[[package]]
 name = "graphql_client"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3239,7 +3243,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
- "hive-graphql-doc",
+ "graphql-tools",
  "http 1.5.0",
  "http-serde",
  "humantime",
@@ -3266,10 +3270,6 @@ dependencies = [
  "vrl",
  "xxhash-rust",
 ]
-
-[[package]]
-name = "hive-graphql-doc"
-version = "0.1.0"
 
 [[package]]
 name = "hkdf"

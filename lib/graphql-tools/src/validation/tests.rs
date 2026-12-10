@@ -1,0 +1,505 @@
+// ports of the old per-rule limit tests (aliases, defers, depth, directives, defer in subscription)
+use super::{MaxDepth, Options};
+use crate::sdl;
+
+const DEFER_DEF: &str =
+    "directive @defer(if: Boolean! = true, label: String) on FRAGMENT_SPREAD | INLINE_FRAGMENT\n";
+
+/// runs the whole validator, keeps only the messages of one code
+fn run(sdl_text: &str, query: &str, opts: &Options, code: &str) -> Vec<String> {
+    let sdl_text = format!("{DEFER_DEF}{sdl_text}");
+    let ast = sdl::parse(&sdl_text).unwrap();
+    let schema = super::Schema::new(&ast);
+    let doc = super::parse(query).unwrap();
+    super::validate(&schema, &doc, opts)
+        .into_iter()
+        .filter(|e| e.code == code)
+        .map(|e| e.message)
+        .collect()
+}
+
+// aliases
+
+const BOOKS: &str = r#"
+    type Book {
+        title: String
+        author: String
+    }
+
+    type Query {
+        books: [Book]
+        getBook(title: String): Book
+    }
+"#;
+
+fn aliases(n: usize, query: &str) -> Vec<String> {
+    let opts = Options {
+        max_aliases: Some(n),
+        ..Default::default()
+    };
+    run(BOOKS, query, &opts, "MAX_ALIASES_EXCEEDED")
+}
+
+const ALIASES_QUERY: &str = r#"
+    query {
+        firstBooks: getBook(title: "null") {
+            author
+            title
+        }
+        secondBooks: getBook(title: "null") {
+            author
+            title
+        }
+    }
+"#;
+
+#[test]
+fn aliases_should_work_by_default() {
+    assert!(aliases(15, ALIASES_QUERY).is_empty());
+}
+
+#[test]
+fn rejects_query_exceeding_max_aliases() {
+    assert_eq!(aliases(1, ALIASES_QUERY).len(), 1);
+}
+
+#[test]
+fn respects_fragment_aliases() {
+    let query = r#"
+        query A {
+            getBook(title: "null") {
+                firstTitle: title
+                ...BookFragment
+            }
+        }
+        fragment BookFragment on Book {
+            secondTitle: title
+        }
+    "#;
+    assert_eq!(aliases(1, query).len(), 1);
+}
+
+#[test]
+fn aliases_do_not_crash_on_recursive_fragment() {
+    let query = r#"
+        query {
+            ...A
+        }
+
+        fragment A on Query {
+            ...B
+        }
+
+        fragment B on Query {
+            ...A
+        }
+    "#;
+    assert!(aliases(10, query).is_empty());
+}
+
+// defers
+
+fn defers(n: usize, query: &str) -> Vec<String> {
+    let opts = Options {
+        defer: true,
+        max_defers: Some(n),
+        ..Default::default()
+    };
+    run(
+        "type Query { me: User } type User { a: Int b: Int c: Int }",
+        query,
+        &opts,
+        "MAX_DEFERS_EXCEEDED",
+    )
+}
+
+#[test]
+fn counts_every_defer_with_or_without_if() {
+    let query = "query ($a: Boolean!) { me { ... @defer { a } ... @defer(if: $a) { b } ...F } } fragment F on User { ... @defer(if: false) { c } }";
+    assert!(defers(3, query).is_empty());
+    assert_eq!(defers(2, query), vec!["Defer limit exceeded."]);
+}
+
+#[test]
+fn other_directives_dont_count() {
+    let query = "query ($a: Boolean!) { me { a @include(if: $a) ... @skip(if: $a) { b } ... @defer { c } } }";
+    assert!(defers(1, query).is_empty());
+}
+
+#[test]
+fn a_fragment_counts_for_every_spread() {
+    // one `@defer` in the text, three once `F` is inlined, nine through `G`
+    let query = "{ me { ...F ...F ...F } } fragment F on User { ... @defer { a } }";
+    assert!(defers(3, query).is_empty());
+    assert_eq!(defers(2, query), vec!["Defer limit exceeded."]);
+    let nested = "{ me { ...G ...G ...G } } fragment G on User { ...F ...F ...F } fragment F on User { ... @defer { a } }";
+    assert!(defers(9, nested).is_empty());
+    assert_eq!(defers(8, nested), vec!["Defer limit exceeded."]);
+}
+
+#[test]
+fn each_operation_counts_on_its_own() {
+    let query = "query A { me { ... @defer { a } ... @defer { b } } } query B { me { ... @defer { c } ... @defer { a } } }";
+    assert!(defers(2, query).is_empty());
+    assert_eq!(defers(1, query).len(), 2);
+}
+
+#[test]
+fn a_defer_on_a_spread_counts_too() {
+    let query = "{ me { ...F @defer } } fragment F on User { ... @defer { a } }";
+    assert!(defers(2, query).is_empty());
+    assert_eq!(defers(1, query), vec!["Defer limit exceeded."]);
+}
+
+#[test]
+fn a_conditional_defer_counts_what_is_inside_it_twice() {
+    // planned deferred and not, the nested `@defer` is in both: 1 + 2 * 1
+    let query = "query ($v: Boolean!) { me { ... @defer(if: $v) { a ... @defer { b } } } }";
+    assert!(defers(3, query).is_empty());
+    assert_eq!(defers(2, query), vec!["Defer limit exceeded."]);
+    // nested ones double each level: 1 + 2 * (1 + 2 * 1)
+    let nested = "query ($v: Boolean!) { me { ... @defer(if: $v) { ... @defer(if: $v) { ... @defer(if: $v) { a } } } } }";
+    assert!(defers(7, nested).is_empty());
+    assert_eq!(defers(6, nested), vec!["Defer limit exceeded."]);
+    // through a spread too, and a literal `if` isn't planned twice
+    let spread = "query ($v: Boolean!) { me { ...F @defer(if: $v) ... @defer(if: true) { ... @defer { c } } } } fragment F on User { ... @defer { a } }";
+    assert!(defers(5, spread).is_empty());
+    assert_eq!(defers(4, spread), vec!["Defer limit exceeded."]);
+}
+
+// depth
+
+const DEPTH_TYPES: &str = r#"
+    type Author {
+        name: String
+        books: [Book]
+    }
+
+    type Book {
+        title: String
+        author: Author
+    }
+
+    type Query {
+        books: [Book]
+    }
+"#;
+
+const DEPTH_QUERY: &str = r#"
+    query {
+        books {
+            author {
+                name
+            }
+            title
+        }
+    }
+"#;
+
+const INTROSPECTION_QUERY: &str = include_str!("test_fixtures/introspection_query.fixture.graphql");
+
+fn depth(n: usize, flatten_fragments: bool, query: &str) -> Vec<String> {
+    let opts = Options {
+        max_depth: Some(MaxDepth {
+            n,
+            ignore_introspection: true,
+            flatten_fragments,
+        }),
+        ..Default::default()
+    };
+    run(DEPTH_TYPES, query, &opts, "MAX_DEPTH_EXCEEDED")
+}
+
+const DEPTH_MSG: &str = "Query depth limit exceeded.";
+
+#[test]
+fn depth_works() {
+    assert!(depth(3, false, DEPTH_QUERY).is_empty());
+}
+
+#[test]
+fn rejects_query_exceeding_max_depth() {
+    assert_eq!(depth(1, false, DEPTH_QUERY)[0], DEPTH_MSG);
+}
+
+const BOOKS_FRAGMENT_QUERY: &str = r#"
+    query {
+        ...BooksFragment
+    }
+
+    fragment BooksFragment on Query {
+        books {
+            title
+            author {
+                name
+            }
+        }
+    }
+"#;
+
+#[test]
+fn rejects_fragment_exceeding_max_depth() {
+    assert_eq!(depth(4, false, BOOKS_FRAGMENT_QUERY)[0], DEPTH_MSG);
+}
+
+#[test]
+fn rejects_flattened_fragment_exceeding_max_depth() {
+    assert_eq!(depth(2, true, BOOKS_FRAGMENT_QUERY)[0], DEPTH_MSG);
+}
+
+#[test]
+fn rejects_flattened_inline_fragment_exceeding_max_depth() {
+    let query = r#"
+        query {
+            ... on Query {
+                books {
+                    title
+                    author {
+                        name
+                    }
+                }
+            }
+        }
+    "#;
+    assert_eq!(depth(2, true, query)[0], DEPTH_MSG);
+}
+
+#[test]
+fn allows_introspection_queries_when_ignored() {
+    assert!(depth(2, false, INTROSPECTION_QUERY).is_empty());
+}
+
+#[test]
+fn rejects_recursive_fragment_exceeding_max_depth() {
+    let query = r#"
+        query {
+            ...A
+        }
+
+        fragment A on Query {
+            ...B
+        }
+
+        fragment B on Query {
+            ...A
+        }
+    "#;
+    assert_eq!(depth(3, false, query)[0], DEPTH_MSG);
+}
+
+#[test]
+fn rejects_with_a_generic_message_when_expose_limits_is_false() {
+    // expose_limits is not part of the validator, so the message is always the generic one
+    assert_eq!(depth(2, false, DEPTH_QUERY)[0], DEPTH_MSG);
+}
+
+#[test]
+fn rejects_for_fragment_named_schema_exceeding_max_depth() {
+    let query = r#"
+        query {
+            books {
+                author {
+                    books {
+                        author {
+                            ...__schema
+                        }
+                    }
+                }
+            }
+        }
+        fragment __schema on Author {
+            books {
+                title
+            }
+        }
+    "#;
+    assert_eq!(depth(6, false, query)[0], DEPTH_MSG);
+}
+
+#[test]
+fn rejects_for_exceeding_max_depth_by_reusing_a_cached_fragment() {
+    let query = r#"
+        query {
+            books {
+                author {
+                    ...Test
+                }
+            }
+            books {
+                author {
+                    books {
+                        author {
+                            ...Test
+                        }
+                    }
+                }
+            }
+        }
+        fragment Test on Author {
+            books {
+                title
+            }
+        }
+    "#;
+    assert_eq!(depth(6, false, query)[0], DEPTH_MSG);
+}
+
+#[test]
+fn skips_unknown_fragment() {
+    // unknown fragments are another rule's job, the depth check just skips them
+    let query = r#"
+        query {
+            ...UnknownFragment
+        }
+    "#;
+    assert!(depth(2, false, query).is_empty());
+}
+
+// directives
+
+fn directives(n: usize, query: &str) -> Vec<String> {
+    let opts = Options {
+        max_directives: Some(n),
+        ..Default::default()
+    };
+    run(BOOKS, query, &opts, "MAX_DIRECTIVES_EXCEEDED")
+}
+
+const DIRECTIVES_QUERY: &str = r#"
+    query {
+        __typename @a @a @a @a
+    }
+"#;
+
+#[test]
+fn directives_work() {
+    assert!(directives(5, DIRECTIVES_QUERY).is_empty());
+}
+
+#[test]
+fn rejects_query_exceeding_max_directives() {
+    let errors = directives(3, DIRECTIVES_QUERY);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0], "Directives limit exceeded.");
+}
+
+#[test]
+fn works_on_fragment() {
+    let query = r#"
+        query {
+            ...DirectivesFragment
+        }
+
+        fragment DirectivesFragment on Query {
+            __typename @a @a @a @a
+        }
+    "#;
+    let errors = directives(3, query);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0], "Directives limit exceeded.");
+}
+
+#[test]
+fn not_crash_on_recursive_fragment() {
+    let query = r#"
+        query {
+            ...A
+        }
+
+        fragment A on Query {
+            ...B
+        }
+
+        fragment B on Query {
+            ...A
+        }
+    "#;
+    assert!(directives(5, query).is_empty());
+}
+
+#[test]
+fn count_directives_on_recursive_fragment_spreads() {
+    let query = r#"
+        query {
+            ...A
+        }
+        fragment A on Query {
+            ...B @directive1 @directive2
+        }
+        fragment B on Query {
+            ...A @directive3 @directive4
+        }
+    "#;
+    let errors = directives(1, query);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0], "Directives limit exceeded.");
+}
+
+// defer in subscription
+
+fn sub_errors(query: &str) -> usize {
+    let opts = Options {
+        defer: true,
+        ..Default::default()
+    };
+    run(
+        "type Query { me: User } type Subscription { onUser: User } type User { a: Int b: Int }",
+        query,
+        &opts,
+        "DEFER_IN_SUBSCRIPTION",
+    )
+    .len()
+}
+
+#[test]
+fn rejects_any_defer_in_a_subscription() {
+    assert_eq!(
+        sub_errors("subscription { onUser { ... @defer { a } } }"),
+        1
+    );
+    // with a variable `if`, or skipped, it's still rejected
+    assert_eq!(
+        sub_errors("subscription ($d: Boolean!) { onUser { ... @defer(if: $d) { a } ... @include(if: $d) @defer(if: $d) { b } } }"),
+        2
+    );
+}
+
+#[test]
+fn a_literal_false_never_defers() {
+    // like in a fragment shared with queries
+    let query =
+        "subscription { onUser { ...F } } fragment F on User { ... @defer(if: false) { a } }";
+    assert_eq!(sub_errors(query), 0);
+}
+
+#[test]
+fn leaves_the_root_type_to_the_root_field_rule() {
+    // that one reports it, once is enough
+    assert_eq!(
+        sub_errors("subscription { ... @defer { onUser { a } } }"),
+        0
+    );
+    assert_eq!(
+        sub_errors(
+            "subscription { ...R } fragment R on Subscription { ... @defer { onUser { a } } }"
+        ),
+        0
+    );
+    // past a field it's this rule's
+    assert_eq!(
+        sub_errors("subscription { ... { onUser { ... @defer { a } } } }"),
+        1
+    );
+}
+
+#[test]
+fn rejects_a_defer_in_a_fragment_once() {
+    let query = "subscription { onUser { ...F } other: onUser { ...F } } fragment F on User { ... @defer { a } }";
+    assert_eq!(sub_errors(query), 1);
+}
+
+#[test]
+fn leaves_queries_alone() {
+    let query = "query { me { ...F } } subscription { onUser { a } } fragment F on User { ... @defer { a } }";
+    assert_eq!(sub_errors(query), 0);
+}

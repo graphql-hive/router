@@ -73,7 +73,7 @@ async fn main() {
         }
     };
 
-    let schema = match hive_graphql_doc::sdl::parse(&schema_str) {
+    let schema = match graphql_tools::sdl::parse(&schema_str) {
         Ok(doc) => doc,
         Err(e) => {
             eprintln!("Failed to parse schema: {}", e);

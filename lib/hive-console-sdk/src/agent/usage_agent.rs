@@ -1356,7 +1356,7 @@ mod process_variables_tests {
 
     use super::*;
     use crate::schema::Schema;
-    use hive_graphql_doc::doc;
+    use graphql_tools::doc;
     use serde_json::json;
 
     const SCHEMA: &str = "type Query { random(a: A): String } input A { x: Int, y: Int }";

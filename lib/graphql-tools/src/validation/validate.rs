@@ -1,216 +1,1683 @@
-use std::{
-    hash::{Hash as _, Hasher as _},
-    sync::Arc,
-};
+// One walk over the document, the same walk and the same events graphql-tools' visitor makes,
+// with every rule run in the router's plan order at each event. That keeps errors in the
+// same order. Rules keep the state they keep in graphql-tools, quirks included, since the
+// errors have to match.
+//
+// Where graphql-tools reports out of a hash map (duplicate names, unused fragments, unused or
+// undefined variables, variable positions) the order there is random, we report in document
+// order.
 
-use xxhash_rust::xxh3::Xxh3;
+use super::doc::{Def, Doc, OpKind, Range, Sel, Ty, Value};
+use super::fmt::{positions, unquote, value_string, vars_in};
+use super::overlap::Overlap;
+use super::schema::{FieldDef, InputValue, Kind, Loc, Schema, TypeDef, NONE};
+use crate::lex::FxMap;
+use std::collections::HashSet;
 
-use super::{
-    rules::{ValidationRule, ValidationVisitors},
-    utils::{ValidationError, ValidationErrorContext},
-};
-
-use crate::{
-    ast::{visit_document, OperationVisitorContext},
-    static_graphql::{query, schema},
-};
-
-#[derive(Clone)]
-pub struct ValidationPlan {
-    pub rules: Vec<Arc<Box<dyn ValidationRule>>>,
-    pub hash: u64,
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub disable_int_value_range_validation: bool,
+    pub max_depth: Option<MaxDepth>,
+    pub max_directives: Option<usize>,
+    /// `@defer` on: its rules run (the schema has to define `@defer` too)
+    pub defer: bool,
+    /// only with `defer`
+    pub max_defers: Option<usize>,
+    pub max_aliases: Option<usize>,
 }
 
-#[inline]
-fn calculate_hash(rules: &[Arc<Box<dyn ValidationRule>>]) -> u64 {
-    let mut hasher = Xxh3::new();
-    for rule in rules {
-        rule.error_code().hash(&mut hasher);
-    }
-    hasher.finish()
+#[derive(Clone, Debug)]
+pub struct MaxDepth {
+    pub n: usize,
+    pub ignore_introspection: bool,
+    pub flatten_fragments: bool,
 }
 
-impl ValidationPlan {
-    pub fn new() -> Self {
-        let rules = vec![];
-        Self {
-            hash: calculate_hash(&rules),
-            rules,
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub message: String,
+    /// (line, column), 1-based
+    pub locations: Vec<(usize, usize)>,
+    pub code: &'static str,
+}
 
-    pub fn from(rules: Vec<Box<dyn ValidationRule>>) -> Self {
-        let rules = rules
+pub(crate) struct E {
+    pub code: &'static str,
+    pub msg: String,
+    pub locs: Vec<u32>,
+}
+
+pub fn validate(schema: &Schema, doc: &Doc, opts: &Options) -> Vec<Error> {
+    let mut v = V::new(schema, doc, opts);
+    v.run();
+    let offs: Vec<u32> = v
+        .errors
+        .iter()
+        .flat_map(|e| e.locs.iter().copied())
+        .collect();
+    if offs.is_empty() {
+        return v
+            .errors
             .into_iter()
-            .map(|rule| rule.into())
-            .collect::<Vec<Arc<Box<dyn ValidationRule>>>>();
+            .map(|e| Error {
+                message: e.msg,
+                locations: Vec::new(),
+                code: e.code,
+            })
+            .collect();
+    }
+    let pos = positions(doc.src, &offs);
+    let mut at = 0;
+    v.errors
+        .into_iter()
+        .map(|e| {
+            let n = e.locs.len();
+            at += n;
+            Error {
+                message: e.msg,
+                locations: pos[at - n..at].to_vec(),
+                code: e.code,
+            }
+        })
+        .collect()
+}
 
-        Self {
-            hash: calculate_hash(&rules),
-            rules,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Scope<'d> {
+    Op(Option<&'d str>),
+    Frag(&'d str),
+}
+
+/// Scopes in the order first seen, so leave-document reports come out in document order.
+struct Scopes<'d, T> {
+    keys: Vec<Scope<'d>>,
+    vals: Vec<T>,
+}
+
+impl<'d, T: Default> Scopes<'d, T> {
+    fn new() -> Self {
+        Scopes {
+            keys: Vec::new(),
+            vals: Vec::new(),
         }
     }
-
-    pub fn add_rule(&mut self, rule: Box<dyn ValidationRule>) {
-        self.rules.push(Arc::new(rule));
-        self.recalculate_hash();
+    fn idx(&self, k: Scope<'d>) -> Option<usize> {
+        self.keys.iter().position(|x| *x == k)
     }
-
-    fn recalculate_hash(&mut self) {
-        self.hash = calculate_hash(&self.rules);
+    fn get(&self, k: Scope<'d>) -> Option<&T> {
+        self.idx(k).map(|i| &self.vals[i])
+    }
+    fn entry(&mut self, k: Scope<'d>) -> &mut T {
+        let i = match self.idx(k) {
+            Some(i) => i,
+            None => {
+                self.keys.push(k);
+                self.vals.push(T::default());
+                self.keys.len() - 1
+            }
+        };
+        &mut self.vals[i]
     }
 }
 
-impl Default for ValidationPlan {
-    fn default() -> Self {
-        Self::new()
+fn push_unique<'d>(list: &mut Vec<&'d str>, s: &'d str) {
+    if !list.contains(&s) {
+        list.push(s);
     }
 }
 
-pub fn validate<'a>(
-    schema: &'a schema::Document,
-    operation: &'a query::Document,
-    validation_plan: &'a ValidationPlan,
-) -> Vec<ValidationError> {
-    let mut error_collector = ValidationErrorContext::new();
-    let mut validation_context = OperationVisitorContext::new(operation, schema);
+enum ArgParent<'x> {
+    Field(&'x str, &'x str),
+    Directive(&'x str),
+}
 
-    let mut visitor_instances = Vec::with_capacity(validation_plan.rules.len());
-    for rule in &validation_plan.rules {
-        visitor_instances.push(rule.visitor());
+/// (variable, type expected there, whether the spot has a default, the OneOf input around it)
+type Usage<'x> = (&'x str, &'x Ty<'x>, bool, Option<&'x str>);
+
+enum Visited {
+    Counted(usize),
+    Visiting,
+}
+
+#[derive(Clone, Copy)]
+enum Node {
+    Op(u32),
+    Frag(u32),
+    Sel(Sel),
+}
+
+pub(crate) struct V<'x, 'a> {
+    pub s: &'x Schema<'x>,
+    pub d: &'x Doc<'a>,
+    opts: &'x Options,
+    /// fragments by name, the last definition wins like graphql-tools' map
+    pub frags: FxMap<&'a str, u32>,
+    pub errors: Vec<E>,
+
+    type_stack: Vec<u32>,
+    lit_stack: Vec<Option<&'x Ty<'x>>>,
+    parent_stack: Vec<u32>,
+    in_type: Vec<u32>,
+    in_lit: Vec<Option<&'x Ty<'x>>>,
+    in_default: Vec<bool>,
+
+    // UniqueOperationNames, UniqueFragmentNames
+    op_names: Vec<(&'a str, u32)>,
+    frag_names: Vec<(&'a str, u32)>,
+    // NoUnusedFragments
+    frags_in_use: Vec<&'a str>,
+    cur_frag: Option<&'a str>,
+    cur_frag_spreads: Vec<&'a str>,
+    frag_spreads: FxMap<&'a str, Vec<&'a str>>,
+    overlap: Overlap<'x, 'a>,
+    // NoFragmentsCycle
+    cycle_visited: HashSet<&'a str>,
+    // NoUnusedVariables and NoUndefinedVariables gather the same things
+    var_scope: Option<Scope<'a>>,
+    defined: Vec<(Option<&'a str>, Vec<&'a str>)>,
+    used: Scopes<'a, Vec<&'a str>>,
+    var_spreads: Scopes<'a, Vec<&'a str>>,
+    // UniqueVariableNames
+    var_names: Vec<(&'a str, u32)>,
+    // KnownDirectives
+    location: Option<Loc>,
+    // KnownArgumentNames
+    known_args: Option<(ArgParent<'x>, &'x [InputValue<'x>])>,
+    // VariablesInAllowedPosition
+    viap_scope: Option<Scope<'a>>,
+    viap_spreads: Scopes<'a, Vec<&'a str>>,
+    viap_usages: Scopes<'a, Vec<Usage<'x>>>,
+    viap_defs: Scopes<'a, Vec<u32>>,
+    // DeferDirectiveOnRootField, DeferInSubscriptionRule, DeferDirectiveLabel
+    defer_checked: HashSet<&'a str>,
+    defer_walked: HashSet<(&'a str, bool)>,
+    defer_labels: FxMap<String, u32>,
+}
+
+impl<'x, 'a> V<'x, 'a> {
+    fn new(s: &'x Schema<'x>, d: &'x Doc<'a>, opts: &'x Options) -> Self {
+        let mut frags = FxMap::default();
+        for (i, f) in d.frags.iter().enumerate() {
+            frags.insert(f.name, i as u32);
+        }
+        V {
+            s,
+            d,
+            opts,
+            frags,
+            errors: Vec::new(),
+            type_stack: Vec::new(),
+            lit_stack: Vec::new(),
+            parent_stack: Vec::new(),
+            in_type: Vec::new(),
+            in_lit: Vec::new(),
+            in_default: Vec::new(),
+            op_names: Vec::new(),
+            frag_names: Vec::new(),
+            frags_in_use: Vec::new(),
+            cur_frag: None,
+            cur_frag_spreads: Vec::new(),
+            frag_spreads: FxMap::default(),
+            overlap: Overlap::default(),
+            cycle_visited: HashSet::new(),
+            var_scope: None,
+            defined: Vec::new(),
+            used: Scopes::new(),
+            var_spreads: Scopes::new(),
+            var_names: Vec::new(),
+            location: None,
+            known_args: None,
+            viap_scope: None,
+            viap_spreads: Scopes::new(),
+            viap_usages: Scopes::new(),
+            viap_defs: Scopes::new(),
+            defer_checked: HashSet::new(),
+            defer_walked: HashSet::new(),
+            defer_labels: FxMap::default(),
+        }
     }
-    let mut visitors = ValidationVisitors::new(visitor_instances);
 
-    if !visitors.is_empty() {
-        visit_document(
-            &mut visitors,
-            operation,
-            &mut validation_context,
-            &mut error_collector,
-        );
+    pub fn err(&mut self, code: &'static str, msg: String, locs: Vec<u32>) {
+        self.errors.push(E { code, msg, locs });
     }
 
-    error_collector.errors
+    fn cur_type(&self) -> Option<&'x TypeDef<'x>> {
+        self.s.ty(*self.type_stack.last().unwrap_or(&NONE))
+    }
+    fn parent_type(&self) -> Option<&'x TypeDef<'x>> {
+        self.s.ty(*self.parent_stack.last().unwrap_or(&NONE))
+    }
+    fn cur_in_lit(&self) -> Option<&'x Ty<'x>> {
+        *self.in_lit.last().unwrap_or(&None)
+    }
+    fn cur_in_type(&self) -> Option<&'x TypeDef<'x>> {
+        self.s.ty(*self.in_type.last().unwrap_or(&NONE))
+    }
+    fn push_in(&mut self, t: Option<&'x Ty<'x>>, has_default: bool) {
+        self.in_type
+            .push(t.map_or(NONE, |t| self.s.type_id(t.inner())));
+        self.in_lit.push(t);
+        self.in_default.push(has_default);
+    }
+    fn pop_in(&mut self) {
+        self.in_type.pop();
+        self.in_lit.pop();
+        self.in_default.pop();
+    }
+
+    // ---- the walk, graphql-tools' visit_document ----
+
+    fn run(&mut self) {
+        let d = self.d;
+        self.enter_document();
+        for &def in &d.defs {
+            match def {
+                Def::Op(i) => {
+                    let op = &d.ops[i as usize];
+                    let root = match op.kind {
+                        OpKind::Query | OpKind::Shorthand => self.s.query,
+                        OpKind::Mutation => self.s.mutation,
+                        OpKind::Subscription => self.s.subscription,
+                    };
+                    self.type_stack.push(root);
+                    self.lit_stack.push(None);
+                    self.enter_op(i);
+                    self.directives(op.dirs);
+                    for vi in op.vars.0..op.vars.1 {
+                        let var = &d.vars[vi as usize];
+                        self.push_in(Some(&var.ty), false);
+                        self.enter_var_def(vi);
+                        if let Some(dv) = &var.default {
+                            self.value(dv);
+                        }
+                        self.pop_in();
+                    }
+                    self.selection_set(op.set);
+                    self.leave_op();
+                }
+                Def::Frag(i) => {
+                    let f = &d.frags[i as usize];
+                    self.type_stack.push(self.s.type_id(f.cond));
+                    self.lit_stack.push(None);
+                    self.enter_frag(i);
+                    self.directives(f.dirs);
+                    self.selection_set(f.set);
+                    self.leave_frag();
+                }
+            }
+            self.type_stack.pop();
+            self.lit_stack.pop();
+        }
+        self.leave_document();
+    }
+
+    fn directives(&mut self, r: Range) {
+        let d = self.d;
+        for di in r.0..r.1 {
+            let dir = &d.dirs[di as usize];
+            let defs = self
+                .s
+                .directive_by_name(dir.name)
+                .map(|x| x.args.as_slice());
+            self.enter_directive(di);
+            self.arguments(defs, dir.args);
+            self.known_args = None;
+        }
+    }
+
+    fn arguments(&mut self, defs: Option<&'x [InputValue<'x>]>, r: Range) {
+        let d = self.d;
+        for arg in d.args(r) {
+            let def = defs.and_then(|defs| defs.iter().find(|a| a.name == arg.name));
+            self.push_in(def.map(|a| &a.ty), def.is_some_and(|a| a.has_default));
+            self.enter_argument(arg.name, &arg.value);
+            self.value(&arg.value);
+            self.pop_in();
+        }
+    }
+
+    fn value(&mut self, v: &'x Value<'a>) {
+        match v {
+            Value::Null => self.enter_null(),
+            Value::Var(name) => self.enter_variable(name),
+            Value::List(items) => {
+                self.enter_list(v);
+                let item = self.cur_in_lit().and_then(|t| match t {
+                    Ty::NonNull(t) => match &**t {
+                        Ty::List(t) => Some(&**t),
+                        _ => None,
+                    },
+                    Ty::List(t) => Some(&**t),
+                    _ => None,
+                });
+                self.push_in(item, false);
+                for i in items {
+                    self.value(i);
+                }
+                self.pop_in();
+            }
+            Value::Object(fields) => {
+                self.enter_object(v, fields);
+                for (k, val) in fields {
+                    let field = self
+                        .cur_in_lit()
+                        .and_then(|t| self.s.type_by_name(t.inner()))
+                        .and_then(|t| t.input_field(k));
+                    self.push_in(field.map(|f| &f.ty), field.is_some_and(|f| f.has_default));
+                    self.value(val);
+                    self.pop_in();
+                }
+            }
+            _ => self.check_value(v),
+        }
+    }
+
+    fn selection_set(&mut self, r: Range) {
+        let parent = *self.type_stack.last().unwrap_or(&NONE);
+        self.parent_stack.push(parent);
+        self.enter_selection_set(r);
+        let d = self.d;
+        for &sel in d.set(r) {
+            self.selection(sel);
+        }
+        self.parent_stack.pop();
+    }
+
+    fn selection(&mut self, sel: Sel) {
+        let d = self.d;
+        match sel {
+            Sel::Field(i) => {
+                let f = &d.fields[i as usize];
+                let def = self.parent_type().and_then(|t| t.field(f.name));
+                self.type_stack
+                    .push(def.map_or(NONE, |def| self.s.type_id(def.ty.inner())));
+                self.lit_stack.push(def.map(|def| &def.ty));
+                self.enter_field(i, def);
+                self.arguments(def.map(|def| def.args.as_slice()), f.args);
+                self.directives(f.dirs);
+                self.selection_set(f.set);
+                self.known_args = None;
+                self.location = None;
+                self.type_stack.pop();
+                self.lit_stack.pop();
+            }
+            Sel::Spread(i) => {
+                self.enter_spread(i);
+                self.directives(d.spreads[i as usize].dirs);
+                self.location = None;
+            }
+            Sel::Inline(i) => {
+                let fr = &d.inlines[i as usize];
+                if let Some(c) = fr.cond {
+                    self.type_stack.push(self.s.type_id(c));
+                    self.lit_stack.push(None);
+                }
+                self.enter_inline(i);
+                self.directives(fr.dirs);
+                self.selection_set(fr.set);
+                self.location = None;
+                if fr.cond.is_some() {
+                    self.type_stack.pop();
+                    self.lit_stack.pop();
+                }
+            }
+        }
+    }
+
+    // ---- events ----
+
+    fn enter_document(&mut self) {
+        let d = self.d;
+        // LoneAnonymousOperation
+        if d.ops.len() > 1 {
+            for &def in &d.defs {
+                let Def::Op(i) = def else { continue };
+                let op = &d.ops[i as usize];
+                let locs = match op.kind {
+                    OpKind::Shorthand => vec![],
+                    _ if op.name.is_none() => vec![op.pos],
+                    _ => continue,
+                };
+                self.err(
+                    "LoneAnonymousOperation",
+                    "This anonymous operation must be the only defined operation.".into(),
+                    locs,
+                );
+            }
+        }
+        if let Some(cfg) = self.opts.max_depth.clone() {
+            self.max_depth(&cfg);
+        }
+        if let Some(n) = self.opts.max_directives {
+            self.max_count(
+                n,
+                "MAX_DIRECTIVES_EXCEEDED",
+                "Directives limit exceeded.",
+                false,
+            );
+        }
+        if self.opts.defer {
+            if let Some(n) = self.opts.max_defers {
+                self.max_defers(n);
+            }
+        }
+        if let Some(n) = self.opts.max_aliases {
+            self.max_count(n, "MAX_ALIASES_EXCEEDED", "Aliases limit exceeded.", true);
+        }
+    }
+
+    fn leave_document(&mut self) {
+        // UniqueOperationNames, UniqueFragmentNames
+        for (name, n) in std::mem::take(&mut self.op_names) {
+            if n > 1 {
+                let msg = format!("There can be only one operation named \"{name}\".");
+                self.err("UniqueOperationNames", msg, vec![]);
+            }
+        }
+        for (name, n) in std::mem::take(&mut self.frag_names) {
+            if n > 1 {
+                let msg = format!("There can be only one fragment named \"{name}\".");
+                self.err("UniqueFragmentNames", msg, vec![]);
+            }
+        }
+        self.no_unused_fragments();
+        self.no_unused_variables();
+        self.no_undefined_variables();
+        self.variables_in_allowed_position();
+    }
+
+    fn enter_op(&mut self, i: u32) {
+        let d = self.d;
+        let op = &d.ops[i as usize];
+        if let Some(name) = op.name {
+            match self.op_names.iter_mut().find(|(n, _)| *n == name) {
+                Some(e) => e.1 += 1,
+                None => self.op_names.push((name, 1)),
+            }
+        }
+        if op.kind == OpKind::Subscription {
+            self.single_field_subscription(i);
+            // FieldsOnCorrectType
+            for &sel in d.set(op.set) {
+                let Sel::Field(f) = sel else { continue };
+                if d.fields[f as usize].name == "__typename" {
+                    self.err(
+                        "FieldsOnCorrectType",
+                        "`__typename` may not be included as a root field in a subscription operation".into(),
+                        vec![op.pos],
+                    );
+                }
+            }
+        }
+        self.var_scope = Some(Scope::Op(op.name));
+        match self.defined.iter_mut().find(|(n, _)| *n == op.name) {
+            Some(e) => e.1.clear(),
+            None => self.defined.push((op.name, Vec::new())),
+        }
+        self.var_names.clear();
+        self.location = Some(match op.kind {
+            OpKind::Mutation => Loc::Mutation,
+            OpKind::Subscription => Loc::Subscription,
+            _ => Loc::Query,
+        });
+        self.viap_scope = Some(Scope::Op(op.name));
+        self.unique_directives(op.dirs);
+        if self.opts.defer {
+            self.defer_on_root(i);
+            if op.kind == OpKind::Subscription {
+                self.defer_in_subscription(op.set, true);
+            }
+        }
+    }
+
+    fn leave_op(&mut self) {
+        self.location = None;
+    }
+
+    fn enter_frag(&mut self, i: u32) {
+        let f = &self.d.frags[i as usize];
+        match self.s.type_by_name(f.cond) {
+            None if !f.cond.starts_with("__") => {
+                let msg = format!("Unknown type \"{}\".", f.cond);
+                self.err("KnownTypeNames", msg, vec![f.pos]);
+            }
+            Some(t) if !t.is_composite() => {
+                let msg = format!(
+                    "Fragment \"{}\" cannot condition on non composite type \"{}\".",
+                    f.name, f.cond
+                );
+                self.err("FragmentsOnCompositeTypes", msg, vec![f.pos]);
+            }
+            _ => {}
+        }
+        match self.frag_names.iter_mut().find(|(n, _)| *n == f.name) {
+            Some(e) => e.1 += 1,
+            None => self.frag_names.push((f.name, 1)),
+        }
+        self.cur_frag = Some(f.name);
+        self.cur_frag_spreads.clear();
+        self.no_fragments_cycle(i);
+        self.var_scope = Some(Scope::Frag(f.name));
+        self.location = Some(Loc::FragmentDefinition);
+        self.viap_scope = Some(Scope::Frag(f.name));
+        self.unique_directives(f.dirs);
+    }
+
+    fn leave_frag(&mut self) {
+        if let Some(name) = self.cur_frag.take() {
+            self.frag_spreads
+                .insert(name, std::mem::take(&mut self.cur_frag_spreads));
+        }
+        self.location = None;
+    }
+
+    fn enter_var_def(&mut self, vi: u32) {
+        let var = &self.d.vars[vi as usize];
+        let base = var.ty.inner();
+        match self.s.type_by_name(base) {
+            None if !base.starts_with("__") => {
+                self.err(
+                    "KnownTypeNames",
+                    format!("Unknown type \"{base}\"."),
+                    vec![var.pos],
+                );
+            }
+            Some(t) if !t.is_input() => {
+                let msg = format!(
+                    "Variable \"${}\" cannot be non-input type \"{}\".",
+                    var.name, var.ty
+                );
+                self.err("VariablesAreInputTypes", msg, vec![var.pos]);
+            }
+            _ => {}
+        }
+        if let Some(Scope::Op(name)) = self.var_scope {
+            if let Some((_, vars)) = self.defined.iter_mut().find(|(n, _)| *n == name) {
+                push_unique(vars, var.name);
+            }
+        }
+        match self.var_names.iter().find(|(n, _)| *n == var.name) {
+            Some(&(_, first)) => {
+                let msg = format!("There can only be one variable named \"${}\".", var.name);
+                self.err("UniqueVariableNames", msg, vec![first, var.pos]);
+            }
+            None => self.var_names.push((var.name, var.pos)),
+        }
+        if let Some(scope) = self.viap_scope {
+            self.viap_defs.entry(scope).push(vi);
+        }
+    }
+
+    fn enter_directive(&mut self, di: u32) {
+        let s = self.s;
+        let dir = &self.d.dirs[di as usize];
+        if let Some(def) = s.directive_by_name(dir.name) {
+            self.known_args = Some((ArgParent::Directive(def.name), &def.args));
+        }
+        self.unique_arguments(dir.args, dir.pos);
+        let def = s.directive(dir.name);
+        if let Some(def) = def {
+            let args = self.d.args(dir.args);
+            for missing in def
+                .args
+                .iter()
+                .filter(|a| a.is_required() && !args.iter().any(|x| x.name == a.name))
+            {
+                let msg = format!(
+                    "Directive \"@{}\" argument \"{}\" of type \"{}\" is required, but it was not provided.",
+                    dir.name, missing.name, missing.ty
+                );
+                self.err("ProvidedRequiredArguments", msg, vec![dir.pos]);
+            }
+        }
+        match def {
+            Some(def) => {
+                if let Some(loc) = self.location {
+                    if def.locations & loc.bit() == 0 {
+                        let msg = format!(
+                            "Directive \"@{}\" may not be used on {}",
+                            dir.name,
+                            loc.as_str()
+                        );
+                        self.err("KnownDirectives", msg, vec![dir.pos]);
+                    }
+                }
+            }
+            None => {
+                let msg = format!("Unknown directive \"@{}\".", dir.name);
+                self.err("KnownDirectives", msg, vec![dir.pos]);
+            }
+        }
+        if self.opts.defer && dir.name == "defer" {
+            self.defer_label(di);
+        }
+    }
+
+    fn enter_argument(&mut self, name: &'a str, value: &Value<'a>) {
+        if let Some(scope) = self.var_scope {
+            let used = self.used.entry(scope);
+            vars_in(value, used);
+        }
+        let Some((parent, args)) = &self.known_args else {
+            return;
+        };
+        if args.iter().any(|a| a.name == name) {
+            return;
+        }
+        let msg = match parent {
+            ArgParent::Field(field, ty) => {
+                format!("Unknown argument \"{name}\" on field \"{ty}.{field}\".")
+            }
+            ArgParent::Directive(dir) => {
+                format!("Unknown argument \"{name}\" on directive \"@{dir}\".")
+            }
+        };
+        self.err("KnownArgumentNames", msg, vec![]);
+    }
+
+    fn enter_selection_set(&mut self, r: Range) {
+        if r.0 == r.1 {
+            return;
+        }
+        let parent = *self.parent_stack.last().unwrap_or(&NONE);
+        let mut overlap = std::mem::take(&mut self.overlap);
+        overlap.within(self, parent, r);
+        self.overlap = overlap;
+    }
+
+    fn enter_field(&mut self, i: u32, def: Option<&'x FieldDef<'x>>) {
+        let d = self.d;
+        let f = &d.fields[i as usize];
+        // LeafFieldSelections
+        if let (Some(t), Some(lit)) = (self.cur_type(), *self.lit_stack.last().unwrap_or(&None)) {
+            let n = f.set.1 - f.set.0;
+            if t.is_leaf() && n > 0 {
+                let msg = format!(
+                    "Field \"{}\" must not have a selection since type \"{}\" has no subfields.",
+                    f.name, lit
+                );
+                self.err("LeafFieldSelections", msg, vec![f.pos]);
+            } else if !t.is_leaf() && n == 0 {
+                let msg = format!(
+                    "Field \"{}\" of type \"{}\" must have a selection of subfields. Did you mean \"{} {{ ... }}\"?",
+                    f.name, lit, f.name
+                );
+                self.err("LeafFieldSelections", msg, vec![f.pos]);
+            }
+        }
+        let parent = self.parent_type();
+        // FieldsOnCorrectType
+        if let Some(p) = parent {
+            if !f.name.starts_with("__") && def.is_none() {
+                let msg = format!("Cannot query field \"{}\" on type \"{}\".", f.name, p.name);
+                self.err("FieldsOnCorrectType", msg, vec![f.pos]);
+            }
+        }
+        if let (Some(p), Some(def)) = (parent, def) {
+            self.known_args = Some((ArgParent::Field(def.name, p.name), &def.args));
+        }
+        self.unique_arguments(f.args, f.pos);
+        if let Some(def) = def {
+            let args = d.args(f.args);
+            for missing in def
+                .args
+                .iter()
+                .filter(|a| a.is_required() && !args.iter().any(|x| x.name == a.name))
+            {
+                let msg = format!(
+                    "Field \"{}\" argument \"{}\" of type \"{}\" is required, but it was not provided.",
+                    f.name, missing.name, missing.ty
+                );
+                self.err("ProvidedRequiredArguments", msg, vec![f.pos]);
+            }
+        }
+        self.location = Some(Loc::Field);
+        self.unique_directives(f.dirs);
+    }
+
+    fn enter_spread(&mut self, i: u32) {
+        let d = self.d;
+        let sp = &d.spreads[i as usize];
+        let frag = self.frags.get(sp.name).copied();
+        if frag.is_none() {
+            let msg = format!("Unknown fragment \"{}\".", sp.name);
+            self.err("KnownFragmentNames", msg, vec![sp.pos]);
+        }
+        if self.cur_frag.is_some() {
+            self.cur_frag_spreads.push(sp.name);
+        } else {
+            self.frags_in_use.push(sp.name);
+        }
+        // PossibleFragmentSpreads
+        if let Some(fi) = frag {
+            let fr = &d.frags[fi as usize];
+            if let (Some(ft), Some(pt)) = (self.s.type_by_name(fr.cond), self.parent_type()) {
+                if ft.is_composite() && pt.is_composite() && !self.s.overlap(ft, pt) {
+                    let msg = format!(
+                        "Fragment \"{}\" cannot be spread here as objects of type \"{}\" can never be of type \"{}\".",
+                        fr.name, pt.name, fr.cond
+                    );
+                    self.err("PossibleFragmentSpreads", msg, vec![]);
+                }
+            }
+        }
+        if let Some(scope) = self.var_scope {
+            self.var_spreads.entry(scope).push(sp.name);
+        }
+        self.location = Some(Loc::FragmentSpread);
+        if let Some(scope) = self.viap_scope {
+            push_unique(self.viap_spreads.entry(scope), sp.name);
+        }
+        self.unique_directives(sp.dirs);
+    }
+
+    fn enter_inline(&mut self, i: u32) {
+        let fr = &self.d.inlines[i as usize];
+        if let Some(c) = fr.cond {
+            match self.s.type_by_name(c) {
+                None if !c.starts_with("__") => {
+                    self.err(
+                        "KnownTypeNames",
+                        format!("Unknown type \"{c}\"."),
+                        vec![fr.pos],
+                    );
+                }
+                Some(t) if !t.is_composite() => {
+                    let msg = format!("Fragment cannot condition on non composite type \"{c}\".");
+                    self.err("FragmentsOnCompositeTypes", msg, vec![fr.pos]);
+                }
+                _ => {}
+            }
+        }
+        if let (Some(ft), Some(pt)) = (self.cur_type(), self.parent_type()) {
+            if ft.is_composite() && pt.is_composite() && !self.s.overlap(ft, pt) {
+                let msg = format!(
+                    "Fragment cannot be spread here as objects of type \"{}\" can never be of type \"{}\".",
+                    pt.name, ft.name
+                );
+                self.err("PossibleFragmentSpreads", msg, vec![]);
+            }
+        }
+        self.location = Some(Loc::InlineFragment);
+        self.unique_directives(fr.dirs);
+    }
+
+    // ValuesOfCorrectType for null
+    fn enter_null(&mut self) {
+        if let Some(t) = self.cur_in_lit() {
+            if t.is_non_null() {
+                let msg = format!("Expected value of type \"{t}\", found null");
+                self.err("ValuesOfCorrectType", msg, vec![]);
+            }
+        }
+    }
+
+    fn enter_list(&mut self, v: &Value) {
+        let Some(t) = self.cur_in_lit() else { return };
+        let nullable = match t {
+            Ty::NonNull(t) => &**t,
+            t => t,
+        };
+        if !nullable.is_list() {
+            self.check_value(v);
+        }
+    }
+
+    fn enter_object(&mut self, v: &Value, fields: &[(&'a str, Value<'a>)]) {
+        let t = self.cur_in_type().filter(|t| t.kind == Kind::InputObject);
+        match t {
+            Some(t) => {
+                for f in &t.input_fields {
+                    if f.is_required() && !fields.iter().any(|(k, _)| *k == f.name) {
+                        let msg = format!(
+                            "Field \"{}.{}\" of required type \"{}\" was not provided.",
+                            t.name, f.name, f.ty
+                        );
+                        self.err("ValuesOfCorrectType", msg, vec![]);
+                    }
+                }
+                for (k, _) in fields {
+                    if !t.input_fields.iter().any(|f| f.name == *k) {
+                        let msg = format!("Field \"{}\" is not defined by type \"{}\".", k, t.name);
+                        self.err("ValuesOfCorrectType", msg, vec![]);
+                    }
+                }
+                if t.one_of {
+                    match fields {
+                        [(k, Value::Null)] => {
+                            let msg = format!("Field \"{}.{}\" must be non-null.", t.name, k);
+                            self.err("ValuesOfCorrectType", msg, vec![]);
+                        }
+                        [_] => {}
+                        _ => {
+                            let msg = format!(
+                                "OneOf Input Object \"{}\" must specify exactly one key.",
+                                t.name
+                            );
+                            self.err("ValuesOfCorrectType", msg, vec![]);
+                        }
+                    }
+                }
+            }
+            None if self.cur_in_lit().is_some() => self.check_value(v),
+            None => {}
+        }
+        // UniqueInputFieldNames
+        for (i, (k, _)) in fields.iter().enumerate() {
+            if fields[..i].iter().any(|(x, _)| x == k) {
+                let msg = format!("There can be only one input field named \"{k}\".");
+                self.err("UniqueInputFieldNames", msg, vec![]);
+            }
+        }
+    }
+
+    // ValuesOfCorrectType's validate_value
+    fn check_value(&mut self, v: &Value) {
+        const CODE: &str = "ValuesOfCorrectType";
+        let Some(lit) = self.cur_in_lit() else { return };
+        let named = lit.inner();
+        let Some(t) = self.s.type_by_name(named) else {
+            return;
+        };
+        if !t.is_leaf() {
+            let msg = format!(
+                "Expected value of type \"{named}\", found {}.",
+                value_string(v)
+            );
+            self.err(CODE, msg, vec![]);
+        }
+        match t.kind {
+            Kind::Scalar => match (t.name, v) {
+                ("Int", Value::Int(n))
+                    if !self.opts.disable_int_value_range_validation
+                        && i32::try_from(*n).is_err() =>
+                {
+                    let msg = format!(
+                        "Int cannot represent non 32-bit signed integer value: {}",
+                        value_string(v)
+                    );
+                    self.err(CODE, msg, vec![]);
+                }
+                ("Int", Value::Int(_))
+                | ("ID", Value::Int(_) | Value::Str(_))
+                | ("Float", Value::Int(_) | Value::Float(_))
+                | ("Boolean", Value::Bool(_))
+                | ("String", Value::Str(_)) => {}
+                ("String" | "Int" | "Float" | "Boolean" | "ID", _) => {
+                    let msg = format!(
+                        "Expected value of type \"{}\", found {}.",
+                        t.name,
+                        value_string(v)
+                    );
+                    self.err(CODE, msg, vec![]);
+                }
+                _ => {}
+            },
+            Kind::Enum => match v {
+                Value::Enum(e) => {
+                    if !t.enum_values.iter().any(|x| &**x == *e) {
+                        let msg = format!("Value \"{}\" does not exist in \"{}\" enum.", e, t.name);
+                        self.err(CODE, msg, vec![]);
+                    }
+                }
+                _ => {
+                    let msg = format!(
+                        "Enum \"{}\" cannot represent non-enum value: {}",
+                        t.name,
+                        value_string(v)
+                    );
+                    self.err(CODE, msg, vec![]);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    // VariablesInAllowedPosition
+    fn enter_variable(&mut self, name: &'x str) {
+        let (Some(scope), Some(t)) = (self.viap_scope, self.cur_in_lit()) else {
+            return;
+        };
+        let has_default = *self.in_default.last().unwrap_or(&false);
+        let one_of = self
+            .in_type
+            .len()
+            .checked_sub(2)
+            .and_then(|i| self.s.ty(self.in_type[i]))
+            .filter(|t| t.one_of)
+            .map(|t| t.name);
+        self.viap_usages
+            .entry(scope)
+            .push((name, t, has_default, one_of));
+    }
+
+    // ---- rules with more to them ----
+
+    fn unique_arguments(&mut self, r: Range, pos: u32) {
+        let args = self.d.args(r);
+        for (i, a) in args.iter().enumerate() {
+            if args[..i].iter().any(|x| x.name == a.name) {
+                continue;
+            }
+            let n = args[i..].iter().filter(|x| x.name == a.name).count();
+            if n > 1 {
+                let msg = format!("There can be only one argument named \"{}\".", a.name);
+                self.err("UniqueArgumentNames", msg, vec![pos; n]);
+            }
+        }
+    }
+
+    fn unique_directives(&mut self, r: Range) {
+        let dirs = self.d.dirs(r);
+        let mut seen: Vec<&str> = Vec::new();
+        for dir in dirs {
+            let Some(def) = self.s.directive(dir.name) else {
+                continue;
+            };
+            if def.repeatable {
+                continue;
+            }
+            if seen.contains(&dir.name) {
+                let msg = format!("Duplicate directive \"{}\"", dir.name);
+                self.err("UniqueDirectivesPerLocation", msg, vec![dir.pos]);
+                continue;
+            }
+            seen.push(dir.name);
+        }
+    }
+
+    fn single_field_subscription(&mut self, i: u32) {
+        let Some(sub) = self.s.ty(self.s.subscription) else {
+            return;
+        };
+        let op = &self.d.ops[i as usize];
+        let mut names = Vec::new();
+        let mut visited = Vec::new();
+        self.collect_fields(op.set, sub, &mut names, &mut visited);
+        if names.len() > 1 {
+            let msg = match op.name {
+                Some(n) => format!("Subscription \"{n}\" must select only one top level field."),
+                None => "Anonymous Subscription must select only one top level field.".into(),
+            };
+            self.err("SingleFieldSubscriptions", msg, vec![op.pos]);
+        }
+        for name in names {
+            if !name.starts_with("__") {
+                continue;
+            }
+            let msg = match op.name {
+                Some(n) => format!(
+                    "Subscription \"{n}\" must not select an introspection top level field."
+                ),
+                None => "Anonymous Subscription must not select an introspection top level field."
+                    .into(),
+            };
+            self.err("SingleFieldSubscriptions", msg, vec![op.pos]);
+        }
+    }
+
+    // graphql-tools' collect_fields, by field name
+    fn collect_fields(
+        &self,
+        r: Range,
+        parent: &TypeDef,
+        names: &mut Vec<&'a str>,
+        visited: &mut Vec<&'a str>,
+    ) {
+        let d = self.d;
+        for &sel in d.set(r) {
+            match sel {
+                Sel::Field(f) => push_unique(names, d.fields[f as usize].name),
+                Sel::Inline(fi) => {
+                    let fr = &d.inlines[fi as usize];
+                    if self.condition_matches(fr.cond, parent) {
+                        self.collect_fields(fr.set, parent, names, visited);
+                    }
+                }
+                Sel::Spread(si) => {
+                    let name = d.spreads[si as usize].name;
+                    if visited.contains(&name) {
+                        continue;
+                    }
+                    visited.push(name);
+                    let Some(&fi) = self.frags.get(name) else {
+                        continue;
+                    };
+                    let fr = &d.frags[fi as usize];
+                    if self.condition_matches(Some(fr.cond), parent) {
+                        self.collect_fields(fr.set, parent, names, visited);
+                    }
+                }
+            }
+        }
+    }
+
+    fn condition_matches(&self, cond: Option<&str>, parent: &TypeDef) -> bool {
+        let Some(cond) = cond else { return true };
+        let Some(ct) = self.s.type_by_name(cond) else {
+            return false;
+        };
+        if ct.name == parent.name {
+            return true;
+        }
+        match ct.kind {
+            Kind::Interface => parent.implements(ct.name),
+            Kind::Union => ct.members.contains(&parent.name),
+            _ => false,
+        }
+    }
+
+    fn no_unused_fragments(&mut self) {
+        let mut reachable: HashSet<&str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&str> =
+            self.frags_in_use.iter().copied().collect();
+        while let Some(f) = queue.pop_front() {
+            if !reachable.insert(f) {
+                continue;
+            }
+            let Some(spreads) = self.frag_spreads.get(f) else {
+                continue;
+            };
+            for s in spreads {
+                if !reachable.contains(s) {
+                    queue.push_back(s);
+                }
+            }
+        }
+        let d = self.d;
+        let mut reported: Vec<&str> = Vec::new();
+        for f in &d.frags {
+            if reachable.contains(f.name) || reported.contains(&f.name) {
+                continue;
+            }
+            reported.push(f.name);
+            let msg = format!("Fragment \"{}\" is never used.", f.name);
+            self.err("NoUnusedFragments", msg, vec![]);
+        }
+    }
+
+    // NoFragmentsCycle: a DFS from each fragment. graphql-tools only finds spreads directly in
+    // the fragment's selection set and one level below it, kept so the errors match.
+    fn no_fragments_cycle(&mut self, root: u32) {
+        enum Frame<'a> {
+            EnterFragment(u32),
+            ExitFragment(&'a str),
+            EnterSpread(u32),
+            PopSpread,
+        }
+        let d = self.d;
+        let mut path: Vec<u32> = Vec::new();
+        let mut index: FxMap<&str, usize> = FxMap::default();
+        let mut stack = vec![Frame::EnterFragment(root)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::ExitFragment(name) => {
+                    index.remove(name);
+                }
+                Frame::PopSpread => {
+                    path.pop();
+                }
+                Frame::EnterFragment(fi) => {
+                    let f = &d.frags[fi as usize];
+                    if !self.cycle_visited.insert(f.name) {
+                        continue;
+                    }
+                    let spreads = shallow_spreads(d, f.set);
+                    if spreads.is_empty() {
+                        continue;
+                    }
+                    index.insert(f.name, path.len());
+                    stack.push(Frame::ExitFragment(f.name));
+                    for s in spreads.into_iter().rev() {
+                        stack.push(Frame::EnterSpread(s));
+                    }
+                }
+                Frame::EnterSpread(si) => {
+                    let name = d.spreads[si as usize].name;
+                    match index.get(name) {
+                        None => {
+                            if let Some(&fi) = self.frags.get(name) {
+                                path.push(si);
+                                stack.push(Frame::PopSpread);
+                                stack.push(Frame::EnterFragment(fi));
+                            }
+                        }
+                        Some(&at) => {
+                            path.push(si);
+                            let cycle = &path[at..];
+                            let via: Vec<String> = cycle[..cycle.len() - 1]
+                                .iter()
+                                .map(|&s| format!("\"{}\"", d.spreads[s as usize].name))
+                                .collect();
+                            let locs = cycle.iter().map(|&s| d.spreads[s as usize].pos).collect();
+                            let msg = if via.is_empty() {
+                                format!("Cannot spread fragment \"{name}\" within itself.")
+                            } else {
+                                format!(
+                                    "Cannot spread fragment \"{name}\" within itself via {}.",
+                                    via.join(", ")
+                                )
+                            };
+                            self.err("NoFragmentsCycle", msg, locs);
+                            path.pop();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn reach_vars(&self, from: Scope<'a>, visited: &mut Vec<Scope<'a>>, out: &mut Vec<&'a str>) {
+        if visited.contains(&from) {
+            return;
+        }
+        visited.push(from);
+        if let Some(used) = self.used.get(from) {
+            for v in used {
+                push_unique(out, v);
+            }
+        }
+        if let Some(spreads) = self.var_spreads.get(from) {
+            for s in spreads {
+                self.reach_vars(Scope::Frag(s), visited, out);
+            }
+        }
+    }
+
+    fn no_unused_variables(&mut self) {
+        let mut errs = Vec::new();
+        for (op, defined) in &self.defined {
+            let mut used = Vec::new();
+            self.reach_vars(Scope::Op(*op), &mut Vec::new(), &mut used);
+            for v in defined.iter().filter(|v| !used.contains(v)) {
+                errs.push(match op {
+                    Some(op) => format!("Variable \"${v}\" is never used in operation \"{op}\"."),
+                    None => format!("Variable \"${v}\" is never used."),
+                });
+            }
+        }
+        for msg in errs {
+            self.err("NoUnusedVariables", msg, vec![]);
+        }
+    }
+
+    fn no_undefined_variables(&mut self) {
+        let mut errs = Vec::new();
+        for (op, defined) in &self.defined {
+            let mut used = Vec::new();
+            self.reach_vars(Scope::Op(*op), &mut Vec::new(), &mut used);
+            for v in used.iter().filter(|v| !defined.contains(v)) {
+                errs.push(match op {
+                    Some(op) => format!("Variable \"${v}\" is not defined by operation \"{op}\"."),
+                    None => format!("Variable \"${v}\" is not defined."),
+                });
+            }
+        }
+        for msg in errs {
+            self.err("NoUndefinedVariables", msg, vec![]);
+        }
+    }
+
+    fn variables_in_allowed_position(&mut self) {
+        let mut errs = Vec::new();
+        for (k, defs) in self.viap_defs.keys.iter().zip(&self.viap_defs.vals) {
+            self.incorrect_usages(*k, defs, &mut Vec::new(), &mut errs);
+        }
+        for (msg, pos) in errs {
+            self.err("VariablesInAllowedPosition", msg, vec![pos]);
+        }
+    }
+
+    fn incorrect_usages(
+        &self,
+        from: Scope<'a>,
+        defs: &[u32],
+        visited: &mut Vec<Scope<'a>>,
+        errs: &mut Vec<(String, u32)>,
+    ) {
+        if visited.contains(&from) {
+            return;
+        }
+        visited.push(from);
+        let d = self.d;
+        for &(name, loc, has_default, one_of) in self.viap_usages.get(from).into_iter().flatten() {
+            let Some(var) = defs
+                .iter()
+                .map(|&i| &d.vars[i as usize])
+                .find(|v| v.name == name)
+            else {
+                continue;
+            };
+            let non_null_default = var.default.as_ref().is_some_and(|v| *v != Value::Null);
+            let var_ty = match &var.ty {
+                t @ Ty::NonNull(_) => t.clone(),
+                t if non_null_default => Ty::NonNull(Box::new(t.clone())),
+                t => t.clone(),
+            };
+            let effective = match (has_default, loc) {
+                (true, Ty::NonNull(inner)) => &**inner,
+                _ => loc,
+            };
+            if !self.s.is_subtype(&var_ty, effective) {
+                errs.push((
+                    format!(
+                        "Variable \"${name}\" of type \"{var_ty}\" used in position expecting type \"{loc}\"."
+                    ),
+                    var.pos,
+                ));
+            }
+            if let Some(one_of) = one_of {
+                if !var.ty.is_non_null() {
+                    errs.push((
+                        format!(
+                            "Variable \"${name}\" is of type \"{}\" but must be non-nullable to be used for OneOf Input Object \"{one_of}\".",
+                            var.ty
+                        ),
+                        var.pos,
+                    ));
+                }
+            }
+        }
+        if let Some(spreads) = self.viap_spreads.get(from) {
+            for s in spreads {
+                self.incorrect_usages(Scope::Frag(s), defs, visited, errs);
+            }
+        }
+    }
+
+    // ---- defer rules ----
+
+    fn defer_on_root(&mut self, i: u32) {
+        let op = &self.d.ops[i as usize];
+        let (kind, root) = match op.kind {
+            OpKind::Mutation => ("mutation", self.s.mutation),
+            OpKind::Subscription => ("subscription", self.s.subscription),
+            _ => return,
+        };
+        let Some(root) = self.s.ty(root) else { return };
+        let mut visited = Vec::new();
+        if self.defer_root_walk(op.set, kind, root.name, &mut visited) {
+            self.defer_checked.extend(visited);
+        }
+    }
+
+    fn defer_root_walk(
+        &mut self,
+        r: Range,
+        kind: &str,
+        root: &str,
+        visited: &mut Vec<&'a str>,
+    ) -> bool {
+        let d = self.d;
+        let mut valid = true;
+        for &sel in d.set(r) {
+            match sel {
+                Sel::Field(_) => {}
+                Sel::Spread(si) => {
+                    let sp = &d.spreads[si as usize];
+                    if let Some(defer) = d.dirs(sp.dirs).iter().find(|x| x.name == "defer") {
+                        valid = false;
+                        self.defer_root_error(defer.pos, kind, root);
+                    }
+                    if visited.contains(&sp.name) {
+                        continue;
+                    }
+                    visited.push(sp.name);
+                    let Some(&fi) = self.frags.get(sp.name) else {
+                        continue;
+                    };
+                    if !self.defer_checked.contains(sp.name) {
+                        let set = d.frags[fi as usize].set;
+                        valid = self.defer_root_walk(set, kind, root, visited) && valid;
+                    }
+                }
+                Sel::Inline(ii) => {
+                    let fr = &d.inlines[ii as usize];
+                    if let Some(defer) = d.dirs(fr.dirs).iter().find(|x| x.name == "defer") {
+                        valid = false;
+                        self.defer_root_error(defer.pos, kind, root);
+                    }
+                    valid = self.defer_root_walk(fr.set, kind, root, visited) && valid;
+                }
+            }
+        }
+        valid
+    }
+
+    fn defer_root_error(&mut self, pos: u32, kind: &str, root: &str) {
+        let msg = format!("Defer directive cannot be used on root {kind} type \"{root}\".");
+        self.err("DeferDirectiveOnRootField", msg, vec![pos]);
+    }
+
+    fn defer_in_subscription(&mut self, r: Range, at_root: bool) {
+        let d = self.d;
+        for &sel in d.set(r) {
+            for dir in d.sel_dirs(sel) {
+                let never = d
+                    .args(dir.args)
+                    .iter()
+                    .any(|a| a.name == "if" && a.value == Value::Bool(false));
+                if dir.name == "defer" && !at_root && !never {
+                    self.err(
+                        "DEFER_IN_SUBSCRIPTION",
+                        "`@defer` is not supported in subscriptions.".into(),
+                        vec![dir.pos],
+                    );
+                }
+            }
+            match sel {
+                Sel::Field(f) => self.defer_in_subscription(d.fields[f as usize].set, false),
+                Sel::Inline(f) => self.defer_in_subscription(d.inlines[f as usize].set, at_root),
+                Sel::Spread(s) => {
+                    let name = d.spreads[s as usize].name;
+                    if !self.defer_walked.insert((name, at_root)) {
+                        continue;
+                    }
+                    if let Some(&fi) = self.frags.get(name) {
+                        self.defer_in_subscription(d.frags[fi as usize].set, at_root);
+                    }
+                }
+            }
+        }
+    }
+
+    fn defer_label(&mut self, di: u32) {
+        let d = self.d;
+        let dir = &d.dirs[di as usize];
+        let Some(arg) = d.args(dir.args).iter().find(|a| a.name == "label") else {
+            return;
+        };
+        match &arg.value {
+            Value::Null => {}
+            Value::Str(raw) => {
+                let label = unquote(raw);
+                match self.defer_labels.get(&*label) {
+                    Some(&known) => self.err(
+                        "DeferDirectiveLabel",
+                        "Value for argument \"defer(label:)\" must be unique across all Defer directive usages.".into(),
+                        vec![known, dir.pos],
+                    ),
+                    None => {
+                        self.defer_labels.insert(label.into_owned(), dir.pos);
+                    }
+                }
+            }
+            _ => self.err(
+                "DeferDirectiveLabel",
+                "Argument \"@defer(label:)\" must be a static string.".into(),
+                vec![dir.pos],
+            ),
+        }
+    }
+
+    // ---- the router's limits ----
+
+    fn node_set(&self, n: Node) -> Option<Range> {
+        let d = self.d;
+        Some(match n {
+            Node::Op(i) => d.ops[i as usize].set,
+            Node::Frag(i) => d.frags[i as usize].set,
+            Node::Sel(Sel::Field(i)) => d.fields[i as usize].set,
+            Node::Sel(Sel::Inline(i)) => d.inlines[i as usize].set,
+            Node::Sel(Sel::Spread(_)) => return None,
+        })
+    }
+
+    fn node_dirs(&self, n: Node) -> usize {
+        let d = self.d;
+        let r = match n {
+            Node::Op(i) => d.ops[i as usize].dirs,
+            Node::Frag(i) => d.frags[i as usize].dirs,
+            Node::Sel(s) => return d.sel_dirs(s).len(),
+        };
+        (r.1 - r.0) as usize
+    }
+
+    fn max_depth(&mut self, cfg: &MaxDepth) {
+        let mut visited = FxMap::default();
+        let d = self.d;
+        for &def in &d.defs {
+            let Def::Op(i) = def else { continue };
+            if self
+                .count_depth(cfg, &mut visited, Node::Op(i), None)
+                .is_err()
+            {
+                self.err(
+                    "MAX_DEPTH_EXCEEDED",
+                    "Query depth limit exceeded.".into(),
+                    vec![],
+                );
+            }
+        }
+    }
+
+    fn count_depth(
+        &self,
+        cfg: &MaxDepth,
+        visited: &mut FxMap<&'a str, Visited>,
+        node: Node,
+        parent_depth: Option<usize>,
+    ) -> Result<usize, ()> {
+        let d = self.d;
+        let check = |n: usize| if n > cfg.n { Err(()) } else { Ok(n) };
+        if cfg.ignore_introspection {
+            if let Node::Sel(Sel::Field(f)) = node {
+                if matches!(d.fields[f as usize].name, "__schema" | "__type") {
+                    return Ok(0);
+                }
+            }
+        }
+        let mut parent_depth = parent_depth.unwrap_or(0);
+        let mut depth = check(parent_depth)?;
+        if let Some(r) = self.node_set(node) {
+            for &child in d.set(r) {
+                let inc = if cfg.flatten_fragments && !matches!(child, Sel::Field(_)) {
+                    0
+                } else {
+                    1
+                };
+                let c =
+                    self.count_depth(cfg, visited, Node::Sel(child), Some(parent_depth + inc))?;
+                depth = depth.max(c);
+            }
+        }
+        let Node::Sel(Sel::Spread(si)) = node else {
+            return Ok(depth);
+        };
+        if !cfg.flatten_fragments {
+            parent_depth += 1;
+        }
+        let name = d.spreads[si as usize].name;
+        match visited.get(name) {
+            Some(Visited::Counted(n)) => return check(parent_depth + n),
+            Some(Visited::Visiting) => return Ok(depth),
+            None => {}
+        }
+        visited.insert(name, Visited::Visiting);
+        if let Some(&fi) = self.frags.get(name) {
+            let fd = self.count_depth(cfg, visited, Node::Frag(fi), Some(0))?;
+            visited.insert(name, Visited::Counted(fd));
+            depth = depth.max(check(parent_depth + fd)?);
+        }
+        Ok(depth)
+    }
+
+    // MaxDirectivesRule and MaxAliasesRule count the same way
+    fn max_count(&mut self, n: usize, code: &'static str, msg: &str, aliases: bool) {
+        let mut visited = FxMap::default();
+        let d = self.d;
+        for &def in &d.defs {
+            let Def::Op(i) = def else { continue };
+            if self.count(n, aliases, &mut visited, Node::Op(i)).is_err() {
+                self.err(code, msg.into(), vec![]);
+            }
+        }
+    }
+
+    fn count(
+        &self,
+        n: usize,
+        aliases: bool,
+        visited: &mut FxMap<&'a str, Visited>,
+        node: Node,
+    ) -> Result<usize, ()> {
+        let d = self.d;
+        let check = |c: usize| if c > n { Err(()) } else { Ok(c) };
+        let own = if aliases {
+            match node {
+                Node::Sel(Sel::Field(f)) => d.fields[f as usize].alias.is_some() as usize,
+                _ => 0,
+            }
+        } else {
+            self.node_dirs(node)
+        };
+        let mut total = 0;
+        if !aliases || own > 0 {
+            total = check(own)?;
+        }
+        if let Some(r) = self.node_set(node) {
+            for &child in d.set(r) {
+                let c = self.count(n, aliases, visited, Node::Sel(child))?;
+                total = check(total + c)?;
+            }
+        }
+        let Node::Sel(Sel::Spread(si)) = node else {
+            return Ok(total);
+        };
+        let name = d.spreads[si as usize].name;
+        match visited.get(name) {
+            Some(Visited::Counted(c)) => return check(total + c),
+            Some(Visited::Visiting) => return Ok(total),
+            None => {}
+        }
+        visited.insert(name, Visited::Visiting);
+        if let Some(&fi) = self.frags.get(name) {
+            let c = self.count(n, aliases, visited, Node::Frag(fi))?;
+            visited.insert(name, Visited::Counted(c));
+            total = check(total + c)?;
+        }
+        Ok(total)
+    }
+
+    fn max_defers(&mut self, n: usize) {
+        let mut cache = FxMap::default();
+        let d = self.d;
+        for &def in &d.defs {
+            let Def::Op(i) = def else { continue };
+            let mut crossed = None;
+            self.count_defers(n, &mut cache, d.ops[i as usize].set, 0, &mut crossed);
+            if let Some(at) = crossed {
+                self.err(
+                    "MAX_DEFERS_EXCEEDED",
+                    "Defer limit exceeded.".into(),
+                    vec![at],
+                );
+            }
+        }
+    }
+
+    fn count_defers(
+        &self,
+        n: usize,
+        cache: &mut FxMap<&'a str, Visited>,
+        r: Range,
+        mut total: usize,
+        crossed: &mut Option<u32>,
+    ) -> usize {
+        let d = self.d;
+        let add = |total: usize, c: usize, at: u32, crossed: &mut Option<u32>| {
+            let t = total.saturating_add(c);
+            if crossed.is_none() && t > n {
+                *crossed = Some(at);
+            }
+            t
+        };
+        for &sel in d.set(r) {
+            match sel {
+                Sel::Field(f) => {
+                    total = self.count_defers(n, cache, d.fields[f as usize].set, total, crossed);
+                }
+                Sel::Inline(ii) => {
+                    let fr = &d.inlines[ii as usize];
+                    match defer_of(d, fr.dirs) {
+                        Some((pos, true)) => {
+                            let inside = self.count_defers(n, cache, fr.set, 0, &mut None);
+                            let planned = inside.saturating_mul(2).saturating_add(1);
+                            total = add(total, planned, pos, crossed);
+                        }
+                        defer => {
+                            if let Some((pos, _)) = defer {
+                                total = add(total, 1, pos, crossed);
+                            }
+                            total = self.count_defers(n, cache, fr.set, total, crossed);
+                        }
+                    }
+                }
+                Sel::Spread(si) => {
+                    let sp = &d.spreads[si as usize];
+                    let inside = self.fragment_defers(n, cache, sp.name);
+                    match defer_of(d, sp.dirs) {
+                        Some((pos, true)) => {
+                            let planned = inside.saturating_mul(2).saturating_add(1);
+                            total = add(total, planned, pos, crossed);
+                        }
+                        defer => {
+                            if let Some((pos, _)) = defer {
+                                total = add(total, 1, pos, crossed);
+                            }
+                            total = add(total, inside, sp.pos, crossed);
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    fn fragment_defers(&self, n: usize, cache: &mut FxMap<&'a str, Visited>, name: &str) -> usize {
+        let Some((&name, &fi)) = self.frags.get_key_value(name) else {
+            return 0;
+        };
+        match cache.get(name) {
+            Some(Visited::Counted(c)) => return *c,
+            Some(Visited::Visiting) => return 0,
+            None => {}
+        }
+        cache.insert(name, Visited::Visiting);
+        let c = self.count_defers(n, cache, self.d.frags[fi as usize].set, 0, &mut None);
+        cache.insert(name, Visited::Counted(c));
+        c
+    }
 }
 
-#[test]
-fn cyclic_fragment_should_never_loop() {
-    use crate::validation::rules::default_rules_validation_plan;
-    use crate::validation::test_utils::*;
-
-    let mut default_plan = default_rules_validation_plan();
-    let errors = test_operation_with_schema(
-        "
-        {
-          dog {
-            nickname
-            ...bark
-            ...parents
-          }
-        }
-
-        fragment bark on Dog {
-          barkVolume
-          ...parents
-        }
-
-        fragment parents on Dog {
-          mother {
-            ...bark
-          }
-        }
-
-    ",
-        TEST_SCHEMA,
-        &mut default_plan,
-    );
-
-    let messages = get_messages(&errors);
-    assert_eq!(errors[0].error_code, "NoFragmentsCycle");
-    assert_eq!(messages.len(), 1);
-    assert_eq!(
-        messages,
-        vec!["Cannot spread fragment \"bark\" within itself via \"parents\"."]
-    )
+/// The first `@defer` in a directive list: where it is and whether its `if` is a variable.
+fn defer_of(d: &Doc, r: Range) -> Option<(u32, bool)> {
+    let dir = d.dirs(r).iter().find(|x| x.name == "defer")?;
+    let conditional = d
+        .args(dir.args)
+        .iter()
+        .any(|a| a.name == "if" && matches!(a.value, Value::Var(_)));
+    Some((dir.pos, conditional))
 }
 
-#[test]
-fn simple_self_reference_fragment_should_not_loop() {
-    use crate::validation::rules::default_rules_validation_plan;
-    use crate::validation::test_utils::*;
-
-    let mut default_plan = default_rules_validation_plan();
-    let errors = test_operation_with_schema(
-        "
-        query dog {
-          dog {
-            ...DogFields
-          }
+// graphql-tools' get_recursive_fragment_spreads: spreads right in the set, and the ones right
+// in each child's set, no deeper
+fn shallow_spreads(d: &Doc, r: Range) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &sel in d.set(r) {
+        let child = match sel {
+            Sel::Spread(s) => {
+                out.push(s);
+                continue;
+            }
+            Sel::Field(f) => d.fields[f as usize].set,
+            Sel::Inline(f) => d.inlines[f as usize].set,
+        };
+        for &c in d.set(child) {
+            if let Sel::Spread(s) = c {
+                out.push(s);
+            }
         }
-
-        fragment DogFields on Dog {
-          mother {
-            ...DogFields
-          }
-          father {
-            ...DogFields
-          }
-        }
-    ",
-        TEST_SCHEMA,
-        &mut default_plan,
-    );
-
-    let messages = get_messages(&errors);
-    assert_eq!(messages.len(), 2);
-    assert_eq!(
-        messages,
-        vec![
-            "Cannot spread fragment \"DogFields\" within itself.",
-            "Cannot spread fragment \"DogFields\" within itself."
-        ]
-    )
-}
-
-#[test]
-fn fragment_loop_through_multiple_frags() {
-    use crate::validation::rules::default_rules_validation_plan;
-    use crate::validation::test_utils::*;
-
-    let mut default_plan = default_rules_validation_plan();
-    let errors = test_operation_with_schema(
-        "
-        query dog {
-          dog {
-            ...DogFields1
-          }
-        }
-
-        fragment DogFields1 on Dog {
-          barks
-          ...DogFields2
-        }
-
-        fragment DogFields2 on Dog {
-          barkVolume
-          ...DogFields3
-        }
-
-        fragment DogFields3 on Dog {
-          name
-          ...DogFields1
-        }
-    ",
-        TEST_SCHEMA,
-        &mut default_plan,
-    );
-
-    let messages = get_messages(&errors);
-    assert_eq!(messages.len(), 1);
-    assert_eq!(
-        messages,
-        vec![
-      "Cannot spread fragment \"DogFields1\" within itself via \"DogFields2\", \"DogFields3\"."
-    ]
-    )
+    }
+    out
 }

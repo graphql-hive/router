@@ -2,29 +2,11 @@
 name = "graphql-tools"
 version = "0.5.15"
 edition = "2021"
-description = "Tools for working with GraphQL in Rust"
+description = "GraphQL operation and schema documents that borrow from their text, and operation validation"
 license = "MIT"
 publish = true
 repository = "https://github.com/graphql-hive/router"
 homepage = "https://github.com/graphql-hive/router"
 authors = ["The Guild"]
 
-[[bench]]
-name = "parser"
-harness = false
-
 [dependencies]
-lazy_static = { workspace = true }
-serde = { version = "1.0.200", features = ["derive"] }
-serde_json = "1.0"
-serde_with = "3.21.0"
-combine = { workspace = true }
-thiserror = { workspace = true }
-itoa = "1.0.17"
-ryu = "1.0.22"
-xxhash-rust = { workspace = true }
-
-[dev-dependencies]
-criterion = { workspace = true, features = ["html_reports"] }
-pretty_assertions = "1.0.0"
-insta = { workspace = true }

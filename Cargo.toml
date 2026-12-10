@@ -2,7 +2,6 @@
 members = [
   "lib/node-addon",
   "lib/graphql-tools",
-  "lib/graphql-doc",
   "lib/hive-console-sdk",
   "bin/dev-cli",
   "bin/router",

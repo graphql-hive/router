@@ -17,7 +17,7 @@ pub mod plugins;
 pub mod query_planner;
 mod schema_state;
 pub mod schemas;
-pub use hive_graphql_doc::sdl;
+pub use graphql_tools::sdl;
 mod shared_state;
 mod storage;
 mod supergraph;
