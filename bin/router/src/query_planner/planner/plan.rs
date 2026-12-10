@@ -2319,35 +2319,49 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Can `sel` on `t` be fetched starting in `sg`, hopping through keys?
     fn reachable(&self, t: TypeId, sel: &KeySel, sg: Sg) -> bool {
         let s = self.s;
-        let fields = sel.fields.iter().all(|(n, sub)| {
-            if *n == s.typename {
-                return true;
-            }
-            let Some(f) = s.field(t, *n) else {
-                return false;
-            };
-            let ret = s.fields[f as usize].ret;
-            let trivial = sub.fields.is_empty() && sub.on.is_empty();
-            if s.owns(f, sg) {
-                return trivial || self.reachable(ret, sub, sg);
-            }
-            // abstract: only to an interface object, which takes the interface
-            let keyed = (s.is_object(t) || s.owners(f).iter().any(|&g| s.is_iobj(t, g)))
-                && s.owners(f).iter().any(|&g| {
-                    self.key_for(t, g, sg).is_some() && (trivial || self.reachable(ret, sub, g))
-                });
-            keyed
-                || s.is_object(t)
-                    && self
-                        .hop1(t, s.owners(f), sg)
-                        .is_some_and(|(g, _)| trivial || self.reachable(ret, sub, g))
-        });
-        fields
+        sel.fields
+            .iter()
+            .all(|(n, sub)| self.field_reachable(t, *n, sub, sg))
             && sel.on.iter().all(|(tn, sub)| {
                 s.type_of_name
                     .get(tn)
                     .is_some_and(|&u| self.reachable(u, sub, sg))
             })
+    }
+
+    /// `reachable` for one field `n { sub }` on `t`.
+    fn field_reachable(&self, t: TypeId, n: u32, sub: &KeySel, sg: Sg) -> bool {
+        let s = self.s;
+        if n == s.typename {
+            return true;
+        }
+        let Some(f) = s.field(t, n) else {
+            return false;
+        };
+        let ret = s.fields[f as usize].ret;
+        let trivial = sub.fields.is_empty() && sub.on.is_empty();
+        if s.owns(f, sg) {
+            return trivial || self.reachable(ret, sub, sg);
+        }
+        // abstract: only to an interface object, which takes the interface
+        let keyed = (s.is_object(t) || s.owners(f).iter().any(|&g| s.is_iobj(t, g)))
+            && s.owners(f).iter().any(|&g| {
+                self.key_for(t, g, sg).is_some() && (trivial || self.reachable(ret, sub, g))
+            });
+        if keyed {
+            return true;
+        }
+        if s.is_object(t) {
+            return self
+                .hop1(t, s.owners(f), sg)
+                .is_some_and(|(g, _)| trivial || self.reachable(ret, sub, g));
+        }
+        // else each of its objects here, by its own keys (`req_split`)
+        s.ty(t)
+            .possible
+            .iter()
+            .filter(|&&(_, g)| g == sg)
+            .all(|&(x, _)| self.field_reachable(x, n, sub, sg))
     }
 
     fn walk_set(&mut self, c: Ctx, set: u32) {

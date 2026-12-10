@@ -1776,3 +1776,50 @@ fn added_field_merges_with_written_one_when_root_has_args() -> Result<(), Box<dy
     ");
     Ok(())
 }
+
+/// `price` needs `item { name }`, where `name` on the `Item` interface isn't `b`'s, but each
+/// member's is reachable by its key: `item`'s keys come with the products from `b`, no
+/// second `b` fetch for them
+#[test]
+fn requires_abstract_input_reached_through_members() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(r#"{ products { price } }"#);
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/issues/requires-abstract-members.supergraph.graphql",
+        document,
+    )?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] c               [0]
+      [2] a               [0], [1]
+
+    [0] b
+      out
+        {
+          products {
+            __typename
+            id
+            item { __typename ... on Book { __typename id } ... on Movie { __typename id } }
+          }
+        }
+
+    [1] c   after [0]
+      merge
+        products.@.item
+      in
+        ... on Book { __typename id } ... on Movie { __typename id }
+      out
+        ... on Book { name } ... on Movie { name }
+
+    [2] a   after [0], [1]
+      merge
+        products.@
+      in
+        ... on Product { __typename id item { __typename name } }
+      out
+        ... on Product { price }
+    ");
+    Ok(())
+}
