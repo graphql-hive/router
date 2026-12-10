@@ -205,9 +205,9 @@ impl RouterBuilder {
     ///
     /// Doesn't install a rustls crypto provider either. There's one per process, so the
     /// application picks it, before calling this:
-    /// [`init_rustls_crypto_provider`](crate::init_rustls_crypto_provider) installs AWS-LC,
-    /// the one the router's binary uses. Fails with [`RouterBuildError::NoCryptoProvider`]
-    /// when there's none.
+    /// [`init_rustls_crypto_provider`](crate::init_rustls_crypto_provider) installs the one
+    /// this crate is built with, which is AWS-LC unless the `ring` feature replaces the default
+    /// ones. Fails with [`RouterBuildError::NoCryptoProvider`] when there's none.
     ///
     /// The supergraph isn't loaded yet when this returns, so what's wrong with it isn't
     /// reported here: see [`Router::is_ready`]. One case is specific to a router that runs
@@ -220,8 +220,8 @@ impl RouterBuilder {
         let tokio_handle =
             tokio::runtime::Handle::try_current().map_err(|_| RouterBuildError::NoTokioRuntime)?;
         // The router sets up TLS for its subgraph clients even when no subgraph uses it.
-        // Without a provider, rustls panics on the first of those: the router's dependencies
-        // enable both of its providers, so it can't pick one by itself.
+        // Without a provider, rustls panics on the first of those: a default build has both of
+        // its providers in it, so it can't pick one by itself.
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             return Err(RouterBuildError::NoCryptoProvider);
         }

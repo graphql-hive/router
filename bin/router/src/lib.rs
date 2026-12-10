@@ -1,6 +1,11 @@
 // Needed because of ntex's way of defining middlewares
 #![recursion_limit = "256"]
 
+#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+compile_error!(
+    "hive-router needs a crypto backend: enable its `aws-lc-rs` feature (on by default) or its `ring` feature"
+);
+
 mod allocator;
 pub mod anonymize;
 pub mod background_tasks;
@@ -1061,7 +1066,8 @@ pub fn configure_ntex_app(
 /// Initializes the rustls cryptographic provider for the entire process.
 ///
 /// Rustls requires a cryptographic provider to be set as the default before any TLS operations occur.
-/// Installs AWS-LC, as `ring` is no longer maintained.
+/// Installs the one the crate is built with: AWS-LC, with the `aws-lc-rs` feature, which is on by
+/// default, and `ring` with the `ring` feature alone.
 ///
 /// This function should be called early in the application startup, before any rustls-based TLS
 /// connections are established.
@@ -1077,10 +1083,12 @@ pub fn configure_ntex_app(
 ///
 /// This function does not return an error. If the provider is already installed, it logs a warning.
 pub fn init_rustls_crypto_provider() {
-    if rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .is_err()
-    {
+    #[cfg(feature = "aws-lc-rs")]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(not(feature = "aws-lc-rs"))]
+    let provider = rustls::crypto::ring::default_provider();
+
+    if provider.install_default().is_err() {
         error!(target: targets::TLS, "rustls crypto provider already installed, ignoring");
     }
 }

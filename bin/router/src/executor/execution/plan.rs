@@ -3017,7 +3017,7 @@ mod tests {
 
     #[test]
     fn prepare_batch_fetch_job_state_deduplicates_shared_variable_payloads() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::init_rustls_crypto_provider();
         let subgraph_endpoint_map = HashMap::from([(
             "inventory".to_string(),
             "http://example.com/graphql".parse().unwrap(),
@@ -3201,7 +3201,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_parallel_jobs_in_parallel() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::init_rustls_crypto_provider();
         let mut subgraph_a = mockito::Server::new_async().await;
         let mut subgraph_b = mockito::Server::new_async().await;
         let data = crate::executor::response::value::Value::Null;
