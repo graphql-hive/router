@@ -1847,14 +1847,16 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.typed_exact = std::mem::take(&mut self.clashed_exact);
         // drop the fetches at clashed paths and everything below them
         let n = self.fetches.len();
-        let mut dead = vec![false; n];
-        for f in 0..n {
-            let x = &self.fetches[f];
-            dead[f] = x.is_entity()
-                && self
-                    .typed_exact
-                    .contains_key(&self.paths.plain[x.path as usize]);
-        }
+        let mut dead: Vec<bool> = self
+            .fetches
+            .iter()
+            .map(|x| {
+                x.is_entity()
+                    && self
+                        .typed_exact
+                        .contains_key(&self.paths.plain[x.path as usize])
+            })
+            .collect();
         // and what hangs under them or reads from them (a @requires input from another
         // branch): those are placed again too, so they read from the new fetches
         let mut changed = true;
