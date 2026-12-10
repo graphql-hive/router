@@ -16,6 +16,8 @@ pub struct ConsumerSchema {
     pub hash: u64,
     // before `_text`: dropped first
     sdl: crate::sdl::Document<'static>,
+    /// type name -> its definition's index in `sdl.defs`, the first definition of a name
+    type_index: crate::query_planner::planner::lex::FxMap<&'static str, usize>,
     _text: Arc<str>,
 }
 
@@ -43,10 +45,19 @@ impl ConsumerSchema {
         let src: &'static str = unsafe { &*(text.as_ref() as *const str) };
         let supergraph_sdl = crate::sdl::parse(src).expect("a printed schema reads back");
         let sdl = build::consumer_document(&supergraph_sdl, defer);
+        let mut type_index = crate::query_planner::planner::lex::FxMap::default();
+        for (i, def) in sdl.defs.iter().enumerate() {
+            if let crate::sdl::Def::Type(t) = def {
+                if !t.extend {
+                    type_index.entry(t.name).or_insert(i);
+                }
+            }
+        }
         Self {
             document,
             hash,
             sdl,
+            type_index,
             _text: text,
         }
     }
@@ -54,6 +65,14 @@ impl ConsumerSchema {
     /// The consumer schema as [`crate::sdl`] reads it
     pub fn sdl(&self) -> &crate::sdl::Document<'_> {
         &self.sdl
+    }
+
+    /// The first definition of a type by that name, extensions left out
+    pub fn type_by_name(&self, name: &str) -> Option<&crate::sdl::TypeDef<'_>> {
+        match &self.sdl.defs[*self.type_index.get(name)?] {
+            crate::sdl::Def::Type(t) => Some(t),
+            _ => None,
+        }
     }
 
     fn create_consumer_schema(supergraph: &Document, defer: bool) -> Document {

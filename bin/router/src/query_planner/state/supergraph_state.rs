@@ -1378,6 +1378,16 @@ impl<'a, T: input::Text<'a>> From<&input::Type<'a, T>> for TypeNode {
     }
 }
 
+impl From<&crate::sdl::Ty> for TypeNode {
+    fn from(ty: &crate::sdl::Ty) -> Self {
+        match ty {
+            crate::sdl::Ty::List(inner) => TypeNode::List(Box::new(inner.as_ref().into())),
+            crate::sdl::Ty::NonNull(inner) => TypeNode::NonNull(Box::new(inner.as_ref().into())),
+            crate::sdl::Ty::Named(name) => TypeNode::Named(name.to_string()),
+        }
+    }
+}
+
 impl TryFrom<&str> for TypeNode {
     type Error = &'static str;
 

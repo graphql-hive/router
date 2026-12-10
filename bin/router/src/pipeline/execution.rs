@@ -777,7 +777,7 @@ pub(crate) fn introspection_body(
     variables: Arc<CoerceVariablesPayload>,
 ) -> Option<bytes::Bytes> {
     let ctx = IntrospectionContext {
-        schema: Arc::clone(&supergraph.snapshot.consumer_schema.document),
+        schema: Arc::clone(&supergraph.snapshot.consumer_schema),
         metadata: Arc::clone(&supergraph.snapshot.metadata),
         variables,
     };

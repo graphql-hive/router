@@ -112,6 +112,25 @@ impl<'a> Document<'a> {
             _ => None,
         })
     }
+
+    /// The type definitions, extensions left out
+    pub fn type_defs(&self) -> impl Iterator<Item = &TypeDef<'a>> {
+        self.types().filter(|t| !t.extend)
+    }
+
+    /// The root type of `op` (`query`, `mutation`, `subscription`): the first schema
+    /// definition naming one, else the first object type called `fallback` (`Query`, ...)
+    pub fn root_type(&self, op: &str, fallback: &str) -> Option<&'a str> {
+        let named = self.defs.iter().find_map(|d| match d {
+            Def::Schema(s) if !s.extend => s.ops.iter().find(|(o, _)| *o == op).map(|(_, t)| *t),
+            _ => None,
+        });
+        named.or_else(|| {
+            self.type_defs()
+                .find(|t| t.kind == Kind::Object && t.name == fallback)
+                .map(|t| t.name)
+        })
+    }
 }
 
 /// The text of a string token: quotes off, escapes and block indentation worked out

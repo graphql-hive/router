@@ -193,9 +193,9 @@ impl Schema {
             }
         };
         let (q, m, sub) = (
-            object(root_type(doc, "query", "Query")),
-            object(root_type(doc, "mutation", "Mutation")),
-            object(root_type(doc, "subscription", "Subscription")),
+            object(doc.root_type("query", "Query")),
+            object(doc.root_type("mutation", "Mutation")),
+            object(doc.root_type("subscription", "Subscription")),
         );
         s.query = q;
         s.mutation = m;
@@ -281,20 +281,6 @@ pub fn has_sub_type(abs: &TypeDef, other: &TypeDef) -> bool {
         Kind::Union => abs.members.contains(&other.name),
         _ => false,
     }
-}
-
-/// graphql-tools' root type lookup: the first schema definition naming one, else the first
-/// object type called `fallback`
-fn root_type<'a>(doc: &sdl::Document<'a>, op: &str, fallback: &str) -> Option<&'a str> {
-    let named = doc.defs.iter().find_map(|d| match d {
-        sdl::Def::Schema(s) if !s.extend => s.ops.iter().find(|(o, _)| *o == op).map(|(_, t)| *t),
-        _ => None,
-    });
-    named.or_else(|| {
-        doc.types()
-            .find(|t| !t.extend && t.kind == sdl::Kind::Object && t.name == fallback)
-            .map(|t| t.name)
-    })
 }
 
 fn loc(l: &str) -> Option<Loc> {

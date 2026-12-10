@@ -9,10 +9,7 @@ use crate::query_planner::{
         supergraph_state::{OperationKind, TypeNode},
     },
 };
-use graphql_tools::parser::{
-    query::Type,
-    schema::{Definition, TypeDefinition},
-};
+use crate::sdl::{self, Kind, Ty};
 
 /// An input object type.
 #[derive(Debug)]
@@ -199,99 +196,66 @@ impl SchemaWithMetadata for ConsumerSchema {
         let mut interface_types: HashSet<String> = HashSet::default();
         let mut input_objects: HashMap<String, InputObjectInfo> = HashMap::default();
 
-        for definition in &self.document.definitions {
-            match definition {
-                Definition::TypeDefinition(TypeDefinition::Enum(enum_type)) => {
-                    let name = enum_type.name.to_string();
-
-                    let mut values = HashSet::default();
-                    for enum_value in &enum_type.values {
-                        values.insert(enum_value.name.to_string());
-                    }
+        let doc = self.sdl();
+        for t in doc.type_defs() {
+            let name = t.name.to_string();
+            match t.kind {
+                Kind::Enum => {
+                    let values = t.values.iter().map(|v| v.name.to_string()).collect();
                     enum_values.insert(name, values);
                 }
-                Definition::TypeDefinition(TypeDefinition::Object(object_type)) => {
-                    let name = object_type.name.to_string();
+                Kind::Object => {
                     object_types.insert(name.clone());
-                    let fields = type_fields.entry(name).or_default();
-                    for field in &object_type.fields {
-                        let field_type_name = field.field_type.type_name();
-                        fields.insert(
-                            field.name.to_string(),
-                            FieldTypeInfo {
-                                output_type_name: field_type_name,
-                                nullability: field.field_type.field_nullability(),
-                            },
-                        );
-                    }
-
-                    for interface in &object_type.implements_interfaces {
-                        let interface_name = interface.to_string();
-                        let possible_types_entry =
-                            first_possible_types.entry(interface_name).or_default();
-                        possible_types_entry.push(object_type.name.to_string());
+                    type_fields
+                        .entry(name)
+                        .or_default()
+                        .extend(fields(&t.fields));
+                    for interface in &t.interfaces {
+                        let entry = first_possible_types
+                            .entry(interface.to_string())
+                            .or_default();
+                        entry.push(t.name.to_string());
                     }
                 }
-                Definition::TypeDefinition(TypeDefinition::Interface(interface_type)) => {
-                    let name = interface_type.name.to_string();
+                Kind::Interface => {
                     interface_types.insert(name.clone());
-                    let mut fields = HashMap::default();
-                    for field in &interface_type.fields {
-                        let field_type_name = field.field_type.type_name();
-                        fields.insert(
-                            field.name.to_string(),
-                            FieldTypeInfo {
-                                output_type_name: field_type_name,
-                                nullability: field.field_type.field_nullability(),
-                            },
-                        );
-                    }
-                    type_fields.insert(name, fields);
-                    for interface_name in &interface_type.implements_interfaces {
-                        let interface_name = interface_name.to_string();
-                        let possible_types_entry =
-                            first_possible_types.entry(interface_name).or_default();
-                        possible_types_entry.push(interface_type.name.to_string());
+                    type_fields.insert(name, fields(&t.fields).collect());
+                    for interface in &t.interfaces {
+                        let entry = first_possible_types
+                            .entry(interface.to_string())
+                            .or_default();
+                        entry.push(t.name.to_string());
                     }
                 }
-                Definition::TypeDefinition(TypeDefinition::Union(union_type)) => {
-                    let name = union_type.name.to_string();
+                Kind::Union => {
                     union_types.insert(name.clone());
-                    let mut types = vec![];
-                    for member in &union_type.types {
-                        types.push(member.to_string());
-                    }
-                    first_possible_types.insert(name, types);
+                    let members = t.members.iter().map(|m| m.to_string()).collect();
+                    first_possible_types.insert(name, members);
                 }
-                Definition::TypeDefinition(TypeDefinition::Scalar(scalar_type)) => {
-                    scalar_types.insert(scalar_type.name.to_string());
+                Kind::Scalar => {
+                    scalar_types.insert(name);
                 }
-                Definition::TypeDefinition(TypeDefinition::InputObject(input_object_type)) => {
-                    let fields = input_object_type
-                        .fields
+                Kind::InputObject => {
+                    let fields = t
+                        .inputs
                         .iter()
                         .map(|field| InputFieldInfo {
                             name: field.name.to_string(),
-                            field_type: (&field.value_type).into(),
-                            has_default: field.default_value.is_some(),
+                            field_type: (&field.ty).into(),
+                            has_default: field.default.is_some(),
                         })
                         .collect();
-                    let is_one_of = input_object_type
-                        .directives
-                        .iter()
-                        .any(|directive| directive.name == "oneOf");
-                    input_objects.insert(
-                        input_object_type.name.to_string(),
-                        InputObjectInfo { fields, is_one_of },
-                    );
+                    let is_one_of = t.dirs.iter().any(|d| d.name == "oneOf");
+                    input_objects.insert(name, InputObjectInfo { fields, is_one_of });
                 }
-                _ => {}
             }
         }
 
-        let query_type_name = self.document.query_type_name().cloned();
-        let mutation_type_name = self.document.mutation_type_name().cloned();
-        let subscription_type_name = self.document.subscription_type_name().cloned();
+        let query_type_name = doc.root_type("query", "Query").map(str::to_string);
+        let mutation_type_name = doc.root_type("mutation", "Mutation").map(str::to_string);
+        let subscription_type_name = doc
+            .root_type("subscription", "Subscription")
+            .map(str::to_string);
 
         let mut final_possible_types: HashMap<String, HashSet<String>> = HashMap::default();
         // Re-iterate over the possible_types
@@ -328,32 +292,25 @@ impl SchemaWithMetadata for ConsumerSchema {
     }
 }
 
-trait TypeName {
-    fn type_name(&self) -> String;
-    fn field_nullability(&self) -> FieldNullability;
+fn fields<'d>(list: &'d [sdl::Field<'_>]) -> impl Iterator<Item = (String, FieldTypeInfo)> + 'd {
+    list.iter().map(|f| {
+        (
+            f.name.to_string(),
+            FieldTypeInfo {
+                output_type_name: f.ty.inner().to_string(),
+                nullability: nullability(&f.ty),
+            },
+        )
+    })
 }
 
-impl TypeName for Type<'_, String> {
-    fn type_name(&self) -> String {
-        match self {
-            graphql_tools::parser::schema::Type::NamedType(named_type) => named_type.to_string(),
-            graphql_tools::parser::schema::Type::NonNullType(non_null_type) => {
-                non_null_type.type_name()
-            }
-            graphql_tools::parser::schema::Type::ListType(list_type) => list_type.type_name(),
-        }
-    }
-
-    fn field_nullability(&self) -> FieldNullability {
-        use graphql_tools::parser::schema::Type;
-
-        match self {
-            Type::NonNullType(inner) => match inner.as_ref() {
-                Type::ListType(item) => FieldNullability::list(true, item.field_nullability()),
-                _ => FieldNullability::leaf(true),
-            },
-            Type::ListType(item) => FieldNullability::list(false, item.field_nullability()),
-            Type::NamedType(_) => FieldNullability::leaf(false),
-        }
+fn nullability(ty: &Ty) -> FieldNullability {
+    match ty {
+        Ty::NonNull(inner) => match inner.as_ref() {
+            Ty::List(item) => FieldNullability::list(true, nullability(item)),
+            _ => FieldNullability::leaf(true),
+        },
+        Ty::List(item) => FieldNullability::list(false, nullability(item)),
+        Ty::Named(_) => FieldNullability::leaf(false),
     }
 }
