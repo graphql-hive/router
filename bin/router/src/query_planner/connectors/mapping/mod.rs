@@ -55,6 +55,7 @@ enum Step {
     Key(String),
     Optional,
     Method(Method, Option<Vec<Expr>>),
+    UnknownMethod(String, Option<Vec<Expr>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

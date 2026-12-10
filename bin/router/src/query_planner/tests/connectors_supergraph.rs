@@ -1372,7 +1372,7 @@ fn invalid_mapping_expressions_fail_load_with_coordinate_and_argument() {
         ),
         (
             "{$env.CATALOG_TOKEN}",
-            "{$env.CATALOG_TOKEN->default()}",
+            "{$env.CATALOG_TOKEN->default(1: 2)}",
             "Query.plant @http (catalog)",
             "headers[0].value",
         ),
@@ -1485,6 +1485,15 @@ fn validates_connector_urls_at_load() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn loads_supergraph_with_unknown_connector_method() {
+    let catalog = read_supergraph(CATALOG);
+    let selection = "$.items { id: sku name: label }";
+    assert!(catalog.contains(selection));
+    let document = parse_schema(&catalog.replace(selection, "$.items { id: sku name: label->id }"));
+    assert!(Planner::new_from_supergraph(&document, Default::default()).is_ok());
 }
 
 #[test]

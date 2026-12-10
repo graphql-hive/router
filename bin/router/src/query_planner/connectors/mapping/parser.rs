@@ -444,14 +444,15 @@ impl<'a> Parser<'a> {
                 let method = self
                     .ident()
                     .ok_or_else(|| self.error("expected a method name"))?;
-                let method = Method::parse(method)
-                    .ok_or_else(|| self.error(format!("unknown method '{method}'")))?;
                 let args = if self.eat("(") {
                     Some(self.list(")", depth + 1)?)
                 } else {
                     None
                 };
-                Step::Method(method, args)
+                match Method::parse(method) {
+                    Some(method) => Step::Method(method, args),
+                    None => Step::UnknownMethod(method.to_owned(), args),
+                }
             } else {
                 let before = self.offset;
                 self.trivia();

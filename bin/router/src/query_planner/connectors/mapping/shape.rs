@@ -185,6 +185,7 @@ fn shape(
                         dollar,
                         locals,
                     ),
+                    Step::UnknownMethod(_, _) => Unknown,
                 };
             }
             if let Some(fields) = fields {
@@ -433,7 +434,15 @@ impl Reads {
                         Step::Optional => {}
                         Step::Method(method, args) => {
                             path = self.method(
-                                *method,
+                                Some(*method),
+                                args.as_deref().unwrap_or_default(),
+                                path,
+                                dollar,
+                            );
+                        }
+                        Step::UnknownMethod(_, args) => {
+                            path = self.method(
+                                None,
                                 args.as_deref().unwrap_or_default(),
                                 path,
                                 dollar,
@@ -457,14 +466,14 @@ impl Reads {
 
     fn method(
         &mut self,
-        method: Method,
+        method: Option<Method>,
         args: &[Expr],
         path: Option<VariablePath>,
         dollar: &Option<VariablePath>,
     ) -> Option<VariablePath> {
         use Method::*;
         match (method, args) {
-            (As, [Expr::Path(Head::Variable(name), steps, None), tail @ ..])
+            (Some(As), [Expr::Path(Head::Variable(name), steps, None), tail @ ..])
                 if steps.is_empty() =>
             {
                 let assignment = tail
@@ -474,20 +483,20 @@ impl Reads {
                 self.locals.push((name.clone(), assignment));
                 path
             }
-            (Get, [Expr::Literal(Value::String(key)), ..]) => path.map(|mut path| {
+            (Some(Get), [Expr::Literal(Value::String(key)), ..]) => path.map(|mut path| {
                 path.path.push(key.clone());
                 path
             }),
-            (Echo | Map, [arg, ..]) => {
+            (Some(Echo | Map), [arg, ..]) => {
                 self.observed.extend(path.clone());
                 self.expr(arg, &path, dollar)
             }
-            (Filter | Find, [arg, ..]) => {
+            (Some(Filter | Find), [arg, ..]) => {
                 let predicate = self.expr(arg, &path, dollar);
                 self.record(predicate);
                 path
             }
-            (First | Last | As | WithError | WithWarning | Slice, _) => {
+            (Some(First | Last | As | WithError | WithWarning | Slice), _) => {
                 for arg in args {
                     let dependence = self.expr(arg, &path, dollar);
                     self.record(dependence);
