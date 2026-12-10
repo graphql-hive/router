@@ -57,6 +57,22 @@ pub fn extract(
     extractor
         .edits
         .push(header(doc, op, &definitions.join(", "))?);
+    // the other operations go: the new variables would be undefined in the fragments they
+    // share. A definition ends where the next one starts.
+    let mut starts: Vec<usize> = (doc.ops.iter().map(|o| o.pos))
+        .chain(doc.frags.iter().map(|f| f.pos))
+        .map(|pos| pos as usize)
+        .collect();
+    starts.sort_unstable();
+    for other in doc.ops.iter().filter(|o| !std::ptr::eq(*o, op)) {
+        let start = other.pos as usize;
+        let end = starts
+            .iter()
+            .find(|&&s| s > start)
+            .copied()
+            .unwrap_or(doc.src.len());
+        extractor.edits.push((start, end, String::new()));
+    }
     extractor.edits.sort_by_key(|(at, ..)| *at);
 
     let mut text = String::with_capacity(doc.src.len() + 64);
@@ -302,9 +318,13 @@ mod tests {
     "#;
 
     fn run(query: &str) -> String {
+        run_op(query, 0)
+    }
+
+    fn run_op(query: &str, op: usize) -> String {
         let supergraph = SupergraphState::new(&parse_schema(SCHEMA));
         let doc = parse(query).unwrap();
-        let Some(extracted) = extract(&doc, &doc.ops[0], "Query", &supergraph) else {
+        let Some(extracted) = extract(&doc, &doc.ops[op], "Query", &supergraph) else {
             return "<nothing>".into();
         };
         let values: Vec<String> = extracted
@@ -334,6 +354,18 @@ mod tests {
         insta::assert_snapshot!(run(
             r#"query Named { node(id: "1") { ...U ... on Post { title(upper: true) } } a: user(id: "1") { ...U } } fragment U on User { name(upper: true) }"#
         ));
+    }
+
+    #[test]
+    fn other_operations_go() {
+        assert_eq!(
+            run_op(
+                r#"query A { user(id: "1") { ...U } } query B { node(id: "2") { ...U } } fragment U on User { name(upper: true) }"#,
+                1
+            ),
+            "query B($_v0: ID!, $_v1: Boolean) { node(id: $_v0) { ...U } } fragment U on User { name(upper: $_v1) }\n\
+             _v0 = \"2\" at Query.node(id:)\n_v1 = true at User.name(upper:)"
+        );
     }
 
     #[test]

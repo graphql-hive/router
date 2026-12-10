@@ -21,9 +21,6 @@ use tracing::Instrument;
 /// Why the request's operation can't be picked out of its document
 #[derive(Debug, thiserror::Error)]
 pub enum NormalizationError {
-    #[error("Expected a transformed operation, but found none.")]
-    ExpectedTransformedOperationNotFound,
-
     #[error("Multiple operations found matching the criteria.")]
     MultipleMatchingOperationsFound,
 
@@ -172,17 +169,22 @@ fn summarize(
     walk.seen.clear();
     let mut root = RootFields::default();
     walk.root(op.set, &mut root);
-    // one operation only: the new variables would be undefined in the others' shared fragments
-    let extracted = (supergraph.options.query_planner.arguments_to_variables && doc.ops.len() == 1)
+    let extracted = supergraph
+        .options
+        .query_planner
+        .arguments_to_variables
         .then(|| extract(doc, op, &root_type_name, &supergraph.supergraph_state))
-        .flatten();
+        .flatten()
+        .and_then(|extracted| match Parsed::new(extracted.text.into()) {
+            Ok(parsed) => Some((parsed, extracted.arguments)),
+            // our own rewrite is broken: plan what the client sent, it still works
+            Err(_) => {
+                tracing::error!(text = %parsed.text(), "arguments_to_variables wrote text that doesn't parse");
+                None
+            }
+        });
     let (planned, extracted) = match extracted {
-        Some(extracted) => (
-            Some(Arc::new(Parsed::new(extracted.text.into()).map_err(
-                |_| NormalizationError::ExpectedTransformedOperationNotFound,
-            )?)),
-            extracted.arguments.into(),
-        ),
+        Some((planned, arguments)) => (Some(Arc::new(planned)), arguments.into()),
         None => (None, Arc::default()),
     };
     let variables_doc = planned.as_ref().map_or(doc, |planned| planned.doc());
