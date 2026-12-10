@@ -5,9 +5,9 @@ use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::operation_view::OperationView;
 use crate::executor::schema_view::SchemaView;
 
+use crate::pipeline::validation::ValidationError;
 use crate::query_planner::consumer_schema::ConsumerSchema;
 use crate::query_planner::planner::doc::Doc;
-use graphql_tools::validation::utils::ValidationError;
 use ntex::http::Response;
 
 use crate::executor::{

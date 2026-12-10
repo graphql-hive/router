@@ -15,9 +15,9 @@ use crate::executor::{
 };
 use crate::http_utils::body::ReadBodyStreamError;
 use crate::pipeline::normalize::NormalizationError;
+use crate::pipeline::validation::ValidationError;
 use crate::telemetry::logging::{summary, targets};
 use futures_util::stream;
-use graphql_tools::validation::utils::ValidationError;
 use hive_console_sdk::expressions::{
     values::boolean::BooleanConversionError, ProgramResolutionError,
 };

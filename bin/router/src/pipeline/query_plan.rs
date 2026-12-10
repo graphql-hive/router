@@ -14,12 +14,12 @@ use crate::executor::plugins::hooks;
 use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::progressive_override::RequestOverrideContext;
+use crate::pipeline::validation::ValidationError;
 use crate::query_planner::fast::ProgramError;
 use crate::query_planner::utils::cancellation::CancellationToken;
 use crate::schema_state::{SchemaState, SelectedSupergraph};
 use crate::telemetry::traces::spans::graphql::GraphQLPlanSpan;
 use crate::utils::Blake3Hasher;
-use graphql_tools::validation::utils::ValidationError;
 use tracing::Instrument;
 
 /// What running the operation needs: the requests to send and how to write the response, see

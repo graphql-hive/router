@@ -10,12 +10,11 @@ use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
 use crate::pipeline::operation_text::{hive_operation_hash, minify};
+use crate::pipeline::validation::{Pos, ValidationError};
 use crate::query_planner::planner::doc::{OpKind, Parsed};
 use crate::query_planner::state::supergraph_state::OperationKind;
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::{GraphQLParseSpan, GraphQLSpanOperationIdentity};
-use graphql_tools::parser::Pos;
-use graphql_tools::validation::utils::ValidationError;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};

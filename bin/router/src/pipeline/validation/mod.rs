@@ -17,8 +17,6 @@ use crate::shared_state::RouterSharedState;
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::GraphQLValidateSpan;
 use crate::SchemaState;
-use graphql_tools::parser::Pos;
-use graphql_tools::validation::utils::ValidationError;
 use tracing::{debug, warn, Instrument};
 use xxhash_rust::xxh3::Xxh3;
 pub mod defer_in_subscription_rule;
@@ -28,6 +26,22 @@ pub mod max_defers_rule;
 pub mod max_depth_rule;
 pub mod max_directives_rule;
 mod shared;
+
+/// An error that fails validation, from the router's own rules or a plugin's
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationError {
+    pub locations: Vec<Pos>,
+    pub message: String,
+    /// goes to the error's `extensions.code`
+    pub error_code: &'static str,
+}
+
+/// Where in the operation's text, both one-based
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pos {
+    pub line: usize,
+    pub column: usize,
+}
 
 #[inline]
 pub async fn validate_operation_with_cache(

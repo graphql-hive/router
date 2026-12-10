@@ -81,6 +81,7 @@ pub use crate::executor::response::graphql_error::GraphQLError;
 pub use crate::pipeline::authorization::user_auth_context::{
     AuthorizationMetadataError, UserAuthContext,
 };
+pub use crate::pipeline::validation::{Pos, ValidationError};
 pub use crate::plugins::registry::PluginRegistry;
 use crate::telemetry::external_wait::{ExternalWaitTracker, WithExternalWaitTracker};
 use crate::telemetry::logging::request_id::{self, REQUEST_IDENTIFIERS};
@@ -98,7 +99,6 @@ pub use allocator::RouterGlobalAllocator;
 pub use arc_swap::ArcSwap;
 pub use async_trait::async_trait;
 pub use dashmap::DashMap;
-pub use graphql_tools;
 use graphql_tools::validation::rules::ValidationOptions;
 pub use http;
 pub use ntex;

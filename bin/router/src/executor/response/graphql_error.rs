@@ -1,6 +1,5 @@
+use crate::pipeline::validation::{Pos, ValidationError};
 use core::fmt;
-use graphql_tools::parser::Pos;
-use graphql_tools::validation::utils::ValidationError;
 use http::StatusCode;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use sonic_rs::{json, Value};

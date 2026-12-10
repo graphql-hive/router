@@ -3,7 +3,6 @@ mod plugin_operation_filter_e2e_tests {
     use crate::testkit::{some_header_map, ClientResponseExt, TestRouter, TestSubgraphs};
     use hive_router::{
         async_trait,
-        graphql_tools::validation::utils::ValidationError,
         plugins::{
             hooks::{
                 on_execute::{OnExecuteStartHookPayload, OnExecuteStartHookResult},
@@ -19,7 +18,7 @@ mod plugin_operation_filter_e2e_tests {
             plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
             response_data::{DataEditError, DataKind},
         },
-        GraphQLError,
+        GraphQLError, ValidationError,
     };
     use sonic_rs::{json, JsonContainerTrait, JsonValueTrait};
 

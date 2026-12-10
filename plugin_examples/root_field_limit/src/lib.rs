@@ -3,7 +3,7 @@
 
 use hive_router::http::StatusCode;
 use hive_router::{
-    async_trait, graphql_tools::validation::utils::ValidationError, tracing, GraphQLError,
+    async_trait, tracing, GraphQLError, ValidationError,
 };
 use serde::Deserialize;
 

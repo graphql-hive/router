@@ -19,6 +19,7 @@ use crate::executor::{
 use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::pipeline::query_plan::PlannedQuery;
+use crate::pipeline::validation::ValidationError;
 use crate::storage::StorageManager;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::utils::resolve_value_or_expression;
@@ -28,7 +29,6 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
-use graphql_tools::validation::utils::ValidationError;
 use hive_console_sdk::agent::usage_agent::UsageAgent;
 use http::Uri;
 use moka::future::Cache;
