@@ -475,6 +475,51 @@ mod tests {
         assert!(!details.contains("x-injected"), "{details}");
     }
 
+    #[tokio::test]
+    async fn null_query_params_body_and_header_match_connector_transport() {
+        use http_body_util::BodyExt;
+
+        let version = ConnectVersion::V0_3;
+        let mut connect = ConnectHttp {
+            method: ConnectorHttpMethod::Post,
+            url: StringTemplate::parse("https://example.test/alerts?fixed=1", version).unwrap(),
+            path: None,
+            query_params: Some(Selection::parse("$args.input { status }", version).unwrap()),
+            body: Some(Selection::parse("$args.input", version).unwrap()),
+            headers: vec![Header {
+                name: HeaderName::from_static("x-label"),
+                value: ConnectorHeader::Value(
+                    StringTemplate::parse("{$args.input}", version).unwrap(),
+                ),
+            }],
+        };
+        let vars = Variables::from([("args".into(), json!({"input": null}))]);
+        assert_eq!(
+            uri(None, None, &connect, &vars, &mut 0).unwrap_err(),
+            "http.queryParams must return an object"
+        );
+
+        connect.query_params = None;
+        let request = build(
+            None,
+            None,
+            &connect,
+            &connect.headers,
+            &HeaderMap::new(),
+            &vars,
+            &mut 0,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(request.headers()["x-label"], "");
+        assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            request.into_body().collect().await.unwrap().to_bytes(),
+            "null"
+        );
+        assert!(form(&Value::Null).is_err());
+    }
+
     #[test]
     fn form_preserves_nested_keys_and_null() {
         assert_eq!(
