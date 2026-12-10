@@ -32,6 +32,11 @@ impl KeySel {
     pub fn plain(&self) -> bool {
         !self.args && self.on.is_empty() && self.fields.iter().all(|(_, s)| s.plain())
     }
+
+    /// Fields in it, nested ones and `... on` parts included.
+    fn size(&self) -> usize {
+        self.fields.iter().chain(&self.on).map(|(_, s)| 1 + s.size()).sum()
+    }
 }
 
 pub struct Key {
@@ -876,13 +881,24 @@ fn finish<'a>(
         t.possible.sort_unstable();
         t.possible.dedup();
     }
+    // types with more than one key: sorted below
+    let mut multi = Vec::new();
     for (tid, g, k, resolvable) in p.keys {
         let sel = parse_key(s, k)?;
-        s.types[tid as usize].keys.push(Key {
+        let keys = &mut s.types[tid as usize].keys;
+        keys.push(Key {
             sg: g,
             resolvable,
             sel,
         });
+        if keys.len() == 2 {
+            multi.push(tid);
+        }
+    }
+    // smallest first: the planner takes the first key that works, and a smaller one
+    // means fewer fields fetched first and sent in every representation
+    for tid in multi {
+        s.types[tid as usize].keys.sort_by_key(|k| k.sel.size());
     }
     for (fid, g, r) in p.requires {
         let sel = parse_key(s, r)?;
