@@ -3,8 +3,6 @@ use std::collections::BTreeSet;
 use std::fmt::{Debug, Display, Write};
 use std::rc::Rc;
 
-use crate::query_planner::ast::selection_set::{FieldSelection, InlineFragmentSelection};
-
 // This is used to identify the field in the selection set
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FieldPathSegment {
@@ -36,15 +34,6 @@ impl FieldPathSegment {
 impl Display for FieldPathSegment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.response_key())
-    }
-}
-
-impl From<&FieldSelection> for FieldPathSegment {
-    fn from(field: &FieldSelection) -> Self {
-        Self {
-            field_name: field.name.clone(),
-            alias: field.alias.clone(),
-        }
     }
 }
 
@@ -80,48 +69,6 @@ impl Display for Condition {
             Self::SkipAndInclude { skip, include } => {
                 write!(f, "@skip(if: ${}) @include(if: ${})", skip, include)
             }
-        }
-    }
-}
-
-impl From<&FieldSelection> for Option<Condition> {
-    fn from(field: &FieldSelection) -> Self {
-        match (&field.skip_if, &field.include_if) {
-            (Some(skip), Some(include)) => Some(Condition::SkipAndInclude {
-                skip: skip.clone(),
-                include: include.clone(),
-            }),
-            (Some(variable), None) => Some(Condition::Skip(variable.clone())),
-            (None, Some(variable)) => Some(Condition::Include(variable.clone())),
-            (None, None) => None,
-        }
-    }
-}
-
-impl From<&mut FieldSelection> for Option<Condition> {
-    fn from(field: &mut FieldSelection) -> Self {
-        match (&field.skip_if, &field.include_if) {
-            (Some(skip), Some(include)) => Some(Condition::SkipAndInclude {
-                skip: skip.clone(),
-                include: include.clone(),
-            }),
-            (Some(variable), None) => Some(Condition::Skip(variable.clone())),
-            (None, Some(variable)) => Some(Condition::Include(variable.clone())),
-            (None, None) => None,
-        }
-    }
-}
-
-impl From<&InlineFragmentSelection> for Option<Condition> {
-    fn from(fragment: &InlineFragmentSelection) -> Self {
-        match (&fragment.skip_if, &fragment.include_if) {
-            (Some(skip), Some(include)) => Some(Condition::SkipAndInclude {
-                skip: skip.clone(),
-                include: include.clone(),
-            }),
-            (Some(variable), None) => Some(Condition::Skip(variable.clone())),
-            (None, Some(variable)) => Some(Condition::Include(variable.clone())),
-            (None, None) => None,
         }
     }
 }

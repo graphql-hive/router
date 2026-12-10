@@ -6,8 +6,7 @@
 //! `RequiresSelection` provides a view over this stored data and is shared by execution,
 //! serialization, and printing.
 //!
-//! The serialized JSON stays identical to `SelectionSet`, because it is part of the query-plan
-//! format exposed to Hive Gateway.
+//! The serialized JSON is part of the query-plan format the node addon exposes.
 
 use std::{fmt, num::NonZeroU32};
 
@@ -18,13 +17,7 @@ use serde::{
 };
 
 use crate::query_planner::planner::doc::{Doc, Range, Sel};
-use crate::query_planner::{
-    ast::{
-        selection_item::SelectionItem,
-        selection_set::{FieldSelection, InlineFragmentSelection, SelectionSet},
-    },
-    utils::pretty_display::{get_indent, PrettyDisplay},
-};
+use crate::query_planner::utils::pretty_display::{get_indent, PrettyDisplay};
 
 #[derive(Clone, Debug, Default)]
 pub struct RequiresSelectionSet {
@@ -61,7 +54,6 @@ pub enum RequiresSelection<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         include_if: Option<&'a str>,
     },
-    FragmentSpread(&'a str),
 }
 
 impl<'a> RequiresSelectionSetRef<'a> {
@@ -123,9 +115,6 @@ impl RequiresSelectionSet {
                 skip_if: self.opt_name(*skip_if),
                 include_if: self.opt_name(*include_if),
             },
-            StoredSelection::FragmentSpread { name } => {
-                RequiresSelection::FragmentSpread(self.name(*name))
-            }
         }
     }
 }
@@ -176,39 +165,12 @@ enum StoredSelection {
         include_if: Option<NameId>,
         children: SelectionRange,
     },
-    FragmentSpread {
-        name: NameId,
-    },
 }
 
 impl StoredSelection {
     fn set_children(&mut self, range: SelectionRange) {
-        match self {
-            Self::Field { children, .. } | Self::InlineFragment { children, .. } => {
-                *children = range;
-            }
-            Self::FragmentSpread { .. } => unreachable!("fragment spreads have no child list"),
-        }
-    }
-}
-
-impl From<&SelectionSet> for RequiresSelectionSet {
-    fn from(set: &SelectionSet) -> Self {
-        let mut builder = Builder::default();
-        let roots = builder.append_siblings(&set.items);
-
-        let mut cursor = 0;
-        while let Some(&(node_index, items)) = builder.pending_children.get(cursor) {
-            cursor += 1;
-            let children = builder.append_siblings(items);
-            builder.nodes[node_index].set_children(children);
-        }
-
-        Self {
-            names: builder.names.into_boxed_slice(),
-            nodes: builder.nodes.into_boxed_slice(),
-            root_len: roots.len,
-        }
+        let (Self::Field { children, .. } | Self::InlineFragment { children, .. }) = self;
+        *children = range;
     }
 }
 
@@ -286,82 +248,6 @@ impl RequiresSelectionSet {
     }
 }
 
-#[derive(Default)]
-struct Builder<'a> {
-    names: Vec<Box<str>>,
-    nodes: Vec<StoredSelection>,
-    pending_children: Vec<(usize, &'a [SelectionItem])>,
-}
-
-impl<'a> Builder<'a> {
-    fn intern(&mut self, value: &str) -> NameId {
-        if let Some(i) = self.names.iter().position(|n| &**n == value) {
-            return NameId::new(i);
-        }
-        self.names.push(value.into());
-        NameId::new(self.names.len() - 1)
-    }
-
-    fn intern_opt(&mut self, value: Option<&str>) -> Option<NameId> {
-        value.map(|value| self.intern(value))
-    }
-
-    fn append_siblings(&mut self, items: &'a [SelectionItem]) -> SelectionRange {
-        let start = u32::try_from(self.nodes.len()).expect("node array outgrew u32");
-        for item in items {
-            let node_index = self.nodes.len();
-            match item {
-                SelectionItem::Field(FieldSelection {
-                    name,
-                    selections,
-                    alias,
-                    omit_from_response,
-                    ..
-                }) => {
-                    let name = self.intern(name);
-                    let alias = self.intern_opt(alias.as_deref());
-                    self.nodes.push(StoredSelection::Field {
-                        name,
-                        alias,
-                        children: SelectionRange::default(),
-                        omit_from_response: *omit_from_response,
-                    });
-                    if !selections.items.is_empty() {
-                        self.pending_children.push((node_index, &selections.items));
-                    }
-                }
-                SelectionItem::InlineFragment(InlineFragmentSelection {
-                    type_condition,
-                    selections,
-                    skip_if,
-                    include_if,
-                    ..
-                }) => {
-                    let type_condition = self.intern(type_condition);
-                    let skip_if = self.intern_opt(skip_if.as_deref());
-                    let include_if = self.intern_opt(include_if.as_deref());
-                    self.nodes.push(StoredSelection::InlineFragment {
-                        type_condition,
-                        skip_if,
-                        include_if,
-                        children: SelectionRange::default(),
-                    });
-                    self.pending_children.push((node_index, &selections.items));
-                }
-                SelectionItem::FragmentSpread(name) => {
-                    let name = self.intern(name);
-                    self.nodes.push(StoredSelection::FragmentSpread { name });
-                }
-            }
-        }
-        let end = u32::try_from(self.nodes.len()).expect("node array outgrew u32");
-        SelectionRange {
-            start,
-            len: end - start,
-        }
-    }
-}
-
 impl Serialize for RequiresSelectionSet {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.root_selections().serialize(serializer)
@@ -378,10 +264,99 @@ impl Serialize for RequiresSelectionSetRef<'_> {
     }
 }
 
+/// The JSON a [`RequiresSelection`] is written as, read back
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind")]
+enum Written {
+    #[serde(rename_all = "camelCase")]
+    Field {
+        name: String,
+        #[serde(default)]
+        selections: Vec<Written>,
+        alias: Option<String>,
+        #[serde(default)]
+        omit_from_response: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    InlineFragment {
+        type_condition: String,
+        #[serde(default)]
+        selections: Vec<Written>,
+        skip_if: Option<String>,
+        include_if: Option<String>,
+    },
+}
+
 impl<'de> Deserialize<'de> for RequiresSelectionSet {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let items = Vec::<SelectionItem>::deserialize(deserializer)?;
-        Ok(Self::from(&SelectionSet { items }))
+        let roots = Vec::<Written>::deserialize(deserializer)?;
+        let mut names: Vec<Box<str>> = Vec::new();
+        let mut nodes: Vec<StoredSelection> = Vec::new();
+        let mut intern = |value: String| match names.iter().position(|n| **n == *value) {
+            Some(i) => NameId::new(i),
+            None => {
+                names.push(value.into());
+                NameId::new(names.len() - 1)
+            }
+        };
+        // siblings next to each other, children after them, like `from_doc`
+        let mut pending: Vec<(Option<usize>, Vec<Written>)> = vec![(None, roots)];
+        let mut root_len = 0;
+        let mut cursor = 0;
+        while cursor < pending.len() {
+            let (parent, items) = std::mem::take(&mut pending[cursor]);
+            cursor += 1;
+            let start = u32::try_from(nodes.len()).expect("node array outgrew u32");
+            for item in items {
+                let at = nodes.len();
+                let children = match item {
+                    Written::Field {
+                        name,
+                        selections,
+                        alias,
+                        omit_from_response,
+                    } => {
+                        nodes.push(StoredSelection::Field {
+                            name: intern(name),
+                            alias: alias.map(&mut intern),
+                            children: SelectionRange::default(),
+                            omit_from_response,
+                        });
+                        selections
+                    }
+                    Written::InlineFragment {
+                        type_condition,
+                        selections,
+                        skip_if,
+                        include_if,
+                    } => {
+                        nodes.push(StoredSelection::InlineFragment {
+                            type_condition: intern(type_condition),
+                            skip_if: skip_if.map(&mut intern),
+                            include_if: include_if.map(&mut intern),
+                            children: SelectionRange::default(),
+                        });
+                        selections
+                    }
+                };
+                if !children.is_empty() {
+                    pending.push((Some(at), children));
+                }
+            }
+            let range = SelectionRange {
+                start,
+                len: u32::try_from(nodes.len()).expect("node array outgrew u32") - start,
+            };
+            match parent {
+                Some(at) => nodes[at].set_children(range),
+                None => root_len = range.len,
+            }
+        }
+        Ok(Self {
+            names: names.into_boxed_slice(),
+            nodes: nodes.into_boxed_slice(),
+            root_len,
+        })
     }
 }
 
@@ -438,9 +413,6 @@ impl RequiresSelectionSet {
                     self.pretty_slice(f, selections, depth + 1)?;
                     writeln!(f, "{indent}}}")?;
                 }
-                RequiresSelection::FragmentSpread(name) => {
-                    writeln!(f, "{indent}...{name}")?;
-                }
             }
         }
         Ok(())
@@ -450,131 +422,62 @@ impl RequiresSelectionSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fmt::Display;
+    use crate::query_planner::planner::doc;
 
-    fn selection_set_from_str(requires: &str) -> SelectionSet {
-        crate::query_planner::ast::from_doc::parse_selection_set(&format!("query {{ {requires} }}"))
+    fn requires(text: &str) -> RequiresSelectionSet {
+        let text = format!("{{{text}}}");
+        let parsed = doc::parse(&text).expect("parses");
+        RequiresSelectionSet::from_doc(&parsed, parsed.ops[0].set).expect("a requires selection")
     }
 
     fn json<T: Serialize>(value: &T) -> String {
         serde_json::to_string(value).expect("serializes")
     }
 
-    const SHAPES: &[&str] = &[
-        "id",
-        "__typename id",
-        "upc price { amount currency }",
-        "... on Product { __typename upc }",
-        "__typename ... on Product { upc dimensions { size weight } }",
-        "alias: id",
-        "a: id b: sku nested { c: inner }",
-        "... on A { x } ... on B { y }",
-        "__typename ... on Product { __typename }",
-        "... on Product @skip(if: $s) { upc }",
-        "... on Product @include(if: $i) { upc }",
-        "... on Product @skip(if: $s) @include(if: $i) { upc }",
-    ];
-
     #[test]
-    fn serializes_identically_to_the_selection_set_it_replaces() {
-        for source in SHAPES {
-            let set = selection_set_from_str(source);
-            let compact = RequiresSelectionSet::from(&set);
-            assert_eq!(json(&set), json(&compact), "JSON diverged for `{source}`");
-        }
-    }
-
-    /// Fragment spreads should be removed before a plan is cached.
-    /// If one remains, serialization must fail instead of producing invalid JSON.
-    #[test]
-    fn serializing_a_fragment_spread_fails_the_way_the_selection_set_does() {
-        let set = selection_set_from_str("id ...Foo");
-        let compact = RequiresSelectionSet::from(&set);
-        assert!(
-            serde_json::to_string(&set).is_err(),
-            "the type being matched must also refuse to serialize a spread"
-        );
-        assert!(serde_json::to_string(&compact).is_err());
-    }
-
-    #[test]
-    fn omit_from_response_survives_lowering() {
-        fn field(name: &str, omit: bool, selections: Vec<SelectionItem>) -> SelectionItem {
-            SelectionItem::Field(FieldSelection {
-                name: name.to_string(),
-                selections: SelectionSet { items: selections },
-                alias: None,
-                arguments: None,
-                skip_if: None,
-                include_if: None,
-                omit_from_response: omit,
-            })
-        }
-
-        let set = SelectionSet {
-            items: vec![
-                field("omitted", true, vec![]),
-                field("kept", false, vec![]),
-                field(
-                    "parent",
-                    false,
-                    vec![
-                        field("omittedChild", true, vec![]),
-                        field("keptChild", false, vec![]),
-                    ],
-                ),
-                SelectionItem::InlineFragment(InlineFragmentSelection {
-                    type_condition: "Product".to_string(),
-                    selections: SelectionSet {
-                        items: vec![field("omittedInFragment", true, vec![])],
-                    },
-                    skip_if: None,
-                    include_if: None,
-                    defer: None,
-                }),
-            ],
-        };
-
-        let compact = RequiresSelectionSet::from(&set);
-        assert_eq!(
-            json(&set),
-            json(&compact),
-            "JSON diverged for a programmatically built `omit_from_response` selection"
-        );
-
-        let json = serde_json::to_string(&compact).expect("serializes");
-        assert_eq!(
-            json.matches("\"omitFromResponse\":true").count(),
-            3,
-            "expected exactly the three omitted fields to serialize the flag: {json}"
+    fn writes_the_plan_json() {
+        insta::assert_snapshot!(
+            json(&requires("__typename ... on Product { upc dims { size } } alias: id")),
+            @r#"[{"kind":"Field","name":"__typename"},{"kind":"InlineFragment","typeCondition":"Product","selections":[{"kind":"Field","name":"upc"},{"kind":"Field","name":"dims","selections":[{"kind":"Field","name":"size"}]}]},{"kind":"Field","name":"id","alias":"alias"}]"#
         );
     }
 
     #[test]
-    fn pretty_prints_identically_to_the_selection_set_it_replaces() {
-        struct Pretty<'a, T: PrettyDisplay>(&'a T, usize);
-        impl<T: PrettyDisplay> Display for Pretty<'_, T> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.pretty_fmt(f, self.1)
-            }
+    fn reads_back_what_it_writes() {
+        let written = r#"[{"kind":"Field","name":"a","omitFromResponse":true},{"kind":"InlineFragment","typeCondition":"T","selections":[{"kind":"Field","name":"b","selections":[{"kind":"Field","name":"d"}],"alias":"c"}],"skipIf":"s","includeIf":"i"}]"#;
+        let read: RequiresSelectionSet = serde_json::from_str(written).expect("reads");
+        assert_eq!(json(&read), written);
+        for text in [
+            "id",
+            "a { b { c } d } e { f } ... on T { g { h } }",
+            "x: id ... on A { y }",
+        ] {
+            let set = requires(text);
+            let read: RequiresSelectionSet = serde_json::from_str(&json(&set)).expect("reads");
+            assert_eq!(json(&read), json(&set), "{text}");
         }
+    }
 
-        for source in SHAPES {
-            let set = selection_set_from_str(source);
-            let compact = RequiresSelectionSet::from(&set);
-            for depth in [0, 3] {
-                assert_eq!(
-                    Pretty(&set, depth).to_string(),
-                    Pretty(&compact, depth).to_string(),
-                    "pretty output diverged for `{source}` at depth {depth}"
-                );
-            }
+    #[test]
+    fn has_no_spreads_or_directives() {
+        for text in [
+            "...F",
+            "... @skip(if: $s) { a }",
+            "a @include(if: $i)",
+            "... { a }",
+        ] {
+            let source = format!("{{{text}}}");
+            let parsed = doc::parse(&source).expect("parses");
+            assert!(
+                RequiresSelectionSet::from_doc(&parsed, parsed.ops[0].set).is_none(),
+                "{text}"
+            );
         }
     }
 
     #[test]
     fn response_key_prefers_the_alias() {
-        let compact = RequiresSelectionSet::from(&selection_set_from_str("alias: id plain"));
+        let compact = requires("alias: id plain");
         let keys: Vec<_> = compact
             .root_selections()
             .iter()
@@ -596,9 +499,7 @@ mod tests {
 
     #[test]
     fn nesting_survives_the_flattening() {
-        let compact = RequiresSelectionSet::from(&selection_set_from_str(
-            "a { b { c } d } e { f } ... on T { g { h } }",
-        ));
+        let compact = requires("a { b { c } d } e { f } ... on T { g { h } }");
         let mut shape = Vec::new();
         fn walk(slice: RequiresSelectionSetRef<'_>, depth: usize, out: &mut Vec<(usize, String)>) {
             for item in slice.iter() {
@@ -617,7 +518,6 @@ mod tests {
                         out.push((depth, format!("...on {type_condition}")));
                         walk(selections, depth + 1, out);
                     }
-                    RequiresSelection::FragmentSpread(_) => out.push((depth, "...".to_string())),
                 }
             }
         }

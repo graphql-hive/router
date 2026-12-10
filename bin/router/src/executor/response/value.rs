@@ -229,9 +229,6 @@ impl<'a> Value<'a> {
                         Value::hash_object_with_requires(state, obj, selections, possible_types);
                     }
                 }
-                RequiresSelection::FragmentSpread(_) => {
-                    unreachable!("Fragment spreads should not exist in FetchNode::requires.")
-                }
             }
         }
     }

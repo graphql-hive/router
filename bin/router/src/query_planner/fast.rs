@@ -13,10 +13,7 @@ use crate::query_planner::planner::{cond, display, op, plan, print, schema};
 
 use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::query_planner::{
-    ast::{
-        document::Document, from_doc, operation::SubgraphFetchOperation,
-        requires::RequiresSelectionSet,
-    },
+    ast::{operation::SubgraphFetchOperation, requires::RequiresSelectionSet},
     federation_spec::join_field::JoinFieldDirective,
     federation_spec::join_field::OverrideLabel,
     planner::plan_nodes::{
@@ -877,13 +874,6 @@ fn fetch_node(
         reuse_waits: FetchIdList::new(),
         entity_reuse: None,
     })
-}
-
-/// The client's document in the router's AST, as written, for a request that skips
-/// normalization. `None` when the conversion would lose something, or when the operation needs
-/// what only normalization does (introspection is answered apart from the plan).
-pub fn client_document(parsed: &doc::Doc<'_>) -> Option<Document> {
-    from_doc::document(parsed, true)
 }
 
 /// What the entity calls of `fetches` send: `... on T { __typename key required }` per type.
