@@ -72,7 +72,8 @@ fn versioned_grammar() {
         (V0_4, "$.a | $.b", false),
         (V0_4, "$.a --- 1", false),
         (V0_4, "$.a > b", false),
-        (V0_4, "$.a->default(1)", false),
+        (V0_4, "$.a->default(1)", true),
+        (V0_4, "$.a->default(1", false),
         (V0_4, "$.a->match('a': 1)", false),
         (V0_4, "names: $.id $.label", false),
     ] {
@@ -222,6 +223,21 @@ fn selection_values() {
         assert_eq!(value, Some(output), "{text}");
         assert_eq!(diagnostics.len(), problems, "{text}: {diagnostics:?}");
     }
+}
+
+#[test]
+fn unknown_arrow_method_only_fails_the_evaluated_path() {
+    let (value, problems) = Selection::parse("name id: data.first->id", V0_3)
+        .unwrap()
+        .apply(
+            &json!({"name": "fern", "data": {"first": {"id": "one"}}}),
+            &Variables::new(),
+        );
+    assert_eq!(value, Some(json!({"name": "fern"})));
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].kind, ProblemKind::Mapping);
+    assert_eq!(problems[0].message, "Method ->id not found");
+    assert_eq!(problems[0].input_path, ["data", "first", "->id"]);
 }
 
 #[test]
