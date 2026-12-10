@@ -7,9 +7,19 @@ mod print;
 pub use crate::query_planner::planner::doc::{Ty, Value};
 pub use parse::parse;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Document<'a> {
     pub defs: Vec<Def<'a>>,
+    /// String values (not descriptions) with escapes or in block quotes, decoded once, by the
+    /// address their token starts at. The rest are slices of the text.
+    pub decoded: Vec<(usize, Box<str>)>,
+}
+
+/// Same definitions, same document: `decoded` is keyed by where the text sits in memory
+impl PartialEq for Document<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.defs == other.defs
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +114,19 @@ impl<'a> Dir<'a> {
 }
 
 impl<'a> Document<'a> {
+    /// The text of a string value read off this document: quotes off, escapes worked out
+    pub fn string<'d>(&'d self, raw: &'d str) -> &'d str {
+        let at = raw.as_ptr() as usize;
+        if let Ok(i) = self.decoded.binary_search_by_key(&at, |(at, _)| *at) {
+            return &self.decoded[i].1;
+        }
+        match unquote(raw) {
+            std::borrow::Cow::Borrowed(text) => text,
+            // a token from another document: never the case for values read off this one
+            std::borrow::Cow::Owned(_) => "",
+        }
+    }
+
     pub fn types(&self) -> impl Iterator<Item = &TypeDef<'a>> {
         self.defs.iter().filter_map(|d| match d {
             Def::Type(t) => Some(t),

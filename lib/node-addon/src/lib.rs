@@ -97,7 +97,7 @@ impl QueryPlanner {
         };
 
         let metadata = &planner.schemas.get().metadata;
-        let consumer_schema = planner.schemas.get().consumer_schema.document.to_string();
+        let consumer_schema = planner.schemas.get().consumer_schema.sdl().to_string();
         let override_labels = planner
             .supergraph()
             .progressive_overrides

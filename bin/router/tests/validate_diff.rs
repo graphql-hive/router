@@ -325,8 +325,8 @@ fn same_errors_as_graphql_tools() {
         // e2e operations on each e2e supergraph, through the consumer schema
         for path in supergraphs {
             let text = repo(path);
-            let doc = ConsumerSchema::new_from_supergraph(&sdl(&text), &text, opts.defer).document;
-            let s = Schemas::new((*doc).clone());
+            let consumer = ConsumerSchema::new(&text, opts.defer).unwrap();
+            let s = Schemas::new(sdl(&consumer.sdl().to_string()));
             for case in cases.iter().filter(|c| c["schema"] == "e2e") {
                 let label = format!("[{config}] {path} ({})", case["source"]);
                 check(
@@ -352,8 +352,8 @@ fn same_errors_as_graphql_tools() {
             ),
         ] {
             let text = repo(sg);
-            let doc = ConsumerSchema::new_from_supergraph(&sdl(&text), &text, opts.defer).document;
-            let s = Schemas::new((*doc).clone());
+            let consumer = ConsumerSchema::new(&text, opts.defer).unwrap();
+            let s = Schemas::new(sdl(&consumer.sdl().to_string()));
             for op in ops {
                 check(
                     &mut report,

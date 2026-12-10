@@ -22,6 +22,7 @@ use graphql_tools::static_graphql::schema::{
 use crate::executor::schema_view::{
     Directives, EnumValueRef, FieldDefRef, InputValueDefRef, SchemaView, TypeRef,
 };
+use crate::sdl;
 
 /// An element of the schema a filter decides about
 #[derive(Clone, Copy)]
@@ -72,18 +73,23 @@ struct Removed {
 
 /// `document` without what `keep` says no to, and without what that leaves dangling. The query
 /// type stays whatever `keep` says; mutation and subscription types go when nothing is left.
-pub(crate) fn filter_document<F>(document: &Document, mut keep: F) -> Document
+/// `view` is the same schema as our own document, what `keep` reads.
+pub(crate) fn filter_document<F>(
+    document: &Document,
+    view: &sdl::Document<'_>,
+    mut keep: F,
+) -> Document
 where
     F: FnMut(&SchemaElement<'_>) -> bool,
 {
-    let removed = decide(document, &mut keep);
+    let removed = decide(view, &mut keep);
     let mut document = document.clone();
     apply(&mut document, &removed);
     prune_dangling(&mut document);
     document
 }
 
-fn decide<F>(document: &Document, keep: &mut F) -> Removed
+fn decide<F>(document: &sdl::Document<'_>, keep: &mut F) -> Removed
 where
     F: FnMut(&SchemaElement<'_>) -> bool,
 {
@@ -356,7 +362,9 @@ mod tests {
             enum Role { ADMIN @feature(name: "beta") USER }
             "#,
         );
-        let filtered = filter_document(&document, |element| match element {
+        let text = document.to_string();
+        let view = sdl::parse(&text).unwrap();
+        let filtered = filter_document(&document, &view, |element| match element {
             SchemaElement::Type(ty) => !matches!(ty.name(), "B" | "Node" | "BFilter"),
             other => other
                 .directives()

@@ -5,16 +5,24 @@ use crate::query_planner::planner::doc::{check_string, number};
 use crate::query_planner::planner::lex::{Lex, Tk};
 
 pub fn parse(src: &str) -> Result<Document<'_>, String> {
-    let mut p = P { lx: Lex::new(src) };
+    let mut p = P {
+        lx: Lex::new(src),
+        decoded: Vec::new(),
+    };
     let mut defs = Vec::new();
     while p.lx.tk != Tk::Eof {
         defs.push(p.def()?);
     }
-    Ok(Document { defs })
+    // pushed in text order, so sorted by address already
+    Ok(Document {
+        defs,
+        decoded: p.decoded,
+    })
 }
 
 struct P<'a> {
     lx: Lex<'a>,
+    decoded: Vec<(usize, Box<str>)>,
 }
 
 impl<'a> P<'a> {
@@ -259,7 +267,13 @@ impl<'a> P<'a> {
                 self.lx.bump();
                 Ok(v)
             }
-            Tk::Str => Ok(Value::Str(self.string()?)),
+            Tk::Str => {
+                let raw = self.string()?;
+                if let std::borrow::Cow::Owned(text) = super::unquote(raw) {
+                    self.decoded.push((raw.as_ptr() as usize, text.into()));
+                }
+                Ok(Value::Str(raw))
+            }
             Tk::P(b'[') => {
                 self.lx.bump();
                 let mut items = Vec::new();

@@ -4,9 +4,60 @@
 
 use std::sync::LazyLock;
 
-use super::strip_schema_internals::{DEFINITIONS_TO_STRIP, DIRECTIVES_TO_STRIP};
-use crate::query_planner::federation_spec::directives::InaccessibleDirective;
+use crate::query_planner::federation_spec::{
+    definitions::{
+        ContextFieldValueScalar, CorePurposesEnum, JoinContextArgumentInput,
+        JoinDirectiveArgumentsScalar, JoinFieldSetScalar, JoinFieldValueScalar, JoinGraphEnum,
+        LinkImportScalar, LinkPurposeEnum, PolicyPolicyScalar, RequiresScopesScopeScalar,
+    },
+    demand_control::{CostDirective, ListSizeDirective},
+    directives::{
+        AuthenticatedDirective, ContextDirective, CoreDirective, InaccessibleDirective,
+        JoinEnumValueDirective, JoinFieldDirective, JoinGraphDirective, JoinImplementsDirective,
+        JoinTypeDirective, JoinUnionMemberDirective, LinkDirective, PolicyDirective,
+        RequiresScopesDirective, TagDirective,
+    },
+    join_directive::JoinDirectiveDirective,
+    join_owner::JoinOwnerDirective,
+};
+
 use crate::sdl::{self, Def, Dir, Document, InputValue, Kind};
+
+pub(crate) static DIRECTIVES_TO_STRIP: [&str; 19] = [
+    JoinTypeDirective::NAME,
+    JoinEnumValueDirective::NAME,
+    JoinFieldDirective::NAME,
+    JoinImplementsDirective::NAME,
+    JoinUnionMemberDirective::NAME,
+    JoinGraphDirective::NAME,
+    JoinOwnerDirective::NAME,
+    JoinDirectiveDirective::NAME,
+    LinkDirective::NAME,
+    TagDirective::NAME,
+    InaccessibleDirective::NAME,
+    CoreDirective::NAME,
+    AuthenticatedDirective::NAME,
+    RequiresScopesDirective::NAME,
+    PolicyDirective::NAME,
+    CostDirective::NAME,
+    ListSizeDirective::NAME,
+    ContextDirective::NAME,
+    ContextDirective::FROM_CONTEXT_NAME,
+];
+
+pub(crate) static DEFINITIONS_TO_STRIP: [&str; 11] = [
+    LinkPurposeEnum::NAME,
+    LinkImportScalar::NAME,
+    JoinGraphEnum::NAME,
+    JoinFieldSetScalar::NAME,
+    JoinDirectiveArgumentsScalar::NAME,
+    CorePurposesEnum::NAME,
+    RequiresScopesScopeScalar::NAME,
+    PolicyPolicyScalar::NAME,
+    ContextFieldValueScalar::NAME,
+    JoinContextArgumentInput::NAME,
+    JoinFieldValueScalar::NAME,
+];
 
 static INTROSPECTION: LazyLock<Document<'static>> = LazyLock::new(|| {
     sdl::parse(include_str!("introspection_schema.graphql")).expect("valid introspection schema")
@@ -42,7 +93,12 @@ pub fn consumer_document<'a>(supergraph: &Document<'a>, defer: bool) -> Document
     if defer && !has_directive(&defs, "defer") {
         defs.extend(DEFER.defs.iter().cloned());
     }
-    Document { defs }
+    // the values' decoded strings, from the supergraph and the introspection schema
+    let mut decoded = supergraph.decoded.clone();
+    decoded.extend(INTROSPECTION.decoded.iter().cloned());
+    decoded.extend(DEFER.decoded.iter().cloned());
+    decoded.sort_unstable_by_key(|(at, _)| *at);
+    Document { defs, decoded }
 }
 
 fn has_directive(defs: &[Def<'_>], name: &str) -> bool {
@@ -122,56 +178,5 @@ fn keep<'a>(def: &Def<'a>) -> Option<Def<'a>> {
             inputs: inputs(&t.inputs),
             ..t.clone()
         })),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::query_planner::utils::parsing::parse_schema;
-
-    /// Prints like the graphql-tools consumer schema over every supergraph fixture
-    #[test]
-    fn same_as_the_graphql_tools_one() {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/fixture");
-        let mut files = Vec::new();
-        collect(std::path::Path::new(root), &mut files);
-        let mut checked = 0;
-        for path in files {
-            let text = std::fs::read_to_string(&path).unwrap();
-            if !text.contains("join__Graph") {
-                continue;
-            }
-            for defer in [false, true] {
-                let old = super::super::ConsumerSchema::new_from_supergraph(
-                    &parse_schema(&text),
-                    &text,
-                    defer,
-                );
-                let new = super::consumer_document(&crate::sdl::parse(&text).unwrap(), defer);
-                let printed = new.to_string();
-                let new = graphql_tools::parser::parse_schema::<String>(&printed).unwrap();
-                assert_eq!(
-                    new.to_string(),
-                    old.document.to_string(),
-                    "{}",
-                    path.display()
-                );
-            }
-            checked += 1;
-        }
-        assert!(checked > 100, "only {checked} supergraphs");
-    }
-
-    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for e in std::fs::read_dir(dir).unwrap().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                collect(&p, out);
-            } else if p.extension().is_some_and(|x| x == "graphql")
-                && e.metadata().is_ok_and(|m| m.len() < 1_000_000)
-            {
-                out.push(p);
-            }
-        }
     }
 }

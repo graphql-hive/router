@@ -73,7 +73,7 @@ impl<'exec> OnGraphQLValidationStartHookPayload<'exec> {
     /// The schema the operation is validated against: the public schema, not the supergraph.
     /// See [`SchemaView`].
     pub fn schema(&self) -> SchemaView<'_> {
-        SchemaView::new(&self.schema.document)
+        SchemaView::new(self.schema.sdl())
     }
 
     /// Adds a rule that runs after the router's own, on the operation and the schema as views.

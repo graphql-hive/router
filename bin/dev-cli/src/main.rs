@@ -18,9 +18,8 @@ fn main() {
     match args[1].as_str() {
         "consumer_schema" => {
             let text = read(&args[2]);
-            let consumer_schema =
-                ConsumerSchema::new_from_supergraph(&parse_schema(&text), &text, false);
-            println!("{}", consumer_schema.document);
+            let consumer_schema = ConsumerSchema::new(&text, false).unwrap();
+            println!("{}", consumer_schema.sdl());
         }
         "plan" => {
             let supergraph_sdl = read(&args[2]);

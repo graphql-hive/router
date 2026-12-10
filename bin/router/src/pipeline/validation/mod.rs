@@ -135,7 +135,7 @@ pub async fn validate_operation_with_cache(
             })
             .flatten();
         if let Some(operation) = view {
-            let schema = SchemaView::new(&validation_schema.document);
+            let schema = SchemaView::new(validation_schema.sdl());
             let mut found = Vec::new();
             for rule in &rules {
                 rule(&operation, &schema, &mut found);

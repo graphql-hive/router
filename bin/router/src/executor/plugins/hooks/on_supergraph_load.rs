@@ -17,7 +17,6 @@ use graphql_tools::static_graphql::schema::Document;
 use tokio_util::sync::CancellationToken;
 
 use crate::executor::schema_filter::{filter_document, SchemaElement};
-use crate::executor::schema_view::SchemaView;
 
 use crate::executor::{
     plugin_trait::{EndHookPayload, FromGraphQLErrorToResponse, StartHookPayload},
@@ -26,8 +25,6 @@ use crate::executor::{
 use crate::schemas::{LoadedSchemas, SchemaOptions, Schemas};
 
 pub struct PublicSchema {
-    /// The AST of the public schema document exposed by the router.
-    pub document: Arc<Document>,
     /// The SDL string of the public schema document exposed by the router.
     pub sdl: Arc<str>,
 }
@@ -177,7 +174,11 @@ impl SupergraphData {
     where
         F: FnMut(&SchemaElement<'_>) -> bool,
     {
-        let document = filter_document(&self.supergraph_schema, keep);
+        // the filter reads the schema through our own document, parsed from the text the
+        // schemas were built from
+        let view =
+            crate::sdl::parse(self.schemas.text()).map_err(SupergraphBuildError::PlannerError)?;
+        let document = filter_document(&self.supergraph_schema, &view, keep);
         Supergraph::from_document(name, document, options)
     }
 }
@@ -279,10 +280,8 @@ impl Supergraph {
             },
         )
         .map_err(SupergraphBuildError::PlannerError)?;
-        let consumer_document = &schemas.get().consumer_schema.document;
         let public_schema = PublicSchema {
-            document: Arc::clone(consumer_document),
-            sdl: Arc::<str>::from(consumer_document.to_string()),
+            sdl: Arc::<str>::from(schemas.get().consumer_schema.sdl().to_string()),
         };
 
         let cache_id = NEXT_SUPERGRAPH_DATA_ID
@@ -329,13 +328,6 @@ pub struct OnSupergraphLoadStartHookPayload {
     /// Plugins can modify this document before planner and runtime construction. The modified
     /// document is used for the rest of the configured load process.
     pub new_ast: Document,
-}
-
-impl OnSupergraphLoadStartHookPayload {
-    /// The new supergraph's types, fields and directives, see [`SchemaView`]
-    pub fn schema(&self) -> SchemaView<'_> {
-        SchemaView::new(&self.new_ast)
-    }
 }
 
 impl StartHookPayload<OnSupergraphLoadEndHookPayload, OnSupergraphLoadResult>

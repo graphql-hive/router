@@ -19,6 +19,8 @@ use crate::query_planner::utils::parsing::{parse_schema, safe_parse_operation};
 struct TestSchema {
     consumer_schema: ConsumerSchema<'static>,
     metadata: SchemaMetadata<'static>,
+    /// the consumer schema as graphql-tools reads it, for its validator
+    validation_document: graphql_tools::static_graphql::schema::Document,
 }
 
 static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
@@ -26,13 +28,14 @@ static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
         env!("CARGO_MANIFEST_DIR"),
         "/fixture/variables_coercion/supergraph.graphql"
     ));
-    let supergraph = parse_schema(text);
-    let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, text, false);
+    let consumer_schema = ConsumerSchema::new(text, false).unwrap();
     let metadata = consumer_schema.schema_metadata();
+    let validation_document = parse_schema(&consumer_schema.sdl().to_string());
 
     TestSchema {
         consumer_schema,
         metadata,
+        validation_document,
     }
 });
 
@@ -160,7 +163,7 @@ pub(super) fn assert_rejected_by_validation(operation: &str, rule: &str) {
     let document = safe_parse_operation(operation)
         .unwrap_or_else(|err| panic!("failed to parse operation: {err}\n{operation}"));
     let errors = validate(
-        &SCHEMA.consumer_schema.document,
+        &SCHEMA.validation_document,
         &document,
         &default_rules_validation_plan(),
     );

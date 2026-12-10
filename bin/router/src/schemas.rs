@@ -29,13 +29,9 @@ pub struct Schemas<'s> {
 }
 
 impl<'s> Schemas<'s> {
-    /// `text` is the supergraph's SDL, `supergraph` the same schema as graphql-tools reads it
-    pub fn new(
-        supergraph: &Document,
-        text: &'s str,
-        options: SchemaOptions,
-    ) -> Result<Self, String> {
-        let consumer_schema = ConsumerSchema::new_from_supergraph(supergraph, text, options.defer);
+    /// `text` is the supergraph's SDL
+    pub fn new(text: &'s str, options: SchemaOptions) -> Result<Self, String> {
+        let consumer_schema = ConsumerSchema::new(text, options.defer)?;
         let metadata = SchemaMetadata {
             entity_keys: options.entity_keys,
             ..consumer_schema.schema_metadata()
@@ -66,7 +62,7 @@ impl LoadedSchemas {
         // never move and outlive `schemas` (field order), and `get` hands `schemas` out tied
         // to `&self`, never as `'static`
         let src: &'static str = unsafe { &*(text.as_ref() as *const str) };
-        let schemas = Schemas::new(supergraph, src, options)?;
+        let schemas = Schemas::new(src, options)?;
         Ok(Self { schemas, text })
     }
 

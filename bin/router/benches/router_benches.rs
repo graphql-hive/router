@@ -22,8 +22,7 @@ type Case = (&'static str, Option<&'static [&'static str]>, &'static str);
 fn authorization_benchmark(c: &mut Criterion) {
     let parsed_supergraph_sdl = parse_schema(get_supergraph_sdl());
     let supergraph_state = SupergraphState::new(&parsed_supergraph_sdl);
-    let consumer_schema =
-        ConsumerSchema::new_from_supergraph(&parsed_supergraph_sdl, get_supergraph_sdl(), false);
+    let consumer_schema = ConsumerSchema::new(get_supergraph_sdl(), false).unwrap();
     let metadata = consumer_schema.schema_metadata();
     let authorization = AuthorizationMetadata::build(&supergraph_state, &metadata).unwrap();
     let variables = CoerceVariablesPayload {

@@ -12,9 +12,10 @@
 
 use std::fmt;
 
-use graphql_tools::static_graphql::schema::{
-    Definition, Directive, Document, Field, InputValue, Type, TypeDefinition,
-};
+use std::borrow::Cow;
+
+use crate::query_planner::planner::doc::Ty;
+use crate::sdl::{self, Dir, Document, Field, InputValue, Kind, TypeDef};
 
 use crate::executor::operation_view::InputValueRef;
 
@@ -33,36 +34,36 @@ pub enum TypeKind {
 /// The schema, see the module docs.
 #[derive(Clone, Copy)]
 pub struct SchemaView<'a> {
-    document: &'a Document,
+    document: &'a Document<'a>,
 }
 
 impl<'a> SchemaView<'a> {
-    pub(crate) fn new(document: &'a Document) -> Self {
+    pub(crate) fn new(document: &'a Document<'a>) -> Self {
         Self { document }
     }
 
     pub fn query_type(&self) -> Option<&'a str> {
-        self.document.query_type_name().map(String::as_str)
+        self.document.root_type("query", "Query")
     }
 
     pub fn mutation_type(&self) -> Option<&'a str> {
-        self.document.mutation_type_name().map(String::as_str)
+        self.document.root_type("mutation", "Mutation")
     }
 
     pub fn subscription_type(&self) -> Option<&'a str> {
-        self.document.subscription_type_name().map(String::as_str)
+        self.document.root_type("subscription", "Subscription")
     }
 
     /// Every type of the schema, in the order the schema defines them
     pub fn types(&self) -> impl Iterator<Item = TypeRef<'a>> + 'a {
-        self.document
-            .definitions
-            .iter()
-            .filter_map(|definition| match definition {
-                Definition::TypeDefinition(definition) => Some(TypeRef { definition }),
-                _ => None,
+        let document = self.document;
+        document
+            .type_defs()
+            .filter(|ty| !is_federation(ty.name))
+            .map(move |definition| TypeRef {
+                document,
+                definition,
             })
-            .filter(|ty| !is_federation(ty.name()))
     }
 
     // ponytail: a scan over every type, a name map if plugins call it per request
@@ -71,69 +72,51 @@ impl<'a> SchemaView<'a> {
     }
 }
 
+/// A description: quotes off, escapes and block indentation worked out
+fn description(raw: Option<&str>) -> Option<Cow<'_, str>> {
+    raw.map(sdl::unquote)
+}
+
 /// A type of the schema
 #[derive(Clone, Copy)]
 pub struct TypeRef<'a> {
-    definition: &'a TypeDefinition,
+    document: &'a Document<'a>,
+    definition: &'a TypeDef<'a>,
 }
 
 impl<'a> TypeRef<'a> {
     pub fn name(&self) -> &'a str {
-        match self.definition {
-            TypeDefinition::Scalar(ty) => &ty.name,
-            TypeDefinition::Object(ty) => &ty.name,
-            TypeDefinition::Interface(ty) => &ty.name,
-            TypeDefinition::Union(ty) => &ty.name,
-            TypeDefinition::Enum(ty) => &ty.name,
-            TypeDefinition::InputObject(ty) => &ty.name,
-        }
+        self.definition.name
     }
 
     pub fn kind(&self) -> TypeKind {
-        match self.definition {
-            TypeDefinition::Scalar(_) => TypeKind::Scalar,
-            TypeDefinition::Object(_) => TypeKind::Object,
-            TypeDefinition::Interface(_) => TypeKind::Interface,
-            TypeDefinition::Union(_) => TypeKind::Union,
-            TypeDefinition::Enum(_) => TypeKind::Enum,
-            TypeDefinition::InputObject(_) => TypeKind::InputObject,
+        match self.definition.kind {
+            Kind::Scalar => TypeKind::Scalar,
+            Kind::Object => TypeKind::Object,
+            Kind::Interface => TypeKind::Interface,
+            Kind::Union => TypeKind::Union,
+            Kind::Enum => TypeKind::Enum,
+            Kind::InputObject => TypeKind::InputObject,
         }
     }
 
-    pub fn description(&self) -> Option<&'a str> {
-        match self.definition {
-            TypeDefinition::Scalar(ty) => ty.description.as_deref(),
-            TypeDefinition::Object(ty) => ty.description.as_deref(),
-            TypeDefinition::Interface(ty) => ty.description.as_deref(),
-            TypeDefinition::Union(ty) => ty.description.as_deref(),
-            TypeDefinition::Enum(ty) => ty.description.as_deref(),
-            TypeDefinition::InputObject(ty) => ty.description.as_deref(),
-        }
+    pub fn description(&self) -> Option<Cow<'a, str>> {
+        description(self.definition.desc)
     }
 
     /// The directives on the type
     pub fn directives(&self) -> Directives<'a> {
-        Directives::new(match self.definition {
-            TypeDefinition::Scalar(ty) => &ty.directives,
-            TypeDefinition::Object(ty) => &ty.directives,
-            TypeDefinition::Interface(ty) => &ty.directives,
-            TypeDefinition::Union(ty) => &ty.directives,
-            TypeDefinition::Enum(ty) => &ty.directives,
-            TypeDefinition::InputObject(ty) => &ty.directives,
-        })
+        Directives::new(self.document, &self.definition.dirs)
     }
 
     /// The fields, for an object or an interface. Empty for anything else.
     pub fn fields(&self) -> impl Iterator<Item = FieldDefRef<'a>> + 'a {
-        let fields: &'a [Field] = match self.definition {
-            TypeDefinition::Object(ty) => &ty.fields,
-            TypeDefinition::Interface(ty) => &ty.fields,
-            _ => &[],
-        };
-        let parent_type = self.name();
-        fields
-            .iter()
-            .map(move |field| FieldDefRef { parent_type, field })
+        let (document, parent_type) = (self.document, self.definition.name);
+        self.definition.fields.iter().map(move |field| FieldDefRef {
+            document,
+            parent_type,
+            field,
+        })
     }
 
     pub fn field(&self, name: &str) -> Option<FieldDefRef<'a>> {
@@ -142,11 +125,11 @@ impl<'a> TypeRef<'a> {
 
     /// The fields, for an input object. Empty for anything else.
     pub fn input_fields(&self) -> impl Iterator<Item = InputValueDefRef<'a>> + 'a {
-        let fields: &'a [InputValue] = match self.definition {
-            TypeDefinition::InputObject(ty) => &ty.fields,
-            _ => &[],
-        };
-        fields.iter().map(|value| InputValueDefRef { value })
+        let document = self.document;
+        self.definition
+            .inputs
+            .iter()
+            .map(move |value| InputValueDefRef { document, value })
     }
 
     pub fn input_field(&self, name: &str) -> Option<InputValueDefRef<'a>> {
@@ -155,46 +138,38 @@ impl<'a> TypeRef<'a> {
 
     /// The interfaces an object or interface implements. Empty for anything else.
     pub fn interfaces(&self) -> impl Iterator<Item = &'a str> + 'a {
-        let names: &'a [String] = match self.definition {
-            TypeDefinition::Object(ty) => &ty.implements_interfaces,
-            TypeDefinition::Interface(ty) => &ty.implements_interfaces,
-            _ => &[],
-        };
-        names.iter().map(String::as_str)
+        self.definition.interfaces.iter().copied()
     }
 
     /// The members, for a union. Empty for anything else.
     pub fn union_members(&self) -> impl Iterator<Item = &'a str> + 'a {
-        let names: &'a [String] = match self.definition {
-            TypeDefinition::Union(ty) => &ty.types,
-            _ => &[],
-        };
-        names.iter().map(String::as_str)
+        self.definition.members.iter().copied()
     }
 
     /// The values, for an enum. Empty for anything else.
     pub fn enum_values(&self) -> impl Iterator<Item = EnumValueRef<'a>> + 'a {
-        let values = match self.definition {
-            TypeDefinition::Enum(ty) => ty.values.as_slice(),
-            _ => &[],
-        };
-        values.iter().map(|value| EnumValueRef {
-            name: &value.name,
-            directives: &value.directives,
-        })
+        let document = self.document;
+        self.definition
+            .values
+            .iter()
+            .map(move |value| EnumValueRef {
+                name: value.name,
+                directives: Directives::new(document, &value.dirs),
+            })
     }
 }
 
 /// A field of an object or interface
 #[derive(Clone, Copy)]
 pub struct FieldDefRef<'a> {
+    document: &'a Document<'a>,
     parent_type: &'a str,
-    field: &'a Field,
+    field: &'a Field<'a>,
 }
 
 impl<'a> FieldDefRef<'a> {
     pub fn name(&self) -> &'a str {
-        &self.field.name
+        self.field.name
     }
 
     /// The type the field is on
@@ -207,22 +182,21 @@ impl<'a> FieldDefRef<'a> {
         self.parent_type == type_name && self.field.name == field_name
     }
 
-    pub fn description(&self) -> Option<&'a str> {
-        self.field.description.as_deref()
+    pub fn description(&self) -> Option<Cow<'a, str>> {
+        description(self.field.desc)
     }
 
     /// The field's type, with its lists and Non-Null
     pub fn field_type(&self) -> WrappedType<'a> {
-        WrappedType {
-            ty: &self.field.field_type,
-        }
+        WrappedType { ty: &self.field.ty }
     }
 
     pub fn arguments(&self) -> impl Iterator<Item = InputValueDefRef<'a>> + 'a {
+        let document = self.document;
         self.field
-            .arguments
+            .args
             .iter()
-            .map(|value| InputValueDefRef { value })
+            .map(move |value| InputValueDefRef { document, value })
     }
 
     pub fn argument(&self, name: &str) -> Option<InputValueDefRef<'a>> {
@@ -230,37 +204,40 @@ impl<'a> FieldDefRef<'a> {
     }
 
     pub fn directives(&self) -> Directives<'a> {
-        Directives::new(&self.field.directives)
+        Directives::new(self.document, &self.field.dirs)
     }
 }
 
 /// An argument of a field, or a field of an input object
 #[derive(Clone, Copy)]
 pub struct InputValueDefRef<'a> {
-    value: &'a InputValue,
+    document: &'a Document<'a>,
+    value: &'a InputValue<'a>,
 }
 
 impl<'a> InputValueDefRef<'a> {
     pub fn name(&self) -> &'a str {
-        &self.value.name
+        self.value.name
     }
 
-    pub fn description(&self) -> Option<&'a str> {
-        self.value.description.as_deref()
+    pub fn description(&self) -> Option<Cow<'a, str>> {
+        description(self.value.desc)
     }
 
     pub fn value_type(&self) -> WrappedType<'a> {
-        WrappedType {
-            ty: &self.value.value_type,
-        }
+        WrappedType { ty: &self.value.ty }
     }
 
     pub fn default_value(&self) -> Option<InputValueRef<'a>> {
-        self.value.default_value.as_ref().map(InputValueRef::schema)
+        let document = self.document;
+        self.value
+            .default
+            .as_ref()
+            .map(|value| InputValueRef::schema(document, value))
     }
 
     pub fn directives(&self) -> Directives<'a> {
-        Directives::new(&self.value.directives)
+        Directives::new(self.document, &self.value.dirs)
     }
 }
 
@@ -268,7 +245,7 @@ impl<'a> InputValueDefRef<'a> {
 #[derive(Clone, Copy)]
 pub struct EnumValueRef<'a> {
     name: &'a str,
-    directives: &'a [Directive],
+    directives: Directives<'a>,
 }
 
 impl<'a> EnumValueRef<'a> {
@@ -277,30 +254,24 @@ impl<'a> EnumValueRef<'a> {
     }
 
     pub fn directives(&self) -> Directives<'a> {
-        Directives::new(self.directives)
+        self.directives
     }
 }
 
 /// A type with its lists and Non-Null, like `[ID!]!`. Prints as written in the schema.
 #[derive(Clone, Copy)]
 pub struct WrappedType<'a> {
-    ty: &'a Type,
+    ty: &'a Ty<'a>,
 }
 
 impl<'a> WrappedType<'a> {
     /// The named type at the bottom: `ID` for `[ID!]!`
     pub fn name(&self) -> &'a str {
-        let mut ty = self.ty;
-        loop {
-            match ty {
-                Type::NamedType(name) => return name,
-                Type::ListType(inner) | Type::NonNullType(inner) => ty = inner,
-            }
-        }
+        self.ty.inner()
     }
 
     pub fn is_non_null(&self) -> bool {
-        matches!(self.ty, Type::NonNullType(_))
+        matches!(self.ty, Ty::NonNull(_))
     }
 
     /// Whether it's a list, Non-Null or not
@@ -311,11 +282,11 @@ impl<'a> WrappedType<'a> {
     /// The type of the items, for a list: `ID!` for `[ID!]!`
     pub fn list_item(&self) -> Option<WrappedType<'a>> {
         let ty = match self.ty {
-            Type::NonNullType(inner) => inner.as_ref(),
+            Ty::NonNull(inner) => inner.as_ref(),
             ty => ty,
         };
         match ty {
-            Type::ListType(item) => Some(WrappedType { ty: item }),
+            Ty::List(item) => Some(WrappedType { ty: item }),
             _ => None,
         }
     }
@@ -330,19 +301,27 @@ impl fmt::Display for WrappedType<'_> {
 /// Directives on a type, field, argument or enum value, in the order they're written
 #[derive(Clone, Copy)]
 pub struct Directives<'a> {
-    directives: &'a [Directive],
+    document: &'a Document<'a>,
+    directives: &'a [Dir<'a>],
 }
 
 impl<'a> Directives<'a> {
-    fn new(directives: &'a [Directive]) -> Self {
-        Self { directives }
+    fn new(document: &'a Document<'a>, directives: &'a [Dir<'a>]) -> Self {
+        Self {
+            document,
+            directives,
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = DirectiveRef<'a>> + 'a {
+        let document = self.document;
         self.directives
             .iter()
-            .filter(|directive| !is_federation(&directive.name))
-            .map(|directive| DirectiveRef { directive })
+            .filter(|directive| !is_federation(directive.name))
+            .map(move |directive| DirectiveRef {
+                document,
+                directive,
+            })
     }
 
     /// The first directive called `name`, without the `@`
@@ -364,13 +343,14 @@ impl<'a> Directives<'a> {
 /// A directive written on the schema, like `@rateLimit(max: 10)`
 #[derive(Clone, Copy)]
 pub struct DirectiveRef<'a> {
-    directive: &'a Directive,
+    document: &'a Document<'a>,
+    directive: &'a Dir<'a>,
 }
 
 impl<'a> DirectiveRef<'a> {
     /// The name, without the `@`
     pub fn name(&self) -> &'a str {
-        &self.directive.name
+        self.directive.name
     }
 
     pub fn argument(&self, name: &str) -> Option<InputValueRef<'a>> {
@@ -380,10 +360,11 @@ impl<'a> DirectiveRef<'a> {
     }
 
     pub fn arguments(&self) -> impl Iterator<Item = (&'a str, InputValueRef<'a>)> + 'a {
+        let document = self.document;
         self.directive
-            .arguments
+            .args
             .iter()
-            .map(|(name, value)| (name.as_str(), InputValueRef::schema(value)))
+            .map(move |(name, value)| (*name, InputValueRef::schema(document, value)))
     }
 }
 
@@ -396,7 +377,6 @@ fn is_federation(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::executor::response_data::DataKind;
-    use crate::query_planner::utils::parsing::parse_schema;
 
     const SCHEMA: &str = r#"
         schema @link(url: "https://specs.apollo.dev/join/v0.3") { query: Query }
@@ -423,7 +403,7 @@ mod tests {
 
     #[test]
     fn reads_types_fields_and_directives_without_federation_internals() {
-        let document = parse_schema(SCHEMA);
+        let document = sdl::parse(SCHEMA).unwrap();
         let schema = SchemaView::new(&document);
         assert_eq!(schema.query_type(), Some("Query"));
         assert_eq!(schema.mutation_type(), None);
@@ -437,7 +417,7 @@ mod tests {
         assert_eq!(query.directives().iter().count(), 0);
 
         let users = query.field("users").unwrap();
-        assert_eq!(users.description(), Some("Searches users"));
+        assert_eq!(users.description().as_deref(), Some("Searches users"));
         assert_eq!(users.field_type().to_string(), "[User!]!");
         assert_eq!(users.field_type().name(), "User");
         assert!(users.field_type().is_list());

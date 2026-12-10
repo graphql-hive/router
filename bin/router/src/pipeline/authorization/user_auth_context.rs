@@ -197,7 +197,7 @@ impl AuthorizationMetadata {
         if let Some(type_fields) = schema_metadata.get_type_fields(type_name) {
             for field_info in type_fields.values() {
                 if Self::type_has_any_auth_recursive(
-                    &field_info.output_type_name,
+                    field_info.output_type_name,
                     schema_metadata,
                     type_rules,
                     field_rules,

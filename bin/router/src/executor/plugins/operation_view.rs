@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 
-use graphql_tools::static_graphql::query::Value as GqlValue;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 use crate::executor::introspection::schema::SchemaMetadata;
@@ -29,6 +28,7 @@ use crate::query_planner::planner::doc::{
     Ty as DocTy, Value as DocValue, VarDef as DocVarDef,
 };
 use crate::query_planner::state::supergraph_state::OperationKind;
+use crate::sdl::Document as SdlDocument;
 
 type VariablesMap = HashMap<String, sonic_rs::Value>;
 
@@ -229,7 +229,7 @@ impl<'a> VariableDefinitionRef<'a> {
             let default = self.definition.default.as_ref()?;
             Some(InputValueRef::doc(
                 self.ctx.variables,
-                self.ctx.doc?,
+                Strings::Operation(self.ctx.doc?),
                 default,
             ))
         })
@@ -309,11 +309,12 @@ impl<'a> FieldRef<'a> {
         let Some(doc) = self.ctx.doc else {
             return Box::new(std::iter::empty());
         };
-        Box::new(
-            doc.args(self.field.args)
-                .iter()
-                .map(move |arg| (arg.name, InputValueRef::doc(variables, doc, &arg.value))),
-        )
+        Box::new(doc.args(self.field.args).iter().map(move |arg| {
+            (
+                arg.name,
+                InputValueRef::doc(variables, Strings::Operation(doc), &arg.value),
+            )
+        }))
     }
 
     /// The fields under this one
@@ -428,11 +429,25 @@ pub struct InputValueRef<'a> {
 #[derive(Clone, Copy)]
 enum Inner<'a> {
     Json(&'a sonic_rs::Value),
-    /// A value written in a client's operation or in the schema
-    Gql(&'a GqlValue),
-    /// A value written in the client's text, as the router parsed it
-    Doc(&'a Doc<'a>, &'a DocValue<'a>),
+    /// A value written in the client's text or in the schema, as the router parsed it
+    Doc(Strings<'a>, &'a DocValue<'a>),
     Null,
+}
+
+/// Where a value's strings decode from
+#[derive(Clone, Copy)]
+enum Strings<'a> {
+    Operation(&'a Doc<'a>),
+    Schema(&'a SdlDocument<'a>),
+}
+
+impl<'a> Strings<'a> {
+    fn string(self, raw: &'a str) -> &'a str {
+        match self {
+            Strings::Operation(doc) => doc.string(raw),
+            Strings::Schema(doc) => doc.string(raw),
+        }
+    }
 }
 
 impl<'a> InputValueRef<'a> {
@@ -445,28 +460,13 @@ impl<'a> InputValueRef<'a> {
     }
 
     /// A value written in the schema, no variables in it
-    pub(crate) fn schema(value: &'a GqlValue) -> Self {
-        Self::gql(None, value)
-    }
-
-    /// A value from the client's operation, a variable in it read from `variables`
-    fn gql(variables: Option<&'a VariablesMap>, value: &'a GqlValue) -> Self {
-        let (inner, variable) = match value {
-            GqlValue::Variable(name) => {
-                (Self::variable_value(variables, name), Some(name.as_str()))
-            }
-            value => (Inner::Gql(value), None),
-        };
-        Self {
-            variables,
-            inner,
-            variable,
-        }
+    pub(crate) fn schema(schema: &'a SdlDocument<'a>, value: &'a DocValue<'a>) -> Self {
+        Self::doc(None, Strings::Schema(schema), value)
     }
 
     /// A value from the router's parse of the client's text, a variable in it read from
     /// `variables`
-    fn doc(variables: Option<&'a VariablesMap>, doc: &'a Doc<'a>, value: &'a DocValue<'a>) -> Self {
+    fn doc(variables: Option<&'a VariablesMap>, doc: Strings<'a>, value: &'a DocValue<'a>) -> Self {
         let (inner, variable) = match value {
             DocValue::Var(name) => (Self::variable_value(variables, name), Some(*name)),
             value => (Inner::Doc(doc, value), None),
@@ -499,12 +499,6 @@ impl<'a> InputValueRef<'a> {
             Inner::Json(value) if value.is_array() => DataKind::List,
             Inner::Json(value) if value.is_object() => DataKind::Object,
             Inner::Json(_) => DataKind::Null,
-            Inner::Gql(GqlValue::Boolean(_)) => DataKind::Boolean,
-            Inner::Gql(GqlValue::Int(_) | GqlValue::Float(_)) => DataKind::Number,
-            Inner::Gql(GqlValue::String(_) | GqlValue::Enum(_)) => DataKind::String,
-            Inner::Gql(GqlValue::List(_)) => DataKind::List,
-            Inner::Gql(GqlValue::Object(_)) => DataKind::Object,
-            Inner::Gql(GqlValue::Null | GqlValue::Variable(_)) => DataKind::Null,
             Inner::Doc(_, value) => match value {
                 DocValue::Bool(_) => DataKind::Boolean,
                 DocValue::Int(_) | DocValue::Float(_) => DataKind::Number,
@@ -524,7 +518,6 @@ impl<'a> InputValueRef<'a> {
     pub fn as_str(&self) -> Option<&'a str> {
         match self.inner {
             Inner::Json(value) => value.as_str(),
-            Inner::Gql(GqlValue::String(value) | GqlValue::Enum(value)) => Some(value),
             Inner::Doc(doc, DocValue::Str(raw)) => Some(doc.string(raw)),
             Inner::Doc(_, DocValue::Enum(value)) => Some(value),
             _ => None,
@@ -534,7 +527,6 @@ impl<'a> InputValueRef<'a> {
     pub fn as_bool(&self) -> Option<bool> {
         match self.inner {
             Inner::Json(value) => value.as_bool(),
-            Inner::Gql(GqlValue::Boolean(value)) => Some(*value),
             Inner::Doc(_, DocValue::Bool(value)) => Some(*value),
             _ => None,
         }
@@ -543,7 +535,6 @@ impl<'a> InputValueRef<'a> {
     pub fn as_i64(&self) -> Option<i64> {
         match self.inner {
             Inner::Json(value) => value.as_i64(),
-            Inner::Gql(GqlValue::Int(value)) => value.as_i64(),
             Inner::Doc(_, DocValue::Int(value)) => Some(*value),
             _ => None,
         }
@@ -552,8 +543,6 @@ impl<'a> InputValueRef<'a> {
     pub fn as_f64(&self) -> Option<f64> {
         match self.inner {
             Inner::Json(value) => value.as_f64(),
-            Inner::Gql(GqlValue::Float(value)) => Some(*value),
-            Inner::Gql(GqlValue::Int(value)) => value.as_i64().map(|value| value as f64),
             Inner::Doc(_, DocValue::Float(value)) => Some(*value),
             Inner::Doc(_, DocValue::Int(value)) => Some(*value as f64),
             _ => None,
@@ -564,7 +553,6 @@ impl<'a> InputValueRef<'a> {
     pub fn list_len(&self) -> Option<usize> {
         match self.inner {
             Inner::Json(value) => value.as_array().map(|items| items.len()),
-            Inner::Gql(GqlValue::List(items)) => Some(items.len()),
             Inner::Doc(_, DocValue::List(items)) => Some(items.len()),
             _ => None,
         }
@@ -578,9 +566,6 @@ impl<'a> InputValueRef<'a> {
                 .as_array()?
                 .get(index)
                 .map(|item| Self::json(variables, item)),
-            Inner::Gql(GqlValue::List(items)) => {
-                items.get(index).map(|item| Self::gql(variables, item))
-            }
             Inner::Doc(doc, DocValue::List(items)) => {
                 items.get(index).map(|item| Self::doc(variables, doc, item))
             }
@@ -602,10 +587,6 @@ impl<'a> InputValueRef<'a> {
                 .as_object()?
                 .get(&key)
                 .map(|value| Self::json(variables, value)),
-            Inner::Gql(GqlValue::Object(fields)) => fields
-                .iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, value)| Self::gql(variables, value)),
             Inner::Doc(doc, DocValue::Object(fields)) => fields
                 .iter()
                 .find(|(name, _)| *name == key)
@@ -626,11 +607,6 @@ impl<'a> InputValueRef<'a> {
                 ),
                 None => Box::new(std::iter::empty()),
             },
-            Inner::Gql(GqlValue::Object(fields)) => Box::new(
-                fields
-                    .iter()
-                    .map(move |(key, value)| (key.as_str(), Self::gql(variables, value))),
-            ),
             Inner::Doc(doc, DocValue::Object(fields)) => Box::new(
                 fields
                     .iter()
@@ -666,7 +642,7 @@ impl<'a> Ctx<'a> {
         directives.iter().all(|directive| {
             let condition = || {
                 let arg = doc.args(directive.args).iter().find(|a| a.name == "if")?;
-                InputValueRef::doc(self.variables, doc, &arg.value).as_bool()
+                InputValueRef::doc(self.variables, Strings::Operation(doc), &arg.value).as_bool()
             };
             match directive.name {
                 "skip" => condition() != Some(true),
@@ -682,7 +658,6 @@ mod tests {
     use super::*;
     use crate::executor::introspection::schema::SchemaWithMetadata;
     use crate::query_planner::consumer_schema::ConsumerSchema;
-    use crate::query_planner::utils::parsing::parse_schema;
 
     const SCHEMA: &str = r#"
         type Query { node(id: ID!): Node, users(first: Int = 10, filter: Filter): [User] }
@@ -695,9 +670,9 @@ mod tests {
     "#;
 
     fn with_operation(operation: &str, variables: &str, check: impl FnOnce(OperationView<'_>)) {
-        let supergraph = parse_schema(SCHEMA);
-        let schema =
-            ConsumerSchema::new_from_supergraph(&supergraph, SCHEMA, false).schema_metadata();
+        let schema = ConsumerSchema::new(SCHEMA, false)
+            .unwrap()
+            .schema_metadata();
         let variables: Option<VariablesMap> = Some(sonic_rs::from_str(variables).unwrap());
         let doc = crate::query_planner::planner::doc::parse(operation).unwrap();
         check(OperationView::parsed(&doc, None, &schema, variables.as_ref(), true).unwrap());
@@ -800,9 +775,9 @@ mod tests {
         variables: &str,
         check: impl FnOnce(Option<OperationView<'_>>),
     ) {
-        let supergraph = parse_schema(SCHEMA);
-        let schema =
-            ConsumerSchema::new_from_supergraph(&supergraph, SCHEMA, false).schema_metadata();
+        let schema = ConsumerSchema::new(SCHEMA, false)
+            .unwrap()
+            .schema_metadata();
         let doc = crate::query_planner::planner::doc::parse(document).unwrap();
         let variables: VariablesMap = sonic_rs::from_str(variables).unwrap();
         check(OperationView::parsed(

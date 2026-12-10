@@ -124,9 +124,9 @@ fn args(f: &mut Formatter<'_>, args: &[InputValue<'_>]) -> fmt::Result {
     f.write_char('(')?;
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
-            f.write_str(", ")?;
+            f.write_str(if a.desc.is_some() { "," } else { ", " })?;
         }
-        // a described argument goes on its own line, like graphql-tools does
+        // a described argument goes on its own line
         if let Some(d) = a.desc {
             write!(f, "\n    {d}\n    ")?;
         }
