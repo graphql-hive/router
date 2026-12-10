@@ -68,6 +68,11 @@ enum join__Graph {
 type Query @join__type(graph: A) @join__type(graph: B) @join__type(graph: C) {
   product: Product @join__field(graph: A)
   item(id: ID): Item @join__field(graph: B)
+  shelf: Shelf @join__field(graph: B)
+}
+
+type Shelf @join__type(graph: B) {
+  item(id: ID): Item
 }
 
 type Product @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {

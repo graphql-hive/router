@@ -1854,3 +1854,61 @@ fn iobj_typename_goes_with_its_siblings() -> Result<(), Box<dyn Error>> {
     ");
     Ok(())
 }
+
+/// `item(id: 1)` under `Shelf` can't share a selection set with the `item` the planner adds
+/// under `Product`: that one isn't aliased, it merges with the client's own
+#[test]
+fn added_field_merges_when_args_are_under_another_type() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document =
+        parse_operation(r#"{ shelf { item(id: 1) { name } } product { item { name } price } }"#);
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/issues/requires-abstract.supergraph.graphql",
+        document,
+    )?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               -
+      [2] b               [0]
+      [3] c               [2]
+      [4] a               [0], [2], [3]
+
+    [0] a
+      out
+        { product { __typename id } }
+
+    [1] b
+      out
+        { shelf { item(id: 1) { name __typename } } }
+
+    [2] b   after [0]
+      merge
+        product
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product {
+          item { name __typename }
+          item { name __typename ... on Book { __typename id } }
+        }
+
+    [3] c   after [2]
+      merge
+        product.item
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { isbn }
+
+    [4] a   after [0], [2], [3]
+      merge
+        product
+      in
+        ... on Product { __typename id item { __typename name __typename ... on Book { isbn } } }
+      out
+        ... on Product { price }
+    ");
+    Ok(())
+}

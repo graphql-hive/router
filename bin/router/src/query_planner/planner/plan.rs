@@ -833,23 +833,25 @@ fn ctx_sels<'s>(s: &'s Schema<'s>, op: &Op) -> Vec<(u32, &'s KeySel)> {
     out
 }
 
-/// Names written as an alias of another field (or with arguments), as
-/// bits by name id.
+/// Names written as an alias of another field (or with arguments) where the planner may add
+/// a field of that name too (`Schema::may_add`), as bits by name id.
 fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
     let mut out = Vec::new();
-    let at_root = root_fields(s, op);
+    let mut parents: Option<Vec<TypeId>> = None;
     for (i, f) in op.fields.iter().enumerate() {
-        // the planner adds nothing to the root type (no keys, no @requires): `x(a: 1)` there
-        // can't meet an added `x`, which sits on some object further down
-        if at_root[i] {
-            continue;
-        }
         // `x(a: 1)` takes key `x` too: an added `x` without them can't merge with it
         let key = op.text(f.alias.unwrap_or(f.name_span));
         if key == op.text(f.name_span) && f.args.0 == f.args.1 {
             continue;
         }
         let Some(n) = s.names.get(key) else { continue };
+        if !s.may_add_somewhere(n) {
+            continue; // most names: no key or @requires has them, no walk needed
+        }
+        let parent = parents.get_or_insert_with(|| parent_types(s, op))[i];
+        if !s.may_add(n, parent) {
+            continue;
+        }
         let w = n as usize / 64;
         if out.len() <= w {
             out.resize(w + 1, 0);
@@ -859,10 +861,9 @@ fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
     out
 }
 
-/// Per written field: is it right in the root type's selection (through fragments on it)?
-/// All false when a context is set on the root type, the planner may add fields there then.
-fn root_fields(s: &Schema, op: &Op) -> Vec<bool> {
-    let mut out = vec![false; op.fields.len()];
+/// Per written field: the type of the selection set it's in (NONE when we can't tell).
+fn parent_types(s: &Schema, op: &Op) -> Vec<TypeId> {
+    let mut out = vec![NONE; op.fields.len()];
     let root = if op.mutation {
         s.mutation
     } else if op.subscription {
@@ -870,32 +871,33 @@ fn root_fields(s: &Schema, op: &Op) -> Vec<bool> {
     } else {
         s.query
     };
-    if root == NONE || s.ctx_of.contains_key(&root) {
-        return out;
+    let mut todo = vec![(op.root, root)];
+    for fr in &op.frags {
+        todo.push((fr.set, s.type_by_name(op.text(fr.cond)).unwrap_or(NONE)));
     }
-    let name = s.type_name(root);
-    let mut todo = vec![op.root];
-    let mut seen = vec![false; op.sets.len()];
-    while let Some(set) = todo.pop() {
-        if std::mem::replace(&mut seen[set as usize], true) {
-            continue;
-        }
+    while let Some((set, ty)) = todo.pop() {
         let (a, b) = op.sets[set as usize];
         for item in &op.items[a as usize..b as usize] {
             match *item {
-                Sel::Field(f) => out[f as usize] = true,
+                Sel::Field(f) => {
+                    out[f as usize] = ty;
+                    let fl = &op.fields[f as usize];
+                    if fl.set != NONE {
+                        let ret = s
+                            .field(ty, fl.name)
+                            .filter(|_| ty != NONE)
+                            .map_or(NONE, |fd| s.fields[fd as usize].ret);
+                        todo.push((fl.set, ret));
+                    }
+                }
                 Sel::Inline(i) => {
                     let inl = &op.inlines[i as usize];
-                    if inl.cond.is_none_or(|c| op.text(c) == name) {
-                        todo.push(inl.set);
-                    }
+                    let t = inl
+                        .cond
+                        .map_or(ty, |c| s.type_by_name(op.text(c)).unwrap_or(NONE));
+                    todo.push((inl.set, t));
                 }
-                Sel::Spread(sp) => {
-                    let frag = &op.frags[op.spreads[sp as usize].frag as usize];
-                    if op.text(frag.cond) == name {
-                        todo.push(frag.set);
-                    }
-                }
+                Sel::Spread(_) => {} // the fragment's own set, from its type condition
             }
         }
     }

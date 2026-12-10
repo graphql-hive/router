@@ -112,6 +112,8 @@ pub struct Schema<'a> {
     /// bit per field name: object types of one interface or union type it differently
     /// (`Int!` here, `Int` there), see `typed_apart`
     typed_apart: Vec<u64>,
+    /// where the planner may add each name, built the first time an operation asks (`may_add`), schema loads pay nothing for it
+    added: std::sync::OnceLock<Added>,
     /// bit per field: typed unlike the first sibling object's field of that name, see
     /// `field_apart`
     field_apart: Vec<u64>,
@@ -167,6 +169,36 @@ impl<'a> Schema<'a> {
     /// The object types `t` can be: itself for an object type
     pub fn possible_all(&self, t: TypeId) -> &[TypeId] {
         &self.objects[t as usize]
+    }
+
+    /// Can the planner add a field called `name` where an object of type `at` (or one of
+    /// its objects) sits? NONE: some type we don't know, so yes.
+    /// `may_add` anywhere at all: cheap, no types needed.
+    pub fn may_add_somewhere(&self, name: u32) -> bool {
+        let a = self.added();
+        bit(&a.any, name) || a.at.contains_key(&name)
+    }
+
+    fn added(&self) -> &Added {
+        self.added.get_or_init(|| mark_added(self))
+    }
+
+    pub fn may_add(&self, name: u32, at: TypeId) -> bool {
+        let a = self.added();
+        if bit(&a.any, name) || at == NONE {
+            return true;
+        }
+        let Some(tys) = a.at.get(&name) else {
+            return false;
+        };
+        // the same object can sit at both: share an object type (or are the same type)
+        let mine = &self.objects[at as usize];
+        tys.iter().any(|&t| {
+            t == at
+                || self.objects[t as usize]
+                    .iter()
+                    .any(|o| *o == at || mine.binary_search(o).is_ok())
+        })
     }
 
     /// Do object types that can sit side by side give field `name` different types? Two
@@ -296,6 +328,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         enums: FxMap::default(),
         objects: Vec::new(),
         typed_apart: Vec::new(),
+        added: std::sync::OnceLock::new(),
         field_apart: Vec::new(),
         override_labels: Vec::new(),
         fold: false,
@@ -461,6 +494,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         .collect();
     mark_same(&mut s);
     mark_typed_apart(&mut s);
+
     s.override_labels.sort_unstable();
     Ok(s)
 }
@@ -500,6 +534,86 @@ fn mark_typed_apart(s: &mut Schema) {
     }
     s.typed_apart = bits;
     s.field_apart = fields;
+}
+
+/// Where the planner may add each name, see `Schema::may_add`.
+struct Added {
+    /// name -> types (as written, sorted) it's in a key, `@requires`, `@provides` or
+    /// context selection at
+    at: FxMap<u32, Vec<TypeId>>,
+    /// bit per name: in a selection we couldn't follow the types of, so anywhere
+    any: Vec<u64>,
+}
+
+/// Builds `Added`: every name in a key, `@requires`, `@provides` or context
+/// selection, with the type it's read at.
+#[cold]
+fn mark_added(s: &Schema) -> Added {
+    let mut at: FxMap<u32, Vec<TypeId>> = FxMap::default();
+    let mut any: Vec<u64> = Vec::new();
+    let mut parent = vec![NONE; s.fields.len()];
+    for (&(t, _), &f) in &s.field_map {
+        parent[f as usize] = t;
+    }
+    for (t, def) in s.types.iter().enumerate() {
+        for k in &def.keys {
+            walk_added(s, t as TypeId, &k.sel, &mut at, &mut any);
+        }
+    }
+    for (&(f, _), sel) in &s.requires {
+        walk_added(s, parent[f as usize], sel, &mut at, &mut any);
+    }
+    for (&(f, _), sel) in &s.provides {
+        walk_added(s, s.fields[f as usize].ret, sel, &mut at, &mut any);
+    }
+    for args in s.ctx_args.values() {
+        for a in args {
+            let mut found = false;
+            for (&t, ctxs) in &s.ctx_of {
+                if ctxs.contains(&a.ctx) {
+                    found = true;
+                    walk_added(s, t, &a.sel, &mut at, &mut any);
+                }
+            }
+            if !found {
+                walk_added(s, NONE, &a.sel, &mut at, &mut any);
+            }
+        }
+    }
+    for v in at.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    Added { at, any }
+}
+
+fn walk_added(
+    s: &Schema,
+    t: TypeId,
+    sel: &KeySel,
+    at: &mut FxMap<u32, Vec<TypeId>>,
+    any: &mut Vec<u64>,
+) {
+    for (n, sub) in &sel.fields {
+        if t == NONE {
+            set_bit(any, *n);
+        } else {
+            at.entry(*n).or_default().push(t);
+        }
+        if sub.fields.is_empty() && sub.on.is_empty() {
+            continue;
+        }
+        let ret = if t == NONE {
+            NONE
+        } else {
+            s.field(t, *n).map_or(NONE, |f| s.fields[f as usize].ret)
+        };
+        walk_added(s, ret, sub, at, any);
+    }
+    for (tn, sub) in &sel.on {
+        let u = s.type_of_name.get(tn).copied().unwrap_or(NONE);
+        walk_added(s, u, sub, at, any);
+    }
 }
 
 fn set_bit(bits: &mut Vec<u64>, i: u32) {
