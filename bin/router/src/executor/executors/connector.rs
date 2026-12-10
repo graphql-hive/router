@@ -75,7 +75,7 @@ pub(super) struct ConnectorExecutor {
     coordinate: String,
     schema: Arc<SchemaMetadata>,
     arguments: Vec<schema::InputValue>,
-    batch_key: Vec<Vec<String>>,
+    batch_key: Vec<(Vec<String>, bool)>,
     input_objects: Arc<InputObjects>,
     headers: Vec<Header>,
     configured_headers: [Option<CompiledHeaders>; 2],
@@ -272,12 +272,11 @@ impl ConnectorExecutor {
                 );
                 let result = self.invoke(invocation, vars).await;
                 let result = result.map(|mapped| {
-                    let ty = self
+                    let field_type = self
                         .schema
                         .get_type_fields(root_type)
-                        .and_then(|fields| fields.get(&field.name))
-                        .map_or("", |field| &field.output_type_name);
-                    operation.project(&mapped, &group, &self.schema, ty)
+                        .and_then(|fields| fields.get(&field.name));
+                    operation.project(&mapped, &group, &self.schema, field_type)
                 });
                 (key, result)
             }
@@ -509,6 +508,19 @@ impl ConnectorExecutor {
                 },
                 |source| source.http.base_url.has_static_url_origin(),
             );
+        let batch_key = synthetic
+            .batch_key
+            .iter()
+            .map(|path| {
+                let ty = path
+                    .iter()
+                    .try_fold(connector.position.type_name.as_str(), |ty, name| {
+                        let field = schema.get_type_fields(ty)?.get(name)?;
+                        Some(field.output_type_name.as_str())
+                    });
+                (path.clone(), ty == Some("ID"))
+            })
+            .collect();
         Ok(Self {
             connector,
             url_template,
@@ -521,7 +533,7 @@ impl ConnectorExecutor {
             coordinate: synthetic.coordinate.clone(),
             schema,
             arguments,
-            batch_key: synthetic.batch_key.clone(),
+            batch_key,
             input_objects,
             headers,
             configured_headers,
