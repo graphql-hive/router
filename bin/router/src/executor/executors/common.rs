@@ -6,7 +6,6 @@ use std::{
 
 use aws_lc_rs::digest;
 
-use crate::executor::response::shaped::ResponseShape;
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -106,7 +105,6 @@ pub struct SubgraphExecutionRequest<'a> {
     pub extensions: Option<SubgraphRequestExtensions>,
     pub custom_scalar_paths: Option<&'a CustomScalarPaths>,
     /// The fields the response has, to read it faster
-    pub response_shape: Option<&'a ResponseShape>,
     /// Identifies an existing pooled connection that may execute this request.
     ///
     /// `None` disables pooled lookup and preserves the request's normal transport behavior.

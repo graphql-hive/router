@@ -111,7 +111,7 @@ fn cache_preparation(c: &mut Criterion) {
         group.bench_function(name, |b| {
             b.iter_batched(
                 || plan.clone(),
-                |plan| black_box(plan.into_executable(&planner.supergraph)),
+                |plan| black_box(plan.into_executable()),
                 criterion::BatchSize::SmallInput,
             )
         });

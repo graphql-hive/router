@@ -14,7 +14,6 @@ use crate::executor::{
     executors::error::SubgraphExecutorError,
     response::{
         graphql_error::GraphQLError,
-        shaped::{parse_response, ResponseShape},
         value::{DeserializeScratch, ScratchSeed, Value},
     },
 };
@@ -328,36 +327,12 @@ impl<'a> SubgraphResponse<'a> {
             Ok(resp)
         })
     }
-
-    pub fn deserialize_with_shape(
-        bytes: Bytes,
-        shape: &ResponseShape,
-        custom_scalar_paths: Option<&CustomScalarPaths>,
-    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
-        // SAFETY: same as in `deserialize_from_bytes`, the response keeps `bytes` alive
-        let bytes_ref: &'static [u8] = unsafe { std::mem::transmute::<&[u8], _>(&bytes) };
-        let Some(parsed) = parse_response(bytes_ref, shape) else {
-            return Self::deserialize_from_bytes(bytes, custom_scalar_paths);
-        };
-        if parsed.data.is_null() && parsed.errors.is_none() {
-            return Err(SubgraphExecutorError::MalformedResponse(None));
-        }
-        Ok(SubgraphResponse {
-            data: parsed.data,
-            errors: parsed.errors,
-            extensions: parsed.extensions,
-            headers: None,
-            bytes: Some(bytes),
-            status: None,
-        })
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Reads a subgraph response into cells: a scalar becomes the byte range the subgraph wrote, an
 // object a block of cells of its class, a list a run of `items`. Nothing is decoded or
-// allocated. (The indexed pipeline's parser; keys are found in the object's class instead of
-// a per-fetch shape.)
+// allocated. Keys are found in the object's class.
 //
 // It checks the JSON (number grammar, string escapes, control characters, UTF-8), so it never
 // forwards something that isn't JSON.
@@ -758,8 +733,7 @@ impl Parser<'_, '_> {
     }
 
     /// A key, as the range between its quotes. A key with escapes is checked like any string;
-    /// it never matches a field of the shape (those have none), so it's skipped or kept raw.
-    /// (The shaped parser gives up on one and lets sonic read the whole body.)
+    /// it never matches a field of the class (those have none), so it's skipped or kept raw.
     fn key(&mut self) -> Option<(usize, usize)> {
         if self.peek() != Some(b'"') {
             return None;
@@ -785,7 +759,7 @@ impl Parser<'_, '_> {
 
     /// Finds the end of the string at `pos` and moves past its closing quote. Returns where
     /// the closing quote is, and whether there are escapes. Checks control characters and
-    /// UTF-8, the same way `shaped::Parser::raw_string` does: two 8 byte steps for short
+    /// UTF-8: two 8 byte steps for short
     /// strings, then memchr and a check pass the compiler vectorizes. (A single 8 byte SWAR
     /// pass for every length was 7–12% slower on the bench op and ct.)
     fn string_end(&mut self) -> Option<(usize, bool)> {
@@ -841,8 +815,7 @@ impl Parser<'_, '_> {
         self.pos - start
     }
 
-    /// Checks a number and moves past it. Like the shaped parser, it rejects one that doesn't
-    /// fit in an f64.
+    /// Checks a number and moves past it. It rejects one that doesn't fit in an f64.
     fn number(&mut self) -> Option<()> {
         let start = self.pos;
         if self.peek() == Some(b'-') {

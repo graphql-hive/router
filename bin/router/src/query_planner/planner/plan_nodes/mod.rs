@@ -922,12 +922,12 @@ mod stored_size_tests {
             // keep no dependency ids, the plan's schedule has them by position. `defer` is an
             // `Option<DeferId>`
             // +16 B for the operation's cached APQ hash
-            ("FetchNode", size_of::<FetchNode>(), 296),
-            ("BatchFetchNode", size_of::<BatchFetchNode>(), 192),
+            ("FetchNode", size_of::<FetchNode>(), 288),
+            ("BatchFetchNode", size_of::<BatchFetchNode>(), 184),
             (
                 "SubgraphFetchOperation",
                 size_of::<crate::query_planner::ast::operation::SubgraphFetchOperation>(),
-                64,
+                56,
             ),
         ] {
             assert_eq!(

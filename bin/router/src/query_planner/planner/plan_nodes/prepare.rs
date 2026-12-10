@@ -4,7 +4,7 @@ use crate::query_planner::ast::{document::Document, selection_item::SelectionIte
 impl QueryPlan<Planning> {
     /// Drops the parsed documents the planner used,
     /// and keeps the operation text that execution sends.
-    pub fn into_executable(self, supergraph: &SupergraphState) -> QueryPlan {
+    pub fn into_executable(self) -> QueryPlan {
         // the nodes keep their shape, so the schedule stays right
         let schedule = self.schedule().clone();
         let mutation_fields = self
@@ -28,10 +28,8 @@ impl QueryPlan<Planning> {
                     .collect()
             })
             .unwrap_or_default();
-        let mut plan = QueryPlan::with_schedule(
-            self.node.map(|node| node.into_executable(supergraph)),
-            schedule,
-        );
+        let mut plan =
+            QueryPlan::with_schedule(self.node.map(|node| node.into_executable()), schedule);
         plan.mutation_fields = mutation_fields;
         plan
     }
@@ -65,15 +63,13 @@ fn root_response_keys(document: &Document) -> Box<[String]> {
 }
 
 impl FetchNode<Planning> {
-    fn into_executable(self, supergraph: &SupergraphState) -> FetchNode {
+    fn into_executable(self) -> FetchNode {
         FetchNode {
             id: self.id,
             service_name: self.service_name,
             variable_usages: self.variable_usages,
             operation_kind: self.operation_kind,
-            operation: self
-                .operation
-                .into_executable(supergraph, self.custom_scalar_paths.as_ref()),
+            operation: self.operation.into_executable(),
             custom_scalar_paths: self.custom_scalar_paths,
             requires: self.requires,
             planner_requires: (),
@@ -90,18 +86,16 @@ impl FetchNode<Planning> {
 }
 
 impl PlanNode<Planning> {
-    fn into_executable(self, supergraph: &SupergraphState) -> PlanNode {
-        let boxed = |node: PlanNode<Planning>| Box::new(node.into_executable(supergraph));
+    fn into_executable(self) -> PlanNode {
+        let boxed = |node: PlanNode<Planning>| Box::new(node.into_executable());
         match self {
-            Self::Fetch(fetch) => PlanNode::Fetch(Box::new(fetch.into_executable(supergraph))),
+            Self::Fetch(fetch) => PlanNode::Fetch(Box::new(fetch.into_executable())),
             Self::BatchFetch(batch) => PlanNode::BatchFetch(Box::new(BatchFetchNode {
                 id: batch.id,
                 service_name: batch.service_name,
                 variable_usages: batch.variable_usages,
                 operation_kind: batch.operation_kind,
-                operation: batch
-                    .operation
-                    .into_executable(supergraph, batch.custom_scalar_paths.as_ref()),
+                operation: batch.operation.into_executable(),
                 custom_scalar_paths: batch.custom_scalar_paths,
                 entity_batch: batch.entity_batch,
                 defer: batch.defer,
@@ -116,19 +110,19 @@ impl PlanNode<Planning> {
                 nodes: sequence
                     .nodes
                     .into_iter()
-                    .map(|node| node.into_executable(supergraph))
+                    .map(|node| node.into_executable())
                     .collect(),
             }),
             Self::Parallel(parallel) => PlanNode::Parallel(ParallelNode {
                 nodes: parallel
                     .nodes
                     .into_iter()
-                    .map(|node| node.into_executable(supergraph))
+                    .map(|node| node.into_executable())
                     .collect(),
             }),
             Self::Subscription(subscription) => {
                 PlanNode::Subscription(Box::new(SubscriptionNode {
-                    primary: subscription.primary.into_executable(supergraph),
+                    primary: subscription.primary.into_executable(),
                 }))
             }
             Self::Defer(defer) => PlanNode::Defer(Box::new(DeferNode {

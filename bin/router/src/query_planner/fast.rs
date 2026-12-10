@@ -1016,7 +1016,7 @@ mod tests {
             let plan = fast
                 .plan(&query, &state, 0)
                 .unwrap_or_else(|| panic!("{operation} isn't planned"));
-            let plan = plan.into_executable(&state);
+            let plan = plan.into_executable();
             assert!(plan.schedule().fetch_count() > 0, "{operation}");
         }
     }
@@ -1032,7 +1032,7 @@ mod tests {
         let plan = |query| {
             fast.plan(query, &state, 0)
                 .unwrap()
-                .into_executable(&state)
+                .into_executable()
                 .to_string()
         };
         insta::assert_snapshot!(plan(
@@ -1058,7 +1058,7 @@ mod tests {
                  0,
             )
             .unwrap();
-        insta::assert_snapshot!(plan.into_executable(&state).to_string());
+        insta::assert_snapshot!(plan.into_executable().to_string());
     }
 
     #[test]
@@ -1074,7 +1074,7 @@ mod tests {
                  0,
             )
             .unwrap();
-        insta::assert_snapshot!(plan.into_executable(&state).to_string());
+        insta::assert_snapshot!(plan.into_executable().to_string());
     }
 
     /// A literal `if:` is planned like the router runs it: an always-off selection isn't
@@ -1089,7 +1089,7 @@ mod tests {
         let plan = |query| {
             fast.plan(query, &state, 0)
                 .unwrap()
-                .into_executable(&state)
+                .into_executable()
                 .to_string()
         };
         insta::assert_snapshot!(plan(
@@ -1193,9 +1193,8 @@ mod tests {
                 0,
             )
             .unwrap();
-        let count = |p: super::QueryPlan<super::Planning>| {
-            p.into_executable(&state).schedule().fetch_count()
-        };
+        let count =
+            |p: super::QueryPlan<super::Planning>| p.into_executable().schedule().fetch_count();
         assert_eq!(count(flat), count(plain));
     }
 }

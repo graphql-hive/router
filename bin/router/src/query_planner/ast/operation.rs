@@ -5,14 +5,13 @@ use std::{
 };
 
 use crate::executor::executors::common::QueryHash;
-use crate::executor::response::shaped::ResponseShape;
 use crate::pipeline::operation_text::minify;
 use crate::query_planner::planner::doc;
 use crate::query_planner::planner::lex::{Lex, Tk};
 use crate::query_planner::{
     ast::{document::Document, hash::ast_hash},
     planner::plan_nodes::{hash_minified_query, CustomScalarPaths},
-    state::supergraph_state::{SupergraphState, TypeNode},
+    state::supergraph_state::TypeNode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,8 +70,6 @@ pub struct SubgraphFetchOperation {
     /// pointer wide.
     #[serde(skip)]
     context_template: Option<Box<ContextAliasTemplate>>,
-    #[serde(skip)]
-    pub response_shape: Option<Box<ResponseShape>>,
     #[serde(skip)]
     query_hash: QueryHash,
 }
@@ -165,7 +162,6 @@ impl ContextAliasTemplate {
             name_write_position: name_write_position(&document),
             document_str: document.into_boxed_str(),
             context_template: None,
-            response_shape: None,
             query_hash: QueryHash::default(),
         }
     }
@@ -603,25 +599,13 @@ impl PlanningFetchOperation {
                 hash,
                 name_write_position,
                 context_template: None,
-                response_shape: None,
                 query_hash: QueryHash::default(),
             },
         }
     }
 
-    pub fn into_executable(
-        self,
-        supergraph: &SupergraphState,
-        custom_scalar_paths: Option<&CustomScalarPaths>,
-    ) -> SubgraphFetchOperation {
-        let mut operation = self.operation;
-        operation.response_shape = ResponseShape::new(
-            &self.document,
-            |name| supergraph.all_possible_types(name),
-            custom_scalar_paths,
-        )
-        .map(Box::new);
-        operation
+    pub fn into_executable(self) -> SubgraphFetchOperation {
+        self.operation
     }
 }
 
