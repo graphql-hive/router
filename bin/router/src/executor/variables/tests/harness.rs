@@ -17,7 +17,6 @@ use crate::query_planner::consumer_schema::ConsumerSchema;
 use crate::query_planner::utils::parsing::{parse_schema, safe_parse_operation};
 
 struct TestSchema {
-    consumer_schema: ConsumerSchema<'static>,
     metadata: SchemaMetadata<'static>,
     /// the consumer schema as graphql-tools reads it, for its validator
     validation_document: graphql_tools::static_graphql::schema::Document,
@@ -33,7 +32,6 @@ static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
     let validation_document = parse_schema(&consumer_schema.sdl().to_string());
 
     TestSchema {
-        consumer_schema,
         metadata,
         validation_document,
     }

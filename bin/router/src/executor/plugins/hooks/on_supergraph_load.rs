@@ -1,6 +1,6 @@
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::config::{
     cache::SupergraphCacheOverrides, demand_control::DemandControlConfig,
@@ -11,7 +11,7 @@ use crate::config::{
 };
 use crate::query_planner::planner::QueryPlannerOptions;
 use crate::query_planner::state::supergraph_state::SupergraphState;
-use crate::query_planner::utils::parsing::safe_parse_schema;
+use crate::query_planner::utils::parsing::{parse_schema, safe_parse_schema};
 use crate::telemetry::{error::TelemetryError, utils::resolve_value_or_expression};
 use graphql_tools::static_graphql::schema::Document;
 use tokio_util::sync::CancellationToken;
@@ -130,12 +130,21 @@ pub struct SupergraphData {
     pub options: SupergraphOptions,
     /// The supergraph's types, subgraphs and keys, as normalization and the executor read them
     pub supergraph_state: Arc<SupergraphState>,
-    pub supergraph_schema: Arc<Document>,
     pub public_schema: PublicSchema,
     schemas: LoadedSchemas,
+    /// The supergraph as graphql-tools reads it, parsed on first use: only usage reporting
+    /// needs it, and it's the biggest thing a supergraph would keep
+    supergraph_schema: OnceLock<Arc<Document>>,
 }
 
 impl SupergraphData {
+    /// The supergraph as graphql-tools reads it. Parsed from the text on the first call, then
+    /// kept: costly on a big supergraph, so call it off the request path first.
+    pub fn supergraph_schema(&self) -> &Arc<Document> {
+        self.supergraph_schema
+            .get_or_init(|| Arc::new(parse_schema(self.schemas.text())))
+    }
+
     /// What clients see of the supergraph (`consumer_schema`, `metadata`), the planner's view
     /// (`fast_planner`) and the validator's (`fast_validation`)
     pub fn schemas(&self) -> &Schemas<'_> {
@@ -176,9 +185,9 @@ impl SupergraphData {
     {
         // the filter reads the schema through our own document, parsed from the text the
         // schemas were built from
-        let view =
-            crate::sdl::parse(self.schemas.text()).map_err(SupergraphBuildError::PlannerError)?;
-        let document = filter_document(&self.supergraph_schema, &view, keep);
+        let text = self.schemas.text();
+        let view = crate::sdl::parse(text).map_err(SupergraphBuildError::PlannerError)?;
+        let document = filter_document(&parse_schema(text), &view, keep);
         Supergraph::from_document(name, document, options)
     }
 }
@@ -292,7 +301,7 @@ impl Supergraph {
             cache_id,
             options,
             supergraph_state,
-            supergraph_schema: Arc::new(document),
+            supergraph_schema: OnceLock::new(),
             public_schema,
             schemas,
         };

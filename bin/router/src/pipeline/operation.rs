@@ -428,7 +428,7 @@ pub(crate) async fn execute_operation<'exec>(
             .is_some()
             .then(|| usage_reporting::CompletionUsage {
                 runtime: supergraph.runtime.clone(),
-                schema: supergraph.snapshot.supergraph_schema.clone(),
+                schema: supergraph.snapshot.supergraph_schema().clone(),
                 started_at,
                 client_name: client_name.map(str::to_string),
                 client_version: client_version.map(str::to_string),
