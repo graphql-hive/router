@@ -1,5 +1,5 @@
 ---
-hive-router: minor
+hive-router: major
 ---
 
 # Run the router inside another application
