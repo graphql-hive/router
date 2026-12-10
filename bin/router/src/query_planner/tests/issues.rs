@@ -1630,3 +1630,96 @@ fn requires_jump_key_follows_progressive_override() -> Result<(), Box<dyn Error>
 
     Ok(())
 }
+
+/// fragments fold only when their directives match too
+#[test]
+fn experimental_abstract_type_folding_keeps_directives() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let plan = |query: &str| {
+        build_query_plan(
+            "fixture/issues/939.supergraph.graphql",
+            parse_operation(query),
+            Default::default(),
+            QueryPlannerOptions {
+                experimental_abstract_type_folding: true,
+                ..Default::default()
+            },
+        )
+        .map(|p| p.to_string())
+    };
+
+    let same = plan(
+        r#"
+        query ($id: ID!, $full: Boolean!) {
+          node(id: $id) {
+            ... on MyNode {
+              content {
+                ... on TextContent @include(if: $full) { id }
+                ... on TextGroupContent @include(if: $full) { id }
+              }
+            }
+          }
+        }
+        "#,
+    )?;
+    insta::assert_snapshot!(same, @r"
+    variables
+      $id: ID!, $full: Boolean!
+
+    fetches
+      fetch               after
+      [0] content         -
+
+    [0] content
+      out
+        {
+          node(id: $id) {
+            ... on MyNode { content { ... on ITextContent @include(if: $full) { id } __typename } }
+            __typename
+          }
+        }
+      vars
+        $id, $full
+    ");
+
+    let apart = plan(
+        r#"
+        query ($id: ID!, $full: Boolean!, $other: Boolean!) {
+          node(id: $id) {
+            ... on MyNode {
+              content {
+                ... on TextContent @include(if: $full) { id }
+                ... on TextGroupContent @include(if: $other) { id }
+              }
+            }
+          }
+        }
+        "#,
+    )?;
+    insta::assert_snapshot!(apart, @r"
+    variables
+      $id: ID!, $full: Boolean!, $other: Boolean!
+
+    fetches
+      fetch               after
+      [0] content         -
+
+    [0] content
+      out
+        {
+          node(id: $id) {
+            ... on MyNode {
+              content {
+                ... on TextContent @include(if: $full) { id }
+                ... on TextGroupContent @include(if: $other) { id }
+                __typename
+              }
+            }
+            __typename
+          }
+        }
+      vars
+        $id, $full, $other
+    ");
+    Ok(())
+}

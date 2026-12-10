@@ -720,16 +720,16 @@ impl<'a, 'p> Printer<'a, 'p> {
     }
 
     /// `query_planner.experimental_abstract_type_folding`: the `...on T{…}` fragments written
-    /// right in the selection at `start` that ask for the same thing, on object types that are
+    /// right in the selection at `start` that ask for the same thing under the same directives, on object types that are
     /// all of an interface's members in this subgraph, become one `...on I{…}`. Only the text
     /// changes: the subgraph sends the same keys back.
-    // ponytail: fragments with directives aren't folded, add them if someone needs it
     fn fold(&mut self, start: usize) {
         let s = self.p.s;
         let text = &self.out[start..];
         let b = text.as_bytes();
-        // (start, end, type, body) of every `...on T{…}` on an object type of this subgraph
-        let mut frags: Vec<(usize, usize, TypeId, &str)> = Vec::new();
+        // (start, end, type, directives, body) of every `...on T{…}` on an object type of
+        // this subgraph
+        let mut frags: Vec<(usize, usize, TypeId, &str, &str)> = Vec::new();
         let (mut depth, mut i) = (0i32, 0);
         while i < b.len() {
             match b[i] {
@@ -737,8 +737,8 @@ impl<'a, 'p> Printer<'a, 'p> {
                 b'(' | b'{' | b'[' => depth += 1,
                 b')' | b'}' | b']' => depth -= 1,
                 b'.' if depth == 0 && text[i..].starts_with("...on ") => {
-                    if let Some((end, ty, body)) = self.object_fragment(text, i) {
-                        frags.push((i, end, ty, body));
+                    if let Some((end, ty, dirs, body)) = self.object_fragment(text, i) {
+                        frags.push((i, end, ty, dirs, body));
                         i = end;
                         continue;
                     }
@@ -754,7 +754,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                 continue;
             }
             let group: Vec<usize> = (a..frags.len())
-                .filter(|&x| !done[x] && frags[x].3 == frags[a].3)
+                .filter(|&x| !done[x] && frags[x].3 == frags[a].3 && frags[x].4 == frags[a].4)
                 .collect();
             if group.len() < 2 {
                 continue;
@@ -762,14 +762,15 @@ impl<'a, 'p> Printer<'a, 'p> {
             let mut types: Vec<TypeId> = group.iter().map(|&x| frags[x].2).collect();
             types.sort_unstable();
             types.dedup();
-            let Some(iface) = self.interface_of(&types, frags[a].3) else {
+            let Some(iface) = self.interface_of(&types, frags[a].4) else {
                 continue;
             };
             for (k, &x) in group.iter().enumerate() {
                 done[x] = true;
-                let (from, to, _, body) = frags[x];
+                let (from, to, _, dirs, body) = frags[x];
                 if k == 0 {
-                    edits.push((from, to, format!("...on {}{body}", s.type_name(iface))));
+                    let name = s.type_name(iface);
+                    edits.push((from, to, format!("...on {name}{dirs}{body}")));
                     continue;
                 }
                 // with the space before it
@@ -782,23 +783,41 @@ impl<'a, 'p> Printer<'a, 'p> {
         }
     }
 
-    /// The `...on T{…}` at `at` of `text`, when `T` is an object type of this subgraph: its
-    /// end, `T`, and the `{…}`
-    fn object_fragment<'t>(&self, text: &'t str, at: usize) -> Option<(usize, TypeId, &'t str)> {
+    /// The `...on T@d{…}` at `at` of `text`, when `T` is an object type of this subgraph: its
+    /// end, `T`, the directives as written, and the `{…}`
+    fn object_fragment<'t>(
+        &self,
+        text: &'t str,
+        at: usize,
+    ) -> Option<(usize, TypeId, &'t str, &'t str)> {
         let s = self.p.s;
         let name_at = at + "...on ".len();
         let name_len = text[name_at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
-        let body_at = name_at + name_len;
-        if text.as_bytes().get(body_at) != Some(&b'{') {
+        let dirs_at = name_at + name_len;
+        // the body's `{` is the first one outside the directives' arguments
+        let b = text.as_bytes();
+        let (mut body_at, mut parens) = (dirs_at, 0i32);
+        while body_at < b.len() && !(b[body_at] == b'{' && parens == 0) {
+            match b[body_at] {
+                b'"' => body_at = crate::fast_exec::program::skip_string(b, body_at),
+                b'(' => parens += 1,
+                b')' => parens -= 1,
+                b'}' if parens == 0 => return None,
+                _ => {}
+            }
+            body_at += 1;
+        }
+        if body_at >= b.len() {
             return None;
         }
         let close = crate::fast_exec::program::matching(&text[body_at + 1..], b'{', b'}')?;
         let end = body_at + 1 + close + 1;
-        let ty = s.type_by_name(&text[name_at..body_at])?;
+        let ty = s.type_by_name(&text[name_at..dirs_at])?;
         let def = s.ty(ty);
         (def.kind == Kind::Object && def.sgs.contains(&self.sg)).then_some((
             end,
             ty,
+            &text[dirs_at..body_at],
             &text[body_at..end],
         ))
     }
