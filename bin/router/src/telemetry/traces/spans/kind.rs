@@ -23,8 +23,6 @@ pub enum HiveSpanKind {
     GraphqlVariableCoercion,
     #[strum(serialize = "graphql.authorize")]
     GraphqlAuthorize,
-    #[strum(serialize = "graphql.normalize")]
-    GraphqlNormalize,
     #[strum(serialize = "graphql.plan")]
     GraphqlPlan,
     #[strum(serialize = "graphql.execute")]

@@ -152,47 +152,6 @@ impl GraphQLVariableCoercionSpan {
     }
 }
 
-pub struct GraphQLNormalizeSpan {
-    pub span: Span,
-}
-
-impl std::ops::Deref for GraphQLNormalizeSpan {
-    type Target = Span;
-    fn deref(&self) -> &Self::Target {
-        &self.span
-    }
-}
-
-impl Default for GraphQLNormalizeSpan {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GraphQLNormalizeSpan {
-    pub fn new() -> Self {
-        if !is_level_enabled(Level::INFO) {
-            return Self {
-                span: disabled_span(),
-            };
-        }
-
-        let kind: &'static str = HiveSpanKind::GraphqlNormalize.into();
-        let span = info_span!(
-            target: TARGET_NAME,
-            "graphql.normalize",
-            "hive.kind" = kind,
-            "otel.kind" = "Internal",
-            "cache.hit" = Empty,
-        );
-        GraphQLNormalizeSpan { span }
-    }
-
-    pub fn record_cache_hit(&self, hit: bool) {
-        self.span.record(attributes::CACHE_HIT, hit);
-    }
-}
-
 pub struct GraphQLAuthorizeSpan {
     pub span: Span,
 }

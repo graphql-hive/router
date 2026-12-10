@@ -7,16 +7,13 @@ use crate::executor::variables::VariableDefinition;
 use crate::query_planner::planner::doc::{Dir, Doc, Op, OpKind, Parsed, Range, Sel, Value};
 use crate::query_planner::planner::extract::{extract, ExtractedArgument};
 use crate::query_planner::state::supergraph_state::OperationKind;
-use crate::telemetry::traces::spans::graphql::{
-    GraphQLNormalizeSpan, GraphQLSpanOperationIdentity,
-};
+use crate::telemetry::traces::spans::graphql::GraphQLSpanOperationIdentity;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};
 use crate::pipeline::error::PipelineError;
 use crate::pipeline::parser::GraphQLParserPayload;
 use crate::schema_state::{RouterSupergraphRuntime, SchemaState};
-use tracing::Instrument;
 
 /// Why the request's operation can't be picked out of its document
 #[derive(Debug, thiserror::Error)]
@@ -105,8 +102,8 @@ pub async fn normalize_request_with_cache(
 ) -> Result<Arc<GraphQLNormalizationPayload>, PipelineError> {
     let metrics = &schema_state.telemetry_context.metrics;
     let normalize_cache_capture = metrics.cache.normalize.capture_request();
-    let normalize_span = GraphQLNormalizeSpan::new();
-    async {
+    // ponytail: no span of its own, a cache hit costs a lookup; a miss walks the operation once
+    {
         let cache_key = match &graphql_params.operation_name {
             Some(operation_name) => {
                 let mut hasher = Xxh3::new();
@@ -126,18 +123,10 @@ pub async fn normalize_request_with_cache(
             .await
             .map_err(PipelineError::from)
             .into_result_with_hit_miss(|hit_miss| match hit_miss {
-                CacheHitMiss::Hit => {
-                    normalize_span.record_cache_hit(true);
-                    normalize_cache_capture.finish_hit();
-                }
-                CacheHitMiss::Miss | CacheHitMiss::Error => {
-                    normalize_span.record_cache_hit(false);
-                    normalize_cache_capture.finish_miss();
-                }
+                CacheHitMiss::Hit => normalize_cache_capture.finish_hit(),
+                CacheHitMiss::Miss | CacheHitMiss::Error => normalize_cache_capture.finish_miss(),
             })
     }
-    .instrument(normalize_span.clone())
-    .await
 }
 
 fn summarize(

@@ -65,9 +65,6 @@ async fn test_otlp_http_export_with_graphql_request() {
     let variable_coercion_span = otlp_collector
         .wait_for_span_by_hive_kind_one("graphql.variable_coercion")
         .await;
-    let normalization_span = otlp_collector
-        .wait_for_span_by_hive_kind_one("graphql.normalize")
-        .await;
     let plan_span = otlp_collector
         .wait_for_span_by_hive_kind_one("graphql.plan")
         .await;
@@ -164,19 +161,6 @@ async fn test_otlp_http_export_with_graphql_request() {
       Status: message='' code='0'
       Attributes:
         hive.kind: graphql.variable_coercion
-        target: hive-router
-    "
-    );
-
-    insta::assert_snapshot!(
-      normalization_span,
-      @r"
-    Span: graphql.normalize
-      Kind: Internal
-      Status: message='' code='0'
-      Attributes:
-        cache.hit: false
-        hive.kind: graphql.normalize
         target: hive-router
     "
     );
@@ -405,9 +389,6 @@ async fn test_otlp_grpc_export_with_graphql_request() {
     let variable_coercion_span = otlp_collector
         .wait_for_span_by_hive_kind_one("graphql.variable_coercion")
         .await;
-    let normalization_span = otlp_collector
-        .wait_for_span_by_hive_kind_one("graphql.normalize")
-        .await;
     let plan_span = otlp_collector
         .wait_for_span_by_hive_kind_one("graphql.plan")
         .await;
@@ -504,19 +485,6 @@ async fn test_otlp_grpc_export_with_graphql_request() {
       Status: message='' code='0'
       Attributes:
         hive.kind: graphql.variable_coercion
-        target: hive-router
-    "
-    );
-
-    insta::assert_snapshot!(
-      normalization_span,
-      @r"
-    Span: graphql.normalize
-      Kind: Internal
-      Status: message='' code='0'
-      Attributes:
-        cache.hit: false
-        hive.kind: graphql.normalize
         target: hive-router
     "
     );
@@ -861,12 +829,10 @@ async fn test_otlp_cache_hits() {
 
     let first_parse_span = first_trace.span_by_hive_kind_one("graphql.parse");
     let first_validate_span = first_trace.span_by_hive_kind_one("graphql.validate");
-    let first_normalization_span = first_trace.span_by_hive_kind_one("graphql.normalize");
     let first_plan_span = first_trace.span_by_hive_kind_one("graphql.plan");
 
     let second_parse_span = second_trace.span_by_hive_kind_one("graphql.parse");
     let second_validate_span = second_trace.span_by_hive_kind_one("graphql.validate");
-    let second_normalization_span = second_trace.span_by_hive_kind_one("graphql.normalize");
     let second_plan_span = second_trace.span_by_hive_kind_one("graphql.plan");
 
     fn assert_cache_hit(span: &CollectedSpan) {
@@ -889,12 +855,10 @@ async fn test_otlp_cache_hits() {
 
     assert_cache_miss(first_parse_span);
     assert_cache_miss(first_validate_span);
-    assert_cache_miss(first_normalization_span);
     assert_cache_miss(first_plan_span);
 
     assert_cache_hit(second_parse_span);
     assert_cache_hit(second_validate_span);
-    assert_cache_hit(second_normalization_span);
     assert_cache_hit(second_plan_span);
 }
 
