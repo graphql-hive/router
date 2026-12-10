@@ -19,7 +19,6 @@ use crate::executor::{
 use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::pipeline::query_plan::PlannedQuery;
-use crate::query_planner::utils::parsing::safe_parse_schema;
 use crate::storage::StorageManager;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::utils::resolve_value_or_expression;
@@ -477,7 +476,7 @@ impl ConfiguredSupergraph {
         plugins: Option<&Arc<Vec<RouterPluginBoxed>>>,
         runtime_context: &RouterSupergraphRuntimeContext,
     ) -> Result<Self, SupergraphManagerError> {
-        let mut new_ast = safe_parse_schema(&new_sdl).map_err(SupergraphBuildError::from)?;
+        let mut new_sdl = new_sdl;
         let mut on_end_callbacks = vec![];
         let mut new_supergraph = None;
 
@@ -490,7 +489,7 @@ impl ConfiguredSupergraph {
                 .map(|selected| selected.snapshot);
             let mut start_payload = OnSupergraphLoadStartHookPayload {
                 current_supergraph_data,
-                new_ast,
+                new_sdl,
             };
             for plugin in plugins.as_ref() {
                 let result = plugin.on_supergraph_reload(start_payload);
@@ -507,13 +506,13 @@ impl ConfiguredSupergraph {
                     StartControlFlow::OnEnd(callback) => on_end_callbacks.push(callback),
                 }
             }
-            new_ast = start_payload.new_ast;
+            new_sdl = start_payload.new_sdl;
         }
 
         let options = SupergraphOptions::try_from(router_config)
             .map_err(|error| SupergraphManagerError::Configuration(error.to_string()))?;
         let mut new_supergraph = new_supergraph.unwrap_or_else(|| {
-            Supergraph::from_document(DEFAULT_SUPERGRAPH_NAME, new_ast, options)
+            Supergraph::from_sdl(DEFAULT_SUPERGRAPH_NAME, &new_sdl, options)
                 .map_err(SupergraphManagerError::from)
         })?;
 

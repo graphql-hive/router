@@ -30,6 +30,10 @@ impl<'s> Schemas<'s> {
     /// `text` is the supergraph's SDL
     pub fn new(text: &'s str, options: SchemaOptions) -> Result<Self, String> {
         let supergraph = crate::sdl::parse(text)?;
+        // an empty or cut-off text parses fine, but it's no supergraph
+        if supergraph.root_type("query", "Query").is_none() {
+            return Err("the supergraph has no query type".into());
+        }
         let supergraph_state = SupergraphState::new(&supergraph);
         let consumer_schema = ConsumerSchema::from_supergraph(text, &supergraph, options.defer);
         drop(supergraph);
@@ -81,5 +85,18 @@ impl LoadedSchemas {
     /// The supergraph's SDL, the text the schemas borrow
     pub fn text(&self) -> &str {
         &self.text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SchemaOptions, Schemas};
+
+    /// A storage poll can read an empty or cut-off file: that's an error, the old supergraph stays
+    #[test]
+    fn a_supergraph_without_a_query_type_is_turned_down() {
+        for text in ["", "type NewType { id: ID! }"] {
+            assert!(Schemas::new(text, SchemaOptions::default()).is_err());
+        }
     }
 }

@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 
-use graphql_tools::parser::schema;
 use hive_router::schemas::LoadedSchemas;
 use hive_router::{
     executor::projection::plan::layout::EntryKind,
@@ -32,8 +31,6 @@ use serde::{Serialize, Serializer};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueryPlanError {
-    #[error("Failed to parse supergraph SDL: {0}")]
-    SchemaParse(#[from] schema::ParseError),
     #[error("Failed to parse query: {0}")]
     QueryParse(#[from] ParseError),
     #[error("Failed to plan query: {0}")]

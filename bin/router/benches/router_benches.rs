@@ -12,7 +12,6 @@ use hive_router::query_planner::{
     consumer_schema::ConsumerSchema,
     planner::doc::Parsed,
     state::supergraph_state::{OperationKind, SupergraphState},
-    utils::parsing::parse_schema,
 };
 
 /// Each case: its name, the scopes of an authenticated user (`None`: not authenticated) and the
@@ -20,8 +19,8 @@ use hive_router::query_planner::{
 type Case = (&'static str, Option<&'static [&'static str]>, &'static str);
 
 fn authorization_benchmark(c: &mut Criterion) {
-    let parsed_supergraph_sdl = parse_schema(get_supergraph_sdl());
-    let supergraph_state = SupergraphState::new(&parsed_supergraph_sdl);
+    let supergraph_document = hive_router::sdl::parse(get_supergraph_sdl()).unwrap();
+    let supergraph_state = SupergraphState::new(&supergraph_document);
     let consumer_schema = ConsumerSchema::new(get_supergraph_sdl(), false).unwrap();
     let metadata = consumer_schema.schema_metadata();
     let authorization = AuthorizationMetadata::build(&supergraph_state, &metadata).unwrap();

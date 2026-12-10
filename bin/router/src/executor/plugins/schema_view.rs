@@ -38,7 +38,8 @@ pub struct SchemaView<'a> {
 }
 
 impl<'a> SchemaView<'a> {
-    pub(crate) fn new(document: &'a Document<'a>) -> Self {
+    /// A view of `document`, like one read from a supergraph's SDL with [`crate::sdl::parse`]
+    pub fn new(document: &'a Document<'a>) -> Self {
         Self { document }
     }
 

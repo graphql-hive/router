@@ -10,7 +10,7 @@ use crate::config::{
     traffic_shaping::SupergraphTrafficShapingConfig, HiveRouterConfig,
 };
 use crate::query_planner::planner::QueryPlannerOptions;
-use crate::query_planner::utils::parsing::{parse_schema, safe_parse_schema};
+use crate::query_planner::utils::parsing::parse_schema;
 use crate::telemetry::{error::TelemetryError, utils::resolve_value_or_expression};
 use graphql_tools::static_graphql::schema::Document;
 use tokio_util::sync::CancellationToken;
@@ -31,8 +31,6 @@ pub struct PublicSchema {
 /// Errors that can occur while constructing a schema-only [`Supergraph`].
 #[derive(Debug, thiserror::Error)]
 pub enum SupergraphBuildError {
-    #[error("Failed to parse supergraph SDL: {0}")]
-    ParseError(#[from] graphql_tools::parser::schema::ParseError),
     #[error("Failed to load the supergraph into the query planner: {0}")]
     PlannerError(String),
 }
@@ -180,12 +178,10 @@ impl SupergraphData {
     where
         F: FnMut(&SchemaElement<'_>) -> bool,
     {
-        // the filter reads the schema through our own document, parsed from the text the
-        // schemas were built from
-        let text = self.schemas.text();
-        let view = crate::sdl::parse(text).map_err(SupergraphBuildError::PlannerError)?;
-        let document = filter_document(&parse_schema(text), &view, keep);
-        Supergraph::from_document(name, document, options)
+        let document =
+            crate::sdl::parse(self.schemas.text()).map_err(SupergraphBuildError::PlannerError)?;
+        let filtered = filter_document(&document, keep).to_string();
+        Supergraph::from_sdl(name, &filtered, options)
     }
 }
 
@@ -270,14 +266,14 @@ impl From<&Supergraph> for SupergraphSnapshot {
 }
 
 impl Supergraph {
-    /// Same as [`Self::from_sdl`], but takes an already-parsed supergraph document.
-    pub fn from_document(
+    /// A supergraph built from its SDL
+    pub fn from_sdl(
         name: impl Into<Arc<str>>,
-        document: Document,
+        sdl: &str,
         options: SupergraphOptions,
     ) -> Result<Self, SupergraphBuildError> {
         let schemas = LoadedSchemas::new(
-            document.to_string(),
+            sdl,
             SchemaOptions {
                 defer: options.query_planner.defer,
                 abstract_type_folding: options.query_planner.experimental_abstract_type_folding,
@@ -306,14 +302,6 @@ impl Supergraph {
         })
     }
 
-    pub fn from_sdl(
-        name: impl Into<Arc<str>>,
-        sdl: &str,
-        options: SupergraphOptions,
-    ) -> Result<Self, SupergraphBuildError> {
-        Self::from_document(name, safe_parse_schema(sdl)?, options)
-    }
-
     /// Takes a cheap, read-only snapshot of this owner's schema-derived data plus a clone of its
     /// retirement token. Store this in request extensions and caches - never the owner itself.
     pub fn snapshot(&self) -> SupergraphSnapshot {
@@ -327,10 +315,10 @@ pub struct OnSupergraphLoadStartHookPayload {
     /// A snapshot of the configured supergraph currently in use by the router, before loading
     /// the new one. `None` before the first supergraph has finished loading.
     pub current_supergraph_data: Option<SupergraphSnapshot>,
-    /// The parsed AST of the new supergraph schema being loaded by the router.
-    /// Plugins can modify this document before planner and runtime construction. The modified
-    /// document is used for the rest of the configured load process.
-    pub new_ast: Document,
+    /// The SDL of the new supergraph being loaded by the router. Plugins can read it with
+    /// [`crate::sdl::parse`] and [`crate::executor::schema_view::SchemaView`], and replace it
+    /// before the planner and runtime are built: the rest of the load uses what's here then.
+    pub new_sdl: String,
 }
 
 impl StartHookPayload<OnSupergraphLoadEndHookPayload, OnSupergraphLoadResult>

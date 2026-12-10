@@ -128,7 +128,7 @@ impl<'s> SupergraphState<'s> {
 
         let query_type = document
             .root_type("query", "Query")
-            // a supergraph has a query type, composition checks it
+            // `Schemas::new` turns a supergraph down without one
             .expect("Query type not found in schema");
         let mutation_type = document.root_type("mutation", "Mutation");
         let subscription_type = document.root_type("subscription", "Subscription");
