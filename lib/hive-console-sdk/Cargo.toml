@@ -11,6 +11,7 @@ authors = ["The Guild"]
 
 [dependencies]
 graphql-tools =  { path = "../graphql-tools", version = "0.5.15" }
+hive-graphql-doc = { path = "../graphql-doc", version = "0.1.0" }
 
 async-trait = { workspace = true }
 thiserror = { workspace = true }

@@ -2792,6 +2792,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "graphql-tools",
+ "hive-graphql-doc",
  "http",
  "http-serde",
  "humantime",
@@ -2819,6 +2820,10 @@ dependencies = [
  "vrl",
  "xxhash-rust",
 ]
+
+[[package]]
+name = "hive-graphql-doc"
+version = "0.1.0"
 
 [[package]]
 name = "hive-router"
@@ -2853,6 +2858,7 @@ dependencies = [
  "graphql-tools",
  "headers-accept",
  "hive-console-sdk",
+ "hive-graphql-doc",
  "http",
  "http-body-util",
  "http-serde",

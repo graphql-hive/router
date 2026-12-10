@@ -4,7 +4,7 @@
 // line and column only when an error comes out. The planner builds its tables from it too
 // (`op::from_doc`), reading arguments and directives as the text spans kept here.
 
-use super::lex::{Lex, Tk};
+use crate::lex::{Lex, Tk};
 use std::fmt;
 
 pub type Range = (u32, u32);
@@ -197,7 +197,7 @@ impl<'a> Doc<'a> {
         {
             return &self.decoded[i].1;
         }
-        match crate::pipeline::validation::fast::fmt::unquote(raw) {
+        match crate::unquote(raw) {
             std::borrow::Cow::Borrowed(text) => text,
             // a token from another document: never the case for values read off this one
             std::borrow::Cow::Owned(_) => "",
@@ -633,8 +633,7 @@ impl<'a> P<'a> {
         } else if raw.len() < 6 || !raw.ends_with("\"\"\"") {
             return Err(self.lx.err("unterminated block string"));
         }
-        if let std::borrow::Cow::Owned(text) = crate::pipeline::validation::fast::fmt::unquote(raw)
-        {
+        if let std::borrow::Cow::Owned(text) = crate::unquote(raw) {
             self.doc
                 .decoded
                 .push((self.lx.start as u32, text.into_boxed_str()));

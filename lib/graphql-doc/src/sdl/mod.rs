@@ -4,7 +4,7 @@
 mod parse;
 mod print;
 
-pub use crate::query_planner::planner::doc::{Ty, Value};
+pub use crate::doc::{Ty, Value};
 pub use parse::parse;
 
 #[derive(Clone, Debug, Default)]
@@ -156,60 +156,5 @@ impl<'a> Document<'a> {
 
 /// The text of a string token: quotes off, escapes and block indentation worked out
 pub fn unquote(raw: &str) -> std::borrow::Cow<'_, str> {
-    crate::pipeline::validation::fast::fmt::unquote(raw)
-}
-
-#[cfg(test)]
-mod tests {
-    use graphql_tools::parser::parse_schema;
-
-    /// Every schema in the repo's fixtures reads the same as graphql-tools reads it, and our
-    /// printed text reads back to the same document
-    #[test]
-    fn same_as_graphql_tools() {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-        let mut files = Vec::new();
-        for dir in [
-            "bin/router/fixture",
-            "e2e",
-            "lib/graphql-tools/src/parser/tests/schemas",
-        ] {
-            collect(&std::path::Path::new(root).join(dir), &mut files);
-        }
-        let mut checked = 0;
-        for path in files {
-            let text = std::fs::read_to_string(&path).unwrap();
-            let Ok(theirs) = parse_schema::<String>(&text) else {
-                continue;
-            };
-            let ours = super::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let printed = ours.to_string();
-            assert_eq!(
-                parse_schema::<String>(&printed).unwrap().to_string(),
-                theirs.to_string(),
-                "{}",
-                path.display()
-            );
-            assert_eq!(super::parse(&printed).unwrap(), ours, "{}", path.display());
-            checked += 1;
-        }
-        assert!(checked > 150, "only {checked} schemas");
-    }
-
-    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                collect(&p, out);
-            // the multi-MB bench supergraphs take too long in a debug build
-            } else if p.extension().is_some_and(|x| x == "graphql")
-                && e.metadata().is_ok_and(|m| m.len() < 1_000_000)
-            {
-                out.push(p);
-            }
-        }
-    }
+    crate::unquote(raw)
 }

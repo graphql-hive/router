@@ -1,8 +1,8 @@
 //! SDL into a [`Document`], same acceptance as graphql-tools for what supergraphs use
 
 use super::*;
-use crate::query_planner::planner::doc::{check_string, number};
-use crate::query_planner::planner::lex::{Lex, Tk};
+use crate::doc::{check_string, number};
+use crate::lex::{Lex, Tk};
 
 pub fn parse(src: &str) -> Result<Document<'_>, String> {
     let mut p = P {

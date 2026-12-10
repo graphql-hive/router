@@ -1,0 +1,11 @@
+[package]
+name = "hive-graphql-doc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "GraphQL operation and schema documents that borrow from their text"
+repository = "https://github.com/graphql-hive/router"
+homepage = "https://github.com/graphql-hive/router"
+authors = ["The Guild"]
+
+[dependencies]
