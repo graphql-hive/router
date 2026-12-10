@@ -150,7 +150,7 @@ pub async fn plan_operation_with_cache(
                             parsed.doc(),
                             operation_name,
                             &normalized_operation.root_type_name,
-                            &supergraph.snapshot.supergraph_state,
+                            &supergraph.snapshot.schemas().supergraph_state,
                         )))
                     })
                     .transpose()?;

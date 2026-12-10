@@ -10,7 +10,6 @@ use crate::config::{
     traffic_shaping::SupergraphTrafficShapingConfig, HiveRouterConfig,
 };
 use crate::query_planner::planner::QueryPlannerOptions;
-use crate::query_planner::state::supergraph_state::SupergraphState;
 use crate::query_planner::utils::parsing::{parse_schema, safe_parse_schema};
 use crate::telemetry::{error::TelemetryError, utils::resolve_value_or_expression};
 use graphql_tools::static_graphql::schema::Document;
@@ -128,8 +127,6 @@ pub struct SupergraphData {
     /// even when both have identical consumer schemas.
     pub cache_id: u64,
     pub options: SupergraphOptions,
-    /// The supergraph's types, subgraphs and keys, as normalization and the executor read them
-    pub supergraph_state: Arc<SupergraphState>,
     pub public_schema: PublicSchema,
     schemas: LoadedSchemas,
     /// The supergraph as graphql-tools reads it, parsed on first use: only usage reporting
@@ -279,13 +276,11 @@ impl Supergraph {
         document: Document,
         options: SupergraphOptions,
     ) -> Result<Self, SupergraphBuildError> {
-        let supergraph_state = Arc::new(SupergraphState::new(&document));
         let schemas = LoadedSchemas::new(
-            &document,
+            document.to_string(),
             SchemaOptions {
                 defer: options.query_planner.defer,
                 abstract_type_folding: options.query_planner.experimental_abstract_type_folding,
-                entity_keys: Arc::clone(&supergraph_state.entity_keys),
             },
         )
         .map_err(SupergraphBuildError::PlannerError)?;
@@ -300,7 +295,6 @@ impl Supergraph {
             name: name.into(),
             cache_id,
             options,
-            supergraph_state,
             supergraph_schema: OnceLock::new(),
             public_schema,
             schemas,

@@ -7,7 +7,6 @@ use graphql_tools::parser::query as query_ast;
 use crate::pipeline::progressive_override::RequestOverrideContext;
 use crate::query_planner::fast::FastSchema;
 use crate::query_planner::state::supergraph_state::SupergraphState;
-use crate::query_planner::utils::parsing::parse_schema;
 
 /// Fixed scale for override percentages: 100% is this much
 const PERCENTAGE_SCALE: f64 = 100_000_000.0;
@@ -21,8 +20,10 @@ pub fn read_supergraph(fixture_path: &str) -> String {
     std::fs::read_to_string(supergraph_path).expect("Unable to read input file")
 }
 
-pub fn read_supergraph_state(fixture_path: &str) -> SupergraphState {
-    SupergraphState::new(&parse_schema(&read_supergraph(fixture_path)))
+/// Kept for the whole test run, like the text it reads
+pub fn read_supergraph_state(fixture_path: &str) -> SupergraphState<'static> {
+    let text = read_supergraph(fixture_path).leak();
+    SupergraphState::new(&crate::sdl::parse(text).unwrap())
 }
 
 /// Which progressive override labels are on for the request

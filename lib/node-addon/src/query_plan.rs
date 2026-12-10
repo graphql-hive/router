@@ -45,7 +45,6 @@ pub enum QueryPlanError {
 /// The supergraph as the planner reads it
 pub struct Planner {
     pub schemas: LoadedSchemas,
-    pub supergraph: SupergraphState,
     /// `maxAliasesPerRequest`, then per subgraph
     pub max_aliases: Option<usize>,
     pub subgraph_max_aliases: HashMap<String, usize>,
@@ -66,8 +65,8 @@ impl Planner {
         Some(limit.max(1))
     }
 
-    pub fn supergraph(&self) -> &SupergraphState {
-        &self.supergraph
+    pub fn supergraph(&self) -> &SupergraphState<'_> {
+        &self.schemas.get().supergraph_state
     }
 
     /// The override labels the request turns on

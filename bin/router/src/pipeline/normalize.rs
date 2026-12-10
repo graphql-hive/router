@@ -145,6 +145,7 @@ fn summarize(
         OpKind::Subscription => OperationKind::Subscription,
     };
     let root_type_name = supergraph
+        .schemas()
         .supergraph_state
         .expect_root_type_name(Some(&operation_kind))
         .to_string();
@@ -162,7 +163,7 @@ fn summarize(
         .options
         .query_planner
         .arguments_to_variables
-        .then(|| extract(doc, op, &root_type_name, &supergraph.supergraph_state))
+        .then(|| extract(doc, op, &root_type_name, &supergraph.schemas().supergraph_state))
         .flatten()
         .and_then(|extracted| match Parsed::new(extracted.text.into()) {
             Ok(parsed) => Some((parsed, extracted.arguments)),

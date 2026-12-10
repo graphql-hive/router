@@ -11,6 +11,7 @@ use crate::query_planner::federation_spec::authorization::{
 };
 use crate::query_planner::federation_spec::directives::PolicyDirective;
 use crate::query_planner::state::supergraph_state::{SupergraphDefinition, SupergraphState};
+use crate::sdl::Kind;
 use ahash::{HashMap, HashSet};
 
 /// Authorization context for a single incoming request.
@@ -133,7 +134,7 @@ impl AuthorizationMetadata {
 
     /// Computes whether each type has auth rules in its subtree.
     fn compute_type_auth_metadata(
-        definitions: &HashMap<String, SupergraphDefinition>,
+        definitions: &ahash::HashMap<&str, SupergraphDefinition>,
         schema_metadata: &SchemaMetadata,
         type_rules: &TypeRulesMap,
         field_rules: &TypeFieldRulesMap,
@@ -151,7 +152,7 @@ impl AuthorizationMetadata {
                 field_rules,
                 &mut visited,
             );
-            result.insert(type_name.clone(), has_auth);
+            result.insert(type_name.to_string(), has_auth);
         }
 
         result
@@ -219,54 +220,23 @@ impl AuthorizationMetadata {
         scopes_interner: &mut ScopeInterner,
         policies_interner: &mut PolicyInterner,
     ) -> Result<(), AuthorizationMetadataError> {
-        let (
-            type_name,
-            authenticated_directives,
-            requires_scopes_directives,
-            policy_directives,
-            maybe_fields,
-        ) = match type_def {
-            SupergraphDefinition::Scalar(s) => (
-                &s.name,
-                &s.authenticated,
-                &s.requires_scopes,
-                &s.policy,
-                None,
-            ),
-            SupergraphDefinition::Object(o) => (
-                &o.name,
-                &o.authenticated,
-                &o.requires_scopes,
-                &o.policy,
-                Some(&o.fields),
-            ),
-            SupergraphDefinition::Interface(i) => (
-                &i.name,
-                &i.authenticated,
-                &i.requires_scopes,
-                &i.policy,
-                Some(&i.fields),
-            ),
-            SupergraphDefinition::Enum(e) => (
-                &e.name,
-                &e.authenticated,
-                &e.requires_scopes,
-                &e.policy,
-                None,
-            ),
-            // Unions and InputObjects do not have output authorization rules applicable here.
-            SupergraphDefinition::Union(_) | SupergraphDefinition::InputObject(_) => return Ok(()),
+        // unions and input objects have no output rules of their own
+        let maybe_fields = match type_def.kind {
+            Kind::Scalar | Kind::Enum => None,
+            Kind::Object | Kind::Interface => Some(&type_def.fields),
+            Kind::Union | Kind::InputObject => return Ok(()),
         };
+        let type_name = type_def.name;
 
         // Extract type-level rules
         if let Some(rule) = Self::extract_rule_from_directives(
-            authenticated_directives,
-            requires_scopes_directives,
-            policy_directives,
+            type_def.authenticated(),
+            type_def.requires_scopes(),
+            type_def.policy(),
             scopes_interner,
             policies_interner,
         )? {
-            type_rules.insert(type_name.clone(), rule);
+            type_rules.insert(type_name.to_string(), rule);
         }
 
         // Extract field-level rules
@@ -281,12 +251,12 @@ impl AuthorizationMetadata {
                     policies_interner,
                 )?;
                 if let Some(rule) = maybe_field_rules {
-                    type_field_rules.insert(field_name.clone(), rule);
+                    type_field_rules.insert(field_name.to_string(), rule);
                 }
             }
 
             if !type_field_rules.is_empty() {
-                field_rules.insert(type_name.clone(), type_field_rules);
+                field_rules.insert(type_name.to_string(), type_field_rules);
             }
         }
         Ok(())

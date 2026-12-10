@@ -1,50 +1,31 @@
-use graphql_tools::parser::query::Directive;
-
 use super::directives::FederationDirective;
+use super::name_arg;
+use crate::sdl::Dir;
 
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
-pub struct JoinImplementsDirective {
-    pub graph_id: String,
-    pub interface: String,
+pub struct JoinImplementsDirective<'s> {
+    pub graph_id: &'s str,
+    pub interface: &'s str,
 }
 
-impl JoinImplementsDirective {
+impl JoinImplementsDirective<'_> {
     pub const NAME: &str = "join__implements";
 }
 
-impl FederationDirective for JoinImplementsDirective {
+impl<'s> FederationDirective<'s> for JoinImplementsDirective<'s> {
     fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
-        self.graph_id.cmp(&other.graph_id)
+        self.graph_id.cmp(other.graph_id)
     }
 
     fn directive_name() -> &'static str {
         Self::NAME
     }
 
-    fn parse(directive: &Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
-        let mut result = Self::default();
-
-        for (arg_name, arg_value) in &directive.arguments {
-            if arg_name.eq("graph") {
-                match arg_value {
-                    graphql_tools::parser::schema::Value::String(value) => {
-                        result.graph_id = value.clone()
-                    }
-                    graphql_tools::parser::schema::Value::Enum(value) => {
-                        result.graph_id = value.clone()
-                    }
-                    _ => {}
-                }
-            } else if arg_name.eq("interface") {
-                if let graphql_tools::parser::schema::Value::String(value) = arg_value {
-                    result.interface = value.clone()
-                }
-            }
+    fn parse(directive: &Dir<'s>) -> Self {
+        let name = |arg| directive.arg(arg).and_then(name_arg).unwrap_or_default();
+        Self {
+            graph_id: name("graph"),
+            interface: name("interface"),
         }
-
-        result
     }
 }

@@ -1,7 +1,29 @@
-use crate::query_planner::ast::value::Value as AstValue;
-use graphql_tools::parser::schema::Directive;
+use std::collections::BTreeMap;
 
 use super::directives::FederationDirective;
+use crate::query_planner::ast::value::Value as AstValue;
+use crate::sdl::{unquote, Dir, Value};
+
+/// A schema value as the AST holds it. Auth directives keep their arguments this way, so the
+/// code that validates them reads one shape.
+fn ast_value(value: &Value<'_>) -> AstValue {
+    match value {
+        Value::Var(name) => AstValue::Variable(name.to_string()),
+        Value::Int(value) => AstValue::Int(*value),
+        Value::Float(value) => AstValue::Float(*value),
+        Value::Str(raw) => AstValue::String(unquote(raw).into_owned()),
+        Value::Bool(value) => AstValue::Boolean(*value),
+        Value::Null => AstValue::Null,
+        Value::Enum(name) => AstValue::Enum(name.to_string()),
+        Value::List(items) => AstValue::List(items.iter().map(ast_value).collect()),
+        Value::Object(fields) => AstValue::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.to_string(), ast_value(value)))
+                .collect::<BTreeMap<_, _>>(),
+        ),
+    }
+}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AuthenticatedDirective {}
@@ -10,15 +32,12 @@ impl AuthenticatedDirective {
     pub const NAME: &str = "authenticated";
 }
 
-impl FederationDirective for AuthenticatedDirective {
+impl FederationDirective<'_> for AuthenticatedDirective {
     fn directive_name() -> &'static str {
         Self::NAME
     }
 
-    fn parse(_directive: &Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
+    fn parse(_directive: &Dir<'_>) -> Self {
         Self {}
     }
 }
@@ -32,35 +51,16 @@ impl RequiresScopesDirective {
     pub const NAME: &str = "requiresScopes";
 }
 
-impl FederationDirective for RequiresScopesDirective {
+impl FederationDirective<'_> for RequiresScopesDirective {
     fn directive_name() -> &'static str {
         Self::NAME
     }
 
-    fn parse(directive: &Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
-        let mut result = Self {
-            scopes: AstValue::Null,
-        };
-
-        for (arg_name, arg_value) in &directive.arguments {
-            if arg_name.eq("scopes") {
-                // I don't like the fact it's converted from graphql_parser::Value
-                // to our Value from the ast module.
-                // It mixes ASTs from different modules,
-                // but it's the only way to avoid using lifetimes here,
-                // or refactoring big chunk of code to support `Result<T,E>` here.
-                // We pass `scopes` as `Value`, so that the higher level code can
-                // validate it and handle it correctly with `Result<T,E>`.
-                // The rule here is that we only "read",
-                // so other modules can verify and validate it.
-                result.scopes = arg_value.into()
-            }
+    // only reads: the auth code validates the value and reports errors
+    fn parse(directive: &Dir<'_>) -> Self {
+        Self {
+            scopes: directive.arg("scopes").map_or(AstValue::Null, ast_value),
         }
-
-        result
     }
 }
 
@@ -73,28 +73,15 @@ impl PolicyDirective {
     pub const NAME: &str = "policy";
 }
 
-impl FederationDirective for PolicyDirective {
+impl FederationDirective<'_> for PolicyDirective {
     fn directive_name() -> &'static str {
         Self::NAME
     }
 
-    fn parse(directive: &Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
-        let mut result = Self {
-            policies: AstValue::Null,
-        };
-
-        for (arg_name, arg_value) in &directive.arguments {
-            if arg_name.eq("policies") {
-                // Same reasoning as `@requiresScopes(scopes:)` above: we only "read"
-                // the argument here and leave validation to the higher level code,
-                // which can report errors with `Result<T, E>`.
-                result.policies = arg_value.into()
-            }
+    // only reads, like `@requiresScopes`
+    fn parse(directive: &Dir<'_>) -> Self {
+        Self {
+            policies: directive.arg("policies").map_or(AstValue::Null, ast_value),
         }
-
-        result
     }
 }

@@ -6,13 +6,13 @@ use std::{
 use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlExposeHeadersConfig, DemandControlMode,
 };
+use crate::executor::plugins::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::pipeline::demand_control::formula::{is_input_object_typed, InputCost};
 use crate::query_planner::planner::doc::{
-    Dir as DocDir, Doc, Field as DocField, Range as DocRange, Sel as DocSel, Value as DocValue,
+    Dir as DocDir, Doc, Field as DocField, Range as DocRange, Sel as DocSel, Ty, Value as DocValue,
 };
-use crate::query_planner::state::supergraph_state::{
-    SupergraphDefinition, SupergraphState, TypeNode,
-};
+use crate::query_planner::state::supergraph_state::SupergraphState;
+use crate::sdl::Kind;
 use crate::telemetry::{
     metrics::demand_control_metrics::{DemandControlMetricsRecorder, DemandControlResultCode},
     traces::spans::graphql::GraphQLOperationSpan,
@@ -68,12 +68,20 @@ impl DemandControlExecutionSubgraphsContext {
     }
 }
 
-#[derive(Debug)]
 pub struct DemandControlExecutionActualCostContext {
     pub cost_mode: DemandControlActualCostMode,
     pub cost_plan: Arc<CompiledActualCostPlan>,
     /// To price input object arguments, whose values may come from variables.
-    pub supergraph: Arc<SupergraphState>,
+    pub supergraph: SupergraphSnapshot,
+}
+
+impl std::fmt::Debug for DemandControlExecutionActualCostContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DemandControlExecutionActualCostContext")
+            .field("cost_mode", &self.cost_mode)
+            .field("cost_plan", &self.cost_plan)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -375,7 +383,7 @@ fn fragment_plan(
                 .all_possible_types(type_condition)
                 .into_iter()
                 .flatten()
-                .cloned()
+                .map(|t| t.to_string())
                 .collect();
             types.insert(type_condition.to_string());
             types
@@ -434,17 +442,9 @@ fn field_plan<'v>(
             }
         }
 
-        (
-            definition.field_type.inner_type(),
-            &definition.field_type,
-            base,
-        )
+        (definition.field_type.inner(), &definition.field_type, base)
     } else {
-        (
-            parent_type_name,
-            &TypeNode::Named(parent_type_name.to_string()),
-            0,
-        )
+        (parent_type_name, &Ty::Named(parent_type_name), 0)
     };
 
     CompiledFieldActualCostPlan {
@@ -751,12 +751,12 @@ pub fn demand_control_definition_cost(supergraph_state: &SupergraphState, type_n
         return 0;
     };
 
-    match definition {
-        SupergraphDefinition::Object(def) => def.cost.as_ref().map(|cost| cost.weight).unwrap_or(1),
-        SupergraphDefinition::Interface(_) | SupergraphDefinition::Union(_) => 1,
-        SupergraphDefinition::Enum(def) => def.cost.as_ref().map(|cost| cost.weight).unwrap_or(0),
-        SupergraphDefinition::Scalar(def) => def.cost.as_ref().map(|cost| cost.weight).unwrap_or(0),
-        SupergraphDefinition::InputObject(_) => 0,
+    let cost = definition.cost().map(|cost| cost.weight);
+    match definition.kind {
+        Kind::Object => cost.unwrap_or(1),
+        Kind::Interface | Kind::Union => 1,
+        Kind::Enum | Kind::Scalar => cost.unwrap_or(0),
+        Kind::InputObject => 0,
     }
 }
 
@@ -800,9 +800,10 @@ mod tests {
     };
     use crate::executor::response::value::Value;
     use crate::query_planner::{
-        fast::FastSchema, planner::plan_nodes::planning::PlanNode,
-        state::supergraph_state::SupergraphState, tests::testkit::read_supergraph,
-        utils::parsing::parse_schema,
+        fast::FastSchema,
+        planner::plan_nodes::planning::PlanNode,
+        state::supergraph_state::SupergraphState,
+        tests::testkit::{read_supergraph, read_supergraph_state},
     };
 
     const FIXTURE: &str = "fixture/tests/abstract-types.supergraph.graphql";
@@ -817,8 +818,7 @@ mod tests {
 
     /// The actual cost of `query` for one `Book` and one `Magazine`, with the client's operation
     fn response_shape_cost(query: &str) -> u64 {
-        let schema = parse_schema(&read_supergraph(FIXTURE));
-        let supergraph = SupergraphState::new(&schema);
+        let supergraph = read_supergraph_state(FIXTURE);
         let variables = Some(HashMap::from([("v".to_string(), sonic_rs::json!(true))]));
         let json: sonic_rs::Value = sonic_rs::from_str(
             r#"{"products":[
@@ -838,8 +838,7 @@ mod tests {
     /// The actual cost of `query` for one `Book` and one `Magazine`, with the client's
     /// operation and with the subgraph's
     fn actual_costs(query: &str) -> (u64, u64) {
-        let schema = parse_schema(&read_supergraph(FIXTURE));
-        let supergraph = SupergraphState::new(&schema);
+        let supergraph = read_supergraph_state(FIXTURE);
         let variables = Some(HashMap::from([("v".to_string(), sonic_rs::json!(true))]));
         let json: sonic_rs::Value = sonic_rs::from_str(
             r#"{"products":[
@@ -908,10 +907,8 @@ mod tests {
     /// Every `Product` in `[[Product]]` costs, and so do its own `reviews`, not every inner list
     #[test]
     fn list_of_lists_costs_every_object() {
-        let schema = parse_schema(&read_supergraph(
-            "fixture/tests/nested-entity-lists.supergraph.graphql",
-        ));
-        let supergraph = SupergraphState::new(&schema);
+        let supergraph =
+            read_supergraph_state("fixture/tests/nested-entity-lists.supergraph.graphql");
         let cost = |query: &str, data: &str| {
             let plan = response_shape_plan(&supergraph, query);
             let json: sonic_rs::Value = sonic_rs::from_str(data).unwrap();

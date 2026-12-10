@@ -6,14 +6,14 @@ use hive_router::executor::execution::demand_control::{
 use hive_router::executor::response::value::Value;
 use hive_router::query_planner::planner::doc;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
-use hive_router::query_planner::utils::parsing::parse_schema;
+use hive_router::sdl::parse as parse_schema;
 use std::hint::black_box;
 
-fn build_subgraph_operation(
-    supergraph_sdl: &str,
+fn build_subgraph_operation<'s>(
+    supergraph_sdl: &'s str,
     operation_str: &str,
-) -> (SupergraphState, String) {
-    let schema = parse_schema(supergraph_sdl);
+) -> (SupergraphState<'s>, String) {
+    let schema = parse_schema(supergraph_sdl).unwrap();
     (SupergraphState::new(&schema), operation_str.to_string())
 }
 
@@ -145,7 +145,8 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         type Book { title: String }
         type Author { name: String }
         "#,
-    );
+    )
+    .unwrap();
     let batch_supergraph_state = SupergraphState::new(&schema);
     let batch_operation = batch_op_str.to_string();
     let batch_compiled_plan = compile_actual_subgraph_cost_plan(

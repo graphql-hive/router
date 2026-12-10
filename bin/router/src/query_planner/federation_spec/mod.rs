@@ -1,7 +1,7 @@
-use graphql_tools::parser::{
-    parse_query,
-    query::{Definition, OperationDefinition, Selection, SelectionSet},
-};
+use std::borrow::Cow;
+
+use crate::query_planner::planner::doc::{self, Sel};
+use crate::sdl::{unquote, Value};
 
 pub(crate) mod definitions;
 pub(crate) mod directives;
@@ -20,83 +20,93 @@ pub(crate) mod join_owner;
 pub(crate) mod join_type;
 pub(crate) mod join_union;
 
-/// Walks a `sizedFields` selection set top-down, enforcing exactly one field per
-/// level and rejecting fragments, appending each field name to `path`.
-fn collect_sized_field_path(
-    selection_set: &SelectionSet<'_, String>,
-    original: &str,
-    path: &mut Vec<String>,
-) -> Result<(), String> {
-    if selection_set.items.is_empty() {
-        return Ok(());
+/// A name passed as an enum (`graph: A`) or a string (`interface: "Node"`). A string with
+/// escapes in it isn't a name, so it's `None`.
+pub(crate) fn name_arg<'s>(value: &Value<'s>) -> Option<&'s str> {
+    match value {
+        Value::Enum(name) => Some(name),
+        Value::Str(raw) => match unquote(raw) {
+            Cow::Borrowed(name) => Some(name),
+            Cow::Owned(_) => None,
+        },
+        _ => None,
     }
+}
 
-    if selection_set.items.len() != 1 {
-        return Err(format!(
-            "'sizedFields' entry '{original}' must select exactly one field per level, found {}",
-            selection_set.items.len()
-        ));
-    }
-
-    match &selection_set.items[0] {
-        Selection::Field(field) => {
-            path.push(field.name.clone());
-            collect_sized_field_path(&field.selection_set, original, path)
-        }
-        Selection::FragmentSpread(_) | Selection::InlineFragment(_) => Err(format!(
-            "'sizedFields' entry '{original}' must only contain fields, not fragments"
-        )),
+/// A string argument's text: quotes off, escapes worked out
+pub(crate) fn string_arg<'s>(value: &Value<'s>) -> Option<Cow<'s, str>> {
+    match value {
+        Value::Str(raw) => Some(unquote(raw)),
+        _ => None,
     }
 }
 
 pub struct FederationRules;
 
 impl FederationRules {
-    /// A field set like `"id"` or `"... on Book { title }"`, as written. `None` when it doesn't
-    /// parse.
-    pub fn parse_field_set(fields: &str) -> Option<SelectionSet<'static, String>> {
-        let document = parse_query::<String>(&format!("{{{fields}}}"))
-            .ok()?
-            .into_static();
-        match document.definitions.into_iter().next()? {
-            Definition::Operation(OperationDefinition::SelectionSet(selection_set)) => {
-                Some(selection_set)
+    /// The top-level field names of a field set like `"id org { id }"`, as written, without
+    /// `__typename` and without repeats. `None` when it doesn't parse or has anything but
+    /// fields at the top.
+    pub fn field_set_names(fields: &str) -> Option<Vec<String>> {
+        let text = format!("{{{fields}}}");
+        let document = doc::parse(&text).ok()?;
+        let op = document.ops.first()?;
+        let mut names: Vec<String> = Vec::new();
+        for sel in document.set(op.set) {
+            let Sel::Field(i) = sel else {
+                continue;
+            };
+            let name = document.fields[*i as usize].name;
+            if name != "__typename" && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
             }
-            _ => None,
         }
+        Some(names)
     }
 
+    /// A `sizedFields` entry like `"edges { node }"`: one field per level, top-down
     pub fn parse_list_size_sized_fields(
         sized_fields_selection: &str,
     ) -> Result<Vec<String>, String> {
-        let selection_set_str = format!("{{{sized_fields_selection}}}");
-        let parsed = parse_query::<String>(&selection_set_str).map_err(|err| {
-            format!("invalid 'sizedFields' entry '{sized_fields_selection}': {err}")
+        let text = format!("{{{sized_fields_selection}}}");
+        let document = doc::parse(&text).map_err(|err| {
+            format!("invalid 'sizedFields' entry '{sized_fields_selection}': {err:?}")
         })?;
-
-        let Some(Definition::Operation(OperationDefinition::SelectionSet(selection_set))) =
-            parsed.definitions.into_iter().next()
-        else {
+        let Some(op) = document.ops.first() else {
             return Err(format!(
                 "'sizedFields' entry '{sized_fields_selection}' is not a valid field selection"
             ));
         };
-
         let mut path = Vec::new();
-        collect_sized_field_path(&selection_set, sized_fields_selection, &mut path)?;
+        let mut set = document.set(op.set);
+        while !set.is_empty() {
+            if set.len() != 1 {
+                return Err(format!(
+                    "'sizedFields' entry '{sized_fields_selection}' must select exactly one field per level, found {}",
+                    set.len()
+                ));
+            }
+            let Sel::Field(i) = set[0] else {
+                return Err(format!(
+                    "'sizedFields' entry '{sized_fields_selection}' must only contain fields, not fragments"
+                ));
+            };
+            let field = &document.fields[i as usize];
+            path.push(field.name.to_string());
+            set = document.set(field.set);
+        }
         Ok(path)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::query_planner::{
-        state::supergraph_state::SupergraphState, utils::parsing::parse_schema,
-    };
+    use crate::query_planner::state::supergraph_state::SupergraphState;
 
-    fn context_supergraph() -> SupergraphState {
-        SupergraphState::new(&parse_schema(
-            r#"
+    fn context_supergraph() -> SupergraphState<'static> {
+        SupergraphState::new(
+            &crate::sdl::parse(
+                r#"
             type Query @join__type(graph: SUBGRAPH) {
                 a: A
             }
@@ -130,7 +140,9 @@ mod tests {
                 @join__unionMember(graph: SUBGRAPH, member: "B")
                 @context(name: "subgraph__shared") = A | B
             "#,
-        ))
+            )
+            .unwrap(),
+        )
     }
 
     #[test]

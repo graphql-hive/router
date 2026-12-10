@@ -160,7 +160,7 @@ impl std::fmt::Display for PartPathSegment {
 type PartKey = (Option<DeferId>, Vec<PartPathSegment>, (usize, usize));
 
 struct Rewrite<'a> {
-    supergraph: &'a SupergraphState,
+    supergraph: &'a SupergraphState<'a>,
     parts: Vec<DeferPart>,
     /// What each part delivers, from every copy of its fragment.
     delivers: Vec<SelectionSet>,
@@ -257,11 +257,11 @@ pub fn prepare_for_planning(
     display: bool,
 ) -> DeferredOperation {
     let root_type = match operation.operation_kind {
-        Some(OperationKind::Mutation) => supergraph.mutation_type.clone(),
-        Some(OperationKind::Subscription) => supergraph.subscription_type.clone(),
+        Some(OperationKind::Mutation) => supergraph.mutation_type,
+        Some(OperationKind::Subscription) => supergraph.subscription_type,
         _ => None,
     }
-    .unwrap_or_else(|| supergraph.query_type.clone());
+    .unwrap_or(supergraph.query_type);
     let mut operation = operation.clone();
     let mut if_variables = IfVariables {
         declared: operation
@@ -297,12 +297,12 @@ pub fn prepare_for_planning(
         subselection(set)
     };
     let primary = display
-        .then(|| shown(rewrite.delivered(&operation.selection_set, &root_type)))
+        .then(|| shown(rewrite.delivered(&operation.selection_set, root_type)))
         .flatten();
-    rewrite.selection_set(&mut operation.selection_set, &root_type, None);
+    rewrite.selection_set(&mut operation.selection_set, root_type, None);
     share_fields(
         &mut operation.selection_set,
-        &root_type,
+        root_type,
         None,
         supergraph,
         &mut rewrite.parts,
@@ -641,7 +641,7 @@ fn collect_occurrences(
 struct Level<'a> {
     type_name: &'a str,
     owners: &'a [(String, Option<DeferId>)],
-    supergraph: &'a SupergraphState,
+    supergraph: &'a SupergraphState<'a>,
 }
 
 impl Level<'_> {
@@ -833,7 +833,7 @@ fn output_type(supergraph: &SupergraphState, type_name: &str, field: &str) -> St
         .definitions
         .get(type_name)
         .and_then(|definition| definition.fields().get(field))
-        .map_or("", |definition| definition.field_type.inner_type())
+        .map_or("", |definition| definition.field_type.inner())
         .to_string()
 }
 
@@ -876,7 +876,7 @@ impl Rewrite<'_> {
             .definitions
             .get(parent_type)
             .and_then(|definition| definition.fields().get(field))
-            .map_or("", |definition| definition.field_type.inner_type())
+            .map_or("", |definition| definition.field_type.inner())
             .to_string()
     }
 
@@ -946,10 +946,10 @@ impl Rewrite<'_> {
                         .supergraph
                         .definitions
                         .get(parent_type)
-                        .and_then(|definition| definition.fields().get(&field.name))
+                        .and_then(|definition| definition.fields().get(field.name.as_str()))
                         .map(|definition| &definition.field_type);
                     let lists = field_type.map_or(0, |t| t.list_depth());
-                    let output_type = field_type.map_or("", |t| t.inner_type()).to_string();
+                    let output_type = field_type.map_or("", |t| t.inner()).to_string();
                     let len = self.path.len();
                     self.path.push(PartPathSegment::Key(
                         field.selection_identifier().to_string(),

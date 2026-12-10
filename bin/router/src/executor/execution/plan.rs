@@ -1814,7 +1814,7 @@ fn actual_cost(
         plan,
         &response.data,
         variables,
-        &demand_control.actual.supergraph,
+        &demand_control.actual.supergraph.schemas().supergraph_state,
     )
 }
 
@@ -2519,7 +2519,7 @@ fn response_cost(
         plan,
         &response.data,
         variables,
-        &demand_control.actual.supergraph,
+        &demand_control.actual.supergraph.schemas().supergraph_state,
     )
 }
 

@@ -44,6 +44,21 @@ impl<'a> Ty<'a> {
     pub fn is_list(&self) -> bool {
         matches!(self, Ty::List(_))
     }
+    /// the type without its outer `!`s
+    pub fn unwrap_non_null(&self) -> &Ty<'a> {
+        match self {
+            Ty::NonNull(t) => t.unwrap_non_null(),
+            _ => self,
+        }
+    }
+    /// How many lists wrap the named type, `[[Product!]]!` is 2.
+    pub fn list_depth(&self) -> usize {
+        match self {
+            Ty::List(t) => 1 + t.list_depth(),
+            Ty::NonNull(t) => t.list_depth(),
+            Ty::Named(_) => 0,
+        }
+    }
     /// what's inside a list or non-null, a named type is its own
     pub fn of(&self) -> &Ty<'a> {
         match self {

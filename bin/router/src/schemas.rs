@@ -3,13 +3,11 @@
 
 use std::sync::Arc;
 
-use graphql_tools::static_graphql::schema::Document;
-
 use crate::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
 use crate::pipeline::validation::fast::Schema as ValidationSchema;
 use crate::query_planner::consumer_schema::ConsumerSchema;
 use crate::query_planner::fast::FastSchema;
-use crate::query_planner::state::entity_keys::EntityKeys;
+use crate::query_planner::state::supergraph_state::SupergraphState;
 
 #[derive(Default)]
 pub struct SchemaOptions {
@@ -17,11 +15,11 @@ pub struct SchemaOptions {
     pub defer: bool,
     /// see `query_planner.experimental_abstract_type_folding`
     pub abstract_type_folding: bool,
-    /// the supergraph's keys, for [`SchemaMetadata::entity_keys`]
-    pub entity_keys: Arc<EntityKeys>,
 }
 
 pub struct Schemas<'s> {
+    /// The supergraph's types, subgraphs and keys, as normalization and the executor read them
+    pub supergraph_state: SupergraphState<'s>,
     pub consumer_schema: ConsumerSchema<'s>,
     pub metadata: SchemaMetadata<'s>,
     pub fast_planner: FastSchema<'s>,
@@ -31,15 +29,19 @@ pub struct Schemas<'s> {
 impl<'s> Schemas<'s> {
     /// `text` is the supergraph's SDL
     pub fn new(text: &'s str, options: SchemaOptions) -> Result<Self, String> {
-        let consumer_schema = ConsumerSchema::new(text, options.defer)?;
+        let supergraph = crate::sdl::parse(text)?;
+        let supergraph_state = SupergraphState::new(&supergraph);
+        let consumer_schema = ConsumerSchema::from_supergraph(text, &supergraph, options.defer);
+        drop(supergraph);
         let metadata = SchemaMetadata {
-            entity_keys: options.entity_keys,
+            entity_keys: Arc::clone(&supergraph_state.entity_keys),
             ..consumer_schema.schema_metadata()
         };
         let fast_planner =
             FastSchema::new(text)?.with_abstract_type_folding(options.abstract_type_folding);
         let fast_validation = ValidationSchema::new(consumer_schema.sdl());
         Ok(Schemas {
+            supergraph_state,
             consumer_schema,
             metadata,
             fast_planner,
@@ -56,8 +58,9 @@ pub struct LoadedSchemas {
 }
 
 impl LoadedSchemas {
-    pub fn new(supergraph: &Document, options: SchemaOptions) -> Result<Self, String> {
-        let text: Arc<str> = supergraph.to_string().into();
+    /// `text` is the supergraph's SDL
+    pub fn new(text: impl Into<Arc<str>>, options: SchemaOptions) -> Result<Self, String> {
+        let text: Arc<str> = text.into();
         // SAFETY: the only `'static` here is a lie told to the field. The text's heap bytes
         // never move and outlive `schemas` (field order), and `get` hands `schemas` out tied
         // to `&self`, never as `'static`

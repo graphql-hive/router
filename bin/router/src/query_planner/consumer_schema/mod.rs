@@ -24,8 +24,12 @@ impl<'s> ConsumerSchema<'s> {
     /// `text` is the supergraph's SDL. `defer` adds the `@defer` directive, so operations that
     /// use it pass validation and introspection shows it.
     pub fn new(text: &'s str, defer: bool) -> Result<Self, String> {
-        let supergraph = sdl::parse(text)?;
-        let sdl = build::consumer_document(&supergraph, defer);
+        Ok(Self::from_supergraph(text, &sdl::parse(text)?, defer))
+    }
+
+    /// [`new`](Self::new), with the supergraph already read: `supergraph` is `text` parsed
+    pub fn from_supergraph(text: &'s str, supergraph: &Document<'s>, defer: bool) -> Self {
+        let sdl = build::consumer_document(supergraph, defer);
         let mut type_index = FxMap::default();
         for (i, def) in sdl.defs.iter().enumerate() {
             if let Def::Type(t) = def {
@@ -35,11 +39,11 @@ impl<'s> ConsumerSchema<'s> {
             }
         }
         let hash = xxhash_rust::xxh3::xxh3_64_with_seed(text.as_bytes(), defer as u64);
-        Ok(Self {
+        Self {
             hash,
             sdl,
             type_index,
-        })
+        }
     }
 
     /// The consumer schema as [`crate::sdl`] reads it

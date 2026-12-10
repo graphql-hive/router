@@ -8,10 +8,10 @@
 
 use sonic_rs::Value as Json;
 
-use super::doc::{Doc, Op, OpKind, Range, Sel, Value};
+use super::doc::{Doc, Op, OpKind, Range, Sel, Ty, Value};
 use super::lex::{Lex, Tk};
 use crate::pipeline::validation::fast::fmt::{value as print_value, vars_in};
-use crate::query_planner::state::supergraph_state::{SupergraphState, TypeNode};
+use crate::query_planner::state::supergraph_state::SupergraphState;
 
 /// A hard-coded argument value turned into a variable
 #[derive(Debug, Clone)]
@@ -95,9 +95,9 @@ pub fn extract(
     Some(Extracted { text, arguments })
 }
 
-struct Found {
+struct Found<'d> {
     name: String,
-    ty: TypeNode,
+    ty: &'d Ty<'d>,
     /// the literal as printed, with `ty` what makes two of them share a variable
     printed: String,
     value: Json,
@@ -106,17 +106,17 @@ struct Found {
 
 struct Extractor<'d, 'a> {
     doc: &'d Doc<'a>,
-    supergraph: &'d SupergraphState,
+    supergraph: &'d SupergraphState<'d>,
     client_variables: Vec<&'a str>,
     next_index: usize,
-    found: Vec<Found>,
+    found: Vec<Found<'d>>,
     /// (start, end, replacement) byte ranges of the text
     edits: Vec<(usize, usize, String)>,
     /// fragments already rewritten, a fragment's text is the same wherever it's spread
     seen: Vec<&'a str>,
 }
 
-impl<'a> Extractor<'_, 'a> {
+impl<'d, 'a> Extractor<'d, 'a> {
     fn set(&mut self, set: Range, parent_type: &str) {
         let doc = self.doc;
         for &sel in doc.set(set) {
@@ -181,7 +181,7 @@ impl<'a> Extractor<'_, 'a> {
             self.edits.push((start as usize, end as usize, printed));
         }
         if field.set.0 != field.set.1 {
-            self.set(field.set, definition.field_type.inner_type());
+            self.set(field.set, definition.field_type.inner());
         }
     }
 
@@ -189,7 +189,7 @@ impl<'a> Extractor<'_, 'a> {
     /// still read as the same field
     fn variable_for(
         &mut self,
-        ty: &TypeNode,
+        ty: &'d Ty<'d>,
         value: &Value<'_>,
         argument: impl FnOnce() -> String,
     ) -> String {
@@ -198,7 +198,7 @@ impl<'a> Extractor<'_, 'a> {
         if let Some(found) = self
             .found
             .iter()
-            .find(|f| f.ty == *ty && f.printed == printed)
+            .find(|f| f.ty == ty && f.printed == printed)
         {
             return found.name.clone();
         }
@@ -211,7 +211,7 @@ impl<'a> Extractor<'_, 'a> {
         };
         self.found.push(Found {
             name: name.clone(),
-            ty: ty.clone(),
+            ty,
             printed,
             value: json(self.doc, value),
             argument: argument(),
@@ -290,7 +290,6 @@ mod tests {
     use super::extract;
     use crate::query_planner::planner::doc::parse;
     use crate::query_planner::state::supergraph_state::SupergraphState;
-    use crate::query_planner::utils::parsing::parse_schema;
 
     const SCHEMA: &str = r#"
       enum Status { ACTIVE INACTIVE }
@@ -322,7 +321,7 @@ mod tests {
     }
 
     fn run_op(query: &str, op: usize) -> String {
-        let supergraph = SupergraphState::new(&parse_schema(SCHEMA));
+        let supergraph = SupergraphState::new(&crate::sdl::parse(SCHEMA).unwrap());
         let doc = parse(query).unwrap();
         let Some(extracted) = extract(&doc, &doc.ops[op], "Query", &supergraph) else {
             return "<nothing>".into();

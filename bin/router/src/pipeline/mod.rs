@@ -834,7 +834,7 @@ pub async fn execute_pipeline<'exec>(
                 .exposed_plan(
                     normalize_payload.parsed.text(),
                     graphql_params.operation_name.as_deref(),
-                    &supergraph.snapshot.supergraph_state,
+                    &supergraph.snapshot.schemas().supergraph_state,
                     labels,
                     flat,
                     deny.as_ref()

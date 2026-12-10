@@ -2,9 +2,7 @@
 
 mod query_plan;
 use hive_router::query_planner::federation_spec::join_field::PERCENTAGE_SCALE_FACTOR;
-use hive_router::query_planner::state::supergraph_state::SupergraphState;
 use hive_router::query_planner::utils::cancellation::CancellationToken;
-use hive_router::query_planner::utils::parsing::safe_parse_schema;
 use hive_router::schemas::{LoadedSchemas, SchemaOptions};
 
 use napi::bindgen_prelude::*;
@@ -12,7 +10,7 @@ use napi_derive::napi;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::query_plan::{Planner, QueryPlanError, QueryPlanTask};
+use crate::query_plan::{Planner, QueryPlanTask};
 
 /// How the planner plans, like the router's planner options from its config. Every option is
 /// off or unlimited when missing.
@@ -49,9 +47,6 @@ pub struct QueryPlanner {
 impl QueryPlanner {
     #[napi(constructor)]
     pub fn new(supergraph_sdl: String, options: Option<JsQueryPlannerOptions>) -> Result<Self> {
-        let parsed_supergraph =
-            safe_parse_schema(&supergraph_sdl).map_err(QueryPlanError::SchemaParse)?;
-
         // capped at u32 like the router's config
         let alias_limit = |name: &str, value: f64| {
             if value.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&value) {
@@ -80,7 +75,7 @@ impl QueryPlanner {
         }
 
         let schemas = LoadedSchemas::new(
-            &parsed_supergraph,
+            supergraph_sdl,
             SchemaOptions {
                 abstract_type_folding: fold,
                 ..Default::default()
@@ -91,7 +86,6 @@ impl QueryPlanner {
         })?;
         let planner = Planner {
             schemas,
-            supergraph: SupergraphState::new(&parsed_supergraph),
             max_aliases,
             subgraph_max_aliases,
         };
@@ -123,7 +117,7 @@ impl QueryPlanner {
                     .iter()
                     .map(|(type_name, keys)| (type_name.clone(), keys.clone()))
                     .collect();
-                Some((subgraph.clone(), keys))
+                Some((subgraph.to_string(), keys))
             })
             .collect();
 

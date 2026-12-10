@@ -4,10 +4,11 @@ use crate::executor::execution::demand_control::{demand_control_definition_cost,
 use crate::executor::execution::plan::{CoerceVariablesPayload, VariablesMap};
 use crate::query_planner::federation_spec::demand_control::ListSizeDirective;
 use crate::query_planner::{
-    planner::doc::{Doc, Field as DocField, Sel as DocSel, Value as DocValue},
+    planner::doc::{Doc, Field as DocField, Sel as DocSel, Ty, Value as DocValue},
     planner::plan_nodes::{display_run_if, ConditionGroup},
     state::supergraph_state::{SupergraphDefinition, SupergraphState, TypeNode},
 };
+use crate::sdl::Kind;
 use crate::telemetry::logging::targets;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 use tracing::warn;
@@ -103,17 +104,17 @@ pub(crate) struct InputCost {
 }
 
 impl InputCost {
-    pub(crate) fn of(value: &DocValue, ty: &TypeNode, s: &SupergraphState) -> Self {
+    pub(crate) fn of(value: &DocValue, ty: &Ty, s: &SupergraphState) -> Self {
         let mut cost = Self::default();
         cost.add(value, ty, s);
         cost
     }
 
-    fn add(&mut self, value: &DocValue, ty: &TypeNode, s: &SupergraphState) {
+    fn add(&mut self, value: &DocValue, ty: &Ty, s: &SupergraphState) {
         match value {
-            DocValue::Var(name) => self.vars.push((name.to_string(), ty.clone())),
+            DocValue::Var(name) => self.vars.push((name.to_string(), ty.into())),
             DocValue::List(items) => {
-                let TypeNode::List(inner) = ty.unwrap_non_null() else {
+                let Ty::List(inner) = ty.unwrap_non_null() else {
                     return;
                 };
                 for item in items {
@@ -121,11 +122,7 @@ impl InputCost {
                 }
             }
             DocValue::Object(fields) => {
-                let TypeNode::Named(type_name) = ty.unwrap_non_null() else {
-                    return;
-                };
-                let Some(SupergraphDefinition::InputObject(input)) = s.definitions.get(type_name)
-                else {
+                let Some(input) = input_object(ty, s) else {
                     return;
                 };
                 // every input object counts 1, on top of its fields' `@cost`
@@ -148,7 +145,7 @@ impl InputCost {
             let cost = variables
                 .as_ref()
                 .and_then(|v| v.get(name))
-                .map(|json| estimate_input_json_value_cost(json, ty, s))
+                .map(|json| estimate_variable_cost(json, ty, s))
                 .unwrap_or(0);
             total.saturating_add(cost)
         })
@@ -439,7 +436,7 @@ pub(crate) fn compile_cost_expr_for_doc(
 
 struct CostWalk<'d> {
     doc: &'d Doc<'d>,
-    s: &'d SupergraphState,
+    s: &'d SupergraphState<'d>,
     default_list_size: usize,
     /// fragments being walked, so a spread of one inside itself stops
     visited: Vec<&'d str>,
@@ -551,14 +548,15 @@ impl<'d> CostWalk<'d> {
                     for path in sized_fields {
                         child_overrides.push((path.clone(), size_expr.clone()));
                     }
-                } else if def.field_type.is_list() && own_list_size_expr.is_none() {
+                } else if def.field_type.unwrap_non_null().is_list() && own_list_size_expr.is_none()
+                {
                     own_list_size_expr = Some(size_expr);
                 }
             }
-            if own_list_size_expr.is_none() && def.field_type.is_list() {
+            if own_list_size_expr.is_none() && def.field_type.unwrap_non_null().is_list() {
                 own_list_size_expr = Some(CostExpr::Const(self.default_list_size as u64));
             }
-            def.field_type.inner_type()
+            def.field_type.inner()
         } else {
             parent
         };
@@ -662,7 +660,8 @@ fn compile_cost_expr_for_list_size<'a>(
     }
 }
 
-fn estimate_input_json_value_cost(
+/// A variable's value, priced by the variable's declared type
+fn estimate_variable_cost(
     value: &Value,
     value_type: &TypeNode,
     supergraph_state: &SupergraphState,
@@ -670,52 +669,86 @@ fn estimate_input_json_value_cost(
     if value.is_null() {
         return 0;
     }
-
     if let Some(array) = value.as_array() {
         return match value_type.unwrap_non_null() {
-            TypeNode::List(inner_type) => array
+            TypeNode::List(inner) => array
                 .iter()
-                .map(|item| estimate_input_json_value_cost(item, inner_type, supergraph_state))
+                .map(|item| estimate_variable_cost(item, inner, supergraph_state))
                 .sum(),
             _ => 0,
         };
     }
+    let (Some(object), TypeNode::Named(type_name)) =
+        (value.as_object(), value_type.unwrap_non_null())
+    else {
+        return 0;
+    };
+    let Some(input) = supergraph_state
+        .definitions
+        .get(type_name.as_str())
+        .filter(|d| d.kind == Kind::InputObject)
+    else {
+        return 0;
+    };
+    estimate_input_object_cost(object.iter(), input, |nested_value, nested_type| {
+        estimate_input_json_value_cost(nested_value, nested_type, supergraph_state)
+    })
+}
 
-    if let Some(object) = value.as_object() {
-        return estimate_input_object_cost(
-            object.iter(),
-            value_type,
-            supergraph_state,
-            |nested_value, nested_type| {
-                estimate_input_json_value_cost(nested_value, nested_type, supergraph_state)
-            },
-        );
+/// A value inside an input object, priced by its field's type
+fn estimate_input_json_value_cost(
+    value: &Value,
+    value_type: &Ty,
+    supergraph_state: &SupergraphState,
+) -> u64 {
+    if value.is_null() {
+        return 0;
     }
+    if let Some(array) = value.as_array() {
+        return match value_type.unwrap_non_null() {
+            Ty::List(inner) => array
+                .iter()
+                .map(|item| estimate_input_json_value_cost(item, inner, supergraph_state))
+                .sum(),
+            _ => 0,
+        };
+    }
+    // only an object has fields to price: look the type up only for one
+    let Some(object) = value.as_object() else {
+        return 0;
+    };
+    let Some(input) = input_object(value_type, supergraph_state) else {
+        return 0;
+    };
+    estimate_input_object_cost(object.iter(), input, |nested_value, nested_type| {
+        estimate_input_json_value_cost(nested_value, nested_type, supergraph_state)
+    })
+}
 
-    0
+/// The input object `ty` names, `None` for a list or anything else
+fn input_object<'d, 's>(
+    ty: &Ty,
+    supergraph_state: &'d SupergraphState<'s>,
+) -> Option<&'d SupergraphDefinition<'s>> {
+    let Ty::Named(type_name) = ty.unwrap_non_null() else {
+        return None;
+    };
+    supergraph_state
+        .definitions
+        .get(*type_name)
+        .filter(|d| d.kind == Kind::InputObject)
 }
 
 fn estimate_input_object_cost<'a, V, I, F>(
     fields: I,
-    value_type: &TypeNode,
-    supergraph_state: &SupergraphState,
+    input_object: &SupergraphDefinition,
     nested_cost: F,
 ) -> u64
 where
     V: 'a,
     I: Iterator<Item = (&'a str, &'a V)>,
-    F: Fn(&V, &TypeNode) -> u64,
+    F: Fn(&V, &Ty) -> u64,
 {
-    let TypeNode::Named(type_name) = value_type.unwrap_non_null() else {
-        return 0;
-    };
-
-    let Some(SupergraphDefinition::InputObject(input_object)) =
-        supergraph_state.definitions.get(type_name)
-    else {
-        return 0;
-    };
-
     fields
         .filter_map(|(field_name, field_value)| {
             let input_field = input_object.fields.get(field_name)?;
@@ -730,19 +763,11 @@ where
         .saturating_add(1)
 }
 
-pub(crate) fn is_input_object_typed(
-    value_type: &TypeNode,
-    supergraph_state: &SupergraphState,
-) -> bool {
-    match value_type {
-        TypeNode::NonNull(inner) | TypeNode::List(inner) => {
-            is_input_object_typed(inner, supergraph_state)
-        }
-        TypeNode::Named(name) => matches!(
-            supergraph_state.definitions.get(name),
-            Some(SupergraphDefinition::InputObject(_))
-        ),
-    }
+pub(crate) fn is_input_object_typed(value_type: &Ty, supergraph_state: &SupergraphState) -> bool {
+    supergraph_state
+        .definitions
+        .get(value_type.inner())
+        .is_some_and(|d| d.kind == Kind::InputObject)
 }
 
 fn resolve_integer_from_json_value(value: &Value, path: &[String]) -> Option<u64> {

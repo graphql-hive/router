@@ -273,7 +273,7 @@ impl ResponseShape {
     /// more than 16 MB of keys.
     pub fn new<'s>(
         document: &Document,
-        possible_types: impl Fn(&str) -> Option<&'s HashSet<String>>,
+        possible_types: impl Fn(&str) -> Option<&'s HashSet<&'s str>>,
         custom_scalar_paths: Option<&CustomScalarPaths>,
     ) -> Option<Self> {
         let paths = custom_scalar_paths.filter(|paths| !paths.is_empty());
@@ -414,7 +414,7 @@ fn span_from<T>(start: usize, vec: &[T]) -> Span {
 
 // Type names come from the document and from `possible_types`, so those live at least as long
 // as the builder too.
-impl<'d, 's: 'd, F: Fn(&str) -> Option<&'s HashSet<String>>> Builder<'d, F> {
+impl<'d, 's: 'd, F: Fn(&str) -> Option<&'s HashSet<&'s str>>> Builder<'d, F> {
     /// Adds the object that the sets select, with the custom scalar paths under it. Returns its
     /// index.
     ///
@@ -571,7 +571,7 @@ impl<'d, 's: 'd, F: Fn(&str) -> Option<&'s HashSet<String>>> Builder<'d, F> {
                 }
             };
             match (self.possible_types)(condition) {
-                Some(types) => out.extend(types.iter().map(String::as_str)),
+                Some(types) => out.extend(types.iter().copied()),
                 None if !condition.is_empty() => out.push(condition),
                 None => {}
             }
@@ -1323,7 +1323,7 @@ mod tests {
         }
         // `I` is an interface. A and C implement it.
         let mut interface = HashSet::new();
-        interface.extend(["A".to_string(), "C".to_string()]);
+        interface.extend(["A", "C"]);
         ResponseShape::new(
             &Document {
                 operation: OperationDefinition {

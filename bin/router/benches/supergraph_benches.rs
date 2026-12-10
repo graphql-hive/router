@@ -1,6 +1,6 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
-use hive_router::query_planner::utils::parsing::parse_schema;
+use hive_router::sdl::parse as parse_schema;
 use std::hint::black_box;
 
 fn supergraph_state_building(c: &mut Criterion) {
@@ -30,7 +30,7 @@ fn supergraph_state_building(c: &mut Criterion) {
 
         group.bench_function(name, |b| {
             b.iter(|| {
-                let parsed_schema = parse_schema(black_box(&supergraph_sdl));
+                let parsed_schema = parse_schema(black_box(&supergraph_sdl)).unwrap();
                 black_box(SupergraphState::new(black_box(&parsed_schema)))
             })
         });

@@ -423,11 +423,11 @@ fn collect_custom_scalar_path_state(
     for item in &selections.items {
         match item {
             SelectionItem::Field(field) => {
-                let Some(field_def) = parent_fields.get(&field.name) else {
+                let Some(field_def) = parent_fields.get(field.name.as_str()) else {
                     continue;
                 };
 
-                let field_type_name = field_def.field_type.inner_type();
+                let field_type_name = field_def.field_type.inner();
                 let child = node.child(field.selection_identifier());
 
                 if supergraph.is_custom_scalar_type(field_type_name) {

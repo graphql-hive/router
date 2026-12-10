@@ -1,23 +1,24 @@
 use criterion::{criterion_group, criterion_main, measurement::WallTime, Bencher, Criterion};
 use hive_router::query_planner::fast::FastSchema;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
-use hive_router::query_planner::utils::parsing::parse_schema;
 use std::hint::black_box;
 use std::time::Duration;
 
 /// The planner and the supergraph it plans over
 struct Planner {
     fast: FastSchema<'static>,
-    supergraph: SupergraphState,
+    supergraph: SupergraphState<'static>,
 }
 
 impl Planner {
     fn new(schema_path: &str) -> Self {
-        let sdl = std::fs::read_to_string(schema_path).expect("Unable to read supergraph");
+        // kept for the whole run
+        let sdl = std::fs::read_to_string(schema_path)
+            .expect("Unable to read supergraph")
+            .leak();
         Self {
-            supergraph: SupergraphState::new(&parse_schema(&sdl)),
-            // kept for the whole run
-            fast: FastSchema::new(sdl.leak()).expect("failed to create planner"),
+            supergraph: SupergraphState::new(&hive_router::sdl::parse(sdl).unwrap()),
+            fast: FastSchema::new(sdl).expect("failed to create planner"),
         }
     }
 }

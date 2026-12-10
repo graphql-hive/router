@@ -6,7 +6,6 @@ use crate::query_planner::{
     consumer_schema::ConsumerSchema,
     planner::doc::Parsed,
     state::supergraph_state::{OperationKind, SupergraphState},
-    utils::parsing::parse_schema,
 };
 use crate::{
     config::HiveRouterConfig,
@@ -174,8 +173,7 @@ impl SupergraphTestData {
 fn build_supergraph_data(supergraph_sdl: &str) -> SupergraphTestData {
     // kept for the whole test
     let text = build_supergraph_sdl(supergraph_sdl).leak();
-    let parsed_schema = parse_schema(text);
-    let supergraph_state = SupergraphState::new(&parsed_schema);
+    let supergraph_state = SupergraphState::new(&crate::sdl::parse(text).unwrap());
     let consumer_schema = ConsumerSchema::new(text, false).unwrap();
     let schema_metadata = consumer_schema.schema_metadata();
     let auth_metadata = AuthorizationMetadata::build(&supergraph_state, &schema_metadata).unwrap();
