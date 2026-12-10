@@ -11,8 +11,7 @@ use hive_console_sdk::agent::usage_agent::UsageAgentExt;
 use hive_console_sdk::agent::usage_agent::{ExecutionReport, UsageAgent};
 use hive_console_sdk::agent::usage_agent::{OperationType, SamplingKey};
 use hive_console_sdk::agent::utils::ReportVariables;
-use hive_console_sdk::graphql_tools::parser::parse_schema;
-use hive_console_sdk::graphql_tools::parser::schema::Document;
+use hive_console_sdk::schema::Schema;
 use http::HeaderValue;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -49,7 +48,7 @@ struct OperationConfig {
 pub struct UsagePlugin {
     config: OperationConfig,
     agent: Option<UsageAgent>,
-    schema: Arc<Document<'static, String>>,
+    schema: Arc<Schema>,
     cancellation_token: Arc<CancellationToken>,
 }
 
@@ -364,9 +363,7 @@ impl Plugin for UsagePlugin {
             None
         };
 
-        let schema = parse_schema(&init.supergraph_sdl)
-            .expect("Failed to parse schema")
-            .into_static();
+        let schema = Schema::new(init.supergraph_sdl.as_str()).expect("Failed to parse schema");
 
         Ok(UsagePlugin {
             schema: Arc::new(schema),
