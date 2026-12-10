@@ -1071,6 +1071,90 @@ async fn should_apply_source_timeout_to_the_body() {
 }
 
 #[ntex::test]
+async fn should_sign_root_and_batched_connector_requests() {
+    let upstream = TestSubgraphs::builder()
+        .with_on_request(|request| {
+            let body = match request.path.as_str() {
+                "/parcels" => r#"[{"code":"1","depot":{"region":"east"}}]"#,
+                "/tracking" => r#"[{"code":"1","depot":{"region":"east"},"location":"warehouse"}]"#,
+                _ => return None,
+            };
+            Some(ResponseLike::new(
+                http::StatusCode::OK,
+                Some(body.into()),
+                None,
+            ))
+        })
+        .build()
+        .start()
+        .await;
+    let endpoint = upstream.url();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+            supergraph:
+              source: file
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql
+            connectors:
+              sources:
+                parcels.parcels:
+                  override_url: {endpoint}
+                  aws_sig_v4:
+                    region: us-east-1
+                    service_name: dynamodb
+                    credentials:
+                      type: static
+                      access_key_id: localstack-key_1
+                      secret_access_key: example-key
+                      session_token: example-token
+            headers:
+              connector:
+                sources:
+                  parcels.parcels:
+                    request: [{{ insert: {{ name: x-amz-target, value: ExampleOperation }} }}]
+            "#,
+        ))
+        .build()
+        .start()
+        .await;
+    let response = router
+        .send_graphql_request("{ parcels { location } }", None, None)
+        .await
+        .string_body()
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap(),
+        json!({"data":{"parcels":[{"location":"warehouse"}]}})
+    );
+    let requests: Vec<_> = upstream
+        .requests_log()
+        .into_iter()
+        .flat_map(|(_, requests)| requests)
+        .collect();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let headers = &request.headers;
+        let authorization = headers["authorization"].to_str().unwrap();
+        assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=localstack-key_1/"));
+        assert!(authorization.contains("/us-east-1/dynamodb/aws4_request, SignedHeaders="));
+        assert!(authorization.contains("x-amz-date;x-amz-security-token;x-amz-target,"));
+        assert_eq!(headers["x-amz-security-token"], "example-token");
+    }
+    let tracking = requests
+        .iter()
+        .find(|request| request.path == "/tracking")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(tracking.body.as_ref().unwrap()).unwrap(),
+        json!({"keys":[{"code":"1","depot":{"region":"east"}}]})
+    );
+    assert!(tracking.headers["authorization"]
+        .to_str()
+        .unwrap()
+        .contains("content-type;"));
+}
+
+#[ntex::test]
 async fn should_keep_client_identity_scoped_to_its_tls_source() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let ca = generate_keypair().await;

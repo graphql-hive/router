@@ -1,6 +1,5 @@
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, Request, Uri};
-use http_body_util::Full;
 use mediatype::{names, MediaType};
 use percent_encoding::utf8_percent_encode;
 use serde_json::{json, Value};
@@ -25,7 +24,7 @@ pub(super) fn build(
     vars: &Variables<'_>,
     count: &mut usize,
     configure_headers: impl FnOnce(&mut HeaderMap) -> Result<(), &'static str>,
-) -> Result<Request<Full<Bytes>>, String> {
+) -> Result<Request<Bytes>, String> {
     let uri = uri(source, override_url, connect, vars, count)?;
     let mut headers = HeaderMap::new();
     for part in effective_headers {
@@ -69,7 +68,7 @@ pub(super) fn build(
     if matches!(method, Method::POST | Method::PUT | Method::PATCH) || !body.is_empty() {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
     }
-    let mut request = Request::new(Full::new(Bytes::from(body)));
+    let mut request = Request::new(Bytes::from(body));
     *request.uri_mut() = uri;
     *request.method_mut() = method;
     *request.headers_mut() = headers;
@@ -552,10 +551,8 @@ mod tests {
         assert!(!details.contains("x-injected"), "{details}");
     }
 
-    #[tokio::test]
-    async fn null_query_params_body_and_header_match_connector_transport() {
-        use http_body_util::BodyExt;
-
+    #[test]
+    fn null_query_params_body_and_header_match_connector_transport() {
         let version = ConnectVersion::V0_3;
         let mut connect = ConnectHttp {
             method: ConnectorHttpMethod::Post,
@@ -590,17 +587,12 @@ mod tests {
         .unwrap();
         assert_eq!(request.headers()["x-label"], "");
         assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
-        assert_eq!(
-            request.into_body().collect().await.unwrap().to_bytes(),
-            "null"
-        );
+        assert_eq!(request.body().as_ref(), b"null");
         assert!(form(&Value::Null).is_err());
     }
 
-    #[tokio::test]
-    async fn request_body_encoding_matches_content_type() {
-        use http_body_util::BodyExt;
-
+    #[test]
+    fn request_body_encoding_matches_content_type() {
         let version = ConnectVersion::V0_4;
         let connect = ConnectHttp {
             method: ConnectorHttpMethod::Post,
@@ -638,11 +630,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(request.headers()[header::CONTENT_TYPE], content_type);
-            assert_eq!(
-                request.into_body().collect().await.unwrap().to_bytes(),
-                expected,
-                "{content_type}"
-            );
+            assert_eq!(request.into_body(), expected, "{content_type}");
         }
     }
 }

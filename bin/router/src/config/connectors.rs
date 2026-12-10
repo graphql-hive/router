@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt};
 
 use http::Uri;
 use human_size::Size;
@@ -60,6 +60,66 @@ pub struct ConnectorSourceConfig {
     /// Defaults to `connectors.max_requests_per_operation_per_source`. A value of `0` blocks HTTP
     /// requests from this source.
     pub max_requests_per_operation: Option<usize>,
+    /// Signs requests to this source with AWS Signature Version 4.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aws_sig_v4: Option<AwsSigV4Config>,
+}
+
+/// Settings for signing requests to one connector source, keyed by `subgraph.source`.
+/// The source must have a static HTTP(S) origin in its base URL or `override_url`.
+/// Use HTTPS outside local development to protect signed requests and session tokens.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AwsSigV4Config {
+    /// AWS region used to scope the signature, for example `us-east-1`.
+    #[serde(deserialize_with = "deserialize_signing_scope")]
+    pub region: String,
+    /// AWS signing service name, for example `dynamodb`, `lambda`, or `execute-api`.
+    #[serde(deserialize_with = "deserialize_signing_scope")]
+    pub service_name: String,
+    /// Credential source used to sign requests.
+    pub credentials: AwsSigV4Credentials,
+}
+
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum AwsSigV4Credentials {
+    /// Fixed credentials loaded with the router configuration. Use `from_env` to supply secrets.
+    Static {
+        /// Non-empty access key ID.
+        access_key_id: String,
+        /// AWS secret access key.
+        secret_access_key: String,
+        /// AWS session token for temporary credentials.
+        session_token: Option<String>,
+    },
+    /// AWS SDK default credential chain: environment variables, shared profiles, web identity, ECS, and EC2 metadata. IAM Identity Center profiles are not supported.
+    DefaultChain {},
+}
+
+impl fmt::Debug for AwsSigV4Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Static { .. } => "Static([redacted])",
+            Self::DefaultChain {} => "DefaultChain",
+        })
+    }
+}
+
+fn deserialize_signing_scope<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err(de::Error::custom("expected a non-empty AWS signing scope component containing only ASCII letters, digits, or hyphens"));
+    }
+    Ok(value)
 }
 
 /// HTTP response body limits for Apollo Connectors.
