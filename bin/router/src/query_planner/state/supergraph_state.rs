@@ -15,18 +15,14 @@ use crate::query_planner::{
     federation_spec::{
         demand_control::{CostDirective, ListSizeDirective},
         directives::{
-            AuthenticatedDirective, ContextDirective, FederationDirective, InaccessibleDirective,
-            JoinEnumValueDirective, JoinFieldDirective, JoinGraphDirective,
-            JoinImplementsDirective, JoinTypeDirective, JoinUnionMemberDirective, PolicyDirective,
-            RequiresScopesDirective,
+            AuthenticatedDirective, ContextDirective, FederationDirective, JoinFieldDirective,
+            JoinGraphDirective, JoinImplementsDirective, JoinTypeDirective,
+            JoinUnionMemberDirective, PolicyDirective, RequiresScopesDirective,
         },
     },
 };
 
-use super::{
-    entity_keys::EntityKeys,
-    subgraph_state::{SubgraphDefinitionSource, SubgraphState},
-};
+use super::entity_keys::EntityKeys;
 
 static BUILTIN_SCALARS: [&str; 5] = ["String", "Int", "Float", "Boolean", "ID"];
 
@@ -40,21 +36,6 @@ pub enum SupergraphStateError {
     RootTypeNotFound(OperationKind),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SubgraphName(pub String);
-
-impl Display for SubgraphName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl SubgraphName {
-    pub fn any() -> Self {
-        Self("*".to_string())
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct ProgressiveOverrides {
     /// A set of all custom string labels used in `@override(label:)`
@@ -64,7 +45,6 @@ pub struct ProgressiveOverrides {
     pub percentages: HashSet<Percentage>,
 }
 
-type InterfaceObjectToSubgraphsMap = HashMap<String, HashSet<String>>;
 type InterfaceToObjectTypesMap = HashMap<String, BTreeSet<String>>;
 type AbstractPossibleTypesMap = HashMap<String, HashSet<String>>;
 type DefinitionMap = HashMap<String, SupergraphDefinition>;
@@ -196,12 +176,8 @@ pub struct SupergraphState {
     pub definitions: DefinitionMap,
     /// A map of (SUBGRAPH_ID, subgraph_name) to make it easy to resolve
     pub known_subgraphs: HashMap<String, String>,
-    /// Subgraph names, sorted. A subgraph's index is its position here.
-    pub subgraph_names: Vec<String>,
     /// A set of all known scalars in this schema, including built-ins
     pub known_scalars: HashSet<String>,
-    /// A map from subgraph name to a subgraph state
-    pub subgraphs_state: HashMap<SubgraphName, SubgraphState>,
     /// A map of (subgraph_name, endpoint) to make it easy to resolve
     /// Std map, the executor builds its subgraph clients from it.
     pub subgraph_endpoint_map: std::collections::HashMap<String, String>,
@@ -209,11 +185,6 @@ pub struct SupergraphState {
     pub query_type: String,
     pub mutation_type: Option<String>,
     pub subscription_type: Option<String>,
-    /// Holds a map of interface names to a set of subgraph ids
-    /// that hold the @interfaceObject
-    pub interface_object_types_in_subgraphs: InterfaceObjectToSubgraphsMap,
-    /// Holds a map of interface names to all object types implementing them.
-    pub interface_to_object_types: InterfaceToObjectTypesMap,
     /// Abstract types (and objects) mapped to their possible concrete types across the supergraph.
     abstract_possible_types: AbstractPossibleTypesMap,
     /// A pre-computed set of all progressive override labels in the supergraph
@@ -232,14 +203,7 @@ impl SupergraphState {
             Self::extract_subgraph_names_and_endpoints(schema);
         let linked_specs = LinkedSpecifications::from_schema(schema);
 
-        let mut subgraph_names: Vec<String> = known_subgraphs.values().cloned().collect();
-        subgraph_names.sort();
-
-        let mut definitions = Self::build_map(schema, linked_specs);
-        Self::fill_resolvable_in(&mut definitions, &known_subgraphs, &subgraph_names);
-
-        let interface_object_types_in_subgraphs =
-            Self::create_interface_object_in_subgraph(&definitions);
+        let definitions = Self::build_map(schema, linked_specs);
 
         let interface_to_object_types = Self::create_interface_to_object_types(&definitions);
 
@@ -256,147 +220,21 @@ impl SupergraphState {
 
         let mut instance = Self {
             definitions,
-            interface_object_types_in_subgraphs,
-            interface_to_object_types,
             abstract_possible_types,
             progressive_overrides,
             contexts,
             known_subgraphs,
-            subgraph_names,
             subgraph_endpoint_map,
             known_scalars,
-            subgraphs_state: HashMap::new(),
             query_type,
             mutation_type,
             subscription_type,
             entity_keys: Arc::default(),
         };
 
-        // Group the join types by subgraph in one pass. Scanning every definition for every
-        // subgraph is too slow when there are hundreds of subgraphs.
-        let mut definitions_by_subgraph: HashMap<&str, Vec<SubgraphDefinitionSource>> =
-            HashMap::new();
-        for (def_name, definition) in instance.definitions.iter() {
-            for join_type in definition.join_types() {
-                let sources = definitions_by_subgraph
-                    .entry(join_type.graph_id.as_str())
-                    .or_default();
-                // A type can repeat @join__type for one subgraph, it's there once.
-                if sources.last().is_none_or(|(name, _)| *name != def_name) {
-                    sources.push((def_name, definition));
-                }
-            }
-        }
-
-        for subgraph_id in instance.known_subgraphs.keys() {
-            let sources = definitions_by_subgraph
-                .remove(subgraph_id.as_str())
-                .unwrap_or_default();
-            let state = SubgraphState::decompose_from_supergraph(subgraph_id, sources);
-            let subgraph_name = instance.resolve_graph_id(subgraph_id).unwrap();
-            instance.subgraphs_state.insert(subgraph_name, state);
-        }
-
         instance.entity_keys = Arc::new(EntityKeys::new(&instance));
 
         instance
-    }
-
-    pub fn maybe_root_type(&self, type_name: &str) -> Option<OperationKind> {
-        if self.query_type == type_name {
-            Some(OperationKind::Query)
-        } else if self.mutation_type.as_deref() == Some(type_name) {
-            Some(OperationKind::Mutation)
-        } else if self.subscription_type.as_deref() == Some(type_name) {
-            Some(OperationKind::Subscription)
-        } else {
-            None
-        }
-    }
-
-    /// The subgraph's position in `subgraph_names`.
-    pub fn subgraph_index(&self, subgraph_name: &str) -> Option<u16> {
-        index_in(&self.subgraph_names, subgraph_name)
-    }
-
-    /// Which subgraphs resolve each field, worked out once, so planning doesn't rebuild it for
-    /// every field it walks.
-    fn fill_resolvable_in(
-        definitions: &mut DefinitionMap,
-        known_subgraphs: &HashMap<String, String>,
-        subgraph_names: &[String],
-    ) {
-        let index_of = |graph_id: &str| {
-            known_subgraphs
-                .get(graph_id)
-                .and_then(|name| index_in(subgraph_names, name))
-        };
-
-        for definition in definitions.values_mut() {
-            let (join_types, fields) = match definition {
-                SupergraphDefinition::Object(object) => (&object.join_type, &mut object.fields),
-                SupergraphDefinition::Interface(interface) => {
-                    (&interface.join_type, &mut interface.fields)
-                }
-                _ => continue,
-            };
-
-            for field in fields.values_mut() {
-                let mut indices: Vec<u16> = if field.join_field.is_empty() {
-                    // No @join__field: every subgraph that defines the type resolves it.
-                    join_types
-                        .iter()
-                        .filter_map(|join_type| index_of(&join_type.graph_id))
-                        .collect()
-                } else {
-                    // Otherwise the subgraphs where it's neither external nor overridden.
-                    field
-                        .join_field
-                        .iter()
-                        .filter(|jf| !jf.external && !jf.used_overridden)
-                        .filter(|jf| jf.override_label.is_none())
-                        .filter_map(|jf| jf.graph_id.as_deref().and_then(index_of))
-                        .collect()
-                };
-                indices.sort_unstable();
-                indices.dedup();
-                field.is_shared = indices.len() > 1;
-                // and both sides of a labelled @override, which one depends on the request
-                let before = indices.len();
-                indices.extend(
-                    field
-                        .join_field
-                        .iter()
-                        .filter(|jf| jf.override_label.is_some() && !jf.external)
-                        .filter_map(|jf| jf.graph_id.as_deref().and_then(index_of)),
-                );
-                if indices.len() > before {
-                    indices.sort_unstable();
-                    indices.dedup();
-                }
-                field.resolvable_in = indices.into_boxed_slice();
-            }
-        }
-    }
-
-    pub fn resolve_graph_id(&self, graph_id: &str) -> Result<SubgraphName, SupergraphStateError> {
-        self.known_subgraphs
-            .get(graph_id)
-            .map(|subgraph_name| SubgraphName(subgraph_name.clone()))
-            .ok_or_else(|| SupergraphStateError::SubgraphNotFound(graph_id.to_string()))
-    }
-
-    pub fn subgraph_state(
-        &self,
-        subgraph_name: &SubgraphName,
-    ) -> Result<&SubgraphState, SupergraphStateError> {
-        self.subgraphs_state
-            .get(subgraph_name)
-            .ok_or_else(|| SupergraphStateError::SubgraphNotFound(subgraph_name.0.to_string()))
-    }
-
-    pub fn subgraph_exists_by_name(&self, name: &str) -> bool {
-        self.subgraph_endpoint_map.contains_key(name)
     }
 
     pub fn is_scalar_type(&self, type_name: &str) -> bool {
@@ -411,55 +249,9 @@ impl SupergraphState {
         !BUILTIN_SCALARS.contains(&type_name) && self.known_scalars.contains(type_name)
     }
 
-    pub fn is_interface_object_in_subgraph(&self, type_name: &str, graph_id: &str) -> bool {
-        self.interface_object_types_in_subgraphs
-            .get(type_name)
-            .is_some_and(|subgraph_ids| subgraph_ids.contains(graph_id))
-    }
-
-    pub fn interface_members(&self, interface_name: &str) -> Option<&BTreeSet<String>> {
-        self.interface_to_object_types.get(interface_name)
-    }
-
     /// Possible concrete types for `type_name` across the entire supergraph.
     pub(crate) fn all_possible_types(&self, type_name: &str) -> Option<&HashSet<String>> {
         self.abstract_possible_types.get(type_name)
-    }
-
-    pub fn field_return_type_name(&self, type_name: &str, field_name: &str) -> Option<&str> {
-        if field_name == "__typename" {
-            return Some("String");
-        }
-
-        let definition = self.definitions.get(type_name)?;
-        let field_definition = definition.fields().get(field_name)?;
-        Some(field_definition.field_type.inner_type())
-    }
-
-    fn create_interface_object_in_subgraph(
-        definitions: &DefinitionMap,
-    ) -> InterfaceObjectToSubgraphsMap {
-        let mut interface_object_types_in_subgraphs = InterfaceObjectToSubgraphsMap::new();
-
-        for (name, definition) in definitions
-            .iter()
-            .filter(|(_, def)| matches!(def, SupergraphDefinition::Interface(_)))
-        {
-            for graph_id in definition.join_types().iter().filter_map(|t| {
-                if t.is_interface_object {
-                    Some(&t.graph_id)
-                } else {
-                    None
-                }
-            }) {
-                interface_object_types_in_subgraphs
-                    .entry(name.to_string())
-                    .or_default()
-                    .insert(graph_id.to_string());
-            }
-        }
-
-        interface_object_types_in_subgraphs
     }
 
     fn create_interface_to_object_types(definitions: &DefinitionMap) -> InterfaceToObjectTypesMap {
@@ -737,24 +529,8 @@ impl SupergraphState {
             .iter()
             .map(|value| SupergraphEnumValueType {
                 name: value.name.to_string(),
-                join_enum_value: Self::extract_directives::<JoinEnumValueDirective>(
-                    &value.directives,
-                ),
             })
             .collect();
-
-        let mut values_by_subgraph: HashMap<String, Vec<usize>> = HashMap::new();
-        for (index, value) in values.iter().enumerate() {
-            for join_enum_value in &value.join_enum_value {
-                let indexes = values_by_subgraph
-                    .entry(join_enum_value.graph.clone())
-                    .or_default();
-                // A value can list the same subgraph twice.
-                if indexes.last() != Some(&index) {
-                    indexes.push(index);
-                }
-            }
-        }
 
         SupergraphEnumType {
             name: enum_type.name.to_string(),
@@ -763,7 +539,6 @@ impl SupergraphState {
             requires_scopes: linked_specs.extract_requires_scopes_directives(&enum_type.directives),
             policy: linked_specs.extract_policy_directives(&enum_type.directives),
             values,
-            values_by_subgraph,
             cost: linked_specs.extract_cost_directive(&enum_type.directives),
         }
     }
@@ -789,14 +564,8 @@ impl SupergraphState {
                         requires_scopes: linked_specs
                             .extract_requires_scopes_directives(&field.directives),
                         policy: linked_specs.extract_policy_directives(&field.directives),
-                        inaccessible: !Self::extract_directives::<InaccessibleDirective>(
-                            &field.directives,
-                        )
-                        .is_empty(),
                         cost: linked_specs.extract_cost_directive(&field.directives),
                         list_size: linked_specs.extract_list_size_directive(&field.directives),
-                        resolvable_in: Box::default(),
-                        is_shared: false,
                         cost_by_arguments: field
                             .arguments
                             .iter()
@@ -836,16 +605,10 @@ impl SupergraphState {
                         authenticated: Default::default(),
                         requires_scopes: Default::default(),
                         policy: Default::default(),
-                        inaccessible: !Self::extract_directives::<InaccessibleDirective>(
-                            &field.directives,
-                        )
-                        .is_empty(),
                         cost: Self::extract_directives::<CostDirective>(&field.directives)
                             .into_iter()
                             .next(),
                         list_size: None,
-                        resolvable_in: Box::default(),
-                        is_shared: false,
                         cost_by_arguments: Default::default(),
                         argument_types: Default::default(),
                     },
@@ -860,7 +623,6 @@ impl SupergraphState {
         linked_specs: &LinkedSpecifications,
     ) -> SupergraphInterfaceType {
         let fields = Self::build_fields(&interface_type.fields, linked_specs);
-        let used_in_subgraphs = Self::build_subgraph_usage_from_fields(&fields);
 
         SupergraphInterfaceType {
             name: interface_type.name.to_string(),
@@ -874,7 +636,6 @@ impl SupergraphState {
             requires_scopes: linked_specs
                 .extract_requires_scopes_directives(&interface_type.directives),
             policy: linked_specs.extract_policy_directives(&interface_type.directives),
-            used_in_subgraphs,
         }
     }
 
@@ -885,7 +646,6 @@ impl SupergraphState {
         linked_specs: &LinkedSpecifications,
     ) -> SupergraphObjectType {
         let fields = Self::build_fields(&object_type.fields, linked_specs);
-        let used_in_subgraphs = Self::build_subgraph_usage_from_fields(&fields);
 
         SupergraphObjectType {
             name: object_type.name.to_string(),
@@ -895,30 +655,12 @@ impl SupergraphState {
                 &object_type.directives,
             ),
             root_type,
-            used_in_subgraphs,
             authenticated: linked_specs.extract_authenticated_directives(&object_type.directives),
             requires_scopes: linked_specs
                 .extract_requires_scopes_directives(&object_type.directives),
             policy: linked_specs.extract_policy_directives(&object_type.directives),
             cost: linked_specs.extract_cost_directive(&object_type.directives),
         }
-    }
-
-    fn build_subgraph_usage_from_fields(
-        fields: &HashMap<String, SupergraphField>,
-    ) -> HashSet<String> {
-        let mut subgraphs = HashSet::new();
-
-        // Add subgraphs from join_field directives
-        for field in fields.values() {
-            for join_field in field.join_field.iter() {
-                if let Some(graph) = &join_field.graph_id {
-                    subgraphs.insert(graph.to_string());
-                }
-            }
-        }
-
-        subgraphs
     }
 
     fn extract_directives<D: FederationDirective>(
@@ -1042,63 +784,15 @@ pub struct SupergraphObjectType {
     pub join_type: Vec<JoinTypeDirective>,
     pub join_implements: Vec<JoinImplementsDirective>,
     pub root_type: Option<OperationKind>,
-    pub used_in_subgraphs: HashSet<String>,
     pub requires_scopes: Vec<RequiresScopesDirective>,
     pub policy: Vec<PolicyDirective>,
     pub authenticated: Vec<AuthenticatedDirective>,
     pub cost: Option<CostDirective>,
 }
 
-impl SupergraphObjectType {
-    pub fn fields_of_subgraph(
-        &self,
-        graph_id: &str,
-    ) -> HashMap<&String, (&SupergraphField, Option<JoinFieldDirective>)> {
-        self.fields
-            .iter()
-            .filter_map(|(_field_name, field_def)| {
-                let no_join_field = field_def.join_field.is_empty();
+impl SupergraphObjectType {}
 
-                let current_graph_graph_jf = field_def
-                    .join_field
-                    .iter()
-                    // TODO: handle override: "something"
-                    .find(|jf| jf.graph_id.as_ref().is_some_and(|g| g == graph_id));
-
-                if no_join_field || current_graph_graph_jf.is_some() {
-                    Some((_field_name, (field_def, current_graph_graph_jf.cloned())))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-}
-
-impl SupergraphInterfaceType {
-    pub fn fields_of_subgraph(
-        &self,
-        graph_id: &str,
-    ) -> HashMap<&String, (&SupergraphField, Option<JoinFieldDirective>)> {
-        self.fields
-            .iter()
-            .filter_map(|(_field_name, field_def)| {
-                let no_join_field = field_def.join_field.is_empty();
-
-                let current_graph_graph_jf = field_def
-                    .join_field
-                    .iter()
-                    .find(|jf| jf.graph_id.as_ref().is_some_and(|g| g == graph_id));
-
-                if no_join_field || current_graph_graph_jf.is_some() {
-                    Some((_field_name, (field_def, current_graph_graph_jf.cloned())))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-}
+impl SupergraphInterfaceType {}
 
 #[derive(Debug)]
 pub struct SupergraphInterfaceType {
@@ -1106,7 +800,6 @@ pub struct SupergraphInterfaceType {
     pub fields: HashMap<String, SupergraphField>,
     pub join_type: Vec<JoinTypeDirective>,
     pub join_implements: Vec<JoinImplementsDirective>,
-    pub used_in_subgraphs: HashSet<String>,
     pub requires_scopes: Vec<RequiresScopesDirective>,
     pub policy: Vec<PolicyDirective>,
     pub authenticated: Vec<AuthenticatedDirective>,
@@ -1115,7 +808,6 @@ pub struct SupergraphInterfaceType {
 #[derive(Debug)]
 pub struct SupergraphEnumValueType {
     pub name: String,
-    pub join_enum_value: Vec<JoinEnumValueDirective>,
 }
 
 #[derive(Debug)]
@@ -1139,8 +831,6 @@ pub struct SupergraphScalarType {
 pub struct SupergraphEnumType {
     pub name: String,
     pub values: Vec<SupergraphEnumValueType>,
-    /// Indexes into `values`, per subgraph, so `values_of_subgraph` doesn't scan them all.
-    values_by_subgraph: HashMap<String, Vec<usize>>,
     pub join_type: Vec<JoinTypeDirective>,
     pub requires_scopes: Vec<RequiresScopesDirective>,
     pub policy: Vec<PolicyDirective>,
@@ -1148,14 +838,7 @@ pub struct SupergraphEnumType {
     pub cost: Option<CostDirective>,
 }
 
-impl SupergraphEnumType {
-    pub fn values_of_subgraph(&self, graph_id: &str) -> Vec<&SupergraphEnumValueType> {
-        self.values_by_subgraph
-            .get(graph_id)
-            .map(|indexes| indexes.iter().map(|&index| &self.values[index]).collect())
-            .unwrap_or_default()
-    }
-}
+impl SupergraphEnumType {}
 
 #[derive(Debug)]
 pub struct SupergraphUnionType {
@@ -1165,20 +848,7 @@ pub struct SupergraphUnionType {
     pub union_members: Vec<JoinUnionMemberDirective>,
 }
 
-impl SupergraphUnionType {
-    pub fn relevant_types(&self, graph_id: &str) -> HashSet<&String> {
-        self.union_members
-            .iter()
-            .filter_map(|um| {
-                if um.graph == graph_id {
-                    Some(&um.member)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-}
+impl SupergraphUnionType {}
 
 impl SupergraphDefinition {
     pub fn name(&self) -> &str {
@@ -1205,13 +875,6 @@ impl SupergraphDefinition {
         matches!(self, SupergraphDefinition::Interface(_))
     }
 
-    pub fn try_into_root_type(&self) -> Option<&OperationKind> {
-        match self {
-            SupergraphDefinition::Object(object_type) => object_type.root_type.as_ref(),
-            _ => None,
-        }
-    }
-
     pub fn fields(&self) -> &HashMap<String, SupergraphField> {
         static EMPTY: std::sync::LazyLock<HashMap<String, SupergraphField>> =
             std::sync::LazyLock::new(HashMap::<String, SupergraphField>::new);
@@ -1233,85 +896,23 @@ impl SupergraphDefinition {
             SupergraphDefinition::InputObject(input_object_type) => &input_object_type.join_type,
         }
     }
-
-    pub fn subgraphs(&self) -> Vec<&str> {
-        let mut result = self
-            .join_types()
-            .iter()
-            .map(|join_type| join_type.graph_id.as_str())
-            .collect::<Vec<&str>>();
-        result.sort();
-        result
-    }
-
-    pub fn join_implements(&self) -> &Vec<JoinImplementsDirective> {
-        match self {
-            SupergraphDefinition::Object(object_type) => &object_type.join_implements,
-            SupergraphDefinition::Interface(interface_type) => &interface_type.join_implements,
-            SupergraphDefinition::Union(_)
-            | SupergraphDefinition::Enum(_)
-            | SupergraphDefinition::Scalar(_)
-            | SupergraphDefinition::InputObject(_) => {
-                static EMPTY: Vec<JoinImplementsDirective> = Vec::new();
-                &EMPTY
-            }
-        }
-    }
-
-    pub fn join_union_members(&self) -> &Vec<JoinUnionMemberDirective> {
-        match self {
-            SupergraphDefinition::Union(union_type) => &union_type.union_members,
-            SupergraphDefinition::Object(_)
-            | SupergraphDefinition::Interface(_)
-            | SupergraphDefinition::Enum(_)
-            | SupergraphDefinition::Scalar(_)
-            | SupergraphDefinition::InputObject(_) => {
-                static EMPTY: Vec<JoinUnionMemberDirective> = Vec::new();
-                &EMPTY
-            }
-        }
-    }
 }
 
 #[derive(Debug)]
 pub struct SupergraphField {
     pub name: String,
     pub field_type: TypeNode,
-    pub inaccessible: bool,
     pub join_field: Vec<JoinFieldDirective>,
     pub requires_scopes: Vec<RequiresScopesDirective>,
     pub policy: Vec<PolicyDirective>,
     pub authenticated: Vec<AuthenticatedDirective>,
     pub cost: Option<CostDirective>,
     pub list_size: Option<ListSizeDirective>,
-    /// The subgraphs that resolve this field, as sorted indices into
-    /// `SupergraphState::subgraph_names`. Both sides of a labelled `@override` count: which one
-    /// resolves it depends on the request, and its field edges check that.
-    pub resolvable_in: Box<[u16]>,
-    /// Whether more than one subgraph resolves this field on every request, like a `@shareable`
-    /// one. Not the two sides of a labelled `@override`: a request only gets one of them.
-    pub is_shared: bool,
     pub cost_by_arguments: HashMap<String, CostDirective>,
     pub argument_types: HashMap<String, TypeNode>,
 }
 
-impl SupergraphField {
-    /// The named type it returns in `graph_id`: the `@join__field(type:)` of that subgraph when
-    /// there's one, like `Book` for a `Media` field the subgraph narrowed, the supergraph's
-    /// otherwise. A field set of a subgraph is read with its types, it may not have the others.
-    pub fn inner_type_in(&self, graph_id: Option<&str>) -> &str {
-        graph_id
-            .and_then(|graph_id| {
-                self.join_field
-                    .iter()
-                    .find(|join_field| join_field.graph_id.as_deref() == Some(graph_id))
-            })
-            .and_then(|join_field| join_field.type_in_graph.as_ref())
-            .map_or(self.field_type.inner_type(), |type_in_graph| {
-                type_in_graph.inner_type()
-            })
-    }
-}
+impl SupergraphField {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum TypeNode {
@@ -1425,13 +1026,6 @@ impl TryFrom<&str> for TypeNode {
     }
 }
 
-fn index_in(subgraph_names: &[String], subgraph_name: &str) -> Option<u16> {
-    subgraph_names
-        .binary_search_by(|name| name.as_str().cmp(subgraph_name))
-        .ok()
-        .map(|index| index as u16)
-}
-
 #[cfg(test)]
 mod tests {
     use ahash::HashSet;
@@ -1439,54 +1033,6 @@ mod tests {
     use crate::query_planner::utils::parsing::parse_schema;
 
     use super::SupergraphState;
-
-    #[test]
-    fn resolvable_in_skips_external_fields() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/fixture/tests/override_requires.supergraph.graphql"
-        );
-        let supergraph =
-            SupergraphState::new(&parse_schema(&std::fs::read_to_string(path).unwrap()));
-        let resolvable_in = |field: &str| -> Vec<&str> {
-            supergraph.definitions["User"].fields()[field]
-                .resolvable_in
-                .iter()
-                .map(|index| supergraph.subgraph_names[*index as usize].as_str())
-                .collect()
-        };
-
-        // No @join__field, so wherever `User` is.
-        assert_eq!(resolvable_in("id"), ["a", "b", "c"]);
-        // External in `a` and `c`.
-        assert_eq!(resolvable_in("name"), ["b"]);
-        assert_eq!(resolvable_in("aName"), ["a"]);
-    }
-
-    #[test]
-    fn resolvable_in_counts_both_sides_of_a_labelled_override() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/fixture/tests/simple-progressive-overrides.supergraph.graphql"
-        );
-        let supergraph =
-            SupergraphState::new(&parse_schema(&std::fs::read_to_string(path).unwrap()));
-        let field = |type_name: &str, field: &str| -> (Vec<&str>, bool) {
-            let field = &supergraph.definitions[type_name].fields()[field];
-            let names = field
-                .resolvable_in
-                .iter()
-                .map(|index| supergraph.subgraph_names[*index as usize].as_str())
-                .collect();
-            (names, field.is_shared)
-        };
-
-        // `b` takes `createdAt` over from `a` for some requests, each of them gets one
-        assert_eq!(field("Post", "createdAt"), (vec!["a", "b"], false));
-        // `id` is in both on every request
-        assert_eq!(field("Post", "id"), (vec!["a", "b"], true));
-        assert_eq!(field("Query", "aFeed"), (vec!["a"], false));
-    }
 
     #[test]
     fn precomputes_possible_abstract_types() {
