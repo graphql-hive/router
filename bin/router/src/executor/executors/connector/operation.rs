@@ -1,10 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use graphql_tools::static_graphql::{query as gql, schema::InputValue};
 use serde_json::{Map, Value};
 
 use crate::executor::{
-    executors::common::SubgraphExecutionRequest, introspection::schema::SchemaMetadata,
+    executors::common::SubgraphExecutionRequest,
+    introspection::schema::{FieldNullability, FieldTypeInfo, SchemaMetadata},
 };
 
 use super::{ConnectorFailure, InputObjects};
@@ -213,19 +217,70 @@ impl<'doc> Operation<'doc> {
         data: &Value,
         fields: &[&gql::Field],
         schema: &SchemaMetadata,
-        declared_type: &str,
+        field_type: Option<&FieldTypeInfo>,
     ) -> Value {
+        self.project_value(
+            data,
+            fields,
+            schema,
+            field_type.map_or("", |info| &info.output_type_name),
+            field_type.map(|info| &info.nullability),
+        )
+    }
+
+    fn project_value(
+        &self,
+        data: &Value,
+        fields: &[&gql::Field],
+        schema: &SchemaMetadata,
+        declared_type: &str,
+        shape: Option<&FieldNullability>,
+    ) -> Value {
+        if let Some(item_shape) = shape.and_then(FieldNullability::list_item) {
+            return match data {
+                Value::Array(items) => Value::Array(
+                    items
+                        .iter()
+                        .map(|item| {
+                            self.project_value(
+                                item,
+                                fields,
+                                schema,
+                                declared_type,
+                                Some(item_shape),
+                            )
+                        })
+                        .collect(),
+                ),
+                _ => Value::Null,
+            };
+        }
         if fields
             .iter()
             .all(|field| field.selection_set.items.is_empty())
         {
-            return data.clone();
+            return match (declared_type, data) {
+                ("ID", _) => output_id(data).map_or(Value::Null, Cow::into_owned),
+                ("String", Value::String(_))
+                | ("Float", Value::Number(_))
+                | ("Boolean", Value::Bool(_)) => data.clone(),
+                ("Int", _) if data.as_i64().is_some_and(|n| i32::try_from(n).is_ok()) => {
+                    data.clone()
+                }
+                ("String" | "Int" | "Float" | "Boolean", _) => Value::Null,
+                (name, _) => match schema.enum_values.get(name) {
+                    Some(values) if !data.as_str().is_some_and(|s| values.contains(s)) => {
+                        Value::Null
+                    }
+                    _ => data.clone(),
+                },
+            };
         }
         match data {
-            Value::Array(items) => Value::Array(
+            Value::Array(items) if shape.is_none() => Value::Array(
                 items
                     .iter()
-                    .map(|item| self.project(item, fields, schema, declared_type))
+                    .map(|item| self.project_value(item, fields, schema, declared_type, None))
                     .collect(),
             ),
             Value::Object(object) => self.project_object(
@@ -271,9 +326,7 @@ impl<'doc> Operation<'doc> {
                     let value = if name == "__typename" {
                         runtime_type.map_or(Value::Null, Value::from)
                     } else {
-                        let child_type = field_types
-                            .and_then(|types| types.get(name))
-                            .map_or("", |info| &info.output_type_name);
+                        let child_type = field_types.and_then(|types| types.get(name));
                         self.project(
                             object.get(name).unwrap_or(&Value::Null),
                             &fields,
@@ -285,6 +338,16 @@ impl<'doc> Operation<'doc> {
                 })
                 .collect(),
         )
+    }
+}
+
+pub(super) fn output_id(value: &Value) -> Option<Cow<'_, Value>> {
+    match value {
+        Value::String(_) => Some(Cow::Borrowed(value)),
+        Value::Number(number) if number.is_i64() || number.is_u64() => {
+            Some(Cow::Owned(Value::String(number.to_string())))
+        }
+        _ => None,
     }
 }
 
@@ -376,7 +439,7 @@ mod tests {
                 &json!({"child": {"name": "seed", "detail": "hidden"}}),
                 &fields[0].1,
                 &schema,
-                "Result",
+                schema.type_fields["Query"].get("result"),
             ),
             json!({"child": {"label": "seed", "kind": "Child"}})
         );
@@ -429,17 +492,95 @@ mod tests {
         let (_, root, _) = operation.root().unwrap();
         let fields = operation.fields([root], &schema, "Query");
         assert_eq!(
-            operation.project(&mapped, &fields[0].1, &schema, "Entry"),
+            operation.project(
+                &mapped,
+                &fields[0].1,
+                &schema,
+                schema.type_fields["Query"].get("entries"),
+            ),
             json!([
                 {"id": "1", "kind": "Book", "name": "Seed catalog"}, {"id": "2", "kind": "Note"}
             ])
         );
         assert_eq!(
-            operation.project(&mapped, &fields[1].1, &schema, "SearchResult"),
+            operation.project(
+                &mapped,
+                &fields[1].1,
+                &schema,
+                schema.type_fields["Query"].get("results"),
+            ),
             json!([
                 {"title": "Seed catalog"}, {"kind": "Note", "content": "Water today"}
             ])
         );
+    }
+
+    #[test]
+    fn coerces_output_leaves_and_checks_list_shape() {
+        let schema = ConsumerSchema::from(Arc::new(parse_schema(
+            r#"
+            type Query {
+                id: ID, ids: [[ID]], title: String, count: Int, ratio: Float, active: Boolean,
+                state: State, states: [State], payload: JSON, payloads: [JSON]
+            }
+            enum State { READY }
+            scalar JSON
+            "#,
+        )))
+        .schema_metadata();
+        let operation = Operation {
+            document: &parse_query::<String>(
+                "{ key: id ids title count ratio active state states payload payloads }",
+            )
+            .unwrap()
+            .into_static(),
+            variables: Map::new(),
+        };
+        let (_, root, _) = operation.root().unwrap();
+        for (input, expected) in [
+            (
+                json!({
+                    "id": u64::MAX, "ids": [[1, -2, "03", 4.5, true, null], "not a list"],
+                    "title": 7, "count": "2", "ratio": "2.5", "active": {}, "state": "NEW",
+                    "states": ["READY", "NEW", 1], "payload": {"a": [1, 2]}, "payloads": [[3], {}]
+                }),
+                json!({
+                    "key": "18446744073709551615", "ids": [["1", "-2", "03", null, null, null], null],
+                    "title": null, "count": null, "ratio": null, "active": null, "state": null,
+                    "states": ["READY", null, null], "payload": {"a": [1, 2]}, "payloads": [[3], {}]
+                }),
+            ),
+            (
+                json!({
+                    "id": "003", "ids": 1, "title": true, "count": 2147483648_i64, "ratio": 2,
+                    "active": false, "state": "READY", "states": "READY", "payload": [1, 2],
+                    "payloads": {"a": 1}
+                }),
+                json!({
+                    "key": "003", "ids": null, "title": null, "count": null, "ratio": 2,
+                    "active": false, "state": "READY", "states": null, "payload": [1, 2],
+                    "payloads": null
+                }),
+            ),
+            (
+                json!({"title": ["name"], "count": i32::MIN, "ratio": 2.5}),
+                json!({
+                    "key": null, "ids": null, "title": null, "count": i32::MIN, "ratio": 2.5,
+                    "active": null, "state": null, "states": null, "payload": null, "payloads": null
+                }),
+            ),
+        ] {
+            assert_eq!(
+                operation.project_object(
+                    input.as_object().unwrap(),
+                    [root],
+                    &schema,
+                    "Query",
+                    None
+                ),
+                expected,
+            );
+        }
     }
 
     #[test]

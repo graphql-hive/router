@@ -36,14 +36,14 @@ async fn should_project_root_aliases_and_isolate_headers() {
         .match_header("x-shared", "warehouse")
         .match_header("content-type", mockito::Matcher::Missing)
         .with_header("x-origin", "bin-1")
-        .with_body(r#"[{"id":"1","title":"Rose"},{"id":"2","title":"Tulip"}]"#)
+        .with_body(r#"[{"id":"1","title":"Rose"},{"id":"2","title":{"name":"Tulip"}}]"#)
         .create_async().await;
     let default_arg = server
         .mock(
             "GET",
             "/v1/catalog/stock/default/default?scope=base&scope=source&scope=connector",
         )
-        .with_body(r#"[{"id":"3","title":"Iris"}]"#)
+        .with_body(r#"[{"id":3,"title":"Iris"},{"id":true,"title":"Poppy"}]"#)
         .create_async()
         .await;
     let response = router
@@ -74,7 +74,7 @@ async fn should_project_root_aliases_and_isolate_headers() {
             "kind": "Stock"
           },
           {
-            "name": "Tulip",
+            "name": null,
             "origin": "bin-1",
             "track": "trace",
             "kind": "Stock"
@@ -83,7 +83,8 @@ async fn should_project_root_aliases_and_isolate_headers() {
         "two": [
           {
             "id": "3"
-          }
+          },
+          null
         ],
         "local": "done"
       }

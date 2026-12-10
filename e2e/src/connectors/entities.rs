@@ -24,11 +24,11 @@ async fn should_resolve_entity_keys_and_fields_for_each_list_item() {
         .start()
         .await;
     let plants = server.mock("GET", "/store/plants?region=eu&order=name&limit=10")
-        .with_body(r#"{"items":[{"sku":"rose","label":"Rose"},{"sku":"iris","label":"Iris"},{"sku":"iris","label":"Iris"}]}"#)
+        .with_body(r#"{"items":[{"sku":1,"label":"Rose"},{"sku":"iris","label":"Iris"},{"sku":"iris","label":"Iris"}]}"#)
         .create_async().await;
     let rose = server
-        .mock("GET", "/store/plants/rose?region=eu")
-        .with_body(r#"{"sku":"rose","description":"Thorns"}"#)
+        .mock("GET", "/store/plants/1?region=eu")
+        .with_body(r#"{"sku":1,"description":"Thorns"}"#)
         .create_async()
         .await;
     let iris = server
@@ -38,7 +38,7 @@ async fn should_resolve_entity_keys_and_fields_for_each_list_item() {
         .create_async()
         .await;
     let rose_observations = server
-        .mock("GET", "/store/plants/rose/observations?region=eu")
+        .mock("GET", "/store/plants/1/observations?region=eu")
         .with_body(r#"[{"id":"o1"},{"id":"o2"}]"#)
         .create_async()
         .await;
@@ -60,7 +60,7 @@ async fn should_resolve_entity_keys_and_fields_for_each_list_item() {
     assert_eq!(
         body["data"],
         json!({"garden":[
-            {"id":"rose","details":"Thorns","visits":[{"id":"o1"},{"id":"o2"}]},
+            {"id":"1","details":"Thorns","visits":[{"id":"o1"},{"id":"o2"}]},
             {"id":"iris","details":null,"visits":[]},
             {"id":"iris","details":null,"visits":[]}
         ]}),
@@ -182,12 +182,12 @@ async fn should_dedupe_nested_composite_batch_keys_across_entity_aliases() {
         .start()
         .await;
     let parcels = server.mock("GET", "/parcels")
-        .with_body(r#"[{"code":"1","depot":{"region":"east"}},{"code":"1","depot":{"region":"west"}},{"code":"1","depot":{"region":"east"}}]"#)
+        .with_body(r#"[{"code":1,"depot":{"region":"east"}},{"code":"1","depot":{"region":"west"}},{"code":"1","depot":{"region":"east"}}]"#)
         .expect(2)
         .create_async().await;
     let tracking = server.mock("POST", "/tracking")
         .match_body(mockito::Matcher::Json(json!({"keys":[{"code":"1","depot":{"region":"east"}},{"code":"1","depot":{"region":"west"}}]})))
-        .with_body(r#"[{"code":"1","depot":{"region":"west"},"location":"truck"},{"code":"1","depot":{"region":"east"},"location":"warehouse"}]"#)
+        .with_body(r#"[{"code":1,"depot":{"region":"west"},"location":"truck"},{"code":1,"depot":{"region":"east"},"location":"warehouse"}]"#)
         .create_async().await;
     let body = router
         .send_graphql_request(

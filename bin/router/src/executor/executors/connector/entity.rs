@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use futures::future::join_all;
 use graphql_tools::static_graphql::query as gql;
@@ -6,11 +6,15 @@ use indexmap::IndexSet;
 use serde_json::{Map, Value};
 
 use super::{
-    connector_error, operation::Operation, response, ConnectorExecutor, ConnectorFailure,
-    GraphQLErrorPath, Invocation,
+    connector_error,
+    operation::{output_id, Operation},
+    response, ConnectorExecutor, ConnectorFailure, GraphQLErrorPath, Invocation,
 };
 use crate::{
-    executor::{executors::error::SubgraphExecutorError, response::graphql_error::GraphQLError},
+    executor::{
+        executors::error::SubgraphExecutorError, introspection::schema::SchemaMetadata,
+        response::graphql_error::GraphQLError,
+    },
     query_planner::connectors::mapping::Variables,
 };
 
@@ -37,10 +41,12 @@ impl ConnectorExecutor {
         let connector = &self.connector;
         let parent = &connector.position.type_name;
         let field_name = connector.position.field_name.as_deref();
-        let field_type = field_name
-            .and_then(|name| self.schema.get_type_fields(parent)?.get(name))
-            .map_or("", |field| field.output_type_name.as_str());
-        let entity_type = if connector.entity { field_type } else { parent };
+        let field_type = field_name.and_then(|name| self.schema.get_type_fields(parent)?.get(name));
+        let entity_type = if connector.entity {
+            field_type.map_or("", |field| field.output_type_name.as_str())
+        } else {
+            parent
+        };
         let entity_field = field_name.filter(|_| !connector.entity);
         let mut calls = IndexSet::new();
         let mut field_args = IndexSet::new();
@@ -66,6 +72,8 @@ impl ConnectorExecutor {
                     slots.push(None);
                     continue;
                 };
+                let representation =
+                    normalize_representation_ids(representation, typename, &self.schema);
                 let mut slot = Slot {
                     typename,
                     object: Map::new(),
@@ -95,8 +103,10 @@ impl ConnectorExecutor {
                             (start..field_calls.len(), typename_keys)
                         });
                     for selection in selected.clone() {
-                        let (call, _) =
-                            calls.insert_full((representation, Some(field_calls[selection].args)));
+                        let (call, _) = calls.insert_full((
+                            representation.clone(),
+                            Some(field_calls[selection].args),
+                        ));
                         slot.calls.push((Some(selection), call));
                     }
                     for &key in typename_keys.iter() {
@@ -118,9 +128,9 @@ impl ConnectorExecutor {
             entity_responses = join_all(calls.into_iter().map(|(representation, args)| {
                 let mut vars = base_vars.clone();
                 if connector.entity {
-                    vars.insert("args".into(), representation.clone());
+                    vars.insert("args".into(), representation.into_owned());
                 } else {
-                    vars.insert("this".into(), representation.clone());
+                    vars.insert("this".into(), representation.into_owned());
                     vars.insert(
                         "args".into(),
                         args.map_or(Value::Null, |args| field_args[args].1.clone()),
@@ -148,7 +158,7 @@ impl ConnectorExecutor {
                 let mut vars = base_vars.clone();
                 vars.insert(
                     "batch".into(),
-                    Value::Array(chunk.iter().copied().cloned().collect()),
+                    Value::Array(chunk.iter().map(|item| item.as_ref().clone()).collect()),
                 );
                 match self.invoke(invocation, vars).await? {
                     Value::Array(items) => Ok(items),
@@ -247,9 +257,91 @@ impl ConnectorExecutor {
     }
 }
 
-fn batch_key<'a>(value: &'a Value, paths: &[Vec<String>]) -> Option<Vec<&'a Value>> {
+fn batch_key<'a>(value: &'a Value, paths: &[(Vec<String>, bool)]) -> Option<Vec<Cow<'a, Value>>> {
     paths
         .iter()
-        .map(|path| path.iter().try_fold(value, |value, field| value.get(field)))
+        .map(|(path, is_id)| {
+            let value = path
+                .iter()
+                .try_fold(value, |value, field| value.get(field))?;
+            Some(if *is_id {
+                output_id(value).unwrap_or(Cow::Borrowed(value))
+            } else {
+                Cow::Borrowed(value)
+            })
+        })
         .collect()
+}
+
+fn normalize_representation_ids<'a>(
+    value: &'a Value,
+    ty: &str,
+    schema: &SchemaMetadata,
+) -> Cow<'a, Value> {
+    let mut normalized = Cow::Borrowed(value);
+    match value {
+        Value::Array(items) if ty == "ID" || schema.get_type_fields(ty).is_some() => {
+            for (i, item) in items.iter().enumerate() {
+                if let Cow::Owned(item) = normalize_representation_ids(item, ty, schema) {
+                    normalized.to_mut()[i] = item;
+                }
+            }
+        }
+        _ if ty == "ID" => return output_id(value).unwrap_or(normalized),
+        Value::Object(object) => {
+            if let Some(fields) = schema.get_type_fields(ty) {
+                for (name, child) in object {
+                    if let Some(field) = fields.get(name) {
+                        if let Cow::Owned(child) =
+                            normalize_representation_ids(child, &field.output_type_name, schema)
+                        {
+                            normalized.to_mut()[name.as_str()] = child;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        executor::introspection::schema::SchemaWithMetadata,
+        query_planner::{consumer_schema::ConsumerSchema, utils::parsing::parse_schema},
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn normalizes_representation_ids_before_deduplication() {
+        let schema = ConsumerSchema::from(Arc::new(parse_schema(
+            r#"
+            type Query { parcel: Parcel }
+            type Parcel { code: ID!, depot: Depot!, payload: JSON }
+            type Depot { region: ID, count: Int, zones: [ID] }
+            scalar JSON
+            "#,
+        )))
+        .schema_metadata();
+        let numeric = json!({
+            "__typename": "Parcel", "code": 1,
+            "depot": {"region": -2, "count": 3, "zones": [4, "5"]}, "payload": {"id": 6}
+        });
+        let canonical = json!({
+            "__typename": "Parcel", "code": "1",
+            "depot": {"region": "-2", "count": 3, "zones": ["4", "5"]}, "payload": {"id": 6}
+        });
+        let string = normalize_representation_ids(&canonical, "Parcel", &schema);
+        assert!(matches!(string, Cow::Borrowed(_)));
+        let unique = IndexSet::from([
+            normalize_representation_ids(&numeric, "Parcel", &schema),
+            string,
+        ]);
+        assert_eq!(unique.len(), 1);
+        assert_eq!(unique[0].as_ref(), &canonical);
+    }
 }
