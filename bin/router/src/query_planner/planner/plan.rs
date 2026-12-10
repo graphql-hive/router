@@ -671,6 +671,8 @@ pub struct Plan<'s, 'o> {
     apart_at: Vec<u32>,
     /// the selection set the fields being added go in, through `... on` (NONE: where they go)
     apart_owner: u32,
+    /// the selection set `walk_set` is in (`fetch_real` looks at the fields next to it)
+    cur_set: u32,
     pub defers: Vec<Defer>,
     /// (fetch, block): deferred blocks with fields in another block's fetch (a root field two
     /// sibling `... @defer` share), they wait for it too
@@ -790,6 +792,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         cond_twins: cond_twins(op),
         apart_at: Vec::new(),
         apart_owner: NONE,
+        cur_set: NONE,
     };
     if !p.ctx_sels.is_empty() {
         p.mark_ctx_sets();
@@ -2366,6 +2369,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     fn walk_set(&mut self, c: Ctx, set: u32) {
         let mark = self.pending.len();
+        let outer_set = std::mem::replace(&mut self.cur_set, set);
         for &sel in self.op.set(set) {
             match sel {
                 Sel::Field(fid) => self.walk_field(c, fid),
@@ -2373,6 +2377,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 Sel::Spread(sid) => self.walk_spread(c, sid),
             }
         }
+        self.cur_set = outer_set;
         self.finish_pending(mark);
         let n = &self.nodes[c.node as usize];
         if n.first == NONE && !matches!(n.kind, PKind::Root) {
@@ -4205,12 +4210,34 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn fetch_real(&mut self, c: Ctx, unit: u32) {
         let s = self.s;
         let i = c.ty;
-        let real = s
-            .ty(i)
-            .sgs
-            .iter()
-            .filter(|&&g| !s.is_iobj(i, g))
-            .find_map(|&g| self.key_for(i, g, c.sg).map(|k| (g, k)));
+        // the one most of the fields next to it go to anyway, so it's no fetch of its own
+        let siblings = |g: Sg| {
+            if self.cur_set == NONE {
+                return 0;
+            }
+            let op = self.op;
+            op.set(self.cur_set)
+                .iter()
+                .filter(|sel| match **sel {
+                    Sel::Field(f) => s
+                        .field(i, op.fields[f as usize].name)
+                        .is_some_and(|fd| s.owns(fd, g)),
+                    _ => false,
+                })
+                .count()
+        };
+        let mut real: Option<(Sg, u32)> = None;
+        let mut best = 0;
+        for &g in s.ty(i).sgs.iter().filter(|&&g| !s.is_iobj(i, g)) {
+            let Some(k) = self.key_for(i, g, c.sg) else {
+                continue;
+            };
+            let n = siblings(g);
+            if real.is_none() || n > best {
+                real = Some((g, k));
+                best = n;
+            }
+        }
         let Some((g, key)) = real else {
             self.spot(
                 "interface object no subgraph can resolve the object type of",

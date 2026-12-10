@@ -1823,3 +1823,34 @@ fn requires_abstract_input_reached_through_members() -> Result<(), Box<dyn Error
     ");
     Ok(())
 }
+
+/// `__typename` on an interface object comes from a subgraph that knows the objects: the one
+/// `name` goes to anyway (`c`), not a fetch of its own to `b`
+#[test]
+fn iobj_typename_goes_with_its_siblings() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(r#"{ node { __typename name } }"#);
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/issues/iobj-typename.supergraph.graphql",
+        document,
+    )?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] c               [0]
+
+    [0] a
+      out
+        { node { __typename id } }
+
+    [1] c   after [0]
+      merge
+        node
+      in
+        ... on Node { __typename id }
+      out
+        ... on Node { __typename name }
+    ");
+    Ok(())
+}
