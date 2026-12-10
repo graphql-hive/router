@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::pipeline::validation::fast::doc::{Doc, Ty};
+use crate::pipeline::validation::fast::doc::{Doc, Ty, Value as DocValue};
 use crate::query_planner::state::supergraph_state::TypeNode;
 use sonic_rs::{JsonNumberTrait, Value, ValueRef};
 
@@ -193,8 +193,32 @@ fn type_node(ty: &Ty) -> TypeNode {
     }
 }
 
-fn json(doc: &Doc, value: &crate::pipeline::validation::fast::doc::Value) -> Value {
-    (&crate::query_planner::ast::from_doc::value(doc, value)).into()
+/// A default value as JSON. Object fields sorted by name, the last one wins on repeats.
+fn json(doc: &Doc, value: &DocValue) -> Value {
+    match value {
+        DocValue::Var(_) | DocValue::Null => Value::new_null(),
+        DocValue::Int(i) => (*i).into(),
+        DocValue::Float(f) => Value::new_f64(*f).unwrap_or_else(Value::new_null),
+        DocValue::Str(raw) => doc.string(raw).into(),
+        DocValue::Bool(b) => (*b).into(),
+        DocValue::Enum(e) => (*e).into(),
+        DocValue::List(items) => {
+            let mut list = Value::new_array_with(items.len());
+            for item in items.iter() {
+                list.append_value(json(doc, item));
+            }
+            list
+        }
+        DocValue::Object(fields) => {
+            let fields: std::collections::BTreeMap<&str, &DocValue> =
+                fields.iter().map(|(k, v)| (&**k, v)).collect();
+            let mut object = Value::new_object_with(fields.len());
+            for (k, v) in fields {
+                object.insert(k, json(doc, v));
+            }
+            object
+        }
+    }
 }
 
 #[inline]

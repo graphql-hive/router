@@ -5,7 +5,7 @@ use crate::pipeline::authorization::metadata::{
     PolicyInterner, RequiredPolicies, RequiredScopes, ScopeAndGroup, ScopeId, ScopeInterner,
     TypeFieldRulesMap, TypeRulesMap,
 };
-use crate::query_planner::ast::value::Value;
+use crate::query_planner::federation_spec::authorization::NameGroups;
 use crate::query_planner::federation_spec::authorization::{
     AuthenticatedDirective, RequiresScopesDirective,
 };
@@ -300,106 +300,81 @@ impl AuthorizationMetadata {
         Ok((!rule.is_empty()).then_some(rule))
     }
 
-    /// Parses and normalizes the `scopes` argument from a `@requiresScopes` directive.
+    /// Normalizes the `scopes` argument of a `@requiresScopes` directive.
     /// Returns `None` when the argument requires nothing: an empty OR list (`[]`), or an empty
     /// AND group (`[[]]`), which every request satisfies.
     fn normalize_scopes_arg(
-        value: &Value,
+        value: &NameGroups,
         interner: &mut ScopeInterner,
     ) -> Result<Option<RequiredScopes>, AuthorizationMetadataError> {
-        let Value::List(or_groups_val) = value else {
-            return Err(AuthorizationMetadataError::InvalidRequiresScopesArgs(
-                format!("expected a list, got '{}'", value),
-            ));
+        let groups = match value {
+            NameGroups::Groups(groups) => groups,
+            NameGroups::NotList(value) => {
+                return Err(AuthorizationMetadataError::InvalidRequiresScopesArgs(
+                    format!("expected a list, got '{value}'"),
+                ))
+            }
+            NameGroups::GroupNotList => {
+                return Err(AuthorizationMetadataError::InvalidRequiresScopesArgs(
+                    "expected a list for AND group".to_string(),
+                ))
+            }
+            NameGroups::NotString(value) => {
+                return Err(AuthorizationMetadataError::InvalidScopeValue(format!(
+                    "expected scope to be a string, got: '{value}'"
+                )))
+            }
         };
-
-        let mut or_groups: Vec<_> = or_groups_val
-            .iter()
-            .map(|v| Self::normalize_and_group(v, interner))
-            .collect::<Result<_, _>>()?;
-
-        if or_groups.is_empty() || or_groups.iter().any(|group| group.0.is_empty()) {
-            return Ok(None);
-        }
-
-        or_groups.sort();
-        Ok(Some(RequiredScopes(or_groups)))
+        let or_groups = interned(groups, |name| interner.get_or_intern(name));
+        Ok(or_groups.map(|groups| RequiredScopes(groups.into_iter().map(ScopeAndGroup).collect())))
     }
 
-    /// Parses and normalizes the `policies` argument from a `@policy` directive.
-    /// Returns `None` when the argument requires nothing: an empty OR list (`[]`), or an empty
-    /// AND group (`[[]]`), which every request satisfies.
+    /// Normalizes the `policies` argument of a `@policy` directive, like `normalize_scopes_arg`.
     fn normalize_policies_arg(
-        value: &Value,
+        value: &NameGroups,
         interner: &mut PolicyInterner,
     ) -> Result<Option<RequiredPolicies>, AuthorizationMetadataError> {
-        let Value::List(or_groups_val) = value else {
-            return Err(AuthorizationMetadataError::InvalidPolicyArgs(format!(
-                "expected a list, got '{}'",
-                value
-            )));
+        let groups = match value {
+            NameGroups::Groups(groups) => groups,
+            NameGroups::NotList(value) => {
+                return Err(AuthorizationMetadataError::InvalidPolicyArgs(format!(
+                    "expected a list, got '{value}'"
+                )))
+            }
+            NameGroups::GroupNotList => {
+                return Err(AuthorizationMetadataError::InvalidPolicyArgs(
+                    "expected a list for AND group".to_string(),
+                ))
+            }
+            NameGroups::NotString(value) => {
+                return Err(AuthorizationMetadataError::InvalidPolicyValue(format!(
+                    "expected policy to be a string, got: '{value}'"
+                )))
+            }
         };
-
-        let mut or_groups: Vec<_> = or_groups_val
-            .iter()
-            .map(|v| Self::normalize_policy_and_group(v, interner))
-            .collect::<Result<_, _>>()?;
-
-        if or_groups.is_empty() || or_groups.iter().any(|group| group.0.is_empty()) {
-            return Ok(None);
-        }
-
-        or_groups.sort();
-        Ok(Some(RequiredPolicies(or_groups)))
+        let or_groups = interned(groups, |name| interner.get_or_intern(name));
+        Ok(or_groups
+            .map(|groups| RequiredPolicies(groups.into_iter().map(PolicyAndGroup).collect())))
     }
+}
 
-    fn normalize_policy_and_group(
-        value: &Value,
-        interner: &mut PolicyInterner,
-    ) -> Result<PolicyAndGroup, AuthorizationMetadataError> {
-        let Value::List(and_group_val) = value else {
-            return Err(AuthorizationMetadataError::InvalidPolicyArgs(
-                "expected a list for AND group".to_string(),
-            ));
-        };
-
-        let mut and_group: Vec<PolicyId> = and_group_val
-            .iter()
-            .map(|v| match v {
-                Value::String(s) => Ok(interner.get_or_intern(s)),
-                _ => Err(AuthorizationMetadataError::InvalidPolicyValue(format!(
-                    "expected policy to be a string, got: '{}'",
-                    v
-                ))),
-            })
-            .collect::<Result<_, _>>()?;
-
-        and_group.sort();
-        Ok(PolicyAndGroup(and_group))
+/// Each AND group interned and sorted, the groups sorted. `None` when it requires nothing: no
+/// groups, or an empty one.
+fn interned<Id: Ord>(
+    groups: &[Vec<String>],
+    mut intern: impl FnMut(&str) -> Id,
+) -> Option<Vec<Vec<Id>>> {
+    if groups.is_empty() || groups.iter().any(Vec::is_empty) {
+        return None;
     }
-
-    fn normalize_and_group(
-        value: &Value,
-        interner: &mut ScopeInterner,
-    ) -> Result<ScopeAndGroup, AuthorizationMetadataError> {
-        let Value::List(and_group_val) = value else {
-            return Err(AuthorizationMetadataError::InvalidRequiresScopesArgs(
-                "expected a list for AND group".to_string(),
-            ));
-        };
-
-        let mut and_group: Vec<ScopeId> = and_group_val
-            .iter()
-            .map(|v| match v {
-                Value::String(s) => Ok(interner.get_or_intern(s)),
-                _ => Err(AuthorizationMetadataError::InvalidScopeValue(format!(
-                    "expected scope to be a string, got: '{}'",
-                    v
-                ))),
-            })
-            .collect::<Result<_, _>>()?;
-
-        and_group.sort();
-        Ok(ScopeAndGroup(and_group))
-    }
+    let mut groups: Vec<Vec<Id>> = groups
+        .iter()
+        .map(|group| {
+            let mut ids: Vec<Id> = group.iter().map(|name| intern(name)).collect();
+            ids.sort();
+            ids
+        })
+        .collect();
+    groups.sort();
+    Some(groups)
 }
