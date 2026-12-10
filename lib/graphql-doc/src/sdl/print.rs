@@ -9,13 +9,27 @@ impl Display for Document<'_> {
             if i > 0 {
                 f.write_str("\n")?;
             }
-            match def {
-                Def::Schema(s) => schema(f, s)?,
-                Def::Type(t) => type_def(f, t)?,
-                Def::Directive(d) => directive_def(f, d)?,
-            }
+            def.fmt(f)?;
         }
         Ok(())
+    }
+}
+
+/// One definition, ending in a newline
+impl Display for Def<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Def::Schema(s) => schema(f, s),
+            Def::Type(t) => type_def(f, t),
+            Def::Directive(d) => directive_def(f, d),
+        }
+    }
+}
+
+/// A value as it'd be written in a document, strings as their raw tokens
+impl Display for Value<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        value(f, self)
     }
 }
 

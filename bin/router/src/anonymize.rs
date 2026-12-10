@@ -15,14 +15,9 @@ use std::fmt::Write;
 use std::path::Path;
 
 use bumpalo::Bump;
-use graphql_tools::parser::query::{
-    Definition as OperationDocDefinition, Directive, Number, OperationDefinition, Selection,
-    SelectionSet, Type, TypeCondition, Value, VariableDefinition,
-};
-use graphql_tools::parser::schema::{
-    parse_schema_definitions, Definition, Field, InputValue, TypeDefinition,
-};
-use graphql_tools::parser::{parse_query, Style};
+use hive_graphql_doc::doc::{self, Doc};
+use hive_graphql_doc::sdl::{self, Def, Dir, Document, Field, InputValue, Ty, TypeDef, Value};
+use hive_graphql_doc::unquote;
 use rand::TryRng;
 
 const KEY_ENV: &str = "HIVE_ANON_KEY";
@@ -189,8 +184,9 @@ impl Anonymizer {
     ) -> Result<(), String> {
         let arena = Bump::new();
         let mut run = Run::new(&self.key, &arena);
-        run.aliases = run.spec_aliases(sdl)?;
-        run.supergraph(sdl, output)
+        let mut document = sdl::parse(sdl)?;
+        run.aliases = run.spec_aliases(&document)?;
+        run.supergraph(&mut document, output)
     }
 
     pub fn anonymize_operation(&self, source: &str) -> Result<String, String> {
@@ -293,46 +289,46 @@ impl<'a> Run<'a> {
     // composition can import a spec directive under another name, e.g.
     // `@link(url: "https://specs.apollo.dev/cost/v0.1", import: [{ name: "@cost", as: "@myCost" }])`.
     // The schema definition carries those, and it has to be read before anything uses them
-    fn spec_aliases(&self, sdl: &'a str) -> Result<HashMap<&'a str, &'a str>, String> {
+    fn spec_aliases(&self, document: &Document<'a>) -> Result<HashMap<&'a str, &'a str>, String> {
         let mut aliases = HashMap::new();
-        for definition in parse_schema_definitions::<&'a str>(sdl) {
-            let Definition::SchemaDefinition(schema) = definition.map_err(|err| err.to_string())?
-            else {
-                continue;
-            };
-            for link in schema.directives.iter().filter(|d| d.name == "link") {
-                let spec = link.arguments.iter().find_map(|(arg, value)| match value {
-                    Value::String(url) if *arg == "url" => url.strip_prefix(SPEC_URL),
-                    _ => None,
-                });
-                if let Some(spec) = spec {
-                    let name = spec.split('/').next().unwrap_or_default();
-                    if !SUPPORTED_SPECS.contains(&name) {
-                        return Err(format!(
-                            "the supergraph links {SPEC_URL}{spec}, which Hive's composition and router don't support"
-                        ));
-                    }
-                }
-                let imports = link.arguments.iter().find(|(arg, _)| *arg == "import");
-                let Some((_, Value::List(imports))) = imports.filter(|_| spec.is_some()) else {
-                    continue;
-                };
-                for import in imports {
-                    let Value::Object(fields) = import else {
-                        continue;
-                    };
-                    let field = |key| {
-                        fields.iter().find_map(|(name, value)| match value {
-                            Value::String(s) if *name == key => s.strip_prefix('@'),
-                            _ => None,
-                        })
-                    };
-                    if let (Some(name), Some(alias)) = (field("name"), field("as")) {
-                        aliases.insert(&*self.arena.alloc_str(alias), &*self.arena.alloc_str(name));
-                    }
+        let Some(schema) = document.defs.iter().find_map(|def| match def {
+            Def::Schema(schema) => Some(schema),
+            _ => None,
+        }) else {
+            return Ok(aliases);
+        };
+        for link in schema.dirs.iter().filter(|d| d.name == "link") {
+            let url = link.arg("url").and_then(string);
+            let spec = url.as_deref().and_then(|url| url.strip_prefix(SPEC_URL));
+            if let Some(spec) = spec {
+                let name = spec.split('/').next().unwrap_or_default();
+                if !SUPPORTED_SPECS.contains(&name) {
+                    return Err(format!(
+                        "the supergraph links {SPEC_URL}{spec}, which Hive's composition and router don't support"
+                    ));
                 }
             }
-            break;
+            let Some(Value::List(imports)) = link.arg("import").filter(|_| spec.is_some()) else {
+                continue;
+            };
+            for import in imports {
+                let Value::Object(fields) = import else {
+                    continue;
+                };
+                let field = |key| {
+                    fields
+                        .iter()
+                        .find(|(name, _)| *name == key)
+                        .and_then(|(_, value)| string(value))
+                };
+                let (Some(name), Some(alias)) = (field("name"), field("as")) else {
+                    continue;
+                };
+                if let (Some(name), Some(alias)) = (name.strip_prefix('@'), alias.strip_prefix('@'))
+                {
+                    aliases.insert(&*self.arena.alloc_str(alias), &*self.arena.alloc_str(name));
+                }
+            }
         }
         Ok(aliases)
     }
@@ -367,19 +363,15 @@ impl<'a> Run<'a> {
         u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
     }
 
-    // string values are always owned by the parser, that's the one `String` left per value
-    fn value(&self, value: &mut Value<'a, &'a str>) {
+    fn value(&self, value: &mut Value<'a>) {
         match value {
-            Value::Variable(name) => *name = self.name(Kind::Variable, name),
-            Value::Int(number) => {
-                let input = number.as_i64().unwrap_or_default();
-                *number = Number::from((self.number(input) >> 1) as i32);
-            }
+            Value::Var(name) => *name = self.name(Kind::Variable, name),
+            Value::Int(number) => *number = (self.number(*number) >> 1) as i64,
             // the .5 keeps it a float when printed
             Value::Float(float) => *float = (self.number(*float) % 1_000_000) as f64 + 0.5,
-            Value::String(string) => {
-                let name = self.name(Kind::String, string);
-                rewrite(string, name);
+            Value::Str(raw) => {
+                let name = self.name(Kind::String, &unquote(raw));
+                *raw = self.quoted(name);
             }
             Value::Enum(name) => *name = self.name(Kind::EnumValue, name),
             Value::List(items) => items.iter_mut().for_each(|item| self.value(item)),
@@ -389,34 +381,52 @@ impl<'a> Run<'a> {
                     self.value(value);
                 }
             }
-            Value::Boolean(_) | Value::Null => {}
+            Value::Bool(_) | Value::Null => {}
         }
     }
 
-    fn arguments(&self, arguments: &mut [(&'a str, Value<'a, &'a str>)]) {
+    // a string token for `text`, quotes and escapes included
+    fn quoted(&self, text: &str) -> &'a str {
+        let mut out = bumpalo::collections::String::with_capacity_in(text.len() + 2, self.arena);
+        out.push('"');
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out.into_bump_str()
+    }
+
+    fn arguments(&self, arguments: &mut [(&'a str, Value<'a>)]) {
         for (name, value) in arguments {
             *name = self.name(Kind::Argument, name);
             self.value(value);
         }
     }
 
-    fn type_ref(&self, ty: &mut Type<'a, &'a str>) {
+    fn type_ref(&self, ty: &mut Ty<'a>) {
         match ty {
-            Type::NamedType(name) => *name = self.type_name(name),
-            Type::ListType(inner) | Type::NonNullType(inner) => self.type_ref(inner),
+            Ty::Named(name) => *name = self.type_name(name),
+            Ty::List(inner) | Ty::NonNull(inner) => self.type_ref(inner),
         }
     }
 
-    // `[User!]!` as a string, like in `@join__field(type:)`, renamed in place
-    fn type_string(&self, ty: &mut String) {
+    // `[User!]!` as a string, like in `@join__field(type:)`
+    fn type_string(&self, ty: &str) -> String {
         let name = ty.trim_matches(|c: char| matches!(c, '[' | ']' | '!') || c.is_whitespace());
         if name.is_empty() || KEPT_TYPES.contains(&name) || is_spec(name) {
-            return;
+            return ty.to_string();
         }
         let start = name.as_ptr() as usize - ty.as_ptr() as usize;
-        let range = start..start + name.len();
-        let name = self.name(Kind::Type, name);
-        ty.replace_range(range, name);
+        let mut out = ty.to_string();
+        out.replace_range(start..start + name.len(), self.name(Kind::Type, name));
+        out
     }
 
     // `id organization { id }` as a string, like in `@join__type(key:)`
@@ -427,21 +437,16 @@ impl<'a> Run<'a> {
         }
         // context selections come wrapped in braces already, keys and requires don't
         let braced = trimmed.starts_with('{');
-        // parsed from an arena copy, so its AST can borrow the same way the document's does
+        // parsed from an arena copy, so its names can be swapped for arena ones
         let source: &'a str = if braced {
             self.arena.alloc_str(trimmed)
         } else {
             bumpalo::format!(in self.arena, "{{{}}}", trimmed).into_bump_str()
         };
-        let mut document = parse_query::<&'a str>(source)
-            .unwrap_or_else(|err| panic!("invalid field set {fields:?}: {err}"));
-        let Some(OperationDocDefinition::Operation(OperationDefinition::SelectionSet(set))) =
-            document.definitions.first_mut()
-        else {
-            panic!("invalid field set {fields:?}");
-        };
-        self.selection_set(set);
-        let printed = document.format(&Style::default());
+        let mut document =
+            doc::parse(source).unwrap_or_else(|err| panic!("invalid field set {fields:?}: {err}"));
+        self.operation_names(&mut document);
+        let printed = print_operations(&document);
         // strings are hashed by now, so there's no whitespace inside a value to break
         let mut output = bumpalo::collections::String::with_capacity_in(printed.len(), self.arena);
         for word in printed.split_whitespace() {
@@ -468,36 +473,7 @@ impl<'a> Run<'a> {
         output
     }
 
-    fn selection_set(&self, set: &mut SelectionSet<'a, &'a str>) {
-        for item in &mut set.items {
-            match item {
-                Selection::Field(field) => {
-                    // aliases and field names share the response keys, so they have to map
-                    // the same way, `id: price` has to clash with `id` exactly like before
-                    if let Some(alias) = &mut field.alias {
-                        *alias = self.field_name(alias);
-                    }
-                    field.name = self.field_name(field.name);
-                    self.arguments(&mut field.arguments);
-                    self.directives(&mut field.directives);
-                    self.selection_set(&mut field.selection_set);
-                }
-                Selection::FragmentSpread(spread) => {
-                    spread.fragment_name = self.name(Kind::Fragment, spread.fragment_name);
-                    self.directives(&mut spread.directives);
-                }
-                Selection::InlineFragment(fragment) => {
-                    if let Some(TypeCondition::On(name)) = &mut fragment.type_condition {
-                        *name = self.type_name(name);
-                    }
-                    self.directives(&mut fragment.directives);
-                    self.selection_set(&mut fragment.selection_set);
-                }
-            }
-        }
-    }
-
-    fn directives(&self, directives: &mut [Directive<'a, &'a str>]) {
+    fn directives(&self, directives: &mut [Dir<'a>]) {
         for directive in directives {
             // join v0.5 defines it, but only Apollo Connectors and the like use it, and those
             // aren't supported by our composition or router
@@ -514,19 +490,25 @@ impl<'a> Run<'a> {
                 self.spec_directive(directive.name, directive);
             } else {
                 directive.name = self.name(Kind::Directive, directive.name);
-                self.arguments(&mut directive.arguments);
+                self.arguments(&mut directive.args);
             }
         }
     }
 
+    // a string argument set to `text`
+    fn set(&self, raw: &mut &'a str, text: &str) {
+        *raw = self.quoted(text);
+    }
+
     // spec directives keep their name and argument names, the values are what carries user data
     // `name` is the spec's name for the directive, which differs from its own for aliases
-    fn spec_directive(&self, name: &'a str, directive: &mut Directive<'a, &'a str>) {
+    fn spec_directive(&self, name: &'a str, directive: &mut Dir<'a>) {
         let spec_link = name == "link"
-            && directive.arguments.iter().any(|(arg, value)| {
-                *arg == "url" && matches!(value, Value::String(url) if url.starts_with(SPEC_URL))
-            });
-        for (arg, value) in &mut directive.arguments {
+            && directive
+                .arg("url")
+                .and_then(string)
+                .is_some_and(|url| url.starts_with(SPEC_URL));
+        for (arg, value) in &mut directive.args {
             match (name, *arg, value) {
                 // the spec itself is public, the names a subgraph imported it under aren't
                 ("link", "import", Value::List(items)) if spec_link => {
@@ -535,8 +517,8 @@ impl<'a> Run<'a> {
                             continue;
                         };
                         for (key, value) in fields {
-                            if let ("as", Value::String(s)) = (*key, value) {
-                                *s = self.import_name(s);
+                            if let ("as", Value::Str(s)) = (*key, value) {
+                                self.set(s, &self.import_name(&unquote(s)));
                             }
                         }
                     }
@@ -544,24 +526,26 @@ impl<'a> Run<'a> {
                 ("link", _, _) if spec_link => {}
                 // a custom spec, like the ones `@composeDirective` brings in. It has to stay a
                 // `.../name/vX.Y` URL, and its imports have to match the renamed directives
-                ("link", "url", Value::String(s)) => {
-                    let version = s.rsplit('/').next().filter(|v| v.starts_with('v'));
-                    *s = format!(
+                ("link", "url", Value::Str(s)) => {
+                    let url = unquote(s);
+                    let version = url.rsplit('/').next().filter(|v| v.starts_with('v'));
+                    let renamed = format!(
                         "https://{}.invalid/{}/{}",
-                        self.name(Kind::String, s).replace('_', "-"),
-                        self.name(Kind::Directive, s),
+                        self.name(Kind::String, &url).replace('_', "-"),
+                        self.name(Kind::Directive, &url),
                         version.unwrap_or("v1.0")
                     );
+                    self.set(s, &renamed);
                 }
                 ("link", "import", Value::List(items)) => {
                     for item in items {
                         match item {
-                            Value::String(s) => *s = self.import_name(s),
+                            Value::Str(s) => self.set(s, &self.import_name(&unquote(s))),
                             // `{ name: "@a", as: "@b" }`, the keys are part of the link spec
                             Value::Object(fields) => {
                                 for (_, value) in fields {
-                                    if let Value::String(s) = value {
-                                        *s = self.import_name(s);
+                                    if let Value::Str(s) = value {
+                                        self.set(s, &self.import_name(&unquote(s)));
                                     }
                                 }
                             }
@@ -573,32 +557,32 @@ impl<'a> Run<'a> {
                 ("core", _, _) => {}
                 ("cost", "weight", _) => {}
                 ("listSize", "assumedSize" | "requireOneSlicingArgument", _) => {}
-                (
-                    "join__type" | "join__field",
-                    "key" | "requires" | "provides",
-                    Value::String(s),
-                ) => {
-                    let fields = self.field_set(s);
-                    rewrite(s, fields);
+                ("join__type" | "join__field", "key" | "requires" | "provides", Value::Str(s)) => {
+                    let fields = self.field_set(&unquote(s));
+                    self.set(s, fields);
                 }
-                ("join__field", "type", Value::String(s))
-                | ("join__implements", "interface", Value::String(s))
-                | ("join__unionMember", "member", Value::String(s)) => self.type_string(s),
-                ("join__graph", "name", Value::String(s))
-                | ("join__field", "override", Value::String(s)) => {
-                    let name = self.name(Kind::Subgraph, s);
-                    rewrite(s, name);
+                ("join__field", "type", Value::Str(s))
+                | ("join__implements", "interface", Value::Str(s))
+                | ("join__unionMember", "member", Value::Str(s)) => {
+                    let ty = self.type_string(&unquote(s));
+                    self.set(s, &ty);
+                }
+                ("join__graph", "name", Value::Str(s))
+                | ("join__field", "override", Value::Str(s)) => {
+                    let name = self.name(Kind::Subgraph, &unquote(s));
+                    self.set(s, name);
                 }
                 // `.invalid` never resolves, so nothing can reach the real subgraph by accident
-                ("join__graph", "url", Value::String(s)) => {
-                    *s = format!(
+                ("join__graph", "url", Value::Str(s)) => {
+                    let url = format!(
                         "https://{}.invalid/graphql",
-                        self.name(Kind::String, s).replace('_', "-")
-                    )
+                        self.name(Kind::String, &unquote(s)).replace('_', "-")
+                    );
+                    self.set(s, &url);
                 }
                 // percentages drive progressive override, the planner has to see them
-                ("join__field", "overrideLabel", Value::String(s)) if s.starts_with("percent(") => {
-                }
+                ("join__field", "overrideLabel", Value::Str(s))
+                    if unquote(s).starts_with("percent(") => {}
                 ("join__field", "contextArguments", Value::List(items)) => {
                     for item in items {
                         let Value::Object(fields) = item else {
@@ -607,53 +591,58 @@ impl<'a> Run<'a> {
                         };
                         for (key, value) in fields {
                             match (*key, value) {
-                                ("context", Value::String(s)) => {
-                                    let name = self.name(Kind::Context, s);
-                                    rewrite(s, name);
+                                ("context", Value::Str(s)) => {
+                                    let name = self.name(Kind::Context, &unquote(s));
+                                    self.set(s, name);
                                 }
-                                ("name", Value::String(s)) => {
-                                    let name = self.name(Kind::Argument, s);
-                                    rewrite(s, name);
+                                ("name", Value::Str(s)) => {
+                                    let name = self.name(Kind::Argument, &unquote(s));
+                                    self.set(s, name);
                                 }
-                                ("type", Value::String(s)) => self.type_string(s),
-                                ("selection", Value::String(s)) => {
-                                    let fields = self.field_set(s);
-                                    rewrite(s, fields);
+                                ("type", Value::Str(s)) => {
+                                    let ty = self.type_string(&unquote(s));
+                                    self.set(s, &ty);
+                                }
+                                ("selection", Value::Str(s)) => {
+                                    let fields = self.field_set(&unquote(s));
+                                    self.set(s, fields);
                                 }
                                 (_, value) => self.value(value),
                             }
                         }
                     }
                 }
-                ("context", "name", Value::String(s)) => {
-                    let name = self.name(Kind::Context, s);
-                    rewrite(s, name);
+                ("context", "name", Value::Str(s)) => {
+                    let name = self.name(Kind::Context, &unquote(s));
+                    self.set(s, name);
                 }
                 // `input.first` is an argument followed by input fields
                 ("listSize", "slicingArguments", Value::List(items)) => {
                     for item in items {
-                        if let Value::String(path) = item {
-                            *path = path
-                                .split('.')
-                                .enumerate()
-                                .map(|(i, step)| {
-                                    let kind = if i == 0 {
-                                        Kind::Argument
-                                    } else {
-                                        Kind::InputField
-                                    };
-                                    self.name(kind, step)
-                                })
-                                .collect::<Vec<_>>()
-                                .join(".");
-                        }
+                        let Value::Str(path) = item else {
+                            continue;
+                        };
+                        let renamed = unquote(path)
+                            .split('.')
+                            .enumerate()
+                            .map(|(i, step)| {
+                                let kind = if i == 0 {
+                                    Kind::Argument
+                                } else {
+                                    Kind::InputField
+                                };
+                                self.name(kind, step)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        self.set(path, &renamed);
                     }
                 }
                 ("listSize", "sizedFields", Value::List(items)) => {
                     for item in items {
-                        if let Value::String(s) = item {
-                            let fields = self.field_set(s);
-                            rewrite(s, fields);
+                        if let Value::Str(s) = item {
+                            let fields = self.field_set(&unquote(s));
+                            self.set(s, fields);
                         }
                     }
                 }
@@ -662,25 +651,25 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn fields(&self, fields: &mut [Field<'a, &'a str>]) {
+    fn fields(&self, fields: &mut [Field<'a>]) {
         for field in fields {
-            field.description = None;
+            field.desc = None;
             field.name = self.field_name(field.name);
-            self.input_values(&mut field.arguments, Kind::Argument);
-            self.type_ref(&mut field.field_type);
-            self.directives(&mut field.directives);
+            self.input_values(&mut field.args, Kind::Argument);
+            self.type_ref(&mut field.ty);
+            self.directives(&mut field.dirs);
         }
     }
 
-    fn input_values(&self, values: &mut [InputValue<'a, &'a str>], kind: Kind) {
+    fn input_values(&self, values: &mut [InputValue<'a>], kind: Kind) {
         for value in values {
-            value.description = None;
+            value.desc = None;
             value.name = self.name(kind, value.name);
-            self.type_ref(&mut value.value_type);
-            if let Some(default) = &mut value.default_value {
+            self.type_ref(&mut value.ty);
+            if let Some(default) = &mut value.default {
                 self.value(default);
             }
-            self.directives(&mut value.directives);
+            self.directives(&mut value.dirs);
         }
     }
 
@@ -690,190 +679,252 @@ impl<'a> Run<'a> {
         }
     }
 
-    // one definition at a time, straight into the output. Only the definition being worked on
-    // is ever parsed, the rest of the supergraph is either still text or already written out
-    fn supergraph(&self, sdl: &'a str, output: &mut impl std::io::Write) -> Result<(), String> {
-        let style = Style::default();
-        // reused for every definition, it ends up as big as the biggest one
-        let mut buf = String::new();
-        let mut empty = true;
-        for definition in parse_schema_definitions::<&'a str>(sdl) {
-            let mut definition = definition.map_err(|err| err.to_string())?;
-            match &mut definition {
-                Definition::SchemaDefinition(schema) => {
-                    self.directives(&mut schema.directives);
-                    for root in [
-                        &mut schema.query,
-                        &mut schema.mutation,
-                        &mut schema.subscription,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
+    // one definition at a time, straight into the output, so the anonymized supergraph is never
+    // in memory as a whole
+    fn supergraph(
+        &self,
+        document: &mut Document<'a>,
+        output: &mut impl std::io::Write,
+    ) -> Result<(), String> {
+        if document.defs.is_empty() {
+            return Err("the supergraph has no definitions".into());
+        }
+        for (i, definition) in document.defs.iter_mut().enumerate() {
+            match definition {
+                Def::Schema(schema) => {
+                    if schema.extend {
+                        return Err("a supergraph can't have type extensions".into());
+                    }
+                    schema.desc = None;
+                    self.directives(&mut schema.dirs);
+                    for (_, root) in &mut schema.ops {
                         *root = self.type_name(root);
                     }
                 }
-                Definition::DirectiveDefinition(directive) => {
-                    directive.description = None;
+                Def::Directive(directive) => {
+                    directive.desc = None;
                     if self.aliases.contains_key(directive.name) {
                         // same arguments as the spec directive, only the name is hashed
                         directive.name = self.name(Kind::Directive, directive.name);
                     } else if !is_kept_directive(directive.name) {
                         directive.name = self.name(Kind::Directive, directive.name);
-                        self.input_values(&mut directive.arguments, Kind::Argument);
+                        self.input_values(&mut directive.args, Kind::Argument);
                     }
                 }
-                Definition::TypeDefinition(definition) => self.type_definition(definition),
-                Definition::TypeExtension(_) => {
-                    return Err("a supergraph can't have type extensions".into())
+                Def::Type(definition) => {
+                    if definition.extend {
+                        return Err("a supergraph can't have type extensions".into());
+                    }
+                    self.type_definition(definition)
                 }
             }
             if let Some(err) = self.unsupported.take() {
                 return Err(err);
             }
-            // `format_into` only puts a blank line between definitions when the buffer isn't empty,
-            // so keep a newline in it to get the same output as formatting the whole document
-            buf.clear();
-            if !empty {
-                buf.push('\n');
-            }
-            definition.format_into(&style, &mut buf);
-            let printed = if empty { &buf[..] } else { &buf[1..] };
-            output
-                .write_all(printed.as_bytes())
-                .map_err(|err| err.to_string())?;
-            empty = false;
-        }
-        if empty {
-            return Err("the supergraph has no definitions".into());
+            // a blank line between definitions
+            let separator = if i > 0 { "\n" } else { "" };
+            write!(output, "{separator}{definition}").map_err(|err| err.to_string())?;
         }
         Ok(())
     }
 
-    fn type_definition(&self, definition: &mut TypeDefinition<'a, &'a str>) {
-        let name = match definition {
-            TypeDefinition::Scalar(t) => t.name,
-            TypeDefinition::Object(t) => t.name,
-            TypeDefinition::Interface(t) => t.name,
-            TypeDefinition::Union(t) => t.name,
-            TypeDefinition::Enum(t) => t.name,
-            TypeDefinition::InputObject(t) => t.name,
-        };
+    fn type_definition(&self, definition: &mut TypeDef<'a>) {
         // spec types stay as they are, except the subgraph names in `join__Graph`
-        if is_spec(name) && name != "join__Graph" {
+        if is_spec(definition.name) && definition.name != "join__Graph" {
             return;
         }
-        match definition {
-            TypeDefinition::Scalar(scalar) => {
-                scalar.description = None;
-                scalar.name = self.type_name(scalar.name);
-                self.directives(&mut scalar.directives);
+        definition.desc = None;
+        definition.name = self.type_name(definition.name);
+        self.rename_all(&mut definition.interfaces);
+        self.rename_all(&mut definition.members);
+        self.directives(&mut definition.dirs);
+        self.fields(&mut definition.fields);
+        self.input_values(&mut definition.inputs, Kind::InputField);
+        for value in &mut definition.values {
+            value.desc = None;
+            value.name = self.name(Kind::EnumValue, value.name);
+            self.directives(&mut value.dirs);
+        }
+    }
+
+    // An operation document is a set of flat tables, so every name gets renamed by going
+    // through them, no tree to walk
+    fn operation_names(&self, document: &mut Doc<'a>) {
+        for op in &mut document.ops {
+            if let Some(name) = &mut op.name {
+                *name = self.name(Kind::Operation, name);
             }
-            TypeDefinition::Object(object) => {
-                object.description = None;
-                object.name = self.type_name(object.name);
-                self.rename_all(&mut object.implements_interfaces);
-                self.directives(&mut object.directives);
-                self.fields(&mut object.fields);
+        }
+        for fragment in &mut document.frags {
+            fragment.name = self.name(Kind::Fragment, fragment.name);
+            fragment.cond = self.type_name(fragment.cond);
+        }
+        // aliases and field names share the response keys, so they have to map the same way,
+        // `id: price` has to clash with `id` exactly like before
+        for field in &mut document.fields {
+            if let Some(alias) = &mut field.alias {
+                *alias = self.field_name(alias);
             }
-            TypeDefinition::Interface(interface) => {
-                interface.description = None;
-                interface.name = self.type_name(interface.name);
-                self.rename_all(&mut interface.implements_interfaces);
-                self.directives(&mut interface.directives);
-                self.fields(&mut interface.fields);
+            field.name = self.field_name(field.name);
+        }
+        for spread in &mut document.spreads {
+            spread.name = self.name(Kind::Fragment, spread.name);
+        }
+        for inline in &mut document.inlines {
+            if let Some(cond) = &mut inline.cond {
+                *cond = self.type_name(cond);
             }
-            TypeDefinition::Union(union) => {
-                union.description = None;
-                union.name = self.type_name(union.name);
-                self.rename_all(&mut union.types);
-                self.directives(&mut union.directives);
+        }
+        for var in &mut document.vars {
+            var.name = self.name(Kind::Variable, var.name);
+            self.type_ref(&mut var.ty);
+            if let Some(default) = &mut var.default {
+                self.value(default);
             }
-            TypeDefinition::Enum(enum_type) => {
-                enum_type.description = None;
-                enum_type.name = self.type_name(enum_type.name);
-                self.directives(&mut enum_type.directives);
-                for value in &mut enum_type.values {
-                    value.description = None;
-                    value.name = self.name(Kind::EnumValue, value.name);
-                    self.directives(&mut value.directives);
-                }
+        }
+        // `@skip(if:)` and friends keep their argument names, the rest are hashed like field
+        // arguments
+        let mut kept_args = vec![false; document.args.len()];
+        for dir in &mut document.dirs {
+            if is_kept_directive(dir.name) {
+                kept_args[dir.args.0 as usize..dir.args.1 as usize].fill(true);
+            } else {
+                dir.name = self.name(Kind::Directive, dir.name);
             }
-            TypeDefinition::InputObject(input) => {
-                input.description = None;
-                input.name = self.type_name(input.name);
-                self.directives(&mut input.directives);
-                self.input_values(&mut input.fields, Kind::InputField);
+        }
+        for (arg, kept) in document.args.iter_mut().zip(kept_args) {
+            if !kept {
+                arg.name = self.name(Kind::Argument, arg.name);
             }
+            self.value(&mut arg.value);
         }
     }
 
     fn operation_document(&self, source: &'a str) -> Result<String, String> {
-        let mut document = parse_query::<&'a str>(source).map_err(|err| err.to_string())?;
-        for definition in &mut document.definitions {
-            match definition {
-                OperationDocDefinition::Operation(OperationDefinition::SelectionSet(set)) => {
-                    self.selection_set(set)
-                }
-                OperationDocDefinition::Operation(OperationDefinition::Query(op)) => self
-                    .operation(
-                        &mut op.name,
-                        &mut op.variable_definitions,
-                        &mut op.directives,
-                        &mut op.selection_set,
-                    ),
-                OperationDocDefinition::Operation(OperationDefinition::Mutation(op)) => self
-                    .operation(
-                        &mut op.name,
-                        &mut op.variable_definitions,
-                        &mut op.directives,
-                        &mut op.selection_set,
-                    ),
-                OperationDocDefinition::Operation(OperationDefinition::Subscription(op)) => self
-                    .operation(
-                        &mut op.name,
-                        &mut op.variable_definitions,
-                        &mut op.directives,
-                        &mut op.selection_set,
-                    ),
-                OperationDocDefinition::Fragment(fragment) => {
-                    fragment.name = self.name(Kind::Fragment, fragment.name);
-                    let TypeCondition::On(name) = &mut fragment.type_condition;
-                    *name = self.type_name(name);
-                    self.directives(&mut fragment.directives);
-                    self.selection_set(&mut fragment.selection_set);
-                }
-            }
-        }
-        Ok(document.format(&Style::default()))
-    }
-
-    fn operation(
-        &self,
-        name: &mut Option<&'a str>,
-        variables: &mut [VariableDefinition<'a, &'a str>],
-        directives: &mut [Directive<'a, &'a str>],
-        selection_set: &mut SelectionSet<'a, &'a str>,
-    ) {
-        if let Some(name) = name {
-            *name = self.name(Kind::Operation, name);
-        }
-        for variable in variables {
-            variable.name = self.name(Kind::Variable, variable.name);
-            self.type_ref(&mut variable.var_type);
-            if let Some(default) = &mut variable.default_value {
-                self.value(default);
-            }
-        }
-        self.directives(directives);
-        self.selection_set(selection_set);
+        let mut document = doc::parse(source).map_err(|err| err.to_string())?;
+        self.operation_names(&mut document);
+        Ok(print_operations(&document))
     }
 }
 
-// string values are owned by the parser, overwriting keeps their buffer
-fn rewrite(string: &mut String, with: &str) {
-    string.clear();
-    string.push_str(with);
+// the first string an argument value has, quotes off
+fn string<'v>(value: &'v Value<'_>) -> Option<std::borrow::Cow<'v, str>> {
+    match value {
+        Value::Str(raw) => Some(unquote(raw)),
+        _ => None,
+    }
+}
+
+/// Operations and fragments, two spaces of indentation, a blank line between definitions
+fn print_operations(document: &Doc<'_>) -> String {
+    let mut out = String::new();
+    for (i, def) in document.defs.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        match *def {
+            doc::Def::Op(i) => {
+                let op = &document.ops[i as usize];
+                let keyword = match op.kind {
+                    doc::OpKind::Shorthand => "",
+                    doc::OpKind::Query => "query",
+                    doc::OpKind::Mutation => "mutation",
+                    doc::OpKind::Subscription => "subscription",
+                };
+                out.push_str(keyword);
+                if let Some(name) = op.name {
+                    let _ = write!(out, " {name}");
+                }
+                let vars = document.vars(op.vars);
+                for (i, var) in vars.iter().enumerate() {
+                    out.push_str(if i == 0 { "(" } else { ", " });
+                    let _ = write!(out, "${}: {}", var.name, var.ty);
+                    if let Some(default) = &var.default {
+                        let _ = write!(out, " = {default}");
+                    }
+                }
+                if !vars.is_empty() {
+                    out.push(')');
+                }
+                print_directives(&mut out, document, op.dirs);
+                if !keyword.is_empty() {
+                    out.push(' ');
+                }
+                print_set(&mut out, document, op.set, 0);
+            }
+            doc::Def::Frag(i) => {
+                let fragment = &document.frags[i as usize];
+                let _ = write!(out, "fragment {} on {}", fragment.name, fragment.cond);
+                print_directives(&mut out, document, fragment.dirs);
+                out.push(' ');
+                print_set(&mut out, document, fragment.set, 0);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn print_set(out: &mut String, document: &Doc<'_>, set: doc::Range, depth: usize) {
+    out.push_str("{\n");
+    let indent = "  ".repeat(depth + 1);
+    for sel in document.set(set) {
+        out.push_str(&indent);
+        match *sel {
+            doc::Sel::Field(i) => {
+                let field = &document.fields[i as usize];
+                if let Some(alias) = field.alias {
+                    let _ = write!(out, "{alias}: ");
+                }
+                out.push_str(field.name);
+                let args = document.args(field.args);
+                for (i, arg) in args.iter().enumerate() {
+                    out.push_str(if i == 0 { "(" } else { ", " });
+                    let _ = write!(out, "{}: {}", arg.name, arg.value);
+                }
+                if !args.is_empty() {
+                    out.push(')');
+                }
+                print_directives(out, document, field.dirs);
+                if field.set.0 != field.set.1 {
+                    out.push(' ');
+                    print_set(out, document, field.set, depth + 1);
+                }
+            }
+            doc::Sel::Spread(i) => {
+                let spread = &document.spreads[i as usize];
+                let _ = write!(out, "...{}", spread.name);
+                print_directives(out, document, spread.dirs);
+            }
+            doc::Sel::Inline(i) => {
+                let inline = &document.inlines[i as usize];
+                out.push_str("...");
+                if let Some(cond) = inline.cond {
+                    let _ = write!(out, " on {cond}");
+                }
+                print_directives(out, document, inline.dirs);
+                out.push(' ');
+                print_set(out, document, inline.set, depth + 1);
+            }
+        }
+        out.push('\n');
+    }
+    out.push_str(&"  ".repeat(depth));
+    out.push('}');
+}
+
+fn print_directives(out: &mut String, document: &Doc<'_>, dirs: doc::Range) {
+    for dir in document.dirs(dirs) {
+        let _ = write!(out, " @{}", dir.name);
+        let args = document.args(dir.args);
+        for (i, arg) in args.iter().enumerate() {
+            out.push_str(if i == 0 { "(" } else { ", " });
+            let _ = write!(out, "{}: {}", arg.name, arg.value);
+        }
+        if !args.is_empty() {
+            out.push(')');
+        }
+    }
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -932,8 +983,8 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
-    use graphql_tools::parser::schema::{Definition, TypeDefinition};
-    use graphql_tools::parser::{parse_query, parse_schema};
+    use hive_graphql_doc::doc;
+    use hive_graphql_doc::sdl::{self, Def, Kind as TypeKind};
 
     use super::{is_kept_directive, is_spec, Anonymizer, Kind, KEPT_TYPES};
     use crate::query_planner::fast::FastSchema;
@@ -1135,51 +1186,40 @@ mod tests {
         let anonymizer = anonymizer(7);
         for path in supergraph_fixtures() {
             let sdl = std::fs::read_to_string(&path).unwrap();
-            let Ok(document) = parse_schema::<&str>(&sdl) else {
+            let Ok(document) = sdl::parse(&sdl) else {
                 continue;
             };
             // words the spec definitions use on their own, like `name` in `@join__graph(name:)`
             let mut spec_words = HashSet::new();
             let mut user_names = HashSet::new();
-            for definition in &document.definitions {
+            for definition in &document.defs {
                 match definition {
-                    Definition::DirectiveDefinition(d) if is_kept_directive(d.name) => {
+                    Def::Directive(d) if is_kept_directive(d.name) => {
                         spec_words.extend(tokens(&definition.to_string()));
                     }
-                    Definition::TypeDefinition(TypeDefinition::Enum(e))
-                        if e.name == "join__Graph" =>
-                    {
+                    Def::Type(e) if e.name == "join__Graph" => {
                         for value in &e.values {
                             user_names.insert(value.name.to_string());
-                            for directive in &value.directives {
-                                for (_, value) in &directive.arguments {
+                            for directive in &value.dirs {
+                                for (_, value) in &directive.args {
                                     user_names.extend(tokens(&value.to_string()));
                                 }
                             }
                         }
                     }
-                    Definition::TypeDefinition(t) if is_spec(type_name(t)) => {
+                    Def::Type(t) if is_spec(t.name) => {
                         spec_words.extend(tokens(&definition.to_string()));
                     }
-                    Definition::TypeDefinition(t) => {
-                        user_names.insert(type_name(t).to_string());
-                        match t {
-                            TypeDefinition::Object(o) => o.fields.iter().for_each(|f| {
+                    Def::Type(t) => {
+                        user_names.insert(t.name.to_string());
+                        if matches!(t.kind, TypeKind::Object | TypeKind::Interface) {
+                            for f in &t.fields {
                                 user_names.insert(f.name.to_string());
-                                user_names.extend(f.arguments.iter().map(|a| a.name.to_string()));
-                            }),
-                            TypeDefinition::Interface(i) => i.fields.iter().for_each(|f| {
-                                user_names.insert(f.name.to_string());
-                                user_names.extend(f.arguments.iter().map(|a| a.name.to_string()));
-                            }),
-                            TypeDefinition::Enum(e) => {
-                                user_names.extend(e.values.iter().map(|v| v.name.to_string()))
+                                user_names.extend(f.args.iter().map(|a| a.name.to_string()));
                             }
-                            TypeDefinition::InputObject(i) => {
-                                user_names.extend(i.fields.iter().map(|f| f.name.to_string()))
-                            }
-                            _ => {}
                         }
+                        user_names.extend(t.values.iter().map(|v| v.name.to_string()));
+                        user_names.extend(t.inputs.iter().map(|f| f.name.to_string()));
                     }
                     _ => {}
                 }
@@ -1222,17 +1262,6 @@ mod tests {
                 .collect();
             leaked.sort();
             assert!(leaked.is_empty(), "{}: {leaked:?} leaked", path.display());
-        }
-    }
-
-    fn type_name<'a>(definition: &TypeDefinition<'a, &'a str>) -> &'a str {
-        match definition {
-            TypeDefinition::Scalar(t) => t.name,
-            TypeDefinition::Object(t) => t.name,
-            TypeDefinition::Interface(t) => t.name,
-            TypeDefinition::Union(t) => t.name,
-            TypeDefinition::Enum(t) => t.name,
-            TypeDefinition::InputObject(t) => t.name,
         }
     }
 
@@ -1400,7 +1429,7 @@ mod tests {
         assert!(tokens(&one)
             .intersection(&tokens(&two))
             .all(|token| ["query", "ID"].contains(&token.as_str())));
-        assert!(parse_query::<String>(&one).is_ok());
+        assert!(doc::parse(&one).is_ok());
 
         let key = Anonymizer::generate_key().unwrap();
         assert_eq!(key.len(), 64);

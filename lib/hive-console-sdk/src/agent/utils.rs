@@ -256,9 +256,9 @@ impl<'a> Collector<'a> {
                     }
                 }
                 // the items are of the list's type, `[A!]!` -> `A!`
-                let item_ty = ty.and_then(|t| match t {
-                    Ty::NonNull(inner) => Some(inner.as_ref()),
-                    t => Some(t),
+                let item_ty = ty.map(|t| match t {
+                    Ty::NonNull(inner) => inner.as_ref(),
+                    t => t,
                 });
                 let item_ty = item_ty.and_then(|t| match t {
                     Ty::List(inner) => Some(inner.as_ref()),
