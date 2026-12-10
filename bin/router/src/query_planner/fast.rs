@@ -962,39 +962,13 @@ mod tests {
     use super::FastSchema;
     use crate::query_planner::tests::testkit::read_supergraph_state;
 
-    /// The bench operations plan fully, and the plans are ones the executor takes.
-    #[test]
-    fn plans_the_bench_operations() {
-        let cases = [
-            (
-                "fixture/wfg/supergraph.graphql",
-                "fixture/wfg/query-1.graphql",
-            ),
-            (
-                "fixture/wfg/supergraph.graphql",
-                "fixture/wfg/query-2.graphql",
-            ),
-            (
-                "fixture/wfg/supergraph.graphql",
-                "fixture/wfg/mutation-1.graphql",
-            ),
-            (
-                "fixture/bfg/supergraph.graphql",
-                "fixture/bfg/operation-2.graphql",
-            ),
-            (
-                "fixture/bfg/supergraph.graphql",
-                "fixture/bfg/operation-1.graphql",
-            ),
-            (
-                "../../bench/supergraph.graphql",
-                "../../bench/operation.graphql",
-            ),
-        ];
-        for (supergraph, operation) in cases {
-            let sdl = std::fs::read_to_string(supergraph).unwrap();
-            let state = read_supergraph_state(supergraph);
-            let fast = FastSchema::new(&sdl).unwrap();
+    /// The operations plan fully against `supergraph`, and the plans are ones the executor takes.
+    /// One test per supergraph, so each loads once and they run side by side.
+    fn plans_operations(supergraph: &str, operations: &[&str]) {
+        let sdl = std::fs::read_to_string(supergraph).unwrap();
+        let state = read_supergraph_state(supergraph);
+        let fast = FastSchema::new(&sdl).unwrap();
+        for operation in operations {
             let query = std::fs::read_to_string(operation).unwrap();
             let plan = fast
                 .plan(&query, &state, 0)
@@ -1002,6 +976,37 @@ mod tests {
             let plan = plan.into_executable();
             assert!(plan.schedule().fetch_count() > 0, "{operation}");
         }
+    }
+
+    #[test]
+    fn plans_the_wfg_operations() {
+        plans_operations(
+            "fixture/wfg/supergraph.graphql",
+            &[
+                "fixture/wfg/query-1.graphql",
+                "fixture/wfg/query-2.graphql",
+                "fixture/wfg/mutation-1.graphql",
+            ],
+        );
+    }
+
+    #[test]
+    fn plans_the_bfg_operations() {
+        plans_operations(
+            "fixture/bfg/supergraph.graphql",
+            &[
+                "fixture/bfg/operation-2.graphql",
+                "fixture/bfg/operation-1.graphql",
+            ],
+        );
+    }
+
+    #[test]
+    fn plans_the_bench_operation() {
+        plans_operations(
+            "../../bench/supergraph.graphql",
+            &["../../bench/operation.graphql"],
+        );
     }
 
     /// A mutation field waits for the entity call under the one before it, and shares a
