@@ -1,0 +1,196 @@
+//! SDL text of a [`Document`]: two spaces of indentation, a blank line between definitions
+
+use super::*;
+use std::fmt::{self, Display, Formatter, Write};
+
+impl Display for Document<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        for (i, def) in self.defs.iter().enumerate() {
+            if i > 0 {
+                f.write_str("\n")?;
+            }
+            match def {
+                Def::Schema(s) => schema(f, s)?,
+                Def::Type(t) => type_def(f, t)?,
+                Def::Directive(d) => directive_def(f, d)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn desc(f: &mut Formatter<'_>, desc: Option<&str>, indent: &str) -> fmt::Result {
+    match desc {
+        Some(d) => writeln!(f, "{indent}{d}"),
+        None => Ok(()),
+    }
+}
+
+fn extend(f: &mut Formatter<'_>, extend: bool) -> fmt::Result {
+    if extend {
+        f.write_str("extend ")?;
+    }
+    Ok(())
+}
+
+fn schema(f: &mut Formatter<'_>, s: &SchemaDef<'_>) -> fmt::Result {
+    desc(f, s.desc, "")?;
+    extend(f, s.extend)?;
+    f.write_str("schema")?;
+    dirs(f, &s.dirs)?;
+    if !s.ops.is_empty() {
+        f.write_str(" {\n")?;
+        for (op, ty) in &s.ops {
+            writeln!(f, "  {op}: {ty}")?;
+        }
+        f.write_str("}")?;
+    }
+    f.write_str("\n")
+}
+
+fn type_def(f: &mut Formatter<'_>, t: &TypeDef<'_>) -> fmt::Result {
+    desc(f, t.desc, "")?;
+    extend(f, t.extend)?;
+    let word = match t.kind {
+        Kind::Scalar => "scalar",
+        Kind::Object => "type",
+        Kind::Interface => "interface",
+        Kind::Union => "union",
+        Kind::Enum => "enum",
+        Kind::InputObject => "input",
+    };
+    write!(f, "{word} {}", t.name)?;
+    for (i, iface) in t.interfaces.iter().enumerate() {
+        f.write_str(if i == 0 { " implements " } else { " & " })?;
+        f.write_str(iface)?;
+    }
+    dirs(f, &t.dirs)?;
+    match t.kind {
+        Kind::Object | Kind::Interface if !t.fields.is_empty() => {
+            f.write_str(" {\n")?;
+            for field in &t.fields {
+                desc(f, field.desc, "  ")?;
+                write!(f, "  {}", field.name)?;
+                args(f, &field.args)?;
+                write!(f, ": {}", field.ty)?;
+                dirs(f, &field.dirs)?;
+                f.write_str("\n")?;
+            }
+            f.write_str("}")?;
+        }
+        Kind::Union if !t.members.is_empty() => {
+            f.write_str(" = ")?;
+            f.write_str(&t.members.join(" | "))?;
+        }
+        Kind::Enum if !t.values.is_empty() => {
+            f.write_str(" {\n")?;
+            for v in &t.values {
+                desc(f, v.desc, "  ")?;
+                write!(f, "  {}", v.name)?;
+                dirs(f, &v.dirs)?;
+                f.write_str("\n")?;
+            }
+            f.write_str("}")?;
+        }
+        Kind::InputObject if !t.inputs.is_empty() => {
+            f.write_str(" {\n")?;
+            for v in &t.inputs {
+                desc(f, v.desc, "  ")?;
+                f.write_str("  ")?;
+                input_value(f, v)?;
+                f.write_str("\n")?;
+            }
+            f.write_str("}")?;
+        }
+        _ => {}
+    }
+    f.write_str("\n")
+}
+
+fn directive_def(f: &mut Formatter<'_>, d: &DirectiveDef<'_>) -> fmt::Result {
+    desc(f, d.desc, "")?;
+    write!(f, "directive @{}", d.name)?;
+    args(f, &d.args)?;
+    if d.repeatable {
+        f.write_str(" repeatable")?;
+    }
+    writeln!(f, " on {}", d.locations.join(" | "))
+}
+
+fn args(f: &mut Formatter<'_>, args: &[InputValue<'_>]) -> fmt::Result {
+    if args.is_empty() {
+        return Ok(());
+    }
+    f.write_char('(')?;
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        // a described argument goes on its own line, like graphql-tools does
+        if let Some(d) = a.desc {
+            write!(f, "\n    {d}\n    ")?;
+        }
+        input_value(f, a)?;
+    }
+    f.write_char(')')
+}
+
+fn input_value(f: &mut Formatter<'_>, v: &InputValue<'_>) -> fmt::Result {
+    write!(f, "{}: {}", v.name, v.ty)?;
+    if let Some(d) = &v.default {
+        f.write_str(" = ")?;
+        value(f, d)?;
+    }
+    dirs(f, &v.dirs)
+}
+
+fn dirs(f: &mut Formatter<'_>, dirs: &[Dir<'_>]) -> fmt::Result {
+    for d in dirs {
+        write!(f, " @{}", d.name)?;
+        if d.args.is_empty() {
+            continue;
+        }
+        f.write_char('(')?;
+        for (i, (name, v)) in d.args.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{name}: ")?;
+            value(f, v)?;
+        }
+        f.write_char(')')?;
+    }
+    Ok(())
+}
+
+pub(super) fn value(f: &mut Formatter<'_>, v: &Value<'_>) -> fmt::Result {
+    match v {
+        Value::Var(n) => write!(f, "${n}"),
+        Value::Int(n) => write!(f, "{n}"),
+        Value::Float(n) => write!(f, "{n:?}"),
+        Value::Str(raw) | Value::Enum(raw) => f.write_str(raw),
+        Value::Bool(b) => write!(f, "{b}"),
+        Value::Null => f.write_str("null"),
+        Value::List(items) => {
+            f.write_char('[')?;
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                value(f, item)?;
+            }
+            f.write_char(']')
+        }
+        Value::Object(fields) => {
+            f.write_char('{')?;
+            for (i, (name, item)) in fields.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{name}: ")?;
+                value(f, item)?;
+            }
+            f.write_char('}')
+        }
+    }
+}

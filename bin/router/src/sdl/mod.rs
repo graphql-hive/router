@@ -1,0 +1,208 @@
+//! Schema documents (SDL), read with the planner's lexer. Everything borrows from the text it
+//! was read from, see [`Schema`] for one that holds its text.
+
+mod parse;
+mod print;
+
+pub use crate::query_planner::planner::doc::{Ty, Value};
+pub use parse::parse;
+
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Document<'a> {
+    pub defs: Vec<Def<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Def<'a> {
+    Schema(SchemaDef<'a>),
+    Type(TypeDef<'a>),
+    Directive(DirectiveDef<'a>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Scalar,
+    Object,
+    Interface,
+    Union,
+    Enum,
+    InputObject,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SchemaDef<'a> {
+    /// raw string token, quotes included
+    pub desc: Option<&'a str>,
+    pub extend: bool,
+    pub dirs: Vec<Dir<'a>>,
+    /// (`query` / `mutation` / `subscription`, type name)
+    pub ops: Vec<(&'a str, &'a str)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeDef<'a> {
+    pub desc: Option<&'a str>,
+    pub extend: bool,
+    pub kind: Kind,
+    pub name: &'a str,
+    pub interfaces: Vec<&'a str>,
+    pub dirs: Vec<Dir<'a>>,
+    /// objects and interfaces
+    pub fields: Vec<Field<'a>>,
+    /// unions
+    pub members: Vec<&'a str>,
+    /// enums
+    pub values: Vec<EnumValue<'a>>,
+    /// input objects
+    pub inputs: Vec<InputValue<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field<'a> {
+    pub desc: Option<&'a str>,
+    pub name: &'a str,
+    pub args: Vec<InputValue<'a>>,
+    pub ty: Ty,
+    pub dirs: Vec<Dir<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputValue<'a> {
+    pub desc: Option<&'a str>,
+    pub name: &'a str,
+    pub ty: Ty,
+    pub default: Option<Value<'a>>,
+    pub dirs: Vec<Dir<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnumValue<'a> {
+    pub desc: Option<&'a str>,
+    pub name: &'a str,
+    pub dirs: Vec<Dir<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dir<'a> {
+    pub name: &'a str,
+    pub args: Vec<(&'a str, Value<'a>)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectiveDef<'a> {
+    pub desc: Option<&'a str>,
+    pub name: &'a str,
+    pub args: Vec<InputValue<'a>>,
+    pub repeatable: bool,
+    pub locations: Vec<&'a str>,
+}
+
+impl<'a> Dir<'a> {
+    pub fn arg(&self, name: &str) -> Option<&Value<'a>> {
+        self.args.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
+    }
+}
+
+impl<'a> Document<'a> {
+    pub fn types(&self) -> impl Iterator<Item = &TypeDef<'a>> {
+        self.defs.iter().filter_map(|d| match d {
+            Def::Type(t) => Some(t),
+            _ => None,
+        })
+    }
+}
+
+/// The text of a string token: quotes off, escapes and block indentation worked out
+pub fn unquote(raw: &str) -> std::borrow::Cow<'_, str> {
+    crate::pipeline::validation::fast::fmt::unquote(raw)
+}
+
+/// A schema document together with the text it borrows from
+pub struct Schema {
+    // before `src`: dropped first
+    doc: Document<'static>,
+    src: Arc<str>,
+}
+
+impl Schema {
+    pub fn parse(src: Arc<str>) -> Result<Self, String> {
+        // SAFETY: the document points only into `src`'s heap bytes, which never move and live
+        // as long as `self`. `doc()` hands it out with `self`'s lifetime, never `'static`
+        let text: &'static str = unsafe { &*(src.as_ref() as *const str) };
+        Ok(Schema {
+            doc: parse(text)?,
+            src,
+        })
+    }
+
+    pub fn doc(&self) -> &Document<'_> {
+        &self.doc
+    }
+
+    pub fn text(&self) -> &str {
+        &self.src
+    }
+}
+
+impl std::fmt::Debug for Schema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Schema").field(&self.src.len()).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use graphql_tools::parser::parse_schema;
+
+    /// Every schema in the repo's fixtures reads the same as graphql-tools reads it, and our
+    /// printed text reads back to the same document
+    #[test]
+    fn same_as_graphql_tools() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let mut files = Vec::new();
+        for dir in [
+            "bin/router/fixture",
+            "e2e",
+            "lib/graphql-tools/src/parser/tests/schemas",
+        ] {
+            collect(&std::path::Path::new(root).join(dir), &mut files);
+        }
+        let mut checked = 0;
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let Ok(theirs) = parse_schema::<String>(&text) else {
+                continue;
+            };
+            let ours = super::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let printed = ours.to_string();
+            assert_eq!(
+                parse_schema::<String>(&printed).unwrap().to_string(),
+                theirs.to_string(),
+                "{}",
+                path.display()
+            );
+            assert_eq!(super::parse(&printed).unwrap(), ours, "{}", path.display());
+            checked += 1;
+        }
+        assert!(checked > 150, "only {checked} schemas");
+    }
+
+    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect(&p, out);
+            // the multi-MB bench supergraphs take too long in a debug build
+            } else if p.extension().is_some_and(|x| x == "graphql")
+                && e.metadata().is_ok_and(|m| m.len() < 1_000_000)
+            {
+                out.push(p);
+            }
+        }
+    }
+}

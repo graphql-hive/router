@@ -680,7 +680,7 @@ impl<'a> P<'a> {
 }
 
 // graphql-tools number checks, same acceptance
-fn number(t: &str) -> Option<Value<'_>> {
+pub(crate) fn number(t: &str) -> Option<Value<'_>> {
     let real = t.find('.');
     let exp = t.find(['e', 'E']);
     if real.is_none() && exp.is_none() {
@@ -731,7 +731,7 @@ fn check_float(v: &str, exp: Option<usize>, real: Option<usize>) -> bool {
 }
 
 // The escapes graphql-tools refuses, checked without building the string.
-fn check_string(raw: &str) -> Result<(), String> {
+pub(crate) fn check_string(raw: &str) -> Result<(), String> {
     if raw.len() < 2 || !raw.ends_with('"') || raw.contains('\n') {
         return Err("unterminated string value".into());
     }
