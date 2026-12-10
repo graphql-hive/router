@@ -952,7 +952,9 @@ impl<'a> Incremental<'a> {
         let failed = failed_places(run);
         found
             .iter()
-            .filter(|f| f.field.is_none() || !explained(f, &paths, &failed))
+            .filter(|f| {
+                f.field.is_none() || !explained(&f.path, f.objects.iter().copied(), &paths, &failed)
+            })
             .map(|f| f.error(run))
             .collect()
     }
