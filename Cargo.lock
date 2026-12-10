@@ -4682,7 +4682,7 @@ dependencies = [
 
 [[package]]
 name = "node-addon"
-version = "0.0.63"
+version = "0.0.64"
 dependencies = [
  "graphql-tools",
  "hive-router",
