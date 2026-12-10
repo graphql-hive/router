@@ -420,95 +420,66 @@ mod http_tests {
             "expected no requests to products subgraph"
         );
 
-        insta::assert_snapshot!(body, @r###"
+        insta::assert_snapshot!(body, @r#"
         {
           "extensions": {
             "queryPlan": {
-              "kind": "QueryPlan",
-              "node": {
-                "kind": "Sequence",
-                "nodes": [
-                  {
-                    "kind": "Fetch",
-                    "operation": "{topProducts{__typename name price upc}}",
-                    "operationKind": "query",
-                    "serviceName": "products"
-                  },
-                  {
-                    "kind": "Flatten",
-                    "node": {
-                      "kind": "Fetch",
-                      "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{author{__typename id}}}}}",
-                      "operationKind": "query",
-                      "requires": [
-                        {
-                          "kind": "InlineFragment",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "__typename"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "upc"
-                            }
-                          ],
-                          "typeCondition": "Product"
-                        }
+              "fetches": [
+                {
+                  "after": [],
+                  "id": 0,
+                  "kind": "Root",
+                  "operation": "{topProducts{name price __typename upc}}",
+                  "operationKind": "query",
+                  "subgraph": "products",
+                  "variables": []
+                },
+                {
+                  "after": [
+                    0
+                  ],
+                  "calls": [
+                    {
+                      "merge": [
+                        "topProducts.@"
                       ],
-                      "serviceName": "reviews"
-                    },
-                    "path": [
-                      {
-                        "Field": "topProducts"
-                      },
-                      "@"
-                    ]
-                  },
-                  {
-                    "kind": "Flatten",
-                    "node": {
-                      "kind": "Fetch",
-                      "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-                      "operationKind": "query",
-                      "requires": [
-                        {
-                          "kind": "InlineFragment",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "__typename"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "id"
-                            }
-                          ],
-                          "typeCondition": "User"
-                        }
+                      "representations": "{...on Product{__typename upc}}",
+                      "selection": "{...on Product{reviews{author{__typename id}}}}"
+                    }
+                  ],
+                  "id": 1,
+                  "kind": "Entities",
+                  "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{author{__typename id}}}}}",
+                  "subgraph": "reviews",
+                  "variables": []
+                },
+                {
+                  "after": [
+                    1
+                  ],
+                  "calls": [
+                    {
+                      "merge": [
+                        "topProducts.@.reviews.@.author"
                       ],
-                      "serviceName": "accounts"
-                    },
-                    "path": [
-                      {
-                        "Field": "topProducts"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "author"
-                      }
-                    ]
-                  }
-                ]
-              }
+                      "representations": "{...on User{__typename id}}",
+                      "selection": "{...on User{name}}"
+                    }
+                  ],
+                  "id": 2,
+                  "kind": "Entities",
+                  "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}}",
+                  "subgraph": "accounts",
+                  "variables": []
+                }
+              ],
+              "kind": "FetchPlan",
+              "variables": [],
+              "version": 1
             }
           }
         }
-        "###);
+        "#);
     }
 
     #[ntex::test]

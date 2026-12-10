@@ -591,9 +591,8 @@ async fn websocket_deferred_operation_can_be_cancelled() {
 }
 
 #[ntex::test]
-/// Showing the plan of a deferred operation shows its deferred fetches in `Defer` nodes, and
-/// the parts still come
-async fn exposed_plan_shows_defer_nodes() {
+/// Showing the plan of a deferred operation lists each deferred part, and the parts still come
+async fn exposed_plan_shows_defer_parts() {
     let setup = start_full(
         "supergraph.graphql",
         None,
@@ -615,10 +614,10 @@ async fn exposed_plan_shows_defer_nodes() {
         .await;
     assert!(response.status().is_success());
     let body = response.string_body().await;
-    assert!(body.contains(r#""kind":"Defer""#), "{body}");
+    assert!(body.contains(r#""kind":"FetchPlan""#), "{body}");
     assert!(body.contains(r#""label":"reviews""#), "{body}");
     assert!(
-        body.contains(r#""subselection":"{ topProducts(first: 1) { upc } }""#),
+        body.contains(r#""selection":"{ reviews { body } }""#),
         "{body}"
     );
     assert!(body.contains(r#""reviews":[{"body""#), "{body}");

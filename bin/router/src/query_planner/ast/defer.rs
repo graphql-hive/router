@@ -129,10 +129,8 @@ pub struct DeferPart {
     pub reads_from: Vec<DeferId>,
 }
 
-/// What each part delivers, as the `subselection` text of the `Defer` nodes in an exposed
-/// plan. Only [`defer_display_plan`] reads it, running the plan never does.
-///
-/// [`defer_display_plan`]: crate::query_planner::planner::plan_nodes::defer::defer_display_plan
+/// What each part delivers, the `selection` of each deferred part in an exposed plan. Running
+/// the plan never reads it.
 #[derive(Debug, Default)]
 pub struct DeferDisplay {
     /// The primary part's fields. `None` when everything is deferred.

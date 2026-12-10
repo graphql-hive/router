@@ -1,176 +1,81 @@
 ---
 source: bin/router/src/query_planner/fast.rs
-assertion_line: 1169
 expression: "show(r#\"{ topProducts { upc ... @defer(label: \"reviews\") { reviews { body author { id ... @defer(label: \"author\") { name } } } } } }\"#)"
 ---
-QueryPlan {
-  Defer {
-    Primary {
-      { topProducts { upc } }:
-      Fetch(service: "products", id: 1) {
-        {topProducts{__typename upc}}
-      },
-    }, [
-      Deferred(depends: [1], path: "topProducts.@", label: "reviews") {
-        Defer {
-          Primary {
-            { reviews { body author { id } } }:
-            Flatten(path: "topProducts.@") {
-              Fetch(service: "reviews", id: 2) {
-                {
-                  ... on Product {
-                    __typename
-                    upc
-                  }
-                } =>
-                query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{body author{__typename id}}}}}
-              },
-            },
-          }, [
-            Deferred(depends: [2], path: "topProducts.@.reviews.@.author", label: "author") {
-              { name }:
-              Flatten(path: "topProducts.@.reviews.@.author") {
-                Fetch(service: "accounts", id: 3) {
-                  {
-                    ... on User {
-                      __typename
-                      id
-                    }
-                  } =>
-                  query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}
-                },
-              },
-            },
-          ]
-        },
-      },
-    ]
-  },
-},
-
 {
-  "kind": "QueryPlan",
-  "node": {
-    "kind": "Defer",
-    "primary": {
-      "subselection": "{ topProducts { upc } }",
-      "node": {
-        "kind": "Fetch",
-        "id": 1,
-        "serviceName": "products",
-        "operationKind": "query",
-        "operation": "{topProducts{__typename upc}}"
-      }
+  "kind": "FetchPlan",
+  "version": 1,
+  "variables": [],
+  "fetches": [
+    {
+      "id": 0,
+      "kind": "Root",
+      "subgraph": "products",
+      "operationKind": "query",
+      "after": [],
+      "variables": [],
+      "operation": "{topProducts{upc __typename}}"
     },
-    "deferred": [
-      {
-        "depends": [
-          {
-            "id": "1"
-          }
-        ],
-        "label": "reviews",
-        "queryPath": [
-          "topProducts",
-          "@"
-        ],
-        "node": {
-          "kind": "Defer",
-          "primary": {
-            "subselection": "{ reviews { body author { id } } }",
-            "node": {
-              "kind": "Flatten",
-              "path": [
-                {
-                  "Field": "topProducts"
-                },
-                "@"
-              ],
-              "node": {
-                "kind": "Fetch",
-                "id": 2,
-                "serviceName": "reviews",
-                "operationKind": "query",
-                "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{body author{__typename id}}}}}",
-                "requires": [
-                  {
-                    "kind": "InlineFragment",
-                    "typeCondition": "Product",
-                    "selections": [
-                      {
-                        "kind": "Field",
-                        "name": "__typename"
-                      },
-                      {
-                        "kind": "Field",
-                        "name": "upc"
-                      }
-                    ]
-                  }
-                ]
-              }
-            }
-          },
-          "deferred": [
-            {
-              "depends": [
-                {
-                  "id": "2",
-                  "deferLabel": "reviews"
-                }
-              ],
-              "label": "author",
-              "queryPath": [
-                "topProducts",
-                "@",
-                "reviews",
-                "@",
-                "author"
-              ],
-              "subselection": "{ name }",
-              "node": {
-                "kind": "Flatten",
-                "path": [
-                  {
-                    "Field": "topProducts"
-                  },
-                  "@",
-                  {
-                    "Field": "reviews"
-                  },
-                  "@",
-                  {
-                    "Field": "author"
-                  }
-                ],
-                "node": {
-                  "kind": "Fetch",
-                  "id": 3,
-                  "serviceName": "accounts",
-                  "operationKind": "query",
-                  "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "User",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "id"
-                        }
-                      ]
-                    }
-                  ]
-                }
-              }
-            }
-          ]
+    {
+      "id": 1,
+      "kind": "Entities",
+      "subgraph": "reviews",
+      "after": [
+        0
+      ],
+      "defer": 0,
+      "calls": [
+        {
+          "merge": [
+            "topProducts.@"
+          ],
+          "representations": "{...on Product{__typename upc}}",
+          "selection": "{...on Product{reviews{body author{id __typename}}}}"
         }
-      }
-    ]
-  }
+      ],
+      "variables": [],
+      "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{body author{id __typename}}}}}"
+    },
+    {
+      "id": 2,
+      "kind": "Entities",
+      "subgraph": "accounts",
+      "after": [
+        1
+      ],
+      "defer": 1,
+      "calls": [
+        {
+          "merge": [
+            "topProducts.@.reviews.@.author"
+          ],
+          "representations": "{...on User{__typename id}}",
+          "selection": "{...on User{name}}"
+        }
+      ],
+      "variables": [],
+      "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}}"
+    }
+  ],
+  "defers": [
+    {
+      "id": 0,
+      "label": "reviews",
+      "path": "topProducts.@",
+      "selection": "{ reviews { body author { id } } }",
+      "fetches": [
+        1
+      ]
+    },
+    {
+      "id": 1,
+      "label": "author",
+      "parent": 0,
+      "path": "topProducts.@.reviews.@.author",
+      "selection": "{ name }",
+      "fetches": [
+        2
+      ]
+    }
+  ]
 }

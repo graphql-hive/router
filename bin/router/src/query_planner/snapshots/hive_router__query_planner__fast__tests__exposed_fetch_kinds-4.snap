@@ -1,0 +1,46 @@
+---
+source: bin/router/src/query_planner/fast.rs
+expression: "show(\"fixture/tests/context-basic.supergraph.graphql\",\n\"{ account { txs { fromInterface } } }\",)"
+---
+{
+  "kind": "FetchPlan",
+  "version": 1,
+  "variables": [],
+  "fetches": [
+    {
+      "id": 0,
+      "kind": "Root",
+      "subgraph": "a",
+      "operationKind": "query",
+      "after": [],
+      "variables": [],
+      "operation": "{account{txs{__typename id} __typename currency}}"
+    },
+    {
+      "id": 1,
+      "kind": "Entities",
+      "subgraph": "a",
+      "after": [
+        0
+      ],
+      "calls": [
+        {
+          "merge": [
+            "account.txs.@"
+          ],
+          "representations": "{...on Transaction{__typename id}}",
+          "selection": "{...on Transaction{fromInterface(code:$__context_0)}}",
+          "context": [
+            {
+              "variable": "__context_0",
+              "path": "account",
+              "selection": "currency"
+            }
+          ]
+        }
+      ],
+      "variables": [],
+      "operation": "query($representations:[_Any!]!,$__context_0:String){_entities(representations:$representations){...on Transaction{fromInterface(code:$__context_0)}}}"
+    }
+  ]
+}

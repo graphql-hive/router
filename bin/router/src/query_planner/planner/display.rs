@@ -733,3 +733,297 @@ fn value(out: &mut String, lx: &mut Lex) {
         }
     }
 }
+
+// The plan for tools (`extensions.queryPlan`): the same requests as the text above, as a
+// flat list of fetches. Each says what it waits for, so there are no sequence or parallel
+// nodes: fetches with nothing between them run together.
+
+/// `extensions.queryPlan`. Its fields are a public format: add to it, don't change them.
+/// Selections (`selection`, `representations`) are a selection set with its braces, so each
+/// parses as an operation.
+#[derive(serde::Serialize)]
+pub struct FetchPlan {
+    pub kind: &'static str,
+    pub version: u32,
+    pub variables: Vec<PlanVariable>,
+    pub fetches: Vec<PlanFetch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub defers: Vec<PlanDefer>,
+}
+
+/// A client variable some fetch sends, typed as the client declares it
+#[derive(serde::Serialize)]
+pub struct PlanVariable {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanFetch {
+    pub id: u32,
+    /// `Root`: an operation on the subgraph's root type. `Path`: root fields asked for under a
+    /// path of the response. `Entities`: `_entities` calls.
+    pub kind: &'static str,
+    pub subgraph: String,
+    /// `query`, `mutation` or `subscription`, for a `Root` fetch
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_kind: Option<&'static str>,
+    /// the fetches this one waits for
+    pub after: Vec<u32>,
+    /// the deferred part it belongs to (`defers[].id`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer: Option<u32>,
+    /// where a `Path` fetch's data goes
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
+    /// an `Entities` fetch's `_entities` calls, one per alias
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<PlanCall>,
+    /// the client's variables it sends
+    pub variables: Vec<String>,
+    /// the operation, as the subgraph gets it
+    pub operation: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct PlanCall {
+    /// where the entities come from, and where their data goes
+    pub merge: Vec<String>,
+    /// what each representation holds: `{...on T{__typename key}}`
+    pub representations: String,
+    /// what's asked for the entities
+    pub selection: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<PlanContext>,
+}
+
+/// A `@fromContext` argument: the value at `selection` of the object at `path`
+#[derive(serde::Serialize)]
+pub struct PlanContext {
+    pub variable: String,
+    pub path: String,
+    pub selection: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct PlanDefer {
+    pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// the client's `@defer(if:)` variable
+    #[serde(rename = "if", skip_serializing_if = "Option::is_none")]
+    pub if_variable: Option<String>,
+    /// the deferred part it's nested in
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u32>,
+    /// the object the deferred fragment is on
+    pub path: String,
+    /// what the part delivers, without the parts nested in it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    pub fetches: Vec<u32>,
+}
+
+/// What the plan doesn't know about a `@defer`, by `Plan::defers` index
+pub struct DeferInfo {
+    pub label: Option<String>,
+    pub if_variable: Option<String>,
+    pub selection: Option<String>,
+}
+
+/// The plan as `extensions.queryPlan`. `defers` is `None` when `@defer` runs as plain
+/// fetches: then no part shows.
+pub fn fetch_plan(p: &Plan, reqs: &[Request], defers: Option<&[DeferInfo]>) -> FetchPlan {
+    let mut d = Out {
+        out: String::new(),
+        tmp: String::new(),
+        after: Vec::new(),
+        req_of: vec![NONE; p.fetches.len()],
+    };
+    for (i, r) in reqs.iter().enumerate() {
+        for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
+            d.req_of[f as usize] = i as u32;
+        }
+    }
+    let fetches = reqs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| d.fetch(p, i, r, defers.is_some()))
+        .collect();
+    let defers = defers.unwrap_or_default();
+    let defers = p
+        .defers
+        .iter()
+        .zip(defers)
+        .enumerate()
+        .map(|(id, (x, info))| PlanDefer {
+            id: id as u32,
+            label: info.label.clone(),
+            if_variable: info.if_variable.clone(),
+            parent: (x.parent != NONE).then_some(x.parent),
+            path: d.path_string(p, x.path),
+            selection: info.selection.clone(),
+            fetches: (0..reqs.len() as u32)
+                .filter(|&i| reqs[i as usize].defer == id as u32)
+                .collect(),
+        })
+        .collect();
+    FetchPlan {
+        kind: "FetchPlan",
+        version: 1,
+        variables: plan_variables(p, reqs),
+        fetches,
+        defers,
+    }
+}
+
+impl Out {
+    fn path_string(&mut self, p: &Plan, path: u32) -> String {
+        self.out.clear();
+        self.path(p, path);
+        std::mem::take(&mut self.out)
+    }
+
+    fn fetch(&mut self, p: &Plan, i: usize, r: &Request, defers: bool) -> PlanFetch {
+        self.after(p, i, r);
+        let first = &p.fetches[r.aliases[0].fetches[0] as usize];
+        let text = r.text.as_str();
+        let mut variables = Vec::new();
+        for_var_defs(text, |name, _| {
+            let client =
+                p.op.vars
+                    .iter()
+                    .any(|(m, _)| p.op.text(*m).trim_start_matches('$') == name);
+            if client {
+                variables.push(name.to_string());
+            }
+        });
+        let mut fetch = PlanFetch {
+            id: i as u32,
+            kind: "Root",
+            subgraph: p.s.sg_names[r.sg as usize].to_string(),
+            operation_kind: None,
+            after: self.after.clone(),
+            defer: (defers && r.defer != NONE).then_some(r.defer),
+            merge: None,
+            calls: Vec::new(),
+            variables,
+            operation: r.text.clone(),
+        };
+        if r.entity {
+            fetch.kind = "Entities";
+            fetch.calls = (0..r.aliases.len())
+                .map(|j| {
+                    let alias = (r.aliases.len() > 1).then_some(j);
+                    self.call(p, &r.aliases[j].fetches, text, alias)
+                })
+                .collect();
+        } else if first.query {
+            fetch.kind = "Path";
+            fetch.merge = Some(self.path_string(p, first.path));
+        } else {
+            fetch.operation_kind = Some(if p.op.subscription {
+                "subscription"
+            } else if p.op.mutation {
+                "mutation"
+            } else {
+                "query"
+            });
+        }
+        fetch
+    }
+
+    /// One `_entities` call, as `alias` above writes it
+    fn call(&mut self, p: &Plan, fetches: &[u32], text: &str, alias: Option<usize>) -> PlanCall {
+        let mut merge: Vec<String> = Vec::new();
+        for &f in fetches {
+            let path = self.path_string(p, p.fetches[f as usize].path);
+            if !merge.contains(&path) {
+                merge.push(path);
+            }
+        }
+        let mut reps = String::new();
+        let mut context = Vec::new();
+        for &f in fetches {
+            let x = &p.fetches[f as usize];
+            for r in &x.reps {
+                for &t in r.types() {
+                    let at = reps.len();
+                    if at > 0 {
+                        reps.push(' ');
+                    }
+                    let _ = write!(reps, "...on {}{{__typename ", p.s.type_name(t));
+                    push_key(&mut reps, p, &p.s.ty(r.ty).keys[r.key as usize].sel);
+                    for q in &r.reqs {
+                        reps.push(' ');
+                        push_key(&mut reps, p, &p.s.requires[&(*q, x.sg)]);
+                        // a field with only `@fromContext` arguments requires nothing
+                        if reps.ends_with(' ') {
+                            reps.pop();
+                        }
+                    }
+                    reps.push('}');
+                    // the same representation from another fetch of the call
+                    let new = reps[at..].trim_start().to_string();
+                    if reps[..at].contains(&new) {
+                        reps.truncate(at);
+                    }
+                }
+            }
+            for (k, &(fd, j, anc)) in x.ctx.iter().enumerate() {
+                let a = &p.s.ctx_args[&(fd, x.sg)][j as usize];
+                let mut selection = String::new();
+                push_key(&mut selection, p, &a.sel);
+                context.push(PlanContext {
+                    variable: p.ctx_name(f, k),
+                    path: self.path_string(p, anc),
+                    selection,
+                });
+            }
+        }
+        let selection = entities_at(text, alias)
+            .and_then(|at| {
+                let end = crate::fast_exec::program::matching(&text[at + 1..], b'{', b'}')?;
+                Some(text[at..at + 1 + end + 1].to_string())
+            })
+            .unwrap_or_default();
+        PlanCall {
+            merge,
+            representations: format!("{{{reps}}}"),
+            selection,
+            context,
+        }
+    }
+}
+
+/// The client's variables any request sends, as `variables` above lists them
+fn plan_variables(p: &Plan, reqs: &[Request]) -> Vec<PlanVariable> {
+    let mut out = Vec::new();
+    for (name, _) in &p.op.vars {
+        let name = p.op.text(*name).trim_start_matches('$');
+        let Some((r, at)) = reqs
+            .iter()
+            .find_map(|r| var_def(&r.text, name).map(|at| (r, at)))
+        else {
+            continue;
+        };
+        let mut decl = String::new();
+        write_decl(&mut decl, &r.text, at);
+        // `$name: Type = default`
+        let rest = &decl[name.len() + 3..];
+        let (ty, default) = match rest.split_once(" = ") {
+            Some((ty, default)) => (ty, Some(default.to_string())),
+            None => (rest, None),
+        };
+        out.push(PlanVariable {
+            name: name.to_string(),
+            ty: ty.to_string(),
+            default,
+        });
+    }
+    out
+}

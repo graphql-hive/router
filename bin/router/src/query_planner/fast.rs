@@ -9,8 +9,7 @@ use crate::query_planner::ast::defer::{
     DeferDisplay, DeferId, DeferLayout, DeferPart, PartPathSegment,
 };
 use crate::query_planner::planner::lex::push_min;
-use crate::query_planner::planner::plan_nodes::defer::defer_display_plan;
-use crate::query_planner::planner::{cond, op, plan, print, schema};
+use crate::query_planner::planner::{cond, display, op, plan, print, schema};
 use graphql_tools::parser::query as parser;
 
 use crate::pipeline::progressive_override::RequestOverrideContext;
@@ -235,14 +234,28 @@ impl FastSchema {
         denied: Option<op::Denied<'_>>,
         rejected: &[u32],
         parsed: Option<&super::planner::doc::Parsed>,
-    ) -> Result<QueryPlan, String> {
+    ) -> Result<display::FetchPlan, String> {
         let args = (query, name, labels, flat_defer, denied, rejected, parsed);
-        self.with_plan(supergraph, args, &|_| usize::MAX, |_, p, _, plan| {
-            let plan = plan.into_executable(supergraph);
-            if flat_defer || p.defers.is_empty() {
-                return plan;
+        self.with_plan(supergraph, args, &|_| usize::MAX, |_, p, reqs, _| {
+            if flat_defer {
+                return display::fetch_plan(p, reqs, None);
             }
-            defer_display_plan(&plan, &defer_layout(p))
+            let selections = defer_layout(p).display.parts;
+            let defers: Vec<display::DeferInfo> = p
+                .defers
+                .iter()
+                .zip(selections)
+                .map(|(d, selection)| {
+                    let (label, if_variable) =
+                        defer_dir(p.op.text(frag_dirs(p.op, d.inline))).unwrap_or_default();
+                    display::DeferInfo {
+                        label: label.map(String::from),
+                        if_variable: if_variable.map(|v| v.trim_start_matches('$').to_string()),
+                        selection,
+                    }
+                })
+                .collect();
+            display::fetch_plan(p, reqs, Some(&defers))
         })
     }
 
@@ -1176,8 +1189,7 @@ mod tests {
         ));
     }
 
-    /// A plan with `@defer` shows its deferred fetches in `Defer` nodes, with what each part
-    /// delivers and the fetches it waits for
+    /// A plan with `@defer` lists each deferred part with what it delivers and its fetches
     #[test]
     fn exposed_defer_plan() {
         let path = "../../bench/supergraph.graphql";
@@ -1187,7 +1199,7 @@ mod tests {
             let plan = fast
                 .exposed_plan(query, None, &state, 0, false, None, &[], None)
                 .unwrap();
-            format!("{plan}\n{}", sonic_rs::to_string_pretty(&plan).unwrap())
+            sonic_rs::to_string_pretty(&plan).unwrap()
         };
         insta::assert_snapshot!(show(
             r#"{ topProducts { upc ... @defer(label: "reviews") { reviews { body } } } }"#
@@ -1218,6 +1230,36 @@ mod tests {
         insta::assert_snapshot!(show(
             "fixture/tests/simple-interface-object.supergraph.graphql",
             "{ users { id username } }",
+        ));
+    }
+
+    /// `extensions.queryPlan` for each kind of fetch: variables, a subscription, a mutation, a
+    /// `@fromContext` argument
+    #[test]
+    fn exposed_fetch_kinds() {
+        let show = |path: &str, query: &str| {
+            let fast = FastSchema::new(std::fs::read_to_string(path).unwrap()).unwrap();
+            let state = read_supergraph_state(path);
+            let plan = fast
+                .exposed_plan(query, None, &state, 0, false, None, &[], None)
+                .unwrap();
+            sonic_rs::to_string_pretty(&plan).unwrap()
+        };
+        insta::assert_snapshot!(show(
+            "../../bench/supergraph.graphql",
+            "query ($first: Int = 2) { topProducts(first: $first) { upc inStock } }",
+        ));
+        insta::assert_snapshot!(show(
+            "../../e2e/supergraph.graphql",
+            "subscription { reviewAdded { body product { name } } }",
+        ));
+        insta::assert_snapshot!(show(
+            "../../e2e/supergraph.graphql",
+            "mutation ($file: Upload) { upload(file: $file) }",
+        ));
+        insta::assert_snapshot!(show(
+            "fixture/tests/context-basic.supergraph.graphql",
+            "{ account { txs { fromInterface } } }",
         ));
     }
 
