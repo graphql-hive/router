@@ -1,26 +1,33 @@
-extern crate graphql_parser;
-#[cfg(test)]
-#[macro_use]
-extern crate pretty_assertions;
-
 use std::fs::File;
 use std::io::Read;
 
-use graphql_tools::parser::parse_schema;
+use crate::parser::parse_schema;
 
 fn roundtrip(filename: &str) {
     let mut buf = String::with_capacity(1024);
-    let path = format!("tests/schemas/{}.graphql", filename);
+    let path = format!(
+        "{}/src/parser/tests/schemas/{}.graphql",
+        env!("CARGO_MANIFEST_DIR"),
+        filename
+    );
     let mut f = File::open(path).unwrap();
     f.read_to_string(&mut buf).unwrap();
     let ast = parse_schema::<String>(&buf).unwrap().to_owned();
     assert_eq!(ast.to_string(), buf);
 }
 
-fn roundtrip2(filename: &str) {
+fn roundtrip_against_canonical(filename: &str) {
     let mut buf = String::with_capacity(1024);
-    let source = format!("tests/schemas/{}.graphql", filename);
-    let target = format!("tests/schemas/{}_canonical.graphql", filename);
+    let source = format!(
+        "{}/src/parser/tests/schemas/{}.graphql",
+        env!("CARGO_MANIFEST_DIR"),
+        filename
+    );
+    let target = format!(
+        "{}/src/parser/tests/schemas/{}_canonical.graphql",
+        env!("CARGO_MANIFEST_DIR"),
+        filename
+    );
     let mut f = File::open(source).unwrap();
     f.read_to_string(&mut buf).unwrap();
     let ast = parse_schema::<String>(&buf).unwrap();
@@ -53,7 +60,7 @@ fn implements() {
 }
 #[test]
 fn implements_amp() {
-    roundtrip2("implements_amp");
+    roundtrip_against_canonical("implements_amp");
 }
 #[test]
 fn implements_interface() {
@@ -101,7 +108,7 @@ fn input_type() {
 }
 #[test]
 fn extend_input() {
-    roundtrip2("extend_input");
+    roundtrip_against_canonical("extend_input");
 }
 #[test]
 fn directive() {
@@ -109,11 +116,11 @@ fn directive() {
 }
 #[test]
 fn kitchen_sink() {
-    roundtrip2("kitchen-sink");
+    roundtrip_against_canonical("kitchen-sink");
 }
 #[test]
 fn directive_descriptions() {
-    roundtrip2("directive_descriptions");
+    roundtrip_against_canonical("directive_descriptions");
 }
 #[test]
 fn directive_variable_definition() {
