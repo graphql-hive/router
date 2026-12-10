@@ -90,71 +90,35 @@ struct Edits {
 
 /// The response data, see the module docs.
 ///
-/// An operation the router answers on its own (introspection and the root `__typename` only)
-/// has no views: [`root`](Self::root) is `None` and [`walk_objects`](Self::walk_objects) visits
-/// nothing. [`to_json`](Self::to_json) still gives its data.
+/// The root's `__schema` and `__type` are one value each, read and set like a custom scalar.
 pub struct ResponseData<'exec> {
-    source: Source<'exec>,
+    run: Run<'exec, 'static>,
     edits: Edits,
     /// Fields the router nulls when it writes the response (authorization, plugin filters):
     /// the views show them as null too
     rejected: Option<&'exec Trie<'exec>>,
 }
 
-// one per request with plugins, moved a couple of times: boxing it would cost more
-#[allow(clippy::large_enum_variant)]
-enum Source<'exec> {
-    Run(Run<'exec, 'static>),
-    /// Answered without a run, as JSON
-    Local(Vec<u8>),
-}
-
 impl<'exec> ResponseData<'exec> {
     pub(crate) fn new(run: Run<'exec, 'static>, rejected: Option<&'exec Trie<'exec>>) -> Self {
         Self {
-            source: Source::Run(run),
+            run,
             edits: Edits::default(),
             rejected,
-        }
-    }
-
-    pub(crate) fn local(json: Vec<u8>) -> Self {
-        Self {
-            source: Source::Local(json),
-            edits: Edits::default(),
-            rejected: None,
         }
     }
 
     /// The run back, with the changes for the writer and the errors plugins attached
     pub(crate) fn into_parts(self) -> (Run<'exec, 'static>, Option<Patch>, Vec<GraphQLError>) {
         let patches = tree(&self.edits.patches);
-        let Source::Run(run) = self.source else {
-            unreachable!("only a run's data is taken apart");
-        };
-        (run, patches, self.edits.errors)
-    }
-
-    /// The data of an operation answered locally, as JSON
-    pub(crate) fn into_local(self) -> Vec<u8> {
-        match self.source {
-            Source::Local(json) => json,
-            Source::Run(_) => unreachable!("only local data is taken as JSON"),
-        }
-    }
-
-    fn run(&self) -> Option<&Run<'exec, 'static>> {
-        match &self.source {
-            Source::Run(run) => Some(run),
-            Source::Local(_) => None,
-        }
+        (self.run, patches, self.edits.errors)
     }
 
     fn root_obj(&self) -> Option<Obj<'exec>> {
         if change_at(&self.edits.patches, &[]).is_some() {
             return None;
         }
-        let run = self.run()?;
+        let run = &self.run;
         let Cell::Object { first, .. } = run.root else {
             return None;
         };
@@ -171,7 +135,7 @@ impl<'exec> ResponseData<'exec> {
     pub fn root(&self) -> Option<ObjectRef<'_>> {
         let obj = self.root_obj()?;
         Some(ObjectRef {
-            run: self.run()?,
+            run: &self.run,
             patches: &self.edits.patches,
             obj,
         })
@@ -180,11 +144,8 @@ impl<'exec> ResponseData<'exec> {
     /// The root object to change, or `None` when the data is null
     pub fn root_mut(&mut self) -> Option<ObjectMut<'_>> {
         let obj = self.root_obj()?;
-        let Source::Run(run) = &self.source else {
-            return None;
-        };
         Some(ObjectMut {
-            run,
+            run: &self.run,
             edits: &mut self.edits,
             obj,
         })
@@ -211,22 +172,15 @@ impl<'exec> ResponseData<'exec> {
         let Some(root) = self.root_obj() else {
             return;
         };
-        let Source::Run(run) = &self.source else {
-            return;
-        };
-        walk(run, self.rejected, &mut self.edits, root, &mut visit);
+        walk(&self.run, self.rejected, &mut self.edits, root, &mut visit);
     }
 
     /// The data as JSON, what the client gets under `data` with the changes so far. It writes
     /// the data out to get it, so it costs as much as writing the response does.
     pub fn to_json(&self) -> Vec<u8> {
-        let run = match &self.source {
-            Source::Run(run) => run,
-            Source::Local(json) => return json.clone(),
-        };
         let mut out = Vec::new();
         let patches = tree(&self.edits.patches);
-        response::data(run, self.rejected, patches.as_ref(), &mut out);
+        response::data(&self.run, self.rejected, patches.as_ref(), &mut out);
         out
     }
 }
@@ -807,7 +761,12 @@ impl<'a> ValueMut<'a> {
             EntryKind::Enum => self.run.program.enums[e.child as usize]
                 .iter()
                 .any(|v| **v == *json),
-            _ => !matches!(json.first(), Some(b'{' | b'[')) || is_custom(self.val.cell),
+            // an object where one is now: a custom scalar, or the root's introspection
+            _ => {
+                !matches!(json.first(), Some(b'{' | b'['))
+                    || is_custom(self.val.cell)
+                    || matches!(self.val.cell, Cell::Raw(span) if self.run.arena.json(span).first() == Some(&b'{'))
+            }
         };
         if !fits {
             return Err(DataEditError::WrongType);

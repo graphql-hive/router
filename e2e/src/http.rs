@@ -329,6 +329,42 @@ mod http_tests {
         assert!(json_body["extensions"]["queryPlan"].is_object());
     }
 
+    /// An operation the router answers on its own goes through the same stages: its plan
+    /// shows, and a dry run gives no data
+    #[ntex::test]
+    async fn should_expose_the_plan_of_introspection() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                query_planner:
+                    allow_expose: true
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+        for (mode, has_data) in [("true", true), ("dry-run", false)] {
+            let body = router
+                .send_graphql_request(
+                    "{ __typename __schema { queryType { name } } }",
+                    None,
+                    some_header_map! {
+                        http::header::HeaderName::from_static(EXPOSE_QUERY_PLAN_HEADER.as_str()) => mode
+                    },
+                )
+                .await
+                .json_body()
+                .await;
+            assert!(body["extensions"]["queryPlan"].is_object(), "{body}");
+            assert_eq!(body["data"]["__schema"].is_object(), has_data, "{body}");
+        }
+    }
+
     #[ntex::test]
     async fn should_dry_run_and_expose_query_plan() {
         let subgraphs = TestSubgraphs::builder().build().start().await;

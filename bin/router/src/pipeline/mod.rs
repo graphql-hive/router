@@ -69,8 +69,8 @@ use crate::{
         csrf_prevention::perform_csrf_prevention,
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
         execution::{
-            answer_locally, execute_plan, expose_mode, ClientOperation, ExposeQueryPlanMode,
-            ExposedPlan, PlannedRequest, RejectedSegment,
+            execute_plan, expose_mode, ClientOperation, ExposeQueryPlanMode, ExposedPlan,
+            PlannedRequest, RejectedSegment,
         },
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
@@ -707,23 +707,6 @@ pub async fn execute_pipeline<'exec>(
             }
         }
     }
-    // nothing for the subgraphs: introspection and the root type's `__typename` only
-    if normalize_payload.local_only {
-        let output = answer_locally(
-            normalize_payload,
-            &client_operation,
-            supergraph,
-            variable_payload,
-            plugin_req_state.as_ref(),
-            supergraph.runtime.error_masking.as_ref().as_ref(),
-            &response_header_sink,
-        )
-        .await;
-        return Ok(QueryPlanExecutionResult::Single(output));
-    }
-    // introspection next to subgraph fields: planned without it, answered here and put in
-    // after (`with_introspection`)
-
     let client_request_details = Arc::new(client_request_details.freeze());
 
     let mut plugin_filtered = None;
@@ -874,9 +857,16 @@ pub async fn execute_pipeline<'exec>(
     };
 
     let variable_payload = Arc::new(variable_payload);
-    let introspection_variables = normalize_payload
+    let local = normalize_payload
         .has_introspection
-        .then(|| Arc::clone(&variable_payload));
+        .then(|| {
+            execution::introspection_body(
+                normalize_payload,
+                supergraph,
+                Arc::clone(&variable_payload),
+            )
+        })
+        .flatten();
     let planned_request = PlannedRequest {
         program: prepared_query_plan.program,
         variable_payload,
@@ -888,42 +878,17 @@ pub async fn execute_pipeline<'exec>(
         rejected,
         demand_control,
         defer,
+        local,
     };
 
-    let result = execute_plan(
+    execute_plan(
         supergraph,
         shared_state,
         planned_request,
         operation_span,
         response_header_sink,
     )
-    .await?;
-    let Some(variables) = introspection_variables else {
-        return Ok(result);
-    };
-    match result {
-        QueryPlanExecutionResult::Single(mut output) => {
-            output.body = execution::with_introspection(
-                output.body,
-                normalize_payload,
-                supergraph,
-                variables,
-            );
-            Ok(QueryPlanExecutionResult::Single(output))
-        }
-        // with `@defer` the introspection goes out in the primary part, deferred or not: a
-        // server may send a deferred fragment's fields early, and they're right here
-        QueryPlanExecutionResult::Parts(mut parts) if !parts.head.plugin_response => {
-            parts.head.body = execution::with_introspection(
-                parts.head.body,
-                normalize_payload,
-                supergraph,
-                variables,
-            );
-            Ok(QueryPlanExecutionResult::Parts(parts))
-        }
-        result => Ok(result),
-    }
+    .await
 }
 
 pub fn connection_fingerprint(

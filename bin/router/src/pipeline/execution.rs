@@ -63,6 +63,8 @@ pub struct PlannedRequest<'req> {
     /// out
     /// `None` for a transport that can't carry the parts
     pub defer: Option<(Option<IncrementalFormat>, Option<std::time::Instant>)>,
+    /// The root fields the router answers itself (introspection), see `introspection_body`
+    pub local: Option<bytes::Bytes>,
 }
 
 /// A segment of a rejected path, owned: a response key, or a fragment's type condition
@@ -267,6 +269,7 @@ pub async fn execute_plan<'exec>(
                 },
                 demand_control: planned_request.demand_control.clone(),
                 variable_payload: planned_request.variable_payload.clone(),
+                local: planned_request.local.clone(),
                 rejected: rejected_paths,
                 errors: rejected_errors
                     .into_iter()
@@ -337,6 +340,7 @@ pub async fn execute_plan<'exec>(
                 .map_or(!planned_request.program.mutation, |(start, _)| {
                     start.dedupe_subgraph_requests
                 }),
+            planned_request.local.clone(),
         )
         .await?;
         let mut executed = executed;
@@ -743,79 +747,6 @@ fn record_errors(
     }
 }
 
-/// The response of an operation the router answers on its own, with the plugins' `on_execute`
-/// around it. Their end hooks get the data as JSON only, see `ResponseData`.
-pub async fn answer_locally(
-    payload: &GraphQLNormalizationPayload,
-    client_operation: &ClientOperation,
-    supergraph: &SelectedSupergraph,
-    variables: CoerceVariablesPayload,
-    state: Option<&PluginRequestState<'_>>,
-    masking: Option<&ErrorMaskingRuntime>,
-    response_header_sink: &ResponseHeaderSink,
-) -> PlanExecutionOutput {
-    let variables = Arc::new(variables);
-    let Some(state) = state else {
-        let mut body = b"{\"data\":".to_vec();
-        body.extend_from_slice(&local_data(payload, supergraph, variables));
-        body.push(b'}');
-        return PlanExecutionOutput {
-            body,
-            ..Default::default()
-        };
-    };
-    let start = start_payload(
-        state,
-        client_operation,
-        &variables,
-        supergraph,
-        None,
-        Vec::new(),
-    );
-    let (start, callbacks) = match run_start_hooks(state, start).await {
-        Ok(started) => started,
-        Err(response) => return on_execute_output(*response, response_header_sink),
-    };
-    let data = local_data(payload, supergraph, Arc::clone(&variables));
-    let mut payload = OnExecuteEndHookPayload {
-        data: ResponseData::local(data),
-        errors: start.errors,
-        extensions: start.extensions,
-        request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
-        response_size_estimate: 0,
-        demand_control_cost: None,
-        response_headers: ResponseHeaderAggregator::default(),
-        has_next: false,
-    };
-    for callback in callbacks {
-        let result = callback(payload);
-        payload = result.payload;
-        if let EndControlFlow::EndWithResponse(response) = result.control_flow {
-            response_header_sink.store(payload.response_headers);
-            return on_execute_output(response, response_header_sink);
-        }
-    }
-    response_header_sink.store(payload.response_headers);
-    let (errors, status_code) = plugin_errors(state, masking, payload.errors);
-    let error_count = errors.len();
-    let mut body = b"{\"data\":".to_vec();
-    body.extend_from_slice(&payload.data.into_local());
-    if !errors.is_empty() {
-        body.extend_from_slice(b",\"errors\":");
-        let _ = sonic_rs::to_writer(&mut body, &errors);
-    }
-    if !payload.extensions.is_empty() {
-        body.extend_from_slice(b",\"extensions\":");
-        let _ = sonic_rs::to_writer(&mut body, &payload.extensions);
-    }
-    body.push(b'}');
-    PlanExecutionOutput {
-        body,
-        error_count,
-        status_code,
-    }
-}
-
 /// `on_graphql_error`, then masking
 pub(crate) fn plugin_errors(
     state: &PluginRequestState<'_>,
@@ -838,15 +769,13 @@ pub(crate) fn plugin_errors(
     (errors, status_code)
 }
 
-/// A response from the subgraphs with the introspection fields next to their fields put in:
-/// `__schema`, `__type` and `__typename` resolved here, every root key in the client's order.
-/// The body is left as it is when its `data` isn't an object (a null that went up to it).
-pub(crate) fn with_introspection(
-    body: Vec<u8>,
+/// The root's introspection fields, resolved from the consumer schema, as a body
+/// `Run::answer_root` takes: `{"data":{…}}` with only those keys
+pub(crate) fn introspection_body(
     payload: &GraphQLNormalizationPayload,
     supergraph: &SelectedSupergraph,
     variables: Arc<CoerceVariablesPayload>,
-) -> Vec<u8> {
+) -> Option<bytes::Bytes> {
     let ctx = IntrospectionContext {
         schema: Arc::clone(&supergraph.snapshot.consumer_schema.document),
         metadata: Arc::clone(&supergraph.snapshot.metadata),
@@ -854,87 +783,18 @@ pub(crate) fn with_introspection(
     };
     let local = resolve_introspection(payload.doc(), payload.op(), &payload.root_type_name, &ctx);
     let crate::executor::response::value::Value::Object(local) = local else {
-        return body;
+        return None;
     };
     let from_subgraphs = subgraph_root_keys(payload.doc(), payload.op(), &ctx);
-    splice_root_fields(&body, &local, &from_subgraphs).unwrap_or(body)
-}
-
-/// `body` with its `data` object rewritten as `local`'s keys in order: the subgraphs' value
-/// for the keys in `from_subgraphs`, `local`'s for the others. A subgraph key that isn't in
-/// `data` is left out: it's in a deferred part. `None` when `data` isn't an object.
-fn splice_root_fields(
-    body: &[u8],
-    local: &[(&str, crate::executor::response::value::Value<'_>)],
-    from_subgraphs: &[&str],
-) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(body.len() + 256);
-    out.push(b'{');
-    let mut first = true;
-    for entry in sonic_rs::to_object_iter(body) {
-        let (key, value) = entry.ok()?;
-        if !first {
-            out.push(b',');
+    let mut body = b"{\"data\":{".to_vec();
+    for (key, value) in local.iter().filter(|(k, _)| !from_subgraphs.contains(k)) {
+        if body.len() > 9 {
+            body.push(b',');
         }
-        first = false;
-        sonic_rs::to_writer(&mut out, &*key).ok()?;
-        out.push(b':');
-        if key != "data" {
-            out.extend_from_slice(value.as_raw_str().as_bytes());
-            continue;
-        }
-        if !value.as_raw_str().trim_start().starts_with('{') {
-            return None;
-        }
-        let mut data = Vec::new();
-        for field in sonic_rs::to_object_iter(value.as_raw_str()) {
-            data.push(field.ok()?);
-        }
-        out.push(b'{');
-        let mut first_field = true;
-        for (key, local_value) in local {
-            let raw = match from_subgraphs.contains(key) {
-                true => match data
-                    .iter()
-                    .find(|(k, _): &&(std::borrow::Cow<'_, str>, _)| k == key)
-                {
-                    Some((_, raw)) => Some(raw),
-                    None => continue,
-                },
-                false => None,
-            };
-            if !first_field {
-                out.push(b',');
-            }
-            first_field = false;
-            sonic_rs::to_writer(&mut out, key).ok()?;
-            out.push(b':');
-            match raw {
-                Some(raw) => out.extend_from_slice(raw.as_raw_str().as_bytes()),
-                None => sonic_rs::to_writer(&mut out, local_value).ok()?,
-            }
-        }
-        out.push(b'}');
+        sonic_rs::to_writer(&mut body, key).ok()?;
+        body.push(b':');
+        sonic_rs::to_writer(&mut body, value).ok()?;
     }
-    out.push(b'}');
-    Some(out)
-}
-
-/// The data of an operation the router answers on its own: introspection fields, resolved from
-/// the consumer schema, and the root type's `__typename`, in the client's order.
-fn local_data(
-    payload: &GraphQLNormalizationPayload,
-    supergraph: &SelectedSupergraph,
-    variables: Arc<CoerceVariablesPayload>,
-) -> Vec<u8> {
-    let ctx = IntrospectionContext {
-        schema: Arc::clone(&supergraph.snapshot.consumer_schema.document),
-        metadata: Arc::clone(&supergraph.snapshot.metadata),
-        variables,
-    };
-    let resolved =
-        resolve_introspection(payload.doc(), payload.op(), &payload.root_type_name, &ctx);
-    let mut body = Vec::new();
-    sonic_rs::to_writer(&mut body, &resolved).expect("introspection values are JSON values");
-    body
+    body.extend_from_slice(b"}}");
+    Some(body.into())
 }

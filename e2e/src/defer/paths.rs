@@ -646,9 +646,8 @@ async fn introspection_next_to_defer() {
 }
 
 #[ntex::test]
-/// Introspection inside a deferred fragment is answered right away, in the primary part: a
-/// server may send a deferred fragment's fields early. The fragment's subgraph fields still
-/// come later.
+/// Introspection inside a deferred fragment goes out with the fragment's part, next to its
+/// subgraph fields.
 async fn introspection_inside_defer() {
     let setup = demo().await;
     let run = setup
@@ -658,15 +657,15 @@ async fn introspection_inside_defer() {
         )
         .await;
     assert_snapshot!(run.text, @r#"
-    {"data":{"me":{"id":"1"},"__type":{"name":"User"}},"pending":[{"id":"0","path":[],"label":"later"}],"hasNext":true}
-    {"incremental":[{"id":"0","data":{"topProducts":[{"upc":"1"}]}}],"completed":[{"id":"0"}]}
+    {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":[],"label":"later"}],"hasNext":true}
+    {"incremental":[{"id":"0","data":{"__type":{"name":"User"},"topProducts":[{"upc":"1"}]}}],"completed":[{"id":"0"}]}
     accounts: {me{id}}
     products: query($_v0:Int){topProducts(first:$_v0){upc}} {"_v0":1}
     "#);
 }
 
 #[ntex::test]
-/// A deferred fragment with nothing but introspection.
+/// A deferred fragment with nothing but introspection: its part goes out right away.
 async fn only_introspection_deferred() {
     let setup = demo().await;
     let run = setup
@@ -676,8 +675,8 @@ async fn only_introspection_deferred() {
         )
         .await;
     assert_snapshot!(run.text, @r#"
-    {"data":{"me":{"id":"1"},"__schema":{"queryType":{"name":"Query"}}},"pending":[{"id":"0","path":[]}],"hasNext":true}
-    {"completed":[{"id":"0"}]}
+    {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":[]}],"hasNext":true}
+    {"incremental":[{"id":"0","data":{"__schema":{"queryType":{"name":"Query"}}}}],"completed":[{"id":"0"}]}
     accounts: {me{id}}
     "#);
 }

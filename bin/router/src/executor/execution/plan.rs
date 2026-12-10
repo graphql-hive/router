@@ -819,6 +819,32 @@ impl<'p, 's> Run<'p, 's> {
         done
     }
 
+    /// Root fields the router answers itself (introspection), `{"data":{…}}`, put in the
+    /// root object before any request
+    pub fn answer_root(&mut self, body: Bytes) {
+        let program = self.program;
+        let parsed = parse_body(
+            &mut self.arena,
+            &program.classes,
+            &program.widths,
+            program.root_class,
+            &body,
+        );
+        let Some(data) = parsed
+            .map(|p| p.data)
+            .filter(|d| matches!(d, Cell::Object { .. }))
+        else {
+            return;
+        };
+        self.root = match self.root {
+            Cell::Missing => data,
+            root => self
+                .arena
+                .merge(&program.widths, root, data)
+                .unwrap_or(root),
+        };
+    }
+
     /// Request `ticket` failed without a body.
     pub fn fail(&mut self, ticket: u32, message: &str) {
         let (i, _) = self.part_of(ticket);
@@ -1532,6 +1558,8 @@ pub(crate) async fn run_query_plan<'p>(
     mut progress: Option<&mut Progress<'_, 'p>>,
     // merge identical in-flight subgraph requests (queries, unless a plugin said otherwise)
     dedupe: bool,
+    // the root fields the router answers itself, see `Run::answer_root`
+    local: Option<Bytes>,
 ) -> Result<Executed<'p, 'static>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
@@ -1543,6 +1571,9 @@ pub(crate) async fn run_query_plan<'p>(
         .as_ref()
         .filter(|_| plugin_req_state.is_none());
     let mut run = Run::new(program, fast.schema(), variables);
+    if let Some(local) = local {
+        run.answer_root(local);
+    }
     let mut outgoing = Vec::new();
     let mut inflight = FuturesUnordered::new();
     let mut response_headers = ResponseHeaderAggregator::default();
@@ -1852,6 +1883,8 @@ pub(crate) struct DeferRun {
     pub(crate) operation_span: GraphQLOperationSpan,
     pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
     pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
+    /// The root fields the router answers itself, see `Run::answer_root`
+    pub(crate) local: Option<Bytes>,
 }
 
 /// Runs the plan, each part going out once the requests it waits for are done. The primary part
@@ -2047,6 +2080,7 @@ pub(crate) async fn defer_query_plan(
             None,
             Some(&mut progress),
             dedupe,
+            d.local.clone(),
         );
         let executed = match d.deadline {
             Some(deadline) => {
@@ -2423,6 +2457,7 @@ where
                 Some(&event),
                 None,
                 false,
+                None,
             )
             .await;
             match executed {

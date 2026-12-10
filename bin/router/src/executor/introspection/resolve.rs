@@ -540,8 +540,8 @@ pub fn resolve_introspection<'exec>(
     data
 }
 
-/// The root keys the subgraphs answer: everything but introspection and `__typename`, for
-/// putting the subgraphs' values next to `resolve_introspection`'s
+/// The root keys the subgraphs answer: everything but introspection and `__typename`, left
+/// out of what the router answers itself
 pub fn subgraph_root_keys<'exec>(
     doc: &'exec Doc<'exec>,
     op: &'exec Op<'exec>,

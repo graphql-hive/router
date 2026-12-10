@@ -55,8 +55,6 @@ pub struct GraphQLNormalizationPayload {
     /// A `@defer` that's on whatever the variables say: a client that can't take parts is
     /// refused before anything runs
     pub defers_surely: bool,
-    /// Only introspection and the root type's `__typename`: nothing for the subgraphs
-    pub local_only: bool,
     /// `__schema` or `__type` at the root
     pub has_introspection: bool,
     /// The text the planner plans when hard-coded arguments became variables
@@ -201,7 +199,6 @@ fn summarize(
         variable_definitions: VariableDefinition::of_doc(variables_doc, name).into(),
         has_defer,
         defers_surely,
-        local_only: !root.subgraph,
         has_introspection: root.introspection,
         extracted,
         planned,

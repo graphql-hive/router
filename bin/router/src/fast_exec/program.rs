@@ -1123,6 +1123,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// Classes from the client's selections: the root class holds the root set, a key's child
     /// class every sub-selection of the fields with that key, fragments included.
     fn client_classes(&mut self) {
+        let mut intro = Vec::new();
+        self.intro_keys(self.op.root, &mut intro);
         let root = self.new_class();
         self.set_lists.insert(vec![self.op.root], root);
         let mut work = vec![(root, vec![self.op.root])];
@@ -1150,7 +1152,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 self.key_slot[g.0 as usize] = u32::MAX;
             }
             for (k, mut child_sets) in groups {
-                if child_sets.is_empty() {
+                // introspection is answered by the router as one value: kept whole, like a
+                // custom scalar
+                if child_sets.is_empty() || (c == root && intro.contains(&k)) {
                     self.classes[c as usize].kids.push((k, NO_CLASS));
                     continue;
                 }
@@ -1165,6 +1169,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                 };
                 self.classes[c as usize].kids.push((k, child));
+            }
+        }
+    }
+
+    pub(crate) fn root_ty(&self) -> TypeId {
+        self.p.root_ty()
+    }
+
+    /// The keys of the root's `__schema` and `__type` fields, fragments opened
+    fn intro_keys(&self, set: u32, out: &mut Vec<u32>) {
+        let op = self.op;
+        for &sel in op.set(set) {
+            match sel {
+                Sel::Field(fid) => {
+                    let f = &op.fields[fid as usize];
+                    if is_introspection(op, fid) {
+                        out.push(f.key);
+                    }
+                }
+                Sel::Inline(i) => self.intro_keys(op.inlines[i as usize].set, out),
+                Sel::Spread(sp) => {
+                    let frag = op.spreads[sp as usize].frag;
+                    self.intro_keys(op.frags[frag as usize].set, out)
+                }
             }
         }
     }
@@ -2665,6 +2693,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             on.push((types.into(), of.into()));
         }
     }
+}
+
+/// A `__schema` or `__type` field, as written
+pub(crate) fn is_introspection(op: &Op, fid: u32) -> bool {
+    matches!(
+        op.text(op.fields[fid as usize].name_span),
+        "__schema" | "__type"
+    )
 }
 
 fn map<K, V>(n: usize) -> FxMap<K, V> {

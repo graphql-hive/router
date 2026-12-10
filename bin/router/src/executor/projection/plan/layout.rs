@@ -561,7 +561,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 } else {
                     NO_DUP
                 };
-                let Some(template) = self.entry(rep, f.name, name, sc, child_class, sub) else {
+                // the root's introspection: one value the router puts in the root object
+                let intro = ret == self.root_ty()
+                    && crate::fast_exec::program::is_introspection(op, occ[places[0]].0);
+                let Some(template) = self.entry(rep, f.name, name, sc, child_class, sub, intro)
+                else {
                     continue;
                 };
                 for &i in places.iter().take(written) {
@@ -588,7 +592,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// The entry of a field `name` of `ty` with response key `key`, `None` for a field the
-    /// schema doesn't have.
+    /// schema doesn't have. `intro`: the root's `__schema` or `__type`, written as it was put in.
+    #[allow(clippy::too_many_arguments)]
     fn entry(
         &mut self,
         ty: TypeId,
@@ -597,6 +602,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         field: u16,
         child_class: u32,
         sub: &[(u32, u32)],
+        intro: bool,
     ) -> Option<Entry> {
         let s = self.s;
         let (mut window, key_len, long_key) = key_window(key);
@@ -616,6 +622,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         };
         if name == s.typename {
             return Some(base);
+        }
+        if intro {
+            return Some(Entry {
+                kind: EntryKind::Scalar,
+                non_null: 0,
+                ..base
+            });
         }
         let fd = &s.fields[s.field(ty, name)? as usize];
         let depth = fd.flags >> crate::query_planner::planner::schema::LIST_SHIFT;

@@ -516,7 +516,7 @@ mod plugin_operation_filter_e2e_tests {
         }
     }
 
-    // on_execute for an operation the router answers itself: the data as JSON, no views
+    // on_execute sees introspection like other data, and `__type` can be swapped whole
     #[derive(Default)]
     struct LocalPlugin;
 
@@ -538,7 +538,13 @@ mod plugin_operation_filter_e2e_tests {
         ) -> OnExecuteStartHookResult<'exec> {
             payload.add_extension("started", true);
             payload.on_end(|mut payload| {
-                assert!(payload.data.root().is_none());
+                let schema = payload.data.root().and_then(|root| root.get("__schema"));
+                payload.add_extension("has_schema", schema.is_some());
+                if let Some(mut root) = payload.data.root_mut() {
+                    if let Some(mut ty) = root.field_mut("__type") {
+                        ty.set(json!({ "name": "Changed" })).unwrap();
+                    }
+                }
                 let data: sonic_rs::Value = sonic_rs::from_slice(&payload.data.to_json()).unwrap();
                 payload.add_extension("data", data);
                 payload.with_error(GraphQLError::from("seen"));
@@ -578,6 +584,29 @@ mod plugin_operation_filter_e2e_tests {
         assert_eq!(body["extensions"]["started"], true, "{body}");
         assert_eq!(body["extensions"]["data"], data, "{body}");
         assert_eq!(body["errors"][0]["message"], "seen", "{body}");
+        assert_eq!(body["extensions"]["has_schema"], true, "{body}");
+
+        // next to subgraph fields, in the client's order, and changed by the plugin
+        let body = router
+            .send_graphql_request(
+                r#"{ __type(name: "User") { name } me { id } __schema { queryType { name } } }"#,
+                None,
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        let data = json!({
+            "__type": { "name": "Changed" },
+            "me": { "id": "1" },
+            "__schema": { "queryType": { "name": "Query" } },
+        });
+        assert_eq!(body["data"], data, "{body}");
+        assert_eq!(body["extensions"]["has_schema"], true, "{body}");
+        assert_eq!(
+            sonic_rs::to_string(&body["data"]).unwrap(),
+            r#"{"__type":{"name":"Changed"},"me":{"id":"1"},"__schema":{"queryType":{"name":"Query"}}}"#
+        );
     }
 
     // reads the operation at parse time: fragments followed, introspection fields there
