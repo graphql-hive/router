@@ -1,85 +1,56 @@
-![Hive GraphQL Platform](https://the-guild.dev/graphql/hive/github-org-image.png)
+<p align="center">
+  <img src="https://the-guild.dev/graphql/hive/github-org-image.png" alt="Hive GraphQL Platform" />
+</p>
 
-# Hive Router (Rust)
+<h1 align="center">Hive Router</h1>
 
-A fully open-source MIT-licensed GraphQL API router that can act as a [GraphQL federation](https://the-guild.dev/graphql/hive/federation) Router, built with Rust for maximum performance and robustness.
+<p align="center">
+  A fully open-source, MIT-licensed GraphQL <a href="https://the-guild.dev/graphql/hive/federation">Federation</a> router, built in Rust for performance and robustness.
+</p>
 
-> [!TIP]
-> 🚀 [Blog post: Welcome Hive Router](https://the-guild.dev/graphql/hive/blog/welcome-hive-router)
->
-> Interested in the benchmark results? Check out the [Federation Gateway Performance comparison](https://the-guild.dev/graphql/hive/federation-gateway-performance)
+<p align="center">
+  <a href="https://the-guild.dev/graphql/hive/docs/router"><strong>Documentation</strong></a> ·
+  <a href="https://github.com/graphql-hive/router/releases"><strong>Releases</strong></a> ·
+  <a href="https://github.com/graphql-hive/router/pkgs/container/router"><strong>Docker image</strong></a> ·
+  <a href="https://the-guild.dev/graphql/hive/blog"><strong>Blog</strong></a>
+</p>
 
-It can be run as a standalone binary or a Docker Image. The query planner is bundled into the `hive-router` crate, which can also be used as a library.
+---
 
-[Binary Releases](https://github.com/graphql-hive/router/releases) | [Docker Releases](https://github.com/graphql-hive/router/pkgs/container/router) | [Documentation](https://the-guild.dev/graphql/hive/docs/router)
+## Overview
 
-## Try it out
+Hive Router runs as a standalone binary or a Docker image. The query planner is bundled into the `hive-router` crate, so it can also be used as a library.
 
-Download Hive Router using the following install script:
+- **Federation-ready:** routes operations across subgraphs using a supergraph schema.
+- **High performance:** built in Rust. See the [federation gateway performance comparison](https://the-guild.dev/graphql/hive/federation-gateway-performance).
+- **Open source:** MIT licensed.
 
-```
-curl -o- https://raw.githubusercontent.com/graphql-hive/router/main/install.sh | sh
-```
+## Getting started
 
-> At the moment, only Linux runtimes are supported using a binary, see Docker option below if you are using a different OS.
+Head to the [documentation](https://the-guild.dev/graphql/hive/docs/router) for installation, configuration, and deployment guides.
 
-Create a simple configuration file that points to your supergraph schema file:
+## Documentation
 
-```yaml
-# router.config.yaml
-supergraph:
-  source: file
-  path: ./supergraph.graphql
-```
+The full documentation covers:
 
-Alternatively, you can use environment variables to configure the router:
+- Installation (binary, Docker, and more)
+- Configuration reference
+- Supergraph sources
+- Deployment and operations
 
-```env
-SUPERGRAPH_FILE_PATH=./supergraph.graphql
-```
+## Contributing
 
-Then, run the router:
-
-```bash
-# By default, "router.config.yaml" is used for configuration. Override it by setting "ROUTER_CONFIG_FILE_PATH=some-custom-file.yaml"
-# If you are using env vars, make sure to set the variables before running the router.
-./hive_router
-```
-
-### Binary
-
-See [GitHub Releases](https://github.com/graphql-hive/router/releases) to the full list of release and versions.
-
-### Docker
-
-The router image is published to the [GitHub Container Registry](https://github.com/graphql-hive/router/pkgs/container/router). You may use it directly using the following command:
+Contributions are welcome. To run the test suites locally:
 
 ```bash
-docker run \
-  -p 4000:4000 \
-  -e SUPERGRAPH_FILE_PATH="/app/supergraph.graphql" \
-  -v ./my-supergraph.graphql:/app/supergraph.graphql \
-  ghcr.io/graphql-hive/router:latest
+cargo test_all   # unit tests
+cargo test_e2e   # end-to-end tests
+cargo test_qp    # query planner tests
+cargo test_qpe   # plan executor tests
 ```
 
-> Replace `my-supergraph.graphql` with a local supergraph file.
+For exploring the query planner, see [bin/dev-cli/README.md](bin/dev-cli/README.md).
 
-Alternatively, you can mount the configuration file using `-v` and pass all other configurations there:
+## License
 
-```bash
-docker run \
-  -p 4000:4000 \
-  -v ./router.config.yaml:/app/router.config.yaml \
-  ghcr.io/graphql-hive/router:latest
-```
-
-> Replace `latest` with a specific version tag, or a pre-release for one of the PRs (`pr-<number>` or `sha-<commit-sha>`).
-
-> To try the query planner, see [bin/dev-cli/README.md](bin/dev-cli/README.md) for instructions to quickly use the qp-dev-cli for seeing the QP in action.
-
-## Local Development
-
-- Run `cargo test_all` to execute all unit tests.
-- Run `cargo test_e2e` to execute all e2e tests.
-- Run `cargo test_qp` to execute all query planner tests.
-- Run `cargo test_qpe` to execute all plan executor tests.
+Hive Router is released under the [MIT License](LICENSE_MIT).
