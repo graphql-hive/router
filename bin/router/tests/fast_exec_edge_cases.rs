@@ -641,3 +641,26 @@ type Right @join__type(graph: A) { meta: String }
         r#"{"data":{"things":[{"meta":{"a":1}},{"meta":"b"}]}}"#
     );
 }
+
+#[test]
+fn an_object_without_typename_gets_its_declared_type() {
+    // no `__typename` where the router asked for one: the fields every member has are still
+    // written, a non-null one isn't nulled away
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+}
+type Query @join__type(graph: A) { things: [Thing!] @join__field(graph: A) }
+interface Thing @join__type(graph: A) { id: ID! }
+type Left implements Thing @join__type(graph: A) @join__implements(graph: A, interface: "Thing") { id: ID! v: Int }
+type Right implements Thing @join__type(graph: A) @join__implements(graph: A, interface: "Thing") { id: ID! }
+"#;
+    let out = run_on(
+        SDL,
+        "{ things { id ... on Left { v } } }".into(),
+        b"{}",
+        r#"{"data":{"things":[{"id":"1","v":2}]}}"#,
+    );
+    assert_eq!(out, r#"{"data":{"things":[{"id":"1"}]}}"#);
+}

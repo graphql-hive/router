@@ -173,18 +173,18 @@ pub(crate) fn object_type(run: &Run, e: &Entry, class: u32, first: u32) -> Optio
         run.arena
             .plain_str(run.arena.cells[(first + tn as u32) as usize])
     };
-    // an interface object subgraph names the interface itself: write what doesn't hang on the
-    // object type. An interface nothing implements never has a value, so it stays null
-    let found = name.and_then(|n| {
-        types
+    // an interface object subgraph names the interface itself, and a subgraph that leaves
+    // `__typename` out names nothing: write what doesn't hang on the object type. An interface
+    // nothing implements never has a value, so it stays null
+    let declared = (!types.is_empty()).then_some(children.ty);
+    let found = match name {
+        None => declared,
+        Some(n) => types
             .iter()
             .copied()
             .find(|&t| schema.type_name(t).as_bytes() == n)
-            .or_else(|| {
-                (!types.is_empty() && schema.type_name(children.ty).as_bytes() == n)
-                    .then_some(children.ty)
-            })
-    });
+            .or_else(|| declared.filter(|&t| schema.type_name(t).as_bytes() == n)),
+    };
     // an @inaccessible type is never shown to clients: null, like an unknown one
     match found {
         Some(t) if !schema.types[t as usize].hidden => Some((children.layout, t)),
