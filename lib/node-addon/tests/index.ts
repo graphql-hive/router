@@ -83,6 +83,64 @@ it("should expose fetch ids and dependencies", async (t) => {
   }
 });
 
+for (const planMethod of PLAN_METHODS) {
+  it(`should expose entity reuse only when enabled in ${planMethod}`, async (t) => {
+    const fixture = path.join("fixture", "federation-example");
+    const supergraph = await fs.readFile(path.join(fixture, "supergraph.graphql"), "utf-8");
+    const singleQuery = "{ users { id label: name reviews { author { label: name } } } }";
+    const batchQuery = await fs.readFile(path.join(fixture, "query.graphql"), "utf-8");
+    const planFetches = async (planner: QueryPlanner, query: string) =>
+      collectFetches((await planner[planMethod](query, undefined, new Set(), 0)).node);
+
+    const enabled = new QueryPlanner(supergraph, { entityReuse: true });
+    // the nested author can copy the aliased name from a matching user in the root list
+    const single = await planFetches(enabled, singleQuery);
+    t.assert.deepStrictEqual(
+      single.flatMap((fetch) => "entityReuse" in fetch ? [fetch.entityReuse] : []),
+      [{
+        sources: [[{ Field: "users" }, "@"]],
+        copy: [{
+          kind: "InlineFragment",
+          typeCondition: "User",
+          selections: [{ kind: "Field", name: "name", alias: "label" }],
+        }],
+      }],
+    );
+
+    // the inventory batch waits for the earlier inventory call that can fill its source
+    const batched = await planFetches(enabled, batchQuery);
+    const inventory = batched.find(
+      (fetch) => fetch.kind === "Fetch" && fetch.serviceName === "inventory",
+    );
+    const batch = batched.find(
+      (fetch) => fetch.kind === "BatchFetch" && fetch.serviceName === "inventory",
+    );
+    t.assert.ok(batch.dependsOn.includes(inventory.id));
+    t.assert.deepStrictEqual(batch.entityBatch.aliases[0].entityReuse, {
+      sources: [[{ Field: "topProducts" }, "@"]],
+      copy: [{
+        kind: "InlineFragment",
+        typeCondition: "Product",
+        selections: [
+          { kind: "Field", name: "inStock" },
+          { kind: "Field", name: "shippingEstimate" },
+        ],
+      }],
+    });
+    t.assert.ok(!("entityReuse" in batch));
+
+    const defaults = new QueryPlanner(supergraph);
+    for (const query of [singleQuery, batchQuery]) {
+      for (const fetch of await planFetches(defaults, query)) {
+        t.assert.ok(!("entityReuse" in fetch));
+        for (const alias of fetch.entityBatch?.aliases ?? []) {
+          t.assert.ok(!("entityReuse" in alias));
+        }
+      }
+    }
+  });
+}
+
 it("should limit context groups per request with the alias limits", async (t) => {
   const supergraph = (fixture: string) =>
     fs.readFile(`../../bin/router/fixture/tests/${fixture}.supergraph.graphql`, "utf-8");
