@@ -2,7 +2,7 @@
 
 use super::lex::{push_min, FxMap, Lex, Tk};
 use super::plan::{PKind, Plan};
-use super::schema::{KeySel, Sg, TypeId, NONE};
+use super::schema::{KeySel, Kind, Sg, TypeId, LIST_SHIFT, NONE};
 
 pub struct Alias {
     pub fetches: Vec<u32>,
@@ -297,6 +297,64 @@ fn no_defer(text: &str) -> String {
 
 /// Name of the variable that carries @fromContext argument `j` of field `fd` while printing;
 /// `ctx_rename` swaps it for the plan's `__context_<n>` after.
+/// Same return type, list shape and nullability
+fn same_type(s: &super::schema::Schema, a: u32, b: u32) -> bool {
+    let (a, b) = (&s.fields[a as usize], &s.fields[b as usize]);
+    a.ret == b.ret && a.flags >> LIST_SHIFT == b.flags >> LIST_SHIFT && a.non_null == b.non_null
+}
+
+/// The field names a printed selection (inside its braces) asks for right in it: `a:b(x:1){…}`
+/// is `b`. Fragments and spreads are skipped, they were valid where they stood.
+fn top_fields(sel: &str) -> Vec<&str> {
+    let b = sel.as_bytes();
+    let mut out = Vec::new();
+    let (mut depth, mut i, mut item) = (0i32, 0, true);
+    while i < b.len() {
+        match b[i] {
+            b'"' => i = crate::fast_exec::program::skip_string(b, i),
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth -= 1,
+            b' ' if depth == 0 => item = true,
+            c if depth == 0 && item && c != b'.' && c != b'@' && c != b' ' => {
+                item = false;
+                let len = sel[i..]
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(sel.len() - i);
+                let mut name = &sel[i..i + len];
+                // an alias: the name comes after the colon
+                if b.get(i + len) == Some(&b':') {
+                    let at = i + len + 1;
+                    let len = sel[at..]
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(sel.len() - at);
+                    name = &sel[at..at + len];
+                    i = at + len;
+                    out.push(name);
+                    continue;
+                }
+                out.push(name);
+                i += len;
+                continue;
+            }
+            // `...on T` or `...F`: skip the head, the `{…}` after it is skipped by depth
+            b'.' if depth == 0 && item => {
+                item = false;
+                i += 3;
+                if sel[i..].starts_with("on ") {
+                    i += 3;
+                }
+                i += sel[i..]
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(sel.len() - i);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
 fn ctx_var(fd: u32, j: usize) -> String {
     format!("contextualArgument_{fd}_{j}")
 }
@@ -651,10 +709,135 @@ impl<'a, 'p> Printer<'a, 'p> {
     /// `{...}` for the children of `n`, at a position of type `ty`.
     fn set(&mut self, n: u32, ty: TypeId) {
         self.out.push('{');
+        let start = self.out.len();
         let mut seen = Leaves::default();
         let mut first = true;
         self.items(n, ty, &mut seen, &mut first);
+        if self.p.s.fold {
+            self.fold(start);
+        }
         self.out.push('}');
+    }
+
+    /// `query_planner.experimental_abstract_type_folding`: the `...on T{…}` fragments written
+    /// right in the selection at `start` that ask for the same thing, on object types that are
+    /// all of an interface's members in this subgraph, become one `...on I{…}`. Only the text
+    /// changes: the subgraph sends the same keys back.
+    // ponytail: fragments with directives aren't folded, add them if someone needs it
+    fn fold(&mut self, start: usize) {
+        let s = self.p.s;
+        let text = &self.out[start..];
+        let b = text.as_bytes();
+        // (start, end, type, body) of every `...on T{…}` on an object type of this subgraph
+        let mut frags: Vec<(usize, usize, TypeId, &str)> = Vec::new();
+        let (mut depth, mut i) = (0i32, 0);
+        while i < b.len() {
+            match b[i] {
+                b'"' => i = crate::fast_exec::program::skip_string(b, i),
+                b'(' | b'{' | b'[' => depth += 1,
+                b')' | b'}' | b']' => depth -= 1,
+                b'.' if depth == 0 && text[i..].starts_with("...on ") => {
+                    if let Some((end, ty, body)) = self.object_fragment(text, i) {
+                        frags.push((i, end, ty, body));
+                        i = end;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut done = vec![false; frags.len()];
+        for a in 0..frags.len() {
+            if done[a] {
+                continue;
+            }
+            let group: Vec<usize> = (a..frags.len())
+                .filter(|&x| !done[x] && frags[x].3 == frags[a].3)
+                .collect();
+            if group.len() < 2 {
+                continue;
+            }
+            let mut types: Vec<TypeId> = group.iter().map(|&x| frags[x].2).collect();
+            types.sort_unstable();
+            types.dedup();
+            let Some(iface) = self.interface_of(&types, frags[a].3) else {
+                continue;
+            };
+            for (k, &x) in group.iter().enumerate() {
+                done[x] = true;
+                let (from, to, _, body) = frags[x];
+                if k == 0 {
+                    edits.push((from, to, format!("...on {}{body}", s.type_name(iface))));
+                    continue;
+                }
+                // with the space before it
+                edits.push((from.saturating_sub(1), to, String::new()));
+            }
+        }
+        edits.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+        for (from, to, with) in edits {
+            self.out.replace_range(start + from..start + to, &with);
+        }
+    }
+
+    /// The `...on T{…}` at `at` of `text`, when `T` is an object type of this subgraph: its
+    /// end, `T`, and the `{…}`
+    fn object_fragment<'t>(&self, text: &'t str, at: usize) -> Option<(usize, TypeId, &'t str)> {
+        let s = self.p.s;
+        let name_at = at + "...on ".len();
+        let name_len = text[name_at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+        let body_at = name_at + name_len;
+        if text.as_bytes().get(body_at) != Some(&b'{') {
+            return None;
+        }
+        let close = crate::fast_exec::program::matching(&text[body_at + 1..], b'{', b'}')?;
+        let end = body_at + 1 + close + 1;
+        let ty = s.type_by_name(&text[name_at..body_at])?;
+        let def = s.ty(ty);
+        (def.kind == Kind::Object && def.sgs.contains(&self.sg)).then_some((
+            end,
+            ty,
+            &text[body_at..end],
+        ))
+    }
+
+    /// An interface whose members in this subgraph are exactly `types`, with every field
+    /// `body` asks for typed on it as on each of them
+    fn interface_of(&self, types: &[TypeId], body: &str) -> Option<TypeId> {
+        let (s, sg) = (self.p.s, self.sg);
+        let fields = top_fields(&body[1..body.len() - 1]);
+        (0..s.types.len() as TypeId).find(|&i| {
+            let def = s.ty(i);
+            if def.kind != Kind::Interface || !def.sgs.contains(&sg) || def.iobj.contains(&sg) {
+                return false;
+            }
+            let members = def
+                .possible
+                .iter()
+                .filter(|(_, g)| *g == sg)
+                .map(|(o, _)| *o);
+            if !members.eq(types.iter().copied()) {
+                return false;
+            }
+            fields.iter().all(|&name| {
+                if name == "__typename" {
+                    return true;
+                }
+                let Some(nm) = s.names.get(name) else {
+                    return false;
+                };
+                let Some(fi) = s.field(i, nm) else {
+                    return false;
+                };
+                types.iter().all(|&t| {
+                    s.field(t, nm).is_some_and(|fo| {
+                        same_type(s, fi, fo) && !s.sg_typed.contains_key(&(fo, sg))
+                    })
+                }) && !s.sg_typed.contains_key(&(fi, sg))
+            })
+        })
     }
 
     fn sep(&mut self, first: &mut bool) {
@@ -1169,4 +1352,15 @@ pub fn render(p: &Plan, reqs: &[Request], json: bool) -> String {
     }
     out.push_str("]}\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn top_fields_reads_names_not_aliases() {
+        assert_eq!(
+            super::top_fields(r#"id a:name(x:"b c") ...on T{z} nested{inner} __typename"#),
+            ["id", "name", "nested", "__typename"]
+        );
+    }
 }

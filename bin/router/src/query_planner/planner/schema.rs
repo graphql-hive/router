@@ -117,6 +117,8 @@ pub struct Schema<'a> {
     field_apart: Vec<u64>,
     /// every progressive override label the supergraph has, sorted
     pub override_labels: Vec<&'a str>,
+    /// `query_planner.experimental_abstract_type_folding`, see `print`'s `fold`
+    pub fold: bool,
 }
 
 impl<'a> Schema<'a> {
@@ -296,6 +298,7 @@ pub fn load_with(src: &'static str, labels: Vec<&'static str>) -> Result<Schema<
         typed_apart: Vec::new(),
         field_apart: Vec::new(),
         override_labels: Vec::new(),
+        fold: false,
     };
     s.typename = s.names.intern("__typename");
     for b in ["ID", "String", "Int", "Float", "Boolean"] {

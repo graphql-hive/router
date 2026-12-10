@@ -368,7 +368,7 @@ fn uses_var(text: &str, name: &str) -> bool {
 }
 
 /// Where the bracket opened before `s` closes (strings skipped)
-fn matching(s: &str, open: u8, close: u8) -> Option<usize> {
+pub(crate) fn matching(s: &str, open: u8, close: u8) -> Option<usize> {
     let b = s.as_bytes();
     let (mut depth, mut i) = (0usize, 0);
     while i < b.len() {
@@ -389,7 +389,7 @@ fn matching(s: &str, open: u8, close: u8) -> Option<usize> {
 }
 
 /// The index of the closing quote of the string starting at `i` (block strings too)
-fn skip_string(b: &[u8], i: usize) -> usize {
+pub(crate) fn skip_string(b: &[u8], i: usize) -> usize {
     if b[i..].starts_with(b"\"\"\"") {
         let mut j = i + 3;
         while j < b.len() && !b[j..].starts_with(b"\"\"\"") {

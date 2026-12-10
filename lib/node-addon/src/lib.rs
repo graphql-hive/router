@@ -31,8 +31,7 @@ pub struct JsQueryPlannerOptions {
     pub subgraph_max_aliases_per_request: Option<HashMap<String, f64>>,
     /// Folds matching object type fragments into an interface fragment even when that interface
     /// isn't the field's type, like the router's
-    /// `query_planner.experimental_abstract_type_folding`. The planner ignores it: it only ever
-    /// changed the subgraph operations.
+    /// `query_planner.experimental_abstract_type_folding`.
     pub experimental_abstract_type_folding: Option<bool>,
 }
 
@@ -68,7 +67,9 @@ impl QueryPlanner {
         };
         let mut max_aliases = None;
         let mut subgraph_max_aliases = HashMap::new();
+        let mut fold = false;
         if let Some(options) = options {
+            fold = options.experimental_abstract_type_folding.unwrap_or(false);
             max_aliases = options
                 .max_aliases_per_request
                 .map(|value| alias_limit("maxAliasesPerRequest", value))
@@ -80,9 +81,11 @@ impl QueryPlanner {
             }
         }
 
-        let fast = FastSchema::new(supergraph_sdl.clone()).map_err(|err| {
-            napi::Error::from_reason(format!("Failed to create query planner: {}", err))
-        })?;
+        let fast = FastSchema::new(supergraph_sdl.clone())
+            .map_err(|err| {
+                napi::Error::from_reason(format!("Failed to create query planner: {}", err))
+            })?
+            .with_abstract_type_folding(fold);
         let consumer_schema = ConsumerSchema::new_from_supergraph(&parsed_supergraph, false);
         let planner = Planner {
             fast,

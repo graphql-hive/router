@@ -43,6 +43,9 @@ pub struct QueryPlannerOptions {
     pub max_aliases_per_request: Option<usize>,
     /// Per-subgraph overrides of `max_aliases_per_request`, keyed by subgraph name.
     pub subgraph_max_aliases_per_request: HashMap<String, usize>,
+    /// Subgraph requests ask for matching object type fragments through an interface the
+    /// types make up, see `print`'s `fold`
+    pub experimental_abstract_type_folding: bool,
 }
 
 impl Default for QueryPlannerOptions {
@@ -54,6 +57,7 @@ impl Default for QueryPlannerOptions {
             allow_expose: false,
             max_aliases_per_request: None,
             subgraph_max_aliases_per_request: HashMap::new(),
+            experimental_abstract_type_folding: false,
         }
     }
 }

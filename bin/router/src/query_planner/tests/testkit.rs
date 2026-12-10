@@ -50,8 +50,8 @@ impl PlannerOverrideContext {
     }
 }
 
-/// The fast planner plans the same whatever these say: entity reuse is the executor's job, the
-/// rest were knobs of the old planner. Kept so the tests read as before.
+/// Only `experimental_abstract_type_folding` changes the plan: entity reuse is the executor's
+/// job, `merge_across_waves` was a knob of the old planner. Kept so the tests read as before.
 #[derive(Default)]
 #[allow(dead_code)]
 pub struct QueryPlannerOptions {
@@ -88,9 +88,10 @@ pub fn build_query_plan_from_sdl(
     supergraph_sdl: &str,
     query: query_ast::Document<'static, String>,
     override_context: PlannerOverrideContext,
-    _options: QueryPlannerOptions,
+    options: QueryPlannerOptions,
 ) -> Result<QueryPlan, Box<dyn Error>> {
-    let fast = FastSchema::new(supergraph_sdl.to_string())?;
+    let fast = FastSchema::new(supergraph_sdl.to_string())?
+        .with_abstract_type_folding(options.experimental_abstract_type_folding);
     let labels = fast.labels_on(&override_context.0);
     Ok(QueryPlan(fast.render(&query.to_string(), labels)?))
 }

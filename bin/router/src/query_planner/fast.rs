@@ -66,6 +66,13 @@ impl FastSchema {
         })
     }
 
+    /// Subgraph requests ask for matching object type fragments through an interface, see
+    /// `query_planner.experimental_abstract_type_folding`
+    pub fn with_abstract_type_folding(mut self, on: bool) -> Self {
+        self.schema.fold = on;
+        self
+    }
+
     /// Does the supergraph have progressive override labels?
     pub fn has_labels(&self) -> bool {
         !self.labels.is_empty()
@@ -95,9 +102,9 @@ impl FastSchema {
                 .filter(|i| on & (1 << i) != 0)
                 .map(|i| self.schema.override_labels[i])
                 .collect();
-            schema::load_with(text, labels)
-                .ok()
-                .map(std::sync::Arc::new)
+            let mut schema = schema::load_with(text, labels).ok()?;
+            schema.fold = self.schema.fold;
+            Some(std::sync::Arc::new(schema))
         })
     }
 

@@ -432,9 +432,7 @@ fn experimental_abstract_type_folding_folds_object_fragments_into_interface(
       out
         {
           node(id: $id) {
-            ... on MyNode {
-              content { ... on TextContent { id } ... on TextGroupContent { id } __typename }
-            }
+            ... on MyNode { content { ... on ITextContent { id } __typename } }
             __typename
           }
         }

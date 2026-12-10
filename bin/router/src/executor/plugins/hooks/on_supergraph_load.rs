@@ -91,6 +91,9 @@ impl TryFrom<&HiveRouterConfig> for SupergraphOptions {
                 arguments_to_variables: config.query_planner.arguments_to_variables,
                 entity_reuse: config.traffic_shaping.entity_reuse,
                 defer: config.defer.enabled,
+                experimental_abstract_type_folding: config
+                    .query_planner
+                    .experimental_abstract_type_folding,
                 allow_expose: config.query_planner.allow_expose,
                 max_aliases_per_request: config.traffic_shaping.all.max_aliases_per_request,
                 subgraph_max_aliases_per_request: config
@@ -288,8 +291,9 @@ impl Supergraph {
             sdl: Arc::<str>::from(consumer_schema.document.to_string()),
         };
 
-        let fast_planner =
-            FastSchema::new(document.to_string()).map_err(SupergraphBuildError::PlannerError)?;
+        let fast_planner = FastSchema::new(document.to_string())
+            .map_err(SupergraphBuildError::PlannerError)?
+            .with_abstract_type_folding(options.query_planner.experimental_abstract_type_folding);
 
         let fast_validation = options
             .fast_validation
