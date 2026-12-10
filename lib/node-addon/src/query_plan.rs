@@ -11,7 +11,6 @@ use hive_router::{
     },
     pipeline::progressive_override::RequestOverrideContext,
     query_planner::{
-        ast::hash::Blake3Hasher,
         fast::FastSchema,
         federation_spec::join_field::PERCENTAGE_SCALE_FACTOR,
         planner::{
@@ -25,6 +24,7 @@ use hive_router::{
         state::supergraph_state::SupergraphState,
         utils::cancellation::CancellationToken,
     },
+    Blake3Hasher,
 };
 use napi::{Task, Unknown};
 use serde::{Serialize, Serializer};

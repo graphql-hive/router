@@ -89,7 +89,7 @@ use crate::telemetry::{
     utils::RequestRoutePattern,
     TelemetryContext,
 };
-pub use crate::utils::BoxError;
+pub use crate::utils::{Blake3Hasher, BoxError};
 pub use crate::{schema_state::SchemaState, shared_state::RouterSharedState};
 pub use allocator::RouterGlobalAllocator;
 pub use arc_swap::ArcSwap;

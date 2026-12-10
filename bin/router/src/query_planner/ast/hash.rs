@@ -67,28 +67,8 @@ pub fn ast_hash(query: &OperationDefinition) -> u128 {
     hasher.finish_u128()
 }
 
-/// A [`Hasher`] backed by BLAKE3 that can yield a 128-bit digest.
-#[derive(Default)]
-pub struct Blake3Hasher(blake3::Hasher);
+pub use crate::utils::Blake3Hasher;
 
-impl Blake3Hasher {
-    /// Returns the low 128 bits of the BLAKE3 digest of everything written so far.
-    pub fn finish_u128(&self) -> u128 {
-        let hash = self.0.finalize();
-        u128::from_le_bytes(hash.as_bytes()[..16].try_into().unwrap())
-    }
-}
-
-impl Hasher for Blake3Hasher {
-    fn finish(&self) -> u64 {
-        let hash = self.0.finalize();
-        u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-}
 // In all ShapeHash implementations, we never include anything to do with
 // the position of the element in the query, i.e., fields that involve
 // `Pos`
