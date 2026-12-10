@@ -98,6 +98,7 @@ impl InputPath<'_> {
                         Step::Method(method, _) => {
                             path.push(Value::from(format!("->{}", method.name())))
                         }
+                        Step::UnknownMethod(name, _) => path.push(Value::from(format!("->{name}"))),
                         Step::Optional => {}
                     }
                 }
@@ -307,6 +308,14 @@ impl Eval<'_> {
                             args.as_deref(),
                             scope.at(&value, &path),
                         )?);
+                    }
+                    Step::UnknownMethod(name, _) => {
+                        self.problem(
+                            ProblemKind::Mapping,
+                            format!("Method ->{name} not found"),
+                            &InputPath::Steps(base, &steps[..=index]),
+                        );
+                        return None;
                     }
                 }
             }
