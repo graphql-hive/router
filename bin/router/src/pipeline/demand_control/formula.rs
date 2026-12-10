@@ -2,11 +2,9 @@ use crate::executor::execution::demand_control::CompiledActualCostPlan;
 use crate::executor::execution::demand_control::DemandControlEvaluation;
 use crate::executor::execution::demand_control::{demand_control_definition_cost, doc_conditions};
 use crate::executor::execution::plan::{CoerceVariablesPayload, VariablesMap};
-use crate::pipeline::validation::fast::to_graphql_tools_value;
 use crate::query_planner::federation_spec::demand_control::ListSizeDirective;
 use crate::query_planner::{
-    ast::value::Value as AstValue,
-    planner::doc::{Doc, Field as DocField, Sel as DocSel},
+    planner::doc::{Doc, Field as DocField, Sel as DocSel, Value as DocValue},
     planner::plan_nodes::{display_run_if, ConditionGroup},
     state::supergraph_state::{SupergraphDefinition, SupergraphState, TypeNode},
 };
@@ -46,15 +44,115 @@ pub(crate) enum CostExpr {
     /// Integer resolved from request variables (list size via slicing arguments).
     ListSize {
         field_name: String,
-        args: Vec<(AstValue, Vec<String>)>, // (argument value, path within value)
+        args: Vec<SliceArg>,
         require_one: bool,
         default: usize,
     },
     /// Cost of an input-object argument evaluated from the variable value at request time.
-    InputArgCost {
-        value: AstValue,
-        value_type: TypeNode,
-    },
+    InputArgCost(InputCost),
+}
+
+/// What an `@listSize` slicing argument comes to, worked out when the formula is built
+#[derive(Clone, Debug)]
+pub(crate) enum SliceArg {
+    Known(u64),
+    /// a variable, and the path into its value
+    Var(String, Vec<String>),
+    /// not a number, a list or a variable: it never counts
+    Unknown,
+}
+
+impl SliceArg {
+    /// `value` at `path` (an argument's `@listSize` path after the argument name)
+    fn of(value: &DocValue, path: &[String]) -> Self {
+        match value {
+            DocValue::Var(name) => Self::Var(name.to_string(), path.to_vec()),
+            DocValue::Int(v) if path.is_empty() => Self::Known((*v).max(0) as u64),
+            DocValue::List(items) if path.is_empty() => Self::Known(items.len() as u64),
+            DocValue::Object(fields) => {
+                let Some((head, tail)) = path.split_first() else {
+                    return Self::Unknown;
+                };
+                match fields.iter().find(|(k, _)| *k == head) {
+                    Some((_, v)) => Self::of(v, tail),
+                    None => Self::Unknown,
+                }
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    fn resolve(&self, variable_payload: &CoerceVariablesPayload) -> Option<u64> {
+        match self {
+            Self::Known(n) => Some(*n),
+            Self::Var(name, path) => {
+                let value = variable_payload.variables_map.as_ref()?.get(name)?;
+                resolve_integer_from_json_value(value, path)
+            }
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// An input object argument's cost: the literal parts summed when the formula is built, the
+/// variables in it priced per request
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InputCost {
+    constant: u64,
+    vars: Vec<(String, TypeNode)>,
+}
+
+impl InputCost {
+    pub(crate) fn of(value: &DocValue, ty: &TypeNode, s: &SupergraphState) -> Self {
+        let mut cost = Self::default();
+        cost.add(value, ty, s);
+        cost
+    }
+
+    fn add(&mut self, value: &DocValue, ty: &TypeNode, s: &SupergraphState) {
+        match value {
+            DocValue::Var(name) => self.vars.push((name.to_string(), ty.clone())),
+            DocValue::List(items) => {
+                let TypeNode::List(inner) = ty.unwrap_non_null() else {
+                    return;
+                };
+                for item in items {
+                    self.add(item, inner, s);
+                }
+            }
+            DocValue::Object(fields) => {
+                let TypeNode::Named(type_name) = ty.unwrap_non_null() else {
+                    return;
+                };
+                let Some(SupergraphDefinition::InputObject(input)) = s.definitions.get(type_name)
+                else {
+                    return;
+                };
+                // every input object counts 1, on top of its fields' `@cost`
+                self.constant = self.constant.saturating_add(1);
+                for (name, v) in fields {
+                    let Some(field) = input.fields.get(*name) else {
+                        continue;
+                    };
+                    let weight = field.cost.as_ref().map(|c| c.weight).unwrap_or(0);
+                    self.constant = self.constant.saturating_add(weight);
+                    self.add(v, &field.field_type, s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn eval(&self, s: &SupergraphState, variables: &Option<VariablesMap>) -> u64 {
+        self.vars.iter().fold(self.constant, |total, (name, ty)| {
+            let cost = variables
+                .as_ref()
+                .and_then(|v| v.get(name))
+                .map(|json| estimate_input_json_value_cost(json, ty, s))
+                .unwrap_or(0);
+            total.saturating_add(cost)
+        })
+    }
 }
 
 impl CostExpr {
@@ -127,11 +225,11 @@ impl fmt::Display for CostExpr {
             } => {
                 let parts: Vec<String> = args
                     .iter()
-                    .map(|(v, path)| match v {
-                        AstValue::Variable(name) if path.is_empty() => format!("${name}"),
-                        AstValue::Variable(name) => format!("${name}.{}", path.join(".")),
-                        AstValue::Int(n) => n.to_string(),
-                        _ => "?".to_string(),
+                    .map(|arg| match arg {
+                        SliceArg::Var(name, path) if path.is_empty() => format!("${name}"),
+                        SliceArg::Var(name, path) => format!("${name}.{}", path.join(".")),
+                        SliceArg::Known(n) => n.to_string(),
+                        SliceArg::Unknown => "?".to_string(),
                     })
                     .collect();
                 if parts.len() == 1 {
@@ -142,10 +240,9 @@ impl fmt::Display for CostExpr {
                     write!(f, "max([{}], default={default})", parts.join(", "))
                 }
             }
-            Self::InputArgCost { value, .. } => match value {
-                AstValue::Variable(v) => write!(f, "inputCost(${v})"),
-                AstValue::Object(_) => write!(f, "inputCost({{...}})"),
-                _ => write!(f, "inputCost(...)"),
+            Self::InputArgCost(cost) => match cost.vars.as_slice() {
+                [(name, _)] if cost.constant == 0 => write!(f, "inputCost(${name})"),
+                _ => write!(f, "inputCost({{...}})"),
             },
         }
     }
@@ -273,8 +370,8 @@ fn eval_cost_expr(
             if *require_one {
                 let mut resolved_count = 0usize;
                 let mut only_value = 0u64;
-                for (value, path) in args {
-                    if let Some(resolved) = resolve_integer_value(value, path, variable_payload) {
+                for arg in args {
+                    if let Some(resolved) = arg.resolve(variable_payload) {
                         resolved_count += 1;
                         only_value = resolved;
                     }
@@ -298,8 +395,8 @@ fn eval_cost_expr(
                 }
             } else {
                 let mut max_value: Option<u64> = None;
-                for (value, path) in args {
-                    if let Some(resolved) = resolve_integer_value(value, path, variable_payload) {
+                for arg in args {
+                    if let Some(resolved) = arg.resolve(variable_payload) {
                         max_value = Some(match max_value {
                             Some(current_max) => current_max.max(resolved),
                             None => resolved,
@@ -310,12 +407,9 @@ fn eval_cost_expr(
                 Ok(max_value.unwrap_or(*default as u64))
             }
         }
-        CostExpr::InputArgCost { value, value_type } => Ok(estimate_input_value_cost(
-            value,
-            value_type,
-            supergraph_state,
-            &variable_payload.variables_map,
-        )),
+        CostExpr::InputArgCost(cost) => {
+            Ok(cost.eval(supergraph_state, &variable_payload.variables_map))
+        }
     }
 }
 
@@ -417,11 +511,7 @@ impl<'d> CostWalk<'d> {
             return self.entities(field, parent);
         }
         let args = doc.args(field.args);
-        let arg = |name: &str| {
-            args.iter()
-                .find(|a| a.name == name)
-                .map(|a| AstValue::from(&to_graphql_tools_value(&a.value)))
-        };
+        let arg = |name: &str| args.iter().find(|a| a.name == name).map(|a| &a.value);
         let field_def = self
             .s
             .definitions
@@ -442,10 +532,9 @@ impl<'d> CostWalk<'d> {
                     continue;
                 };
                 if is_input_object_typed(arg_type, self.s) {
-                    base_parts.push(CostExpr::InputArgCost {
-                        value: AstValue::from(&to_graphql_tools_value(&a.value)),
-                        value_type: arg_type.clone(),
-                    });
+                    base_parts.push(CostExpr::InputArgCost(InputCost::of(
+                        &a.value, arg_type, self.s,
+                    )));
                 }
             }
             if base_cost > 0 {
@@ -543,10 +632,10 @@ fn apply_conditions(
     expr
 }
 
-fn compile_cost_expr_for_list_size(
+fn compile_cost_expr_for_list_size<'a>(
     directive: &ListSizeDirective,
     field_name: &str,
-    arg: impl Fn(&str) -> Option<AstValue>,
+    arg: impl Fn(&str) -> Option<&'a DocValue<'a>>,
     default_list_size: usize,
 ) -> CostExpr {
     if let Some(assumed_size) = directive.assumed_size {
@@ -557,7 +646,7 @@ fn compile_cost_expr_for_list_size(
     };
     let args: Vec<_> = slicing_arguments
         .iter()
-        .filter_map(|segments| Some((arg(&segments[0])?, segments[1..].to_vec())))
+        .filter_map(|segments| Some(SliceArg::of(arg(&segments[0])?, &segments[1..])))
         .collect();
     // With `requireOneSlicingArgument` it's always checked at request time, so "exactly one
     // slicing argument" holds (0 or 2+ is an error), even with none of them on the field.
@@ -570,47 +659,6 @@ fn compile_cost_expr_for_list_size(
         args,
         require_one: directive.require_one_slicing_argument,
         default: default_list_size,
-    }
-}
-
-pub(crate) fn estimate_input_value_cost(
-    value: &AstValue,
-    value_type: &TypeNode,
-    supergraph_state: &SupergraphState,
-    variables_map: &Option<VariablesMap>,
-) -> u64 {
-    match value {
-        AstValue::Variable(var_name) => variables_map
-            .as_ref()
-            .and_then(|variables| variables.get(var_name))
-            .map(|json_value| {
-                estimate_input_json_value_cost(json_value, value_type, supergraph_state)
-            })
-            .unwrap_or(0),
-        AstValue::Object(object) => estimate_input_object_cost(
-            object.iter().map(|(key, value)| (key.as_str(), value)),
-            value_type,
-            supergraph_state,
-            |nested_value, nested_type| {
-                estimate_input_value_cost(
-                    nested_value,
-                    nested_type,
-                    supergraph_state,
-                    variables_map,
-                )
-            },
-        ),
-        AstValue::List(values) => match value_type.unwrap_non_null() {
-            TypeNode::List(inner_type) => values
-                .iter()
-                .map(|item| {
-                    estimate_input_value_cost(item, inner_type, supergraph_state, variables_map)
-                })
-                .sum(),
-            _ => 0,
-        },
-        AstValue::Null => 0,
-        _ => 0,
     }
 }
 
@@ -698,43 +746,6 @@ pub(crate) fn is_input_object_typed(
             supergraph_state.definitions.get(name),
             Some(SupergraphDefinition::InputObject(_))
         ),
-    }
-}
-
-fn resolve_integer_value(
-    value: &AstValue,
-    path: &[String],
-    variable_payload: &CoerceVariablesPayload,
-) -> Option<u64> {
-    match value {
-        AstValue::Int(v) => {
-            if path.is_empty() {
-                Some((*v).max(0) as u64)
-            } else {
-                None
-            }
-        }
-        AstValue::List(items) => {
-            if path.is_empty() {
-                Some(items.len() as u64)
-            } else {
-                None
-            }
-        }
-        AstValue::Variable(var_name) => {
-            let value = variable_payload
-                .variables_map
-                .as_ref()
-                .and_then(|variables| variables.get(var_name))?;
-            resolve_integer_from_json_value(value, path)
-        }
-        AstValue::Object(object) => {
-            let (head, tail) = path.split_first()?;
-
-            let nested_value = object.get(head)?;
-            resolve_integer_value(nested_value, tail, variable_payload)
-        }
-        _ => None,
     }
 }
 

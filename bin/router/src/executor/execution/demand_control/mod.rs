@@ -6,14 +6,12 @@ use std::{
 use crate::config::demand_control::{
     DemandControlActualCostMode, DemandControlExposeHeadersConfig, DemandControlMode,
 };
-use crate::pipeline::demand_control::formula::{estimate_input_value_cost, is_input_object_typed};
-use crate::pipeline::validation::fast::to_graphql_tools_value;
+use crate::pipeline::demand_control::formula::{is_input_object_typed, InputCost};
 use crate::query_planner::planner::doc::{
     Dir as DocDir, Doc, Field as DocField, Range as DocRange, Sel as DocSel, Value as DocValue,
 };
-use crate::query_planner::{
-    ast::value::Value as AstValue,
-    state::supergraph_state::{SupergraphDefinition, SupergraphState, TypeNode},
+use crate::query_planner::state::supergraph_state::{
+    SupergraphDefinition, SupergraphState, TypeNode,
 };
 use crate::telemetry::{
     metrics::demand_control_metrics::{DemandControlMetricsRecorder, DemandControlResultCode},
@@ -203,7 +201,7 @@ struct CompiledFieldActualCostPlan {
     response_key: String,
     field_base_cost: u64,
     /// Input object arguments, priced per request as their values can be variables.
-    input_object_arguments: Vec<(AstValue, TypeNode)>,
+    input_object_arguments: Vec<InputCost>,
     return_type_cost: u64,
     /// How many lists wrap the type, 2 for `[[Product]]`
     list_depth: usize,
@@ -391,7 +389,7 @@ fn field_plan<'v>(
     parent_type_name: &str,
     field_name: &str,
     response_key: &str,
-    arguments: impl Iterator<Item = (&'v str, &'v AstValue)>,
+    arguments: impl Iterator<Item = (&'v str, &'v DocValue<'v>)>,
     (include_if, skip_if): (Option<String>, Option<String>),
     supergraph_state: &SupergraphState,
     child: impl FnOnce(&str) -> CompiledSelectionSetActualCostPlan,
@@ -435,7 +433,7 @@ fn field_plan<'v>(
             // It depends on the value, so it's worked out per request.
             if let Some(arg_type) = definition.argument_types.get(key) {
                 if is_input_object_typed(arg_type, supergraph_state) {
-                    input_object_arguments.push((value.clone(), arg_type.clone()));
+                    input_object_arguments.push(InputCost::of(value, arg_type, supergraph_state));
                 }
             }
         }
@@ -509,17 +507,13 @@ fn doc_set_plan(
     let mut items = Vec::with_capacity(fields.len() + fragments.len());
     for (key, conditions, merged) in fields {
         let field = merged[0];
-        let arguments: Vec<(&str, AstValue)> = doc
-            .args(field.args)
-            .iter()
-            .map(|a| (a.name, AstValue::from(&to_graphql_tools_value(&a.value))))
-            .collect();
+        let arguments = doc.args(field.args);
         let child_sets: Vec<DocRange> = merged.iter().map(|f| f.set).collect();
         items.push(CompiledSelectionItemActualCostPlan::Field(field_plan(
             parent,
             field.name,
             key,
-            arguments.iter().map(|(k, v)| (*k, v)),
+            arguments.iter().map(|a| (a.name, &a.value)),
             conditions,
             supergraph_state,
             |ty| doc_set_plan(doc, &child_sets, ty, false, supergraph_state),
@@ -662,17 +656,12 @@ fn evaluate_field_actual_cost_plan(
         return 0;
     }
 
-    let field_base_cost = field.input_object_arguments.iter().fold(
-        field.field_base_cost,
-        |cost, (value, value_type)| {
-            cost.saturating_add(estimate_input_value_cost(
-                value,
-                value_type,
-                supergraph,
-                variable_values,
-            ))
-        },
-    );
+    let field_base_cost = field
+        .input_object_arguments
+        .iter()
+        .fold(field.field_base_cost, |cost, input| {
+            cost.saturating_add(input.eval(supergraph, variable_values))
+        });
 
     let value = parent_value
         .as_object()
