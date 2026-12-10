@@ -13,6 +13,9 @@ mod cache_control_e2e_tests {
             hooks::{
                 on_execute::{OnExecuteStartHookPayload, OnExecuteStartHookResult},
                 on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+                on_subgraph_execute::{
+                    OnSubgraphExecuteStartHookPayload, OnSubgraphExecuteStartHookResult,
+                },
             },
             plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
         },
@@ -566,6 +569,85 @@ mod cache_control_e2e_tests {
             cc.contains("max-age=200"),
             "expected max-age=200 from products but got: {cc}"
         )
+    }
+
+    // answers inventory itself: the subgraph's response, without any headers
+    #[derive(Default)]
+    struct HeaderlessInventoryPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for HeaderlessInventoryPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_headerless_inventory"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_subgraph_execute<'exec>(
+            &'exec self,
+            payload: OnSubgraphExecuteStartHookPayload<'exec>,
+        ) -> OnSubgraphExecuteStartHookResult<'exec> {
+            if payload.subgraph_name != "inventory" {
+                return payload.proceed();
+            }
+            payload.on_end(|mut payload| {
+                payload.execution_result.headers = None;
+                payload.proceed()
+            })
+        }
+    }
+
+    // a plugin's answer without headers asserts nothing: products' `public` stays
+    #[ntex::test]
+    async fn plugin_answer_without_headers_keeps_public() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                req.path.contains("products").then(|| {
+                    ResponseLike::new(
+                        StatusCode::OK,
+                        None,
+                        some_header_map! {
+                            http::header::CACHE_CONTROL => "public, max-age=200"
+                        },
+                    )
+                })
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                headers:
+                    all:
+                        response:
+                            - propagate:
+                                named: cache-control
+                                algorithm: append
+                plugins:
+                    test_headerless_inventory:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<HeaderlessInventoryPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(r#"{ topProducts(first: 1) { upc inStock } }"#, None, None)
+            .await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(cache_control(&res).as_deref(), Some("public, max-age=200"));
+        assert!(subgraphs.get_requests_log("inventory").is_some());
     }
 
     // scenario 9: subgraph-level insert rule overrides what the subgraph sends

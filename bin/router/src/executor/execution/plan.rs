@@ -1474,7 +1474,7 @@ pub(crate) struct Executed<'p, 's> {
     /// The response's `extensions`, a JSON object (empty when there are none)
     pub(crate) extensions: Vec<u8>,
     pub(crate) response_headers: ResponseHeaderAggregator,
-    with_bytes: usize,
+    with_headers: usize,
     /// `cache-control` is final already (plugins saw it)
     finalized: bool,
     /// What the subgraphs' responses cost, for demand control's actual cost
@@ -1502,7 +1502,7 @@ impl Executed<'_, '_> {
         cache_control::finalize(
             &mut self.response_headers,
             self.run.program.mutation || errors,
-            self.with_bytes,
+            self.with_headers,
         );
         self.finalized = true;
     }
@@ -1522,7 +1522,7 @@ impl Executed<'_, '_> {
             cache_control::finalize(
                 &mut self.response_headers,
                 mutation || error_count > 0,
-                self.with_bytes,
+                self.with_headers,
             );
         }
         response_header_sink.store(self.response_headers);
@@ -1580,7 +1580,7 @@ pub(crate) async fn run_query_plan<'p>(
     let extensions_plan = &*shared_state.extensions_plan;
     // bodies with `extensions`, read once everything is in
     let mut extensions: Vec<(Bytes, u32, u32)> = Vec::new();
-    let mut with_bytes = 0usize;
+    let mut with_headers = 0usize;
     let mut subgraph_cost = 0u64;
     let mut answered = false;
     let mut last = None;
@@ -1706,8 +1706,12 @@ pub(crate) async fn run_query_plan<'p>(
                 run.error(&error_json(GraphQLError::from(&err), masking));
             }
         }
+        // only a response with headers could have sent `cache-control`: a plugin's answer
+        // without any doesn't take `public` away from the subgraphs that sent it
+        if response.headers.is_some() {
+            with_headers += 1;
+        }
         let bytes = response.bytes.unwrap_or_default();
-        with_bytes += 1;
         let completion = run.complete(request, bytes.clone());
         if let (Some((dc, variables)), Completion::Done { .. }) = (demand_control, &completion) {
             subgraph_cost =
@@ -1780,7 +1784,7 @@ pub(crate) async fn run_query_plan<'p>(
         run,
         extensions,
         response_headers,
-        with_bytes,
+        with_headers,
         finalized: false,
         subgraph_cost,
     })
