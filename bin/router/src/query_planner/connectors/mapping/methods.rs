@@ -6,10 +6,6 @@ use serde_json::{json, Map, Number, Value};
 use super::eval::{Eval, Scope};
 use super::{Expr, Head, Method};
 
-pub(super) const EXTERNAL_VARIABLES: &[&str] = &[
-    "args", "batch", "config", "context", "env", "request", "response", "status", "this",
-];
-
 impl Eval<'_> {
     pub(super) fn method(
         &mut self,

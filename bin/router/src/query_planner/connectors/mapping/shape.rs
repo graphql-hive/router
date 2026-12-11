@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::{methods::EXTERNAL_VARIABLES, Coalesce, Expr, Head, Member, Method, Selection, Step};
+use super::{Coalesce, Expr, Head, Member, Method, Selection, Step};
 
 /// The statically known part of the JSON result. `Unknown` never implies additional
 /// object fields. An unknown input collection is typed against the schema during expansion.
@@ -62,6 +62,10 @@ impl Selection {
 }
 
 use OutputShape::*;
+
+const EXTERNAL_VARIABLES: &[&str] = &[
+    "args", "batch", "config", "context", "env", "request", "response", "status", "this",
+];
 
 impl OutputShape {
     fn alternatives(shapes: impl IntoIterator<Item = Self>) -> Self {
