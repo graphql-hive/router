@@ -285,6 +285,10 @@ impl<'d> Walk<'d> {
 
     fn defers(&mut self, set: Range) -> bool {
         self.doc.set(set).iter().any(|&sel| {
+            // a `@defer` under `@skip(if: true)` never runs
+            if !self.literally_runs(self.doc.sel_dirs(sel)) {
+                return false;
+            }
             let deferred = !matches!(sel, Sel::Field(_))
                 && self
                     .doc
@@ -386,6 +390,9 @@ mod tests {
         assert!(walk("{ a { ...F @defer } } fragment F on A { b }").0);
         assert!(walk("query($v: Boolean) { a { ... @defer(if: $v) { b } } }").0);
         assert!(!walk("{ a { ... @defer(if: false) { b } } }").0);
+        assert!(!walk("{ a @skip(if: true) { ... @defer { b } } }").0);
+        assert!(!walk("{ a { ...F @include(if: false) } } fragment F on A { ... @defer { b } }").0);
+        assert!(walk("query($v: Boolean!) { a @skip(if: $v) { ... @defer { b } } }").0);
         assert!(!walk("{ a { ... { b } } }").0);
     }
 
