@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::super::http::{is_identity_or_empty_encoding, next_chunk, until};
-use super::{evaluate, ConnectorExecutor, ConnectorFailure};
+use super::{ConnectorExecutor, ConnectorFailure};
 
 pub(super) async fn read_http_body(
     headers: &HeaderMap,
@@ -134,7 +134,7 @@ pub(super) fn failure(
                 .and_then(|e| e.message.as_ref())
                 .or_else(|| source_errors.and_then(|e| e.message.as_ref()))
             {
-                let value = evaluate(selection, data, vars, count);
+                let value = selection.apply(data, vars, count);
                 error.message = value
                     .as_ref()
                     .and_then(Value::as_str)
@@ -145,7 +145,7 @@ pub(super) fn failure(
                 if let Some(Value::Object(extensions)) = settings
                     .extensions
                     .as_ref()
-                    .and_then(|sel| evaluate(sel, data, vars, count))
+                    .and_then(|sel| sel.apply(data, vars, count))
                 {
                     merge_object(&mut info, extensions);
                 }
@@ -231,9 +231,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         let map = |headers: &HeaderMap, body: &[u8]| {
-            selection
-                .apply(&decode(headers, body).unwrap(), &Variables::new())
-                .0
+            selection.apply(&decode(headers, body).unwrap(), &Variables::new(), &mut 0)
         };
         assert_eq!(map(&headers, b"plain text"), Some(json!("plain text")));
         assert_eq!(map(&headers, b""), Some(Value::Null));

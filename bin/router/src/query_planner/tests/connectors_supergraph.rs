@@ -1151,8 +1151,8 @@ fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
     assert_eq!(
         virtual_connector
             .selection
-            .apply(&json!(null), &Variables::default()),
-        (Some(json!("v1")), vec![])
+            .apply(&json!(null), &Variables::default(), &mut 0),
+        Some(json!("v1"))
     );
     let search = &connectors.graphs["SEARCH"];
     let collection = json!({"category": "collection", "id": "c", "title": "Plants"});
@@ -1183,8 +1183,10 @@ fn decodes_v04_virtual_abstract_and_interface_object_connectors() {
             StringTemplate::parse(url, search.version).unwrap()
         );
         assert_eq!(
-            connector.selection.apply(&input, &Variables::default()),
-            (Some(expected), vec![])
+            connector
+                .selection
+                .apply(&input, &Variables::default(), &mut 0),
+            Some(expected)
         );
     }
     assert!(!connectors.graphs.contains_key("CATALOG"));
