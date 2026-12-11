@@ -1795,11 +1795,11 @@ pub(crate) async fn run_query_plan<'p>(
                     affected,
                     entity.then_some(request),
                     masking,
-                    progress.is_none()
-                        && !matches!(
-                            program.requests[index].kind,
-                            crate::fast_exec::program::RequestKind::Query(_)
-                        ),
+                    progress.is_none(),
+                    matches!(
+                        program.requests[index].kind,
+                        crate::fast_exec::program::RequestKind::Query(_)
+                    ),
                 );
             }
             Completion::Invalid => {
@@ -2672,6 +2672,8 @@ fn subgraph_errors(
     // a path from the root (root or entity request) in a response without `@defer`: cut back
     // to what the operation selects. The `@defer` writer cuts per part.
     cut: bool,
+    // a query merged in at `affected`: its paths are from the subgraph's root
+    merged: bool,
 ) {
     let Ok(errors) = sonic_rs::from_slice::<Vec<GraphQLError>>(errors) else {
         return;
@@ -2689,6 +2691,23 @@ fn subgraph_errors(
             (!paths.is_empty()).then_some(paths)
         });
         let Some(paths) = mapped else {
+            let mut error = error;
+            // a merged query's path goes under where it was merged. Under a list there's no
+            // one place: it's dropped, and the nulls the request left are its.
+            if merged {
+                let at = affected.filter(|at| !at.contains('@'));
+                match (at, error.path.as_mut()) {
+                    (Some(at), Some(path)) => {
+                        let mut segments: Vec<GraphQLErrorPathSegment> = at
+                            .split('.')
+                            .map(|k| GraphQLErrorPathSegment::String(k.to_string()))
+                            .collect();
+                        segments.append(&mut path.segments);
+                        path.segments = segments;
+                    }
+                    _ => error.path = None,
+                }
+            }
             // a root request's path is from the root
             let from_root = entity.is_none();
             // nowhere to put it: the nulls this request left are its

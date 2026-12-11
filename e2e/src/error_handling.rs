@@ -846,4 +846,66 @@ mod error_handling_e2e_tests {
 
         request_stage_mock.assert_async().await;
     }
+
+    /// `top` comes from `b`, fetched again at `make.query`. Its error's path is from `b`'s
+    /// root: it goes under `make.query`, and it explains the null, so no other error comes
+    /// with it.
+    #[ntex::test]
+    async fn error_of_a_query_fetched_at_a_path_goes_under_it() {
+        let header = include_str!("../supergraph.graphql");
+        let header = &header[..header.find("enum join__Graph").unwrap()];
+        let sdl = format!(
+            r#"{header}
+enum join__Graph {{
+  A @join__graph(name: "a", url: "http://0.0.0.0:4200/a")
+  B @join__graph(name: "b", url: "http://0.0.0.0:4200/b")
+}}
+scalar link__Import
+enum link__Purpose {{ SECURITY EXECUTION }}
+type Query @join__type(graph: A) @join__type(graph: B) {{
+  make: Payload @join__field(graph: A)
+  top: String! @join__field(graph: B)
+}}
+type Payload @join__type(graph: A) {{ query: Query @join__field(graph: A) }}
+type Mutation @join__type(graph: A) {{ noop: Boolean }}
+type Subscription @join__type(graph: A) {{ noop: Boolean }}
+"#
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), sdl).unwrap();
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                let body = match req.path.as_str() {
+                    "/a" => r#"{"data":{"make":{"query":{}}}}"#,
+                    "/b" => r#"{"data":{"top":null},"errors":[{"message":"x","path":["top"]}]}"#,
+                    _ => return None,
+                };
+                Some(crate::testkit::ResponseLike::new(
+                    http::StatusCode::OK,
+                    Some(body.to_string()),
+                    crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                "supergraph:\n  source: file\n  path: {}\nerror_masking:\n  all:\n    enabled: false\n",
+                file.path().display()
+            ))
+            .build()
+            .start()
+            .await;
+        let body = router
+            .send_graphql_request("{ make { query { top } } }", None, None)
+            .await
+            .string_body()
+            .await;
+        assert_eq!(
+            body,
+            r#"{"data":{"make":{"query":null}},"errors":[{"message":"x","path":["make","query","top"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"b","affectedPath":"make.query"}}]}"#
+        );
+    }
 }
