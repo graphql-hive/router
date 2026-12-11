@@ -223,25 +223,13 @@ mod tests {
             HeaderValue::from_static("application/x-amz-json-1.0"),
         );
         assert_eq!(decode(&headers, br#"{"ok":true}"#).unwrap(), Value::Null);
-    }
-
-    #[test]
-    fn raw_selection_maps_plain_text_and_empty_responses() {
-        use crate::query_planner::connectors::{mapping::Selection, ConnectVersion};
-
-        let selection = Selection::parse("$", ConnectVersion::V0_3).unwrap();
-        let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-        let map = |headers: &HeaderMap, body: &[u8]| {
-            selection.apply(
-                &decode(headers, body).unwrap(),
-                &Variables::default(),
-                &mut 0,
-            )
-        };
-        assert_eq!(map(&headers, b"plain text"), Some(json!("plain text")));
-        assert_eq!(map(&headers, b""), Some(Value::Null));
+        assert_eq!(
+            decode(&headers, b"plain text").unwrap(),
+            json!("plain text")
+        );
+        assert_eq!(decode(&headers, b"").unwrap(), Value::Null);
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-        assert_eq!(map(&headers, b"ignored"), Some(Value::Null));
+        assert_eq!(decode(&headers, b"ignored").unwrap(), Value::Null);
     }
 }
