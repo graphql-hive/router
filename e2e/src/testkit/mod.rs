@@ -29,7 +29,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -776,12 +776,29 @@ impl RealHttpServer {
     }
 }
 
+/// An in-memory copy of everything one test router logged. The router writes to it
+/// synchronously, so a log line is readable as soon as the code that emitted it returns.
+#[derive(Clone, Default)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct TestRouterHandle {
     schema_state: Arc<SchemaState>,
     shared_state: Arc<RouterSharedState>,
     serv: ntex::util::Either<test::TestServer, RealHttpServer>,
     bg_tasks_manager: BackgroundTasksManager,
     telemetry: Telemetry,
+    logs: LogSink,
 }
 
 impl Drop for TestRouterHandle {
@@ -873,8 +890,11 @@ impl TestRouter<Built> {
     pub async fn start_without_healthcheck(mut self) -> TestRouter<Started> {
         init_rustls_crypto_provider();
         let config = self.config.take().unwrap();
-        let (telemetry, subscriber) = Telemetry::init_testing_subscriber(config)
-            .expect("failed to initialize telemetry subscriber");
+        let logs = LogSink::default();
+        let log_writer = logs.clone();
+        let (telemetry, subscriber) =
+            Telemetry::init_testing_subscriber(config, move || log_writer.clone())
+                .expect("failed to initialize telemetry subscriber");
         let subscription_guard = tracing::subscriber::set_default(subscriber);
         let prometheus = telemetry
             .prometheus
@@ -1089,6 +1109,7 @@ impl TestRouter<Built> {
                 serv,
                 bg_tasks_manager,
                 telemetry,
+                logs,
             }),
             config: self.config,
             plugins: self.plugins,
@@ -1143,6 +1164,19 @@ impl TestRouter<Started> {
             .as_ref()
             .right()
             .expect("real_serv() requires TestRouterBuilder::with_real_http_server()")
+    }
+
+    /// Returns every line this router logged so far, parsed as JSON. Unlike capturing
+    /// stdout, this only sees this router and needs no waiting, but the router must be
+    /// configured with `log: { format: json }`.
+    pub fn logs(&self) -> stdout::StdOutCaptureBridge {
+        let logs = self.handle.as_ref().unwrap().logs.0.lock().unwrap().clone();
+        stdout::StdOutCaptureBridge::new(
+            String::from_utf8_lossy(&logs)
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        )
     }
 
     /// Waits for the /health endpoint to return 200 OK, with an optional timeout (defaults to 5 seconds).
