@@ -8,7 +8,7 @@ use super::{
         HeaderRuleCompiler,
     },
     expression::vrl_value_to_header_value,
-    plan::RequestHeaderRule,
+    plan::{RequestHeaderRule, RequestInsertExpression, RequestInsertStatic},
     request::RequestExpressionContext,
     sanitizer::is_denied_header,
 };
@@ -22,7 +22,8 @@ enum Rule {
         fallback: Option<(HeaderName, HeaderValue)>,
     },
     Remove(HeaderMatchSpecResult),
-    Insert(RequestHeaderRule),
+    InsertStatic(RequestInsertStatic),
+    InsertExpression(RequestInsertExpression),
 }
 
 impl ConnectorHeaderRule {
@@ -68,7 +69,11 @@ impl ConnectorHeaderRule {
                 let mut actions = Vec::new();
                 rule.compile(&mut actions)
                     .map_err(|_| "invalid connector header insertion")?;
-                Rule::Insert(actions.pop().expect("insert compiles to one action"))
+                match actions.pop() {
+                    Some(RequestHeaderRule::InsertStatic(rule)) => Rule::InsertStatic(rule),
+                    Some(RequestHeaderRule::InsertExpression(rule)) => Rule::InsertExpression(rule),
+                    _ => return Err("invalid connector header insertion"),
+                }
             }
         };
         Ok(Self(rule))
@@ -116,10 +121,10 @@ impl ConnectorHeaderRule {
                     headers.remove(name);
                 }
             }
-            Rule::Insert(RequestHeaderRule::InsertStatic(rule)) => {
+            Rule::InsertStatic(rule) => {
                 headers.insert(&rule.name, rule.value.clone());
             }
-            Rule::Insert(RequestHeaderRule::InsertExpression(rule)) => {
+            Rule::InsertExpression(rule) => {
                 let result = rule
                     .expression
                     .execute(context.into())
@@ -128,7 +133,6 @@ impl ConnectorHeaderRule {
                     headers.insert(&rule.name, value);
                 }
             }
-            Rule::Insert(_) => unreachable!("only insert rules are compiled as inserts"),
         }
         Ok(())
     }
