@@ -46,7 +46,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::executor::headers::{
-    compile::compile_headers_plan, errors::HeaderRuleCompileError, plan::HeaderRulesPlan,
+    compile::compile_headers_plan_for_supergraph, errors::HeaderRuleCompileError,
+    plan::HeaderRulesPlan,
 };
 
 use crate::{
@@ -424,7 +425,10 @@ impl RouterSupergraphRuntime {
             Ok(Self {
                 subgraph_executor_map,
                 operation_name_forward_config,
-                headers_plan: Arc::new(compile_headers_plan(&snapshot.options.headers)?),
+                headers_plan: Arc::new(compile_headers_plan_for_supergraph(
+                    &snapshot.options.headers,
+                    Some(&snapshot.planner),
+                )?),
                 override_labels_evaluator: OverrideLabelsEvaluator::from_config(
                     &snapshot.options.override_labels,
                 )?,

@@ -8,7 +8,7 @@ use crate::executor::headers::{
         ResponsePropagateRegex, ResponseRemoveNamed, ResponseRemoveRegex,
     },
 };
-use crate::vrl::expressions::CompileExpression;
+use crate::{query_planner::planner::Planner, vrl::expressions::CompileExpression};
 
 use crate::config::headers as config;
 use http::HeaderName;
@@ -165,6 +165,13 @@ impl HeaderRuleCompiler<Vec<ResponseHeaderRule>> for config::ResponseHeaderRule 
 pub fn compile_headers_plan(
     cfg: &config::HeadersConfig,
 ) -> Result<HeaderRulesPlan, HeaderRuleCompileError> {
+    compile_headers_plan_for_supergraph(cfg, None)
+}
+
+pub(crate) fn compile_headers_plan_for_supergraph(
+    cfg: &config::HeadersConfig,
+    planner: Option<&Planner>,
+) -> Result<HeaderRulesPlan, HeaderRuleCompileError> {
     let mut request_plan = RequestHeaderRules::default();
     let mut response_plan = ResponseHeaderRules::default();
 
@@ -175,6 +182,18 @@ pub fn compile_headers_plan(
 
     if let Some(subgraph_rules_map) = &cfg.subgraphs {
         for (subgraph_name, subgraph_rules) in subgraph_rules_map {
+            if planner.is_some_and(|planner| {
+                planner.connectors.as_ref().is_some_and(|defs| {
+                    defs.synthetic.contains_key(subgraph_name)
+                        || (!planner.supergraph().subgraph_exists_by_name(subgraph_name)
+                            && defs
+                                .graphs
+                                .values()
+                                .any(|graph| graph.subgraph == *subgraph_name))
+                })
+            }) {
+                continue;
+            }
             let request_actions = compile_request_header_rules(subgraph_rules)?;
             let response_actions = compile_response_header_rules(subgraph_rules)?;
             request_plan
@@ -361,13 +380,43 @@ mod tests {
     use http::HeaderName;
 
     use crate::executor::headers::{
-        compile::{build_header_value, HeaderRuleCompiler},
+        compile::{
+            build_header_value, compile_headers_plan, compile_headers_plan_for_supergraph,
+            HeaderRuleCompiler,
+        },
         errors::HeaderRuleCompileError,
         plan::{HeaderAggregationStrategy, RequestHeaderRule, ResponseHeaderRule},
     };
 
     fn header_name_owned(s: &str) -> HeaderName {
         HeaderName::from_bytes(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn skips_malformed_header_rules_for_connector_only_subgraphs() {
+        use crate::query_planner::{planner::Planner, utils::parsing::parse_schema};
+
+        let schema = parse_schema(include_str!(
+            "../../query_planner/tests/fixtures/connectors/library/supergraph.graphql"
+        ));
+        let planner = Planner::new_from_supergraph(&schema, Default::default()).unwrap();
+        for (name, should_skip) in [("directory", true), ("catalog", false), ("absent", false)] {
+            let cfg = serde_json::from_value(serde_json::json!({
+                "subgraphs": { (name): { "request": [{ "propagate": { "matching": "[" } }] } }
+            }))
+            .unwrap();
+            assert!(matches!(
+                compile_headers_plan(&cfg),
+                Err(HeaderRuleCompileError::RegexBuild(_))
+            ));
+            let result = compile_headers_plan_for_supergraph(&cfg, Some(&planner));
+            if should_skip {
+                let plan = result.unwrap();
+                assert!(!plan.request.by_subgraph.contains_key(name));
+            } else {
+                assert!(matches!(result, Err(HeaderRuleCompileError::RegexBuild(_))));
+            }
+        }
     }
 
     #[test]
