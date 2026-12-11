@@ -81,8 +81,14 @@ async fn should_emit_redacted_http_spans_and_metrics() {
         .all(|line| !line.contains("known-path-secret") && !line.contains("known-token-secret")));
     let spans = collector
         .wait_for_spans(|spans| {
-            !spans_by_hive_kind(spans, "http.client").is_empty()
-                && !spans_by_hive_kind(spans, "graphql.connector.operation").is_empty()
+            // the parent can be exported in a later batch than the http span
+            spans_by_hive_kind(spans, "http.client")
+                .first()
+                .is_some_and(|http| {
+                    spans_by_hive_kind(spans, "graphql.connector.operation")
+                        .iter()
+                        .any(|span| span.id == http.parent_span_id)
+                })
         })
         .await;
     let http = spans_by_hive_kind(&spans, "http.client")[0];

@@ -1,12 +1,17 @@
-use std::{
-    fs,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{fs, path::Path, time::Duration};
 
 use serde_json::Value;
 
-use crate::testkit::{supergraph_temp_file_with_subgraphs, ClientResponseExt, TestRouter};
+use crate::testkit::{supergraph_temp_file_with_subgraphs, ClientResponseExt, Gate, TestRouter};
+
+// one rename with a newer mtime, so a poll never reads half the sdl or skips an equal mtime
+fn replace_supergraph(path: &Path, sdl: String) {
+    let modified = fs::metadata(path).unwrap().modified().unwrap() + Duration::from_secs(1);
+    let replacement = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    fs::write(replacement.path(), sdl).unwrap();
+    replacement.as_file().set_modified(modified).unwrap();
+    replacement.persist(path).unwrap();
+}
 
 #[ntex::test]
 async fn should_warn_only_once_per_ignored_setting_and_name() {
@@ -97,9 +102,6 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
               path: {}
               poll_interval: 100ms
             log: {{ format: json }}
-            telemetry:
-              metrics:
-                exporters: [{{ kind: prometheus, path: /metrics }}]
             connectors:
               sources:
                 warehouse.warehouse:
@@ -124,11 +126,18 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
         .build()
         .start()
         .await;
-    let result = async {
-        for (index, source) in ["bad_tls", "bad_timeout", "bad_header"]
-            .into_iter()
-            .enumerate()
-        {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (source, expected) in [
+            (
+                "bad_tls",
+                "Could not build TLS client for connector source warehouse.bad_tls",
+            ),
+            (
+                "bad_timeout",
+                "Invalid request timeout for connector source warehouse.bad_timeout",
+            ),
+            ("bad_header", "connector insertion destination is reserved"),
+        ] {
             let updated = original
                 .replace(
                     "args: {name: \"warehouse\", http:",
@@ -136,42 +145,14 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
                 )
                 .replace("source: \"warehouse\",", &format!("source: \"{source}\","));
             assert_ne!(updated, original);
-            let replacement = tempfile::NamedTempFile::new_in(file.parent().unwrap()).unwrap();
-            fs::write(replacement.path(), updated).unwrap();
-            replacement.persist(&file).unwrap();
-            let count = format!(" {}", index + 1);
-            let mut process_metrics = Vec::new();
-            if tokio::time::timeout(Duration::from_secs(8), async {
-                loop {
-                    let scrape = router
-                        .serv()
-                        .get("/metrics")
-                        .send()
-                        .await
-                        .unwrap()
-                        .string_body()
-                        .await;
-                    process_metrics = scrape
-                        .lines()
-                        .filter(|line| line.starts_with("hive_router_supergraph_process_duration"))
-                        .map(str::to_owned)
-                        .collect();
-                    if process_metrics.iter().any(|line| {
-                        line.starts_with("hive_router_supergraph_process_duration_seconds_count{")
-                            && line.contains("status=\"error\"")
-                            && line.ends_with(&count)
-                    }) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .is_err()
+            replace_supergraph(&file, updated);
+            while !router
+                .logs()
+                .lines
+                .iter()
+                .any(|line| line.contains(expected))
             {
-                return Err(format!(
-                    "reload for {source} did not fail: {process_metrics:?}"
-                ));
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let response = router
                 .send_graphql_request("{ sourceInputs }", None, None)
@@ -183,24 +164,10 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
                 serde_json::from_str(response["data"]["sourceInputs"].as_str().unwrap()).unwrap();
             assert_eq!(value["enabled"], true, "{response}");
         }
-        Ok(())
-    }
-    .await;
-    let logs = router.logs();
-    assert!(
-        result.is_ok(),
-        "{result:?}: {:?}",
-        logs.by_message("Supergraph updated successfully")
-    );
-    let logs = logs.lines.join("\n");
-    for expected in [
-        "Could not build TLS client for connector source warehouse.bad_tls",
-        "Invalid request timeout for connector source warehouse.bad_timeout",
-        "connector insertion destination is reserved",
-    ] {
-        assert!(logs.contains(expected), "missing {expected}: {logs}");
-    }
-    assert!(!logs.contains("private-marker"));
+    })
+    .await
+    .unwrap_or_else(|_| panic!("reloads did not fail: {:?}", router.logs().lines));
+    assert!(!router.logs().lines.join("\n").contains("private-marker"));
     old_request.assert_async().await;
 }
 
@@ -212,22 +179,13 @@ async fn should_rebind_source_options_on_reload_without_changing_in_flight_work(
     let mut new = mockito::Server::new_async().await;
     let old_url = old.url();
     let new_url = new.url();
-    let old_started = Arc::new(tokio::sync::Notify::new());
-    let (release, released) = std::sync::mpsc::channel();
-    let released = Arc::new(Mutex::new(released));
+    let gate = Gate::default();
+    let wait = gate.waiter();
     let old_request = old
         .mock("GET", "/old/catalog/inputs/old?scope=source")
-        .with_chunked_body({
-            let old_started = old_started.clone();
-            move |writer| {
-                old_started.notify_one();
-                released
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(15))
-                    .unwrap();
-                writer.write_all(b"{}")
-            }
+        .with_chunked_body(move |writer| {
+            wait("old");
+            writer.write_all(b"{}")
         })
         .create_async()
         .await;
@@ -268,9 +226,7 @@ async fn should_rebind_source_options_on_reload_without_changing_in_flight_work(
         assert_eq!(value["enabled"], false);
     };
     let reload = async {
-        tokio::time::timeout(Duration::from_secs(5), old_started.notified())
-            .await
-            .unwrap();
+        gate.arrivals(1).await;
         let original = fs::read_to_string(&file).unwrap();
         let updated = original
             .replace(
@@ -279,21 +235,16 @@ async fn should_rebind_source_options_on_reload_without_changing_in_flight_work(
             )
             .replace("source: \"warehouse\",", "source: \"archive\",")
             .replace("contextInput: String", "contextAfterReload: String");
-        fs::write(&file, updated).unwrap();
+        replace_supergraph(&file, updated);
         // probe schema publication without joining the held rest call
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                let response = router
-                    .send_graphql_request("{ contextAfterReload }", None, None)
-                    .await;
-                if response.status().is_success() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap();
+        while !router
+            .send_graphql_request("{ contextAfterReload }", None, None)
+            .await
+            .status()
+            .is_success()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let response = router
             .send_graphql_request("{ sourceInputs }", None, None)
             .await
@@ -303,9 +254,14 @@ async fn should_rebind_source_options_on_reload_without_changing_in_flight_work(
         let value: Value =
             serde_json::from_str(response["data"]["sourceInputs"].as_str().unwrap()).unwrap();
         assert_eq!(value["enabled"], true);
-        release.send(()).unwrap();
+        drop(gate);
     };
-    tokio::join!(inflight, reload);
+    // a failure drops the gate too, so the held request never outlives the test
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(inflight, reload)
+    })
+    .await
+    .expect("reload did not finish");
     old_request.assert_async().await;
     new_request.assert_async().await;
 }
