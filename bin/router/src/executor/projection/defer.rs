@@ -842,6 +842,27 @@ impl<'a> Incremental<'a> {
         }
     }
 
+    /// The errors waiting for a fragment that can't go out anymore: neither it nor a fragment
+    /// it's in has a pending part (its object went null, or wasn't there). They go with the
+    /// payload that's being written
+    fn orphans(&mut self, run: &Run) -> Vec<GraphQLError> {
+        let blocks = &run.program.blocks;
+        let mut out = Vec::new();
+        for b in 0..blocks.len() as u32 {
+            if self.errors[slot(b)].is_empty() {
+                continue;
+            }
+            let mut at = b;
+            while at != NONE && !self.pending.iter().any(|p| p.at.block == at) {
+                at = blocks[at as usize].parent;
+            }
+            if at == NONE {
+                out.append(&mut self.errors[slot(b)]);
+            }
+        }
+        out
+    }
+
     /// Gives the parts one written part found their ids, a fragment's objects together
     fn announce(&mut self, mut found: Vec<Instance>) {
         found.sort_by_key(|i| i.block);
@@ -932,6 +953,8 @@ impl<'a> Incremental<'a> {
             let written = primary(run, self.rejected, None, &mut body);
             let nulls = self.null_errors(run, written.nulls, &[&errors]);
             self.announce(written.found);
+            let mut errors = errors;
+            errors.append(&mut self.orphans(run));
             let mut errors = self.route(run, errors);
             errors.extend(nulls);
             return Some(self.finish_primary(run, body, &errors, &extensions));
@@ -965,6 +988,8 @@ impl<'a> Incremental<'a> {
         self.announce(written.found);
         // a later part's error whose object a plugin nulled stays here, like errors under a
         // null do. Those and null errors didn't go through the hooks: `on_graphql_error` then
+        let mut later = later;
+        later.append(&mut self.orphans(run));
         let mut left = self.route(run, later);
         left.extend(nulls);
         if !left.is_empty() {
@@ -1136,6 +1161,13 @@ impl<'a> Incremental<'a> {
                     p.errors.extend(nulls);
                     delivered.push((p, None));
                 }
+            }
+        }
+        if let Some((p, _)) = delivered.first_mut() {
+            for mut error in self.orphans(run) {
+                let matched = Self::matched(run, &p.at, &error).unwrap_or(0);
+                truncate_path(&mut error, matched);
+                p.errors.push(error);
             }
         }
         if let Some(hooks) = hooks {

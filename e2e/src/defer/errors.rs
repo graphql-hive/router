@@ -666,3 +666,42 @@ async fn extensions_of_a_deferred_call_go_with_its_part() {
     "#
     );
 }
+
+#[ntex::test]
+/// `users` fails and nulls `data`, so the deferred fragment is never announced. Its
+/// `topReviews` fetch already failed too, and that error still goes out, with the primary part.
+async fn error_of_a_fragment_never_announced_goes_out() {
+    let setup = start_on(
+        SUPERGRAPH,
+        TestSubgraphs::builder()
+            .with_on_request(
+                canned(vec![
+                    (
+                        "accounts",
+                        "users",
+                        json!({ "data": null, "errors": [{ "message": "x", "path": ["users"] }] }),
+                    ),
+                    (
+                        "reviews",
+                        "topReviews",
+                        json!({ "data": null, "errors": [{ "message": "y", "path": ["topReviews"] }] }),
+                    ),
+                ])
+                .unwrap(),
+            )
+            .with_path_delay("/accounts", std::time::Duration::from_millis(300)),
+        "",
+    )
+    .await;
+    let deferred = setup
+        .send(
+            "query { users { id } ... @defer { topReviews { id } } }",
+            None,
+        )
+        .await;
+    assert_snapshot!(deferred.text, @r#"
+    {"data":null,"errors":[{"message":"Unexpected error","path":["users"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"accounts"}},{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"reviews"}}]}
+    accounts: {users{id}}
+    reviews: {topReviews{id}}
+    "#);
+}
