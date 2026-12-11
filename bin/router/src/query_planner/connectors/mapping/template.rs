@@ -49,10 +49,12 @@ enum Part {
     Expression { start: usize, selection: Selection },
 }
 
-/// Determines whether template values are URL-encoded or rendered as plain header text.
+/// Determines how template values are encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemplateMode {
     Url,
+    /// Leaves the leading expression unencoded so it can supply the source URL origin.
+    SourceUrl,
     Header,
 }
 
@@ -244,7 +246,7 @@ impl StringTemplate {
     ) -> Result<(String, Vec<Problem>), RenderError> {
         let mut output = String::new();
         let mut problems = Vec::new();
-        for part in &self.parts {
+        for (index, part) in self.parts.iter().enumerate() {
             let rendered;
             let (text, encoding) = match part {
                 Part::Text(text) => (text, CONSTANT),
@@ -261,10 +263,14 @@ impl StringTemplate {
                     (&rendered, URL_COMPONENT)
                 }
             };
-            if mode == TemplateMode::Url {
-                output.extend(utf8_percent_encode(text, encoding));
-            } else {
-                output.push_str(text);
+            match mode {
+                TemplateMode::Header => output.push_str(text),
+                TemplateMode::SourceUrl
+                    if index == 0 && matches!(part, Part::Expression { .. }) =>
+                {
+                    output.push_str(text);
+                }
+                _ => output.extend(utf8_percent_encode(text, encoding)),
             }
         }
         Ok((output, problems))
