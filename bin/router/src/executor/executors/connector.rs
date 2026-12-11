@@ -184,7 +184,7 @@ impl ConnectorExecutor {
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
         let parsed;
         let document = match state.parsed_fetch(request.query) {
-            Some(document) => document.as_ref(),
+            Some(document) => Some(document),
             None => {
                 parsed = parse_operation(request.query);
                 parsed.as_ref()
