@@ -625,7 +625,7 @@ impl ConnectorExecutor {
                 return Err(failure(ConnectorFailure::RequestLimit, None));
             }
         }
-        let (parts, body) =
+        let (parts, data) =
             self.send(request, invocation.timeout)
                 .await
                 .map_err(|(err, status)| {
@@ -637,13 +637,6 @@ impl ConnectorExecutor {
             "response".into(),
             header_variable(&parts.headers, &self.header_variables.response),
         );
-        let data = response::decode(&parts.headers, &body).map_err(|_| {
-            self.log_failure(ConnectorFailure::Response);
-            failure(
-                ConnectorFailure::Response,
-                Some((status, &Value::Null, &vars)),
-            )
-        })?;
         let mut problems = MappingProblems {
             executor: self,
             phase: "response",
@@ -686,7 +679,7 @@ impl ConnectorExecutor {
         &self,
         mut request: Request<Full<Bytes>>,
         timeout: Option<Duration>,
-    ) -> Result<(Parts, Bytes), (ConnectorFailure, Option<u16>)> {
+    ) -> Result<(Parts, Value), (ConnectorFailure, Option<u16>)> {
         let fail = |kind, status| {
             self.log_failure(kind);
             (kind, status)
@@ -806,7 +799,11 @@ impl ConnectorExecutor {
                 span.record_error(error);
             }
             capture.finish_connector(size, started.elapsed(), error_type);
-            result
+            // decode inside the breaker so garbage bodies count as failures
+            let (parts, bytes) = result?;
+            let data = response::decode(&parts.headers, &bytes)
+                .map_err(|_| fail(ConnectorFailure::Response, Some(parts.status.as_u16())))?;
+            Ok((parts, data))
         };
         if let Some(breaker) = &self.circuit_breaker {
             let mut result = None;
