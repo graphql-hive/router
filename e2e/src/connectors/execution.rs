@@ -12,7 +12,7 @@ async fn should_project_root_aliases_and_isolate_headers() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -100,7 +100,7 @@ async fn should_override_source_url_and_supply_mapping_inputs() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -160,7 +160,7 @@ async fn should_decode_response_formats_and_map_errors_to_aliases() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -273,7 +273,7 @@ async fn should_map_sourceless_errors_and_non_boolean_success() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -342,7 +342,7 @@ async fn should_load_supergraph_with_none_routing_urls() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/catalog.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql
             "#,
         )
         .build()
@@ -372,7 +372,7 @@ async fn should_never_send_graphql_to_the_routing_url() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -445,7 +445,7 @@ async fn should_execute_mutations_in_document_order() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false

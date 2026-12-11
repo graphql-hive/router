@@ -20,7 +20,7 @@ async fn should_layer_header_rules_before_encoding_the_body() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false

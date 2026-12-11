@@ -47,7 +47,7 @@ async fn should_read_custom_coprocessor_context_without_plugins() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -170,7 +170,7 @@ async fn should_read_custom_coprocessor_context_with_plugins() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             plugins:
               connector_context:
                 enabled: true
