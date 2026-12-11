@@ -43,6 +43,8 @@ pub async fn validate_operation_with_cache(
     schema_state: &SchemaState,
     app_state: &RouterSharedState,
     parser_payload: &GraphQLParserPayload,
+    // the one the client asked for; `parser_payload` names the first in the document
+    operation_name: Option<&str>,
     variables: &std::collections::HashMap<String, sonic_rs::Value>,
     plugin_req_state: &Option<PluginRequestState<'_>>,
 ) -> Result<Option<ntex::http::Response>, PipelineError> {
@@ -66,7 +68,7 @@ pub async fn validate_operation_with_cache(
                 doc,
                 errors,
                 metadata: &supergraph.snapshot.schemas().metadata,
-                operation_name: parser_payload.operation_name.as_deref(),
+                operation_name: operation_name,
                 variables,
                 rules: Vec::new(),
             };
@@ -135,7 +137,7 @@ pub async fn validate_operation_with_cache(
             .then(|| {
                 OperationView::parsed(
                     doc,
-                    parser_payload.operation_name.as_deref(),
+                    operation_name,
                     &supergraph.snapshot.schemas().metadata,
                     Some(variables),
                     false,

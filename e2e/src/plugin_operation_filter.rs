@@ -266,6 +266,24 @@ mod plugin_operation_filter_e2e_tests {
         assert!(allowed.get("errors").is_none(), "{allowed}");
         assert_eq!(allowed["data"]["topProducts"].as_array().unwrap().len(), 2);
 
+        // the rules see the operation the client picked, not the first one
+        let picked = router
+            .send_post_request(
+                router.graphql_path(),
+                json!({
+                    "query": "query A { topProducts(first: 1) { upc } } query B { topProducts(first: 5) { upc } }",
+                    "operationName": "B",
+                }),
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        assert_eq!(
+            picked["errors"][0]["message"], "first is at most 3",
+            "{picked}"
+        );
+
         // the router's own rules still come first
         let unknown = router
             .send_graphql_request("{ topProducts(first: 9) { nope } }", None, None)
