@@ -82,7 +82,7 @@ use std::{
 };
 use xxhash_rust::xxh3::Xxh3;
 
-pub(crate) type ParsedFetches = HashMap<Box<str>, Option<gql::Document>>;
+pub(crate) type ParsedFetches = HashMap<Box<str>, gql::Document>;
 
 // Only serialized, to show it. A plan read back from JSON wouldn't have its schedule.
 #[derive(Serialize, Debug, Clone)]
@@ -129,7 +129,7 @@ impl QueryPlan {
         self.parsed_fetches = (!parsed.is_empty()).then(|| Arc::new(parsed));
     }
 
-    pub(crate) fn parsed_fetch(&self, query: &str) -> Option<&Option<gql::Document>> {
+    pub(crate) fn parsed_fetch(&self, query: &str) -> Option<&gql::Document> {
         self.parsed_fetches.as_ref()?.get(query)
     }
 }
