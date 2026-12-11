@@ -102,7 +102,7 @@ pub struct Planner {
     pub consumer_schema: Arc<ConsumerSchema>,
     options: QueryPlannerOptions,
     /// Precompiled connector metadata (Apollo `@connect` / `@join__directive`), if any.
-    pub connectors: Option<Arc<ConnectorDefinitions>>,
+    pub(crate) connectors: Option<Arc<ConnectorDefinitions>>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
