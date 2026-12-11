@@ -519,3 +519,58 @@ async fn end_hooks_change_the_primary_part() {
     );
     assert_eq!(later["hasNext"], false, "{body}");
 }
+
+/// With plugins, the run leaves masking to after their hooks. A timeout ends the response
+/// without them, and the error the deferred part already has is masked all the same.
+#[ntex::test]
+async fn timeout_masks_the_errors_of_the_deferred_parts_with_plugins() {
+    let subgraphs = TestSubgraphs::builder()
+        .with_on_request(|req| {
+            (req.path == "/reviews").then(|| {
+                crate::testkit::ResponseLike::new(
+                    http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"_entities":[{"reviews":null}]},"errors":[{"message":"secret","path":["_entities",0,"reviews"]}]}"#
+                            .to_string(),
+                    ),
+                    crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                )
+            })
+        })
+        .with_path_delay("/inventory", std::time::Duration::from_millis(3000))
+        .build()
+        .start()
+        .await;
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            defer:
+                enabled: true
+            traffic_shaping:
+                router:
+                    request_timeout: 1s
+            plugins:
+                test_error_status:
+                    enabled: true
+            "#,
+        )
+        .register_plugin::<ErrorStatusPlugin>()
+        .build()
+        .start()
+        .await;
+    let setup = Setup { subgraphs, router };
+    let raw = setup
+        .raw(
+            "{ topProducts(first: 1) { upc ... @defer { inStock reviews { body } } } }",
+            None,
+            Some("multipart/mixed"),
+        )
+        .await;
+    assert!(raw.contains("GATEWAY_TIMEOUT"), "{raw}");
+    assert!(raw.contains("Unexpected error"), "{raw}");
+    assert!(!raw.contains("secret"), "{raw}");
+}

@@ -4,6 +4,7 @@
 //! the way that an earlier part sent are walked for what this part adds below them. Each object
 //! a fragment applies to (`Layout::anchors`) is announced as a pending part.
 
+use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{write_cell_raw, Run};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, NO_DUP};
@@ -1258,8 +1259,14 @@ impl<'a> Incremental<'a> {
     /// The payload that ends the response early (it timed out): every announced part fails
     /// with `error`, a JSON object, after the errors already in for it. The run is gone, so
     /// those can't be matched to the selection: each goes with the first part of its fragment
-    /// (the first part when its fragment has none), its path cut to that part's
-    pub(crate) fn fail_pending(&mut self, program: &Program, error: &str) -> Option<Vec<u8>> {
+    /// (the first part when its fragment has none), its path cut to that part's. They're masked
+    /// here: with plugins, the run leaves that to after their hooks, and those don't run now
+    pub(crate) fn fail_pending(
+        &mut self,
+        program: &Program,
+        masking: Option<&ErrorMaskingRuntime>,
+        error: &str,
+    ) -> Option<Vec<u8>> {
         if self.pending.is_empty() {
             return None;
         }
@@ -1274,6 +1281,9 @@ impl<'a> Incremental<'a> {
                 let path = error_path(e).unwrap_or_default();
                 let same = own.iter().zip(path).take_while(|(a, b)| a == b).count();
                 truncate_path(e, same);
+                if let Some(masking) = masking {
+                    masking.apply(e);
+                }
             }
         }
         let mut body = b"{".to_vec();
