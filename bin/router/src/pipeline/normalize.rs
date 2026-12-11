@@ -68,6 +68,38 @@ impl GraphQLNormalizationPayload {
         self.planned.as_ref().unwrap_or(&self.parsed)
     }
 
+    /// The client's fields at `rejected` (indexes into its parse) as indexes into `planned()`.
+    /// That text drops the other operations, so a field after one moves up; the rest keep
+    /// their order.
+    pub fn planned_fields<'r>(&self, rejected: &'r [u32]) -> std::borrow::Cow<'r, [u32]> {
+        let doc = self.doc();
+        if self.planned.is_none() || rejected.is_empty() || doc.ops.len() < 2 {
+            return rejected.into();
+        }
+        let op = self.op();
+        let mut starts: Vec<u32> = (doc.ops.iter().map(|o| o.pos))
+            .chain(doc.frags.iter().map(|f| f.pos))
+            .collect();
+        starts.sort_unstable();
+        // byte ranges of the operations that were dropped
+        let dropped: Vec<(u32, u32)> = (doc.ops.iter().filter(|o| !std::ptr::eq(*o, op)))
+            .map(|o| {
+                let end = starts.iter().find(|&&s| s > o.pos).copied();
+                (o.pos, end.unwrap_or(u32::MAX))
+            })
+            .collect();
+        let gone = |i: u32| {
+            let at = doc.fields[i as usize].pos;
+            dropped.iter().any(|&(a, b)| a <= at && at < b)
+        };
+        rejected
+            .iter()
+            .filter(|&&i| !gone(i))
+            .map(|&i| i - (0..i).filter(|&j| gone(j)).count() as u32)
+            .collect::<Vec<_>>()
+            .into()
+    }
+
     /// The operation the request runs; there's always one, picking it is checked up front
     pub fn op(&self) -> &Op<'_> {
         pick(self.doc(), self.operation_name.as_deref()).expect("the operation was picked once")

@@ -113,6 +113,50 @@ mod plugin_operation_filter_e2e_tests {
             .is_none_or(|r| r.is_empty()));
     }
 
+    // with hard-coded arguments made variables the planner gets a text without the other
+    // operations: the filter's fields still point at the right ones there
+    #[ntex::test]
+    async fn rejected_fields_after_another_operation() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                query_planner:
+                    arguments_to_variables: true
+                plugins:
+                    test_filter:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<FilterPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let body = router
+            .send_post_request(
+                router.graphql_path(),
+                json!({
+                    "query": "query A { me { id } } query B { me { id name } topProducts(first: 1) { name } }",
+                    "operationName": "B",
+                }),
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        assert_eq!(
+            body["data"]["me"],
+            json!({ "id": "1", "name": null }),
+            "{body}"
+        );
+        assert!(body["data"]["topProducts"][0]["name"].is_str(), "{body}");
+    }
+
     // takes out `User.name`, then drops the filter's error in on_execute's start, where
     // plugins get the errors from before the run
     #[derive(Default)]

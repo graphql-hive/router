@@ -791,7 +791,7 @@ pub async fn execute_pipeline<'exec>(
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
         denied.as_ref(),
-        &rejected_fields,
+        &normalize_payload.planned_fields(&rejected_fields),
         normalize_payload.planned(),
         plugin_req_state.is_some().then(|| {
             client_operation.view(
