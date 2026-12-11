@@ -1,3 +1,4 @@
+pub mod aws_sigv4;
 pub mod common;
 pub mod connection_age;
 pub mod dedupe;

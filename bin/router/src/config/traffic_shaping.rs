@@ -125,6 +125,17 @@ impl SupergraphTrafficShapingConfig {
             .unwrap_or_else(|| self.all.compression.clone())
     }
 
+    /// Returns the AWS SigV4 config of a subgraph, `None` when its requests aren't signed.
+    ///
+    /// A per-subgraph block replaces the one in `all` as a whole.
+    pub fn subgraph_aws_sigv4(&self, subgraph_name: &str) -> Option<&AwsSigV4Config> {
+        self.subgraphs
+            .get(subgraph_name)
+            .and_then(|config| config.aws_sigv4.as_ref())
+            .or(self.all.aws_sigv4.as_ref())
+            .filter(|config| config.enabled)
+    }
+
     /// Returns whether any configured traffic-shaping rule can reuse WebSocket connections.
     ///
     /// This is used to avoid connection fingerprinting when pooling is disabled globally and for
@@ -321,6 +332,11 @@ pub struct TrafficShapingExecutorSubgraphConfig {
     /// Overrides `traffic_shaping.all.automatic_persisted_queries` for this subgraph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic_persisted_queries: Option<bool>,
+
+    /// Overrides `traffic_shaping.all.aws_sigv4` for this subgraph. The block replaces the one in
+    /// `all` as a whole: set `enabled: false` to send unsigned requests to this subgraph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_sigv4: Option<AwsSigV4Config>,
 }
 
 /// Controls which transport queries and mutations use for WebSocket-enabled subgraphs.
@@ -624,6 +640,89 @@ pub struct TrafficShapingExecutorGlobalConfig {
     /// Disabled by default.
     #[serde(default)]
     pub automatic_persisted_queries: bool,
+
+    /// Signs the requests sent to subgraphs with AWS Signature Version 4.
+    ///
+    /// Per-subgraph values under `traffic_shaping.subgraphs.<name>.aws_sigv4` take precedence.
+    /// Disabled by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_sigv4: Option<AwsSigV4Config>,
+}
+
+/// Signs the HTTP requests sent to a subgraph with AWS Signature Version 4 (SigV4), for AWS
+/// services that authorize callers with IAM, like Amazon VPC Lattice or Amazon API Gateway.
+///
+/// ```yaml
+/// aws_sigv4:
+///   region: eu-west-1
+///   service: vpc-lattice-svcs
+///   payload: unsigned
+/// ```
+///
+/// Credentials come from the AWS default credential provider chain: environment variables,
+/// shared config and credentials files, web identity token (EKS IRSA), ECS and EKS container
+/// credentials, EC2 instance metadata. Profiles that use SSO or `credential_process` are not
+/// supported. Providers that call AWS STS, like web identity, use the region of the environment
+/// (`AWS_REGION`), not `region`.
+///
+/// Credentials are loaded on the first signed request, then refreshed in the background up to 5
+/// minutes before they expire. When a refresh fails, the previous ones are used until they
+/// expire, and it is retried after 1 second, doubling up to 1 minute. Credentials without an
+/// expiry, like environment variables or a credentials file, are loaded once: restart the router
+/// to pick up new ones. A request with no valid credentials fails and is not sent.
+///
+/// The signature covers the request as sent, after compression and every header the router sets.
+/// It replaces the `authorization` header, so a client `authorization` header doesn't reach the
+/// subgraph; rename it with a header rule if the subgraph needs it. Headers are signed like the
+/// AWS SDKs sign them, which leave out `user-agent`, `x-amzn-trace-id` and the connection
+/// headers. `traceparent`, `tracestate` and `x-forwarded-for` are sent but not signed either,
+/// since proxies can update them. A `host` header must name the host and port of the URL.
+///
+/// Signed requests are sent over HTTPS only, unless `allow_http` is `true`. With
+/// `tls.insecure_skip_ca_verification`, the router doesn't check who it sends them to, so anyone
+/// who can intercept the connection gets the signature and the session token. Amazon S3 is not
+/// supported, and WebSocket requests can't be signed, so a subgraph that signs can't use
+/// WebSocket subscriptions.
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AwsSigV4Config {
+    /// Set to `false` to send unsigned requests, for example to one subgraph while `all` signs
+    /// them. Defaults to `true`.
+    #[serde(default = "default_aws_sigv4_enabled")]
+    pub enabled: bool,
+    /// The AWS region of the service, for example `eu-west-1`. Required unless `enabled` is
+    /// `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// The signing name of the AWS service: `vpc-lattice-svcs` for VPC Lattice, `execute-api`
+    /// for API Gateway. Required unless `enabled` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// Whether the request body is part of the signature. Required unless `enabled` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<AwsSigV4PayloadSigning>,
+    /// Allows signed requests to `http://` URLs, for example to a VPC Lattice HTTP listener. Over
+    /// HTTP, the signature and the session token can be read on the network, and with an unsigned
+    /// payload the body can be changed. Defaults to `false`.
+    #[serde(default)]
+    pub allow_http: bool,
+}
+
+fn default_aws_sigv4_enabled() -> bool {
+    true
+}
+
+/// How the request body takes part in an AWS SigV4 signature.
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AwsSigV4PayloadSigning {
+    /// The SHA-256 hash of the body is part of the signature, as most AWS services expect,
+    /// API Gateway included.
+    Signed,
+    /// The body is left out of the signature (`UNSIGNED-PAYLOAD`), as VPC Lattice requires.
+    Unsigned,
 }
 
 fn default_request_timeout() -> DurationOrExpression {
@@ -662,6 +761,7 @@ impl Default for TrafficShapingExecutorGlobalConfig {
             compression: Default::default(),
             max_aliases_per_request: None,
             automatic_persisted_queries: false,
+            aws_sigv4: None,
         }
     }
 }
@@ -2047,5 +2147,50 @@ mod tests {
         // an unrelated subgraph without its own override still inherits from `all`
         let products = resolved.subgraph_compression("products");
         assert!(products.request.enabled);
+    }
+
+    #[test]
+    fn aws_sigv4_is_off_by_default() {
+        let config: TrafficShapingConfig =
+            serde_json::from_str("{}").expect("config should deserialize");
+        let resolved = SupergraphTrafficShapingConfig::from(&config);
+
+        assert_eq!(resolved.subgraph_aws_sigv4("accounts"), None);
+    }
+
+    #[test]
+    fn subgraph_aws_sigv4_replaces_all_and_can_turn_signing_off() {
+        let config: TrafficShapingConfig = serde_json::from_str(
+            r#"{
+                "all": { "aws_sigv4": { "region": "eu-west-1", "service": "vpc-lattice-svcs", "payload": "unsigned" } },
+                "subgraphs": {
+                    "public": { "aws_sigv4": { "enabled": false } },
+                    "gateway": { "aws_sigv4": { "region": "us-east-1", "service": "execute-api", "payload": "signed" } }
+                }
+            }"#,
+        )
+        .expect("config should deserialize");
+        let resolved = SupergraphTrafficShapingConfig::from(&config);
+
+        let accounts = resolved.subgraph_aws_sigv4("accounts").unwrap();
+        assert_eq!(accounts.service.as_deref(), Some("vpc-lattice-svcs"));
+        assert_eq!(
+            accounts.payload,
+            Some(super::AwsSigV4PayloadSigning::Unsigned)
+        );
+        assert_eq!(resolved.subgraph_aws_sigv4("public"), None);
+        let gateway = resolved.subgraph_aws_sigv4("gateway").unwrap();
+        assert_eq!(gateway.region.as_deref(), Some("us-east-1"));
+        assert_eq!(gateway.payload, Some(super::AwsSigV4PayloadSigning::Signed));
+    }
+
+    #[test]
+    fn aws_sigv4_rejects_unknown_fields_and_payload_modes() {
+        for config in [
+            r#"{ "all": { "aws_sigv4": { "region": "eu-west-1", "access_key_id": "AKID" } } }"#,
+            r#"{ "all": { "aws_sigv4": { "payload": "streaming" } } }"#,
+        ] {
+            assert!(serde_json::from_str::<TrafficShapingConfig>(config).is_err());
+        }
     }
 }

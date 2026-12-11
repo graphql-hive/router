@@ -40,6 +40,7 @@ use tracing::{info, warn};
 use hive_router::config::{
     load_config, parse_yaml_config, subscriptions::CallbackConfig, HiveRouterConfig,
 };
+use hive_router::executor::executors::aws_sigv4::{Credentials, TEST_CREDENTIALS};
 use hive_router::executor::executors::websocket_client;
 use hive_router::{
     add_callback_handler, background_tasks::BackgroundTasksManager, configure_app_from_config,
@@ -609,6 +610,7 @@ pub struct TestRouterBuilder {
     port: u16,
     listener: Option<std::net::TcpListener>,
     real_http_server: bool,
+    aws_credentials: Option<Option<Credentials>>,
 }
 
 impl TestRouterBuilder {
@@ -622,7 +624,15 @@ impl TestRouterBuilder {
             port: 0,
             listener: None,
             real_http_server: false,
+            aws_credentials: None,
         }
+    }
+
+    /// Signs AWS SigV4 requests with these credentials, `None` for none, instead of the ones the
+    /// AWS default chain finds in the environment.
+    pub fn with_aws_credentials(mut self, credentials: Option<Credentials>) -> Self {
+        self.aws_credentials = Some(credentials);
+        self
     }
 
     pub fn inline_config(mut self, config_yaml: impl Into<String>) -> Self {
@@ -739,6 +749,7 @@ impl TestRouterBuilder {
             config: Some(config.into_static()),
             plugins: self.plugins,
             real_http_server: self.real_http_server,
+            aws_credentials: self.aws_credentials,
             handle: None,
             _hold_until_drop,
             _state: PhantomData,
@@ -858,6 +869,7 @@ pub struct TestRouter<State> {
     config: Option<&'static HiveRouterConfig>,
     plugins: Vec<Box<dyn Fn(PluginRegistry) -> PluginRegistry>>,
     real_http_server: bool,
+    aws_credentials: Option<Option<Credentials>>,
     handle: Option<TestRouterHandle>,
     _hold_until_drop: Vec<Box<dyn Any>>,
     _state: PhantomData<State>,
@@ -882,7 +894,7 @@ impl TestRouter<Built> {
             .and_then(|prom| prom.to_attached());
 
         let mut bg_tasks_manager = BackgroundTasksManager::new();
-        let (shared_state, schema_state) = configure_app_from_config(
+        let configure = configure_app_from_config(
             config,
             telemetry.context.clone(),
             &mut bg_tasks_manager,
@@ -891,9 +903,13 @@ impl TestRouter<Built> {
                 .fold(PluginRegistry::new(), |registry, register_plugin| {
                     register_plugin(registry)
                 }),
-        )
-        .await
-        .expect("failed to configure hive router from config");
+        );
+        let configured = match self.aws_credentials.take() {
+            Some(credentials) => TEST_CREDENTIALS.scope(credentials, configure).await,
+            None => configure.await,
+        };
+        let (shared_state, schema_state) =
+            configured.expect("failed to configure hive router from config");
 
         // capture the current tracing dispatch so it can be propagated to the
         // server thread spawned by test::server (which runs on a separate thread
@@ -1093,6 +1109,7 @@ impl TestRouter<Built> {
             config: self.config,
             plugins: self.plugins,
             real_http_server: self.real_http_server,
+            aws_credentials: None,
             _hold_until_drop: hold_until_drop,
             _state: PhantomData,
         }
