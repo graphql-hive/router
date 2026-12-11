@@ -333,7 +333,16 @@ impl ConnectorExecutor {
         options: &SupergraphOptions,
         cache: &mut ConnectorBuildCache,
     ) -> Result<Self, SubgraphExecutorError> {
-        let connector = graph.connectors[synthetic.connector_index].clone();
+        let connector = graph
+            .connectors
+            .get(synthetic.connector_index)
+            .ok_or_else(|| {
+                SubgraphExecutorError::ConnectorBuildFailure(
+                    name.clone(),
+                    "missing connector".into(),
+                )
+            })?
+            .clone();
         let source = connector
             .source
             .as_ref()
@@ -818,8 +827,7 @@ impl ConnectorExecutor {
             Ok((parts, data))
         };
         if let Some(breaker) = &self.circuit_breaker {
-            let mut result = None;
-            let status = breaker
+            let result = breaker
                 .call(async {
                     let fetched = send.await;
                     let failed = match &fetched {
@@ -829,25 +837,24 @@ impl ConnectorExecutor {
                             .is_some_and(|status| breaker.is_failure_status(status)),
                         Err(_) => true,
                     };
-                    result = Some(fetched);
                     if failed {
-                        Err(())
+                        Err(fetched)
                     } else {
-                        Ok(())
+                        Ok(fetched)
                     }
                 })
                 .await;
             let metrics = &self.telemetry.metrics.circuit_breaker;
-            match status {
+            match result {
+                Ok(fetched) => fetched,
+                Err(recloser::Error::Inner(fetched)) => {
+                    metrics.count_failure(&self.service);
+                    fetched
+                }
                 Err(recloser::Error::Rejected) => {
                     metrics.count_short_circuit(&self.service);
                     Err(fail(ConnectorFailure::CircuitOpen, None))
                 }
-                Err(_) => {
-                    metrics.count_failure(&self.service);
-                    result.expect("breaker ran the request")
-                }
-                Ok(()) => result.expect("breaker ran the request"),
             }
         } else {
             send.await

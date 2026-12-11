@@ -104,7 +104,11 @@ impl ConnectorOperationState<'_> {
     }
 
     pub(super) fn admit(&self, key: &BudgetKey, limit: usize) -> BudgetAdmission {
-        let mut admitted = self.admitted.lock().expect("connector budget lock");
+        // a poisoned lock still holds valid counts
+        let mut admitted = self
+            .admitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (count, logged) = admitted.entry(key.clone()).or_default();
         if *count < limit {
             *count += 1;
@@ -373,6 +377,7 @@ impl SubgraphExecutorMap {
                 )
                 .map(|client| {
                     (
+                        context,
                         Arc::new(client),
                         Arc::new(connector_input_objects(context.document)),
                     )
@@ -381,22 +386,33 @@ impl SubgraphExecutorMap {
             .transpose()?;
         let mut connector_build_cache = ConnectorBuildCache::default();
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
-            if let Some(ConnectorBuildContext {
-                definitions,
-                schema,
-                document,
-                options,
-            }) = connectors
+            if let Some((
+                ConnectorBuildContext {
+                    definitions,
+                    schema,
+                    document,
+                    options,
+                },
+                client,
+                input_objects,
+            )) = &connector_runtime
             {
                 if let Some(synthetic) = definitions.synthetic.get(subgraph_name) {
-                    let (client, input_objects) = connector_runtime
-                        .as_ref()
-                        .expect("synthetic subgraphs have a connector runtime");
+                    let graph =
+                        definitions
+                            .graphs
+                            .get(&synthetic.origin_graph)
+                            .ok_or_else(|| {
+                                SubgraphExecutorError::ConnectorBuildFailure(
+                                    subgraph_name.clone(),
+                                    "missing connector graph".into(),
+                                )
+                            })?;
                     let connector = ConnectorExecutor::new(
                         subgraph_name.clone(),
                         synthetic,
-                        &definitions.graphs[&synthetic.origin_graph],
-                        schema.clone(),
+                        graph,
+                        Arc::clone(schema),
                         document,
                         client.clone(),
                         input_objects.clone(),
@@ -443,7 +459,7 @@ impl SubgraphExecutorMap {
         Ok(subgraph_executor_map)
     }
 
-    pub fn is_connector(&self, service: &str) -> bool {
+    fn is_connector(&self, service: &str) -> bool {
         self.connectors.contains_key(service)
     }
 
@@ -557,7 +573,9 @@ impl SubgraphExecutorMap {
             let timeout = executor.resolve_request_timeout(&self.global_timeout, client_request)?;
             summary::record(|s| s.record_subgraph(executor.service()));
             let started = Instant::now();
-            let state = connector_state.expect("operation has connector state");
+            let state = connector_state.ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
+                "the operation has no connector state",
+            ))?;
             let result = executor
                 .execute(execution_request, timeout, state, client_request)
                 .await;
