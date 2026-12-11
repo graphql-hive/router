@@ -2875,7 +2875,6 @@ dependencies = [
  "mediatype",
  "memchr",
  "mimalloc",
- "mime",
  "mockito",
  "moka",
  "notify",
