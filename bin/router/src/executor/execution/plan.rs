@@ -995,6 +995,10 @@ impl<'p, 's> Run<'p, 's> {
             let mut body = if n > 1 {
                 let mut body = b"{\"query\":".to_vec();
                 crate::fast_exec::program::json_string(&mut body, &ctx.text(n));
+                if let Some(name) = &ctx.name {
+                    body.extend_from_slice(b",\"operationName\":");
+                    crate::fast_exec::program::json_string(&mut body, name);
+                }
                 body.extend_from_slice(b",\"variables\":{");
                 body
             } else {

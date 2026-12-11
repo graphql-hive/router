@@ -1126,6 +1126,71 @@ mod tests {
         );
     }
 
+    // a @fromContext request with copies per value still carries the forwarded name
+    #[test]
+    fn forwarded_name_goes_on_requests_with_copies() {
+        use crate::executor::execution::operation_name::OperationNameForwardConfig;
+        use crate::fast_exec::{Outgoing, Run};
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { ps: [P] @join__field(graph: A) }
+type P @join__type(graph: A, key: "id") @context(name: "c") {
+  id: ID!
+  currency: String @join__field(graph: A)
+  items: [I] @join__field(graph: A)
+}
+type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: String @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
+}
+"#;
+        let fast = FastSchema::new(SDL).unwrap();
+        let query = "query Shop { ps { items { price } } }";
+        let config = OperationNameForwardConfig::all();
+        let program = fast
+            .program(
+                query,
+                None,
+                Some(("Shop", &config)),
+                false,
+                0,
+                |_| usize::MAX,
+                None,
+                &[],
+                false,
+                None,
+            )
+            .unwrap();
+        let mut run = Run::new(&program, fast.schema(), b"{}");
+        let (mut out, mut sent) = (Vec::new(), Vec::new());
+        while !run.is_done() {
+            out.clear();
+            run.ready(&mut out);
+            for Outgoing { request, body } in out.drain(..) {
+                let body = String::from_utf8(body).unwrap();
+                let answer = if body.contains("_entities") {
+                    r#"{"data":{}}"#
+                } else {
+                    r#"{"data":{"ps":[{"id":"1","currency":"EUR","items":[{"__typename":"I","id":"a"}]},{"id":"2","currency":"USD","items":[{"__typename":"I","id":"b"}]}]}}"#
+                };
+                sent.push(body);
+                run.complete(request, bytes::Bytes::from(answer));
+            }
+        }
+        let entities: Vec<&String> = sent.iter().filter(|b| b.contains("_entities")).collect();
+        assert_eq!(entities.len(), 1, "{entities:#?}");
+        assert!(entities[0].contains("query Shop__3("), "{}", entities[0]);
+        assert!(
+            entities[0].contains(r#""operationName":"Shop__3""#),
+            "{}",
+            entities[0]
+        );
+    }
+
     #[test]
     fn plans_the_wfg_operations() {
         plans_operations(
@@ -1346,53 +1411,67 @@ fn name_requests(
     name: &str,
     config: &OperationNameForwardConfig,
 ) {
-    const HEAD: &[u8] = b"{\"query\":\"";
     for (i, r) in program.requests.iter_mut().enumerate() {
         if !config.should_forward(&r.sg_name) {
             continue;
         }
-        let Some(text) = r.head.strip_prefix(HEAD) else {
-            continue;
-        };
         let full = format!("{name}__{}", i + 2);
-        let mut quoted = Vec::with_capacity(full.len() + 2);
-        let _ = sonic_rs::to_writer(&mut quoted, &full);
-        // the text ends where the head's `","variables":{` starts
-        let Some(text_end) = text.len().checked_sub(b"\",\"variables\":{".len()) else {
+        let Some(head) = named_head(&r.head, &full) else {
             continue;
         };
-        let (text, tail) = text.split_at(text_end);
-        // the name goes after the query, so the body still starts with `{"query":"`: the
-        // subscription check, APQ and plugins read the text there
-        let mut head = Vec::with_capacity(r.head.len() + 2 * full.len() + 32);
-        head.extend_from_slice(HEAD);
-        // `{…}` is a query (a mutation's own requests are printed with their keyword), the
-        // others take the name after their keyword
-        let keyword = [&b"query"[..], b"mutation", b"subscription"]
-            .into_iter()
-            .find(|k| text.starts_with(k));
-        let rest = match keyword {
-            Some(k) => {
-                head.extend_from_slice(k);
-                &text[k.len()..]
-            }
-            None => {
-                head.extend_from_slice(b"query");
-                text
-            }
-        };
-        head.push(b' ');
-        // the name inside the text, without its quotes
-        head.extend_from_slice(&quoted[1..quoted.len() - 1]);
-        if rest.first() == Some(&b'{') {
-            head.push(b' ');
-        }
-        head.extend_from_slice(rest);
-        head.extend_from_slice(b"\",\"operationName\":");
-        head.extend_from_slice(&quoted);
-        head.extend_from_slice(&tail[1..]);
         r.head = head.into_boxed_slice();
+        // the heads of a @fromContext request that goes out other ways are named too
+        let Some(ctx) = r.ctx.as_mut() else {
+            continue;
+        };
+        ctx.name = Some(full.as_str().into());
+        for (_, head, _) in ctx.by_type.iter_mut() {
+            if let Some(named) = named_head(head, &full) {
+                *head = named.into_boxed_slice();
+            }
+        }
     }
+}
+
+/// Request head `head` (`{"query":"…","variables":{`) with operation name `full`
+fn named_head(head: &[u8], full: &str) -> Option<Vec<u8>> {
+    const HEAD: &[u8] = b"{\"query\":\"";
+    let text = head.strip_prefix(HEAD)?;
+    let mut quoted = Vec::with_capacity(full.len() + 2);
+    let _ = sonic_rs::to_writer(&mut quoted, &full);
+    // the text ends where the head's `","variables":{` starts
+    let text_end = text.len().checked_sub(b"\",\"variables\":{".len())?;
+    let (text, tail) = text.split_at(text_end);
+    // the name goes after the query, so the body still starts with `{"query":"`: the
+    // subscription check, APQ and plugins read the text there
+    let mut out = Vec::with_capacity(head.len() + 2 * full.len() + 32);
+    out.extend_from_slice(HEAD);
+    // `{…}` is a query (a mutation's own requests are printed with their keyword), the
+    // others take the name after their keyword
+    let keyword = [&b"query"[..], b"mutation", b"subscription"]
+        .into_iter()
+        .find(|k| text.starts_with(k));
+    let rest = match keyword {
+        Some(k) => {
+            out.extend_from_slice(k);
+            &text[k.len()..]
+        }
+        None => {
+            out.extend_from_slice(b"query");
+            text
+        }
+    };
+    out.push(b' ');
+    // the name inside the text, without its quotes
+    out.extend_from_slice(&quoted[1..quoted.len() - 1]);
+    if rest.first() == Some(&b'{') {
+        out.push(b' ');
+    }
+    out.extend_from_slice(rest);
+    out.extend_from_slice(b"\",\"operationName\":");
+    out.extend_from_slice(&quoted);
+    out.extend_from_slice(&tail[1..]);
+    Some(out)
 }
 
 /// Why `FastSchema::program` has no program

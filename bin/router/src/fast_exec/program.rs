@@ -223,6 +223,8 @@ pub struct CtxReq {
     /// it declares (indexes into the alias's). A null for another type's variable would fail
     /// the request.
     pub by_type: Box<[TypeSplit]>,
+    /// The forwarded operation name, for the text with copies
+    pub name: Option<Box<str>>,
 }
 
 impl CtxReq {
@@ -231,7 +233,12 @@ impl CtxReq {
         let mut s = String::with_capacity(
             16 + n * (self.defs.len() + self.fields.len() + self.frags.len() + 8),
         );
-        s.push_str("query(");
+        s.push_str("query");
+        if let Some(name) = &self.name {
+            s.push(' ');
+            s.push_str(name);
+        }
+        s.push('(');
         s.push_str(&self.shared);
         for w in 0..n {
             if !s.ends_with('(') {
@@ -2187,6 +2194,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             defs: defs.into(),
             fields: fields.into(),
             frags: frags.into(),
+            name: None,
         }))
     }
 
