@@ -882,6 +882,120 @@ fn requires_self_dependency_false_positive() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// `User` has `@key(fields: "id")` in `a` and `@key(fields: "id org { id }")` in `b`,
+/// `Org.name` lives only in `b`. The `User/a -> User/b` entity move requires `org { id }`.
+///
+/// - `org { id name }`: the key covers only part of the target, the move is the only way
+///   to get `name`, so it must not be skipped.
+/// - `org { id }`: the key covers the whole target, `a` resolves it alone.
+/// - `org { name }`: the key shares only the top-level field, the move is used.
+#[test]
+fn entity_key_partially_covers_target() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let supergraph = "fixture/issues/entity-key-partially-covers-target.supergraph.graphql";
+
+    let plan = build_query_plan_with_defaults(
+        supergraph,
+        parse_operation("{ users { org { id name } } }"),
+    )?;
+    insta::assert_snapshot!(format!("{}", plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            users {
+              __typename
+              id
+              org {
+                id
+              }
+            }
+          }
+        },
+        Flatten(path: "users.@") {
+          Fetch(service: "b") {
+            {
+              ... on User {
+                __typename
+                id
+                org {
+                  id
+                }
+              }
+            } =>
+            {
+              ... on User {
+                org {
+                  name
+                  id
+                }
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+
+    let plan =
+        build_query_plan_with_defaults(supergraph, parse_operation("{ users { org { id } } }"))?;
+    insta::assert_snapshot!(format!("{}", plan), @r#"
+    QueryPlan {
+      Fetch(service: "a") {
+        {
+          users {
+            org {
+              id
+            }
+          }
+        }
+      },
+    },
+    "#);
+
+    let plan =
+        build_query_plan_with_defaults(supergraph, parse_operation("{ users { org { name } } }"))?;
+    insta::assert_snapshot!(format!("{}", plan), @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            users {
+              __typename
+              id
+              org {
+                id
+              }
+            }
+          }
+        },
+        Flatten(path: "users.@") {
+          Fetch(service: "b") {
+            {
+              ... on User {
+                __typename
+                id
+                org {
+                  id
+                }
+              }
+            } =>
+            {
+              ... on User {
+                org {
+                  name
+                }
+              }
+            }
+          },
+        },
+      },
+    },
+    "#);
+
+    Ok(())
+}
+
 /// https://github.com/graphql-hive/router/issues/1539
 ///
 /// `Order.name @requires(fields: "sku")`, where the `Order` came out of an `_entities` fetch.
