@@ -9,7 +9,7 @@ use rustls::{
 use serde_json::{json, Value};
 
 use crate::testkit::{
-    generate_keypair, generate_tls_subgraph, ClientResponseExt, ResponseLike, TestRouter,
+    generate_keypair, generate_tls_subgraph, ClientResponseExt, Gate, ResponseLike, TestRouter,
     TestSubgraphs,
 };
 
@@ -158,30 +158,42 @@ async fn should_run_query_aliases_concurrently_over_http1() {
         .start()
         .await;
     let host = server.host_with_port();
+    let gate = Gate::default();
     for path in ["/plain/left", "/plain/right"] {
+        let wait = gate.waiter();
         server
             .mock("GET", path)
             .match_header("host", host.as_str())
-            .with_chunked_body(|writer| {
-                std::thread::sleep(Duration::from_millis(350));
+            .with_chunked_body(move |writer| {
+                wait(path);
                 writer.write_all(br#""ok""#)
             })
             .create_async()
             .await;
     }
-    let response = tokio::time::timeout(Duration::from_millis(600), async {
-        router
-            .send_graphql_request(
-                r#"{ a: plain(id: "left") b: plain(id: "right") }"#,
-                None,
-                None,
-            )
-            .await
-            .json_body_string_pretty()
-            .await
-    })
+    // both responses are held, so both requests can only arrive if they were sent concurrently
+    let (response, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(
+            async {
+                router
+                    .send_graphql_request(
+                        r#"{ a: plain(id: "left") b: plain(id: "right") }"#,
+                        None,
+                        None,
+                    )
+                    .await
+                    .json_body_string_pretty()
+                    .await
+            },
+            async {
+                gate.arrivals(2).await;
+                drop(gate);
+            },
+        ),
+    )
     .await
-    .expect("query aliases did not finish concurrently");
+    .expect("query aliases did not run concurrently");
     insta::assert_snapshot!(response, @r#"
     {
       "data": {
@@ -304,11 +316,14 @@ async fn should_map_timeouts_to_the_root_alias() {
         .start()
         .await;
     let url = server.url();
-    let slow = server
+    // the response is held until the router gave up, so the timeout always fires
+    let gate = Gate::default();
+    let wait = gate.waiter();
+    server
         .mock("GET", "/plain/secret")
-        .with_body_from_request(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            b"null".to_vec()
+        .with_chunked_body(move |writer| {
+            wait("secret");
+            writer.write_all(b"null")
         })
         .create_async()
         .await;
@@ -318,12 +333,12 @@ async fn should_map_timeouts_to_the_root_alias() {
         .await
         .json_body()
         .await;
+    drop(gate);
     let value: Value = serde_json::from_str(&response.to_string()).unwrap();
     assert_eq!(value["data"], json!({"value":null,"local":"ok"}));
     assert_eq!(value["errors"][0]["path"], json!(["value"]));
     assert_eq!(value["errors"][0]["extensions"]["code"], "GATEWAY_TIMEOUT");
     assert!(!response.to_string().contains(&url));
-    slow.assert_async().await;
 }
 
 #[ntex::test]
@@ -664,52 +679,71 @@ async fn should_apply_source_timeout_to_the_body() {
                 enabled: false
 
             traffic_shaping:
-              all: { request_timeout: 2s }
+              all: { request_timeout: 30s }
               connector:
                 sources:
                   warehouse.warehouse:
                     request_timeout:
-                      expression: 'if .request.operation.type == "query" { "50ms" } else { .default }'
+                      expression: 'if .request.operation.type == "query" { "500ms" } else { .default }'
             "#,
         )
         .with_subgraphs_url(server.url())
         .build()
         .start()
         .await;
+    let gate = Gate::default();
+    let wait = gate.waiter();
     let stalled = server
         .mock(
             "GET",
             "/v1/catalog/stock/default/default?scope=base&scope=source&scope=connector",
         )
-        .with_chunked_body(|writer| {
+        .with_chunked_body(move |writer| {
             writer.write_all(b"[")?;
-            std::thread::sleep(Duration::from_millis(200));
+            wait("stock");
             writer.write_all(b"]")
         })
         .create_async()
         .await;
+    let wait = gate.waiter();
     let source_default = server
         .mock("POST", "/v1/catalog/update?scope=base&scope=source")
-        .with_chunked_body(|writer| {
-            std::thread::sleep(Duration::from_millis(200));
+        .with_chunked_body(move |writer| {
+            wait("update");
             writer.write_all(br#""updated""#)
         })
         .create_async()
         .await;
-    let response = router
-        .send_graphql_request("{ stock { id } }", None, None)
-        .await
-        .string_body()
-        .await;
-    let response: Value = serde_json::from_str(&response).unwrap();
-    assert_eq!(
-        response["errors"][0]["extensions"]["code"], "GATEWAY_TIMEOUT",
-        "{response}"
-    );
-    let response = router
-        .send_graphql_request(r#"mutation { update(id:"1") }"#, None, None)
-        .await;
-    insta::assert_snapshot!(response.json_body_string_pretty().await, @r#"
+    // the mutation is held until the query timed out, so it outlives the query timeout
+    let (mutation, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(
+            async {
+                router
+                    .send_graphql_request(r#"mutation { update(id:"1") }"#, None, None)
+                    .await
+                    .json_body_string_pretty()
+                    .await
+            },
+            async {
+                assert_eq!(gate.arrivals(1).await, ["update"]);
+                let response = router
+                    .send_graphql_request("{ stock { id } }", None, None)
+                    .await
+                    .string_body()
+                    .await;
+                let response: Value = serde_json::from_str(&response).unwrap();
+                assert_eq!(
+                    response["errors"][0]["extensions"]["code"], "GATEWAY_TIMEOUT",
+                    "{response}"
+                );
+                drop(gate);
+            },
+        ),
+    )
+    .await
+    .expect("connector requests did not finish");
+    insta::assert_snapshot!(mutation, @r#"
     {
       "data": {
         "update": "updated"
