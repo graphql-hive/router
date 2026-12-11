@@ -658,6 +658,10 @@ async fn should_resolve_request_timeout_only_for_http() {
         "Apollo Connectors: Could not resolve connector request timeout",
         "{http}"
     );
+    assert_eq!(
+        http["errors"][0]["extensions"]["service"], "warehouse",
+        "{http}"
+    );
     let virtual_response = router
         .send_graphql_request(r#"{ local(value: "virtual") }"#, None, None)
         .await;
