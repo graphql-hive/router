@@ -763,6 +763,56 @@ mod repeated_mutation_field_e2e_tests {
         (body, sent)
     }
 
+    /// The last `create` runs when the earlier ones are off, on the router's own `$__none_k`
+    /// that the client doesn't send: it's still costed
+    #[ntex::test]
+    async fn last_selection_is_costed_when_every_earlier_one_is_off() {
+        let mocks = mock_subgraphs(json!({
+            "a": { "mutation": { "addProduct": { "id": "p1", "name": "new", "price": 1 } } },
+            "c": { "mutation": { "add": 1 } }
+        }));
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(mocks)
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph-mutations.graphql
+                  demand_control:
+                    enabled: true
+                    operation_cost:
+                      max: 100000
+                      mode: measure
+                      expose_headers:
+                        estimated: true
+                        actual: true
+                    subgraphs_budget:
+                      mode: measure
+                    actual_cost_mode: by_subgraph
+                  "#,
+            )
+            .build()
+            .start()
+            .await;
+        let res = router
+            .send_graphql_request(
+                QUERY,
+                Some(sonic_rs::json!({ "a0": true, "b0": true, "a1": false, "b1": false })),
+                None,
+            )
+            .await;
+        let cost = res.cost_header("x-cost-estimated");
+        assert_eq!(res.cost_header("x-cost-actual"), Some(2));
+        // three mutation requests (`c0`, `c1`, the last `create`) at 10 each, and the
+        // `create` field with its input object
+        assert_eq!(cost, Some(32));
+    }
+
     /// Both earlier `create`s are off: the last one goes on its own, and the router tells `a`
     /// that each earlier one is off (`$__none_k`)
     #[ntex::test]

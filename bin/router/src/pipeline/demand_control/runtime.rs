@@ -327,7 +327,51 @@ impl DemandControlRuntime {
                 return CostExpr::Add(costs.collect());
             }
         }
-        when_cost(program, &request.when, cost(items))
+        let expr = router_vars(program, cost(items));
+        when_cost(program, &request.when, expr)
+    }
+}
+
+/// A request's text reads the router's own variables in `@include`/`@skip` too, the client
+/// never sends them: each `Cond` on one becomes the client's conditions for either side
+fn router_vars(program: &Program, expr: CostExpr) -> CostExpr {
+    if !program.vars.iter().any(|v| v.none_of.is_some()) {
+        return expr;
+    }
+    let mut expr = expr;
+    walk(program, &mut expr);
+    return expr;
+
+    fn walk(program: &Program, expr: &mut CostExpr) {
+        match expr {
+            CostExpr::Add(items) => items.iter_mut().for_each(|e| walk(program, e)),
+            CostExpr::Mul(a, b) => {
+                walk(program, a);
+                walk(program, b);
+            }
+            CostExpr::AnyOf { expr, .. } => walk(program, expr),
+            CostExpr::Cond {
+                variable,
+                if_true,
+                if_false,
+            } => {
+                walk(program, if_true);
+                walk(program, if_false);
+                let own = program
+                    .vars
+                    .iter()
+                    .position(|v| v.none_of.is_some() && *v.name == **variable);
+                let Some(var) = own else {
+                    return;
+                };
+                let side = |wanted: bool, e: &CostExpr| CostExpr::AnyOf {
+                    groups: atom_groups(program, var as u16, wanted),
+                    expr: Box::new(e.clone()),
+                };
+                *expr = CostExpr::Add(vec![side(true, if_true), side(false, if_false)]);
+            }
+            CostExpr::Const(_) | CostExpr::ListSize { .. } | CostExpr::InputArgCost(_) => {}
+        }
     }
 }
 
@@ -336,23 +380,54 @@ fn when_cost(program: &Program, when: &When, expr: CostExpr) -> CostExpr {
     let Some(ids) = when else {
         return expr;
     };
-    let groups = ids
-        .iter()
-        .filter_map(|&id| {
-            let (mut include_if, mut skip_if) = (Vec::new(), Vec::new());
-            for &(var, wanted) in program.conds[id as usize].iter() {
-                let name = program.vars[var as usize].name.to_string();
-                if wanted {
-                    include_if.push(name);
-                } else {
-                    skip_if.push(name);
-                }
-            }
-            ConditionGroup::new(include_if, skip_if)
-        })
-        .collect();
+    let mut groups = Vec::new();
+    for &id in ids.iter() {
+        let mut cond = vec![ConditionGroup::default()];
+        for &(var, wanted) in program.conds[id as usize].iter() {
+            let atom = atom_groups(program, var, wanted);
+            cond = cond
+                .iter()
+                .flat_map(|a| atom.iter().filter_map(move |b| a.and(b)))
+                .collect();
+        }
+        groups.extend(cond);
+    }
     CostExpr::AnyOf {
         groups,
         expr: Box::new(expr),
     }
+}
+
+/// When variable `var` is `wanted`, as groups of the client's variables (any of them). The
+/// router's own variables aren't in the request: one is `true` when not all of its `none_of`
+/// hold.
+fn atom_groups(program: &Program, var: u16, wanted: bool) -> Vec<ConditionGroup> {
+    let v = &program.vars[var as usize];
+    let Some(atoms) = &v.none_of else {
+        let name = v.name.to_string();
+        let (include_if, skip_if) = match wanted {
+            true => (vec![name], vec![]),
+            false => (vec![], vec![name]),
+        };
+        return ConditionGroup::new(include_if, skip_if)
+            .into_iter()
+            .collect();
+    };
+    if wanted {
+        // one of them doesn't hold
+        return atoms
+            .iter()
+            .flat_map(|&(a, w)| atom_groups(program, a, !w))
+            .collect();
+    }
+    // all of them hold
+    let mut all = vec![ConditionGroup::default()];
+    for &(a, w) in atoms.iter() {
+        let atom = atom_groups(program, a, w);
+        all = all
+            .iter()
+            .flat_map(|g| atom.iter().filter_map(move |b| g.and(b)))
+            .collect();
+    }
+    all
 }
