@@ -130,6 +130,51 @@ mod entity_batching_e2e_tests {
         "#);
     }
 
+    /// The exposed plan is the one that runs: with one alias per request, it has the fetches
+    /// the subgraphs get
+    #[ntex::test]
+    async fn exposed_plan_splits_batches_like_the_run() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph.graphql
+                  query_planner:
+                    allow_expose: true
+                  traffic_shaping:
+                    all:
+                      dedupe_enabled: false
+                      max_aliases_per_request: 1
+                  "#,
+            )
+            .build()
+            .start()
+            .await;
+        let res = router
+            .send_graphql_request(
+                include_str!("../../bench/operation.graphql"),
+                None,
+                crate::some_header_map! {
+                    http::header::HeaderName::from_static(hive_router::pipeline::execution::EXPOSE_QUERY_PLAN_HEADER.as_str()) => "true"
+                },
+            )
+            .await;
+        let body = res.json_body().await;
+        let plan = sonic_rs::to_string(&body["extensions"]["queryPlan"]).unwrap();
+        for subgraph in ["accounts", "inventory", "products", "reviews"] {
+            let sent = subgraphs
+                .get_requests_log(subgraph)
+                .map_or(0, |requests| requests.len());
+            let planned = plan
+                .matches(&format!("\"subgraph\":\"{subgraph}\""))
+                .count();
+            assert_eq!(planned, sent, "{subgraph}: {plan}");
+        }
+    }
+
     #[ntex::test]
     /// `first` calls `c` under `$x`, `second` under `$x && !$y`: one request, an alias each, `[]`
     /// for the one that's off, and no request with both off.

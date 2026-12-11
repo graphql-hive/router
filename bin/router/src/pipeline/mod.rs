@@ -835,16 +835,21 @@ pub async fn execute_pipeline<'exec>(
             let deny = denied
                 .as_ref()
                 .map(|d| move |ty: &str, field: Option<&str>| d.denies(ty, field));
+            // planned like the request's program, from the same text
+            let planned = normalize_payload.planned();
+            let options = &supergraph.snapshot.options.query_planner;
             let plan = fast
                 .exposed_plan(
-                    normalize_payload.parsed.text(),
+                    planned.text(),
                     graphql_params.operation_name.as_deref(),
                     labels,
                     flat,
                     deny.as_ref()
                         .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
-                    &rejected_fields,
-                    Some(&normalize_payload.parsed),
+                    &normalize_payload.planned_fields(&rejected_fields),
+                    Some(planned),
+                    options.entity_reuse,
+                    &|sg| options.max_aliases_per_request(sg),
                 )
                 .map_err(|why| {
                     // the request's program planned fine, so this is the router's own bug

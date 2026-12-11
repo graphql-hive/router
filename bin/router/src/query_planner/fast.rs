@@ -242,11 +242,14 @@ impl<'s> FastSchema<'s> {
         denied: Option<op::Denied<'_>>,
         rejected: &[u32],
         parsed: Option<&super::planner::doc::Parsed>,
+        // like `program`'s, so it shows the requests that run
+        reuse: bool,
+        max_aliases: &dyn Fn(&str) -> usize,
     ) -> Result<display::FetchPlan, String> {
         let args = (
-            query, name, labels, flat_defer, denied, rejected, parsed, false,
+            query, name, labels, flat_defer, denied, rejected, parsed, reuse,
         );
-        self.with_requests(args, &|_| usize::MAX, |_, p, reqs| {
+        self.with_requests(args, max_aliases, |_, p, reqs| {
             if flat_defer {
                 return Ok(display::fetch_plan(p, reqs, None));
             }
@@ -1241,7 +1244,9 @@ mod tests {
         let fast = FastSchema::new(&sdl).unwrap();
         let show = |query| {
             let plan = fast
-                .exposed_plan(query, None, 0, false, None, &[], None)
+                .exposed_plan(query, None, 0, false, None, &[], None, false, &|_| {
+                    usize::MAX
+                })
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };
@@ -1286,7 +1291,9 @@ mod tests {
             let sdl = std::fs::read_to_string(path).unwrap();
             let fast = FastSchema::new(&sdl).unwrap();
             let plan = fast
-                .exposed_plan(query, None, 0, false, None, &[], None)
+                .exposed_plan(query, None, 0, false, None, &[], None, false, &|_| {
+                    usize::MAX
+                })
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };
