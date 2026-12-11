@@ -3,6 +3,7 @@ use tokio::time::Instant;
 
 use encoding_rs::{Encoding, UTF_8};
 use http::{header, HeaderMap};
+use mediatype::{names, MediaType, ReadParams};
 use serde_json::{json, Map, Value};
 
 use crate::{
@@ -14,12 +15,6 @@ use crate::{
 
 use super::super::http::{is_identity_or_empty_encoding, next_chunk, until};
 use super::{evaluate, ConnectorExecutor, ConnectorFailure};
-
-enum ContentKind {
-    Json,
-    Text(&'static Encoding),
-    Opaque,
-}
 
 pub(super) async fn read_http_body(
     headers: &HeaderMap,
@@ -78,33 +73,23 @@ pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, String> 
     }
     let media = headers
         .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok()?.parse::<mime::Mime>().ok());
-    let kind = match media {
-        Some(media)
-            if media.type_() == mime::TEXT
-                && media.subtype() == mime::PLAIN
-                && media.suffix() != Some(mime::JSON) =>
-        {
+        .and_then(|value| MediaType::parse(value.to_str().ok()?).ok());
+    match media {
+        Some(media) if media.subty != names::JSON && media.suffix != Some(names::JSON) => {
+            if media.ty != names::TEXT || media.subty != names::PLAIN {
+                return Ok(Value::Null);
+            }
             let encoding = media
-                .get_param(mime::CHARSET)
-                .and_then(|label| Encoding::for_label(label.as_str().as_bytes()));
-            ContentKind::Text(encoding.unwrap_or(UTF_8))
-        }
-        Some(media) if media.subtype() != mime::JSON && media.suffix() != Some(mime::JSON) => {
-            ContentKind::Opaque
-        }
-        _ => ContentKind::Json,
-    };
-    match kind {
-        ContentKind::Opaque => Ok(Value::Null),
-        ContentKind::Text(encoding) => {
+                .get_param(names::CHARSET)
+                .and_then(|label| Encoding::for_label(label.unquoted_str().as_bytes()))
+                .unwrap_or(UTF_8);
             let (text, _, invalid) = encoding.decode(body);
             if invalid {
                 return Err(format!("invalid {} text response", encoding.name()));
             }
             Ok(Value::String(text.into_owned()))
         }
-        ContentKind::Json => serde_json::from_slice(body).map_err(|err| err.to_string()),
+        _ => serde_json::from_slice(body).map_err(|err| err.to_string()),
     }
 }
 
@@ -203,17 +188,20 @@ mod tests {
         assert_eq!(decode(&headers, b"").unwrap(), Value::Null);
         assert_eq!(decode(&headers, b"[1,2]").unwrap(), json!([1, 2]));
         assert!(decode(&headers, b"not json").is_err());
+        for content_type in [
+            "APPLICATION/JSON",
+            "Application/Item+JSON; charset=UTF-8",
+            "Text/Plain+JSON",
+        ] {
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            assert_eq!(
+                decode(&headers, br#"{"ok":true}"#).unwrap(),
+                json!({"ok":true})
+            );
+        }
         headers.insert(
             header::CONTENT_TYPE,
-            HeaderValue::from_static("application/item+json"),
-        );
-        assert_eq!(
-            decode(&headers, br#"{"ok":true}"#).unwrap(),
-            json!({"ok":true})
-        );
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=iso-8859-1"),
+            HeaderValue::from_static(r#"Text/PLAIN; Charset="ISO-8859-1""#),
         );
         assert_eq!(decode(&headers, b"\xa3").unwrap(), json!("£"));
         headers.insert(
@@ -222,8 +210,10 @@ mod tests {
         );
         assert_eq!(decode(&headers, "café".as_bytes()).unwrap(), json!("café"));
         assert!(decode(&headers, b"\xff").is_err());
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("not a type"));
-        assert_eq!(decode(&headers, b"true").unwrap(), json!(true));
+        for content_type in ["not a type", "text/plain; charset"] {
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            assert_eq!(decode(&headers, b"true").unwrap(), json!(true));
+        }
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
         assert_eq!(decode(&headers, b"opaque").unwrap(), Value::Null);
         headers.insert(
