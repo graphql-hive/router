@@ -16,10 +16,12 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GraphQLRequest {
-    query: String,
+    query: Option<String>,
+    document_id: Option<String>,
     operation_name: Option<String>,
-    #[serde(default)]
-    variables: HashMap<String, sonic_rs::Value>,
+    // `Option`, so that `null` is taken as it is over HTTP: as nothing
+    variables: Option<HashMap<String, sonic_rs::Value>>,
+    extensions: Option<HashMap<String, sonic_rs::Value>>,
 }
 
 #[tokio::main]
@@ -63,12 +65,24 @@ async fn graphql(State(router): State<Router>, headers: HeaderMap, body: Bytes) 
         Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     };
 
-    let mut execution = ExecutionRequest::new(request.query)
-        .variables(request.variables)
-        // JWT authentication, header propagation and plugins read these
-        .headers(headers);
+    let mut execution = match (request.query, request.document_id) {
+        // with both, the text is used: under `require_id` the router refuses it
+        (Some(query), _) => ExecutionRequest::new(query),
+        // a persisted document, by the id in the body
+        (None, Some(document_id)) => ExecutionRequest::document_id(document_id),
+        // neither: the router looks for an id in `extensions`, and responds with an error
+        // when there's none
+        (None, None) => ExecutionRequest::default(),
+    }
+    .variables(request.variables.unwrap_or_default())
+    // JWT authentication, header propagation and plugins read these
+    .headers(headers);
     if let Some(operation_name) = request.operation_name {
         execution = execution.operation_name(operation_name);
+    }
+    // persisted document ids (`extensions.persistedQuery.sha256Hash`) and plugins read these
+    if let Some(extensions) = request.extensions {
+        execution = execution.extensions(extensions);
     }
 
     // validation errors, failed authorization and timeouts come back as a response, with the
