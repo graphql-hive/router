@@ -12,13 +12,13 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     str::FromStr,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
 };
 
 use hickory_resolver::{
     config::{ResolverConfig, ResolverOpts},
-    net::runtime::TokioRuntimeProvider,
+    net::{runtime::TokioRuntimeProvider, DnsError, NetError},
     proto::{
         op::Query,
         rr::{Name as DnsName, RecordType},
@@ -34,43 +34,79 @@ static HOSTS: LazyLock<Hosts> = LazyLock::new(|| Hosts::from_system().unwrap_or_
 
 thread_local! {
     // one per worker thread, so its sockets and background tasks live on that worker's runtime
-    static RESOLVER: OnceCell<TokioResolver> = const { OnceCell::new() };
+    static NAMESERVERS: OnceCell<Nameservers> = const { OnceCell::new() };
 }
 
-/// Builds the thread's resolver on first use. A failed build isn't kept, so a broken
+/// Builds the thread's resolvers on first use. A failed build isn't kept, so a broken
 /// resolv.conf only fails lookups until it's fixed, not for the life of the worker.
-fn resolver() -> io::Result<TokioResolver> {
-    RESOLVER.with(|cell| {
-        if let Some(resolver) = cell.get() {
-            return Ok(resolver.clone());
+fn nameservers() -> io::Result<Nameservers> {
+    NAMESERVERS.with(|cell| {
+        if let Some(nameservers) = cell.get() {
+            return Ok(nameservers.clone());
         }
         // ponytail: retries the build on every lookup while it fails, add a backoff if a
         // broken resolv.conf ever shows up in a profile
-        let built = build_resolver()?;
+        let (config, options) = read_system_conf().map_err(io::Error::other)?;
+        let built = Nameservers::new(config, options)?;
         Ok(cell.get_or_init(|| built).clone())
     })
 }
 
-fn build_resolver() -> io::Result<TokioResolver> {
-    let (config, options) = read_system_conf().map_err(io::Error::other)?;
-    resolver_from(config, options)
+/// The nameservers from resolv.conf, asked in order like the system resolver does.
+///
+/// A single hickory resolver races its nameservers: whichever answers first wins, so a fast
+/// fallback with a different view (split-horizon DNS) can hand out its own address or "no
+/// records" before the primary answers. And it can't fail over in order either, since a
+/// server's timeout is as long as the whole lookup. So each nameserver gets its own resolver
+/// (with its own cache), and the next one is only asked when a server doesn't answer.
+#[derive(Clone)]
+struct Nameservers {
+    resolvers: Arc<[TokioResolver]>,
+    rounds: usize,
 }
 
-fn resolver_from(config: ResolverConfig, options: ResolverOpts) -> io::Result<TokioResolver> {
-    let (domain, search, mut name_servers) = config.into_parts();
-    // hickory asks two nameservers at once, so a fallback's "no such name" could beat the
-    // primary's real answer. Only the first nameserver gets the last word on a missing name,
-    // the others can still answer when it's down.
-    for server in name_servers.iter_mut().skip(1) {
-        server.trust_negative_responses = false;
+impl Nameservers {
+    fn new(config: ResolverConfig, mut options: ResolverOpts) -> io::Result<Self> {
+        // resolv.conf's `attempts` is rounds over all servers, each server gets one try a round
+        let rounds = options.attempts.max(1);
+        options.attempts = 0;
+        let (domain, search, name_servers) = config.into_parts();
+        let resolvers = name_servers
+            .into_iter()
+            .map(|server| {
+                TokioResolver::builder_with_config(
+                    ResolverConfig::from_parts(domain.clone(), search.clone(), vec![server]),
+                    TokioRuntimeProvider::default(),
+                )
+                .with_options(options.clone())
+                .build()
+                .map_err(io::Error::other)
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self { resolvers, rounds })
     }
-    TokioResolver::builder_with_config(
-        ResolverConfig::from_parts(domain, search, name_servers),
-        TokioRuntimeProvider::default(),
-    )
-    .with_options(options)
-    .build()
-    .map_err(io::Error::other)
+
+    // ponytail: a dead primary costs its timeout on every lookup it can't answer from cache,
+    // same as the system resolver. Remember the last server that answered if that shows up.
+    async fn lookup(&self, name: &str) -> io::Result<Vec<IpAddr>> {
+        let mut last_err = None;
+        for _ in 0..self.rounds {
+            for resolver in self.resolvers.iter() {
+                match resolver.lookup_ip(name).await {
+                    Ok(ips) => return Ok(ips.iter().collect()),
+                    // "no such name" or "no records" is an answer, not a dead server
+                    Err(err @ NetError::Dns(DnsError::NoRecordsFound(_))) => {
+                        return Err(io::Error::other(err))
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+        }
+        Err(match last_err {
+            Some(err) => io::Error::other(err),
+            None => io::Error::other("no nameservers configured"),
+        })
+    }
 }
 
 /// Addresses /etc/hosts has for `name`, if any. A hosts entry wins over DNS completely, like
@@ -117,13 +153,10 @@ impl Service<Name> for HickoryResolver {
         if let Some(ips) = pinned_addrs(&HOSTS, name.as_str()) {
             return Box::pin(std::future::ready(Ok(with_connector_port(ips))));
         }
-        let resolver = resolver();
+        let nameservers = nameservers();
         Box::pin(async move {
-            let ips = resolver?
-                .lookup_ip(name.as_str())
-                .await
-                .map_err(io::Error::other)?;
-            Ok(with_connector_port(ips.iter()))
+            let ips = nameservers?.lookup(name.as_str()).await?;
+            Ok(with_connector_port(ips))
         })
     }
 }
@@ -156,7 +189,7 @@ mod tests {
         assert_eq!(pinned_addrs(&hosts, "reviews.example.com"), None);
     }
 
-    use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+    use std::{net::Ipv4Addr, time::Duration};
 
     use hickory_resolver::{
         config::NameServerConfig,
@@ -167,12 +200,16 @@ mod tests {
     };
     use tokio::net::UdpSocket;
 
-    const SUBGRAPH_IP: Ipv4Addr = Ipv4Addr::new(10, 1, 2, 3);
+    const PRIMARY_IP: Ipv4Addr = Ipv4Addr::new(10, 1, 2, 3);
+    const FALLBACK_IP: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 9);
+    const SLOW: Duration = Duration::from_millis(100);
 
     enum Reply {
         /// reads queries and never answers, like a nameserver that's down
         Never,
-        Address(Duration),
+        Address(Ipv4Addr, Duration),
+        /// the name exists, but has no address records
+        NoRecords,
         NoSuchName,
     }
 
@@ -195,16 +232,17 @@ mod tests {
                     response.metadata.recursion_available = true;
                     match *reply {
                         Reply::Never => return,
+                        Reply::NoRecords => {}
                         Reply::NoSuchName => {
                             response.metadata.response_code = ResponseCode::NXDomain
                         }
-                        Reply::Address(delay) => {
+                        Reply::Address(ip, delay) => {
                             tokio::time::sleep(delay).await;
                             if query.query_type() == RecordType::A {
                                 response.add_answer(Record::from_rdata(
                                     query.name().clone(),
                                     60,
-                                    RData::A(A(SUBGRAPH_IP)),
+                                    RData::A(A(ip)),
                                 ));
                             }
                         }
@@ -220,42 +258,44 @@ mod tests {
         config
     }
 
-    async fn resolve(name_servers: Vec<NameServerConfig>) -> io::Result<Vec<IpAddr>> {
+    async fn resolve(primary: Reply, fallback: Reply) -> io::Result<Vec<IpAddr>> {
         let mut options = ResolverOpts::default();
-        options.timeout = Duration::from_secs(1);
+        options.timeout = Duration::from_millis(300);
         options.attempts = 1;
-        let resolver = resolver_from(
+        let name_servers = vec![nameserver(primary).await, nameserver(fallback).await];
+        Nameservers::new(
             ResolverConfig::from_parts(None, vec![], name_servers),
             options,
-        )?;
-        let ips = resolver
-            .lookup_ip("products.internal.")
-            .await
-            .map_err(io::Error::other)?;
-        Ok(ips.iter().collect())
+        )?
+        .lookup("products.internal.")
+        .await
     }
 
     #[tokio::test]
-    async fn answers_when_the_first_nameserver_is_down() {
-        let name_servers = vec![
-            nameserver(Reply::Never).await,
-            nameserver(Reply::Address(Duration::ZERO)).await,
-        ];
-        assert_eq!(
-            resolve(name_servers).await.unwrap(),
-            vec![IpAddr::V4(SUBGRAPH_IP)]
-        );
+    async fn fallback_answers_when_the_primary_is_down() {
+        let ips = resolve(Reply::Never, Reply::Address(FALLBACK_IP, Duration::ZERO)).await;
+        assert_eq!(ips.unwrap(), vec![IpAddr::V4(FALLBACK_IP)]);
     }
 
     #[tokio::test]
-    async fn fallback_no_such_name_does_not_beat_the_first_nameserver() {
-        let name_servers = vec![
-            nameserver(Reply::Address(Duration::from_millis(100))).await,
-            nameserver(Reply::NoSuchName).await,
-        ];
-        assert_eq!(
-            resolve(name_servers).await.unwrap(),
-            vec![IpAddr::V4(SUBGRAPH_IP)]
-        );
+    async fn a_faster_fallback_never_beats_the_primary() {
+        for fallback in [
+            Reply::Address(FALLBACK_IP, Duration::ZERO),
+            Reply::NoRecords,
+            Reply::NoSuchName,
+        ] {
+            let ips = resolve(Reply::Address(PRIMARY_IP, SLOW), fallback).await;
+            assert_eq!(ips.unwrap(), vec![IpAddr::V4(PRIMARY_IP)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_primary_saying_no_such_name_is_final() {
+        let ips = resolve(
+            Reply::NoSuchName,
+            Reply::Address(FALLBACK_IP, Duration::ZERO),
+        )
+        .await;
+        assert!(ips.is_err());
     }
 }
