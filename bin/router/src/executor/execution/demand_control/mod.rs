@@ -305,20 +305,28 @@ pub fn estimate_actual_subgraph_response_cost_with_compiled_plan(
         }
         CompiledActualCostRootPlan::EntityGroups(groups) => {
             let mut total = 0_u64;
+            let entries = response_data.as_object().map_or(&[][..], |o| o.as_slice());
             for group in groups {
-                let entities = response_data
-                    .as_object()
-                    .and_then(|obj| response_object_get(obj, group.response_key.as_str()))
-                    .and_then(|value| match value {
-                        Value::Array(items) => Some(items),
-                        _ => None,
-                    });
-
-                let Some(entities) = entities else {
-                    continue;
+                // a `@fromContext` request sent in waves answers each under `<key>_<wave>`
+                let key = group.response_key.as_str();
+                let ours = |k: &str| {
+                    k.strip_prefix(key).is_some_and(|rest| {
+                        rest.is_empty()
+                            || rest.strip_prefix('_').is_some_and(|wave| {
+                                !wave.is_empty() && wave.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    })
                 };
+                let entities = entries
+                    .iter()
+                    .filter(|(k, _)| ours(k))
+                    .filter_map(|(_, value)| match value {
+                        Value::Array(items) => Some(items.iter()),
+                        _ => None,
+                    })
+                    .flatten();
 
-                for entity in entities.iter() {
+                for entity in entities {
                     let entity_type = entity
                         .as_object()
                         .and_then(|obj| response_object_get(obj, "__typename"))
@@ -902,6 +910,37 @@ mod tests {
         ] {
             assert_eq!(response_shape_cost(query), plain, "{query}");
         }
+    }
+
+    /// A `@fromContext` request sent in waves answers under `_entities_0`, `_entities_1`, ...:
+    /// those entities cost like the ones under `_entities`
+    #[test]
+    fn entities_answered_per_wave_cost() {
+        let supergraph = read_supergraph_state(FIXTURE);
+        let doc = crate::query_planner::planner::doc::parse(
+            "query($r: [_Any!]!) { _entities(representations: $r) { ... on Book { dimensions { size } } } }",
+        )
+        .unwrap();
+        let plan = compile_actual_subgraph_cost_plan(&doc, "Query", &supergraph);
+        let cost = |data: &str| {
+            let json: sonic_rs::Value = sonic_rs::from_str(data).unwrap();
+            estimate_actual_subgraph_response_cost_with_compiled_plan(
+                &plan,
+                &Value::from(json.as_ref()),
+                &None,
+                &supergraph,
+            )
+        };
+        let book = r#"{"__typename":"Book","dimensions":{"size":"1"}}"#;
+        let one = cost(&format!(r#"{{"_entities":[{book},{book}]}}"#));
+        assert!(one > 0);
+        assert_eq!(
+            cost(&format!(
+                r#"{{"_entities_0":[{book}],"_entities_1":[{book}]}}"#
+            )),
+            one
+        );
+        assert_eq!(cost(&format!(r#"{{"_entities_x":[{book}]}}"#)), 0);
     }
 
     /// Every `Product` in `[[Product]]` costs, and so do its own `reviews`, not every inner list
