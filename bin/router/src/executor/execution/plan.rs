@@ -654,63 +654,63 @@ impl<'p, 's> Run<'p, 's> {
         };
         let targets = self.s.targets.get(request as usize)?.get(at)?;
         let alias_paths = &aliases.get(a)?.paths;
+        // an object can sit at several places too: merged duplicates share what's under them
+        let mut objects: Vec<u32> = (targets.iter().filter(|t| t.1 == index))
+            .map(|t| t.0)
+            .collect();
+        objects.sort_unstable();
+        objects.dedup();
         let mut paths = Vec::new();
-        for &(first, _) in targets.iter().filter(|t| t.1 == index) {
-            let mut path = Vec::new();
-            if alias_paths
-                .iter()
-                .any(|steps| self.find_path(self.root, steps, first, &mut path))
-            {
-                paths.push(path);
-            }
+        for steps in alias_paths.iter() {
+            self.find_paths(self.root, steps, &objects, &mut Vec::new(), &mut paths);
         }
         Some(paths)
     }
 
-    fn find_path(
+    /// Every path along `steps` that ends at one of `objects` (sorted)
+    fn find_paths(
         &self,
         cell: Cell,
         steps: &[crate::fast_exec::program::Step],
-        target: u32,
+        objects: &[u32],
         path: &mut Vec<PathSeg<'p>>,
-    ) -> bool {
+        out: &mut Vec<Vec<PathSeg<'p>>>,
+    ) {
         match cell {
             Cell::List { start, len } => {
                 for i in 0..len {
                     path.push(PathSeg::Index(i as usize));
-                    if self.find_path(self.arena.items[(start + i) as usize], steps, target, path) {
-                        return true;
-                    }
+                    let item = self.arena.items[(start + i) as usize];
+                    self.find_paths(item, steps, objects, path, out);
                     path.pop();
                 }
-                false
             }
             Cell::Object { class, first } => {
                 let Some((step, rest)) = steps.split_first() else {
-                    return first == target;
+                    if objects.binary_search(&first).is_ok() {
+                        out.push(path.clone());
+                    }
+                    return;
                 };
                 if step.field == NO_FIELD {
-                    return false;
+                    return;
                 }
                 let program = self.program;
                 if step.on != NO_SET {
                     let tn = self.typename(first, program.classes[class as usize].typename);
                     let names = &program.type_sets[step.on as usize];
                     if !tn.is_some_and(|n| names.iter().any(|t| &**t == n)) {
-                        return false;
+                        return;
                     }
                 }
                 path.push(PathSeg::Key(
                     program.classes[class as usize].keys[step.field as usize].name(),
                 ));
                 let v = self.arena.cells[(first + step.field as u32) as usize];
-                if self.find_path(v, rest, target, path) {
-                    return true;
-                }
+                self.find_paths(v, rest, objects, path, out);
                 path.pop();
-                false
             }
-            _ => false,
+            _ => {}
         }
     }
 

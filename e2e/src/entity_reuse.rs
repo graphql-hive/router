@@ -276,4 +276,55 @@ mod entity_reuse_e2e_tests {
         );
         insta::assert_snapshot!(body["errors"].to_string(), @r#"[{"message":"Unexpected error","path":["topProducts",0,"reviews",0,"author","reviews",0,"product","name"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products","affectedPath":"topProducts.@.reviews.@.author.reviews.@.product"}},{"message":"Unexpected error","path":["topProducts",0,"reviews",0,"author","reviews",2,"product","name"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products","affectedPath":"topProducts.@.reviews.@.author.reviews.@.product"}}]"#);
     }
+
+    // product 1 twice: its reviews are fetched once and both copies share them, author and
+    // all. An error on that author belongs to both places.
+    #[ntex::test]
+    async fn an_error_under_shared_data_goes_to_every_place() {
+        const QUERY: &str = "{ topProducts { reviews { author { name } } } }";
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                let body = req
+                    .body
+                    .as_ref()
+                    .map(|body| String::from_utf8_lossy(body).to_string())
+                    .unwrap_or_default();
+                let entities = body.contains("_entities");
+                let response = match req.path.as_str() {
+                    "/products" if !entities => {
+                        r#"{"data":{"topProducts":[{"__typename":"Product","upc":"1"},{"__typename":"Product","upc":"1"}]}}"#
+                    }
+                    "/reviews" if entities => {
+                        r#"{"data":{"_entities":[{"reviews":[{"author":{"__typename":"User","id":"1"}}]}]}}"#
+                    }
+                    "/accounts" if entities => {
+                        r#"{"data":{"_entities":[{"name":null}]},"errors":[{"message":"no name","path":["_entities",0,"name"]}]}"#
+                    }
+                    _ => return None,
+                };
+                Some(ResponseLike::new(
+                    StatusCode::OK,
+                    Some(response.to_string()),
+                    some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let body = send(&subgraphs, QUERY).await;
+        let paths: Vec<String> = body["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].to_string())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                r#"["topProducts",0,"reviews",0,"author","name"]"#,
+                r#"["topProducts",1,"reviews",0,"author","name"]"#
+            ],
+            "{body}"
+        );
+    }
 }
