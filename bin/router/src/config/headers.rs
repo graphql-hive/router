@@ -50,7 +50,8 @@ pub static NEVER_JOIN_HEADERS: &[&str] = &["set-cookie", "www-authenticate"];
 #[schemars(example = headers_example_1())]
 #[non_exhaustive]
 pub struct HeadersConfig {
-    /// Request header rules for Apollo Connectors. Subgraph rules do not apply to connectors.
+    /// Request header rules for Apollo Connectors, separate from `all` and `subgraphs`.
+    /// No connector rules are configured by default.
     #[serde(default)]
     pub connector: super::connectors::ConnectorHeadersConfig,
 
