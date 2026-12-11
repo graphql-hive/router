@@ -130,7 +130,7 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
         for (source, expected) in [
             (
                 "bad_tls",
-                "Could not build TLS client for connector source warehouse.bad_tls: Unexpected invalid certificates",
+                "Failed to build Apollo Connectors for 'warehouse.bad_tls': could not build TLS client: Unexpected invalid certificates",
             ),
             (
                 "bad_timeout",
