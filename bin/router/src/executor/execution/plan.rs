@@ -516,7 +516,9 @@ impl<'p, 's> Run<'p, 's> {
 
     /// Whether the mutation fields done so far make `data` null
     fn data_is_null(&self) -> bool {
-        if !self.program.mutation {
+        // a null with no error is a subgraph breaking its schema, not a failed field: the
+        // fields after it still run
+        if !self.program.mutation || self.s.errors.is_empty() {
             return false;
         }
         let done = |cell: u16| {

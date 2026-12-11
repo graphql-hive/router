@@ -16,7 +16,7 @@ mod mutation_stops_on_null_e2e_tests {
     /// product's id otherwise. `b` fails `isExpensive`, non-null, for the product "nobudget".
     fn subgraphs(request: RequestLike) -> Option<ResponseLike> {
         let body = String::from_utf8_lossy(request.body.as_deref()?).to_string();
-        let id = ["taken", "nobudget"]
+        let id = ["taken", "nobudget", "silent"]
             .into_iter()
             .find(|name| body.contains(name))
             .unwrap_or("lamp");
@@ -25,6 +25,10 @@ mod mutation_stops_on_null_e2e_tests {
                 "data": { "createMaybe": null },
                 "errors": [{ "message": "create failed", "path": ["createMaybe"] }]
             }),
+            // breaks the schema: a null for a non-null field, and no error
+            "/a" if body.contains("create(") && id == "silent" => {
+                json!({ "data": { "create": null } })
+            }
             "/a" if body.contains("create(") && id == "taken" => json!({
                 "data": null,
                 "errors": [{ "message": "create failed", "path": ["create"] }]
@@ -235,5 +239,18 @@ mod mutation_stops_on_null_e2e_tests {
             json!({ "data": { "create": { "id": "lamp", "isExpensive": true }, "double": 42 } })
         );
         assert_eq!(setup.multiplied(), 1);
+    }
+
+    #[ntex::test]
+    /// `create` comes back `null` with no error: the subgraph broke its schema, no field
+    /// failed, so `multiply` still runs.
+    async fn null_without_an_error_lets_the_fields_after_it_run() {
+        let setup = start().await;
+        let response = setup
+            .send(
+                r#"mutation { create(name: "silent") { id isExpensive } double: multiply(by: 2) }"#,
+            )
+            .await;
+        assert_eq!(setup.multiplied(), 1, "{response}");
     }
 }
