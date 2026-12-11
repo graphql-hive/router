@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, Request, Uri};
 use http_body_util::Full;
+use mediatype::{names, MediaType};
 use percent_encoding::utf8_percent_encode;
 use serde_json::{json, Value};
 
@@ -14,7 +15,7 @@ use crate::query_planner::connectors::{
 
 use super::evaluate;
 
-const FORM: &str = "application/x-www-form-urlencoded";
+const FORM: MediaType<'static> = MediaType::new(names::APPLICATION, names::x_::WWW_FORM_URLENCODED);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build(
@@ -51,8 +52,13 @@ pub(super) fn build(
         let content_type = headers
             .entry(header::CONTENT_TYPE)
             .or_insert(HeaderValue::from_static("application/json"));
+        let is_form = content_type
+            .to_str()
+            .ok()
+            .and_then(|value| MediaType::parse(value).ok())
+            .is_some_and(|media| media.essence() == FORM);
         match evaluate(selection, &json!({}), vars, count) {
-            Some(value) if content_type == FORM => form(&value)?.into_bytes(),
+            Some(value) if is_form => form(&value)?.into_bytes(),
             Some(value) => serde_json::to_vec(&value)
                 .map_err(|err| format!("encoding JSON request body: {err}"))?,
             None => Vec::new(),
@@ -598,11 +604,52 @@ mod tests {
         assert!(form(&Value::Null).is_err());
     }
 
-    #[test]
-    fn form_preserves_nested_keys_and_null() {
-        assert_eq!(
-            form(&json!({"data": [{"name": "blue sky"}, null]})).unwrap(),
-            "data%5B0%5D%5Bname%5D=blue+sky&data%5B1%5D="
-        );
+    #[tokio::test]
+    async fn request_body_encoding_matches_content_type() {
+        use http_body_util::BodyExt;
+
+        let version = ConnectVersion::V0_4;
+        let connect = ConnectHttp {
+            method: ConnectorHttpMethod::Post,
+            url: StringTemplate::parse("https://example.test/submit", version).unwrap(),
+            path: None,
+            query_params: None,
+            body: Some(Selection::parse("$args.input", version).unwrap()),
+            headers: Vec::new(),
+        };
+        let vars = Variables::from([(
+            "args".into(),
+            json!({"input": {"data": [{"name": "blue sky"}, null]}}),
+        )]);
+        let form = "data%5B0%5D%5Bname%5D=blue+sky&data%5B1%5D=";
+        let json = r#"{"data":[{"name":"blue sky"},null]}"#;
+        for (content_type, expected) in [
+            ("application/x-www-form-urlencoded", form),
+            ("Application/X-WWW-Form-Urlencoded", form),
+            ("application/x-www-form-urlencoded; charset=UTF-8", form),
+            ("application/x-www-form-urlencoded+json", json),
+            ("application/json", json),
+        ] {
+            let request = build(
+                None,
+                None,
+                &connect,
+                &[],
+                &HeaderMap::new(),
+                &vars,
+                &mut 0,
+                |headers| {
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(request.headers()[header::CONTENT_TYPE], content_type);
+            assert_eq!(
+                request.into_body().collect().await.unwrap().to_bytes(),
+                expected,
+                "{content_type}"
+            );
+        }
     }
 }
