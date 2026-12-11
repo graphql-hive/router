@@ -156,8 +156,14 @@ fn print_request(
     let mut pr = Printer::new(p, cls);
     let mut keys = Vec::with_capacity(r.aliases.len());
     pr.sg = r.sg;
-    // a shared piece used once is printed in place, twice or more as a fragment
+    // a shared piece used once is printed in place, twice or more as a fragment. With two
+    // @fromContext fetches in it, theirs go in place too: each names its variables its own way
+    let has_ctx = |a: &&Alias| !p.fetches[a.fetches[0] as usize].ctx.is_empty();
+    let own_names = r.aliases.iter().filter(has_ctx).count() > 1;
     for a in &r.aliases {
+        if own_names && has_ctx(&a) {
+            continue;
+        }
         pr.count(p.fetches[a.fetches[0] as usize].root);
     }
     let mut body = String::new();
@@ -212,7 +218,7 @@ fn print_request(
         ));
         i += 1;
     }
-    // ponytail: a fragment shared by @fromContext fetches gets the first one's names
+    // a fragment has a @fromContext fetch's names only when it's the request's one
     for a in &r.aliases {
         if !p.fetches[a.fetches[0] as usize].ctx.is_empty() {
             frag_text = ctx_rename(p, a.fetches[0], &frag_text);

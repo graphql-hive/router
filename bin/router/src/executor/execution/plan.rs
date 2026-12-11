@@ -986,7 +986,10 @@ impl<'p, 's> Run<'p, 's> {
                         }
                         _ => None,
                     };
-                    write_wave_vars(&mut vars, alias, part, suffix, only);
+                    // an alias with fewer groups than waves still has to send its variables, a
+                    // `String!` can't be null: its first group's, with no entities
+                    let values = part.or(per[a].first());
+                    write_wave_vars(&mut vars, alias, part, values, suffix, only);
                 }
             }
             let mut body = if n > 1 {
@@ -1460,11 +1463,13 @@ pub(crate) fn write_cell_raw(arena: &Arena, cell: Cell, out: &mut Vec<u8>) {
 const _: u32 = NO_CLASS;
 
 /// `,"name":value` of `alias`'s @fromContext variables and representations in one wave, each
-/// name with `_{suffix}` when there are copies. Without a group: null values, no entities.
+/// name with `_{suffix}` when there are copies. The values come from `values`, the entities
+/// from `part`; null values without a group, no entities without a part.
 fn write_wave_vars(
     out: &mut Vec<u8>,
     alias: &Alias,
     part: Option<&Part>,
+    values: Option<&Part>,
     suffix: Option<usize>,
     only: Option<&[u16]>,
 ) {
@@ -1487,7 +1492,7 @@ fn write_wave_vars(
             continue;
         }
         key(out, &var.json_key);
-        match part.and_then(|p| {
+        match values.and_then(|p| {
             p.spans
                 .get(k)
                 .map(|&(a, b)| &p.values[a as usize..b as usize])

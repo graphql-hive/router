@@ -664,3 +664,50 @@ type Right implements Thing @join__type(graph: A) @join__implements(graph: A, in
     );
     assert_eq!(out, r#"{"data":{"things":[{"id":"1"}]}}"#);
 }
+
+#[test]
+fn from_context_alias_with_fewer_values_still_sends_its_variable() {
+    // `ps` has two currencies, `qs` one: the second copy has no `qs` items, but its variable is
+    // a `String!` all the same. Both fetches go in one request
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { ps: [P] @join__field(graph: A) qs: [Q] @join__field(graph: A) }
+type P @join__type(graph: A, key: "id") @context(name: "c") {
+  id: ID!
+  currency: String! @join__field(graph: A)
+  items: [I] @join__field(graph: A)
+}
+type Q @join__type(graph: A, key: "id") @context(name: "c") {
+  id: ID!
+  currency: String! @join__field(graph: A)
+  items: [I] @join__field(graph: A)
+}
+type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: String @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String!", selection: "{ currency }"}])
+}
+"#;
+    let (sent, _) = run_sent(
+        SDL,
+        "{ ps { items { price } } qs { items { price } } }",
+        r#"{"data":{"ps":[{"id":"1","currency":"EUR","items":[{"__typename":"I","id":"a"}]},{"id":"2","currency":"USD","items":[{"__typename":"I","id":"b"}]}],"qs":[{"id":"3","currency":"PLN","items":[{"__typename":"I","id":"c"}]}]}}"#,
+        r#"{"data":{}}"#,
+    );
+    let entities: Vec<&String> = sent.iter().filter(|b| b.contains("_entities")).collect();
+    assert_eq!(entities.len(), 2, "{entities:#?}");
+    for body in &entities {
+        // each alias reads its own variable, not one fragment's for both
+        assert!(body.contains("price(cur:$__context_0)"), "{body}");
+        assert!(body.contains("price(cur:$__context_1)"), "{body}");
+        assert!(!body.contains(":null"), "{body}");
+    }
+    assert!(
+        entities[1].contains(r#""__context_1":"PLN","__batch_reps_0":[]"#),
+        "{}",
+        entities[1]
+    );
+}

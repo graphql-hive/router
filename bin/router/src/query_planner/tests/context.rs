@@ -716,7 +716,7 @@ fn unrelated_objects_share_a_context_name() -> Result<(), Box<dyn Error>> {
         in
           ... on U { __typename id }
         out
-          ... on U { ..._u14 }
+          ... on U { field(a: $__context_1) }
         context
           $__context_1 = bar { prop }
       alias _e1
@@ -725,11 +725,9 @@ fn unrelated_objects_share_a_context_name() -> Result<(), Box<dyn Error>> {
         in
           ... on U { __typename id }
         out
-          ... on U { ..._u14 }
+          ... on U { field(a: $__context_0) }
         context
           $__context_0 = foo { prop }
-      fragments
-        fragment _u14 on U { field(a: $__context_1) }
     ");
     Ok(())
 }
@@ -758,7 +756,7 @@ fn shared_context_name_selects_fields_by_type() -> Result<(), Box<dyn Error>> {
         in
           ... on U { __typename id }
         out
-          ... on U { ..._u16 }
+          ... on U { field(a: $__context_1) }
         context
           $__context_1 = bar { __typename ...on Foo{prop} ...on Bar{prop2} }
       alias _e1
@@ -767,11 +765,9 @@ fn shared_context_name_selects_fields_by_type() -> Result<(), Box<dyn Error>> {
         in
           ... on U { __typename id }
         out
-          ... on U { ..._u16 }
+          ... on U { field(a: $__context_0) }
         context
           $__context_0 = foo { __typename ...on Foo{prop} ...on Bar{prop2} }
-      fragments
-        fragment _u16 on U { field(a: $__context_1) }
     ");
     Ok(())
 }
@@ -992,7 +988,7 @@ fn two_root_fields_batch_into_one_fetch() -> Result<(), Box<dyn Error>> {
         in
           ... on Transaction { __typename id }
         out
-          ... on Transaction { ..._u14 }
+          ... on Transaction { amount(code: $__context_1) }
         context
           $__context_1 = secondUsers.@ { currency }
       alias _e1
@@ -1001,11 +997,9 @@ fn two_root_fields_batch_into_one_fetch() -> Result<(), Box<dyn Error>> {
         in
           ... on Transaction { __typename id }
         out
-          ... on Transaction { ..._u14 }
+          ... on Transaction { amount(code: $__context_0) }
         context
           $__context_0 = users.@ { currency }
-      fragments
-        fragment _u14 on Transaction { amount(code: $__context_1) }
     ");
 
     Ok(())
