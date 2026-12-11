@@ -2144,4 +2144,69 @@ mod subscriptions_e2e_tests {
 
         drop(res);
     }
+
+    /// An event's custom scalar keeps the JSON the subgraph wrote, like in a query: a number
+    /// too big for a float isn't rounded
+    #[ntex::test]
+    async fn subscription_keeps_custom_scalars_as_written() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: next\ndata: {\"data\":{\"priceChanged\":{\"amount\":12345678901234567890.10}}}\n\nevent: complete\n\n",
+                    );
+                    let _ = stream.flush();
+                });
+            }
+        });
+        let header = include_str!("../supergraph.graphql");
+        let header = &header[..header.find("enum join__Graph").unwrap()];
+        let sdl = format!(
+            r#"{header}
+enum join__Graph {{
+  PRICES @join__graph(name: "prices", url: "http://{addr}/prices")
+}}
+scalar link__Import
+enum link__Purpose {{ SECURITY EXECUTION }}
+scalar BigDecimal @join__type(graph: PRICES)
+type Price @join__type(graph: PRICES) {{ amount: BigDecimal }}
+type Query @join__type(graph: PRICES) {{ price: Price }}
+type Mutation @join__type(graph: PRICES) {{ noop: Boolean }}
+type Subscription @join__type(graph: PRICES) {{ priceChanged: Price }}
+"#
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), sdl).unwrap();
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: {}
+                subscriptions:
+                    enabled: true
+                "#,
+                file.path().display()
+            ))
+            .build()
+            .start()
+            .await;
+        let res = router
+            .send_graphql_request(
+                "subscription { priceChanged { amount } }",
+                None,
+                some_header_map! {
+                    http::header::ACCEPT => "text/event-stream"
+                },
+            )
+            .await;
+        let body = res.string_body().await;
+        assert!(body.contains("12345678901234567890.10"), "{body}");
+    }
 }

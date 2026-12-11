@@ -2361,6 +2361,22 @@ pub(crate) fn subscription_request(
     Some(outgoing.swap_remove(index).body)
 }
 
+/// Where the custom scalars are in the events of subscription request `body`
+fn subscription_scalar_paths(
+    supergraph: &SelectedSupergraph,
+    body: &[u8],
+) -> Option<crate::query_planner::planner::plan_nodes::CustomScalarPaths> {
+    let schemas = supergraph.snapshot.schemas();
+    let root = schemas.metadata.subscription_type_name?;
+    let text: String = sonic_rs::get(body, &["query"]).ok()?.as_str()?.to_string();
+    let doc = crate::query_planner::planner::doc::parse(&text).ok()?;
+    crate::query_planner::planner::plan_nodes::custom_scalar_paths_for_document(
+        &doc,
+        Some(root),
+        &schemas.supergraph_state,
+    )
+}
+
 /// Subscribes with the subscription's own request, then runs the rest of the plan for each
 /// event. The stream ends after the first error the subgraph or a run gives: the subgraph may
 /// recover, but nothing says it will.
@@ -2390,6 +2406,8 @@ where
     let mut headers = HeaderMap::new();
     modify_subgraph_request_headers(&runtime.headers_plan, &sg, client_request, &mut headers)
         .with_plan_context(context())?;
+    // the events' custom scalars keep their JSON as the subgraph wrote it, like a query's
+    let custom_scalar_paths = subscription_scalar_paths(&sub.supergraph, &sub.request);
     let request = SubgraphExecutionRequest {
         query: "",
         document_name_write_pos: 0,
@@ -2399,7 +2417,7 @@ where
         headers,
         raw_variable_values: None,
         extensions: None,
-        custom_scalar_paths: None,
+        custom_scalar_paths: custom_scalar_paths.as_ref(),
         connection_fingerprint: sub.connection_fingerprint,
         query_hash: None,
         is_query: false,
