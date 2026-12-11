@@ -308,4 +308,87 @@ mod entity_batching_e2e_tests {
         );
         assert_eq!(subgraphs.get_requests_log("c").unwrap_or_default().len(), 1);
     }
+
+    #[ntex::test]
+    /// `c` gets `first` and `second` as two aliases in one request. An error of an alias says
+    /// that alias's path in `affectedPath`, and one that doesn't point at an entity says
+    /// `_entities`, as with one alias, not our `_eN`.
+    async fn batch_errors_name_their_own_alias() {
+        let mock = mock_subgraphs(json!({
+            "b": {
+                "query": { "userInB": { "__typename": "User", "id": "u1", "name": "Ann" } }
+            }
+        }));
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(move |req| {
+                if req.path != "/c" {
+                    return mock(req);
+                }
+                let user = json!([{ "__typename": "User", "cName": "c-Ann" }]);
+                let body = json!({
+                    "data": { "_e0": user, "_e1": user },
+                    "errors": [
+                        { "message": "at", "path": ["_e0", 0, "cName"] },
+                        { "message": "whole", "path": ["_e1"] }
+                    ]
+                });
+                Some(ResponseLike {
+                    status: axum::http::StatusCode::OK,
+                    headers: {
+                        let mut headers = http::HeaderMap::new();
+                        headers.insert(
+                            http::header::CONTENT_TYPE,
+                            http::HeaderValue::from_static("application/json"),
+                        );
+                        headers
+                    },
+                    body: Some(body.to_string().into()),
+                })
+            })
+            .build()
+            .start()
+            .await;
+        let urls: String = ["a", "b", "c"]
+            .iter()
+            .map(|name| format!("    {name}:\n      url: \"{}/{name}\"\n", subgraphs.url()))
+            .collect();
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                "supergraph:\n  source: file\n  path: ../bin/router/fixture/tests/override_requires.supergraph.graphql\noverride_subgraph_urls:\n  subgraphs:\n{urls}"
+            ))
+            .build()
+            .start()
+            .await;
+        let query = r#"
+          query($x: Boolean!) {
+            first: userInB { id cName }
+            second: userInB { id ... @include(if: $x) { cName } }
+          }
+        "#;
+        let variables = sonic_rs::from_str(&json!({ "x": true }).to_string()).unwrap();
+        let body: serde_json::Value = serde_json::from_str(
+            &router
+                .send_graphql_request(query, Some(variables), None)
+                .await
+                .string_body()
+                .await,
+        )
+        .unwrap();
+        let requests = subgraphs.get_requests_log("c").unwrap_or_default();
+        assert_eq!(requests.len(), 1, "{body}");
+        let errors = body["errors"].as_array().expect("errors");
+        // messages are masked, the paths tell them apart
+        let whole = errors.iter().find(|e| e["path"] == json!(["_entities"]));
+        let at = errors.iter().find(|e| e["path"] != json!(["_entities"]));
+        let (at, whole) = (
+            at.expect("the entity's error"),
+            whole.expect("the alias's error"),
+        );
+        // the alias's entity went to one place: the error is there, its alias says the same
+        let place = at["path"][0].as_str().unwrap();
+        assert_eq!(at["extensions"]["affectedPath"], place, "{body}");
+        let other = if place == "first" { "second" } else { "first" };
+        assert_eq!(whole["extensions"]["affectedPath"], other, "{body}");
+    }
 }

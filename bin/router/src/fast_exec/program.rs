@@ -507,6 +507,9 @@ pub struct Alias {
     /// @fromContext values, per path (empty when there are none): the entities are sent in
     /// one request per distinct set of values
     pub ctx: Box<[Box<[CtxVar]>]>,
+    /// In a request with several aliases, `affectedPath` of the alias's errors: its path,
+    /// when it has one. With one alias the request's own `affected_path` is it.
+    pub affected: Option<Box<str>>,
 }
 
 /// A @fromContext argument's variable: read at an ancestor of each entity
@@ -2073,6 +2076,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         var_key: var_key.as_slice().into(),
                         field: a as u16,
                         when: self.when(&alias.fetches),
+                        affected: (!single && alias.fetches.len() == 1)
+                            .then(|| self.affected_path(p.fetches[alias.fetches[0] as usize].path)),
                         paths: paths.into(),
                         class,
                         reps: reps.into(),

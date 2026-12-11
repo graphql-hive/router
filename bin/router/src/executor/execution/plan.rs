@@ -2692,12 +2692,25 @@ fn subgraph_errors(
             let paths = target_paths(run, request, path)?;
             (!paths.is_empty()).then_some(paths)
         });
+        // in a request with several aliases: the path of the alias the error is at
+        let batch = entity.and_then(|request| alias_affected(run, request, error.path.as_ref()));
+        let affected = batch.unwrap_or(affected);
         let Some(paths) = mapped else {
             let mut error = error;
+            // `_eN` is a name of ours: it's `_entities`, as with one alias
+            if batch.is_some() {
+                let first = error.path.as_mut().and_then(|p| p.segments.first_mut());
+                if let Some(GraphQLErrorPathSegment::String(name)) = first {
+                    if batch_alias(name).is_some() {
+                        *name = "_entities".to_string();
+                    }
+                }
+            }
             // a merged query's path goes under where it was merged. Under a list there's no
-            // one place: it's dropped, and the nulls the request left are its.
+            // one place: it's dropped, and the nulls the request left are its. A type
+            // condition on the way drops it too.
             if merged {
-                let at = affected.filter(|at| !at.contains('@'));
+                let at = affected.filter(|at| !at.contains(['@', '|']));
                 match (at, error.path.as_mut()) {
                     (Some(at), Some(path)) => {
                         let mut segments: Vec<GraphQLErrorPathSegment> = at
@@ -2784,6 +2797,35 @@ fn merged_extensions(plan: &ExtensionsPlan, bodies: &[(Bytes, u32, u32)]) -> Vec
 }
 
 /// An entity error's path, `["_entities", i, …]`, as the places in the response entity `i` went
+/// `affectedPath` of an error of entity request ticket `request` with several aliases: the
+/// path of the alias the error's path starts at, when it has one. `None` with one alias: the
+/// request's own is it.
+fn alias_affected<'p>(
+    run: &crate::fast_exec::Run<'p, '_>,
+    request: u32,
+    path: Option<&GraphQLErrorPath>,
+) -> Option<Option<&'p str>> {
+    let program = run.program;
+    let r = &program.requests[run.request_of(request) as usize];
+    let crate::fast_exec::program::RequestKind::Entities(aliases) = &r.kind else {
+        return None;
+    };
+    if aliases.len() < 2 {
+        return None;
+    }
+    let a = match path.and_then(|p| p.segments.first()) {
+        Some(GraphQLErrorPathSegment::String(name)) => batch_alias(name),
+        _ => None,
+    };
+    Some(a.and_then(|a| aliases.get(a)?.affected.as_deref()))
+}
+
+/// Alias `a` of `_e{a}`, or of its copy `_e{a}_{k}`
+fn batch_alias(name: &str) -> Option<usize> {
+    let n = name.strip_prefix("_e")?;
+    n.split('_').next()?.parse().ok()
+}
+
 fn target_paths(
     run: &crate::fast_exec::Run,
     request: u32,
