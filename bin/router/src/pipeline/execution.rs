@@ -122,284 +122,320 @@ pub async fn execute_plan<'exec>(
     response_header_sink: ResponseHeaderSink,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     let execute_span = GraphQLExecuteSpan::new();
-    async {
-        let query_plan = planned_request.exposed_plan.as_ref().map(|p| &p.json[..]);
-        if let Some(plan) = planned_request.exposed_plan.as_ref().filter(|p| p.dry_run) {
-            let mut body = b"{\"extensions\":{\"queryPlan\":".to_vec();
-            body.extend_from_slice(&plan.json);
-            body.extend_from_slice(b"}}");
-            return Ok(QueryPlanExecutionResult::Single(PlanExecutionOutput {
-                body,
-                ..Default::default()
-            }));
-        }
-        // the claims every subgraph request carries in `extensions`, as JSON members
-        let jwt = &app_state.router_config.jwt;
-        let request_extensions = if jwt.is_jwt_extensions_forwarding_enabled() {
-            let forward = &jwt.forward_claims_to_upstream_extensions;
-            planned_request
-                .client_request_details
-                .jwt
-                .build_forwarding_plan(&forward.field_name, forward.include_claims.as_deref())?
-                .map(|plan| {
-                    let mut members = Vec::new();
-                    crate::fast_exec::program::json_string(
-                        &mut members,
-                        &plan.extension_field_name,
-                    );
-                    members.push(b':');
-                    sonic_rs::to_writer(&mut members, &plan.extension_field_value)
-                        .expect("claims are JSON values");
-                    members
-                })
-        } else {
-            None
-        };
-        let fast = &supergraph.snapshot.schemas().fast_planner;
-
-        // the coerced values, defaults included
-        let variables = match &planned_request.variable_payload.variables_map {
-            Some(map) => sonic_rs::to_vec(map).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        // plugins don't see subscriptions yet. One whose request doesn't run (its root field
-        // skipped) has nothing to subscribe to: it's answered once, like a query.
-        let subscription = (planned_request.client_request_details.operation.kind
-            == "subscription")
-            .then(|| subscription_request(&planned_request.program, fast.schema(), &variables))
-            .flatten();
-        if let Some(request) = subscription {
-            let rejected = planned_request.rejected.take();
-            let masking = supergraph.runtime.error_masking.clone();
-            let errors = rejected
-                .as_ref()
-                .map(|(_, errors)| errors.clone())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|mut error| {
-                    if let Some(masking) = masking.as_ref().as_ref() {
-                        masking.apply(&mut error);
-                    }
-                    error
-                })
-                .collect();
-            let sink = response_header_sink.clone();
-            let finish = move |mut executed: Executed<'_, '_>| {
-                let trie = rejected
-                    .as_ref()
-                    .map(|(paths, _)| Trie::from_paths(&segments(paths)));
-                if let Some((_, errors)) = &rejected {
-                    prepend_errors(&mut executed.run, errors, masking.as_ref().as_ref());
-                }
-                executed.finish(trie.as_ref(), None, &sink).body
-            };
-            let sub = SubscriptionRun {
-                program: planned_request.program.clone(),
-                supergraph: supergraph.clone(),
-                shared_state: app_state.clone(),
-                variables,
-                connection_fingerprint: planned_request.connection_fingerprint,
-                request_extensions,
-                request,
-                finish,
-                errors,
-                operation_span: GraphQLOperationSpan {
-                    span: span.span.clone(),
-                },
-                demand_control: planned_request.demand_control.clone(),
-                variable_payload: planned_request.variable_payload.clone(),
-            };
-            let output = subscribe_query_plan(sub, &planned_request.client_request_details).await?;
-            return Ok(QueryPlanExecutionResult::Stream(output));
-        }
-        // with every fragment's `if:` false nothing is deferred, it's a regular response
-        let program = &planned_request.program;
-        let value = |v: u16| {
-            let var = &program.vars[v as usize];
-            match planned_request.variable_payload.variable(&var.name) {
-                Some(value) => sonic_rs::JsonValueTrait::as_bool(value),
-                None => var.default_bool,
-            }
-        };
-        // a fragment is deferred unless its `if:` is false, and in the response when a place
-        // it's written at is (`@skip`/`@include`)
-        let deferred = planned_request.defer.filter(|_| {
-            program.blocks.iter().any(|b| {
-                b.var.is_none_or(|v| value(v) != Some(false))
-                    && b.conds.iter().any(|&c| {
-                        program.conds[c as usize].iter().all(|&(v, want)| {
-                            v >= crate::fast_exec::program::DEFER_ATOM
-                                || value(v).unwrap_or(false) == want
-                        })
+    // taken before the run starts, so a waiting operation holds none of its state. A program
+    // that calls no subgraph (`__typename`, introspection) or a dry run is cheap and would only
+    // teach the limiter a baseline no subgraph call can match.
+    let dry_run = planned_request
+        .exposed_plan
+        .as_ref()
+        .is_some_and(|p| p.dry_run);
+    let permit = match &app_state.execution_limiter {
+        Some(limiter) if !dry_run && !planned_request.program.requests.is_empty() => Some(
+            limiter
+                .acquire()
+                .instrument(execute_span.span.clone())
+                .await
+                .map_err(|rejected| {
+                    PipelineError::from(ClientPipelineError::Overloaded {
+                        status: rejected.status,
+                        response_headers: vec![(
+                            http::header::RETRY_AFTER,
+                            http::HeaderValue::from(rejected.retry_after),
+                        )],
                     })
-            })
-        });
-        if let Some((format, deadline)) = deferred {
-            let format = format.ok_or(ClientPipelineError::DeferTransportNotSupported)?;
-            let plugins = planned_request
-                .plugin_req_state
-                .as_ref()
-                .map(|state| DeferPlugins {
-                    state: state.into(),
-                    operation: planned_request.client_operation.clone(),
-                    variables: planned_request.variable_payload.clone(),
-                    estimate: planned_request.demand_control.as_deref().map(|dc| {
-                        DemandControlEstimatedCost {
-                            estimated: dc.evaluation.estimated_cost,
-                            max: dc.operation.operation_max_cost,
-                        }
-                    }),
-                });
-            let (rejected_paths, rejected_errors) =
-                planned_request.rejected.take().unwrap_or_default();
-            let d = DeferRun {
-                program: program.clone(),
-                supergraph: supergraph.clone(),
-                shared_state: app_state.clone(),
-                variables,
-                connection_fingerprint: planned_request.connection_fingerprint,
-                request_extensions,
-                query_plan: query_plan.map(<[u8]>::to_vec),
-                format,
-                deadline,
-                response_header_sink: response_header_sink.clone(),
-                plugins,
-                operation_span: GraphQLOperationSpan {
-                    span: span.span.clone(),
-                },
-                demand_control: planned_request.demand_control.clone(),
-                variable_payload: planned_request.variable_payload.clone(),
-                local: planned_request.local.clone(),
-                rejected: rejected_paths,
-                errors: rejected_errors
+                })?,
+        ),
+        _ => None,
+    };
+    // boxed, so the handler future doesn't carry the run's state while it waits for a permit
+    let result = Box::pin(
+        async {
+            let query_plan = planned_request.exposed_plan.as_ref().map(|p| &p.json[..]);
+            if let Some(plan) = planned_request.exposed_plan.as_ref().filter(|p| p.dry_run) {
+                let mut body = b"{\"extensions\":{\"queryPlan\":".to_vec();
+                body.extend_from_slice(&plan.json);
+                body.extend_from_slice(b"}}");
+                return Ok(QueryPlanExecutionResult::Single(PlanExecutionOutput {
+                    body,
+                    ..Default::default()
+                }));
+            }
+            // the claims every subgraph request carries in `extensions`, as JSON members
+            let jwt = &app_state.router_config.jwt;
+            let request_extensions = if jwt.is_jwt_extensions_forwarding_enabled() {
+                let forward = &jwt.forward_claims_to_upstream_extensions;
+                planned_request
+                    .client_request_details
+                    .jwt
+                    .build_forwarding_plan(&forward.field_name, forward.include_claims.as_deref())?
+                    .map(|plan| {
+                        let mut members = Vec::new();
+                        crate::fast_exec::program::json_string(
+                            &mut members,
+                            &plan.extension_field_name,
+                        );
+                        members.push(b':');
+                        sonic_rs::to_writer(&mut members, &plan.extension_field_value)
+                            .expect("claims are JSON values");
+                        members
+                    })
+            } else {
+                None
+            };
+            let fast = &supergraph.snapshot.schemas().fast_planner;
+
+            // the coerced values, defaults included
+            let variables = match &planned_request.variable_payload.variables_map {
+                Some(map) => sonic_rs::to_vec(map).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            // plugins don't see subscriptions yet. One whose request doesn't run (its root field
+            // skipped) has nothing to subscribe to: it's answered once, like a query.
+            let subscription = (planned_request.client_request_details.operation.kind
+                == "subscription")
+                .then(|| subscription_request(&planned_request.program, fast.schema(), &variables))
+                .flatten();
+            if let Some(request) = subscription {
+                let rejected = planned_request.rejected.take();
+                let masking = supergraph.runtime.error_masking.clone();
+                let errors = rejected
+                    .as_ref()
+                    .map(|(_, errors)| errors.clone())
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|mut error| {
-                        if let Some(masking) = supergraph.runtime.error_masking.as_ref().as_ref() {
+                        if let Some(masking) = masking.as_ref().as_ref() {
                             masking.apply(&mut error);
                         }
                         error
                     })
-                    .collect(),
-            };
-            let output = defer_query_plan(d, &planned_request.client_request_details).await?;
-            return Ok(QueryPlanExecutionResult::Parts(output));
-        }
-        let plugins = match &planned_request.plugin_req_state {
-            Some(state) => {
-                let start = start_payload(
-                    state,
-                    &planned_request.client_operation,
-                    &planned_request.variable_payload,
-                    supergraph,
-                    planned_request.demand_control.as_deref().map(|dc| {
-                        DemandControlEstimatedCost {
-                            estimated: dc.evaluation.estimated_cost,
-                            max: dc.operation.operation_max_cost,
-                        }
-                    }),
-                    planned_request
-                        .rejected
+                    .collect();
+                let sink = response_header_sink.clone();
+                let finish = move |mut executed: Executed<'_, '_>| {
+                    let trie = rejected
                         .as_ref()
-                        .map(|(_, errors)| errors.clone())
-                        .unwrap_or_default(),
-                );
-                match run_start_hooks(state, start).await {
-                    Ok(started) => Some(started),
-                    Err(response) => {
-                        let output = on_execute_output(*response, &response_header_sink);
-                        return Ok(QueryPlanExecutionResult::Single(output));
+                        .map(|(paths, _)| Trie::from_paths(&segments(paths)));
+                    if let Some((_, errors)) = &rejected {
+                        prepend_errors(&mut executed.run, errors, masking.as_ref().as_ref());
+                    }
+                    executed.finish(trie.as_ref(), None, &sink).body
+                };
+                let sub = SubscriptionRun {
+                    program: planned_request.program.clone(),
+                    supergraph: supergraph.clone(),
+                    shared_state: app_state.clone(),
+                    variables,
+                    connection_fingerprint: planned_request.connection_fingerprint,
+                    request_extensions,
+                    request,
+                    finish,
+                    errors,
+                    operation_span: GraphQLOperationSpan {
+                        span: span.span.clone(),
+                    },
+                    demand_control: planned_request.demand_control.clone(),
+                    variable_payload: planned_request.variable_payload.clone(),
+                };
+                let output =
+                    subscribe_query_plan(sub, &planned_request.client_request_details).await?;
+                return Ok(QueryPlanExecutionResult::Stream(output));
+            }
+            // with every fragment's `if:` false nothing is deferred, it's a regular response
+            let program = &planned_request.program;
+            let value = |v: u16| {
+                let var = &program.vars[v as usize];
+                match planned_request.variable_payload.variable(&var.name) {
+                    Some(value) => sonic_rs::JsonValueTrait::as_bool(value),
+                    None => var.default_bool,
+                }
+            };
+            // a fragment is deferred unless its `if:` is false, and in the response when a place
+            // it's written at is (`@skip`/`@include`)
+            let deferred = planned_request.defer.filter(|_| {
+                program.blocks.iter().any(|b| {
+                    b.var.is_none_or(|v| value(v) != Some(false))
+                        && b.conds.iter().any(|&c| {
+                            program.conds[c as usize].iter().all(|&(v, want)| {
+                                v >= crate::fast_exec::program::DEFER_ATOM
+                                    || value(v).unwrap_or(false) == want
+                            })
+                        })
+                })
+            });
+            if let Some((format, deadline)) = deferred {
+                let format = format.ok_or(ClientPipelineError::DeferTransportNotSupported)?;
+                let plugins = planned_request
+                    .plugin_req_state
+                    .as_ref()
+                    .map(|state| DeferPlugins {
+                        state: state.into(),
+                        operation: planned_request.client_operation.clone(),
+                        variables: planned_request.variable_payload.clone(),
+                        estimate: planned_request.demand_control.as_deref().map(|dc| {
+                            DemandControlEstimatedCost {
+                                estimated: dc.evaluation.estimated_cost,
+                                max: dc.operation.operation_max_cost,
+                            }
+                        }),
+                    });
+                let (rejected_paths, rejected_errors) =
+                    planned_request.rejected.take().unwrap_or_default();
+                let d = DeferRun {
+                    program: program.clone(),
+                    supergraph: supergraph.clone(),
+                    shared_state: app_state.clone(),
+                    variables,
+                    connection_fingerprint: planned_request.connection_fingerprint,
+                    request_extensions,
+                    query_plan: query_plan.map(<[u8]>::to_vec),
+                    format,
+                    deadline,
+                    response_header_sink: response_header_sink.clone(),
+                    plugins,
+                    operation_span: GraphQLOperationSpan {
+                        span: span.span.clone(),
+                    },
+                    demand_control: planned_request.demand_control.clone(),
+                    variable_payload: planned_request.variable_payload.clone(),
+                    local: planned_request.local.clone(),
+                    rejected: rejected_paths,
+                    errors: rejected_errors
+                        .into_iter()
+                        .map(|mut error| {
+                            if let Some(masking) =
+                                supergraph.runtime.error_masking.as_ref().as_ref()
+                            {
+                                masking.apply(&mut error);
+                            }
+                            error
+                        })
+                        .collect(),
+                };
+                let output = defer_query_plan(d, &planned_request.client_request_details).await?;
+                return Ok(QueryPlanExecutionResult::Parts(output));
+            }
+            let plugins = match &planned_request.plugin_req_state {
+                Some(state) => {
+                    let start = start_payload(
+                        state,
+                        &planned_request.client_operation,
+                        &planned_request.variable_payload,
+                        supergraph,
+                        planned_request.demand_control.as_deref().map(|dc| {
+                            DemandControlEstimatedCost {
+                                estimated: dc.evaluation.estimated_cost,
+                                max: dc.operation.operation_max_cost,
+                            }
+                        }),
+                        planned_request
+                            .rejected
+                            .as_ref()
+                            .map(|(_, errors)| errors.clone())
+                            .unwrap_or_default(),
+                    );
+                    match run_start_hooks(state, start).await {
+                        Ok(started) => Some(started),
+                        Err(response) => {
+                            let output = on_execute_output(*response, &response_header_sink);
+                            return Ok(QueryPlanExecutionResult::Single(output));
+                        }
                     }
                 }
-            }
-            None => None,
-        };
+                None => None,
+            };
 
-        let rejected = planned_request
-            .rejected
-            .as_ref()
-            .map(|(paths, _)| Trie::from_paths(&segments(paths)));
-        let executed = run_query_plan(
-            &planned_request.program,
-            fast,
-            &variables,
-            supergraph,
-            app_state,
-            &planned_request.client_request_details,
-            planned_request.connection_fingerprint,
-            query_plan,
-            request_extensions.as_deref(),
-            planned_request.plugin_req_state.as_ref(),
-            planned_request
-                .demand_control
-                .as_deref()
-                .map(|dc| (dc, &planned_request.variable_payload.variables_map)),
-            None,
-            None,
-            plugins
+            let rejected = planned_request
+                .rejected
                 .as_ref()
-                .map_or(!planned_request.program.mutation, |(start, _)| {
-                    start.dedupe_subgraph_requests
-                }),
-            planned_request.local.clone(),
-        )
-        .await?;
-        let mut executed = executed;
-        let cost = planned_request.demand_control.as_deref().map(|dc| {
-            let variables = &planned_request.variable_payload.variables_map;
-            let actual = executed.actual_cost(dc, variables, rejected.as_ref());
-            let name = planned_request.client_request_details.operation.name;
-            let max = dc.operation.operation_max_cost;
-            if actual > max {
-                warn!(
-                    target: targets::DEMAND_CONTROL,
-                    operation_name = ?name,
-                    actual_cost = actual,
-                    estimated_cost = dc.evaluation.estimated_cost,
-                    max_cost = max,
-                    "actual cost exceeds max cost (not enforced)"
-                );
-            }
-            dc.apply_expose_headers(&mut executed.response_headers, actual);
-            dc.report_telemetry(actual, name, &span);
-            DemandControlCost {
-                estimated: dc.evaluation.estimated_cost,
-                max,
-                actual,
-            }
-        });
-        let output = match (plugins, &planned_request.plugin_req_state) {
-            (Some((start, callbacks)), Some(state)) => finish_with_plugins(
-                executed,
-                // the filters' errors, as the start hooks left them
-                start.errors,
-                start.extensions,
-                callbacks,
-                cost,
-                state,
-                supergraph.runtime.error_masking.as_ref().as_ref(),
-                rejected.as_ref(),
-                &response_header_sink,
-            ),
-            _ => {
-                if let Some((_, errors)) = &planned_request.rejected {
-                    let masking = supergraph.runtime.error_masking.as_ref().as_ref();
-                    prepend_errors(&mut executed.run, errors, masking);
+                .map(|(paths, _)| Trie::from_paths(&segments(paths)));
+            let executed = run_query_plan(
+                &planned_request.program,
+                fast,
+                &variables,
+                supergraph,
+                app_state,
+                &planned_request.client_request_details,
+                planned_request.connection_fingerprint,
+                query_plan,
+                request_extensions.as_deref(),
+                planned_request.plugin_req_state.as_ref(),
+                planned_request
+                    .demand_control
+                    .as_deref()
+                    .map(|dc| (dc, &planned_request.variable_payload.variables_map)),
+                None,
+                None,
+                plugins
+                    .as_ref()
+                    .map_or(!planned_request.program.mutation, |(start, _)| {
+                        start.dedupe_subgraph_requests
+                    }),
+                planned_request.local.clone(),
+            )
+            .await?;
+            let mut executed = executed;
+            let cost = planned_request.demand_control.as_deref().map(|dc| {
+                let variables = &planned_request.variable_payload.variables_map;
+                let actual = executed.actual_cost(dc, variables, rejected.as_ref());
+                let name = planned_request.client_request_details.operation.name;
+                let max = dc.operation.operation_max_cost;
+                if actual > max {
+                    warn!(
+                        target: targets::DEMAND_CONTROL,
+                        operation_name = ?name,
+                        actual_cost = actual,
+                        estimated_cost = dc.evaluation.estimated_cost,
+                        max_cost = max,
+                        "actual cost exceeds max cost (not enforced)"
+                    );
                 }
-                executed.finish(rejected.as_ref(), None, &response_header_sink)
+                dc.apply_expose_headers(&mut executed.response_headers, actual);
+                dc.report_telemetry(actual, name, &span);
+                DemandControlCost {
+                    estimated: dc.evaluation.estimated_cost,
+                    max,
+                    actual,
+                }
+            });
+            let output = match (plugins, &planned_request.plugin_req_state) {
+                (Some((start, callbacks)), Some(state)) => finish_with_plugins(
+                    executed,
+                    // the filters' errors, as the start hooks left them
+                    start.errors,
+                    start.extensions,
+                    callbacks,
+                    cost,
+                    state,
+                    supergraph.runtime.error_masking.as_ref().as_ref(),
+                    rejected.as_ref(),
+                    &response_header_sink,
+                ),
+                _ => {
+                    if let Some((_, errors)) = &planned_request.rejected {
+                        let masking = supergraph.runtime.error_masking.as_ref().as_ref();
+                        prepend_errors(&mut executed.run, errors, masking);
+                    }
+                    executed.finish(rejected.as_ref(), None, &response_header_sink)
+                }
+            };
+            if output.error_count > 0 {
+                let recorder = app_state
+                    .telemetry_context
+                    .metrics
+                    .graphql
+                    .error_recorder(Some(supergraph.snapshot.name.clone()));
+                record_errors(&span, recorder.as_ref(), &output.body, output.error_count);
             }
-        };
-        if output.error_count > 0 {
-            let recorder = app_state
-                .telemetry_context
-                .metrics
-                .graphql
-                .error_recorder(Some(supergraph.snapshot.name.clone()));
-            record_errors(&span, recorder.as_ref(), &output.body, output.error_count);
+            Ok(QueryPlanExecutionResult::Single(output))
         }
-        Ok(QueryPlanExecutionResult::Single(output))
+        .instrument(execute_span.span),
+    )
+    .await;
+    // the run finished, so it's timed; a run cut short drops the permit untimed
+    if let Some(permit) = permit {
+        permit.finish();
     }
-    .instrument(execute_span.span)
-    .await
+    result
 }
 
 pub(crate) fn start_payload<'exec>(
