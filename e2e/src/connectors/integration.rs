@@ -21,7 +21,7 @@ async fn should_run_persisted_documents_by_id_without_a_query() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -76,7 +76,7 @@ async fn should_send_query_results_over_websocket() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -122,7 +122,7 @@ async fn should_apply_global_demand_control_before_http_dispatch() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -192,13 +192,13 @@ async fn should_resolve_fields_on_interface_objects() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/library.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/library/supergraph.graphql
             error_masking:
               all:
                 enabled: false
             "#,
         )
-        .with_subgraphs_url(server.url())
+        .with_subgraphs_url_for_origins(server.url(), super::LIBRARY_ORIGINS)
         .build()
         .start()
         .await;
@@ -250,7 +250,7 @@ async fn should_route_progressive_overrides_by_request() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/override.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/override/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -265,7 +265,7 @@ async fn should_route_progressive_overrides_by_request() {
                     - propagate: { named: x-private }
             "#,
         )
-        .with_subgraphs_url(server.url())
+        .with_subgraphs_url_for_origins(server.url(), &["https://archive.example.com", "http://documents.example.com"])
         .build()
         .start()
         .await;
@@ -326,7 +326,7 @@ async fn should_use_original_subgraph_policy_for_mapped_errors() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false

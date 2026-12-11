@@ -14,7 +14,7 @@ async fn should_emit_redacted_http_spans_and_metrics() {
     let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
     std::fs::write(
         supergraph.path(),
-        include_str!("runtime.graphql").replace("http://0.0.0.0:4200/v1?scope=base", &base),
+        include_str!("../../../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql").replace("http://0.0.0.0:4200/v1?scope=base", &base),
     )
     .unwrap();
     let supergraph_path = supergraph.path().display();
