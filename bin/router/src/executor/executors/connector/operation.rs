@@ -584,14 +584,16 @@ mod tests {
             ConnectVersion::V0_4,
         )
         .unwrap();
-        let (mapped, problems) = selection.apply(
+        let mut problems = 0;
+        let mapped = selection.apply(
             &json!([
                 {"kind": "book", "id": "1", "title": "Seed catalog"},
                 {"kind": "note", "id": "2", "text": "Water today"}
             ]),
             &Variables::new(),
+            &mut problems,
         );
-        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(problems, 0);
         let mapped = mapped.unwrap();
         let (_, root, _) = operation.root().unwrap();
         let fields = operation.fields([root], &schema, "Query");

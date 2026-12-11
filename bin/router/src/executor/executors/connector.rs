@@ -606,10 +606,10 @@ impl ConnectorExecutor {
                 phase: "virtual",
                 count: 0,
             };
-            return Ok(
-                evaluate(&connector.selection, &json!({}), &vars, &mut problems.count)
-                    .unwrap_or(Value::Null),
-            );
+            return Ok(connector
+                .selection
+                .apply(&json!({}), &vars, &mut problems.count)
+                .unwrap_or(Value::Null));
         };
         let failure = |kind, context: Option<(u16, &Value, &Variables<'_>)>| {
             Box::new(response::failure(self, kind, context, &mut 0))
@@ -675,7 +675,7 @@ impl ConnectorExecutor {
             .or_else(|| source.and_then(|source| source.is_success.as_ref()));
         let success = success.map_or_else(
             || parts.status.is_success(),
-            |selection| match evaluate(selection, &data, &vars, &mut problems.count) {
+            |selection| match selection.apply(&data, &vars, &mut problems.count) {
                 Some(Value::Bool(success)) => success,
                 _ => {
                     problems.count += 1;
@@ -684,10 +684,10 @@ impl ConnectorExecutor {
             },
         );
         if success {
-            Ok(
-                evaluate(&connector.selection, &data, &vars, &mut problems.count)
-                    .unwrap_or(Value::Null),
-            )
+            Ok(connector
+                .selection
+                .apply(&data, &vars, &mut problems.count)
+                .unwrap_or(Value::Null))
         } else {
             Err(Box::new(response::failure(
                 self,
@@ -984,17 +984,6 @@ fn header_variable(headers: &HeaderMap, allowed: &HashSet<String>) -> Value {
         })
         .collect::<Map<_, _>>();
     json!({"headers": headers})
-}
-
-fn evaluate(
-    selection: &Selection,
-    input: &Value,
-    vars: &Variables<'_>,
-    count: &mut usize,
-) -> Option<Value> {
-    let (value, problems) = selection.apply(input, vars);
-    *count += problems.len();
-    value
 }
 
 struct MappingProblems<'a> {
