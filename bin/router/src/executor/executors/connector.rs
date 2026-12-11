@@ -26,10 +26,7 @@ use tokio::{sync::Semaphore, time::Instant};
 use tracing::Instrument;
 
 use crate::{
-    config::{
-        connectors::parse_override_url, headers::RequestHeaderRule,
-        traffic_shaping::AcceptEncodingConfig,
-    },
+    config::{headers::RequestHeaderRule, traffic_shaping::AcceptEncodingConfig},
     executor::{
         execution::client_request_details::ClientRequestDetails,
         headers::{connector::ConnectorHeaderRule, request::RequestExpressionContext},
@@ -430,17 +427,7 @@ impl ConnectorExecutor {
                 );
                 (key, limit)
             });
-        let override_url = source_config
-            .and_then(|config| config.override_url.as_deref())
-            .map(|url| {
-                parse_override_url(url).ok_or_else(|| {
-                    SubgraphExecutorError::ConnectorBuildFailure(
-                        source_key.clone().unwrap_or_default(),
-                        "invalid source URL override".into(),
-                    )
-                })
-            })
-            .transpose()?;
+        let override_url = source_config.and_then(|config| config.override_url.clone());
         let response_limits = &options.connector_limits;
         let response_size_limit = source_key
             .as_ref()
