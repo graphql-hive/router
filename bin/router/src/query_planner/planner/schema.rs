@@ -99,6 +99,9 @@ pub struct Schema<'a> {
     pub provides: FxMap<(u32, Sg), KeySel>,
     /// (field, subgraph) where the subgraph's type for the field differs
     pub sg_typed: FxMap<(u32, Sg), ()>,
+    /// (field, subgraph) -> the named type the subgraph returns, where it isn't the
+    /// supergraph's (`media: [Book]` in a subgraph, `[Media]` in the supergraph)
+    pub sg_ret: FxMap<(u32, Sg), TypeId>,
     pub sg_names: Vec<&'a str>,
     /// interfaces that are an interface object in some subgraph
     pub iobjs: Vec<TypeId>,
@@ -298,6 +301,7 @@ struct Pending<'a> {
     impls: Vec<(&'a str, TypeId, Sg)>,
     members: Vec<(&'a str, TypeId, Sg)>,
     rets: Vec<(u32, &'a str)>,
+    sg_rets: Vec<(u32, Sg, &'a str)>,
     requires: Vec<(u32, Sg, &'a str)>,
     provides: Vec<(u32, Sg, &'a str)>,
     ctx_args: Vec<(u32, Sg, &'a str)>,
@@ -322,6 +326,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         requires: FxMap::default(),
         provides: FxMap::default(),
         sg_typed: FxMap::default(),
+        sg_ret: FxMap::default(),
         sg_names: Vec::new(),
         iobjs: Vec::new(),
         query: NONE,
@@ -362,6 +367,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         impls: Vec::new(),
         members: Vec::new(),
         rets: Vec::new(),
+        sg_rets: Vec::new(),
         requires: Vec::new(),
         provides: Vec::new(),
         ctx_args: Vec::new(),
@@ -822,6 +828,12 @@ fn parse_fields<'a>(
                 .is_some_and(|t| t.split_whitespace().collect::<String>() != written)
             {
                 s.sg_typed.insert((fid, g), ());
+                let named = d.args.ty.unwrap_or_default().trim_matches(|c: char| {
+                    c == '[' || c == ']' || c == '!' || c.is_whitespace()
+                });
+                if named != ret {
+                    p.sg_rets.push((fid, g, named));
+                }
             }
             if let Some(r) = d.args.requires {
                 flags |= F_REQUIRES;
@@ -864,6 +876,11 @@ fn finish<'a>(
         s.fields[fid as usize].ret = s
             .type_by_name(ret)
             .ok_or_else(|| format!("unknown type {ret}"))?;
+    }
+    for (fid, g, ret) in p.sg_rets {
+        if let Some(t) = s.type_by_name(ret) {
+            s.sg_ret.insert((fid, g), t);
+        }
     }
     for (iface, obj, g) in p.impls {
         let Some(a) = s.type_by_name(iface) else {

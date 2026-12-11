@@ -418,7 +418,7 @@ fn provides_through_a_field_narrowed_in_that_subgraph() -> Result<(), Box<dyn Er
 
     [0] a
       out
-        { shelf { item { title __typename } } }
+        { shelf { item { ... on Book { title __typename } } } }
     ");
     Ok(())
 }

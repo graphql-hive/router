@@ -1203,7 +1203,7 @@ fn narrowed_field_holds_the_types_of_the_subgraphs_override_leaves() -> Result<(
       in
         ... on Shelf { __typename id }
       out
-        ... on Shelf { media { __typename } }
+        ... on Shelf { media { ... on Book { title __typename } } }
 
     # label off
     fetches
@@ -1394,7 +1394,7 @@ fn narrowed_field_holds_the_types_every_subgraph_returns() -> Result<(), Box<dyn
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Book { id isbn __typename } } }
 
     { media { id ... on Book { pages } ... on Movie { id } } }
     fetches
@@ -1403,7 +1403,7 @@ fn narrowed_field_holds_the_types_every_subgraph_returns() -> Result<(), Box<dyn
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Readable { id ... on Book { pages } __typename } } }
 
     { media { id ... on Book { pages } ... on Movie { id } } }
     fetches
@@ -1412,7 +1412,7 @@ fn narrowed_field_holds_the_types_every_subgraph_returns() -> Result<(), Box<dyn
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Readable { id ... on Book { pages } __typename } } }
     ");
     Ok(())
 }
@@ -1791,7 +1791,7 @@ fn narrowed_field_in_a_subgraph_without_the_interface() -> Result<(), Box<dyn Er
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Book { isbn __typename } } }
 
     { media { id ... on Book { isbn } } }
     fetches
@@ -1800,7 +1800,7 @@ fn narrowed_field_in_a_subgraph_without_the_interface() -> Result<(), Box<dyn Er
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Book { id isbn __typename } } }
 
     { media { id ... on Movie { id } } }
     fetches
@@ -1821,7 +1821,7 @@ fn narrowed_field_in_a_subgraph_without_the_interface() -> Result<(), Box<dyn Er
 
     [0] a
       out
-        { media { ... on Media @skip(if: $v) { __typename } __typename } }
+        { media { ... on Book { ... on Book @skip(if: $v) { id } __typename } } }
       vars
         $v
 
@@ -1832,7 +1832,7 @@ fn narrowed_field_in_a_subgraph_without_the_interface() -> Result<(), Box<dyn Er
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Book { isbn __typename } } }
     ");
     Ok(())
 }
@@ -1906,7 +1906,7 @@ fn narrowed_to_an_interface_in_a_subgraph_without_the_outer_one() -> Result<(), 
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Readable { ... on Book { pages } __typename } } }
 
     { media { ... on Readable { pages } } }
     fetches
@@ -1915,7 +1915,7 @@ fn narrowed_to_an_interface_in_a_subgraph_without_the_outer_one() -> Result<(), 
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Readable { pages __typename } } }
 
     { media { ... on Book { pages } } }
     fetches
@@ -1924,7 +1924,7 @@ fn narrowed_to_an_interface_in_a_subgraph_without_the_outer_one() -> Result<(), 
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Readable { ... on Book { pages } __typename } } }
     ");
     Ok(())
 }
@@ -1949,7 +1949,7 @@ fn interface_field_beside_fragments_read_with_them() -> Result<(), Box<dyn Error
 
     [0] a
       out
-        { media { __typename } }
+        { media { ... on Book { id isbn __typename } } }
 
     { media { id ... on Book { pages } ... on Movie { title } } }
     fetches
@@ -1994,7 +1994,7 @@ fn conditional_fragment_under_a_narrowed_field_goes_on_the_type_it_holds(
 
     [0] a
       out
-        { media { ... on Media @skip(if: $v) { __typename } __typename } }
+        { media { ... on Book { ... on Book @skip(if: $v) { id } isbn __typename } } }
       vars
         $v
 
@@ -2008,7 +2008,7 @@ fn conditional_fragment_under_a_narrowed_field_goes_on_the_type_it_holds(
 
     [0] a
       out
-        { media { ... on Media @include(if: $v) { __typename } __typename } }
+        { media { ... on Book { ... on Book @include(if: $v) { id } isbn __typename } } }
       vars
         $v
 
@@ -2022,7 +2022,15 @@ fn conditional_fragment_under_a_narrowed_field_goes_on_the_type_it_holds(
 
     [0] a
       out
-        { media { ... on Media @include(if: $v) { __typename } __typename } }
+        {
+          media {
+            ... on Readable {
+              ... on Book { ... on Book @include(if: $v) { id } }
+              ... on Book { pages }
+              __typename
+            }
+          }
+        }
       vars
         $v
     ");
@@ -2054,7 +2062,15 @@ fn conditional_fragment_under_a_narrowed_field_goes_on_the_interface_it_returns(
 
     [0] a
       out
-        { media { ... on Media @include(if: $v) { __typename } __typename } }
+        {
+          media {
+            ... on Readable {
+              ... on Book { ... on Book @include(if: $v) { id } }
+              ... on Magazine { ... on Magazine @include(if: $v) { id } }
+              __typename
+            }
+          }
+        }
       vars
         $v
 
@@ -2068,7 +2084,15 @@ fn conditional_fragment_under_a_narrowed_field_goes_on_the_interface_it_returns(
 
     [0] a
       out
-        { media { ... on Media @skip(if: $v) { __typename } __typename } }
+        {
+          media {
+            ... on Readable {
+              ... on Book { ... on Book @skip(if: $v) { id } }
+              ... on Magazine { ... on Magazine @skip(if: $v) { id pages } }
+              __typename
+            }
+          }
+        }
       vars
         $v
     ");
@@ -2163,7 +2187,7 @@ fn conditional_fragment_under_a_narrowed_field_in_any_path_order() -> Result<(),
 
     [0] a
       out
-        { media { ... on Media @include(if: $v) { __typename } __typename } }
+        { media { ... on Book { ... on Book @include(if: $v) { id } isbn __typename } } }
       vars
         $v
 
@@ -2177,7 +2201,7 @@ fn conditional_fragment_under_a_narrowed_field_in_any_path_order() -> Result<(),
 
     [0] a
       out
-        { media { ... on Media @skip(if: $v) { __typename } __typename } }
+        { media { ... on Book { ... on Book @skip(if: $v) { id isbn } __typename } } }
       vars
         $v
 
@@ -2191,13 +2215,17 @@ fn conditional_fragment_under_a_narrowed_field_in_any_path_order() -> Result<(),
 
     [0] a
       out
-        { media { ... on Media @skip(if: $v) { __typename } __typename } }
+        {
+          media {
+            ... on Readable { ... on Book { ... on Book @skip(if: $v) { id pages } } __typename }
+          }
+        }
       vars
         $v
 
     query($v: Boolean!, $w: Boolean!) { media { id ... on Media @skip(if: $v) { __typename ... on Book @include(if: $w) { pages } } } }
     variables
-      $v: Boolean!
+      $v: Boolean!, $w: Boolean!
 
     fetches
       fetch               after
@@ -2205,9 +2233,19 @@ fn conditional_fragment_under_a_narrowed_field_in_any_path_order() -> Result<(),
 
     [0] a
       out
-        { media { ... on Media @skip(if: $v) { __typename } __typename } }
+        {
+          media {
+            ... on Readable {
+              id
+              ... on Book {
+                ... on Book @skip(if: $v) { __typename ... on Book @include(if: $w) { pages } }
+              }
+              __typename
+            }
+          }
+        }
       vars
-        $v
+        $v, $w
     ");
     Ok(())
 }
@@ -2248,8 +2286,10 @@ fn conditional_fragment_in_a_conditional_fragment_under_a_narrowed_field(
       out
         {
           media {
-            ... on Media @skip(if: $a) { __typename ... on Media @skip(if: $b) { __typename } }
-            __typename
+            ... on Book {
+              ... on Book @skip(if: $a) { __typename ... on Book @skip(if: $b) { id } }
+              __typename
+            }
           }
         }
       vars
@@ -2267,8 +2307,10 @@ fn conditional_fragment_in_a_conditional_fragment_under_a_narrowed_field(
       out
         {
           media {
-            ... on Media @skip(if: $a) { __typename ... on Media @skip(if: $b) { __typename } }
-            __typename
+            ... on Book {
+              ... on Book @skip(if: $a) { __typename ... on Book @skip(if: $b) { id } }
+              __typename
+            }
           }
         }
       vars
@@ -2285,7 +2327,12 @@ fn conditional_fragment_in_a_conditional_fragment_under_a_narrowed_field(
     [0] a
       out
         {
-          media { ... on Media @skip(if: $a) { ... on Media @skip(if: $b) { __typename } } __typename }
+          media {
+            ... on Book {
+              ... on Book @skip(if: $a) { isbn ... on Book @skip(if: $b) { id } }
+              __typename
+            }
+          }
         }
       vars
         $a, $b
@@ -2303,8 +2350,10 @@ fn conditional_fragment_in_a_conditional_fragment_under_a_narrowed_field(
       out
         {
           media {
-            ... on Media @skip(if: $a) { __typename ... on Media @skip(if: $b) { __typename } }
-            __typename
+            ... on Book {
+              ... on Book @skip(if: $a) { __typename ... on Book @skip(if: $b) { id } }
+              __typename
+            }
           }
         }
       vars
@@ -2322,8 +2371,10 @@ fn conditional_fragment_in_a_conditional_fragment_under_a_narrowed_field(
       out
         {
           media {
-            ... on Media @skip(if: $a) { __typename ... on Media @skip(if: $b) { __typename } }
-            __typename
+            ... on Book {
+              ... on Book @skip(if: $a) { __typename ... on Book @skip(if: $b) { id } }
+              __typename
+            }
           }
         }
       vars
@@ -2340,7 +2391,12 @@ fn conditional_fragment_in_a_conditional_fragment_under_a_narrowed_field(
     [0] a
       out
         {
-          media { ... on Media @skip(if: $a) { ... on Media @skip(if: $b) { __typename } } __typename }
+          media {
+            ... on Book {
+              ... on Book @skip(if: $a) { isbn ... on Book @skip(if: $b) { id } }
+              __typename
+            }
+          }
         }
       vars
         $a, $b
@@ -2358,8 +2414,10 @@ fn conditional_fragment_in_a_conditional_fragment_under_a_narrowed_field(
       out
         {
           media {
-            ... on Media @skip(if: $a) { __typename ... on Media @skip(if: $b) { __typename } }
-            __typename
+            ... on Readable {
+              ... on Book { ... on Book @skip(if: $a) { __typename ... on Book @skip(if: $b) { id } } }
+              __typename
+            }
           }
         }
       vars
@@ -2377,8 +2435,10 @@ fn conditional_fragment_in_a_conditional_fragment_under_a_narrowed_field(
       out
         {
           media {
-            ... on Media @skip(if: $a) { __typename ... on Media @skip(if: $b) { __typename } }
-            __typename
+            ... on Readable {
+              ... on Book @skip(if: $a) { __typename ... on Book @skip(if: $b) { id } }
+              __typename
+            }
           }
         }
       vars
@@ -2395,7 +2455,12 @@ fn conditional_fragment_in_a_conditional_fragment_under_a_narrowed_field(
     [0] a
       out
         {
-          media { ... on Media @skip(if: $a) { ... on Media @skip(if: $b) { __typename } } __typename }
+          media {
+            ... on Readable {
+              ... on Book { ... on Book @skip(if: $a) { pages ... on Book @skip(if: $b) { id } } }
+              __typename
+            }
+          }
         }
       vars
         $a, $b
@@ -2441,8 +2506,8 @@ fn fragment_pulled_out_of_a_fetch_is_on_a_type_its_subgraph_has() -> Result<(), 
 
     [0] a
       out
-        { media { ..._s0 } x: media { ..._s0 } }
-        fragment _s0 on Media { __typename }
+        { media { ..._s9 } x: media { ..._s9 } }
+        fragment _s9 on Book { id isbn __typename }
 
     # narrowed-no-interface-keyless
     { media { __typename id } x: media { __typename id } }
@@ -2462,8 +2527,8 @@ fn fragment_pulled_out_of_a_fetch_is_on_a_type_its_subgraph_has() -> Result<(), 
 
     [0] a
       out
-        { media { ..._s0 } x: media { ..._s0 } }
-        fragment _s0 on Media { __typename }
+        { media { ..._s9 } x: media { ..._s9 } }
+        fragment _s9 on Book { id isbn __typename }
 
     # narrowed-sub-no-outer
     { media { __typename id } x: media { __typename id } }
@@ -2483,8 +2548,8 @@ fn fragment_pulled_out_of_a_fetch_is_on_a_type_its_subgraph_has() -> Result<(), 
 
     [0] a
       out
-        { media { ..._s0 } x: media { ..._s0 } }
-        fragment _s0 on Media { __typename }
+        { media { ..._s9 } x: media { ..._s9 } }
+        fragment _s9 on Readable { id ... on Book { pages } __typename }
     ");
     Ok(())
 }
@@ -2499,6 +2564,7 @@ fn narrowed_field_holds_the_types_of_the_subgraphs_it_can_get_to() -> Result<(),
         "{ wideShelf { media { ... on Movie { title } } } }",
         "{ wideShelf { media { __typename ... on Book { title } ... on Movie { title } } } }",
         "{ aShelf { media { ... on Book { title } ... on Movie { title } } } }",
+        "{ aShelf { media { title } } }",
     ];
     let mut plans = vec!["# narrowed-unreachable-resolver".to_string()];
     plans.extend(plans_under_both_namings(
@@ -2539,7 +2605,16 @@ fn narrowed_field_holds_the_types_of_the_subgraphs_it_can_get_to() -> Result<(),
 
     [0] a
       out
-        { aShelf { media { __typename } } }
+        { aShelf { media { ... on Book { title __typename } } } }
+
+    { aShelf { media { title } } }
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { aShelf { media { ... on Book { title __typename } } } }
 
     # narrowed-unusable-key
     { wideShelf { media { ... on Movie { title } } } }
@@ -2567,7 +2642,16 @@ fn narrowed_field_holds_the_types_of_the_subgraphs_it_can_get_to() -> Result<(),
 
     [0] a
       out
-        { aShelf { media { __typename } } }
+        { aShelf { media { ... on Book { title __typename } } } }
+
+    { aShelf { media { title } } }
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { aShelf { media { ... on Book { title __typename } } } }
     ");
     Ok(())
 }

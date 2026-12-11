@@ -1484,7 +1484,11 @@ fn conditional_fragment_on_a_union_in_a_subgraph_without_it() -> Result<(), Box<
 
     [0] a
       out
-        { shelf { media { ... on Media @include(if: $v) { __typename } __typename } } }
+        {
+          shelf {
+            media { ... on Book { ... on Book @include(if: $v) { __typename id title } __typename } }
+          }
+        }
       vars
         $v
 

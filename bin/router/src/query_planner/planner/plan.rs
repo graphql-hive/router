@@ -3227,6 +3227,12 @@ impl<'s, 'o> Plan<'s, 'o> {
         let (path, ty) = self.child_pos(c, fid, fd);
         let prov = self.child_prov(c, fd);
         let (root, range) = self.set_piece(self.op.fields[fid as usize].set, c.sg, ty, prov);
+        // planned on the subgraph's narrower type, but the response's is abstract: it needs
+        // the object types
+        let sup = self.s.fields[fd as usize].ret;
+        if ty != sup && !self.s.is_object(sup) {
+            self.ensure(root, self.s.typename, &KeySel::default());
+        }
         if self
             .same_field
             .insert((node, root | 1 << 29), root)
@@ -3941,7 +3947,18 @@ impl<'s, 'o> Plan<'s, 'o> {
             fdef.flags >> LIST_SHIFT,
             c.on,
         );
-        (path, fdef.ret)
+        // a subgraph without the supergraph's type (`[Media]`) returns its own (`[Book]`):
+        // what's under the field is planned on that one there
+        let narrowed = if self.s.sg_ret.is_empty() {
+            None
+        } else {
+            self.s.sg_ret.get(&(fd, c.sg))
+        };
+        let ret = match narrowed {
+            Some(&t) if !self.s.in_sg(fdef.ret, c.sg) => t,
+            _ => fdef.ret,
+        };
+        (path, ret)
     }
 
     /// Field `fd` on object type `o` lives in another subgraph.
