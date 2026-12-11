@@ -677,7 +677,7 @@ impl ConnectorExecutor {
     }
 
     fn log_failure(&self, failure: ConnectorFailure) {
-        tracing::error!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, "connector request failed");
+        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, "connector request failed");
     }
 
     async fn send(
