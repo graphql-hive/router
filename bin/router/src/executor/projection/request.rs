@@ -284,15 +284,23 @@ pub(crate) fn mix_list(arena: &Arena, h: u64, start: u32, len: u32) -> u64 {
     h
 }
 
-/// FNV-1a over 8 byte words
+/// A keyed hash, its keys random per process. A hit is never checked against the bytes, so
+/// nobody may be able to build two values that hash the same: with a fixed hash a subgraph
+/// value picked by a user could make one entity take another's data.
 pub(crate) fn hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    let (chunks, rest) = bytes.as_chunks::<8>();
-    for c in chunks {
-        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(0x100000001b3);
+    static KEYS: std::sync::LazyLock<ahash::RandomState> =
+        std::sync::LazyLock::new(ahash::RandomState::new);
+    KEYS.hash_one(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn values_built_to_collide_dont() {
+        // these two hashed the same under the old unkeyed FNV
+        assert_ne!(
+            super::hash(br#""user-000000001""#),
+            super::hash(br#""ku2637y0~J;[0)""#)
+        );
     }
-    for &b in rest {
-        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
-    }
-    h ^ bytes.len() as u64
 }
