@@ -818,6 +818,10 @@ impl<'p, 's> Run<'p, 's> {
                 Completion::Invalid
             }
             Some(parsed) => {
+                // no data at all: the subgraph's errors say why, the nulls it leaves are theirs
+                if matches!(parsed.data, Cell::Missing | Cell::Null) {
+                    self.request_failed(i);
+                }
                 self.merge(i, group, parsed.data);
                 Completion::Done {
                     errors: parsed.errors,

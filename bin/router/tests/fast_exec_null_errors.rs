@@ -492,3 +492,14 @@ fn a_missing_key_the_client_didnt_ask_for_gets_no_error_of_its_own() {
     });
     assert!(!out.contains("User.id"), "{out}");
 }
+
+// a subgraph that answers `"data": null` with errors has said why everything it was asked for
+// is null: no error of our own for a field it didn't blame (graphql-js only reports the error
+// that started a null)
+#[test]
+fn null_data_with_errors_explains_every_null() {
+    let out = run_on(SDL, "{ strictUser { id } mixed { name } }", |_, _| {
+        Ok(r#"{"data":null,"errors":[{"message":"boom","path":["mixed"]}]}"#.into())
+    });
+    assert_eq!(out, r#"{"data":null}"#);
+}
