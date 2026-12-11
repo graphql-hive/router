@@ -1124,3 +1124,42 @@ async fn req_summary_counts_the_calls_of_deferred_parts() {
     assert_eq!(req_summary["subgraph_requests"], 2);
     assert_eq!(req_summary["involved_subgraphs"], "accounts,reviews");
 }
+
+// a query whose non-null root field failed ends with `"data": null`: that's no partial response
+#[ntex::test]
+async fn json_log_req_summary_null_data_is_not_partial() {
+    let subgraphs = TestSubgraphs::builder()
+        .with_on_request(|req| {
+            (req.path == "/a").then(|| {
+                crate::testkit::ResponseLike::new(
+                    StatusCode::OK,
+                    Some(r#"{"data":null,"errors":[{"message":"down"}]}"#.to_string()),
+                    some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                )
+            })
+        })
+        .build()
+        .start()
+        .await;
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph-mutations.graphql");
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            "supergraph:\n  source: file\n  path: {}\nlog:\n  level: info\n  format: json\n",
+            supergraph_path.to_str().unwrap(),
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+    let stdout_log = router
+        .send_graphql_request("{ products { id } }", None, None)
+        .capture_stdout_json()
+        .await;
+    let req_summary = log_line_by_target(&stdout_log, targets::SUMMARY);
+    assert_eq!(req_summary.get("error_count"), Some(&Value::from(1)));
+    assert_eq!(
+        req_summary.get("partial_response"),
+        Some(&Value::Bool(false))
+    );
+}

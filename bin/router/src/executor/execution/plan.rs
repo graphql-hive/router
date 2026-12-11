@@ -1552,9 +1552,10 @@ impl Executed<'_, '_> {
         patches: Option<&crate::executor::projection::response::Patch>,
         response_header_sink: &ResponseHeaderSink,
     ) -> PlanExecutionOutput {
-        let data_is_null = self.run.data_is_null();
         let mutation = self.run.program.mutation;
         let (body, error_count) = self.run.finish_masked(&self.extensions, rejected, patches);
+        // what the client got: a null went up to `data` (or a plugin nulled it)
+        let data_is_null = body.starts_with(b"{\"data\":null");
         summary::record(|s| s.set_partial_response(error_count > 0 && !data_is_null));
         if !self.finalized {
             cache_control::finalize(
