@@ -4808,9 +4808,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-bytes"
-version = "1.16.2"
+version = "1.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "443f1cb21df60d5c7a380442032179004b3714b393b91caa92ae13bfced2acbb"
+checksum = "0e2983756198a4d7eb8c6a803849c1bf8a05010e7362777c5970d53ba77833af"
 dependencies = [
  "bytes",
  "serde",
@@ -4996,9 +4996,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-rt"
-version = "4.10.1"
+version = "4.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "221c6e45fb02cd8a0695590244680cdeb06e78e84ebe82a6db38dc5f372bcebe"
+checksum = "4757996455f6831b80455de68aaace40bc929320eedfc6e59c02cd611cc1b81b"
 dependencies = [
  "async-channel",
  "atomic-waker",
@@ -5086,9 +5086,9 @@ dependencies = [
 
 [[package]]
 name = "ntex-util"
-version = "4.11.1"
+version = "4.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f899c498e31750b9a91fc6a8eca5b77cf4120b3e0dee697a1710f61d8d42d65f"
+checksum = "27010db49dda9e30e510853ad1c950d5b61ddb16c217f41147155334e62cccfe"
 dependencies = [
  "backoff",
  "bitflags",
@@ -6110,7 +6110,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
