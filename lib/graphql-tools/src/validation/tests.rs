@@ -503,3 +503,12 @@ fn leaves_queries_alone() {
     let query = "query { me { ...F } } subscription { onUser { a } } fragment F on User { ... @defer { a } }";
     assert_eq!(sub_errors(query), 0);
 }
+
+// a cycle two fields down is a cycle too, the planner would never get out of it
+#[test]
+fn finds_a_fragment_cycle_under_nested_fields() {
+    let sdl = "type Query { book: Book } type Book { title: String related: Book }";
+    let query = "{ book { ...B } } fragment B on Book { related { related { ...B } } }";
+    let errors = run(sdl, query, &Options::default(), "NoFragmentsCycle");
+    assert_eq!(errors, ["Cannot spread fragment \"B\" within itself."]);
+}

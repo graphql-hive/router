@@ -1096,8 +1096,8 @@ impl<'x, 'a> V<'x, 'a> {
         }
     }
 
-    // NoFragmentsCycle: a DFS from each fragment. graphql-tools only finds spreads directly in
-    // the fragment's selection set and one level below it, kept so the errors match.
+    // NoFragmentsCycle: a DFS from each fragment, through spreads at any depth. Missing a deep
+    // one lets a fragment that spreads itself reach the planner, which never ends.
     fn no_fragments_cycle(&mut self, root: u32) {
         enum Frame<'a> {
             EnterFragment(u32),
@@ -1122,7 +1122,7 @@ impl<'x, 'a> V<'x, 'a> {
                     if !self.cycle_visited.insert(f.name) {
                         continue;
                     }
-                    let spreads = shallow_spreads(d, f.set);
+                    let spreads = nested_spreads(d, f.set);
                     if spreads.is_empty() {
                         continue;
                     }
@@ -1662,20 +1662,16 @@ fn defer_of(d: &Doc, r: Range) -> Option<(u32, bool)> {
 
 // graphql-tools' get_recursive_fragment_spreads: spreads right in the set, and the ones right
 // in each child's set, no deeper
-fn shallow_spreads(d: &Doc, r: Range) -> Vec<u32> {
+/// Every spread in a selection set, at any depth, without going into the fragments they spread
+fn nested_spreads(d: &Doc, r: Range) -> Vec<u32> {
     let mut out = Vec::new();
-    for &sel in d.set(r) {
-        let child = match sel {
-            Sel::Spread(s) => {
-                out.push(s);
-                continue;
-            }
-            Sel::Field(f) => d.fields[f as usize].set,
-            Sel::Inline(f) => d.inlines[f as usize].set,
-        };
-        for &c in d.set(child) {
-            if let Sel::Spread(s) = c {
-                out.push(s);
+    let mut sets = vec![r];
+    while let Some(set) = sets.pop() {
+        for &sel in d.set(set) {
+            match sel {
+                Sel::Spread(s) => out.push(s),
+                Sel::Field(f) => sets.push(d.fields[f as usize].set),
+                Sel::Inline(f) => sets.push(d.inlines[f as usize].set),
             }
         }
     }
