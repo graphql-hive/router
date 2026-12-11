@@ -68,7 +68,7 @@ pub(super) struct ConnectorExecutor {
     override_url: Option<Uri>,
     mapping_config: Value,
     env: Value,
-    service: String,
+    subgraph: String,
     coordinate: String,
     interface_objects: BTreeSet<String>,
     schema: Arc<SchemaMetadata>,
@@ -147,8 +147,8 @@ struct Invocation<'a> {
 }
 
 impl ConnectorExecutor {
-    pub(super) fn service(&self) -> &str {
-        &self.service
+    pub(super) fn subgraph(&self) -> &str {
+        &self.subgraph
     }
 
     pub(super) fn resolve_request_timeout(
@@ -169,7 +169,7 @@ impl ConnectorExecutor {
 
     pub(super) fn operation_span(&self) -> tracing::Span {
         operation_span(
-            &self.service,
+            &self.subgraph,
             self.source.as_ref().map(|source| source.name.as_str()),
             &self.coordinate,
         )
@@ -243,7 +243,7 @@ impl ConnectorExecutor {
         let invocation = Invocation {
             incoming: &request.headers,
             header_context: RequestExpressionContext {
-                subgraph_name: &self.service,
+                subgraph_name: &self.subgraph,
                 client_request,
             },
             timeout,
@@ -547,7 +547,7 @@ impl ConnectorExecutor {
             override_url,
             mapping_config,
             env,
-            service: synthetic.origin_name.clone(),
+            subgraph: synthetic.origin_name.clone(),
             coordinate: synthetic.coordinate.clone(),
             interface_objects: synthetic.interface_objects.clone(),
             schema,
@@ -634,7 +634,7 @@ impl ConnectorExecutor {
         if let Some((key, limit)) = &self.budget {
             if let BudgetAdmission::Rejected { first } = invocation.operation.admit(key, *limit) {
                 if first {
-                    tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, source = self.source.as_ref().map(|source| source.name.as_str()), "connector request budget exhausted");
+                    tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, source = self.source.as_ref().map(|source| source.name.as_str()), "connector request budget exhausted");
                 }
                 return Err(failure(ConnectorFailure::RequestLimit, None));
             }
@@ -685,7 +685,7 @@ impl ConnectorExecutor {
     }
 
     fn log_failure(&self, failure: ConnectorFailure, reason: Option<&str>) {
-        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, reason, "connector request failed");
+        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, reason, "connector request failed");
     }
 
     async fn send(
@@ -720,7 +720,7 @@ impl ConnectorExecutor {
             .telemetry
             .metrics
             .connection_limit
-            .slot_wait_attributed(&self.service, authority);
+            .slot_wait_attributed(&self.subgraph, authority);
         let (_permit, _) = acquire_slot(slot.as_deref(), remaining(), &wait)
             .await
             .map_err(|_| fail(ConnectorFailure::Timeout, None))?;
@@ -734,7 +734,7 @@ impl ConnectorExecutor {
             let source = self.source.as_ref().map(|source| source.name.as_str());
             let span = HttpClientRequestSpan::for_connector(
                 &request,
-                &self.service,
+                &self.subgraph,
                 source,
                 &self.url_template,
                 authority,
@@ -742,7 +742,7 @@ impl ConnectorExecutor {
             let mut capture = self.telemetry.metrics.http_client.capture_attributed(
                 &request,
                 request.body().size_hint().exact().unwrap_or_default(),
-                Some(&self.service),
+                Some(&self.subgraph),
                 source,
                 authority,
             );
@@ -842,11 +842,11 @@ impl ConnectorExecutor {
             match result {
                 Ok(fetched) => fetched,
                 Err(recloser::Error::Inner(fetched)) => {
-                    metrics.count_failure(&self.service);
+                    metrics.count_failure(&self.subgraph);
                     fetched
                 }
                 Err(recloser::Error::Rejected) => {
-                    metrics.count_short_circuit(&self.service);
+                    metrics.count_short_circuit(&self.subgraph);
                     Err(fail(ConnectorFailure::CircuitOpen, None))
                 }
             }
@@ -956,7 +956,7 @@ impl Drop for MappingProblems<'_> {
         if self.count != 0 {
             // messages and paths can contain values from the upstream response.
             tracing::debug!(target: targets::GRAPHQL_EXECUTION,
-                subgraph = %self.executor.service,
+                subgraph = %self.executor.subgraph,
                 source = self.executor.source.as_ref().map(|source| source.name.as_str()),
                 coordinate = %self.executor.coordinate,
                 phase = self.phase,

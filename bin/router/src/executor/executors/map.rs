@@ -463,8 +463,10 @@ impl SubgraphExecutorMap {
         self.connectors.contains_key(service)
     }
 
-    pub(in crate::executor) fn connector_service(&self, service: &str) -> Option<&str> {
-        self.connectors.get(service).map(ConnectorExecutor::service)
+    pub(in crate::executor) fn connector_subgraph(&self, service: &str) -> Option<&str> {
+        self.connectors
+            .get(service)
+            .map(ConnectorExecutor::subgraph)
     }
 
     pub(in crate::executor) fn connector_operation_span(
@@ -573,7 +575,7 @@ impl SubgraphExecutorMap {
         if let Some(executor) = self.connectors.get(subgraph_name) {
             executor.copy_request_headers(&client_request.headers, &mut execution_request.headers);
             let timeout = executor.resolve_request_timeout(&self.global_timeout, client_request)?;
-            summary::record(|s| s.record_subgraph(executor.service()));
+            summary::record(|s| s.record_subgraph(executor.subgraph()));
             let started = Instant::now();
             let state = connector_state.ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
                 "the operation has no connector state",
@@ -582,7 +584,7 @@ impl SubgraphExecutorMap {
                 .execute(execution_request, timeout, state, client_request)
                 .await;
             summary::record(|s| {
-                s.record_subgraph_call_duration(executor.service(), started.elapsed())
+                s.record_subgraph_call_duration(executor.subgraph(), started.elapsed())
             });
             return result;
         }
