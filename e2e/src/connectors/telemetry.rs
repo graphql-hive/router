@@ -1,6 +1,5 @@
 use crate::testkit::{
     otel::{spans_by_hive_kind, OtlpCollector},
-    stdout::CaptureStdoutExt,
     ClientResponseExt, TestRouter,
 };
 
@@ -57,22 +56,17 @@ async fn should_emit_redacted_http_spans_and_metrics() {
         .with_body("{}")
         .create_async()
         .await;
-    let logs = async {
-        let response = router
-            .send_graphql_request("{ sourceInputs unsetVariables }", None, None)
-            .await
-            .json_body()
-            .await;
-        assert_eq!(response["errors"], sonic_rs::json!(null), "{response}");
-    }
-    .capture_stdout_lines()
-    .await;
+    let response = router
+        .send_graphql_request("{ sourceInputs unsetVariables }", None, None)
+        .await
+        .json_body()
+        .await;
+    assert_eq!(response["errors"], sonic_rs::json!(null), "{response}");
     request.assert_async().await;
+    let logs = router.logs();
     let diagnostic = logs
+        .lines_json
         .iter()
-        // the otlp collector also prints plain text to stdout while exports arrive
-        .filter(|line| line.starts_with('{'))
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("router JSON log"))
         .filter(|log| {
             log.get("message")
                 .is_some_and(|message| message == "connector mapping reported problems")
@@ -82,6 +76,7 @@ async fn should_emit_redacted_http_spans_and_metrics() {
     assert_eq!(diagnostic[0]["phase"], "response");
     assert!(diagnostic[0]["count"].as_u64().unwrap() > 0);
     assert!(logs
+        .lines
         .iter()
         .all(|line| !line.contains("known-path-secret") && !line.contains("known-token-secret")));
     let spans = collector
