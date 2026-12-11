@@ -160,7 +160,7 @@ pub(crate) struct SourceHttp<S = Selection, T = StringTemplate> {
     pub(crate) headers: Vec<Header<T>>,
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum ConnectorHttpMethod {
     Get,
