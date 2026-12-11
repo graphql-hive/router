@@ -138,9 +138,7 @@ fn default_value(v: &sdl::Value<'_>, out: &mut String) {
             out.push(']');
         }
         sdl::Value::Object(fields) => {
-            // sorted, a key given twice keeps its last value
-            let fields: std::collections::BTreeMap<_, _> =
-                fields.iter().map(|(k, v)| (*k, v)).collect();
+            // in the order the schema wrote them
             out.push('{');
             for (i, (k, item)) in fields.iter().enumerate() {
                 if i > 0 {
@@ -636,5 +634,19 @@ fn merge<'a>(into: &mut Value<'a>, from: Value<'a>) {
             a.iter_mut().zip(b).for_each(|(a, b)| merge(a, b));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sdl::Value;
+
+    #[test]
+    fn default_object_keeps_the_schema_order() {
+        let mut out = String::new();
+        let nested = Value::Object(vec![("y", Value::Null), ("b", Value::Bool(true))]);
+        let v = Value::Object(vec![("z", Value::Int(1)), ("a", nested)]);
+        super::default_value(&v, &mut out);
+        assert_eq!(out, "{z: 1, a: {y: null, b: true}}");
     }
 }
