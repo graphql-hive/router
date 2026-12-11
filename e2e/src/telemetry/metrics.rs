@@ -2026,3 +2026,75 @@ async fn test_otlp_http_metrics_wait_for_the_last_deferred_part() {
         "the deferred part's error should be in the error metrics, body: {body}"
     );
 }
+
+/// Masking is for the client: the error metric counts a subgraph error by the code it came
+/// with, also when masking takes the code out of the response
+#[ntex::test]
+async fn test_otlp_graphql_errors_total_counts_codes_before_masking() {
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.http_metrics_endpoint();
+    let subgraphs = TestSubgraphs::builder()
+        .with_on_request(|req| {
+            (req.path == "/inventory").then(|| {
+                crate::testkit::ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"_entities":[{"inStock":null}]},"errors":[{"message":"down","path":["_entities",0,"inStock"],"extensions":{"code":"INVENTORY_DOWN"}}]}"#
+                            .to_string(),
+                    ),
+                    crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                )
+            })
+        })
+        .build()
+        .start()
+        .await;
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {}
+          error_masking:
+            all:
+              extensions:
+                mode: deny
+                keys: [code]
+          telemetry:
+            metrics:
+              exporters:
+                - kind: otlp
+                  endpoint: {}
+                  protocol: http
+                  interval: 30ms
+                  max_export_timeout: 2s
+      "#,
+            supergraph_path.to_str().unwrap(),
+            otlp_endpoint
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+
+    let body = router
+        .send_graphql_request("{ topProducts(first: 1) { upc inStock } }", None, None)
+        .await
+        .string_body()
+        .await;
+    assert!(body.contains("inStock"), "{body}");
+    assert!(!body.contains("INVENTORY_DOWN"), "{body}");
+
+    wait_for_metrics_export().await;
+    let metrics = otlp_collector.metrics_view().await;
+    assert_counter_eq(
+        &metrics,
+        names::GRAPHQL_ERRORS_TOTAL,
+        &[(labels::CODE, "INVENTORY_DOWN")],
+        1.0,
+    );
+}

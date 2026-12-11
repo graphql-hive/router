@@ -397,6 +397,20 @@ pub async fn execute_plan<'exec>(
                     actual,
                 }
             });
+            let masking = supergraph.runtime.error_masking.as_ref().as_ref();
+            // the run's errors as it found them, before the hooks and masking, with the
+            // filters' ones
+            let record = |errors: &[GraphQLError]| {
+                if errors.is_empty() {
+                    return;
+                }
+                let recorder = app_state
+                    .telemetry_context
+                    .metrics
+                    .graphql
+                    .error_recorder(Some(supergraph.snapshot.name.clone()));
+                record_errors(&span, recorder.as_ref(), errors);
+            };
             let output = match (plugins, &planned_request.plugin_req_state) {
                 (Some((start, callbacks)), Some(state)) => finish_with_plugins(
                     executed,
@@ -406,26 +420,28 @@ pub async fn execute_plan<'exec>(
                     callbacks,
                     cost,
                     state,
-                    supergraph.runtime.error_masking.as_ref().as_ref(),
+                    masking,
                     rejected.as_ref(),
                     &response_header_sink,
+                    record,
                 ),
                 _ => {
-                    if let Some((_, errors)) = &planned_request.rejected {
-                        let masking = supergraph.runtime.error_masking.as_ref().as_ref();
-                        prepend_errors(&mut executed.run, errors, masking);
+                    let mut errors = planned_request
+                        .rejected
+                        .as_ref()
+                        .map(|(_, errors)| errors.clone())
+                        .unwrap_or_default();
+                    if !executed.run.s.errors.is_empty() || !errors.is_empty() {
+                        errors.extend(run_errors(&executed.run));
+                        record(&errors);
+                        if let Some(masking) = masking {
+                            errors.iter_mut().for_each(|error| masking.apply(error));
+                        }
+                        set_run_errors(&mut executed.run, &errors);
                     }
                     executed.finish(rejected.as_ref(), None, &response_header_sink)
                 }
             };
-            if output.error_count > 0 {
-                let recorder = app_state
-                    .telemetry_context
-                    .metrics
-                    .graphql
-                    .error_recorder(Some(supergraph.snapshot.name.clone()));
-                record_errors(&span, recorder.as_ref(), &output.body, output.error_count);
-            }
             Ok(QueryPlanExecutionResult::Single(output))
         }
         .instrument(execute_span.span),
@@ -689,15 +705,10 @@ fn finish_with_plugins<'exec>(
     masking: Option<&ErrorMaskingRuntime>,
     rejected: Option<&'exec Trie<'exec>>,
     response_header_sink: &ResponseHeaderSink,
+    record: impl FnOnce(&[GraphQLError]),
 ) -> PlanExecutionOutput {
-    let run_errors = &executed.run.s.errors;
-    if !run_errors.is_empty() {
-        let mut list = Vec::with_capacity(run_errors.len() + 2);
-        list.push(b'[');
-        list.extend_from_slice(run_errors);
-        list.push(b']');
-        errors.extend(sonic_rs::from_slice::<Vec<GraphQLError>>(&list).unwrap_or_default());
-    }
+    errors.extend(run_errors(&executed.run));
+    record(&errors);
     if !executed.extensions.is_empty() {
         let written: HashMap<String, sonic_rs::Value> =
             sonic_rs::from_slice(&executed.extensions).unwrap_or_default();
@@ -745,15 +756,7 @@ fn finish_with_plugins<'exec>(
 
     let (errors, status_code) = plugin_errors(state, masking, errors);
     // the errors and extensions as the writer writes them
-    let s = &mut executed.run.s;
-    s.errors.clear();
-    for (i, error) in errors.iter().enumerate() {
-        if i > 0 {
-            s.errors.push(b',');
-        }
-        let _ = sonic_rs::to_writer(&mut s.errors, error);
-    }
-    s.error_count = errors.len();
+    set_run_errors(&mut executed.run, &errors);
     executed.extensions = if extensions.is_empty() {
         Vec::new()
     } else {
@@ -764,22 +767,38 @@ fn finish_with_plugins<'exec>(
     output
 }
 
-/// Puts the response's errors on the operation's span and in the error metrics. They're read
-/// back from the body, only when there are some.
+/// The errors the run collected (comma-separated JSON objects), parsed
+fn run_errors(run: &Run<'_, '_>) -> Vec<GraphQLError> {
+    if run.s.errors.is_empty() {
+        return Vec::new();
+    }
+    let mut list = Vec::with_capacity(run.s.errors.len() + 2);
+    list.push(b'[');
+    list.extend_from_slice(&run.s.errors);
+    list.push(b']');
+    sonic_rs::from_slice(&list).unwrap_or_default()
+}
+
+/// The errors the writer writes
+fn set_run_errors(run: &mut Run<'_, '_>, errors: &[GraphQLError]) {
+    let s = &mut run.s;
+    s.errors.clear();
+    for (i, error) in errors.iter().enumerate() {
+        if i > 0 {
+            s.errors.push(b',');
+        }
+        let _ = sonic_rs::to_writer(&mut s.errors, error);
+    }
+    s.error_count = errors.len();
+}
+
+/// Puts the operation's errors on its span and in the error metrics
 fn record_errors(
     span: &GraphQLOperationSpan,
     recorder: Option<&GraphQLErrorMetricsRecorder>,
-    body: &[u8],
-    count: usize,
+    errors: &[GraphQLError],
 ) {
-    span.record_error_count(count);
-    if span.is_disabled() && recorder.is_none() {
-        return;
-    }
-    let errors: Vec<GraphQLError> = sonic_rs::get(body, &["errors"])
-        .ok()
-        .and_then(|errors| sonic_rs::from_str(errors.as_raw_str()).ok())
-        .unwrap_or_default();
+    span.record_error_count(errors.len());
     span.record_errors(|| errors.iter().map(|e| e.into()).collect());
     if let Some(recorder) = recorder {
         recorder.record_errors(|| errors.iter().map(|e| e.extensions.code.as_deref()));

@@ -1607,13 +1607,15 @@ pub(crate) async fn run_query_plan<'p>(
 ) -> Result<Executed<'p, 'p>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
-    // with plugins, errors are masked after their hooks saw them
+    // a single response's errors are masked after the telemetry recorded them, and after the
+    // plugins' hooks saw them. A part or an event goes out as the run writes it
+    let streamed = progress.is_some() || event.is_some();
     let masking = supergraph
         .runtime
         .error_masking
         .as_ref()
         .as_ref()
-        .filter(|_| plugin_req_state.is_none());
+        .filter(|_| plugin_req_state.is_none() && streamed);
     let mut run = Run::new(program, fast.schema(), variables);
     if let Some(local) = local {
         run.answer_root(local);
