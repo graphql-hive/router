@@ -94,7 +94,7 @@ impl ConnectorExecutor {
                                         &self.arguments,
                                         &self.input_objects,
                                     );
-                                    let (args, _) = field_args.insert_full((key, args));
+                                    let (args, _) = field_args.insert_full(args);
                                     field_calls.push(FieldCall { key, fields, args });
                                 } else if fields[0].name == "__typename" {
                                     typename_keys.push(key);
@@ -133,7 +133,7 @@ impl ConnectorExecutor {
                     vars.insert("this".into(), representation.into_owned());
                     vars.insert(
                         "args".into(),
-                        args.map_or(Value::Null, |args| field_args[args].1.clone()),
+                        args.map_or(Value::Null, |args| field_args[args].clone()),
                     );
                 }
                 self.invoke(invocation, vars)

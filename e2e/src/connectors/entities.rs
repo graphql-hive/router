@@ -82,6 +82,53 @@ async fn should_resolve_entity_keys_and_fields_for_each_list_item() {
 }
 
 #[ntex::test]
+async fn should_call_once_for_the_same_field_under_two_aliases() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/catalog.graphql
+            error_masking:
+              all:
+                enabled: false
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let plants = server
+        .mock("GET", "/store/plants?region=eu&order=name&limit=10")
+        .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
+        .create_async()
+        .await;
+    let observations = server
+        .mock("GET", "/store/plants/rose/observations?region=eu")
+        .with_body(r#"[{"id":"o1"}]"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let body = router
+        .send_graphql_request(
+            "{ plants { a: observations { id } b: observations { id } } }",
+            None,
+            None,
+        )
+        .await
+        .string_body()
+        .await;
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body,
+        json!({"data":{"plants":[{"a":[{"id":"o1"}],"b":[{"id":"o1"}]}]}})
+    );
+    plants.assert_async().await;
+    observations.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_chunk_unique_batch_keys_and_fill_omissions_with_null() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
