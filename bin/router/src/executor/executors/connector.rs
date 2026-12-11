@@ -5,7 +5,7 @@ mod response;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::Duration,
 };
 
@@ -83,6 +83,7 @@ pub(super) struct ConnectorExecutor {
     client: Arc<HttpClientProvider>,
     max_connections: usize,
     slots: Arc<DashMap<String, Arc<Semaphore>>>,
+    static_slot: OnceLock<Option<Arc<Semaphore>>>,
     telemetry: Arc<TelemetryContext>,
     circuit_breaker: Option<SubgraphCircuitBreaker>,
     budget: Option<(BudgetKey, usize)>,
@@ -545,6 +546,7 @@ impl ConnectorExecutor {
             client,
             max_connections,
             slots,
+            static_slot: OnceLock::new(),
             telemetry,
             circuit_breaker,
             budget,
@@ -690,12 +692,19 @@ impl ConnectorExecutor {
             (kind, status)
         };
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
-        let slot = (self.max_connections > 0).then(|| {
-            self.slots
-                .entry(http_origin(request.uri()))
-                .or_insert_with(|| Arc::new(Semaphore::new(self.max_connections)))
-                .clone()
-        });
+        let lookup = || {
+            (self.max_connections > 0).then(|| {
+                self.slots
+                    .entry(http_origin(request.uri()))
+                    .or_insert_with(|| Arc::new(Semaphore::new(self.max_connections)))
+                    .clone()
+            })
+        };
+        let slot = if self.static_origin {
+            self.static_slot.get_or_init(lookup).clone()
+        } else {
+            lookup()
+        };
         let remaining =
             || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let authority = self
