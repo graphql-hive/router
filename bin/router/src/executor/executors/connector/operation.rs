@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
 };
 
 use graphql_tools::static_graphql::{query as gql, schema::InputValue};
@@ -9,9 +9,48 @@ use serde_json::{Map, Value};
 use crate::executor::{
     executors::common::SubgraphExecutionRequest,
     introspection::schema::{FieldNullability, FieldTypeInfo, SchemaMetadata},
+    response::graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
 };
 
-use super::{ConnectorFailure, InputObjects};
+use super::{response, ConnectorExecutor, ConnectorFailure, InputObjects};
+
+/// Collects the objects of an abstract type in a connector result that the operation needs
+/// the concrete type of (it selects `__typename`), but whose `__typename` the connector
+/// selection did not map to a possible type. Those objects are projected as `null`.
+pub(super) struct Untyped<'a> {
+    /// `@interfaceObject` types never get a concrete `__typename` from the connector, so they
+    /// are not collected.
+    interface_objects: &'a BTreeSet<String>,
+    /// Each object's path, relative to the projected value, and what is wrong with it.
+    pub(super) found: Vec<(GraphQLErrorPath, String)>,
+}
+
+impl<'a> Untyped<'a> {
+    pub(super) fn new(interface_objects: &'a BTreeSet<String>) -> Self {
+        Self {
+            interface_objects,
+            found: Vec::new(),
+        }
+    }
+}
+
+impl ConnectorExecutor {
+    pub(super) fn push_untyped_errors(
+        &self,
+        errors: &mut Vec<GraphQLError>,
+        prefix: &GraphQLErrorPath,
+        untyped: Untyped,
+    ) {
+        errors.extend(untyped.found.into_iter().map(|(path, problem)| {
+            let mut error = response::failure(self, ConnectorFailure::Response, None, &mut 0);
+            error.message = format!("Connector {} returned {problem}", self.coordinate);
+            let mut full_path = prefix.clone();
+            full_path.extend_from_slice(&path.segments);
+            error.path = Some(full_path);
+            error
+        }));
+    }
+}
 
 pub(super) struct Operation<'a> {
     document: &'a gql::Document,
@@ -218,6 +257,7 @@ impl<'doc> Operation<'doc> {
         fields: &[&gql::Field],
         schema: &SchemaMetadata,
         field_type: Option<&FieldTypeInfo>,
+        untyped: &mut Untyped<'_>,
     ) -> Value {
         self.project_value(
             data,
@@ -225,6 +265,7 @@ impl<'doc> Operation<'doc> {
             schema,
             field_type.map_or("", |info| &info.output_type_name),
             field_type.map(|info| &info.nullability),
+            untyped,
         )
     }
 
@@ -235,20 +276,29 @@ impl<'doc> Operation<'doc> {
         schema: &SchemaMetadata,
         declared_type: &str,
         shape: Option<&FieldNullability>,
+        untyped: &mut Untyped<'_>,
     ) -> Value {
         if let Some(item_shape) = shape.and_then(FieldNullability::list_item) {
             return match data {
                 Value::Array(items) => Value::Array(
                     items
                         .iter()
-                        .map(|item| {
-                            self.project_value(
+                        .enumerate()
+                        .map(|(index, item)| {
+                            let before = untyped.found.len();
+                            let value = self.project_value(
                                 item,
                                 fields,
                                 schema,
                                 declared_type,
                                 Some(item_shape),
-                            )
+                                untyped,
+                            );
+                            for (path, _) in &mut untyped.found[before..] {
+                                path.segments
+                                    .insert(0, GraphQLErrorPathSegment::Index(index));
+                            }
+                            value
                         })
                         .collect(),
                 ),
@@ -280,7 +330,17 @@ impl<'doc> Operation<'doc> {
             Value::Array(items) if shape.is_none() => Value::Array(
                 items
                     .iter()
-                    .map(|item| self.project_value(item, fields, schema, declared_type, None))
+                    .enumerate()
+                    .map(|(index, item)| {
+                        let before = untyped.found.len();
+                        let value =
+                            self.project_value(item, fields, schema, declared_type, None, untyped);
+                        for (path, _) in &mut untyped.found[before..] {
+                            path.segments
+                                .insert(0, GraphQLErrorPathSegment::Index(index));
+                        }
+                        value
+                    })
                     .collect(),
             ),
             Value::Object(object) => self.project_object(
@@ -289,6 +349,7 @@ impl<'doc> Operation<'doc> {
                 schema,
                 declared_type,
                 None,
+                untyped,
             ),
             _ => Value::Null,
         }
@@ -301,6 +362,7 @@ impl<'doc> Operation<'doc> {
         schema: &SchemaMetadata,
         declared_type: &str,
         representation_type: Option<&str>,
+        untyped: &mut Untyped<'_>,
     ) -> Value {
         let runtime_type = if schema.is_object_type(declared_type) {
             Some(declared_type)
@@ -318,8 +380,42 @@ impl<'doc> Operation<'doc> {
         };
         let active_type = runtime_type.unwrap_or(declared_type);
         let field_types = schema.get_type_fields(active_type);
+        let selected = self.fields(selections, schema, active_type);
+        // the subgraph operation only selects __typename on an abstract type when the client
+        // operation needs the concrete type, so this object can't be resolved without it
+        if runtime_type.is_none()
+            && !untyped.interface_objects.contains(declared_type)
+            && selected
+                .iter()
+                .flat_map(|(_, fields)| fields)
+                .any(|field| field.name == "__typename")
+        {
+            let mut possible = schema
+                .get_possible_types(declared_type)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            possible.sort_unstable();
+            let problem = match object.get("__typename") {
+                None | Some(Value::Null) => {
+                    format!("an object of type {declared_type} without __typename")
+                }
+                Some(value) => {
+                    format!("__typename {value}, which is not a possible type of {declared_type}")
+                }
+            };
+            untyped.found.push((
+                GraphQLErrorPath::default(),
+                format!(
+                    "{problem}. Map __typename in the connector selection to one of: {}",
+                    possible.join(", ")
+                ),
+            ));
+            return Value::Null;
+        }
         Value::Object(
-            self.fields(selections, schema, active_type)
+            selected
                 .into_iter()
                 .map(|(key, fields)| {
                     let name = &fields[0].name;
@@ -327,12 +423,19 @@ impl<'doc> Operation<'doc> {
                         runtime_type.map_or(Value::Null, Value::from)
                     } else {
                         let child_type = field_types.and_then(|types| types.get(name));
-                        self.project(
+                        let before = untyped.found.len();
+                        let value = self.project(
                             object.get(name).unwrap_or(&Value::Null),
                             &fields,
                             schema,
                             child_type,
-                        )
+                            untyped,
+                        );
+                        for (path, _) in &mut untyped.found[before..] {
+                            path.segments
+                                .insert(0, GraphQLErrorPathSegment::String(key.to_owned()));
+                        }
+                        value
                     };
                     (key.to_owned(), value)
                 })
@@ -440,6 +543,7 @@ mod tests {
                 &fields[0].1,
                 &schema,
                 schema.type_fields["Query"].get("result"),
+                &mut Untyped::new(&BTreeSet::new()),
             ),
             json!({"child": {"label": "seed", "kind": "Child"}})
         );
@@ -497,6 +601,7 @@ mod tests {
                 &fields[0].1,
                 &schema,
                 schema.type_fields["Query"].get("entries"),
+                &mut Untyped::new(&BTreeSet::new()),
             ),
             json!([
                 {"id": "1", "kind": "Book", "name": "Seed catalog"}, {"id": "2", "kind": "Note"}
@@ -508,10 +613,68 @@ mod tests {
                 &fields[1].1,
                 &schema,
                 schema.type_fields["Query"].get("results"),
+                &mut Untyped::new(&BTreeSet::new()),
             ),
             json!([
                 {"title": "Seed catalog"}, {"kind": "Note", "content": "Water today"}
             ])
+        );
+    }
+
+    #[test]
+    fn reports_abstract_objects_without_a_possible_typename() {
+        let schema = ConsumerSchema::from(Arc::new(parse_schema(
+            r#"
+            type Query { page: Page }
+            type Page { entries: [Entry] }
+            interface Entry { id: ID }
+            type Book implements Entry { id: ID }
+            type Note implements Entry { id: ID }
+        "#,
+        )))
+        .schema_metadata();
+        let document = parse_query::<String>("{ page { entries { id __typename } } }")
+            .unwrap()
+            .into_static();
+        let operation = Operation {
+            document: &document,
+            variables: Map::new(),
+        };
+        let (_, root, _) = operation.root().unwrap();
+        let fields = operation.fields([root], &schema, "Query");
+        let interface_objects = BTreeSet::new();
+        let mut untyped = Untyped::new(&interface_objects);
+        assert_eq!(
+            operation.project(
+                &json!({"entries": [
+                    {"id": "1", "__typename": "Book"},
+                    {"id": "2"},
+                    {"id": "3", "__typename": "Entry"}
+                ]}),
+                &fields[0].1,
+                &schema,
+                schema.type_fields["Query"].get("page"),
+                &mut untyped,
+            ),
+            json!({"entries": [{"id": "1", "__typename": "Book"}, null, null]})
+        );
+        let untyped = untyped
+            .found
+            .into_iter()
+            .map(|(path, message)| (serde_json::to_value(path).unwrap(), message))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            untyped,
+            [
+                (
+                    json!(["entries", 1]),
+                    "an object of type Entry without __typename. Map __typename in the connector selection to one of: Book, Note".to_owned()
+                ),
+                (
+                    json!(["entries", 2]),
+                    "__typename \"Entry\", which is not a possible type of Entry. Map __typename in the connector selection to one of: Book, Note".to_owned()
+                ),
+            ]
         );
     }
 
@@ -576,7 +739,8 @@ mod tests {
                     [root],
                     &schema,
                     "Query",
-                    None
+                    None,
+                    &mut Untyped::new(&BTreeSet::new()),
                 ),
                 expected,
             );

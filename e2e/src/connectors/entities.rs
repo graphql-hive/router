@@ -448,6 +448,73 @@ async fn should_resolve_v04_abstract_entities_through_batch_fetch_aliases() {
 }
 
 #[ntex::test]
+async fn should_reject_abstract_results_without_a_mapped_typename() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/nodes.graphql
+            error_masking:
+              all:
+                enabled: false
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let nodes = server
+        .mock("GET", "/")
+        .with_body(r#"[{"id":"film","kind":"film"},{"id":"book","kind":"book"}]"#)
+        .expect(3)
+        .create_async()
+        .await;
+    let film = server.mock("GET", "/film").expect(0).create_async().await;
+
+    let body = router
+        .send_graphql_request("{ nodes { id } }", None, None)
+        .await
+        .string_body()
+        .await;
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body,
+        json!({"data":{"nodes":[{"id":"film"},{"id":"book"}]}}),
+        "{body}"
+    );
+
+    for query in [
+        "{ nodes { id ... on Film { director } } }",
+        "{ nodes { id __typename } }",
+    ] {
+        let body = router
+            .send_graphql_request(query, None, None)
+            .await
+            .string_body()
+            .await;
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["data"], json!({"nodes":[null,null]}), "{body}");
+        let errors = body["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 2, "{body}");
+        for (error, index) in errors.iter().zip([0, 1]) {
+            assert_eq!(error["path"], json!(["nodes", index]), "{body}");
+            assert_eq!(
+                error["message"],
+                "Connector nodes:Query.nodes[0] returned an object of type Node without __typename. Map __typename in the connector selection to one of: Book, Film",
+                "{body}"
+            );
+            assert_eq!(error["extensions"]["code"], "CONNECTOR_RESPONSE_INVALID");
+            assert_eq!(error["extensions"]["service"], "nodes", "{body}");
+        }
+    }
+    for mock in [nodes, film] {
+        mock.assert_async().await;
+    }
+}
+
+#[ntex::test]
 async fn should_resolve_interface_objects_without_losing_concrete_types() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()

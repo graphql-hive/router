@@ -6,7 +6,7 @@ use indexmap::IndexSet;
 use serde_json::{Map, Value};
 
 use super::{
-    operation::{output_id, Operation},
+    operation::{output_id, Operation, Untyped},
     response, ConnectorExecutor, ConnectorFailure, GraphQLErrorPath, Invocation,
 };
 use crate::{
@@ -231,10 +231,17 @@ impl ConnectorExecutor {
                             continue;
                         }
                     };
+                    let mut untyped = Untyped::new(&self.interface_objects);
                     if let Some(field) = field {
                         slot.object.insert(
                             field.key.to_owned(),
-                            operation.project(mapped, &field.fields, &self.schema, field_type),
+                            operation.project(
+                                mapped,
+                                &field.fields,
+                                &self.schema,
+                                field_type,
+                                &mut untyped,
+                            ),
                         );
                     } else if let Some(mapped) = mapped.as_object() {
                         entity = operation.project_object(
@@ -243,7 +250,17 @@ impl ConnectorExecutor {
                             &self.schema,
                             entity_type,
                             Some(slot.typename),
+                            &mut untyped,
                         );
+                    }
+                    if !untyped.found.is_empty() {
+                        let mut path = GraphQLErrorPath::with_capacity(3);
+                        path.push_field(alias);
+                        path.push_index(index);
+                        if let Some(field) = field {
+                            path.push_field(field.key);
+                        }
+                        self.push_untyped_errors(&mut errors, &path, untyped);
                     }
                 }
                 entities.push(if entity_field.is_some() {
