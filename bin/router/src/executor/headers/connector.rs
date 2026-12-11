@@ -1,6 +1,9 @@
 use http::{header, HeaderMap, HeaderName, HeaderValue};
 
-use crate::{config::headers as config, vrl::expressions::ExecutableProgram};
+use crate::{
+    config::headers as config, query_planner::connectors::is_transport_header,
+    vrl::expressions::ExecutableProgram,
+};
 
 use super::{
     compile::{
@@ -10,7 +13,6 @@ use super::{
     expression::vrl_value_to_header_value,
     plan::{RequestHeaderRule, RequestInsertExpression, RequestInsertStatic},
     request::RequestExpressionContext,
-    sanitizer::is_denied_header,
 };
 
 pub(in crate::executor) struct ConnectorHeaderRule(Rule);
@@ -136,10 +138,6 @@ impl ConnectorHeaderRule {
         }
         Ok(())
     }
-}
-
-fn is_transport_header(name: &HeaderName) -> bool {
-    is_denied_header(name) || *name == header::ACCEPT_ENCODING
 }
 
 fn is_reserved_for_propagation(name: &HeaderName) -> bool {

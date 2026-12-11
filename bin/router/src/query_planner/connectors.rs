@@ -9,6 +9,8 @@ use graphql_tools::parser::schema::{Definition, Directive, TypeDefinition, Value
 use http::HeaderName;
 use serde::{de::DeserializeOwned, Deserialize};
 
+use crate::executor::headers::sanitizer::is_denied_header;
+
 use super::{
     federation_spec::join_directive::JoinDirectiveDirective,
     state::supergraph_state::{SchemaDocument, SupergraphState},
@@ -274,20 +276,8 @@ impl<T> TryFrom<HeaderArguments<T>> for Header<T> {
 
     fn try_from(args: HeaderArguments<T>) -> Result<Self, Self::Error> {
         let name = HeaderName::try_from(args.name).map_err(|_| "invalid header name")?;
-        if matches!(
-            name.as_str(),
-            "connection"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "upgrade"
-                | "content-length"
-                | "content-encoding"
-                | "accept-encoding"
-                | "keep-alive"
-        ) {
+        // connectors may still override host
+        if is_transport_header(&name) && name != http::header::HOST {
             return Err("header is reserved for the HTTP transport");
         }
         let value = match (args.from, args.value) {
@@ -304,6 +294,12 @@ impl<T> TryFrom<HeaderArguments<T>> for Header<T> {
         };
         Ok(Self { name, value })
     }
+}
+
+/// Returns true for headers that the connector HTTP client manages itself, so neither connector
+/// declarations nor router header rules may set or propagate them.
+pub(crate) fn is_transport_header(name: &HeaderName) -> bool {
+    is_denied_header(name) || name == http::header::ACCEPT_ENCODING
 }
 
 fn deserialize_headers<'de, T: DeserializeOwned, D: serde::Deserializer<'de>>(
@@ -840,4 +836,23 @@ fn is_name(value: &str) -> bool {
         .next()
         .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
         && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdl_headers_reject_transport_headers_except_host() {
+        let header = |name: &str| {
+            Header::<String>::try_from(HeaderArguments {
+                name: name.into(),
+                from: None,
+                value: Some(String::new()),
+            })
+        };
+        assert!(header("proxy-connection").is_err());
+        assert!(header("accept-encoding").is_err());
+        assert!(header("host").is_ok());
+    }
 }
