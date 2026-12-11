@@ -21,7 +21,7 @@ async fn should_negotiate_and_decode_compressed_responses() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -97,7 +97,7 @@ async fn should_read_large_bodies_without_a_default_cap() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -144,7 +144,7 @@ async fn should_run_query_aliases_concurrently_over_http1() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -212,7 +212,7 @@ async fn should_not_inherit_insecure_subgraph_tls() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -246,7 +246,7 @@ async fn should_map_an_open_circuit_breaker_to_the_root_alias() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -302,7 +302,7 @@ async fn should_open_the_circuit_on_malformed_success_responses() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -355,7 +355,7 @@ async fn should_map_timeouts_to_the_root_alias() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -409,7 +409,7 @@ async fn should_redact_transport_failures() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -442,7 +442,7 @@ async fn should_bound_chunked_and_decoded_response_bodies() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -511,7 +511,7 @@ async fn should_allow_empty_bodies_with_a_zero_byte_cap_without_tripping_the_bre
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -602,7 +602,7 @@ async fn should_count_oversized_responses_with_configured_failure_status() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -685,7 +685,7 @@ async fn should_resolve_request_timeout_only_for_http() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -741,7 +741,7 @@ async fn should_apply_source_timeout_to_the_body() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -862,7 +862,7 @@ async fn should_keep_client_identity_scoped_to_its_tls_source() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false

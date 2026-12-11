@@ -20,7 +20,7 @@ async fn should_warn_only_once_per_ignored_setting_and_name() {
             r#"
                 supergraph:
                   source: file
-                  path: src/connectors/runtime.graphql
+                  path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
                 log: { format: json }
                 connectors:
                   sources:
@@ -84,8 +84,10 @@ async fn should_warn_only_once_per_ignored_setting_and_name() {
 #[ntex::test]
 async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
     let mut upstream = mockito::Server::new_async().await;
-    let file =
-        supergraph_temp_file_with_subgraphs("src/connectors/runtime.graphql", &upstream.url());
+    let file = supergraph_temp_file_with_subgraphs(
+        "../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql",
+        &upstream.url(),
+    );
     let original = fs::read_to_string(&file).unwrap();
     let invalid_pem = tempfile::NamedTempFile::new().unwrap();
     let old_request = upstream
@@ -173,8 +175,10 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
 
 #[ntex::test]
 async fn should_rebind_source_options_on_reload_without_changing_in_flight_work() {
-    let file =
-        supergraph_temp_file_with_subgraphs("src/connectors/runtime.graphql", "http://127.0.0.1:1");
+    let file = supergraph_temp_file_with_subgraphs(
+        "../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql",
+        "http://127.0.0.1:1",
+    );
     let mut old = mockito::Server::new_async().await;
     let mut new = mockito::Server::new_async().await;
     let old_url = old.url();
