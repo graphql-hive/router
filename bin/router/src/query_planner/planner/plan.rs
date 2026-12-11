@@ -3347,13 +3347,16 @@ impl<'s, 'o> Plan<'s, 'o> {
             let x = s.field(e.ty, op.fields[e.field as usize].name)?;
             s.owners(x).iter().copied().find(|&g| fits(g))
         };
+        // at a unit's root the chain is keyed to its subgraph from the unit's
+        // own one when the escape site can't (`keyed_after`): no key, no chain
+        let keyed = |g: Sg| !unit_root || self.key_for(c.ty, g, c.sg).is_some();
         let list = &self.escapes[range.0 as usize..range.1 as usize];
-        if !list.iter().any(|e| target(e).is_some()) {
+        if !list.iter().any(|e| target(e).is_some_and(keyed)) {
             return range;
         }
         // at a unit's root, something left below needs the later wave anyway:
         // the split would only add a request
-        if unit_root && list.iter().any(|e| target(e).is_none()) {
+        if unit_root && list.iter().any(|e| !target(e).is_some_and(keyed)) {
             return range;
         }
         let start = self.escapes.len() as u32;

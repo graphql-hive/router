@@ -503,11 +503,35 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
             v.into()
         })
         .collect();
+    if !s.ctx_of.is_empty() {
+        ctx_to_objects(&mut s);
+    }
     mark_same(&mut s);
     mark_typed_apart(&mut s);
 
     s.override_labels.sort_unstable();
     Ok(s)
+}
+
+/// A context set on an interface or union is set by each of its objects too:
+/// a `User` sets the context of a union it's in, wherever it sits.
+#[cold]
+fn ctx_to_objects(s: &mut Schema) {
+    let mut add: Vec<(TypeId, u32)> = Vec::new();
+    for (&t, ctxs) in &s.ctx_of {
+        if s.is_object(t) {
+            continue;
+        }
+        for &o in s.objects[t as usize].iter() {
+            add.extend(ctxs.iter().map(|&c| (o, c)));
+        }
+    }
+    for (o, c) in add {
+        let v = s.ctx_of.entry(o).or_default();
+        if !v.contains(&c) {
+            v.push(c);
+        }
+    }
 }
 
 #[cold]

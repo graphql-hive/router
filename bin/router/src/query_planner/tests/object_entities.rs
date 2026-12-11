@@ -275,3 +275,51 @@ fn entities_inside_lists_of_lists() -> Result<(), Box<dyn Error>> {
 
     Ok(())
 }
+
+#[test]
+fn a_field_another_owner_has_stays_put_when_that_owner_cant_be_keyed() -> Result<(), Box<dyn Error>>
+{
+    // `price` has `first` too, but its ProductList key needs `category.tag`,
+    // which only it has: `category` comes from `products` by `first`'s id
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/products-list/supergraph.graphql",
+        parse_operation("{ topProducts { first { category { tag } } } }"),
+    )?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] products        -
+      [1] link            [0]
+      [2] list            [0], [1]
+      [3] products        [2]
+
+    [0] products
+      out
+        { topProducts { __typename products { id __typename } } }
+
+    [1] link   after [0]
+      merge
+        topProducts.products.@
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { pid }
+
+    [2] list   after [0], [1]
+      merge
+        topProducts
+      in
+        ... on ProductList { __typename products { id pid } }
+      out
+        ... on ProductList { first { __typename id } }
+
+    [3] products   after [2]
+      merge
+        topProducts.first
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { category { tag } }
+    ");
+    Ok(())
+}

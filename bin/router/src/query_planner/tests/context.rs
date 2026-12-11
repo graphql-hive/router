@@ -1637,3 +1637,33 @@ fn context_fields_under_a_conditional_field_merge_into_their_fragment() -> Resul
 
     Ok(())
 }
+
+#[test]
+fn context_set_on_a_union_is_set_by_its_members() -> Result<(), Box<dyn Error>> {
+    let plan = build_query_plan_with_defaults(
+        "fixture/tests/context-basic.supergraph.graphql",
+        parse_operation("{ secondUsers { txs { id amount fromUnion } } }"),
+    )?;
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] a               [0]
+
+    [0] a
+      out
+        { secondUsers { txs { id __typename } __typename currency } }
+
+    [1] a   after [0]
+      merge
+        secondUsers.@.txs.@
+      in
+        ... on Transaction { __typename id }
+      out
+        ... on Transaction { amount(code: $__context_0) fromUnion(code: $__context_1) }
+      context
+        $__context_0 = secondUsers.@ { currency }
+        $__context_1 = secondUsers.@ { __typename ...on User{currency} ...on Other{currency} }
+    ");
+    Ok(())
+}
