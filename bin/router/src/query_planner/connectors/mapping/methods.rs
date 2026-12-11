@@ -3,8 +3,8 @@ use std::cmp::Ordering;
 use heck::ToLowerCamelCase;
 use serde_json::{json, Map, Number, Value};
 
-use super::eval::{Eval, InputPath, Scope};
-use super::{Expr, Head, Method, ProblemKind};
+use super::eval::{Eval, Scope};
+use super::{Expr, Head, Method};
 
 pub(super) const EXTERNAL_VARIABLES: &[&str] = &[
     "args", "batch", "config", "context", "env", "request", "response", "status", "this",
@@ -19,19 +19,15 @@ impl Eval<'_> {
     ) -> Option<Value> {
         use Method::*;
         let data = scope.at;
-        let fail = |eval: &mut Self, reason| {
-            eval.problem(
-                ProblemKind::Mapping,
-                format!("method ->{} {reason}", method.name()),
-                scope.input_path,
-            );
+        let fail = |eval: &mut Self| {
+            eval.problems += 1;
             None
         };
         let has_args = args.is_some();
         let args = args.unwrap_or_default();
         let arg = |eval: &mut Self| match args.first() {
             Some(first) => eval.expr(first, scope),
-            None => fail(eval, "requires an argument"),
+            None => fail(eval),
         };
         if has_args
             && matches!(
@@ -50,7 +46,7 @@ impl Eval<'_> {
                     | TrimEnd
             )
         {
-            return fail(self, "does not take arguments");
+            return fail(self);
         }
         match method {
             Echo => arg(self),
@@ -72,37 +68,26 @@ impl Eval<'_> {
                         self.bind_local(name.clone(), value);
                     }
                 } else {
-                    fail(
-                        self,
-                        "requires a local variable name and an optional binding expression",
-                    );
+                    fail(self);
                 }
                 Some(data.clone())
             }
             Map | Filter | Find => {
                 let Some(expr) = args.first() else {
-                    return fail(self, "requires an argument");
+                    return fail(self);
                 };
                 let mut output = Vec::new();
                 let mut invalid = false;
                 let array = data.as_array();
-                for (i, item) in array
-                    .map_or_else(|| std::slice::from_ref(data), Vec::as_slice)
-                    .iter()
-                    .enumerate()
-                {
-                    let path;
+                for item in array.map_or_else(|| std::slice::from_ref(data), Vec::as_slice) {
                     let input = if array.is_some() {
-                        path = InputPath::Index(scope.input_path, i);
-                        scope.at(item, &path)
+                        scope.at(item)
                     } else {
                         scope
                     };
-                    let start = self.problem_checkpoint();
                     let result = self.expr(expr, input);
                     if method == Map {
                         if array.is_some() {
-                            self.prepend_output(start, i);
                             output.push(result.unwrap_or(Value::Null));
                         } else {
                             output.push(result?);
@@ -113,15 +98,9 @@ impl Eval<'_> {
                             Some(Value::Bool(true)) => output.push(item.clone()),
                             Some(Value::Bool(false)) => {}
                             value => {
+                                // predicate must be a boolean
                                 if value.is_some() || array.is_some() {
-                                    self.problem(
-                                        ProblemKind::Mapping,
-                                        format!(
-                                            "method ->{} requires a boolean predicate",
-                                            method.name()
-                                        ),
-                                        input.input_path,
-                                    );
+                                    self.problems += 1;
                                 }
                                 if method == Find {
                                     return None;
@@ -146,7 +125,7 @@ impl Eval<'_> {
                         return self.expr(value, scope);
                     }
                 }
-                fail(self, "did not match a [pattern, value] pair")
+                fail(self)
             }
             First | Last => match data {
                 Value::Array(values) => if method == First {
@@ -162,7 +141,7 @@ impl Eval<'_> {
                 }
                 .map(|ch| Value::from(ch.to_string())),
                 _ => {
-                    fail(self, "requires an array or a string");
+                    fail(self);
                     Some(data.clone())
                 }
             },
@@ -170,7 +149,7 @@ impl Eval<'_> {
                 let length = match data {
                     Value::String(text) => text.len(),
                     Value::Array(items) => items.len(),
-                    _ => return fail(self, "requires an array or a string"),
+                    _ => return fail(self),
                 } as i64;
                 let mut bound = |n, default| {
                     args.get(n)
@@ -183,10 +162,9 @@ impl Eval<'_> {
                 let end = bound(1, length).max(start);
                 match data {
                     Value::String(text) if start == end => Some(Value::from("")),
-                    Value::String(text) => text
-                        .get(start..end)
-                        .map(Value::from)
-                        .or_else(|| fail(self, "cannot split a UTF-8 character")),
+                    Value::String(text) => {
+                        text.get(start..end).map(Value::from).or_else(|| fail(self))
+                    }
                     Value::Array(items) => Some(Value::Array(items[start..end].to_vec())),
                     _ => unreachable!(),
                 }
@@ -195,11 +173,11 @@ impl Eval<'_> {
                 Value::Array(items) => items.len(),
                 Value::String(text) => text.len(),
                 Value::Object(fields) => fields.len(),
-                _ => return fail(self, "requires an array, string or object"),
+                _ => return fail(self),
             })),
             Entries => {
                 let Some(fields) = data.as_object() else {
-                    return fail(self, "requires an object");
+                    return fail(self);
                 };
                 Some(Value::Array(
                     fields
@@ -224,14 +202,14 @@ impl Eval<'_> {
                         .and_then(|i| text.get(i..=i))
                         .map(Value::from),
                     Value::Object(fields) => key.as_str().and_then(|key| fields.get(key)).cloned(),
-                    _ => return fail(self, "requires an array, string or object"),
+                    _ => return fail(self),
                 };
-                result.or_else(|| fail(self, "index or key did not select a value"))
+                result.or_else(|| fail(self))
             }
             JoinNotNull => {
                 let separator = arg(self)?;
                 let Some(separator) = separator.as_str() else {
-                    return fail(self, "requires a string separator");
+                    return fail(self);
                 };
                 let items = data
                     .as_array()
@@ -240,7 +218,7 @@ impl Eval<'_> {
                 for item in items {
                     if !item.is_null() {
                         let Ok(text) = scalar_string(item) else {
-                            return fail(self, "cannot join objects or arrays");
+                            return fail(self);
                         };
                         strings.push(text);
                     }
@@ -255,7 +233,7 @@ impl Eval<'_> {
                         left.as_f64()?.partial_cmp(&right.as_f64()?)
                     }
                     (Value::String(left), Value::String(right)) => Some(left.cmp(right)),
-                    _ => return fail(self, "can only compare two strings or two numbers"),
+                    _ => return fail(self),
                 }?;
                 Some(Value::Bool(match method {
                     Gt => ordering == Ordering::Greater,
@@ -268,13 +246,13 @@ impl Eval<'_> {
             Not => data
                 .as_bool()
                 .map(|b| Value::Bool(!b))
-                .or_else(|| fail(self, "requires a boolean")),
+                .or_else(|| fail(self)),
             And | Or => {
                 let Some(mut result) = data.as_bool() else {
-                    return fail(self, "requires a boolean");
+                    return fail(self);
                 };
                 if !has_args {
-                    return fail(self, "requires arguments");
+                    return fail(self);
                 }
                 for expr in args {
                     if result == (method == Or) {
@@ -283,7 +261,7 @@ impl Eval<'_> {
                     if let Some(value) = self.expr(expr, scope)?.as_bool() {
                         result = value;
                     } else {
-                        fail(self, "requires boolean arguments");
+                        fail(self);
                     }
                 }
                 Some(Value::Bool(result))
@@ -296,20 +274,20 @@ impl Eval<'_> {
                     (&value, data)
                 };
                 let Some(haystack) = haystack.as_array() else {
-                    return fail(self, "requires an array to search");
+                    return fail(self);
                 };
                 Some(Value::Bool(haystack.iter().any(|item| equal(item, needle))))
             }
             Add | Sub | Mul | Div | Mod => {
                 let Value::Number(mut result) = data.clone() else {
-                    return fail(self, "requires a number");
+                    return fail(self);
                 };
                 if !has_args {
-                    return fail(self, "requires arguments");
+                    return fail(self);
                 }
                 for expr in args {
                     let Some(Value::Number(value)) = self.expr(expr, scope) else {
-                        return fail(self, "requires numeric arguments");
+                        return fail(self);
                     };
                     let next = if method == Div || result.is_f64() || value.is_f64() {
                         let (a, b) = (result.as_f64()?, value.as_f64()?);
@@ -334,7 +312,7 @@ impl Eval<'_> {
                         None
                     };
                     let Some(next) = next else {
-                        return fail(self, "arithmetic result is not representable");
+                        return fail(self);
                     };
                     result = next;
                 }
@@ -342,21 +320,21 @@ impl Eval<'_> {
             }
             ToString => {
                 if !args.is_empty() {
-                    return fail(self, "does not take arguments");
+                    return fail(self);
                 }
                 scalar_string(data)
                     .ok()
                     .map(Value::from)
-                    .or_else(|| fail(self, "cannot convert objects or arrays to strings"))
+                    .or_else(|| fail(self))
             }
             ParseInt => {
                 if args.len() > 1 {
-                    return fail(self, "accepts only one argument");
+                    return fail(self);
                 }
                 let radix = if let Some(arg) = args.first() {
                     let value = self.expr(arg, scope)?;
                     let Some(radix @ 2..=36) = value.as_u64() else {
-                        return fail(self, "radix must be an integer between 2 and 36");
+                        return fail(self);
                     };
                     radix as u32
                 } else {
@@ -372,41 +350,41 @@ impl Eval<'_> {
                         );
                         &number
                     }
-                    _ => return fail(self, "requires a string or number"),
+                    _ => return fail(self),
                 };
                 i64::from_str_radix(text, radix)
                     .ok()
                     .map(Value::from)
-                    .or_else(|| fail(self, "cannot parse integer"))
+                    .or_else(|| fail(self))
             }
             JsonParse => data
                 .as_str()
                 .and_then(|text| serde_json::from_str(text).ok())
-                .or_else(|| fail(self, "requires valid JSON text")),
+                .or_else(|| fail(self)),
             JsonStringify => Some(Value::from(data.to_string())),
             KeysToCamelCase | KeysToCamelCaseDeep => {
                 if !data.is_object() {
-                    return fail(self, "requires an object");
+                    return fail(self);
                 }
-                Some(self.camel_case_keys(data, method == KeysToCamelCaseDeep, scope.input_path))
+                Some(self.camel_case_keys(data, method == KeysToCamelCaseDeep))
             }
             Split => {
                 let separator = arg(self)?;
                 let Some(separator) = separator.as_str() else {
-                    return fail(self, "requires a string separator");
+                    return fail(self);
                 };
                 let mut limit = usize::MAX;
                 if let Some(value) = args.get(1).and_then(|expr| self.expr(expr, scope)) {
                     let Some(n) = value.as_u64() else {
-                        return fail(self, "limit must be a nonnegative integer");
+                        return fail(self);
                     };
                     limit = usize::try_from(n).unwrap_or(usize::MAX);
                 }
                 if args.len() > 2 {
-                    return fail(self, "accepts at most two arguments");
+                    return fail(self);
                 }
                 let Some(text) = data.as_str() else {
-                    return fail(self, "requires a string");
+                    return fail(self);
                 };
                 let parts = if separator.is_empty() {
                     text.chars()
@@ -420,7 +398,7 @@ impl Eval<'_> {
             }
             Trim | TrimStart | TrimEnd => {
                 let Some(text) = data.as_str() else {
-                    return fail(self, "requires a string");
+                    return fail(self);
                 };
                 Some(Value::from(match method {
                     Trim => text.trim(),
@@ -431,70 +409,30 @@ impl Eval<'_> {
             }
             WithError | WithWarning => {
                 let [expr] = args else {
-                    return fail(self, "requires exactly one argument");
+                    return fail(self);
                 };
-                let Some(value) = self.expr(expr, scope) else {
-                    fail(self, "recorded no message because the argument is missing");
-                    return Some(data.clone());
-                };
-                if method == WithWarning {
-                    let message = match value {
-                        Value::String(s) => s,
-                        value => value.to_string(),
-                    };
-                    self.problem(ProblemKind::Warning, message, scope.input_path);
-                } else {
-                    match value {
-                        Value::String(message) => {
-                            self.problem(ProblemKind::Error, message, scope.input_path)
-                        }
-                        Value::Object(mut fields) => {
-                            if let Some(Value::String(message)) = fields.shift_remove("message") {
-                                let extensions = fields.shift_remove("extensions");
-                                if extensions.as_ref().is_none_or(Value::is_object) {
-                                    for _ in fields.keys() {
-                                        fail(self, "ignored an unknown error field");
-                                    }
-                                    self.problem_with_extensions(
-                                        ProblemKind::Error,
-                                        message,
-                                        scope.input_path,
-                                        extensions,
-                                    );
-                                } else {
-                                    fail(self, "requires error extensions to be an object");
-                                }
-                            } else {
-                                fail(self, "requires an error message string");
-                            }
-                        }
-                        _ => {
-                            fail(self, "requires a message string or error object");
-                        }
-                    }
-                }
+                // the message isn't reported to clients, it only counts as a problem
+                self.expr(expr, scope);
+                self.problems += 1;
                 Some(data.clone())
             }
         }
     }
 
-    fn camel_case_keys(&mut self, input: &Value, deep: bool, path: &InputPath<'_>) -> Value {
+    fn camel_case_keys(&mut self, input: &Value, deep: bool) -> Value {
         match input {
             Value::Object(fields) => {
                 let mut result = Map::new();
                 for (key, value) in fields {
                     let normalized = key.to_lower_camel_case();
                     let value = if deep {
-                        self.camel_case_keys(value, true, path)
+                        self.camel_case_keys(value, true)
                     } else {
                         value.clone()
                     };
                     if result.insert(normalized, value).is_some() {
-                        self.problem(
-                            ProblemKind::Mapping,
-                            "key collision after camel case conversion",
-                            path,
-                        );
+                        // key collision after camel case conversion
+                        self.problems += 1;
                     }
                 }
                 Value::Object(result)
@@ -502,7 +440,7 @@ impl Eval<'_> {
             Value::Array(items) if deep => Value::Array(
                 items
                     .iter()
-                    .map(|item| self.camel_case_keys(item, true, path))
+                    .map(|item| self.camel_case_keys(item, true))
                     .collect(),
             ),
             _ => input.clone(),
