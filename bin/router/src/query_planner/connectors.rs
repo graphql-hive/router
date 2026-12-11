@@ -95,6 +95,43 @@ impl Connector {
             })
             .filter(move |header| seen.insert(&header.name))
     }
+
+    /// Iterates over the mappings this connector evaluates to build its request and to map a
+    /// successful response: the selection, the URL, path, query, body and header templates, and
+    /// the same parts of the given source. The response checks (`isSuccess` and `errors`) are not
+    /// included, because entity keys must not depend on them.
+    pub(crate) fn request_selections<'a>(
+        &'a self,
+        source: Option<&'a SourceHttp>,
+        base_url: bool,
+    ) -> impl Iterator<Item = &'a Selection> {
+        let connect = self.http.iter().flat_map(|http| {
+            http.url
+                .expressions()
+                .chain(&http.path)
+                .chain(&http.query_params)
+                .chain(&http.body)
+        });
+        let source_parts = source.into_iter().flat_map(move |source| {
+            source.path.iter().chain(&source.query_params).chain(
+                base_url
+                    .then(|| source.base_url.expressions())
+                    .into_iter()
+                    .flatten(),
+            )
+        });
+        let headers = self
+            .effective_headers(source)
+            .filter_map(|header| match &header.value {
+                HeaderValue::Value(template) => Some(template.expressions()),
+                HeaderValue::From(_) => None,
+            })
+            .flatten();
+        std::iter::once(&self.selection)
+            .chain(connect)
+            .chain(source_parts)
+            .chain(headers)
+    }
 }
 
 #[derive(Debug, Deserialize)]
