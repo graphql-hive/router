@@ -13,13 +13,13 @@ async fn should_resolve_entity_keys_and_fields_for_each_list_item() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/catalog.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql
             error_masking:
               all:
                 enabled: false
             "#,
         )
-        .with_subgraphs_url(server.url())
+        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;
@@ -89,13 +89,13 @@ async fn should_call_once_for_the_same_field_under_two_aliases() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/catalog.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql
             error_masking:
               all:
                 enabled: false
             "#,
         )
-        .with_subgraphs_url(server.url())
+        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;
@@ -136,13 +136,13 @@ async fn should_chunk_unique_batch_keys_and_fill_omissions_with_null() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/catalog.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql
             error_masking:
               all:
                 enabled: false
             "#,
         )
-        .with_subgraphs_url(server.url())
+        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;
@@ -218,7 +218,7 @@ async fn should_dedupe_nested_composite_batch_keys_across_entity_aliases() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/batch.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -281,7 +281,7 @@ async fn should_match_inaccessible_id_batch_keys() {
     let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
     std::fs::write(
         supergraph.path(),
-        include_str!("batch.graphql")
+        include_str!("../../../bin/router/src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql")
             .replace(
                 "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
                 "  @link(url: \"https://specs.apollo.dev/inaccessible/v0.2\", for: SECURITY)\n  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
@@ -349,7 +349,7 @@ async fn assert_connector_batch_failure(status: usize, upstream_body: &str, code
             r#"
             supergraph:
               source: file
-              path: src/connectors/batch.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -399,13 +399,13 @@ async fn should_resolve_v04_abstract_entities_through_batch_fetch_aliases() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/nodes.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/nodes/supergraph.graphql
             error_masking:
               all:
                 enabled: false
             "#,
         )
-        .with_subgraphs_url(server.url())
+        .with_subgraphs_url_for_origins(server.url(), super::NODES_ORIGINS)
         .build()
         .start()
         .await;
@@ -455,13 +455,13 @@ async fn should_reject_abstract_results_without_a_mapped_typename() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/nodes.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/nodes/supergraph.graphql
             error_masking:
               all:
                 enabled: false
             "#,
         )
-        .with_subgraphs_url(server.url())
+        .with_subgraphs_url_for_origins(server.url(), super::NODES_ORIGINS)
         .build()
         .start()
         .await;
@@ -522,13 +522,13 @@ async fn should_resolve_interface_objects_without_losing_concrete_types() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/library.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/library/supergraph.graphql
             error_masking:
               all:
                 enabled: false
             "#,
         )
-        .with_subgraphs_url(server.url())
+        .with_subgraphs_url_for_origins(server.url(), super::LIBRARY_ORIGINS)
         .build()
         .start()
         .await;
@@ -587,7 +587,7 @@ async fn should_defer_entity_hops_on_the_same_root_list() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/catalog.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -595,7 +595,7 @@ async fn should_defer_entity_hops_on_the_same_root_list() {
               enabled: true
             "#,
         )
-        .with_subgraphs_url(server.url())
+        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
         .build()
         .start()
         .await;

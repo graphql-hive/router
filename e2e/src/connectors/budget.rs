@@ -13,7 +13,7 @@ async fn should_share_source_budget_across_fetches_but_not_operations() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -92,7 +92,7 @@ async fn should_admit_only_two_parallel_query_aliases_with_a_source_budget() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/runtime.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
             error_masking:
               all:
                 enabled: false
@@ -147,7 +147,7 @@ async fn should_share_the_primary_source_budget_with_deferred_batch_chunks() {
             r#"
             supergraph:
               source: file
-              path: src/connectors/catalog.graphql
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql
             error_masking:
               all:
                 enabled: false
