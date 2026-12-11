@@ -9,8 +9,7 @@ use rustls::{
 use serde_json::{json, Value};
 
 use crate::testkit::{
-    generate_keypair, generate_tls_subgraph, ClientResponseExt, Gate, ResponseLike, TestRouter,
-    TestSubgraphs,
+    generate_keypair, ClientResponseExt, Gate, ResponseLike, TestRouter, TestSubgraphs,
 };
 
 #[ntex::test]
@@ -206,10 +205,38 @@ async fn should_run_query_aliases_concurrently_over_http1() {
 
 #[ntex::test]
 async fn should_not_inherit_insecure_subgraph_tls() {
-    let (upstream, _) = generate_tls_subgraph().await;
-    let router = TestRouter::builder()
-        .inline_config(
-            r#"
+    let ca = generate_keypair().await;
+    let tls = RustlsConfig::from_pem_file(&ca.cert_file_path, &ca.key_file_path)
+        .await
+        .unwrap();
+    let upstream = TestSubgraphs::builder()
+        .with_rustls_config(tls)
+        .with_on_request(|request| {
+            assert_eq!(request.path, "/anon");
+            Some(ResponseLike::new(
+                http::StatusCode::OK,
+                Some(r#""trusted""#.into()),
+                None,
+            ))
+        })
+        .build()
+        .start()
+        .await;
+    let connector_tls = format!(
+        r#"
+              connector:
+                sources:
+                  warehouse.anonymous:
+                    tls:
+                      cert_file: "{}"
+        "#,
+        ca.cert_file_path
+    );
+    for trusted in [false, true] {
+        let source_settings = if trusted { &connector_tls } else { "" };
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
             supergraph:
               source: file
               path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
@@ -220,22 +247,27 @@ async fn should_not_inherit_insecure_subgraph_tls() {
               all:
                 tls:
                   insecure_skip_ca_verification: true
+            {source_settings}
             "#,
-        )
-        .with_subgraphs(&upstream)
-        .build()
-        .start()
-        .await;
-    let response = router
-        .send_graphql_request(r#"{ plain(id: "tls") }"#, None, None)
-        .await
-        .string_body()
-        .await;
-    let response: Value = serde_json::from_str(&response).unwrap();
-    assert_eq!(
-        response["errors"][0]["extensions"]["code"], "HTTP_CLIENT_ERROR",
-        "{response}"
-    );
+            ))
+            .with_subgraphs(&upstream)
+            .build()
+            .start()
+            .await;
+        let response = router
+            .send_graphql_request("{ anonymous }", None, None)
+            .await
+            .json_body()
+            .await;
+        if trusted {
+            assert_eq!(response, sonic_rs::json!({"data":{"anonymous":"trusted"}}));
+        } else {
+            assert_eq!(
+                response["errors"][0]["extensions"]["code"], "HTTP_CLIENT_ERROR",
+                "{response}"
+            );
+        }
+    }
 }
 
 #[ntex::test]

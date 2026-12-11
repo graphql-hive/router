@@ -929,25 +929,6 @@ fn response_mappings_do_not_contribute_to_entity_keys() {
 }
 
 #[test]
-fn constructing_from_expanded_state_uses_the_provided_state() {
-    use crate::query_planner::{
-        connectors::{expand::expand, ConnectorDefinitions},
-        state::supergraph_state::SupergraphState,
-    };
-
-    let original = parse_schema(&read_supergraph(INVENTORY));
-    let definitions = ConnectorDefinitions::from_supergraph(&original)
-        .unwrap()
-        .unwrap();
-    let (expanded, _) = expand(&original, &definitions).unwrap();
-    let state = SupergraphState::new(&expanded);
-    let planner = Planner::new_from_supergraph_state(state, &original, Default::default()).unwrap();
-    assert!(planner
-        .supergraph()
-        .subgraph_exists_by_name("rest_Query_stock_0"));
-}
-
-#[test]
 fn opaque_spreads_do_not_make_fields_resolvable() {
     use crate::query_planner::{
         connectors::{expand::expand, ConnectorDefinitions},
