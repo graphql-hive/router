@@ -109,9 +109,3 @@ enum Method {
     WithError,
     WithWarning,
 }
-
-impl Method {
-    fn parse(name: &str) -> Option<Self> {
-        name.parse().ok()
-    }
-}
