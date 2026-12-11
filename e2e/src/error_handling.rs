@@ -908,4 +908,25 @@ type Subscription @join__type(graph: A) {{ noop: Boolean }}
             r#"{"data":{"make":{"query":null}},"errors":[{"message":"x","path":["make","query","top"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"b","affectedPath":"make.query"}}]}"#
         );
     }
+
+    #[ntex::test]
+    /// An operation type the supergraph doesn't have passes validation (`__typename` is on
+    /// every type), and is refused with a 400, not a worker panic
+    async fn an_operation_type_the_supergraph_lacks_is_refused() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                "supergraph:\n  source: file\n  path: ../bin/router/fixture/tests/skip-entity-fetch.supergraph.graphql\n",
+            )
+            .build()
+            .start()
+            .await;
+        let response = router
+            .send_graphql_request("mutation { __typename }", None, None)
+            .await;
+        assert_eq!(response.status().as_u16(), 400);
+        let body = response.string_body().await;
+        assert!(body.contains("OPERATION_RESOLUTION_FAILURE"), "{body}");
+    }
 }

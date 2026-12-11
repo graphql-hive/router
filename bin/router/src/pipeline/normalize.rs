@@ -26,6 +26,10 @@ pub enum NormalizationError {
 
     #[error("An operation was expected, but none were present.")]
     OperationNotFound,
+
+    // validation lets `mutation { __typename }` through on a schema with no mutations
+    #[error("Type for operation kind '{kind}' not found.")]
+    TypeForOperationNotFound { kind: &'static str },
 }
 
 /// What the later stages need to know about the operation a request runs, worked out once per
@@ -179,7 +183,10 @@ fn summarize(
     let root_type_name = supergraph
         .schemas()
         .supergraph_state
-        .expect_root_type_name(Some(&operation_kind))
+        .root_type_name(Some(&operation_kind))
+        .map_err(|_| NormalizationError::TypeForOperationNotFound {
+            kind: operation_kind.as_str(),
+        })?
         .to_string();
     let mut walk = Walk {
         doc,
