@@ -887,76 +887,49 @@ impl HeaderVariables {
         has_override_url: bool,
     ) -> Self {
         let mut variables = Self::default();
-        let mut record = |selection: &Selection| {
-            for reference in selection.variable_paths() {
-                if let Some(name) = reference.path.first() {
+        let source_http = source
+            .filter(|_| connector.http.is_some())
+            .map(|source| &source.http);
+        let errors = source
+            .and_then(|source| source.errors.as_ref())
+            .into_iter()
+            .chain(connector.errors.as_ref())
+            .flat_map(|errors| errors.message.iter().chain(&errors.extensions));
+        let references = connector
+            .request_selections(source_http, !has_override_url)
+            .chain(source.and_then(|source| source.is_success.as_ref()))
+            .chain(connector.is_success.as_ref())
+            .chain(errors)
+            .flat_map(Selection::variable_paths);
+        for reference in references {
+            if let Some(name) = reference.path.first() {
+                match reference.variable.as_str() {
+                    "env" => {
+                        variables.env.insert(name.clone());
+                    }
+                    "context" => {
+                        variables.context.insert(name.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if let [headers, name, ..] = reference.path.as_slice() {
+                if headers == "headers" {
                     match reference.variable.as_str() {
-                        "env" => {
-                            variables.env.insert(name.clone());
+                        "request" => {
+                            variables.request.insert(name.clone());
                         }
-                        "context" => {
-                            variables.context.insert(name.clone());
+                        "response" => {
+                            variables.response.insert(name.clone());
                         }
                         _ => {}
                     }
                 }
-                if let [headers, name, ..] = reference.path.as_slice() {
-                    if headers == "headers" {
-                        match reference.variable.as_str() {
-                            "request" => {
-                                variables.request.insert(name.clone());
-                            }
-                            "response" => {
-                                variables.response.insert(name.clone());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        };
-        record(&connector.selection);
-        for errors in source
-            .and_then(|source| source.errors.as_ref())
-            .into_iter()
-            .chain(connector.errors.as_ref())
-        {
-            errors
-                .message
-                .iter()
-                .chain(&errors.extensions)
-                .for_each(&mut record);
-        }
-        source
-            .and_then(|source| source.is_success.as_ref())
-            .into_iter()
-            .chain(connector.is_success.as_ref())
-            .for_each(&mut record);
-        if let Some(http) = &connector.http {
-            http.url
-                .expressions()
-                .chain(&http.path)
-                .chain(&http.query_params)
-                .chain(&http.body)
-                .for_each(&mut record);
-            if let Some(source) = source {
-                if !has_override_url {
-                    source.http.base_url.expressions().for_each(&mut record);
-                }
-                source
-                    .http
-                    .path
-                    .iter()
-                    .chain(&source.http.query_params)
-                    .for_each(&mut record);
             }
         }
         for header in headers {
-            match &header.value {
-                HeaderValue::From(name) => {
-                    variables.incoming.insert(name.clone());
-                }
-                HeaderValue::Value(template) => template.expressions().for_each(&mut record),
+            if let HeaderValue::From(name) = &header.value {
+                variables.incoming.insert(name.clone());
             }
         }
         variables.incoming.extend(
