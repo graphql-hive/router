@@ -445,7 +445,7 @@ struct Writer<'r, 'p, 's> {
 
 /// How a value went
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum W {
+pub(crate) enum W {
     Clean,
     /// Written, but errors under it want the rest of their path
     Dirty,
@@ -524,6 +524,8 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         self.up(depth, Step::Index(i), None);
     }
 
+    // the writer's state as arguments: one call per value, a struct would cost more
+    #[allow(clippy::too_many_arguments)]
     fn object<const PATCHED: bool>(
         &mut self,
         layout: u32,
@@ -651,6 +653,8 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
     }
 
     /// Writes `cell` at list level `level` of entry `e`.
+    // the writer's state as arguments: one call per value, a struct would cost more
+    #[allow(clippy::too_many_arguments)]
     fn value<const PATCHED: bool>(
         &mut self,
         e: &Entry,

@@ -8,7 +8,7 @@ use crate::executor::execution::plan::{write_cell_raw, Run};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, NO_DUP};
 use crate::executor::projection::response::{
-    entry_key, explained, failed_places, object_type, put, valid_enum, Change, Found, Patch,
+    entry_key, explained, failed_places, object_type, put, valid_enum, Change, Found, Patch, W,
 };
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
@@ -78,11 +78,11 @@ pub(crate) fn primary<'p>(
             let (layout, ty) = (run.program.root_layout, run.program.root_ty);
             let at = rejected.map(|_| PathIndex::root());
             let written = if rejected.is_some() || patches.is_some() {
-                w.object::<true>(layout, ty, first, at, patches, out)
+                w.object::<true>(layout, ty, first, at, patches, 0, out)
             } else {
-                w.object::<false>(layout, ty, first, None, None, out)
+                w.object::<false>(layout, ty, first, None, None, 0, out)
             };
-            if written.is_err() {
+            if written == W::Null {
                 out.extend_from_slice(b"null");
             }
         }
@@ -122,12 +122,12 @@ pub(crate) fn part<'p>(
     let patch = patches.and_then(|p| patch_at(p, &at.path));
     let mark = out.len();
     let written = if rejected.is_some() || patch.is_some() {
-        w.object::<true>(at.layout, at.ty, at.first, at.rejected_at, patch, out)
+        w.object::<true>(at.layout, at.ty, at.first, at.rejected_at, patch, 0, out)
     } else {
-        w.object::<false>(at.layout, at.ty, at.first, None, None, out)
+        w.object::<false>(at.layout, at.ty, at.first, None, None, 0, out)
     };
     *path = std::mem::take(&mut w.path);
-    if written.is_err() {
+    if written == W::Null {
         out.truncate(mark);
         return Err(Failed(w.nulls));
     }
@@ -189,9 +189,10 @@ struct PartWriter<'r, 'p, 's> {
     found: Vec<Instance>,
     /// Entries this part wrote so far
     owned: usize,
-    /// The object type, field name and object (its first cell) of each key on `path`
-    fields: Vec<(TypeId, &'p str, u32)>,
     nulls: Vec<Found<'p>>,
+    /// Per null: the depth of the last object that added to it, and whether it has its field.
+    /// The ones still below the object being written are at the end
+    open: Vec<(u16, bool)>,
     /// The next null is one a plugin or authorization put there: not this writer's to explain
     forced: bool,
 }
@@ -205,8 +206,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             path,
             found: Vec::new(),
             owned: 0,
-            fields: Vec::new(),
             nulls: Vec::new(),
+            open: Vec::new(),
             forced: false,
         }
     }
@@ -239,11 +240,31 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 }
             })
             .collect();
+        // the field and the objects it's in come on the way back up
         self.nulls.push(Found {
             path,
-            field: self.fields.last().map(|f| (f.0, f.1)).filter(|_| !bad_enum),
-            objects: self.fields.iter().map(|f| f.2).collect(),
+            field: None,
+            objects: Vec::new(),
         });
+        self.open.push((u16::MAX, bad_enum));
+    }
+
+    /// A null under field `name` of the object at `depth` (its first cell `first`) came back up:
+    /// the ones still open get the object, and the field when it's the one they started in
+    #[cold]
+    fn up(&mut self, depth: u16, ty: TypeId, name: &'p str, first: u32) {
+        for (i, o) in self.open.iter_mut().enumerate().rev() {
+            if o.0 <= depth {
+                break;
+            }
+            o.0 = depth;
+            let f = &mut self.nulls[i];
+            if !o.1 {
+                o.1 = true;
+                f.field = Some((ty, name));
+            }
+            f.objects.push(first);
+        }
     }
 
     /// Whether part `o` went out before this one: the primary part, or a part this one is
@@ -332,6 +353,8 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     /// `at`: where the object is in the rejected paths, `None` when nothing under it is
     /// `CHANGED`: rejected fields or plugin changes to follow, the usual write has neither and
     /// skips their checks
+    // the writer's state as arguments: one call per value, a struct would cost more
+    #[allow(clippy::too_many_arguments)]
     fn object<const CHANGED: bool>(
         &mut self,
         layout: u32,
@@ -340,8 +363,9 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         at: Option<PathIndex>,
         // what plugins changed under this object
         patch: Option<&Patch>,
+        depth: u16,
         out: &mut Vec<u8>,
-    ) -> Result<(), ()> {
+    ) -> W {
         let program: &'p crate::fast_exec::program::Program = self.run.program;
         let l: &'p Layout = &program.layouts[layout as usize];
         let mark = out.len();
@@ -359,6 +383,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         // keys an earlier part wrote at some place, and keys written here
         let mut sent = Dups::new(l.dups);
         let mut written = Dups::new(l.dups);
+        let mut dirty = false;
         if self.ctx != NONE && l.dups > 0 {
             // only what an earlier part has for sure: no type condition or variable on it
             for e in l.entries.iter().filter(|e| e.dup != NO_DUP && e.types == 0) {
@@ -437,16 +462,26 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             let path_mark = self.path.len();
             self.path.extend_from_slice(b",");
             json_string(&mut self.path, entry_key(e));
-            self.fields.push((ty, l.field_name(n, e), first));
             self.forced = forced;
-            let result =
-                self.value::<CHANGED>(e, cell, 0, status == Status::Sent, below, changed, out);
-            self.fields.pop();
+            let result = self.value::<CHANGED>(
+                e,
+                cell,
+                0,
+                status == Status::Sent,
+                below,
+                changed,
+                depth + 1,
+                out,
+            );
             self.path.truncate(path_mark);
-            if result.is_err() {
-                out.truncate(mark);
-                self.found.truncate(found_mark);
-                return Err(());
+            if result != W::Clean {
+                self.up(depth, ty, l.field_name(n, e), first);
+                if result == W::Null {
+                    out.truncate(mark);
+                    self.found.truncate(found_mark);
+                    return W::Null;
+                }
+                dirty = true;
             }
             match status {
                 Status::Owned => self.owned += 1,
@@ -461,7 +496,11 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             out[mark] = b'{';
         }
         out.push(b'}');
-        Ok(())
+        if dirty {
+            W::Dirty
+        } else {
+            W::Clean
+        }
     }
 
     /// `sent`: an earlier part wrote this value, a null under it can't stop here. `at`: where
@@ -476,26 +515,31 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         sent: bool,
         at: Option<PathIndex>,
         patch: Option<&Patch>,
+        depth: u16,
         out: &mut Vec<u8>,
-    ) -> Result<(), ()> {
+    ) -> W {
         let non_null = !sent && e.non_null & (1 << level) != 0;
-        let null = |out: &mut Vec<u8>| {
+        // a null written here, `below` when it came up from under it: a nullable place still
+        // has errors under it then
+        let null = |out: &mut Vec<u8>, below: bool| {
             out.extend_from_slice(b"null");
-            if non_null {
-                Err(())
-            } else {
-                Ok(())
+            match (non_null, below) {
+                (true, _) => W::Null,
+                (false, true) => W::Dirty,
+                (false, false) => W::Clean,
             }
         };
-        // a null that starts here, not one coming up from below
+        // a null that starts here, not one coming up from below. Only a non-null one gets
+        // recorded
         let start = |w: &mut Self, out: &mut Vec<u8>| {
             w.origin(non_null, false);
-            null(out)
+            null(out, false)
         };
         match cell {
             Cell::Missing | Cell::Null => start(self, out),
             Cell::List { start: first, len } if level < e.depth => {
                 let mark = out.len();
+                let mut dirty = false;
                 out.push(b'[');
                 for i in 0..len {
                     if i > 0 {
@@ -521,18 +565,25 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     self.path.push(b',');
                     self.path
                         .extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
-                    let result = self.value::<CHANGED>(e, item, level + 1, sent, at, changed, out);
+                    let result =
+                        self.value::<CHANGED>(e, item, level + 1, sent, at, changed, depth, out);
                     self.path.truncate(path_mark);
-                    if result.is_err() {
-                        out.truncate(mark);
-                        if sent {
-                            return Err(());
+                    match result {
+                        W::Clean => {}
+                        W::Dirty => dirty = true,
+                        W::Null if sent => return W::Null,
+                        W::Null => {
+                            out.truncate(mark);
+                            return null(out, true);
                         }
-                        return null(out);
                     }
                 }
                 out.push(b']');
-                Ok(())
+                if dirty {
+                    W::Dirty
+                } else {
+                    W::Clean
+                }
             }
             _ if level < e.depth => start(self, out),
             Cell::Object { class, first } if e.kind == EntryKind::Object => {
@@ -540,37 +591,36 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     return start(self, out);
                 };
                 let mark = out.len();
-                match self.object::<CHANGED>(layout, ty, first, at, patch, out) {
-                    Ok(()) => Ok(()),
-                    Err(()) if sent => Err(()),
-                    Err(()) => {
+                match self.object::<CHANGED>(layout, ty, first, at, patch, depth, out) {
+                    W::Null if !sent => {
                         out.truncate(mark);
-                        null(out)
+                        null(out, true)
                     }
+                    written => written,
                 }
             }
             Cell::Raw(_) if e.kind == EntryKind::Enum => {
                 if valid_enum(self.run, e, cell) {
                     write_cell_raw(&self.run.arena, cell, out);
-                    Ok(())
+                    W::Clean
                 } else {
                     self.origin(non_null, true);
-                    null(out)
+                    null(out, true)
                 }
             }
             Cell::Raw(span) if e.kind == EntryKind::Scalar && level == e.depth => {
                 put(out, self.run.arena.json(span));
-                Ok(())
+                W::Clean
             }
             Cell::List { .. } if e.kind == EntryKind::Scalar => {
                 write_cell_raw(&self.run.arena, cell, out);
-                Ok(())
+                W::Clean
             }
             Cell::Object { .. } | Cell::List { .. } => start(self, out),
             _ if e.kind == EntryKind::Object => start(self, out),
             _ => {
                 write_cell_raw(&self.run.arena, cell, out);
-                Ok(())
+                W::Clean
             }
         }
     }
