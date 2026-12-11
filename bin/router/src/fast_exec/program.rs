@@ -2832,41 +2832,63 @@ pub fn innermost(atoms: &[(u16, bool)]) -> u32 {
 /// The `@defer` in a fragment's directives: its label and `if:` variable. `None` without one,
 /// or with `if: false`.
 pub(crate) fn defer_dir(text: &str) -> Option<(Option<Box<str>>, Option<&str>)> {
-    let at = text.find("@defer")?;
-    let rest = &text[at + 6..];
-    if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
-        return None;
+    defer_args(text).map(|(label, var, _)| (label, var))
+}
+
+/// Only `@defer` on it, without `if: false`
+pub(crate) fn bare_defer(text: &str) -> bool {
+    defer_args(text).is_some_and(|(_, _, alone)| alone)
+}
+
+/// `@defer`'s label and `if` variable, and whether it's the only directive in
+/// `text`. None: no `@defer`, or `if: false`. Read token by token: a label may
+/// hold anything, `null` included.
+fn defer_args(text: &str) -> Option<(Option<Box<str>>, Option<&str>, bool)> {
+    use graphql_tools::lex::{Lex, Tk};
+    let mut lx = Lex::new(text);
+    let mut dirs = 0;
+    let mut found = None;
+    while lx.tk != Tk::Eof {
+        if lx.tk != Tk::P(b'@') {
+            lx.bump();
+            continue;
+        }
+        lx.bump();
+        dirs += 1;
+        let defer = lx.is("defer");
+        lx.bump();
+        if !defer || found.is_some() || lx.tk != Tk::P(b'(') {
+            if defer && found.is_none() {
+                found = Some((None, None));
+            }
+            continue;
+        }
+        lx.bump();
+        let (mut label, mut var) = (None, None);
+        while lx.tk == Tk::Name {
+            let name = lx.text();
+            lx.bump();
+            if lx.tk != Tk::P(b':') {
+                return None;
+            }
+            lx.bump();
+            match (name, lx.tk) {
+                ("label", Tk::Str) => {
+                    label = Some(graphql_tools::unquote(&text[lx.start..lx.end]).into())
+                }
+                ("if", Tk::Name) if lx.is("false") => return None,
+                ("if", Tk::P(b'$')) => {
+                    lx.bump();
+                    var = Some(lx.text());
+                }
+                _ => {}
+            }
+            lx.skip_group();
+        }
+        found = Some((label, var));
     }
-    let mut args = match rest.trim_start().strip_prefix('(') {
-        Some(r) => r[..r.find(')')?].to_string(),
-        None => String::new(),
-    };
-    // the label first, its string may hold anything
-    let mut label = None;
-    if let Some(i) = args.find("label") {
-        let value = args[i + 5..].trim_start().strip_prefix(':')?.trim_start();
-        let inner = value.strip_prefix('"')?;
-        let end = inner.find('"')?;
-        label = Some(inner[..end].into());
-        let cut = args.len() - inner.len() + end + 1;
-        args.replace_range(i..cut, "");
-    }
-    let Some(i) = args.find("if") else {
-        return Some((label, None));
-    };
-    let value = args[i + 2..].trim_start().strip_prefix(':')?.trim_start();
-    if value.starts_with("false") {
-        return None;
-    }
-    let Some(var) = value.strip_prefix('$') else {
-        return Some((label, None));
-    };
-    let end = var
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(var.len());
-    // the variable's name, back in `text`
-    let start = text.find(&format!("${}", &var[..end]))? + 1;
-    Some((label, Some(&text[start..start + end])))
+    let (label, var) = found?;
+    Some((label, var, dirs == 1))
 }
 
 pub(crate) fn quoted(name: &str) -> Box<[u8]> {
@@ -2938,5 +2960,32 @@ mod tests {
             out,
             "\"query { a(x: \\\"long value\\\") \\\\ }\\t é\"".as_bytes()
         );
+    }
+
+    #[test]
+    fn defer_args_read_by_token() {
+        use super::{bare_defer, defer_dir};
+        let d =
+            |t: &str| defer_dir(t).map(|(l, v)| (l.map(|l| l.to_string()), v.map(str::to_string)));
+        assert_eq!(d("@defer"), Some((None, None)));
+        assert_eq!(d("@defer(label: null)"), Some((None, None)));
+        assert_eq!(
+            d(r#"@defer(label: "a)b")"#),
+            Some((Some("a)b".into()), None))
+        );
+        assert_eq!(
+            d(r#"@defer(label: "a\"b")"#),
+            Some((Some("a\"b".into()), None))
+        );
+        assert_eq!(d("@defer(if: $label)"), Some((None, Some("label".into()))));
+        assert_eq!(
+            d(r#"@defer(label: "if: false", if: $d)"#),
+            Some((Some("if: false".into()), Some("d".into())))
+        );
+        assert_eq!(d("@defer(if: false)"), None);
+        assert_eq!(d("@skip(if: $defer)"), None);
+        assert!(bare_defer(r#"@defer(label: "@x")"#));
+        assert!(!bare_defer("@defer @skip(if: $s)"));
+        assert!(!bare_defer("@defer(if: false)"));
     }
 }

@@ -2544,8 +2544,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Only `@defer` on it, without `if: false`
     fn bare_defer(&self, dirs: Span) -> bool {
-        let d = self.op.text(dirs).trim();
-        d.starts_with("@defer") && !d[1..].contains('@') && !bare_args(d).contains("if:false")
+        crate::fast_exec::program::bare_defer(self.op.text(dirs))
     }
 
     /// The block of root-level `... @defer` `id`, in the block it's written in
