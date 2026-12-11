@@ -41,8 +41,13 @@ pub struct ConnectorSourceConfig {
     /// Replaces the source's base URL. The default is the URL declared in the supergraph.
     /// The override must be a literal absolute HTTP or HTTPS URL without user info, a fragment,
     /// or dot segments.
-    #[serde(default, deserialize_with = "deserialize_override_url")]
-    pub override_url: Option<String>,
+    #[serde(
+        default,
+        serialize_with = "http_serde::option::uri::serialize",
+        deserialize_with = "deserialize_override_url"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub override_url: Option<Uri>,
     /// A JSON object exposed as `$config` when evaluating this source's mappings.
     /// Defaults to an empty object. Nested values may be any JSON type.
     #[serde(
@@ -206,17 +211,15 @@ where
 
 fn deserialize_override_url<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    let value = Option::<String>::deserialize(deserializer)?;
-    if let Some(value) = &value {
-        if parse_override_url(value).is_none() {
-            return Err(de::Error::custom("expected a literal absolute HTTP(S) connector URL without userinfo, fragment, or dot segments"));
-        }
-    }
-    Ok(value)
+) -> Result<Option<Uri>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|value| {
+            parse_override_url(&value).ok_or_else(|| de::Error::custom("expected a literal absolute HTTP(S) connector URL without userinfo, fragment, or dot segments"))
+        })
+        .transpose()
 }
 
-pub(crate) fn parse_override_url(value: &str) -> Option<Uri> {
+fn parse_override_url(value: &str) -> Option<Uri> {
     let uri = value.parse::<Uri>().ok()?;
     (!value.contains(['#', '{', '}', '\\'])
         && validate_http_origin(&uri).is_ok()
