@@ -42,10 +42,6 @@ async fn should_emit_redacted_http_spans_and_metrics() {
                     batch_processor: {{ scheduled_delay: 50ms, max_export_timeout: 2s }}
               metrics:
                 exporters: [{{ kind: prometheus, path: /metrics }}]
-                instrumentation:
-                  instruments:
-                    http.client.request.duration:
-                      attributes: {{ connector.source.name: true }}
             "#,
         ))
         .build()
@@ -148,6 +144,9 @@ async fn should_emit_redacted_http_spans_and_metrics() {
                 && line.contains("subgraph_name=\"warehouse\"")
         })
         .expect("connector active requests");
-    assert!(!active.contains("connector_source_name"), "{active}");
+    assert!(
+        active.contains("connector_source_name=\"warehouse\""),
+        "{active}"
+    );
     assert!(active.ends_with(" 0"), "{active}");
 }

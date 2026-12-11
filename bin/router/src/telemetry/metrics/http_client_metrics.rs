@@ -1,6 +1,6 @@
 //! https://opentelemetry.io/docs/specs/semconv/http/http-metrics
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use opentelemetry::{metrics::Histogram, metrics::Meter, metrics::UpDownCounter, KeyValue};
 
@@ -48,9 +48,9 @@ pub struct HttpClientActiveRequestGuard<'a> {
 
 #[derive(Clone)]
 struct HttpClientIdentity {
-    authority: Option<(String, u16)>,
-    subgraph: Option<String>,
-    source: Option<String>,
+    authority: Option<(Arc<str>, u16)>,
+    subgraph: Option<Arc<str>>,
+    source: Option<Arc<str>>,
 }
 
 impl HttpClientIdentity {
@@ -152,9 +152,9 @@ impl HttpClientMetrics {
         let method = request.method().as_static_str();
         let scheme = request.uri().scheme_static_str();
         let identity = HttpClientIdentity {
-            authority: authority.map(|(host, port)| (host.to_owned(), port)),
-            subgraph: subgraph.map(str::to_owned),
-            source: source.map(str::to_owned),
+            authority: authority.map(|(host, port)| (Arc::from(host), port)),
+            subgraph: subgraph.map(Arc::from),
+            source: source.map(Arc::from),
         };
         Capture::enabled(HttpClientRequestState {
             instruments: &self.instruments,

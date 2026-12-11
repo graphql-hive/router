@@ -50,6 +50,12 @@ fn assert_histogram_count(
 
 fn assert_metric_has_attrs(metrics: &CollectedMetrics, name: &str, ignore: &[&str]) {
     let actual = metrics.latest_attribute_names(name);
+    if ignore.contains(&labels::CONNECTOR_SOURCE_NAME) {
+        assert!(
+            !actual.contains(labels::CONNECTOR_SOURCE_NAME),
+            "Unexpected connector source attribute for {name}"
+        );
+    }
     let expected: BTreeSet<String> = labels_for(name)
         .unwrap_or_else(|| panic!("No labels defined for metric {name}"))
         .iter()
