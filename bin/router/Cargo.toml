@@ -112,7 +112,7 @@ vrl = { workspace = true }
 serde_json = { workspace = true }
 regex-automata = { workspace = true }
 ahash = { workspace = true }
-rustls = { workspace = true, features = ["aws-lc-rs"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "prefer-post-quantum"] }
 hyper-rustls = { workspace = true, features = ["aws-lc-rs"]}
 dashmap = { workspace = true }
 notify = { workspace = true }
