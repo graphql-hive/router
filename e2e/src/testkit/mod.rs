@@ -442,11 +442,8 @@ impl TestSubgraphs<Built> {
     }
 
     pub async fn start(self) -> TestSubgraphs<Started> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind tcp listener");
-        let addr = listener.local_addr().expect("failed to get local address");
-        drop(listener); // release the listener; the axum_server will bind to the same addr
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind tcp listener");
 
         let (mut app, active_subscriptions) = subgraphs_app(self.subscriptions_protocol.clone());
 
@@ -492,20 +489,23 @@ impl TestSubgraphs<Built> {
         let server_handle_clone = server_handle.clone();
         tokio::spawn(async move {
             if let Some(rustls_config) = self.rustls_config {
-                axum_server::bind_rustls(addr, rustls_config)
+                axum_server::tls_rustls::from_tcp_rustls(listener, rustls_config)
+                    .expect("failed to start subgraphs server")
                     .handle(server_handle_clone.clone())
                     .serve(app.into_make_service())
                     .await
                     .expect("failed to start subgraphs server");
             } else if self.http2_only {
-                axum_server::bind(addr)
+                axum_server::from_tcp(listener)
+                    .expect("failed to start subgraphs h2c server")
                     .http2_only()
                     .handle(server_handle_clone.clone())
                     .serve(app.into_make_service())
                     .await
                     .expect("failed to start subgraphs h2c server");
             } else {
-                axum_server::bind(addr)
+                axum_server::from_tcp(listener)
+                    .expect("failed to start subgraphs server")
                     .handle(server_handle_clone.clone())
                     .serve(app.into_make_service())
                     .await
