@@ -124,7 +124,8 @@ impl Run<'_, '_> {
             .unwrap_or(Cell::Missing)
     }
 
-    /// Writes `,"name":value` for each field; `false` when one is missing or null.
+    /// Writes `,"name":value` for each field; `false` when a key field is missing. A null one
+    /// goes as `null`, the subgraph decides what that finds.
     pub(crate) fn write_fields(
         &self,
         fields: &[RepField],
@@ -135,7 +136,7 @@ impl Run<'_, '_> {
         let mut comma = comma;
         for f in fields {
             let cell = self.rep_cell(f, first);
-            if matches!(cell, Cell::Missing | Cell::Null) && !f.nullable {
+            if cell == Cell::Missing && !f.nullable {
                 return false;
             }
             if comma {
@@ -210,7 +211,7 @@ impl Run<'_, '_> {
     pub(crate) fn fingerprint(&self, fields: &[RepField], first: u32, mut h: u64) -> Option<u64> {
         for f in fields {
             let cell = self.rep_cell(f, first);
-            if matches!(cell, Cell::Missing | Cell::Null) && !f.nullable {
+            if cell == Cell::Missing && !f.nullable {
                 return None;
             }
             h = self.fingerprint_value(f, cell, h)?;

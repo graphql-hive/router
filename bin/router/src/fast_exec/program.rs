@@ -584,8 +584,8 @@ pub struct RepField {
     pub on: Box<[OnType]>,
     /// Write `__typename` of the object value first
     pub typename: bool,
-    /// A `@requires` field: sent as `null` when it's missing or null. A key field that is
-    /// leaves the entity out, the subgraph can't find it without.
+    /// A `@requires` field: sent as `null` when it's missing or null. A key field that's
+    /// missing leaves the entity out, the subgraph can't find it without; a null one is sent.
     pub nullable: bool,
 }
 

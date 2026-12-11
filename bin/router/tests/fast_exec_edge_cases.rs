@@ -711,3 +711,33 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         entities[1]
     );
 }
+
+#[test]
+fn an_entity_whose_key_is_null_is_sent_with_the_null() {
+    // `sku` is a nullable key: a null one goes to the subgraph, which decides what it finds
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { items: [Item] @join__field(graph: A) }
+type Item @join__type(graph: A, key: "sku") @join__type(graph: B, key: "sku") {
+  sku: String
+  name: String @join__field(graph: B)
+}
+"#;
+    let (sent, out) = run_sent(
+        SDL,
+        "{ items { name } }",
+        r#"{"data":{"items":[{"__typename":"Item","sku":null}]}}"#,
+        r#"{"data":{"_entities":[{"name":"none"}]}}"#,
+    );
+    let entities = sent.iter().find(|b| b.contains("_entities"));
+    let entities = entities.expect("the entity is sent");
+    assert!(
+        entities.contains(r#"[{"__typename":"Item","sku":null}]"#),
+        "{entities}"
+    );
+    assert_eq!(out, r#"{"data":{"items":[{"name":"none"}]}}"#);
+}
