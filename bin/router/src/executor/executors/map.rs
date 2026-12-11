@@ -883,9 +883,7 @@ impl SubgraphExecutorMap {
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<Arc<str>, SubgraphExecutorError> {
         if self.is_connector(subgraph_name) {
-            return Err(SubgraphExecutorError::ConnectorExecutionError(
-                "Connector subscriptions are not supported".into(),
-            ));
+            return Err(SubgraphExecutorError::ConnectorSubscriptionUnsupported);
         }
         let expression = self
             .expression_endpoints_by_subgraph

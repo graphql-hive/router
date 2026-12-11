@@ -6,7 +6,6 @@ use indexmap::IndexSet;
 use serde_json::{Map, Value};
 
 use super::{
-    connector_error,
     operation::{output_id, Operation},
     response, ConnectorExecutor, ConnectorFailure, GraphQLErrorPath, Invocation,
 };
@@ -62,7 +61,9 @@ impl ConnectorExecutor {
                     _ => None,
                 })
             else {
-                return Err(connector_error("Missing connector entity representations"));
+                return Err(SubgraphExecutorError::ConnectorInvalidOperation(
+                    "the entity fetch has no representations",
+                ));
             };
             let mut slots = Vec::with_capacity(representations.len());
             let mut fields_by_type = HashMap::new();

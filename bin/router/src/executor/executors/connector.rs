@@ -135,10 +135,6 @@ pub(super) fn parse_operation(query: &str) -> Option<gql::Document> {
         .map(|document| document.into_static())
 }
 
-fn connector_error(message: &str) -> SubgraphExecutorError {
-    SubgraphExecutorError::ConnectorExecutionError(message.to_owned())
-}
-
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(super) enum BudgetKey {
     Source(Arc<str>),
@@ -196,19 +192,26 @@ impl ConnectorExecutor {
                 parsed.as_ref()
             }
         }
-        .ok_or_else(|| connector_error("Invalid connector operation"))?;
-        let operation = operation::Operation::new(document, &request)
-            .map_err(|_| connector_error("Invalid connector operation"))?;
-        let (mutation, selections, _) = operation
-            .root()
-            .map_err(|_| connector_error("Invalid connector operation"))?;
+        .ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
+            "the fetch document could not be parsed",
+        ))?;
+        let operation = operation::Operation::new(document, &request).map_err(|_| {
+            SubgraphExecutorError::ConnectorInvalidOperation(
+                "the fetch operation could not be read",
+            )
+        })?;
+        let (mutation, selections, _) = operation.root().map_err(|_| {
+            SubgraphExecutorError::ConnectorInvalidOperation("the fetch has no query or mutation")
+        })?;
         let root_type = (if mutation {
             &self.schema.mutation_type_name
         } else {
             &self.schema.query_type_name
         })
         .as_deref()
-        .ok_or_else(|| connector_error("Missing connector root type"))?;
+        .ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
+            "the schema has no root type for the fetch",
+        ))?;
         let fields = operation.fields([selections], &self.schema, root_type);
         let context = if self.header_variables.context.is_empty() {
             Map::new()
@@ -216,7 +219,7 @@ impl ConnectorExecutor {
             let context = state
                 .request_context()
                 .read_lock()
-                .map_err(|_| connector_error("Connector request context is unavailable"))?;
+                .map_err(SubgraphExecutorError::ConnectorRequestContextUnavailable)?;
             self.header_variables
                 .context
                 .iter()
@@ -370,10 +373,10 @@ impl ConnectorExecutor {
                     .iter()
                     .map(|rule| {
                         ConnectorHeaderRule::compile(rule).map_err(|err| {
-                            connector_error(&format!(
-                                "{err} for connector {}",
-                                synthetic.coordinate
-                            ))
+                            SubgraphExecutorError::ConnectorBuildFailure(
+                                synthetic.coordinate.clone(),
+                                err.to_string(),
+                            )
                         })
                     })
                     .collect::<Result<CompiledHeaders, _>>()
@@ -414,8 +417,12 @@ impl ConnectorExecutor {
         let override_url = source_config
             .and_then(|config| config.override_url.as_deref())
             .map(|url| {
-                parse_override_url(url)
-                    .ok_or_else(|| connector_error("Invalid connector source URL override"))
+                parse_override_url(url).ok_or_else(|| {
+                    SubgraphExecutorError::ConnectorBuildFailure(
+                        source_key.clone().unwrap_or_default(),
+                        "invalid source URL override".into(),
+                    )
+                })
             })
             .transpose()?;
         let response_limits = &options.connector_limits;
@@ -453,7 +460,10 @@ impl ConnectorExecutor {
                     |url| url.scheme_str() == Some("https"),
                 );
                 if !static_https_origin {
-                    return Err(connector_error(&format!("Client authentication for connector source {key} requires a static HTTPS origin")));
+                    return Err(SubgraphExecutorError::ConnectorBuildFailure(
+                        key.clone(),
+                        "client authentication requires a static HTTPS origin".into(),
+                    ));
                 }
             }
             match cache.tls_clients.entry(key.clone()) {
@@ -469,9 +479,10 @@ impl ConnectorExecutor {
                         false,
                     )
                     .map_err(|err| {
-                        connector_error(&format!(
-                            "Could not build TLS client for connector source {key}: {err}"
-                        ))
+                        SubgraphExecutorError::ConnectorBuildFailure(
+                            key.clone(),
+                            format!("could not build TLS client: {err}"),
+                        )
                     })?;
                     entry.insert(Arc::new(client)).clone()
                 }

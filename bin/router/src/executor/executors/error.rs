@@ -6,7 +6,8 @@ use rustls::server::VerifierBuilderError;
 use strum::IntoStaticStr;
 
 use crate::executor::{
-    executors::websocket_client::WsClientError, response::subgraph_response::SubgraphResponse,
+    executors::websocket_client::WsClientError, request_context::RequestContextError,
+    response::subgraph_response::SubgraphResponse,
 };
 
 #[derive(thiserror::Error, Debug, IntoStaticStr)]
@@ -129,9 +130,18 @@ pub enum SubgraphExecutorError {
     )]
     #[strum(serialize = "SUBGRAPH_COST_ESTIMATED_TOO_EXPENSIVE")]
     CostEstimatedTooExpensive,
-    #[error("Apollo Connectors: {0}")]
-    #[strum(serialize = "CONNECTOR_EXECUTION_ERROR")]
-    ConnectorExecutionError(String),
+    #[error("Failed to build Apollo Connectors for '{0}': {1}")]
+    #[strum(serialize = "CONNECTOR_BUILD_FAILURE")]
+    ConnectorBuildFailure(String, String),
+    #[error("Invalid Apollo Connectors operation: {0}")]
+    #[strum(serialize = "CONNECTOR_INVALID_OPERATION")]
+    ConnectorInvalidOperation(&'static str),
+    #[error("Apollo Connectors request context is unavailable: {0}")]
+    #[strum(serialize = "CONNECTOR_REQUEST_CONTEXT_UNAVAILABLE")]
+    ConnectorRequestContextUnavailable(RequestContextError),
+    #[error("Apollo Connectors do not support subscriptions")]
+    #[strum(serialize = "CONNECTOR_SUBSCRIPTION_UNSUPPORTED")]
+    ConnectorSubscriptionUnsupported,
 }
 
 impl SubgraphExecutorError {
