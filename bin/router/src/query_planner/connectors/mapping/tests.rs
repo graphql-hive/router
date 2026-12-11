@@ -288,7 +288,7 @@ fn public_method_names() {
         (WithError, "withError"),
         (WithWarning, "withWarning"),
     ] {
-        assert_eq!(Method::parse(name), Some(method), "{name}");
+        assert_eq!(name.parse(), Ok(method), "{name}");
         assert_eq!(<&str>::from(method), name);
     }
 }

@@ -1,6 +1,6 @@
 use serde_json::{Number, Value};
 
-use super::{Coalesce, ConnectVersion, Expr, Head, Member, Method, Selection, Step};
+use super::{Coalesce, ConnectVersion, Expr, Head, Member, Selection, Step};
 
 const MAX_DEPTH: usize = 64;
 
@@ -449,9 +449,9 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                match Method::parse(method) {
-                    Some(method) => Step::Method(method, args),
-                    None => Step::UnknownMethod(method.to_owned(), args),
+                match method.parse() {
+                    Ok(method) => Step::Method(method, args),
+                    Err(_) => Step::UnknownMethod(method.to_owned(), args),
                 }
             } else {
                 let before = self.offset;
