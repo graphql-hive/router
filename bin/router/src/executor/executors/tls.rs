@@ -6,6 +6,8 @@ use crate::config::{
 };
 use hyper_rustls::{ConfigBuilderExt, HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
+
+use super::dns::HickoryResolver;
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime},
@@ -155,7 +157,7 @@ pub fn build_https_connector(
     max_connection_age: Option<Duration>,
     tcp_keepalive: Option<Duration>,
 ) -> Result<HttpsConnector<AgedConnector>, SubgraphExecutorError> {
-    let mut http = HttpConnector::new();
+    let mut http = HttpConnector::new_with_resolver(HickoryResolver);
     http.enforce_http(false);
     http.set_nodelay(true);
     if tcp_keepalive.is_some() {
