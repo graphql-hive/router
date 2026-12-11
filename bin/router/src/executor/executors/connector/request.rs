@@ -97,7 +97,7 @@ fn uri(
     let base = if let Some(override_url) = override_url {
         override_url.clone()
     } else if let Some(source) = source {
-        let base = render(&source.base_url, vars, TemplateMode::Url, count)
+        let base = render(&source.base_url, vars, TemplateMode::SourceUrl, count)
             .map_err(|err| format!("rendering source base URL: {err}"))?;
         let uri = base
             .split('#')
@@ -389,6 +389,78 @@ mod tests {
     }
 
     #[test]
+    fn joins_leading_source_url_expression() {
+        use crate::query_planner::connectors::mapping::UrlKind;
+        let parse = |url| StringTemplate::parse(url, ConnectVersion::V0_4).unwrap();
+        let mut source = SourceHttp {
+            base_url: parse("{$env.BASE_URL}"),
+            path: None,
+            query_params: None,
+            headers: Vec::new(),
+        };
+        source.base_url.validate_url(UrlKind::Source).unwrap();
+        let connect = ConnectHttp {
+            method: ConnectorHttpMethod::Get,
+            url: parse("/items/{$args.id}?id={$args.id}"),
+            path: None,
+            query_params: None,
+            body: None,
+            headers: Vec::new(),
+        };
+        let vars = |base| {
+            Variables::from([
+                ("env".into(), json!({"BASE_URL": base})),
+                (
+                    "config".into(),
+                    json!({"BASE_URL": base, "segment": "x/y&z"}),
+                ),
+                ("args".into(), json!({"id": "x/y&z"})),
+            ])
+        };
+        for (base, prefix, query) in [
+            ("https://api.test", "", ""),
+            ("https://api.test/", "", ""),
+            ("https://api.test/v1", "/v1", ""),
+            ("https://api.test/v1/", "/v1", ""),
+            ("https://api.test/v1?scope=base", "/v1", "scope=base&"),
+        ] {
+            let uri = uri(Some(&source), None, &connect, &vars(base), &mut 0).unwrap();
+            assert_eq!(
+                uri.to_string(),
+                format!("https://api.test{prefix}/items/x%2Fy%26z?{query}id=x%2Fy%26z")
+            );
+        }
+        for (base, error) in [
+            ("ftp://api.test", "URL requires an HTTP(S) scheme and host"),
+            ("/v1", "URL requires an HTTP(S) scheme and host"),
+            (
+                "https://api.test/v1/%2e%2e",
+                "URL path cannot contain dot segments",
+            ),
+        ] {
+            assert_eq!(
+                uri(Some(&source), None, &connect, &vars(base), &mut 0).unwrap_err(),
+                error
+            );
+        }
+
+        source.base_url = parse("{$config.BASE_URL}/{$config.segment}");
+        source.base_url.validate_url(UrlKind::Source).unwrap();
+        let uri = uri(
+            Some(&source),
+            None,
+            &connect,
+            &vars("http://api.test"),
+            &mut 0,
+        )
+        .unwrap();
+        assert_eq!(
+            uri.to_string(),
+            "http://api.test/x%2Fy%26z/items/x%2Fy%26z?id=x%2Fy%26z"
+        );
+    }
+
+    #[test]
     fn unset_source_origin_fails_at_request_time() {
         use crate::query_planner::connectors::mapping::UrlKind;
         let parse = |url| StringTemplate::parse(url, ConnectVersion::V0_4).unwrap();
@@ -414,6 +486,12 @@ mod tests {
                 headers: Vec::new(),
             };
             assert!(uri(Some(&source), None, &connect, &vars, &mut 0).is_err());
+            let override_url = Uri::from_static("https://override.test/fallback?scope=override");
+            let uri = uri(Some(&source), Some(&override_url), &connect, &vars, &mut 0).unwrap();
+            assert_eq!(
+                uri.to_string(),
+                "https://override.test/fallback/entry?scope=override"
+            );
         }
     }
 
