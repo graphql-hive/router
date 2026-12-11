@@ -217,6 +217,31 @@ fn depth_works() {
     assert!(depth(3, false, DEPTH_QUERY).is_empty());
 }
 
+fn spread_chain(n: usize) -> String {
+    let mut q = String::from("{ ...F0 }");
+    for i in 0..n {
+        q += &format!(" fragment F{i} on Query {{ ...F{} }}", i + 1);
+    }
+    q + &format!(" fragment F{n} on Query {{ books {{ title }} }}")
+}
+
+/// A long chain of fragments is too deep even with no depth limit set: the walks after
+/// validation would run out of stack
+#[test]
+fn a_long_fragment_chain_is_too_deep_without_a_limit() {
+    let none = Options::default();
+    assert!(run(DEPTH_TYPES, &spread_chain(100), &none, "MAX_DEPTH_EXCEEDED").is_empty());
+    assert_eq!(
+        run(
+            DEPTH_TYPES,
+            &spread_chain(100_000),
+            &none,
+            "MAX_DEPTH_EXCEEDED"
+        ),
+        [DEPTH_MSG]
+    );
+}
+
 #[test]
 fn rejects_query_exceeding_max_depth() {
     assert_eq!(depth(1, false, DEPTH_QUERY)[0], DEPTH_MSG);

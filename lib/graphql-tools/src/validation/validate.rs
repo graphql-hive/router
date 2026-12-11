@@ -47,8 +47,20 @@ pub(crate) struct E {
     pub locs: Vec<u32>,
 }
 
+/// How deep an operation goes, a fragment spread and an inline fragment counting as a level
+/// like a field. Everything after validation walks the operation one call per level, so a long
+/// chain of fragments would run a worker out of stack.
+const MAX_NESTING: usize = 256;
+
 pub fn validate(schema: &Schema, doc: &Doc, opts: &Options) -> Vec<Error> {
     let mut v = V::new(schema, doc, opts);
+    if v.too_deep() {
+        return vec![Error {
+            message: "Query depth limit exceeded.".into(),
+            locations: Vec::new(),
+            code: "MAX_DEPTH_EXCEEDED",
+        }];
+    }
     v.run();
     let offs: Vec<u32> = v
         .errors
@@ -1449,6 +1461,64 @@ impl<'x, 'a> V<'x, 'a> {
                 );
             }
         }
+    }
+
+    fn too_deep(&self) -> bool {
+        let mut visited = FxMap::default();
+        let d = self.d;
+        d.defs.iter().any(|&def| {
+            let node = match def {
+                Def::Op(i) => Node::Op(i),
+                Def::Frag(i) => Node::Frag(i),
+            };
+            self.nesting(&mut visited, node, 0).is_err()
+        })
+    }
+
+    /// How many levels `node` adds, or Err once `above` plus that passes MAX_NESTING. Stops as
+    /// soon as it's too deep, so it never recurses more than MAX_NESTING levels itself.
+    fn nesting(
+        &self,
+        visited: &mut FxMap<&'a str, Visited>,
+        node: Node,
+        above: usize,
+    ) -> Result<usize, ()> {
+        if above > MAX_NESTING {
+            return Err(());
+        }
+        let d = self.d;
+        let own = match node {
+            Node::Sel(Sel::Spread(si)) => {
+                let name = d.spreads[si as usize].name;
+                let n = match visited.get(name) {
+                    Some(Visited::Counted(n)) => *n,
+                    // a cycle, the validation after this reports it
+                    Some(Visited::Visiting) => 0,
+                    None => {
+                        let Some(&fi) = self.frags.get(name) else {
+                            return Ok(1);
+                        };
+                        visited.insert(name, Visited::Visiting);
+                        let n = self.nesting(visited, Node::Frag(fi), above + 1)?;
+                        visited.insert(name, Visited::Counted(n));
+                        n
+                    }
+                };
+                1 + n
+            }
+            _ => {
+                let mut deepest = 0;
+                for &child in self.node_set(node).map_or(&[][..], |r| d.set(r)) {
+                    deepest = deepest.max(self.nesting(visited, Node::Sel(child), above + 1)?);
+                }
+                let own = matches!(node, Node::Sel(_)) as usize;
+                own + deepest
+            }
+        };
+        if above + own > MAX_NESTING {
+            return Err(());
+        }
+        Ok(own)
     }
 
     fn count_depth(
