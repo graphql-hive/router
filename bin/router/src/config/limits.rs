@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[non_exhaustive]
 pub struct LimitsConfig {
-    /// Limits for HTTP responses from connectors.
+    /// Body size limits for Apollo Connector HTTP responses. Responses are uncapped by default.
     #[serde(default)]
     pub connector: super::connectors::ConnectorLimitsConfig,
 

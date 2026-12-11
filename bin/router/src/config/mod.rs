@@ -98,7 +98,8 @@ pub struct HiveRouterConfig {
     #[serde(default)]
     pub traffic_shaping: TrafficShapingConfig,
 
-    /// Configuration for Apollo Connectors.
+    /// Request budgets, base URL overrides, and mapping inputs for Apollo Connectors.
+    /// No budgets or source overrides are configured by default.
     #[serde(default)]
     pub connectors: connectors::ConnectorsConfig,
 
@@ -445,8 +446,12 @@ headers:
 
     #[test]
     fn connector_settings_reject_invalid_shapes() {
+        let error = parse_yaml_config("connectors: { sources: { store: {} } }".into()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("invalid connector source key \"store\""));
+
         for yaml in [
-            "connectors: { sources: { store: {} } }",
             "connectors: { sources: { 'store.rest': { '$config': [] } } }",
             "connectors: { sources: { 'store.rest': { max_requests_per_operation: -1 } } }",
             "connectors: { sources: { 'store.rest': { override_url: 'https://example.test/%2e%2e/key' } } }",
