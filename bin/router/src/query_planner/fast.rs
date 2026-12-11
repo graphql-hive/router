@@ -18,9 +18,9 @@ use crate::query_planner::{
     federation_spec::join_field::OverrideLabel,
     planner::plan_nodes::{
         any_of, custom_scalar_paths_for_document, BatchFetchNode, ConditionGroup, EntityBatch,
-        EntityBatchAlias, FetchContext, FetchId, FetchIdList, FetchNode, FetchNodePathSegment,
-        FetchRewrite, FlattenNode, FlattenNodePath, KeyRenamer, PathSegment, PlanNode, Planning,
-        QueryPlan, SubscriptionNode, TypeCondition, ValueSetter,
+        EntityBatchAlias, EntityReuse, FetchContext, FetchId, FetchIdList, FetchNode,
+        FetchNodePathSegment, FetchRewrite, FlattenNode, FlattenNodePath, KeyRenamer, PathSegment,
+        PlanNode, Planning, QueryPlan, SubscriptionNode, TypeCondition, ValueSetter,
     },
     state::supergraph_state::{OperationKind, SupergraphState},
 };
@@ -224,7 +224,7 @@ impl<'s> FastSchema<'s> {
         labels: u64,
         flat_defer: bool,
     ) -> Option<QueryPlan<Planning>> {
-        let args = (query, None, labels, flat_defer, None, &[][..], None);
+        let args = (query, None, labels, flat_defer, None, &[][..], None, false);
         self.with_plan(supergraph, args, &|_| usize::MAX, |_, _, _, plan| plan)
             .ok()
     }
@@ -243,7 +243,9 @@ impl<'s> FastSchema<'s> {
         rejected: &[u32],
         parsed: Option<&super::planner::doc::Parsed>,
     ) -> Result<display::FetchPlan, String> {
-        let args = (query, name, labels, flat_defer, denied, rejected, parsed);
+        let args = (
+            query, name, labels, flat_defer, denied, rejected, parsed, false,
+        );
         self.with_requests(args, &|_| usize::MAX, |_, p, reqs| {
             if flat_defer {
                 return Ok(display::fetch_plan(p, reqs, None));
@@ -278,6 +280,7 @@ impl<'s> FastSchema<'s> {
         supergraph: &SupergraphState,
         labels: u64,
         max_aliases: &dyn Fn(&str) -> usize,
+        entity_reuse: bool,
     ) -> Result<(QueryPlan<Planning>, crate::fast_exec::Program), String> {
         let args = (
             parsed.text(),
@@ -287,14 +290,24 @@ impl<'s> FastSchema<'s> {
             None,
             &[][..],
             Some(parsed),
+            entity_reuse,
         );
         self.with_plan(supergraph, args, max_aliases, |s, p, requests, plan| {
-            let mut program = crate::fast_exec::build_for(s, p, requests, false, false);
+            if !entity_reuse {
+                let mut program = crate::fast_exec::build_for(s, p, requests, false, false);
+                cap_waves(&mut program, max_aliases);
+                return Ok((plan, program));
+            }
+            let (mut program, described) = crate::fast_exec::build_described(s, p, requests);
             cap_waves(&mut program, max_aliases);
-            (plan, program)
-        })
+            let mut node = plan.into_node();
+            if let Some(node) = node.as_mut() {
+                show_reuse(node, &program, &described)?;
+            }
+            let plan = QueryPlan::new(node).map_err(|e| e.to_string())?;
+            Ok((plan, program))
+        })?
     }
-
     /// The plan nodes for `exposed_plan`'s arguments, handed to `then` with the planner's plan
     /// and requests they came from
     fn with_plan<R>(
@@ -314,7 +327,7 @@ impl<'s> FastSchema<'s> {
     /// The planner's plan and requests for `exposed_plan`'s arguments, handed to `then`
     fn with_requests<R>(
         &self,
-        (query, name, labels, _, denied, rejected, parsed): PlanArgs<'_>,
+        (query, name, labels, _, denied, rejected, parsed, reuse): PlanArgs<'_>,
         max_aliases: &dyn Fn(&str) -> usize,
         then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request]) -> Result<R, String>,
     ) -> Result<R, String> {
@@ -343,7 +356,7 @@ impl<'s> FastSchema<'s> {
         if !rejected.is_empty() {
             op::mask_written(&mut op, doc, rejected);
         }
-        let p = plan::plan(s, &op);
+        let p = plan::plan_with(s, &op, reuse);
         if !p.spots.is_empty() {
             return no("nothing can fetch some of the fields");
         }
@@ -352,6 +365,102 @@ impl<'s> FastSchema<'s> {
         let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
         then(s, &p, &requests)
     }
+}
+
+/// Puts the program's entity reuse on the plan nodes: `entityReuse` on each fetch or batch alias
+/// that copies, and the requests it copies from in `depends_on`
+fn show_reuse(
+    node: &mut PlanNode<Planning>,
+    program: &crate::fast_exec::Program,
+    described: &[crate::fast_exec::program::DescribedReuse],
+) -> Result<(), String> {
+    let of = |id: FetchId| {
+        let i = id.0 - 1;
+        let waits = program.requests[i as usize]
+            .deps
+            .iter()
+            .map(|&d| FetchId(d + 1));
+        (described.iter().filter(move |d| d.request == i), waits)
+    };
+    match node {
+        PlanNode::Sequence(n) => n
+            .nodes
+            .iter_mut()
+            .try_for_each(|n| show_reuse(n, program, described)),
+        PlanNode::Parallel(n) => n
+            .nodes
+            .iter_mut()
+            .try_for_each(|n| show_reuse(n, program, described)),
+        PlanNode::Flatten(n) => show_reuse(&mut n.node, program, described),
+        PlanNode::Fetch(fetch) if fetch.requires.is_some() => {
+            let (reuse, waits) = of(fetch.id);
+            for d in reuse {
+                fetch.entity_reuse = Some(std::sync::Arc::new(entity_reuse(d)?));
+            }
+            for w in waits {
+                if !fetch.depends_on.contains(&w) {
+                    fetch.depends_on.push(w);
+                    fetch.reuse_waits.push(w);
+                }
+            }
+            Ok(())
+        }
+        PlanNode::BatchFetch(batch) => {
+            let (reuse, waits) = of(batch.id);
+            for d in reuse {
+                let alias = &mut batch.entity_batch.aliases[d.alias as usize];
+                alias.entity_reuse = Some(std::sync::Arc::new(entity_reuse(d)?));
+            }
+            for w in waits {
+                if !batch.depends_on.contains(&w) {
+                    batch.depends_on.push(w);
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `d` as the plan writes it: sources as flatten paths, the copied fields as a selection on the
+/// entity type, `key: name` where the response key isn't the field's name
+fn entity_reuse(d: &crate::fast_exec::program::DescribedReuse) -> Result<EntityReuse, String> {
+    let sources = d
+        .sources
+        .iter()
+        .map(|steps| {
+            let mut segments = Vec::new();
+            for (key, on, list) in steps {
+                if let Some(on) = on {
+                    segments.push(PathSegment::TypeCondition(Box::new(
+                        TypeCondition::from_names([&**on]),
+                    )));
+                }
+                segments.push(PathSegment::Field(key.clone()));
+                for _ in 0..*list {
+                    segments.push(PathSegment::List);
+                }
+            }
+            segments.into()
+        })
+        .collect();
+    let mut text = format!("{{...on {}{{", d.ty);
+    for (i, (key, name)) in d.copy.iter().enumerate() {
+        if i > 0 {
+            text.push(' ');
+        }
+        if key != name {
+            text.push_str(key);
+            text.push(':');
+        }
+        text.push_str(name);
+    }
+    text.push_str("}}");
+    let bad = || format!("entity reuse copies an unreadable selection: {text}");
+    let parsed = doc::parse(&text).map_err(|_| bad())?;
+    let op = parsed.ops.first().ok_or_else(bad)?;
+    let copy = RequiresSelectionSet::from_doc(&parsed, op.set).ok_or_else(bad)?;
+    Ok(EntityReuse { sources, copy })
 }
 
 /// The router's plan nodes for the planner's `p` and its `requests`
@@ -545,6 +654,8 @@ type PlanArgs<'a> = (
     Option<op::Denied<'a>>,
     &'a [u32],
     Option<&'a super::planner::doc::Parsed>,
+    // planned for entity reuse
+    bool,
 );
 
 /// Marks the fetch `node` runs as one for the deferred part `id`

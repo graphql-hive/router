@@ -29,6 +29,10 @@ pub struct JsQueryPlannerOptions {
     /// isn't the field's type, like the router's
     /// `query_planner.experimental_abstract_type_folding`.
     pub experimental_abstract_type_folding: Option<bool>,
+    /// Finds where entity fetches in queries can copy entities the response already has,
+    /// like the router's `traffic_shaping.entity_reuse`: those fetches and batch aliases get
+    /// `entityReuse`, and wait for the fetches they copy from. Off by default.
+    pub entity_reuse: Option<bool>,
 }
 
 #[napi]
@@ -61,8 +65,10 @@ impl QueryPlanner {
         let mut max_aliases = None;
         let mut subgraph_max_aliases = HashMap::new();
         let mut fold = false;
+        let mut entity_reuse = false;
         if let Some(options) = options {
             fold = options.experimental_abstract_type_folding.unwrap_or(false);
+            entity_reuse = options.entity_reuse.unwrap_or(false);
             max_aliases = options
                 .max_aliases_per_request
                 .map(|value| alias_limit("maxAliasesPerRequest", value))
@@ -88,6 +94,7 @@ impl QueryPlanner {
             schemas,
             max_aliases,
             subgraph_max_aliases,
+            entity_reuse,
         };
 
         let metadata = &planner.schemas.get().metadata;

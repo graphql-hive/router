@@ -228,8 +228,13 @@ pub struct FetchNode<S: PlanState = Executable> {
     #[serde(skip)]
     pub reuse_waits: S::FetchIds,
     /// Where entities this fetch asks for might already be in the response. Fetches that ask for
-    /// the same thing in one wave share it.
-    #[serde(skip)]
+    /// the same thing in one wave share it. Shown only in the node addon's plans.
+    #[serde(
+        default,
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_reuse"
+    )]
     pub entity_reuse: Option<std::sync::Arc<EntityReuse>>,
 }
 
@@ -286,10 +291,17 @@ impl FetchContext {
 /// Places in the response, filled by earlier fetches, that hold objects of the type an entity
 /// fetch resolves, with all the fields it asks for. An entity whose representation matches one
 /// of those objects gets the `copy` fields copied from it, instead of going to the subgraph.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EntityReuse {
     pub sources: Vec<FlattenNodePath>,
     pub copy: RequiresSelectionSet,
+}
+
+fn serialize_reuse<S: serde::Serializer>(
+    reuse: &Option<std::sync::Arc<EntityReuse>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    reuse.as_deref().serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,7 +517,12 @@ pub struct EntityBatchAlias {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_if: Option<Vec<ConditionGroup>>,
     /// Where entities this alias asks for might already be in the response.
-    #[serde(skip)]
+    #[serde(
+        default,
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_reuse"
+    )]
     pub entity_reuse: Option<std::sync::Arc<EntityReuse>>,
 }
 

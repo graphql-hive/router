@@ -16,7 +16,7 @@ use crate::query_planner::planner::lex::FxMap;
 use crate::query_planner::planner::op::{Op, Sel, Span};
 use crate::query_planner::planner::plan::{req_alias, typed_alias, PKind, Plan};
 use crate::query_planner::planner::print::{KeyStep, Request as Printed};
-use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, NONE};
+use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, LIST_SHIFT, NONE};
 
 pub const NO_FIELD: u16 = u16::MAX;
 /// No type set: a step that keeps every object
@@ -597,8 +597,42 @@ pub fn build_with_reuse(s: &Schema, p: &Plan, requests: &[Printed]) -> Program {
 /// `build` or `build_with_reuse`. `defer`: `@defer` fragments make parts; without it (`@defer`
 /// turned off) they're plain fragments.
 pub fn build_for(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool, defer: bool) -> Program {
+    build_inner(s, p, requests, reuse, defer, false).0
+}
+
+/// `build_with_reuse` without `@defer`, plus the reuse each alias got as response paths, for
+/// showing it in a plan (the node addon)
+pub fn build_described(
+    s: &Schema,
+    p: &Plan,
+    requests: &[Printed],
+) -> (Program, Vec<DescribedReuse>) {
+    build_inner(s, p, requests, true, false, true)
+}
+
+/// An alias's `Reuse` in response terms
+pub struct DescribedReuse {
+    pub request: u32,
+    pub alias: u32,
+    /// The entity type the copied fields are on
+    pub ty: Box<str>,
+    /// Per source, its steps: response key, type condition, how many lists deep the field is
+    pub sources: Vec<Vec<(Box<str>, Option<Box<str>>, u8)>>,
+    /// (response key, field name) of each copied field
+    pub copy: Vec<(Box<str>, Box<str>)>,
+}
+
+fn build_inner(
+    s: &Schema,
+    p: &Plan,
+    requests: &[Printed],
+    reuse: bool,
+    defer: bool,
+    describe: bool,
+) -> (Program, Vec<DescribedReuse>) {
     let mut b = Builder::new(s, p);
     b.has_defer &= defer;
+    b.describe = describe;
     // never in mutations: a root field may change what an earlier one returned
     b.reuse = reuse && !p.op.mutation;
     b.client_classes();
@@ -621,6 +655,7 @@ pub fn build_for(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool, defer:
     let root_type = p.root_ty();
     let root_class = b.final_class(0);
     let root_layout = b.layout(b.root_group, root_class, root_type);
+    let described = std::mem::take(&mut b.described);
     b.put_back();
     let cond_block = if b.blocks.is_empty() {
         Vec::new()
@@ -633,7 +668,7 @@ pub fn build_for(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool, defer:
         c.guesses = guesses;
         guesses += c.keys.len() as u32 + 1;
     }
-    Program {
+    let program = Program {
         masked: Box::default(),
         guesses,
         widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
@@ -655,7 +690,8 @@ pub fn build_for(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool, defer:
         cond_block,
         block_requests: block_requests(p, requests, &b.blocks),
         blocks: std::mem::take(&mut b.blocks),
-    }
+    };
+    (program, described)
 }
 
 /// Which blocks each deferred request is for. The planner defers fewer fragments than are
@@ -716,6 +752,8 @@ struct Position<'a> {
     parent: u32,
     /// its own step: response key and type condition
     seg: (&'a str, TypeId),
+    /// how many lists deep its field is
+    list: u8,
     possible: &'a [TypeId],
     /// the selection's first node and type, for its leaves when asked
     first: u32,
@@ -734,6 +772,8 @@ struct Positions<'a> {
     at: Vec<Position<'a>>,
     /// the fetch's own path, above every position
     segs: Vec<(&'a str, TypeId)>,
+    /// how many lists deep each of `segs` is
+    seg_lists: Vec<u8>,
     leaves: Vec<Leaf<'a>>,
     /// own-path slots only: the parent fetch's position at the same path (`NONE`: none),
     /// once asked
@@ -751,6 +791,18 @@ impl<'a> Positions<'a> {
         path.extend(self.segs.iter().rev());
         path.reverse();
         path.into()
+    }
+
+    /// `path`'s list depths
+    fn lists(&self, mut i: usize) -> Vec<u8> {
+        let mut lists = Vec::new();
+        while i != NONE as usize {
+            lists.push(self.at[i].list);
+            i = self.at[i].parent as usize;
+        }
+        lists.extend(self.seg_lists.iter().rev());
+        lists.reverse();
+        lists
     }
 
     /// Whether position `i` here and `j` in `b` sit at the same response path, without
@@ -900,6 +952,11 @@ pub(crate) struct Builder<'a, 's, 'o> {
     type_sets: Vec<Box<[Box<[u8]>]>>,
     type_set_ids: FxMap<TypeId, u32>,
     reuse: bool,
+    /// Record each alias's reuse in response terms too (`build_described`)
+    describe: bool,
+    described: Vec<DescribedReuse>,
+    /// What `reuse` found last, for the caller to put in `described` with its alias
+    last_described: Option<DescribedReuse>,
     /// per fetch, the object positions it fills (entity reuse), found when first asked
     positions: Vec<Option<Positions<'a>>>,
     /// per path node, its store step and the class under it, found once
@@ -1011,6 +1068,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             type_sets: Vec::new(),
             type_set_ids: sc.type_set_ids,
             reuse: false,
+            describe: false,
+            described: Vec::new(),
+            last_described: None,
             positions: Vec::new(),
             path_steps: sc.path_steps,
             class_kids: sc.class_kids,
@@ -1558,12 +1618,21 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
         }
         let pos = |f: u32| self.positions[f as usize].as_ref().unwrap();
-        let found: Vec<(u32, Segs<'a>, u32)> = found
+        let describe = self.describe;
+        let found: Vec<(u32, Segs<'a>, Vec<u8>, u32)> = found
             .into_iter()
-            .map(|(f, i, k)| (f, pos(f).path(i), k))
+            .map(|(f, i, k)| {
+                let lists = if describe {
+                    pos(f).lists(i)
+                } else {
+                    Vec::new()
+                };
+                (f, pos(f).path(i), lists, k)
+            })
             .collect();
         let mut sources = Vec::new();
-        for (f, segs, k) in found {
+        let mut described_sources = Vec::new();
+        for (f, segs, lists, k) in found {
             let Some((path, c)) = self.path_of(&segs) else {
                 continue;
             };
@@ -1598,9 +1667,28 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 reps: Box::new([src_fields.into()]),
                 copy: src_copy.into(),
             });
+            if describe {
+                let steps = segs.iter().zip(&lists).map(|(&(key, on), &list)| {
+                    let on = (on != NONE).then(|| s.type_name(on).into());
+                    (key.into(), on, list)
+                });
+                described_sources.push(steps.collect());
+            }
         }
         if sources.is_empty() {
             return None;
+        }
+        if describe {
+            self.last_described = Some(DescribedReuse {
+                request: 0,
+                alias: 0,
+                ty: s.type_name(rep.ty).into(),
+                sources: described_sources,
+                copy: wanted
+                    .iter()
+                    .map(|w| (w.key.into(), s.names.name(w.name).into()))
+                    .collect(),
+            });
         }
         Some(Box::new(Reuse {
             copy: copy.into(),
@@ -1664,16 +1752,15 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         if f as usize >= n {
             let x = &p.fetches[f as usize - n];
             let mut out = Positions::default();
-            out.segs.extend(
-                p.paths
-                    .segments(x.path)
-                    .into_iter()
-                    .map(|(k, _, on)| (p.key_name(k), on)),
-            );
+            for (k, list, on) in p.paths.segments(x.path) {
+                out.segs.push((p.key_name(k), on));
+                out.seg_lists.push(list);
+            }
             if let (true, Some(seg)) = (x.reps.len() == 1, out.segs.pop()) {
                 out.at.push(Position {
                     parent: NONE,
                     seg,
+                    list: out.seg_lists.pop().unwrap_or(0),
                     possible: x.reps[0].types(),
                     first: p.nodes[x.root as usize].first,
                     ret: x.reps[0].ty,
@@ -1687,12 +1774,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let x = &p.fetches[f as usize];
         let ty = if x.parent == NONE { p.root_ty() } else { NONE };
         let mut out = Positions::default();
-        out.segs.extend(
-            p.paths
-                .segments(x.path)
-                .into_iter()
-                .map(|(k, _, on)| (p.key_name(k), on)),
-        );
+        for (k, list, on) in p.paths.segments(x.path) {
+            out.segs.push((p.key_name(k), on));
+            out.seg_lists.push(list);
+        }
         self.find_positions(
             p.nodes[x.root as usize].first,
             ty,
@@ -1792,6 +1877,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         out.at.push(Position {
                             parent,
                             seg: (op.keys.name(f.key), on),
+                            list: s.fields[fd as usize].flags >> LIST_SHIFT,
                             possible: s.possible_all(ret),
                             first: node.first,
                             ret,
@@ -1964,6 +2050,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     } else {
                         None
                     };
+                    if let Some(mut d) = self.last_described.take() {
+                        d.request = i as u32;
+                        d.alias = a as u32;
+                        self.described.push(d);
+                    }
                     data_keys.push(Key::new(&name, class, data_keys.len()));
                     let ctx = self.ctx_vars(&alias.fetches);
                     aliases.push(Alias {

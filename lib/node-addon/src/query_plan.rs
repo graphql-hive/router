@@ -45,6 +45,8 @@ pub struct Planner {
     /// `maxAliasesPerRequest`, then per subgraph
     pub max_aliases: Option<usize>,
     pub subgraph_max_aliases: HashMap<String, usize>,
+    /// Plan entity reuse and show it on the fetches (`entityReuse`)
+    pub entity_reuse: bool,
 }
 
 impl Planner {
@@ -122,6 +124,7 @@ pub fn query_plan(
             planner.supergraph(),
             labels,
             &|sg| planner.alias_limit(sg).unwrap_or(usize::MAX),
+            planner.entity_reuse,
         )
         .map_err(QueryPlanError::Plan)?;
     let schema = planner.fast().schema();
