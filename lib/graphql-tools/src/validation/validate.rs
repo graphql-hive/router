@@ -53,14 +53,10 @@ pub(crate) struct E {
 const MAX_NESTING: usize = 256;
 
 pub fn validate(schema: &Schema, doc: &Doc, opts: &Options) -> Vec<Error> {
-    let mut v = V::new(schema, doc, opts);
-    if v.too_deep() {
-        return vec![Error {
-            message: "Query depth limit exceeded.".into(),
-            locations: Vec::new(),
-            code: "MAX_DEPTH_EXCEEDED",
-        }];
+    if let Err(Unwalkable::TooDeep) = walkable(doc) {
+        return vec![Unwalkable::TooDeep.error()];
     }
+    let mut v = V::new(schema, doc, opts);
     v.run();
     let offs: Vec<u32> = v
         .errors
@@ -92,6 +88,108 @@ pub fn validate(schema: &Schema, doc: &Doc, opts: &Options) -> Vec<Error> {
             }
         })
         .collect()
+}
+
+/// Why the walks after validation can't go through an operation
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unwalkable {
+    /// deeper than MAX_NESTING
+    TooDeep,
+    /// a fragment spreads itself, at some depth
+    Cycle,
+}
+
+impl Unwalkable {
+    pub fn error(self) -> Error {
+        let (message, code) = match self {
+            Unwalkable::TooDeep => ("Query depth limit exceeded.", "MAX_DEPTH_EXCEEDED"),
+            Unwalkable::Cycle => (
+                "Cannot spread a fragment within itself.",
+                "NoFragmentsCycle",
+            ),
+        };
+        Error {
+            message: message.into(),
+            locations: Vec::new(),
+            code,
+        }
+    }
+}
+
+/// The checks the walks after validation rely on, cheap enough to run when validation itself
+/// was skipped (a plugin can do that): no fragment cycle, at most MAX_NESTING levels
+pub fn walkable(doc: &Doc) -> Result<(), Unwalkable> {
+    let mut n = Nesting {
+        d: doc,
+        frags: doc
+            .frags
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.name, i as u32))
+            .collect(),
+        visited: FxMap::default(),
+        cycle: false,
+    };
+    for &def in &doc.defs {
+        let set = match def {
+            Def::Op(i) => doc.ops[i as usize].set,
+            Def::Frag(i) => doc.frags[i as usize].set,
+        };
+        n.set(set, 0)?;
+    }
+    if n.cycle {
+        return Err(Unwalkable::Cycle);
+    }
+    Ok(())
+}
+
+struct Nesting<'d, 'a> {
+    d: &'d Doc<'a>,
+    frags: FxMap<&'a str, u32>,
+    visited: FxMap<&'a str, Visited>,
+    cycle: bool,
+}
+
+impl<'a> Nesting<'_, 'a> {
+    /// How many levels the set adds under `above` ones, Err once that passes MAX_NESTING.
+    /// Stops as soon as it's too deep, so it never recurses more than MAX_NESTING levels itself.
+    fn set(&mut self, r: Range, above: usize) -> Result<usize, Unwalkable> {
+        if above > MAX_NESTING {
+            return Err(Unwalkable::TooDeep);
+        }
+        let d = self.d;
+        let mut deepest = 0;
+        for &sel in d.set(r) {
+            let own = match sel {
+                Sel::Field(i) => 1 + self.set(d.fields[i as usize].set, above + 1)?,
+                Sel::Inline(i) => 1 + self.set(d.inlines[i as usize].set, above + 1)?,
+                Sel::Spread(i) => 1 + self.spread(d.spreads[i as usize].name, above + 1)?,
+            };
+            if above + own > MAX_NESTING {
+                return Err(Unwalkable::TooDeep);
+            }
+            deepest = deepest.max(own);
+        }
+        Ok(deepest)
+    }
+
+    fn spread(&mut self, name: &'a str, above: usize) -> Result<usize, Unwalkable> {
+        match self.visited.get(name) {
+            Some(Visited::Counted(n)) => return Ok(*n),
+            Some(Visited::Visiting) => {
+                self.cycle = true;
+                return Ok(0);
+            }
+            None => {}
+        }
+        let Some(&fi) = self.frags.get(name) else {
+            return Ok(0);
+        };
+        self.visited.insert(name, Visited::Visiting);
+        let n = self.set(self.d.frags[fi as usize].set, above)?;
+        self.visited.insert(name, Visited::Counted(n));
+        Ok(n)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1461,64 +1559,6 @@ impl<'x, 'a> V<'x, 'a> {
                 );
             }
         }
-    }
-
-    fn too_deep(&self) -> bool {
-        let mut visited = FxMap::default();
-        let d = self.d;
-        d.defs.iter().any(|&def| {
-            let node = match def {
-                Def::Op(i) => Node::Op(i),
-                Def::Frag(i) => Node::Frag(i),
-            };
-            self.nesting(&mut visited, node, 0).is_err()
-        })
-    }
-
-    /// How many levels `node` adds, or Err once `above` plus that passes MAX_NESTING. Stops as
-    /// soon as it's too deep, so it never recurses more than MAX_NESTING levels itself.
-    fn nesting(
-        &self,
-        visited: &mut FxMap<&'a str, Visited>,
-        node: Node,
-        above: usize,
-    ) -> Result<usize, ()> {
-        if above > MAX_NESTING {
-            return Err(());
-        }
-        let d = self.d;
-        let own = match node {
-            Node::Sel(Sel::Spread(si)) => {
-                let name = d.spreads[si as usize].name;
-                let n = match visited.get(name) {
-                    Some(Visited::Counted(n)) => *n,
-                    // a cycle, the validation after this reports it
-                    Some(Visited::Visiting) => 0,
-                    None => {
-                        let Some(&fi) = self.frags.get(name) else {
-                            return Ok(1);
-                        };
-                        visited.insert(name, Visited::Visiting);
-                        let n = self.nesting(visited, Node::Frag(fi), above + 1)?;
-                        visited.insert(name, Visited::Counted(n));
-                        n
-                    }
-                };
-                1 + n
-            }
-            _ => {
-                let mut deepest = 0;
-                for &child in self.node_set(node).map_or(&[][..], |r| d.set(r)) {
-                    deepest = deepest.max(self.nesting(visited, Node::Sel(child), above + 1)?);
-                }
-                let own = matches!(node, Node::Sel(_)) as usize;
-                own + deepest
-            }
-        };
-        if above + own > MAX_NESTING {
-            return Err(());
-        }
-        Ok(own)
     }
 
     fn count_depth(

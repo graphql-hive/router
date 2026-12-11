@@ -9,7 +9,7 @@ mod validate;
 
 pub use doc::{parse, Doc};
 pub use schema::Schema;
-pub use validate::{validate, Error, MaxDepth, Options};
+pub use validate::{validate, walkable, Error, MaxDepth, Options, Unwalkable};
 
 #[cfg(test)]
 mod tests;

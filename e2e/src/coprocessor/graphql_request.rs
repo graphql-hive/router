@@ -642,6 +642,61 @@ async fn condition_check() {
     );
 }
 
+#[ntex::test]
+/// The query the coprocessor puts in place is validated like the client's: one whose fragments
+/// spread each other is a validation error, not a planner that never ends
+async fn validates_the_query_put_in_place() {
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+    let mut coprocessor = TestCoprocessor::new().await;
+    let host = coprocessor.host_with_port();
+
+    let request_stage_mock = coprocessor
+        .mock_stage("graphql.request")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "version": 1,
+                "control": "continue",
+                "body": {
+                    "query": "{ topProducts { ...A } } fragment A on Product { name ...B } fragment B on Product { upc ...A }"
+                }
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(format!(
+            r#"
+                supergraph:
+                  source: file
+                  path: supergraph.graphql
+                coprocessor:
+                  url: http://{host}/coprocessor
+                  protocol: http1
+                  stages:
+                    graphql:
+                      request:
+                        include:
+                          body: [query]
+                "#
+        ))
+        .build()
+        .start()
+        .await;
+
+    let response = router
+        .send_graphql_request("{ topProducts(first:1) { name } }", None, None)
+        .await;
+    let body = response.json_body_string_pretty_stable().await;
+    assert!(body.contains("NoFragmentsCycle"), "{body}");
+
+    request_stage_mock.assert_async().await;
+}
+
 mod websocket {
     use futures::StreamExt;
     use hive_router::executor::executors::{

@@ -56,6 +56,7 @@ pub async fn validate_operation_with_cache(
         let validation_schema = &supergraph.snapshot.schemas().consumer_schema;
         let doc = parser_payload.parsed.doc();
         let mut rules = Vec::new();
+        let mut overridden = false;
 
         if let Some(plugin_req_state) = plugin_req_state {
             let mut start_payload = OnGraphQLValidationStartHookPayload {
@@ -94,6 +95,7 @@ pub async fn validate_operation_with_cache(
 
             errors = start_payload.errors;
             rules = start_payload.rules;
+            overridden = errors.is_some();
         }
 
         let cache_key = {
@@ -161,7 +163,8 @@ pub async fn validate_operation_with_cache(
             }
         }
 
-        if !on_end_callbacks.is_empty() {
+        let had_end_callbacks = !on_end_callbacks.is_empty();
+        if had_end_callbacks {
             let mut end_payload = OnGraphQLValidationEndHookPayload {
                 errors,
                 cache_hint,
@@ -189,6 +192,18 @@ pub async fn validate_operation_with_cache(
                 }
             }
             errors = end_payload.errors;
+        }
+
+        // a plugin can stand in for the validation, but not for what the walks after it need
+        if errors.is_empty() && (overridden || had_end_callbacks) {
+            if let Err(why) = fast::walkable(doc) {
+                let e = why.error();
+                errors = Arc::new(vec![ValidationError {
+                    locations: Vec::new(),
+                    message: e.message,
+                    error_code: e.code,
+                }]);
+            }
         }
 
         if !errors.is_empty() {

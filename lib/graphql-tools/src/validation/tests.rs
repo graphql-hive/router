@@ -242,6 +242,20 @@ fn a_long_fragment_chain_is_too_deep_without_a_limit() {
     );
 }
 
+/// What the router checks when a plugin stands in for validation
+#[test]
+fn walkable_finds_cycles_and_long_chains() {
+    use super::{walkable, Unwalkable};
+    let (short, long) = (spread_chain(100), spread_chain(100_000));
+    let doc = super::parse(&short).unwrap();
+    assert_eq!(walkable(&doc), Ok(()));
+    let doc = super::parse(&long).unwrap();
+    assert_eq!(walkable(&doc), Err(Unwalkable::TooDeep));
+    let doc =
+        super::parse("{ ...A } fragment A on Query { ...B } fragment B on Query { ...A }").unwrap();
+    assert_eq!(walkable(&doc), Err(Unwalkable::Cycle));
+}
+
 #[test]
 fn rejects_query_exceeding_max_depth() {
     assert_eq!(depth(1, false, DEPTH_QUERY)[0], DEPTH_MSG);

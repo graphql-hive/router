@@ -232,6 +232,20 @@ pub(crate) async fn execute_operation<'exec>(
                     return Ok(OperationOutcome::EarlyResponse(response));
                 }
             };
+            // the new text is the one that runs, so it's the one to validate
+            if let Some(response) = validate_operation_with_cache(
+                supergraph,
+                schema_state,
+                shared_state,
+                &parser_payload,
+                graphql_params.operation_name.as_deref(),
+                &graphql_params.variables,
+                &plugin_req_state,
+            )
+            .await?
+            {
+                return Ok(OperationOutcome::EarlyResponse(response));
+            }
 
             request_context.update(|ctx| {
                 ctx.operation.update(
