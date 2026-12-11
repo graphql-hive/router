@@ -111,7 +111,6 @@ reqwest-middleware = { workspace = true }
 vrl = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 encoding_rs = "0.8.35"
-mime = "0.3.17"
 heck = "0.5"
 regex-automata = { workspace = true }
 ahash = { workspace = true }
