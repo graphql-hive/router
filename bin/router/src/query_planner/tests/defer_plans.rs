@@ -406,13 +406,12 @@ fn defer_on_mutation_in_same_subgraph() -> Result<(), Box<dyn Error>> {
       fetch               after
       [0] Subgraph1       -
       [1] Subgraph1       [0]
-      [2] Subgraph1       -
-      [3] Subgraph1       [2]
-      [4] Subgraph2       [2]
+      [2] Subgraph1       [0]
+      [3] Subgraph2       [0]
 
     [0] Subgraph1
       out
-        { update1 { v0 __typename id } }
+        { update1 { v0 __typename id } update2 { v1 __typename id } }
       mutation
 
     [1] Subgraph1   after [0]
@@ -425,12 +424,7 @@ fn defer_on_mutation_in_same_subgraph() -> Result<(), Box<dyn Error>> {
       out
         ... on T { v1 }
 
-    [2] Subgraph1
-      out
-        { update2 { v1 __typename id } }
-      mutation
-
-    [3] Subgraph1   after [2]
+    [2] Subgraph1   after [0]
       defer
         [1] at update2
       merge
@@ -440,7 +434,7 @@ fn defer_on_mutation_in_same_subgraph() -> Result<(), Box<dyn Error>> {
       out
         ... on T { v0 }
 
-    [4] Subgraph2   after [2]
+    [3] Subgraph2   after [0]
       defer
         [1] at update2
       merge

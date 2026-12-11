@@ -1226,10 +1226,13 @@ impl<'s, 'o> Plan<'s, 'o> {
             // a field joins the request before it only when nothing was planned
             // after that request: a field's whole value is done before the next
             // field starts, and a later fetch under the earlier field would run
-            // after this one
-            let last = (*last_root != NONE && *last_root as usize + 1 == self.fetches.len())
-                .then(|| self.fetches[*last_root as usize].sg)
-                .filter(|g| owners.contains(g));
+            // after this one (deferred ones run after every field anyway)
+            let last = (*last_root != NONE
+                && self.fetches[*last_root as usize + 1..]
+                    .iter()
+                    .all(|x| x.defer != NONE))
+            .then(|| self.fetches[*last_root as usize].sg)
+            .filter(|g| owners.contains(g));
             let g = self.root_owner(fid, fd, last.unwrap_or(owners[0]));
             if last != Some(g) {
                 *last_root = self.new_fetch(g, NONE, 0, false);
