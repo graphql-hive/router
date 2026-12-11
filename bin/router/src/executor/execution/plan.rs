@@ -42,6 +42,7 @@ use crate::executor::projection::request::mix_cell;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::graphql_error::{GraphQLErrorPath, GraphQLErrorPathSegment};
 use crate::executor::response::storage::{Arena, Cell};
+use crate::executor::response::subgraph_response::ParsedBody;
 use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::executor::response::value::Value;
@@ -807,7 +808,9 @@ impl<'p, 's> Run<'p, 's> {
             &program.widths,
             class,
             &body,
-        ) {
+        )
+        .and_then(|parsed| readable_errors(parsed, &body))
+        {
             // no data and no errors isn't a GraphQL response
             Some(parsed)
                 if parsed.errors.is_none() && matches!(parsed.data, Cell::Missing | Cell::Null) =>
@@ -2603,6 +2606,20 @@ fn error_json(mut error: GraphQLError, masking: Option<&ErrorMaskingRuntime>) ->
         masking.apply(&mut error);
     }
     sonic_rs::to_vec(&error).unwrap_or_default()
+}
+
+/// The parser only skips `errors`: they're read here, `None` (an invalid body) when they
+/// aren't a list of errors, as the usual reader fails them. `"errors":null` is no errors.
+fn readable_errors(mut parsed: ParsedBody, body: &[u8]) -> Option<ParsedBody> {
+    let Some((a, b)) = parsed.errors else {
+        return Some(parsed);
+    };
+    let errors =
+        sonic_rs::from_slice::<Option<Vec<GraphQLError>>>(&body[a as usize..b as usize]).ok()?;
+    if errors.is_none() {
+        parsed.errors = None;
+    }
+    Some(parsed)
 }
 
 /// A subgraph's `errors`, as the usual pipeline reports them: its service and the path the

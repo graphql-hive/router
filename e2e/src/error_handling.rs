@@ -481,6 +481,80 @@ mod error_handling_e2e_tests {
         );
     }
 
+    // `errors` that aren't a list of errors fail the body, data and all
+    #[ntex::test]
+    async fn should_report_error_when_subgraph_errors_are_unreadable() {
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/products" {
+                    return None;
+                }
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                Some(ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"_entities":[{"name":"x"}]},"errors":{"message":"nope"}}"#
+                            .to_string(),
+                    ),
+                    Some(headers),
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let subgraphs_url = subgraphs.url();
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph.graphql
+                  error_masking:
+                    all:
+                      enabled: false
+                  override_subgraph_urls:
+                    subgraphs:
+                      accounts:
+                        url: "{subgraphs_url}/accounts"
+                      reviews:
+                        url: "{subgraphs_url}/reviews"
+                      products:
+                        url: "{subgraphs_url}/products"
+                "#,
+            ))
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ me { reviews { id product { upc name } } } }", None, None)
+            .await;
+
+        assert!(res.status().is_success(), "Expected 200 OK");
+        let body = res.json_body().await;
+        let product = &body["data"]["me"]["reviews"][0]["product"];
+        assert!(product["name"].is_null(), "{body}");
+        let errors = body["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 1, "{body}");
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to deserialize subgraph response"),
+            "{body}"
+        );
+        assert_eq!(
+            errors[0]["extensions"]["service"].as_str(),
+            Some("products")
+        );
+    }
+
     // Subgraph returns 200, with a GraphQL body, with invalid content type
     #[ntex::test]
     async fn should_report_error_when_subgraph_responds_with_200_invalid_content_type() {
