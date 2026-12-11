@@ -303,9 +303,13 @@ impl ConnectorExecutor {
             };
             data.insert(key.to_owned(), value);
         }
-        let bytes = serde_json::to_vec(&json!({"data": data})).expect("connector data is JSON");
-        let mut result =
-            SubgraphResponse::deserialize_from_bytes(bytes.into(), request.custom_scalar_paths)?;
+        // json! would deep copy data via to_value, so build the wrapper by moving it
+        let bytes =
+            Value::Object(Map::from_iter([("data".into(), Value::Object(data))])).to_string();
+        let mut result = SubgraphResponse::deserialize_from_bytes(
+            bytes.into_bytes().into(),
+            request.custom_scalar_paths,
+        )?;
         result.errors = (!errors.is_empty()).then_some(errors);
         Ok(result)
     }
