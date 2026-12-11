@@ -707,8 +707,14 @@ async fn should_resolve_request_timeout_only_for_http() {
         .await;
     let http: Value = serde_json::from_str(&http).unwrap();
     assert_eq!(
-        http["errors"][0]["message"],
-        "Apollo Connectors: Could not resolve connector request timeout",
+        http["errors"][0]["extensions"]["code"], "SUBGRAPH_TIMEOUT_EXPRESSION_RESOLUTION_FAILURE",
+        "{http}"
+    );
+    assert!(
+        http["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid duration type: null"),
         "{http}"
     );
     assert_eq!(

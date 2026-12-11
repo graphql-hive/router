@@ -163,7 +163,7 @@ impl ConnectorExecutor {
                 match self.invoke(invocation, vars).await? {
                     Value::Array(items) => Ok(items),
                     _ => {
-                        self.log_failure(ConnectorFailure::Response);
+                        self.log_failure(ConnectorFailure::Response, None);
                         Err(Box::new(response::failure(
                             self,
                             ConnectorFailure::Response,

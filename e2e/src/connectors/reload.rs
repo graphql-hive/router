@@ -130,11 +130,11 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
         for (source, expected) in [
             (
                 "bad_tls",
-                "Could not build TLS client for connector source warehouse.bad_tls",
+                "Could not build TLS client for connector source warehouse.bad_tls: Unexpected invalid certificates",
             ),
             (
                 "bad_timeout",
-                "Invalid request timeout for connector source warehouse.bad_timeout",
+                "timeout for subgraph 'warehouse.bad_timeout'. Please check your VRL expression for syntax errors. Diagnostic: \\nerror[E204]: syntax error",
             ),
             ("bad_header", "connector insertion destination is reserved"),
         ] {
