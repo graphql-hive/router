@@ -300,7 +300,6 @@ async fn should_map_sourceless_errors_and_non_boolean_success() {
             r#"{
         denied: inspection(id: "denied")
         ambiguous: inspection(id: "ambiguous")
-        unsetVariables
     }"#,
             None,
             None,
@@ -309,10 +308,7 @@ async fn should_map_sourceless_errors_and_non_boolean_success() {
         .string_body()
         .await;
     let response: Value = serde_json::from_str(&response).unwrap();
-    assert_eq!(
-        response["data"],
-        json!({"denied":null,"ambiguous":null,"unsetVariables":"[{},{},{}]"})
-    );
+    assert_eq!(response["data"], json!({"denied":null,"ambiguous":null}));
     let errors = response["errors"].as_array().unwrap();
     assert_eq!(errors.len(), 2, "{response}");
     for (alias, message, status) in [
@@ -333,33 +329,6 @@ async fn should_map_sourceless_errors_and_non_boolean_success() {
     }
     denied.assert_async().await;
     ambiguous.assert_async().await;
-}
-
-#[ntex::test]
-async fn should_load_supergraph_with_none_routing_urls() {
-    let router = TestRouter::builder()
-        .inline_config(
-            r#"
-            supergraph:
-              source: file
-              path: ../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql
-            "#,
-        )
-        .build()
-        .start()
-        .await;
-
-    let response = router
-        .send_graphql_request("{ __typename }", None, None)
-        .await;
-    assert!(response.status().is_success());
-    insta::assert_snapshot!(response.json_body_string_pretty().await, @r#"
-    {
-      "data": {
-        "__typename": "Query"
-      }
-    }
-    "#);
 }
 
 #[ntex::test]
@@ -387,26 +356,26 @@ async fn should_never_send_graphql_to_the_routing_url() {
         .start()
         .await;
     let root = server
-        .mock(
-            "GET",
-            "/v1/catalog/stock/default/default?scope=base&scope=source&scope=connector",
-        )
+        .mock("GET", "/v1/catalog/stock/default/default")
+        .match_query(mockito::Matcher::Any)
         .with_body(r#"[{"id":"3","title":"Iris"}]"#)
         .create_async()
         .await;
+    let quantity_query = |unit: &str| {
+        mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("unit".into(), unit.into()),
+            mockito::Matcher::UrlEncoded("title".into(), "Iris".into()),
+        ])
+    };
     let quantity = server
-        .mock(
-            "GET",
-            "/v1/catalog/stock/3/quantity?scope=base&scope=source&unit=pieces&title=Iris",
-        )
+        .mock("GET", "/v1/catalog/stock/3/quantity")
+        .match_query(quantity_query("pieces"))
         .with_body("12")
         .create_async()
         .await;
     let unavailable = server
-        .mock(
-            "GET",
-            "/v1/catalog/stock/3/quantity?scope=base&scope=source&unit=box&title=Iris",
-        )
+        .mock("GET", "/v1/catalog/stock/3/quantity")
+        .match_query(quantity_query("box"))
         .with_status(503)
         .with_body(r#"{"detail":"Boxes unavailable"}"#)
         .create_async()

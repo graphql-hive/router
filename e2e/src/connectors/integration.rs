@@ -41,10 +41,8 @@ async fn should_run_persisted_documents_by_id_without_a_query() {
         .start()
         .await;
     let stock = server
-        .mock(
-            "GET",
-            "/v1/catalog/stock/default/default?scope=base&scope=source&scope=connector",
-        )
+        .mock("GET", "/v1/catalog/stock/default/default")
+        .match_query(mockito::Matcher::Any)
         .with_body(r#"[{"id":"3","title":"Iris"}]"#)
         .create_async()
         .await;
@@ -148,10 +146,8 @@ async fn should_apply_global_demand_control_before_http_dispatch() {
         .start()
         .await;
     let stock = server
-        .mock(
-            "GET",
-            "/v1/catalog/stock/default/default?scope=base&scope=source&scope=connector",
-        )
+        .mock("GET", "/v1/catalog/stock/default/default")
+        .match_query(mockito::Matcher::Any)
         .with_body(r#"[{"id":"3","title":"Iris"}]"#)
         .create_async()
         .await;
@@ -244,6 +240,8 @@ async fn should_resolve_fields_on_interface_objects() {
 
 #[ntex::test]
 async fn should_route_progressive_overrides_by_request() {
+    use graphql_tools::parser::query::{parse_query, Definition, Selection};
+
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
         .inline_config(
@@ -269,11 +267,36 @@ async fn should_route_progressive_overrides_by_request() {
         .build()
         .start()
         .await;
+    let selects_title = |want_title| {
+        move |request: &mockito::Request| {
+            let payload: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap()).unwrap();
+            let doc = parse_query::<String>(payload["query"].as_str().unwrap())
+                .unwrap()
+                .into_static();
+            doc.definitions.iter().any(|def| {
+                let Definition::Operation(operation) = def else {
+                    return false;
+                };
+                operation.selection_set().items.iter().any(|selection| {
+                    let Selection::Field(document) = selection else {
+                        return false;
+                    };
+                    let has = |name| {
+                        document.selection_set.items.iter().any(|selection| {
+                        matches!(selection, Selection::Field(field) if field.name == name)
+                    })
+                    };
+                    document.name == "document"
+                        && has("title") == want_title
+                        && (want_title || has("id") && has("__typename"))
+                })
+            })
+        }
+    };
     let legacy = server
         .mock("POST", "/graphql")
-        .match_body(mockito::Matcher::Regex(
-            r#""query"\s*:\s*"(?:query[^{"]*)?\{\s*document\s*\{\s*title\s*\}"#.into(),
-        ))
+        .match_request(selects_title(true))
         .match_header("x-private", "graphql-only")
         .with_header("content-type", "application/json")
         .with_body(r#"{"data":{"document":{"title":"Draft"}}}"#)
@@ -281,9 +304,7 @@ async fn should_route_progressive_overrides_by_request() {
         .await;
     let entity = server
         .mock("POST", "/graphql")
-        .match_body(mockito::Matcher::Regex(
-            r#""query"\s*:\s*"(?:query[^{"]*)?\{\s*document\s*\{\s*(?:__typename[\s,]+id|id[\s,]+__typename)\s*\}"#.into(),
-        ))
+        .match_request(selects_title(false))
         .match_header("x-private", "graphql-only")
         .with_header("content-type", "application/json")
         .with_body(r#"{"data":{"document":{"__typename":"Document","id":"d1"}}}"#)

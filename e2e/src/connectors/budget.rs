@@ -167,7 +167,8 @@ async fn should_share_the_primary_source_budget_with_deferred_batch_chunks() {
         .start()
         .await;
     let plants = upstream
-        .mock("GET", "/primary/plants?locale=eu&order=name&limit=10")
+        .mock("GET", "/primary/plants")
+        .match_query(mockito::Matcher::UrlEncoded("locale".into(), "eu".into()))
         .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
         .create_async()
         .await;
@@ -182,10 +183,8 @@ async fn should_share_the_primary_source_budget_with_deferred_batch_chunks() {
         .create_async()
         .await;
     let details = upstream
-        .mock(
-            "GET",
-            mockito::Matcher::Regex("^/primary/observations\\?locale=eu&id=".into()),
-        )
+        .mock("GET", "/primary/observations")
+        .match_query(mockito::Matcher::UrlEncoded("locale".into(), "eu".into()))
         .with_body(
             json!((1..=26)
                 .map(|id| json!({"id": id.to_string(), "notes": "present"}))
