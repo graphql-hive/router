@@ -43,7 +43,7 @@ pub enum SubgraphExecutorError {
     #[error("Failed to serialize variable \"{0}\": {1}")]
     #[strum(serialize = "SUBGRAPH_VARIABLES_SERIALIZATION_FAILURE")]
     VariablesSerializationFailure(String, sonic_rs::Error),
-    #[error("Failed to compile VRL expression for timeout for subgraph '{0}'. Please check your VRL expression for syntax errors. Diagnostic: {0}")]
+    #[error("Failed to compile VRL expression for timeout for subgraph '{0}'. Please check your VRL expression for syntax errors. Diagnostic: {1}")]
     #[strum(serialize = "SUBGRAPH_TIMEOUT_EXPRESSION_BUILD_FAILURE")]
     RequestTimeoutExpressionBuild(String, String),
     #[error("Failed to resolve VRL expression for timeout for subgraph. Runtime error: {0}")]

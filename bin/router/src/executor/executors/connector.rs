@@ -171,7 +171,6 @@ impl ConnectorExecutor {
                 None => Ok(default),
             })
             .map(Some)
-            .map_err(|_| connector_error("Could not resolve connector request timeout"))
     }
 
     pub(super) fn operation_span(&self) -> tracing::Span {
@@ -432,11 +431,11 @@ impl ConnectorExecutor {
         let request_timeout = source_traffic
             .and_then(|source| source.request_timeout.as_ref())
             .map(|timeout| {
-                compile_duration_or_expression(timeout, None).map_err(|_| {
-                    connector_error(&format!(
-                        "Invalid request timeout for connector source {}",
-                        source_key.as_deref().unwrap_or_default()
-                    ))
+                compile_duration_or_expression(timeout, None).map_err(|err| {
+                    SubgraphExecutorError::RequestTimeoutExpressionBuild(
+                        source_key.clone().unwrap_or_default(),
+                        err.diagnostics,
+                    )
                 })
             })
             .transpose()?;
@@ -469,9 +468,9 @@ impl ConnectorExecutor {
                         traffic.all.pool_idle_timeout,
                         false,
                     )
-                    .map_err(|_| {
+                    .map_err(|err| {
                         connector_error(&format!(
-                            "Could not build TLS client for connector source {key}"
+                            "Could not build TLS client for connector source {key}: {err}"
                         ))
                     })?;
                     entry.insert(Arc::new(client)).clone()
@@ -612,8 +611,8 @@ impl ConnectorExecutor {
                 Ok(())
             },
         )
-        .map_err(|_| {
-            self.log_failure(ConnectorFailure::Request);
+        .map_err(|err| {
+            self.log_failure(ConnectorFailure::Request, Some(&err));
             failure(ConnectorFailure::Request, None)
         })?;
         drop(problems);
@@ -671,8 +670,8 @@ impl ConnectorExecutor {
         }
     }
 
-    fn log_failure(&self, failure: ConnectorFailure) {
-        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, "connector request failed");
+    fn log_failure(&self, failure: ConnectorFailure, reason: Option<&str>) {
+        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.service, source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, reason, "connector request failed");
     }
 
     async fn send(
@@ -681,7 +680,7 @@ impl ConnectorExecutor {
         timeout: Option<Duration>,
     ) -> Result<(Parts, Value), (ConnectorFailure, Option<u16>)> {
         let fail = |kind, status| {
-            self.log_failure(kind);
+            self.log_failure(kind, None);
             (kind, status)
         };
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
@@ -801,8 +800,10 @@ impl ConnectorExecutor {
             capture.finish_connector(size, started.elapsed(), error_type);
             // decode inside the breaker so garbage bodies count as failures
             let (parts, bytes) = result?;
-            let data = response::decode(&parts.headers, &bytes)
-                .map_err(|_| fail(ConnectorFailure::Response, Some(parts.status.as_u16())))?;
+            let data = response::decode(&parts.headers, &bytes).map_err(|err| {
+                self.log_failure(ConnectorFailure::Response, Some(&err));
+                (ConnectorFailure::Response, Some(parts.status.as_u16()))
+            })?;
             Ok((parts, data))
         };
         if let Some(breaker) = &self.circuit_breaker {
