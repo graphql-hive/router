@@ -656,6 +656,66 @@ fn override_of_field_that_reenters_root() -> Result<(), Box<dyn Error>> {
         { version }
     ");
 
+    // back to the root through `scope` twice, and to a field `third` has itself
+    let query_plan = build_query_plan_with_defaults(
+        fixture,
+        parse_operation("{ admin { scope { admin { scope { ping } } } } }"),
+    )?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+      [2] first           [1]
+      [3] third           [2]
+
+    [0] first
+      out
+        { admin { __typename id } }
+
+    [1] third   after [0]
+      merge
+        admin
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { scope { __typename } }
+
+    [2] first   after [1]
+      merge
+        admin.scope
+      out
+        { admin { __typename id } }
+
+    [3] third   after [2]
+      merge
+        admin.scope.admin
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { scope { ping } }
+    ");
+    let query_plan =
+        build_query_plan_with_defaults(fixture, parse_operation("{ admin { scope { ping } } }"))?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+
+    [0] first
+      out
+        { admin { __typename id } }
+
+    [1] third   after [0]
+      merge
+        admin
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { scope { ping } }
+    ");
+
     Ok(())
 }
 

@@ -5717,9 +5717,13 @@ impl<'s, 'o> Plan<'s, 'o> {
                             x.is_entity() && x.sg == g && x.defer == df && w[f as usize] == at
                         })
                         .collect();
-                    members.into_iter().all(|m| {
-                        w[m as usize] > to || self.push_to(m, to + 1, waiting, w, groups, copies)
-                    })
+                    // a fetch that isn't in a group (a query back at the root) isn't moved
+                    // along: it'd run before the one it waits on
+                    members.contains(&d)
+                        && members.into_iter().all(|m| {
+                            w[m as usize] > to
+                                || self.push_to(m, to + 1, waiting, w, groups, copies)
+                        })
                 }
             };
             if !ok {
