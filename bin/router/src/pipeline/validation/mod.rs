@@ -68,7 +68,7 @@ pub async fn validate_operation_with_cache(
                 doc,
                 errors,
                 metadata: &supergraph.snapshot.schemas().metadata,
-                operation_name: operation_name,
+                operation_name,
                 variables,
                 rules: Vec::new(),
             };
