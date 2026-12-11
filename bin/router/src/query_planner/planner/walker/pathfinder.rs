@@ -1210,6 +1210,43 @@ impl<'graph> PathSearch<'graph> {
     }
 }
 
+/// Decides whether an edge can be skipped while searching for a field, because the edge's
+/// requirement already contains the whole field.
+///
+/// An entity-move edge (for example `User/a -> User/b`) carries a requirement: the `@key`
+/// fields of the target subgraph, which must be resolved in the source subgraph before the
+/// move can happen.
+///
+/// If the requirement contains the whole target field, taking the edge is useless: resolving
+/// the requirement already yields the target, locally or through another edge. Skipping such
+/// edges is pure pruning, it never removes the only way to resolve a field.
+///
+/// If the requirement contains only part of the target, the edge must be kept. The key
+/// gives one part of the target and the move gives the rest:
+///
+/// ```graphql
+/// # subgraph a
+/// type User @key(fields: "id") { id: ID! org: Org @shareable }
+/// type Org @shareable { id: ID! }
+/// # subgraph b
+/// type User @key(fields: "id org { id }") { id: ID! org: Org @shareable }
+/// type Org @shareable { id: ID! name: String }
+/// ```
+///
+/// For `{ users { org { id name } } }`, `User/a -> User/b` requires `org { id }` and the
+/// target is `org { id name }`. `name` exists only in `b`, so this edge is the only path.
+/// Skipping it on any overlap (as an earlier version did) fails with `NoPathsFound`.
+///
+/// What must not regress (see the tests in `tests/issues.rs`):
+/// - `requires_self_dependency_false_positive`: a requirement sharing only the top-level
+///   field with the target (`foo { qux }` vs `foo { bar { baz } }`) keeps the edge.
+/// - `entity_key_partially_covers_target`: the partial key case above keeps the edge, and a
+///   target fully covered by the key (`org { id }`) still skips it and plans a single fetch.
+///
+/// Termination does not depend on this check. It is guaranteed by the growing
+/// `excluded.graph_ids`, the `seen` set and the other edge checks in `find_indirect_paths`.
+/// The check only prunes work, but that pruning matters a lot for performance
+/// (see `recursion_bomb_test`).
 struct RequirementCoverage<'graph> {
     supergraph: &'graph SupergraphState,
     current_type_name: &'graph str,
@@ -1223,20 +1260,23 @@ impl<'graph> RequirementCoverage<'graph> {
         }
     }
 
-    /// If an edge requires the entire target field, resolving the requirement already
-    /// gets us the target without taking the edge. The required fields can be collected
-    /// locally or through another entity move.
+    /// Returns `true` when the requirement contains the whole target field, so the edge
+    /// can be skipped. See [`RequirementCoverage`] for why.
     ///
-    /// Sharing only part of the target is fine:
+    /// Sharing only part of the target keeps the edge:
     ///
     ///   target:      `foo { bar { baz qux } }`
     ///   requirement: `foo { bar { baz } }`
     ///
-    /// The edge is only rejected when the requirement covers the target:
+    /// The edge is only skipped when the requirement covers the target:
     ///
     ///   target:      `foo { bar { baz } }`
     ///   requirement: `foo { bar { baz } }`
     ///
+    /// When unsure, this returns `false`, which only means less pruning, never a wrong plan.
+    /// For example a target fragment is compared against a single requirement field
+    /// (the `(InlineFragment, Field)` arm of `selection_item_covers`), so a fragment whose
+    /// fields are spread over several requirement fields is not seen as covered.
     fn covers_target_field(
         &self,
         requirements: &TypeAwareSelection<'graph>,
