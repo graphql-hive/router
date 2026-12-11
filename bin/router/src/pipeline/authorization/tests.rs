@@ -891,6 +891,52 @@ mod type_authorization {
             "#);
         }
 
+        /// `... on Node` inside a union: `Doc.note`'s own rule counts, not just `Node.note`'s
+        #[test]
+        fn interface_fragment_in_a_union_checks_each_member_field() {
+            let supergraph_data = build_supergraph_data(
+                r#"
+                type Query {
+                  search: [SearchResult!]!
+                }
+
+                interface Node {
+                  id: ID!
+                  note: String
+                }
+
+                type Doc implements Node {
+                  id: ID!
+                  note: String @requiresScopes(scopes: [["a"]])
+                }
+
+                type Img implements Node {
+                  id: ID!
+                  note: String
+                }
+
+                union SearchResult = Doc | Img
+                "#,
+            );
+            let query = "
+              query {
+                search {
+                  ... on Node {
+                    id
+                    note
+                  }
+                }
+              }
+           ";
+
+            let decision = supergraph_data.decide(None, query);
+            insta::assert_snapshot!(decision, @r#"
+            [Modified]
+            Rejected: ["search.<Doc>.note"]
+            Errors:   ["Unauthorized field or type @ search.note"]
+            "#);
+        }
+
         #[test]
         fn allows_union_field_with_all_member_scopes() {
             let supergraph_data = build_supergraph_data(UNION_SCHEMA);

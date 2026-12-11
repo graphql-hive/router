@@ -228,6 +228,37 @@ impl<'exec> DocContext<'exec> {
             type_condition: cond,
             parent_type_name: parent,
         }));
+        let sm = self.schema_metadata;
+        if matches!(decision, FilterDecision::Keep) && !sm.is_object_type(cond) {
+            // `... on Node` inside a `Doc`: the fields are Doc's, with Doc's rules
+            if sm.is_object_type(parent) {
+                let w = self.set(sels, parent, visitor)?;
+                return Ok(self.stop_at_defer(w, deferred));
+            }
+            // `... on Node` inside a union or another interface: one walk per object type it
+            // can be, so a rule on `Doc.note` counts and not just the one on `Node.note`
+            let mut objects: Vec<&'exec str> = sm
+                .possible_types
+                .of(cond)
+                .filter(|t| {
+                    sm.is_object_type(t)
+                        && sm.possible_types.entity_satisfies_type_condition(t, parent)
+                })
+                .collect();
+            if !objects.is_empty() {
+                objects.sort_unstable();
+                let mut out = Walked {
+                    null: NullPropagation::None,
+                    left: false,
+                };
+                for t in objects {
+                    let w = self.fragment(Some(t), sels, parent, deferred, visitor)?;
+                    out.null = out.null.or(w.null);
+                    out.left |= w.left;
+                }
+                return Ok(out);
+            }
+        }
         // one fragment segment between fields, the most specific type of the two
         let segment = match narrowed {
             Some(t) if !self.schema_metadata.is_object_type(cond) => t,
