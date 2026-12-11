@@ -46,9 +46,24 @@ async fn should_negotiate_and_decode_compressed_responses() {
         .with_body(r#""uncompressed""#)
         .create_async()
         .await;
+    let no_content = server
+        .mock("GET", "/plain/no-content")
+        .with_status(204)
+        .with_header("content-encoding", "gzip")
+        .create_async()
+        .await;
+    let empty = server
+        .mock("GET", "/plain/empty-gzip")
+        .with_header("content-encoding", "gzip")
+        .with_header("content-length", "0")
+        .create_async()
+        .await;
     let response = router
         .send_graphql_request(
-            r#"{ decoded: plain(id: "gzip") invalid: plain(id: "invalid-gzip") }"#,
+            r#"{
+                decoded: plain(id: "gzip") invalid: plain(id: "invalid-gzip")
+                noContent: plain(id: "no-content") empty: plain(id: "empty-gzip")
+            }"#,
             None,
             None,
         )
@@ -58,7 +73,7 @@ async fn should_negotiate_and_decode_compressed_responses() {
     let response: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(
         response["data"],
-        json!({"decoded":"compressed", "invalid":null})
+        json!({"decoded":"compressed", "invalid":null, "noContent":null, "empty":null})
     );
     let errors = response["errors"].as_array().unwrap();
     assert_eq!(errors.len(), 1);
@@ -70,6 +85,8 @@ async fn should_negotiate_and_decode_compressed_responses() {
     assert_eq!(errors[0]["extensions"]["http"]["status"], 200);
     compressed.assert_async().await;
     invalid.assert_async().await;
+    no_content.assert_async().await;
+    empty.assert_async().await;
 }
 
 #[ntex::test]

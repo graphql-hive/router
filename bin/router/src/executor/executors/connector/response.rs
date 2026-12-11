@@ -43,6 +43,9 @@ pub(super) async fn read_http_body(
     })
     .await
     .map_err(|_| ConnectorFailure::Timeout)??;
+    if bytes.is_empty() {
+        return Ok((bytes, 0));
+    }
     let encoded_size = bytes.len() as u64;
     let Some(encoding) = headers
         .get(header::CONTENT_ENCODING)
