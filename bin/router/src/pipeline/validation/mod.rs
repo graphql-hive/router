@@ -132,8 +132,11 @@ pub async fn validate_operation_with_cache(
             }
         };
 
-        // the plugins' rules, after the router's own; not cached, they may read the request
-        let view = (!rules.is_empty() && errors.is_empty())
+        // the plugins' rules, after the router's own; not cached, they may read the request.
+        // They run on an invalid operation too, but not one whose fragments spread themselves:
+        // walking it never ends.
+        let cycle = errors.iter().any(|e| e.error_code == "NoFragmentsCycle");
+        let view = (!rules.is_empty() && !cycle)
             .then(|| {
                 OperationView::parsed(
                     doc,
@@ -151,7 +154,10 @@ pub async fn validate_operation_with_cache(
                 rule(&operation, &schema, &mut found);
             }
             if !found.is_empty() {
-                errors = Arc::new(found);
+                // the router's errors first
+                let mut all = errors.to_vec();
+                all.extend(found);
+                errors = Arc::new(all);
             }
         }
 

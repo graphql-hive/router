@@ -336,6 +336,31 @@ mod plugin_operation_filter_e2e_tests {
             .await;
         let message = unknown["errors"][0]["message"].as_str().unwrap();
         assert!(message.contains("nope"), "{unknown}");
+        // and the plugin's follow
+        assert_eq!(
+            unknown["errors"][1]["message"], "first is at most 3",
+            "{unknown}"
+        );
+
+        // fragments that spread themselves under a field: the plugin's rules don't walk them
+        let cycle = router
+            .send_graphql_request(
+                "{ topProducts(first: 9) { ...P } } fragment P on Product { reviews { product { ...P } } }",
+                None,
+                None,
+            )
+            .await
+            .json_body()
+            .await;
+        let errors = cycle["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{cycle}");
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("within itself"),
+            "{cycle}"
+        );
     }
 
     // changes data in on_execute's end: `User.name` to null with an error, `Product.name`
