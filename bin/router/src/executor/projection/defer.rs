@@ -12,7 +12,7 @@ use crate::executor::projection::response::{
 };
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{json_string, DEFER_ATOM, NO_FIELD};
+use crate::fast_exec::program::{json_string, Program, DEFER_ATOM, NO_FIELD};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 
@@ -1193,7 +1193,7 @@ impl<'a> Incremental<'a> {
                     body.extend_from_slice(written);
                     body.extend_from_slice(b",\"path\":");
                     p.at.path_json(&mut body);
-                    write_label(run, &p.at, &mut body);
+                    write_label(run.program, &p.at, &mut body);
                     if data.is_none() {
                         write_null_errors(&p.at, &p.errors, &mut body);
                     } else {
@@ -1224,12 +1224,26 @@ impl<'a> Incremental<'a> {
     }
 
     /// The payload that ends the response early (it timed out): every announced part fails
-    /// with `error`, a JSON object
-    pub(crate) fn fail_pending(&mut self, error: &str) -> Option<Vec<u8>> {
+    /// with `error`, a JSON object, after the errors already in for it. The run is gone, so
+    /// those can't be matched to the selection: each goes with the first part of its fragment
+    /// (the first part when its fragment has none), its path cut to that part's
+    pub(crate) fn fail_pending(&mut self, program: &Program, error: &str) -> Option<Vec<u8>> {
         if self.pending.is_empty() {
             return None;
         }
-        let pending = std::mem::take(&mut self.pending);
+        let mut pending = std::mem::take(&mut self.pending);
+        for b in 0..self.errors.len() {
+            let n = (pending.iter().position(|p| slot(p.at.block) == b)).unwrap_or(0);
+            pending[n].errors.append(&mut self.errors[b]);
+        }
+        for p in &mut pending {
+            let own = p.at.path_values();
+            for e in &mut p.errors {
+                let path = error_path(e).unwrap_or_default();
+                let same = own.iter().zip(path).take_while(|(a, b)| a == b).count();
+                truncate_path(e, same);
+            }
+        }
         let mut body = b"{".to_vec();
         match self.format {
             IncrementalFormat::Spec => {
@@ -1238,9 +1252,9 @@ impl<'a> Incremental<'a> {
                     if n > 0 {
                         body.push(b',');
                     }
-                    body.extend_from_slice(
-                        format!("{{\"id\":\"{}\",\"errors\":[{error}]}}", p.id).as_bytes(),
-                    );
+                    write_id(&mut body, p.id);
+                    write_failed(&mut body, &p.errors, error);
+                    body.push(b'}');
                 }
             }
             IncrementalFormat::Legacy => {
@@ -1251,12 +1265,14 @@ impl<'a> Incremental<'a> {
                     }
                     body.extend_from_slice(b"{\"data\":null,\"path\":");
                     p.at.path_json(&mut body);
-                    body.extend_from_slice(format!(",\"errors\":[{error}]}}").as_bytes());
+                    write_label(program, &p.at, &mut body);
+                    write_failed(&mut body, &p.errors, error);
+                    body.push(b'}');
                 }
             }
         }
         body.push(b']');
-        self.error_count += pending.len();
+        self.error_count += pending.iter().map(|p| p.errors.len() + 1).sum::<usize>();
         write_has_next(&mut body, false);
         body.push(b'}');
         Some(body)
@@ -1305,7 +1321,7 @@ fn write_pending(run: &Run, pending: &[Pending], out: &mut Vec<u8>) {
         write_id(out, p.id);
         out.extend_from_slice(b",\"path\":");
         p.at.path_json(out);
-        write_label(run, &p.at, out);
+        write_label(run.program, &p.at, out);
         out.push(b'}');
     }
     out.push(b']');
@@ -1316,6 +1332,17 @@ fn write_id(out: &mut Vec<u8>, id: u32) {
     out.extend_from_slice(b"{\"id\":\"");
     out.extend_from_slice(itoa::Buffer::new().format(id).as_bytes());
     out.push(b'"');
+}
+
+/// `errors`, then `last`, already JSON
+fn write_failed(out: &mut Vec<u8>, errors: &[GraphQLError], last: &str) {
+    out.extend_from_slice(b",\"errors\":[");
+    for error in errors {
+        let _ = sonic_rs::to_writer(&mut *out, error);
+        out.push(b',');
+    }
+    out.extend_from_slice(last.as_bytes());
+    out.push(b']');
 }
 
 fn write_errors(out: &mut Vec<u8>, errors: &[GraphQLError]) {
@@ -1338,8 +1365,8 @@ fn write_null_errors(i: &Instance, errors: &[GraphQLError], out: &mut Vec<u8>) {
     out.extend_from_slice(b"}]");
 }
 
-fn write_label(run: &Run, i: &Instance, out: &mut Vec<u8>) {
-    if let Some(label) = &run.program.blocks[i.block as usize].label {
+fn write_label(program: &Program, i: &Instance, out: &mut Vec<u8>) {
+    if let Some(label) = &program.blocks[i.block as usize].label {
         out.extend_from_slice(b",\"label\":");
         json_string(out, label);
     }

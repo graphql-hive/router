@@ -2147,7 +2147,7 @@ pub(crate) async fn defer_query_plan(
                         masking.apply(&mut error);
                     }
                     let error = sonic_rs::to_string(&error).unwrap_or_default();
-                    if let Some(body) = incremental.fail_pending(&error) {
+                    if let Some(body) = incremental.fail_pending(&d.program, &error) {
                         counted.store(
                             incremental.error_count,
                             std::sync::atomic::Ordering::Relaxed,

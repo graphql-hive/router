@@ -443,6 +443,45 @@ async fn request_timeout_ends_the_deferred_parts() {
     "#);
 }
 
+/// A timeout keeps the errors a part already has: `reviews` failed before the slow `inStock`
+/// was cut off, so the part ends with both errors, and the legacy format names its label
+#[ntex::test]
+async fn request_timeout_keeps_the_errors_of_the_deferred_parts() {
+    let setup = start_on(
+        "supergraph.graphql",
+        TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/reviews" {
+                    return None;
+                }
+                respond(serde_json::json!({
+                    "data": { "_entities": [{ "reviews": null }] },
+                    "errors": [{ "message": "reviews failed", "path": ["_entities", 0, "reviews"] }]
+                }))
+            })
+            .with_path_delay("/inventory", std::time::Duration::from_millis(3000)),
+        "traffic_shaping:\n  router:\n    request_timeout: 1s\n",
+    )
+    .await;
+    let mut out = Vec::new();
+    for accept in ["multipart/mixed", LEGACY] {
+        let (_, body) = setup
+            .send_raw(
+                r#"{ topProducts(first: 1) { upc ... @defer(label: "slow") { inStock reviews { body } } } }"#,
+                None,
+                accept,
+            )
+            .await;
+        out.extend(multipart_parts(&body).iter().map(Value::to_string));
+    }
+    assert_snapshot!(out.join("\n"), @r#"
+    {"data":{"topProducts":[{"upc":"1"}]},"pending":[{"id":"0","path":["topProducts",0],"label":"slow"}],"hasNext":true}
+    {"completed":[{"id":"0","errors":[{"message":"Unexpected error","path":["topProducts",0],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"reviews","affectedPath":"topProducts.@"}},{"message":"Request timed out","extensions":{"code":"GATEWAY_TIMEOUT"}}]}],"hasNext":false}
+    {"data":{"topProducts":[{"upc":"1"}]},"hasNext":true}
+    {"incremental":[{"data":null,"path":["topProducts",0],"label":"slow","errors":[{"message":"Unexpected error","path":["topProducts",0],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"reviews","affectedPath":"topProducts.@"}},{"message":"Request timed out","extensions":{"code":"GATEWAY_TIMEOUT"}}]}],"hasNext":false}
+    "#);
+}
+
 /// A timeout before the primary part is out is the request's timeout error, as without
 /// `@defer`
 #[ntex::test]
