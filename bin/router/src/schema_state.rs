@@ -7,6 +7,7 @@ use crate::config::{
 };
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
 use crate::executor::executors::http_callback::{CallbackMessage, CallbackSubscriptionsMap};
+use crate::executor::introspection::schema::SchemaWithMetadata;
 use crate::executor::response::graphql_error::GraphQLErrorExtensions;
 use crate::executor::{
     execution::error_masking::ErrorMaskingRuntime,
@@ -25,7 +26,10 @@ use crate::executor::{
 use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::pipeline::query_plan::PlannedQuery;
-use crate::query_planner::{connectors::ConnectorDefinitions, utils::parsing::safe_parse_schema};
+use crate::query_planner::{
+    connectors::ConnectorDefinitions, consumer_schema::ConsumerSchema,
+    utils::parsing::safe_parse_schema,
+};
 use crate::storage::StorageManager;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::utils::resolve_value_or_expression;
@@ -400,15 +404,17 @@ impl RouterSupergraphRuntime {
             );
         }
 
+        // connectors map @inaccessible fields too, so they need types from the unpruned supergraph
+        let connector_schema = connectors.map(|_| {
+            Arc::new(ConsumerSchema::from(snapshot.supergraph_schema.clone()).schema_metadata())
+        });
         let subgraph_executor_map = Arc::new(SubgraphExecutorMap::from_http_endpoint_map(
             &snapshot.planner.supergraph().subgraph_endpoint_map,
-            snapshot
-                .planner
-                .connectors
-                .as_ref()
-                .map(|definitions| ConnectorBuildContext {
+            connectors
+                .zip(connector_schema.as_ref())
+                .map(|(definitions, schema)| ConnectorBuildContext {
                     definitions,
-                    schema: &snapshot.metadata,
+                    schema,
                     document: &snapshot.supergraph_schema,
                     options: &snapshot.options,
                 }),

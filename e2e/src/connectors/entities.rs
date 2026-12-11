@@ -229,6 +229,58 @@ async fn should_dedupe_nested_composite_batch_keys_across_entity_aliases() {
 }
 
 #[ntex::test]
+async fn should_match_inaccessible_id_batch_keys() {
+    let mut server = mockito::Server::new_async().await;
+    let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
+    std::fs::write(
+        supergraph.path(),
+        include_str!("batch.graphql")
+            .replace(
+                "  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
+                "  @link(url: \"https://specs.apollo.dev/inaccessible/v0.2\", for: SECURITY)\n  @link(url: \"https://specs.apollo.dev/connect/v0.3\", for: EXECUTION)",
+            )
+            .replace("code: ID!", "code: ID! @inaccessible")
+            + "\ndirective @inaccessible on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION\n",
+    )
+    .unwrap();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+            supergraph:
+              source: file
+              path: {}
+            error_masking:
+              all:
+                enabled: false
+            "#,
+            supergraph.path().display()
+        ))
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let parcels = server
+        .mock("GET", "/parcels")
+        .with_body(r#"[{"code":1,"depot":{"region":"east"}}]"#)
+        .create_async()
+        .await;
+    let tracking = server
+        .mock("POST", "/tracking")
+        .with_body(r#"[{"code":"1","depot":{"region":"east"},"location":"truck"}]"#)
+        .create_async()
+        .await;
+    let body = router
+        .send_graphql_request("{ parcels { location } }", None, None)
+        .await
+        .string_body()
+        .await;
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body, json!({"data":{"parcels":[{"location":"truck"}]}}));
+    parcels.assert_async().await;
+    tracking.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_report_one_batch_error_for_http_failure() {
     assert_connector_batch_failure(500, "{}", "CONNECTOR_FETCH").await;
 }
