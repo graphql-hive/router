@@ -29,7 +29,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -1361,6 +1361,67 @@ pub async fn wait_until_mock_matched(mock: &Mock) -> Result<(), String> {
         if now.elapsed() > timeout {
             return Err(format!("timeout after {:?}", now.elapsed()));
         }
+    }
+}
+
+/// Holds mock responses until the test lets them through, so tests can order upstream work
+/// without sleeping.
+///
+/// A blocking mock callback (for example a mockito chunked body, which runs on its own thread)
+/// calls the function from [`Gate::waiter`] with a name. That records the arrival and blocks until
+/// the test calls [`Gate::release`] once for every earlier arrival and this one, or drops the
+/// gate. Dropping opens it for good, so a failing test never leaves a mock thread blocked.
+#[derive(Default)]
+pub struct Gate(Arc<GateState>);
+
+#[derive(Default)]
+struct GateState {
+    // arrivals in order and how many of them were released
+    state: Mutex<(Vec<&'static str>, usize)>,
+    released: Condvar,
+    arrived: tokio::sync::Notify,
+}
+
+impl Gate {
+    pub fn waiter(&self) -> impl Fn(&'static str) + Send + Sync + 'static {
+        let gate = self.0.clone();
+        move |name| {
+            let mut state = gate.state.lock().unwrap();
+            let index = state.0.len();
+            state.0.push(name);
+            gate.arrived.notify_one();
+            let _state = gate
+                .released
+                .wait_while(state, |(_, released)| *released <= index)
+                .unwrap();
+        }
+    }
+
+    /// Waits until at least `count` requests arrived and returns all arrivals in order.
+    pub async fn arrivals(&self, count: usize) -> Vec<&'static str> {
+        loop {
+            {
+                let state = self.0.state.lock().unwrap();
+                if state.0.len() >= count {
+                    return state.0.clone();
+                }
+            }
+            self.0.arrived.notified().await;
+        }
+    }
+
+    /// Lets the earliest held arrival through, or the next one to arrive.
+    pub fn release(&self) {
+        self.0.state.lock().unwrap().1 += 1;
+        self.0.released.notify_all();
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.1 = usize::MAX;
+        self.0.released.notify_all();
     }
 }
 

@@ -1,11 +1,8 @@
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::testkit::{some_header_map, ClientResponseExt, TestRouter, TestSubgraphs};
+use crate::testkit::{some_header_map, ClientResponseExt, Gate, TestRouter, TestSubgraphs};
 
 #[ntex::test]
 async fn should_project_root_aliases_and_isolate_headers() {
@@ -452,28 +449,24 @@ async fn should_execute_mutations_in_document_order() {
             error_masking:
               all:
                 enabled: false
-            traffic_shaping:
-              all:
-                request_timeout: 500ms
             "#,
         )
         .with_subgraphs_url(server.url())
         .build()
         .start()
         .await;
-    let order = Arc::new(Mutex::new(Vec::new()));
-    for (path, content_type, body, id, delay) in [
-        ("update", "application/json", r#"{"id":"one"}"#, "one", 350),
-        ("update", "application/json", r#"{"id":"two"}"#, "two", 250),
+    let gate = Gate::default();
+    for (path, content_type, body, id) in [
+        ("update", "application/json", r#"{"id":"one"}"#, "one"),
+        ("update", "application/json", r#"{"id":"two"}"#, "two"),
         (
             "submit",
             "application/x-www-form-urlencoded",
             "id=three+%26",
             "three",
-            0,
         ),
     ] {
-        let order = order.clone();
+        let wait = gate.waiter();
         server
             .mock(
                 "POST",
@@ -482,23 +475,42 @@ async fn should_execute_mutations_in_document_order() {
             .match_header("content-type", content_type)
             .match_body(body)
             .with_chunked_body(move |writer| {
-                std::thread::sleep(Duration::from_millis(delay));
-                order.lock().unwrap().push(id);
+                wait(id);
                 write!(writer, "\"{id}\"")
             })
             .create_async()
             .await;
     }
-    let response = router
-        .send_graphql_request(
-            r#"mutation {
+    // each mutation is held until the previous ones were released, so a concurrent
+    // dispatch shows up as an extra arrival
+    let (response, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(
+            async {
+                router
+                    .send_graphql_request(
+                        r#"mutation {
         a: update(id: "one") b: update(id: "two") c: submit(id: "three &")
     }"#,
-            None,
-            None,
-        )
-        .await;
-    insta::assert_snapshot!(response.json_body_string_pretty().await, @r#"
+                        None,
+                        None,
+                    )
+                    .await
+                    .json_body_string_pretty()
+                    .await
+            },
+            async {
+                let expected = ["one", "two", "three"];
+                for count in 1..=expected.len() {
+                    assert_eq!(gate.arrivals(count).await, expected[..count]);
+                    gate.release();
+                }
+            },
+        ),
+    )
+    .await
+    .expect("mutations did not finish");
+    insta::assert_snapshot!(response, @r#"
     {
       "data": {
         "a": "one",
@@ -507,5 +519,4 @@ async fn should_execute_mutations_in_document_order() {
       }
     }
     "#);
-    assert_eq!(*order.lock().unwrap(), ["one", "two", "three"]);
 }
