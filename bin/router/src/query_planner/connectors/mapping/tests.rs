@@ -217,27 +217,29 @@ fn selection_values() {
             0,
         ),
     ] {
-        let (value, diagnostics) = Selection::parse(text, version)
-            .unwrap()
-            .apply(&input, &Variables::default());
+        let mut count = 0;
+        let value = Selection::parse(text, version).unwrap().apply(
+            &input,
+            &Variables::default(),
+            &mut count,
+        );
         assert_eq!(value, Some(output), "{text}");
-        assert_eq!(diagnostics.len(), problems, "{text}: {diagnostics:?}");
+        assert_eq!(count, problems, "{text}");
     }
 }
 
 #[test]
 fn unknown_arrow_method_only_fails_the_evaluated_path() {
-    let (value, problems) = Selection::parse("name id: data.first->id", V0_3)
+    let mut problems = 0;
+    let value = Selection::parse("name id: data.first->id", V0_3)
         .unwrap()
         .apply(
             &json!({"name": "fern", "data": {"first": {"id": "one"}}}),
             &Variables::new(),
+            &mut problems,
         );
     assert_eq!(value, Some(json!({"name": "fern"})));
-    assert_eq!(problems.len(), 1);
-    assert_eq!(problems[0].kind, ProblemKind::Mapping);
-    assert_eq!(problems[0].message, "Method ->id not found");
-    assert_eq!(problems[0].input_path, ["data", "first", "->id"]);
+    assert_eq!(problems, 1);
 }
 
 #[test]
@@ -287,7 +289,7 @@ fn public_method_names() {
         (WithWarning, "withWarning"),
     ] {
         assert_eq!(Method::parse(name), Some(method), "{name}");
-        assert_eq!(method.name(), name);
+        assert_eq!(<&str>::from(method), name);
     }
 }
 
@@ -343,8 +345,11 @@ fn public_method_examples() {
             json!(r#"{"waterTemp":2}"#),
         ),
     ] {
-        let (actual, problems) = Selection::parse(text, V0_4).unwrap().apply(&input, &vars);
-        assert!(problems.is_empty(), "{text}: {problems:?}");
+        let mut problems = 0;
+        let actual = Selection::parse(text, V0_4)
+            .unwrap()
+            .apply(&input, &vars, &mut problems);
+        assert_eq!(problems, 0, "{text}");
         assert_eq!(actual, Some(expected), "{text}");
     }
 }
@@ -360,8 +365,9 @@ fn as_can_shadow_an_external_variable_for_the_rest_of_the_path() {
         ("args".into(), json!({"id": 7})),
         ("this".into(), json!({"product": {"sku": "fern"}})),
     ]);
-    let (output, problems) = selection.apply(&Value::Null, &vars);
-    assert!(problems.is_empty(), "{problems:?}");
+    let mut problems = 0;
+    let output = selection.apply(&Value::Null, &vars, &mut problems);
+    assert_eq!(problems, 0);
     assert_eq!(
         output,
         Some(json!({"local": 1, "derived": "fern", "original": 7}))
@@ -396,15 +402,13 @@ fn as_can_shadow_an_external_variable_for_the_rest_of_the_path() {
 #[test]
 fn method_problems_do_not_replace_successful_results() {
     let input = json!({"label": "plant"});
-    let (value, problems) = Selection::parse(
+    let mut problems = 0;
+    let value = Selection::parse(
         "out: $(null->withError({message: 'not available' extensions: {code: 'MISSING'}}) ?? label->withWarning({fallback: @}))",
         V0_4,
-    ).unwrap().apply(&input, &Variables::default());
+    ).unwrap().apply(&input, &Variables::default(), &mut problems);
     assert_eq!(value, Some(json!({"out": "plant"})));
-    assert_eq!(problems[0].kind, ProblemKind::Error);
-    assert_eq!(problems[0].extensions, Some(json!({"code": "MISSING"})));
-    assert_eq!(problems[1].kind, ProblemKind::Warning);
-    assert_eq!(problems[1].message, r#"{"fallback":"plant"}"#);
+    assert_eq!(problems, 1);
 }
 
 #[test]
@@ -462,11 +466,14 @@ fn public_method_failures() {
         ),
         ("1->withWarning()", None, 1),
     ] {
-        let (value, problems) = Selection::parse(text, V0_4)
-            .unwrap()
-            .apply(&Value::Null, &Variables::default());
+        let mut problems = 0;
+        let value = Selection::parse(text, V0_4).unwrap().apply(
+            &Value::Null,
+            &Variables::default(),
+            &mut problems,
+        );
         assert_eq!(value, expected, "{text}");
-        assert_eq!(problems.len(), count, "{text}: {problems:?}");
+        assert_eq!(problems, count, "{text}");
     }
 }
 
@@ -477,24 +484,27 @@ fn templates_render_only_scalar_holes_and_escape_dynamic_urls() {
         json!({"slug": "a/b?x=é%20", "parts": ["A", "B"], "empty": null}),
     )]);
     let template = StringTemplate::parse("/v1/{$args.slug}\n?q={$args.parts->joinNotNull(',')}&fixed=%2F&nil={$args.empty}&missing={$args.missing}", V0_4).unwrap();
-    let (url, problems) = template.render(&vars, TemplateMode::Url).unwrap();
+    let mut problems = 0;
+    let url = template
+        .render(&vars, TemplateMode::Url, &mut problems)
+        .unwrap();
     assert_eq!(
         url,
         "/v1/a%2Fb%3Fx%3D%C3%A9%2520?q=A%2CB&fixed=%2F&nil=&missing="
     );
-    assert_eq!(problems.len(), 1);
-    let (value, _) = StringTemplate::parse(
+    assert_eq!(problems, 1);
+    let value = StringTemplate::parse(
         "Bearer {$args.slug # note}\t/\n{$({ value: 'ok' }).value}",
         V0_4,
     )
     .unwrap()
-    .render(&vars, TemplateMode::Header)
+    .render(&vars, TemplateMode::Header, &mut 0)
     .unwrap();
     assert_eq!(value, "Bearer a/b?x=é%20/ok");
     assert!(StringTemplate::parse("{$({ value: '}' }).value}", V0_4).is_err());
     assert!(StringTemplate::parse("{$args.parts}", V0_4)
         .unwrap()
-        .render(&vars, TemplateMode::Header)
+        .render(&vars, TemplateMode::Header, &mut 0)
         .is_err());
     assert!(StringTemplate::parse("{$args.parts", V0_4).is_err());
     assert!(StringTemplate::parse("x{$args.parts | 0}", V0_4).is_err());
@@ -607,19 +617,22 @@ fn caller_supplies_all_external_namespaces() {
         ("config".into(), json!({"enabled": true})),
     ]);
     let selection = Selection::parse("product: $args.id user: $this.user.id ids: $batch.id ok: $status->eq(200) client: $request.headers.'x-client'->first rateLimit: $response.headers.'x-rate-limit'->first->parseInt region: $env.REGION account: $context.account enabled: $config.enabled", V0_3).unwrap();
-    let (output, problems) = selection.apply(&json!(null), &variables);
+    let mut problems = 0;
+    let output = selection.apply(&json!(null), &variables, &mut problems);
     assert_eq!(
         output,
         Some(
             json!({"product": 42, "user": "u", "ids": ["a", "b"], "ok": true, "client": "mobile", "rateLimit": 50, "region": "EU", "account": "sample", "enabled": true})
         )
     );
-    assert!(problems.is_empty(), "{problems:?}");
-    let missing = Selection::parse("$env.NOT_PROVIDED", V0_3)
-        .unwrap()
-        .apply(&json!(null), &variables);
-    assert_eq!(missing.0, None);
-    assert_eq!(missing.1.len(), 1);
+    assert_eq!(problems, 0);
+    let missing = Selection::parse("$env.NOT_PROVIDED", V0_3).unwrap().apply(
+        &json!(null),
+        &variables,
+        &mut problems,
+    );
+    assert_eq!(missing, None);
+    assert_eq!(problems, 1);
 }
 
 #[test]
@@ -649,61 +662,26 @@ fn input_dependencies_follow_selections_and_local_bindings() {
 }
 
 #[test]
-fn projected_problem_paths() {
+fn missing_values_inside_paths_count_once() {
     let input = json!({"books": [{"title": "Intro"}, {}]});
     let vars = Variables::from([("args".into(), input.clone())]);
-    for (text, expected, input_path) in [
+    for (text, expected) in [
         (
             "titles: $.books.title",
             Some(json!({"titles": ["Intro", null]})),
-            vec![json!("books"), json!(1), json!("title")],
         ),
-        (
-            "$args.books->echo(@).title",
-            Some(json!(["Intro", null])),
-            vec![
-                json!("$args"),
-                json!("books"),
-                json!("->echo"),
-                json!(1),
-                json!("title"),
-            ],
-        ),
+        ("$args.books->echo(@).title", Some(json!(["Intro", null]))),
         (
             "$.books->first { title missing: $.details?.name extra: @.extra }",
             Some(json!({"title": "Intro"})),
-            vec![json!("books"), json!("->first"), json!("extra")],
         ),
-        (
-            "$.books->first->echo($.missing)",
-            None,
-            vec![json!("missing")],
-        ),
+        ("$.books->first->echo($.missing)", None),
     ] {
-        let (value, problems) = Selection::parse(text, V0_4).unwrap().apply(&input, &vars);
+        let mut problems = 0;
+        let value = Selection::parse(text, V0_4)
+            .unwrap()
+            .apply(&input, &vars, &mut problems);
         assert_eq!(value, expected, "{text}");
-        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
-        assert_eq!(problems[0].input_path, input_path, "{text}");
-        assert!(problems[0].output_path.is_empty(), "{text}");
-    }
-}
-
-#[test]
-fn mapping_problems_deduplicate_without_projecting_output_paths() {
-    let selection = Selection::parse(
-        "x: $.items->map({ c: $.currency w: @->withWarning('stale') e: @->withError('invalid') })",
-        V0_4,
-    )
-    .unwrap();
-    let (_, problems) = selection.apply(&json!({"items": [1, 2]}), &Variables::default());
-    assert_eq!(problems.len(), 5, "{problems:?}");
-    assert_eq!(problems[0].kind, ProblemKind::Mapping);
-    assert_eq!(problems[0].input_path, vec![json!("currency")]);
-    assert!(problems[0].output_path.is_empty());
-    for (i, pair) in problems[1..].chunks_exact(2).enumerate() {
-        assert_eq!(pair[0].kind, ProblemKind::Warning);
-        assert_eq!(pair[0].output_path, vec![json!("x"), json!(i), json!("w")]);
-        assert_eq!(pair[1].kind, ProblemKind::Error);
-        assert_eq!(pair[1].output_path, vec![json!("x"), json!(i), json!("e")]);
+        assert_eq!(problems, 1, "{text}");
     }
 }

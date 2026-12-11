@@ -11,7 +11,7 @@ mod tests;
 use serde_json::Value;
 
 use super::ConnectVersion;
-pub use eval::{Problem, ProblemKind, Variables};
+pub use eval::Variables;
 pub(crate) use methods::scalar_string;
 pub use parser::ParseError;
 pub use shape::{OutputShape, VariablePath};
@@ -113,9 +113,5 @@ enum Method {
 impl Method {
     fn parse(name: &str) -> Option<Self> {
         name.parse().ok()
-    }
-
-    fn name(self) -> &'static str {
-        self.into()
     }
 }

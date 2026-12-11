@@ -7,13 +7,11 @@ use serde_json::{json, Value};
 
 use crate::query_planner::connectors::{
     mapping::{
-        has_dot_segments, scalar_string, validate_http_origin, RenderError, Selection,
-        StringTemplate, TemplateMode, Variables, URL_COMPONENT,
+        has_dot_segments, scalar_string, validate_http_origin, Selection, TemplateMode, Variables,
+        URL_COMPONENT,
     },
     ConnectHttp, Header, HeaderValue as ConnectorHeader, SourceHttp,
 };
-
-use super::evaluate;
 
 const FORM: MediaType<'static> = MediaType::new(names::APPLICATION, names::x_::WWW_FORM_URLENCODED);
 
@@ -39,7 +37,8 @@ pub(super) fn build(
                 }
             }
             ConnectorHeader::Value(value) => {
-                let text = render(value, vars, TemplateMode::Header, count)
+                let text = value
+                    .render(vars, TemplateMode::Header, count)
                     .map_err(|err| format!("rendering connector header {name}: {err}"))?;
                 let value = HeaderValue::try_from(text)
                     .map_err(|err| format!("invalid connector header {name}: {err}"))?;
@@ -57,7 +56,7 @@ pub(super) fn build(
             .ok()
             .and_then(|value| MediaType::parse(value).ok())
             .is_some_and(|media| media.essence() == FORM);
-        match evaluate(selection, &json!({}), vars, count) {
+        match selection.apply(&json!({}), vars, count) {
             Some(value) if is_form => form(&value)?.into_bytes(),
             Some(value) => serde_json::to_vec(&value)
                 .map_err(|err| format!("encoding JSON request body: {err}"))?,
@@ -77,19 +76,6 @@ pub(super) fn build(
     Ok(request)
 }
 
-fn render(
-    template: &StringTemplate,
-    vars: &Variables<'_>,
-    mode: TemplateMode,
-    count: &mut usize,
-) -> Result<String, RenderError> {
-    let (value, problems) = template
-        .render(vars, mode)
-        .inspect_err(|err| *count += err.problem_count())?;
-    *count += problems.len();
-    Ok(value)
-}
-
 fn uri(
     source: Option<&SourceHttp>,
     override_url: Option<&Uri>,
@@ -97,13 +83,17 @@ fn uri(
     vars: &Variables<'_>,
     count: &mut usize,
 ) -> Result<Uri, String> {
-    let connect_url = render(&connect.url, vars, TemplateMode::Url, count)
+    let connect_url = connect
+        .url
+        .render(vars, TemplateMode::Url, count)
         .map_err(|err| format!("rendering connect URL: {err}"))?;
     let connect_url = connect_url.split('#').next().unwrap_or_default();
     let base = if let Some(override_url) = override_url {
         override_url.clone()
     } else if let Some(source) = source {
-        let base = render(&source.base_url, vars, TemplateMode::SourceUrl, count)
+        let base = source
+            .base_url
+            .render(vars, TemplateMode::SourceUrl, count)
             .map_err(|err| format!("rendering source base URL: {err}"))?;
         let uri = base
             .split('#')
@@ -171,7 +161,7 @@ fn path_segments(
     vars: &Variables<'_>,
     count: &mut usize,
 ) -> Result<(), &'static str> {
-    if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars, count)) {
+    if let Some(value) = sel.and_then(|sel| sel.apply(&json!({}), vars, count)) {
         for segment in value.as_array().ok_or("http.path must return an array")? {
             if !path.ends_with('/') {
                 path.push('/');
@@ -195,7 +185,7 @@ fn query_params(
     vars: &Variables<'_>,
     count: &mut usize,
 ) -> Result<(), &'static str> {
-    if let Some(value) = sel.and_then(|sel| evaluate(sel, &json!({}), vars, count)) {
+    if let Some(value) = sel.and_then(|sel| sel.apply(&json!({}), vars, count)) {
         for (key, value) in value
             .as_object()
             .ok_or("http.queryParams must return an object")?
@@ -250,7 +240,9 @@ fn form(value: &Value) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query_planner::connectors::{ConnectVersion, ConnectorHttpMethod};
+    use crate::query_planner::connectors::{
+        mapping::StringTemplate, ConnectVersion, ConnectorHttpMethod,
+    };
     use http::HeaderName;
 
     #[test]

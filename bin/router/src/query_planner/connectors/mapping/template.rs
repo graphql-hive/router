@@ -2,7 +2,7 @@ use http::{uri::PathAndQuery, Uri};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::Value;
 
-use super::{methods::scalar_string, ConnectVersion, ParseError, Problem, Selection, Variables};
+use super::{methods::scalar_string, ConnectVersion, ParseError, Selection, Variables};
 
 pub(crate) const URL_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -64,13 +64,6 @@ pub enum TemplateMode {
 pub struct RenderError {
     pub offset: usize,
     pub reason: &'static str,
-    problem_count: usize,
-}
-
-impl RenderError {
-    pub(crate) fn problem_count(&self) -> usize {
-        self.problem_count
-    }
 }
 
 impl StringTemplate {
@@ -239,25 +232,24 @@ impl StringTemplate {
 
     /// Renders the template using only the supplied variables. Null and missing values become
     /// empty strings. The caller must validate the assembled URL or header before using it.
+    /// Adds the number of mapping problems hit along the way to `problems`.
     pub fn render(
         &self,
         variables: &Variables<'_>,
         mode: TemplateMode,
-    ) -> Result<(String, Vec<Problem>), RenderError> {
+        problems: &mut usize,
+    ) -> Result<String, RenderError> {
         let mut output = String::new();
-        let mut problems = Vec::new();
         for (index, part) in self.parts.iter().enumerate() {
             let rendered;
             let (text, encoding) = match part {
                 Part::Text(text) => (text, CONSTANT),
                 Part::Expression { start, selection } => {
-                    let (value, diagnostics) = selection.apply(&Value::Null, variables);
-                    problems.extend(diagnostics);
+                    let value = selection.apply(&Value::Null, variables, problems);
                     rendered = scalar_string(value.as_ref().unwrap_or(&Value::Null)).map_err(
                         |reason| RenderError {
                             offset: *start,
                             reason,
-                            problem_count: problems.len(),
                         },
                     )?;
                     (&rendered, URL_COMPONENT)
@@ -273,7 +265,7 @@ impl StringTemplate {
                 _ => output.extend(utf8_percent_encode(text, encoding)),
             }
         }
-        Ok((output, problems))
+        Ok(output)
     }
 }
 
