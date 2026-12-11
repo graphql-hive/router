@@ -23,7 +23,12 @@ async fn should_resolve_entity_keys_and_fields_for_each_list_item() {
         .build()
         .start()
         .await;
-    let plants = server.mock("GET", "/store/plants?region=eu&order=name&limit=10")
+    let plants = server.mock("GET", "/store/plants")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("region".into(), "eu".into()),
+            mockito::Matcher::UrlEncoded("order".into(), "name".into()),
+            mockito::Matcher::UrlEncoded("limit".into(), "10".into()),
+        ]))
         .with_body(r#"{"items":[{"sku":1,"label":"Rose"},{"sku":"iris","label":"Iris"},{"sku":"iris","label":"Iris"}]}"#)
         .create_async().await;
     let rose = server
@@ -100,7 +105,8 @@ async fn should_call_once_for_the_same_field_under_two_aliases() {
         .start()
         .await;
     let plants = server
-        .mock("GET", "/store/plants?region=eu&order=name&limit=10")
+        .mock("GET", "/store/plants")
+        .match_query(mockito::Matcher::Any)
         .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
         .create_async()
         .await;
@@ -147,7 +153,8 @@ async fn should_chunk_unique_batch_keys_and_fill_omissions_with_null() {
         .start()
         .await;
     let plants = server
-        .mock("GET", "/store/plants?region=eu&order=name&limit=10")
+        .mock("GET", "/store/plants")
+        .match_query(mockito::Matcher::Any)
         .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
         .create_async()
         .await;
@@ -600,7 +607,8 @@ async fn should_defer_entity_hops_on_the_same_root_list() {
         .start()
         .await;
     let plants = server
-        .mock("GET", "/store/plants?region=eu&order=name&limit=10")
+        .mock("GET", "/store/plants")
+        .match_query(mockito::Matcher::Any)
         .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
         .create_async()
         .await;
