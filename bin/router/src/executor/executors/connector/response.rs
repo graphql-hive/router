@@ -158,7 +158,7 @@ impl ConnectorExecutor {
         }
         info.shift_remove("service");
         info.shift_remove("affectedPath");
-        error.extensions.service_name = Some(self.service.clone());
+        error.extensions.service_name = Some(self.subgraph.clone());
         error.extensions.extensions = info
             .into_iter()
             .map(|(name, value)| (name, sonic_rs::to_value(&value).expect("JSON value")))
