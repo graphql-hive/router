@@ -59,6 +59,9 @@ pub struct Program {
     /// (request, block): the requests a block's part waits for. A request in no pair is the
     /// primary part's.
     pub block_requests: Box<[(u32, u32)]>,
+    /// Where the names of the written fields authorization or a plugin's filter took out
+    /// start in the planned text, sorted. The actual cost leaves them out.
+    pub masked: Box<[u32]>,
 }
 
 /// Condition atoms from this variable id up are `@defer` blocks (`id - DEFER_ATOM`): the
@@ -631,6 +634,7 @@ pub fn build_for(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool, defer:
         guesses += c.keys.len() as u32 + 1;
     }
     Program {
+        masked: Box::default(),
         guesses,
         widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
         classes,

@@ -256,6 +256,7 @@ pub fn compile_actual_subgraph_cost_plan(
                 root_type_name,
                 false,
                 supergraph_state,
+                &[],
             )),
         };
     };
@@ -272,7 +273,14 @@ pub fn compile_actual_subgraph_cost_plan(
                 .map(|ty| {
                     let plan = CompiledEntityTypePlan {
                         type_cost: demand_control_definition_cost(supergraph_state, ty),
-                        selections: doc_set_plan(doc, &[field.set], ty, false, supergraph_state),
+                        selections: doc_set_plan(
+                            doc,
+                            &[field.set],
+                            ty,
+                            false,
+                            supergraph_state,
+                            &[],
+                        ),
                     };
                     (ty.to_string(), plan)
                 })
@@ -477,12 +485,23 @@ pub fn compile_actual_response_shape_cost_plan_from_doc(
     operation_name: Option<&str>,
     root_type_name: &str,
     supergraph_state: &SupergraphState,
+    // name positions of the fields authorization or a plugin's filter took out, sorted
+    masked: &[u32],
 ) -> CompiledResponseShapeActualCostPlan {
     let root = doc
         .ops
         .iter()
         .find(|op| operation_name.is_none() || op.name == operation_name)
-        .map(|op| doc_set_plan(doc, &[op.set], root_type_name, true, supergraph_state))
+        .map(|op| {
+            doc_set_plan(
+                doc,
+                &[op.set],
+                root_type_name,
+                true,
+                supergraph_state,
+                masked,
+            )
+        })
         .unwrap_or_default();
     CompiledResponseShapeActualCostPlan { root }
 }
@@ -502,11 +521,13 @@ fn doc_set_plan(
     parent: &str,
     root: bool,
     supergraph_state: &SupergraphState,
+    // name positions of fields taken out (`Program::masked`), sorted
+    masked: &[u32],
 ) -> CompiledSelectionSetActualCostPlan {
     let mut fields: DocFields = Vec::new();
     let mut fragments: DocFragments = Vec::new();
     for &set in sets {
-        gather(doc, set, parent, root, &mut fields, &mut fragments);
+        gather(doc, set, parent, root, &mut fields, &mut fragments, masked);
     }
     let mut items = Vec::with_capacity(fields.len() + fragments.len());
     for (key, conditions, merged) in fields {
@@ -520,13 +541,13 @@ fn doc_set_plan(
             arguments.iter().map(|a| (a.name, &a.value)),
             conditions,
             supergraph_state,
-            |ty| doc_set_plan(doc, &child_sets, ty, false, supergraph_state),
+            |ty| doc_set_plan(doc, &child_sets, ty, false, supergraph_state, masked),
         )));
     }
     for (condition, sets) in fragments {
         items.push(CompiledSelectionItemActualCostPlan::InlineFragment(
             fragment_plan(parent, condition, supergraph_state, |ty| {
-                doc_set_plan(doc, &sets, ty, false, supergraph_state)
+                doc_set_plan(doc, &sets, ty, false, supergraph_state, masked)
             }),
         ));
     }
@@ -540,6 +561,7 @@ fn gather<'d>(
     root: bool,
     fields: &mut DocFields<'d>,
     fragments: &mut DocFragments<'d>,
+    masked: &[u32],
 ) {
     for &sel in doc.set(set) {
         let Some(conditions) = doc_conditions(doc, doc.sel_dirs(sel)) else {
@@ -549,6 +571,11 @@ fn gather<'d>(
             DocSel::Field(i) => {
                 let field = &doc.fields[i as usize];
                 if root && (field.name == "__schema" || field.name == "__type") {
+                    continue;
+                }
+                // authorization or a plugin's filter took it out: nothing comes back to count
+                let at = (field.name.as_ptr() as usize - doc.src.as_ptr() as usize) as u32;
+                if masked.binary_search(&at).is_ok() {
                     continue;
                 }
                 let key = field.alias.unwrap_or(field.name);
@@ -575,7 +602,7 @@ fn gather<'d>(
         };
         // a fragment's own conditions aren't counted, like for the normalized operation
         match condition.filter(|c| *c != parent) {
-            None => gather(doc, inner, parent, root, fields, fragments),
+            None => gather(doc, inner, parent, root, fields, fragments, masked),
             Some(c) => match fragments.iter_mut().find(|(t, _)| *t == c) {
                 Some((_, sets)) => sets.push(inner),
                 None => fragments.push((c, vec![inner])),
@@ -821,7 +848,7 @@ mod tests {
         query: &str,
     ) -> super::CompiledResponseShapeActualCostPlan {
         let doc = crate::query_planner::planner::doc::parse(query).unwrap();
-        compile_actual_response_shape_cost_plan_from_doc(&doc, None, "Query", supergraph)
+        compile_actual_response_shape_cost_plan_from_doc(&doc, None, "Query", supergraph, &[])
     }
 
     /// The actual cost of `query` for one `Book` and one `Magazine`, with the client's operation
@@ -910,6 +937,36 @@ mod tests {
         ] {
             assert_eq!(response_shape_cost(query), plain, "{query}");
         }
+    }
+
+    /// A field authorization or a plugin's filter took out costs nothing, whatever comes back
+    #[test]
+    fn response_shape_leaves_out_masked_fields() {
+        let supergraph = read_supergraph_state(FIXTURE);
+        let query = "{ products { dimensions { size } } }";
+        let doc = crate::query_planner::planner::doc::parse(query).unwrap();
+        let cost = |masked: &[u32]| {
+            let plan = compile_actual_response_shape_cost_plan_from_doc(
+                &doc,
+                None,
+                "Query",
+                &supergraph,
+                masked,
+            );
+            let json: sonic_rs::Value = sonic_rs::from_str(
+                r#"{"products":[{"__typename":"Book","dimensions":{"size":"1"}}]}"#,
+            )
+            .unwrap();
+            estimate_actual_response_shape_cost_with_compiled_plan(
+                &plan,
+                &Value::from(json.as_ref()),
+                &None,
+                &supergraph,
+            )
+        };
+        let all = cost(&[]);
+        let without = cost(&[query.find("dimensions").unwrap() as u32]);
+        assert!(without < all, "{without} vs {all}");
     }
 
     /// A `@fromContext` request sent in waves answers under `_entities_0`, `_entities_1`, ...:

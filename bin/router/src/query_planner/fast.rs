@@ -192,6 +192,12 @@ impl<'s> FastSchema<'s> {
         }
         let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
         let mut program = crate::fast_exec::build_for(s, &p, &requests, reuse, defer);
+        let mut masked: Vec<u32> = (op.fields.iter().zip(&op.masked))
+            .filter(|(_, &out)| out)
+            .map(|(f, _)| f.name_span.0)
+            .collect();
+        masked.sort_unstable();
+        program.masked = masked.into();
         if let Some((name, config)) = forwarded {
             name_requests(&mut program, name, config);
         }
@@ -976,6 +982,34 @@ mod tests {
             let plan = plan.into_executable();
             assert!(plan.schedule().fetch_count() > 0, "{operation}");
         }
+    }
+
+    // what authorization took out is where its name starts in the text, for the actual cost
+    #[test]
+    fn program_lists_the_masked_fields() {
+        let path = "fixture/tests/abstract-types.supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = FastSchema::new(&sdl).unwrap();
+        let query = "{ products { id dimensions { size } } }";
+        let deny = |ty: &str, field: Option<&str>| ty == "ProductDimension" && field.is_none();
+        let program = fast
+            .program(
+                query,
+                None,
+                None,
+                false,
+                0,
+                |_| usize::MAX,
+                Some(&deny),
+                &[],
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            &*program.masked,
+            &[query.find("dimensions").unwrap() as u32]
+        );
     }
 
     #[test]

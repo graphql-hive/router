@@ -284,6 +284,7 @@ impl DemandControlRuntime {
                     operation_name,
                     root_type_name,
                     supergraph_state,
+                    &program.masked,
                 ),
             )
         };
