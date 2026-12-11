@@ -32,7 +32,7 @@ const CONSTANT: &AsciiSet = &URL_COMPONENT
 
 /// A parsed URL or header value with JSONSelection expressions in braces.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StringTemplate {
+pub(crate) struct StringTemplate {
     parts: Vec<Part>,
     static_url_origin: bool,
 }
@@ -51,7 +51,7 @@ enum Part {
 
 /// Determines how template values are encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TemplateMode {
+pub(crate) enum TemplateMode {
     Url,
     /// Leaves the leading expression unencoded so it can supply the source URL origin.
     SourceUrl,
@@ -61,14 +61,14 @@ pub enum TemplateMode {
 /// A template expression evaluated to a value that cannot be rendered as a string.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{reason} in template expression at byte {offset}")]
-pub struct RenderError {
-    pub offset: usize,
-    pub reason: &'static str,
+pub(crate) struct RenderError {
+    pub(crate) offset: usize,
+    pub(crate) reason: &'static str,
 }
 
 impl StringTemplate {
     /// Parses the template and each embedded selection for the specified Connect version.
-    pub fn parse(source: &str, version: ConnectVersion) -> Result<Self, ParseError> {
+    pub(crate) fn parse(source: &str, version: ConnectVersion) -> Result<Self, ParseError> {
         let mut offset = 0;
         let mut parts = Vec::new();
         while let Some(open) = source[offset..].find('{') {
@@ -119,7 +119,7 @@ impl StringTemplate {
     }
 
     /// Iterates over the embedded selections in order of appearance.
-    pub fn expressions(&self) -> impl Iterator<Item = &Selection> {
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &Selection> {
         self.parts.iter().filter_map(|part| match part {
             Part::Expression { selection, .. } => Some(selection),
             Part::Text(_) => None,
@@ -233,7 +233,7 @@ impl StringTemplate {
     /// Renders the template using only the supplied variables. Null and missing values become
     /// empty strings. The caller must validate the assembled URL or header before using it.
     /// Adds the number of mapping problems hit along the way to `problems`.
-    pub fn render(
+    pub(crate) fn render(
         &self,
         variables: &Variables<'_>,
         mode: TemplateMode,

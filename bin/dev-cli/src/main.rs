@@ -5,7 +5,6 @@ use hive_router::executor::introspection::schema::SchemaWithMetadata;
 use hive_router::executor::projection::plan::ProjectionPlan;
 use hive_router::query_planner::ast::normalization::normalize_operation;
 use hive_router::query_planner::ast::operation::OperationDefinition;
-use hive_router::query_planner::connectors::expand::SupergraphDocument;
 use hive_router::query_planner::consumer_schema::ConsumerSchema;
 use hive_router::query_planner::graph::Graph;
 use hive_router::query_planner::graph::PlannerOverrideContext;
@@ -16,7 +15,7 @@ use hive_router::query_planner::planner::plan_nodes::planning::QueryPlan;
 use hive_router::query_planner::planner::tree::query_tree::QueryTree;
 use hive_router::query_planner::planner::walker::walk_operation;
 use hive_router::query_planner::planner::{Planner, QueryPlannerOptions};
-use hive_router::query_planner::state::supergraph_state::SupergraphState;
+use hive_router::query_planner::state::supergraph_state::{SchemaDocument, SupergraphState};
 use hive_router::query_planner::utils::cancellation::CancellationToken;
 use hive_router::query_planner::utils::parsing::parse_operation;
 use hive_router::query_planner::utils::parsing::parse_schema;
@@ -241,7 +240,7 @@ fn get_operation(operation_path: &str, supergraph: &SupergraphState) -> Operatio
     operation.clone()
 }
 
-fn prepare_supergraph_state(parsed_schema: &SupergraphDocument) -> SupergraphState {
+fn prepare_supergraph_state(parsed_schema: &SchemaDocument) -> SupergraphState {
     Planner::prepare_supergraph_state(parsed_schema)
         .expect("failed to load connectors")
         .0

@@ -235,7 +235,7 @@ fn unknown_arrow_method_only_fails_the_evaluated_path() {
         .unwrap()
         .apply(
             &json!({"name": "fern", "data": {"first": {"id": "one"}}}),
-            &Variables::new(),
+            &Variables::default(),
             &mut problems,
         );
     assert_eq!(value, Some(json!({"name": "fern"})));

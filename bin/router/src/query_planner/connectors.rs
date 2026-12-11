@@ -11,11 +11,11 @@ use serde::{de::DeserializeOwned, Deserialize};
 
 use super::{
     federation_spec::join_directive::JoinDirectiveDirective,
-    state::supergraph_state::SupergraphState,
+    state::supergraph_state::{SchemaDocument, SupergraphState},
 };
 
-pub mod expand;
-pub mod mapping;
+pub(crate) mod expand;
+pub(crate) mod mapping;
 use mapping::{Selection, StringTemplate, UrlKind};
 
 const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
@@ -23,7 +23,7 @@ const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
 type Literal<'a> = Value<'a, String>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectVersion {
+pub(crate) enum ConnectVersion {
     V0_1,
     V0_2,
     V0_3,
@@ -33,25 +33,25 @@ pub enum ConnectVersion {
 #[derive(Debug)]
 pub struct ConnectorDefinitions {
     /// Connector declarations keyed by the value of `join__Graph`, not the original subgraph name.
-    pub graphs: HashMap<String, ConnectorGraph>,
+    pub(crate) graphs: HashMap<String, ConnectorGraph>,
     /// Synthetic service name to its original declaration and derived key.
-    pub synthetic: std::collections::BTreeMap<String, expand::SyntheticSubgraph>,
+    pub(crate) synthetic: std::collections::BTreeMap<String, expand::SyntheticSubgraph>,
 }
 
 #[derive(Debug)]
-pub struct ConnectorGraph {
-    pub subgraph: String,
-    pub version: ConnectVersion,
+pub(crate) struct ConnectorGraph {
+    pub(crate) subgraph: String,
+    pub(crate) version: ConnectVersion,
     connect_directive: String,
     source_directive: String,
-    pub sources: HashMap<String, Arc<Source>>,
-    pub connectors: Vec<Arc<Connector>>,
+    pub(crate) sources: HashMap<String, Arc<Source>>,
+    pub(crate) connectors: Vec<Arc<Connector>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct ConnectorPosition {
-    pub type_name: String,
-    pub field_name: Option<String>,
+pub(crate) struct ConnectorPosition {
+    pub(crate) type_name: String,
+    pub(crate) field_name: Option<String>,
 }
 
 fn connector_coordinate(
@@ -67,15 +67,15 @@ fn connector_coordinate(
 }
 
 #[derive(Debug)]
-pub struct Connector {
-    pub position: ConnectorPosition,
-    pub source: Option<String>,
-    pub selection: Selection,
-    pub entity: bool,
-    pub http: Option<ConnectHttp>,
-    pub batch: Option<Batch>,
-    pub errors: Option<Errors>,
-    pub is_success: Option<Selection>,
+pub(crate) struct Connector {
+    pub(crate) position: ConnectorPosition,
+    pub(crate) source: Option<String>,
+    pub(crate) selection: Selection,
+    pub(crate) entity: bool,
+    pub(crate) http: Option<ConnectHttp>,
+    pub(crate) batch: Option<Batch>,
+    pub(crate) errors: Option<Errors>,
+    pub(crate) is_success: Option<Selection>,
 }
 
 impl Connector {
@@ -100,30 +100,30 @@ impl Connector {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[serde(bound(deserialize = "S: DeserializeOwned, T: DeserializeOwned"))]
-pub struct Source<S = Selection, T = StringTemplate> {
-    pub name: String,
+pub(crate) struct Source<S = Selection, T = StringTemplate> {
+    pub(crate) name: String,
     #[serde(deserialize_with = "deserialize_object")]
-    pub http: SourceHttp<S, T>,
+    pub(crate) http: SourceHttp<S, T>,
     #[serde(default, deserialize_with = "deserialize_optional_object")]
-    pub errors: Option<Errors<S>>,
-    pub is_success: Option<S>,
+    pub(crate) errors: Option<Errors<S>>,
+    pub(crate) is_success: Option<S>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[serde(bound(deserialize = "S: DeserializeOwned, T: DeserializeOwned"))]
-pub struct SourceHttp<S = Selection, T = StringTemplate> {
+pub(crate) struct SourceHttp<S = Selection, T = StringTemplate> {
     #[serde(rename = "baseURL")]
-    pub base_url: T,
-    pub path: Option<S>,
-    pub query_params: Option<S>,
+    pub(crate) base_url: T,
+    pub(crate) path: Option<S>,
+    pub(crate) query_params: Option<S>,
     #[serde(default, deserialize_with = "deserialize_headers")]
-    pub headers: Vec<Header<T>>,
+    pub(crate) headers: Vec<Header<T>>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ConnectorHttpMethod {
+pub(crate) enum ConnectorHttpMethod {
     Get,
     Post,
     Put,
@@ -148,13 +148,13 @@ impl From<ConnectorHttpMethod> for http::Method {
     try_from = "ConnectHttpArguments<S, T>",
     bound(deserialize = "S: DeserializeOwned, T: DeserializeOwned")
 )]
-pub struct ConnectHttp<S = Selection, T = StringTemplate> {
-    pub method: ConnectorHttpMethod,
-    pub url: T,
-    pub path: Option<S>,
-    pub query_params: Option<S>,
-    pub body: Option<S>,
-    pub headers: Vec<Header<T>>,
+pub(crate) struct ConnectHttp<S = Selection, T = StringTemplate> {
+    pub(crate) method: ConnectorHttpMethod,
+    pub(crate) url: T,
+    pub(crate) path: Option<S>,
+    pub(crate) query_params: Option<S>,
+    pub(crate) body: Option<S>,
+    pub(crate) headers: Vec<Header<T>>,
 }
 
 #[derive(Deserialize)]
@@ -213,13 +213,13 @@ impl<S, T> TryFrom<ConnectHttpArguments<S, T>> for ConnectHttp<S, T> {
     try_from = "HeaderArguments<T>",
     bound(deserialize = "T: DeserializeOwned")
 )]
-pub struct Header<T = StringTemplate> {
-    pub name: HeaderName,
-    pub value: HeaderValue<T>,
+pub(crate) struct Header<T = StringTemplate> {
+    pub(crate) name: HeaderName,
+    pub(crate) value: HeaderValue<T>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HeaderValue<T = StringTemplate> {
+pub(crate) enum HeaderValue<T = StringTemplate> {
     From(HeaderName),
     Value(T),
 }
@@ -307,15 +307,15 @@ fn deserialize_optional_object<'de, T: DeserializeOwned, D: serde::Deserializer<
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Batch {
-    pub max_size: Option<i32>,
+pub(crate) struct Batch {
+    pub(crate) max_size: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Errors<S = Selection> {
-    pub message: Option<S>,
-    pub extensions: Option<S>,
+pub(crate) struct Errors<S = Selection> {
+    pub(crate) message: Option<S>,
+    pub(crate) extensions: Option<S>,
 }
 
 #[derive(Deserialize)]
@@ -453,8 +453,8 @@ fn parse_template(
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("invalid connector declaration at {coordinate}: {reason}")]
 pub struct ConnectorLoadError {
-    pub coordinate: String,
-    pub reason: String,
+    pub(crate) coordinate: String,
+    pub(crate) reason: String,
 }
 
 struct ConnectLink {
@@ -523,8 +523,8 @@ impl ConnectLink {
 }
 
 impl ConnectorDefinitions {
-    pub fn from_supergraph(
-        document: &expand::SupergraphDocument,
+    pub(crate) fn from_supergraph(
+        document: &SchemaDocument,
     ) -> Result<Option<Self>, ConnectorLoadError> {
         let schema_directives = document.definitions.iter().filter_map(|def| match def {
             Definition::SchemaDefinition(schema) => Some(schema.directives.as_slice()),

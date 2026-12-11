@@ -9,18 +9,14 @@ use super::{Coalesce, Expr, Head, Member, Selection, Step};
 /// Values supplied by the caller for named Connector variables, without their `$` prefix.
 /// Evaluation never accesses the environment or request data directly.
 #[derive(Clone, Default)]
-pub struct Variables<'a>(HashMap<String, Cow<'a, Value>>);
+pub(crate) struct Variables<'a>(HashMap<String, Cow<'a, Value>>);
 
 impl<'a> Variables<'a> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&mut self, name: String, value: Value) {
+    pub(crate) fn insert(&mut self, name: String, value: Value) {
         self.0.insert(name, Cow::Owned(value));
     }
 
-    pub fn insert_borrowed(&mut self, name: String, value: &'a Value) {
+    pub(crate) fn insert_borrowed(&mut self, name: String, value: &'a Value) {
         self.0.insert(name, Cow::Borrowed(value));
     }
 
@@ -40,7 +36,7 @@ impl<const N: usize> From<[(String, Value); N]> for Variables<'_> {
 impl Selection {
     /// Evaluates this selection. Missing output is `None`, distinct from JSON null. Adds the
     /// number of mapping problems hit along the way to `problems`.
-    pub fn apply(
+    pub(crate) fn apply(
         &self,
         input: &Value,
         variables: &Variables<'_>,
