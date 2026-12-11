@@ -232,11 +232,11 @@ fn defer_with_include_keeps_the_include() -> Result<(), Box<dyn Error>> {
 
     [0] products
       out
-        { topProducts { upc ... on Product @include(if: $i) { __typename upc } } }
-      vars
-        $i
+        { topProducts { upc __typename } }
 
     [1] reviews   after [0]
+      defer
+        [0] at topProducts.@
       merge
         topProducts.@
       in
@@ -341,10 +341,21 @@ fn deferred_fields_under_include_get_their_own_entity_call() -> Result<(), Box<d
     fetches
       fetch               after
       [0] products        -
+      [1] products        [0]
 
     [0] products
       out
-        { topProducts { upc ... on Product @include(if: $i) { name } } }
+        { topProducts { upc __typename } }
+
+    [1] products   after [0]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { ... on Product @include(if: $i) { name } }
       vars
         $i
     ");

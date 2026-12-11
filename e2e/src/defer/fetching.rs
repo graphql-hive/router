@@ -566,9 +566,9 @@ async fn nested_defer_reads_the_primary_root_field() {
 }
 
 #[ntex::test]
-/// Sibling deferred fragments that both ask for `topProducts` share one call: the second one
-/// reads the first one's products.
-async fn sibling_defers_share_a_root_field() {
+/// Sibling deferred fragments that both ask for `topProducts` each get their own call: a slow
+/// sibling never holds the other one back.
+async fn sibling_defers_fetch_a_root_field_each() {
     let parts = demo()
         .await
         .run(
@@ -581,14 +581,15 @@ async fn sibling_defers_share_a_root_field() {
     {"data":{},"pending":[{"id":"0","path":[]},{"id":"1","path":[]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":[{"name":"Table"}]}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}]}}],"completed":[{"id":"1"}]}
-    products: query($_v0:Int){topProducts(first:$_v0){name __typename upc}} {"_v0":1}
+    products: query($_v0:Int){topProducts(first:$_v0){__typename upc}} {"_v0":1}
+    products: query($_v0:Int){topProducts(first:$_v0){name}} {"_v0":1}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }
 
 #[ntex::test]
-/// With the first sibling behind `if`, it reads the second one's products when it runs.
-async fn a_conditional_sibling_reads_the_other_ones_root_field() {
+/// With the first sibling behind `if`, each still fetches its own products.
+async fn a_conditional_sibling_fetches_its_own_root_field() {
     let parts = demo()
         .await
         .run(
@@ -601,7 +602,8 @@ async fn a_conditional_sibling_reads_the_other_ones_root_field() {
     {"data":{},"pending":[{"id":"0","path":[]},{"id":"1","path":[]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":[{"name":"Table"}]}}],"completed":[{"id":"0"}]}
     {"incremental":[{"id":"1","data":{"topProducts":[{"reviews":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}]}]}}],"completed":[{"id":"1"}]}
-    products: query($_v0:Int){topProducts(first:$_v0){name __typename upc}} {"_v0":1}
+    products: query($_v0:Int){topProducts(first:$_v0){__typename upc}} {"_v0":1}
+    products: query($_v0:Int){topProducts(first:$_v0){name}} {"_v0":1}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{id}}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     "#);
 }

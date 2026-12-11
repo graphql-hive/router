@@ -607,7 +607,7 @@ pub struct Plan<'s, 'o> {
     fetch_memo: FxMap<(Sg, u32, u32), u32>,
     root_memo: FxMap<Sg, u32>,
     /// The first root fetch of a root-level `... @defer` block, per subgraph
-    defer_roots: FxMap<Sg, u32>,
+    defer_roots: FxMap<(Sg, u32), u32>,
     /// Root-level `... @defer` fragments, planned after the rest of the root: (fragment id,
     /// selection, wrapping directives, conditions, block it's written in)
     root_later: Vec<(u32, u32, Vec<Span>, u32, u32)>,
@@ -674,9 +674,6 @@ pub struct Plan<'s, 'o> {
     /// the selection set `walk_set` is in (`fetch_real` looks at the fields next to it)
     cur_set: u32,
     pub defers: Vec<Defer>,
-    /// (fetch, block): deferred blocks with fields in another block's fetch (a root field two
-    /// sibling `... @defer` share), they wait for it too
-    pub defer_reads: Vec<(u32, u32)>,
     /// (inline fragment, plain path) -> block; (block, subgraph, path) -> fetch
     defer_ids: FxMap<(u32, u32), u32>,
     defer_memo: FxMap<(u32, Sg, u32, u32), u32>,
@@ -708,7 +705,6 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         filters: Vec::new(),
         clash_memo: FxMap::default(),
         defers: Vec::new(),
-        defer_reads: Vec::new(),
         defer_ids: FxMap::default(),
         defer_memo: FxMap::default(),
         cur_defer: NONE,
@@ -1924,10 +1920,6 @@ impl<'s, 'o> Plan<'s, 'o> {
             (x.0, x.1) = (id[x.0 as usize], id[x.1 as usize]);
             x.0 != NONE && x.1 != NONE
         });
-        self.defer_reads.retain_mut(|x| {
-            x.0 = id[x.0 as usize];
-            x.0 != NONE
-        });
         if !self.unsplit.is_empty() {
             self.unsplit = self
                 .unsplit
@@ -2456,14 +2448,14 @@ impl<'s, 'o> Plan<'s, 'o> {
         let inl = &self.op.inlines[iid as usize];
         let deferred = inl.dirs.0 != inl.dirs.1 && self.deferrable(c, inl.dirs);
         let c = if deferred { Ctx { defer: iid, ..c } } else { c };
-        let conds = if inl.dirs.0 == inl.dirs.1 || deferred {
+        let conds = if inl.dirs.0 == inl.dirs.1 || deferred && self.bare_defer(inl.dirs) {
             c.conds
         } else {
             self.push_cond(inl.dirs, c.conds)
         };
         let Some(cs) = inl.cond else {
             if deferred {
-                return self.walk_set(c, inl.set);
+                return self.walk_set(Ctx { conds, ..c }, inl.set);
             }
             let node = self.inline_node(c.node, iid);
             return self.walk_set(Ctx { node, conds, ..c }, inl.set);
@@ -2531,7 +2523,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
     }
 
-    /// `... @defer` (nothing else on it, no `if: false`) with no other type
+    /// `... @defer` (no `if: false`, nothing else on it but @skip/@include) with no other type
     /// condition at an object position the subgraph can key itself at:
     /// its fields are fetched again from here, in a deferred block. Anywhere
     /// else it's planned like any fragment (deferring is only a hint).
@@ -2539,7 +2531,10 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[inline(never)]
     fn deferrable(&self, c: Ctx, dirs: Span) -> bool {
         let s = self.s;
-        self.bare_defer(dirs) && c.ty != s.query && c.ty != s.mutation && c.ty != s.subscription
+        crate::fast_exec::program::cond_defer(self.op.text(dirs))
+            && c.ty != s.query
+            && c.ty != s.mutation
+            && c.ty != s.subscription
     }
 
     /// Only `@defer` on it, without `if: false`
@@ -2564,39 +2559,41 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// The root fetch for root field `fid` in the current root-level block, and whether it's
-    /// another part's: a root fetch to the subgraph the primary part or another block has
-    /// already, else a new one of this block
+    /// the primary part's: that one only when it has this very field already (anything new in
+    /// it would hold the first part back), else one per subgraph and block
     #[cold]
     #[inline(never)]
     fn defer_root(&mut self, fid: u32, fd: u32) -> (u32, bool) {
         let b = self.cur_defer;
+        if let Some(f) = self.primary_with(fid) {
+            return (f, true);
+        }
         let owners = self.s.owners(fd);
         let pref = owners
             .iter()
             .copied()
-            .find(|g| self.root_memo.contains_key(g))
-            .or_else(|| {
-                owners
-                    .iter()
-                    .copied()
-                    .find(|g| self.defer_roots.contains_key(g))
-            })
+            .find(|&g| self.defer_roots.contains_key(&(g, b)))
             .unwrap_or(owners[0]);
         let g = self.root_owner(fid, fd, pref);
-        if let Some(&f) = self.root_memo.get(&g) {
-            return (f, true);
-        }
-        let Some(&f) = self.defer_roots.get(&g) else {
-            let f = self.new_fetch(g, NONE, 0, false);
-            self.fetches[f as usize].defer = b;
-            self.defer_roots.insert(g, f);
+        if let Some(&f) = self.defer_roots.get(&(g, b)) {
             return (f, false);
-        };
-        let other = self.fetches[f as usize].defer != b;
-        if other && !self.defer_reads.contains(&(f, b)) {
-            self.defer_reads.push((f, b));
         }
-        (f, other)
+        let f = self.new_fetch(g, NONE, 0, false);
+        self.fetches[f as usize].defer = b;
+        self.defer_roots.insert((g, b), f);
+        (f, false)
+    }
+
+    /// The primary part's root fetch with root field `fid` (same alias, name, arguments and
+    /// directives) right at its root
+    fn primary_with(&self, fid: u32) -> Option<u32> {
+        let sig = self.op.fields[fid as usize].sig;
+        self.root_memo.values().copied().find(|&f| {
+            self.children(self.fetches[f as usize].root).any(|n| {
+                matches!(self.nodes[n as usize].kind,
+                    PKind::Field(x) if self.op.fields[x as usize].sig == sig)
+            })
+        })
     }
 
     /// Is a field of a `... @defer` fragment fetched again, apart: when
@@ -2787,14 +2784,22 @@ impl<'s, 'o> Plan<'s, 'o> {
         } else {
             c
         };
-        if c.defer != NONE && self.defer_spread(c, sid, t) {
-            return;
-        }
         let conds = if sp.dirs.0 == sp.dirs.1 {
             c.conds
         } else {
             self.push_cond(sp.dirs, c.conds)
         };
+        if c.defer != NONE {
+            // its @skip / @include go along into the block
+            let dc = if deferred && self.bare_defer(sp.dirs) {
+                c
+            } else {
+                Ctx { conds, ..c }
+            };
+            if self.defer_spread(dc, sid, t) {
+                return;
+            }
+        }
         match self.applies(c.ty, c.outer, t, c.sg) {
             Apply::Skip => {}
             Apply::Plain(_) => {
@@ -5296,13 +5301,6 @@ impl<'s, 'o> Plan<'s, 'o> {
                 }
             }
         }
-        for x in &mut self.defer_reads {
-            if x.0 == b {
-                x.0 = a;
-            }
-        }
-        self.defer_reads.sort_unstable();
-        self.defer_reads.dedup();
     }
 
     /// The children of `src` into `dst`, the same selection merged.

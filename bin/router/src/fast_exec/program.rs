@@ -730,20 +730,12 @@ fn block_requests(p: &Plan, requests: &[Printed], blocks: &[Block]) -> Box<[(u32
     }
     let mut out = Vec::new();
     for (i, r) in requests.iter().enumerate() {
-        // its own block, and the ones that read what it fetches
-        let reads = p
-            .defer_reads
-            .iter()
-            .filter(|(f, _)| r.aliases.iter().any(|a| a.fetches.contains(f)))
-            .map(|(_, b)| b);
-        for d in std::iter::once(&r.defer).chain(reads) {
-            if *d == NONE {
-                continue;
-            }
-            for b in 0..blocks.len() as u32 {
-                if matches(p, blocks, b, *d) && !out.contains(&(i as u32, b)) {
-                    out.push((i as u32, b));
-                }
+        if r.defer == NONE {
+            continue;
+        }
+        for b in 0..blocks.len() as u32 {
+            if matches(p, blocks, b, r.defer) && !out.contains(&(i as u32, b)) {
+                out.push((i as u32, b));
             }
         }
     }
@@ -2832,21 +2824,27 @@ pub fn innermost(atoms: &[(u16, bool)]) -> u32 {
 /// The `@defer` in a fragment's directives: its label and `if:` variable. `None` without one,
 /// or with `if: false`.
 pub(crate) fn defer_dir(text: &str) -> Option<(Option<Box<str>>, Option<&str>)> {
-    defer_args(text).map(|(label, var, _)| (label, var))
+    defer_args(text).map(|(label, var, ..)| (label, var))
 }
 
 /// Only `@defer` on it, without `if: false`
 pub(crate) fn bare_defer(text: &str) -> bool {
-    defer_args(text).is_some_and(|(_, _, alone)| alone)
+    defer_args(text).is_some_and(|(_, _, alone, _)| alone)
 }
 
-/// `@defer`'s label and `if` variable, and whether it's the only directive in
-/// `text`. None: no `@defer`, or `if: false`. Read token by token: a label may
+/// `@defer` without `if: false`, anything else on it `@skip` / `@include`
+pub(crate) fn cond_defer(text: &str) -> bool {
+    defer_args(text).is_some_and(|(.., conds)| conds)
+}
+
+/// `@defer`'s label and `if` variable, whether it's the only directive in
+/// `text`, and whether the others are all `@skip` / `@include`. None: no `@defer`, or `if: false`. Read token by token: a label may
 /// hold anything, `null` included.
-fn defer_args(text: &str) -> Option<(Option<Box<str>>, Option<&str>, bool)> {
+fn defer_args(text: &str) -> Option<(Option<Box<str>>, Option<&str>, bool, bool)> {
     use graphql_tools::lex::{Lex, Tk};
     let mut lx = Lex::new(text);
     let mut dirs = 0;
+    let mut conds = true;
     let mut found = None;
     while lx.tk != Tk::Eof {
         if lx.tk != Tk::P(b'@') {
@@ -2856,6 +2854,7 @@ fn defer_args(text: &str) -> Option<(Option<Box<str>>, Option<&str>, bool)> {
         lx.bump();
         dirs += 1;
         let defer = lx.is("defer");
+        conds &= defer || lx.is("skip") || lx.is("include");
         lx.bump();
         if !defer || found.is_some() || lx.tk != Tk::P(b'(') {
             if defer && found.is_none() {
@@ -2888,7 +2887,7 @@ fn defer_args(text: &str) -> Option<(Option<Box<str>>, Option<&str>, bool)> {
         found = Some((label, var));
     }
     let (label, var) = found?;
-    Some((label, var, dirs == 1))
+    Some((label, var, dirs == 1, conds))
 }
 
 pub(crate) fn quoted(name: &str) -> Box<[u8]> {
@@ -2964,7 +2963,7 @@ mod tests {
 
     #[test]
     fn defer_args_read_by_token() {
-        use super::{bare_defer, defer_dir};
+        use super::{bare_defer, cond_defer, defer_dir};
         let d =
             |t: &str| defer_dir(t).map(|(l, v)| (l.map(|l| l.to_string()), v.map(str::to_string)));
         assert_eq!(d("@defer"), Some((None, None)));
@@ -2987,5 +2986,7 @@ mod tests {
         assert!(bare_defer(r#"@defer(label: "@x")"#));
         assert!(!bare_defer("@defer @skip(if: $s)"));
         assert!(!bare_defer("@defer(if: false)"));
+        assert!(cond_defer("@skip(if: $s) @defer"));
+        assert!(!cond_defer("@defer @other"));
     }
 }
