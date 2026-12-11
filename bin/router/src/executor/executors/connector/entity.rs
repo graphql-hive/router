@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use super::{
     operation::{output_id, Operation, Untyped},
-    response, ConnectorExecutor, ConnectorFailure, GraphQLErrorPath, Invocation,
+    ConnectorExecutor, ConnectorFailure, GraphQLErrorPath, Invocation,
 };
 use crate::{
     executor::{
@@ -165,8 +165,7 @@ impl ConnectorExecutor {
                     Value::Array(items) => Ok(items),
                     _ => {
                         self.log_failure(ConnectorFailure::Response, None);
-                        Err(Box::new(response::failure(
-                            self,
+                        Err(Box::new(self.failure(
                             ConnectorFailure::Response,
                             None,
                             &mut 0,

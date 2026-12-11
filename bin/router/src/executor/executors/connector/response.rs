@@ -93,76 +93,78 @@ pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, String> 
     }
 }
 
-pub(super) fn failure(
-    executor: &ConnectorExecutor,
-    failure: ConnectorFailure,
-    response: Option<(u16, &Value, &Variables<'_>)>,
-    count: &mut usize,
-) -> GraphQLError {
-    let (message, code) = match failure {
-        ConnectorFailure::Request => ("Failed to build connector request", "CONNECTOR_FETCH"),
-        ConnectorFailure::Response => (
-            "The server returned data in an unexpected format.",
-            "CONNECTOR_RESPONSE_INVALID",
-        ),
-        ConnectorFailure::Transport => ("HTTP client error", "HTTP_CLIENT_ERROR"),
-        ConnectorFailure::Timeout => ("Gateway timeout", "GATEWAY_TIMEOUT"),
-        ConnectorFailure::CircuitOpen => ("Circuit breaker open", "REQUEST_CIRCUIT_BREAKER_OPEN"),
-        ConnectorFailure::RequestLimit => {
-            ("Connector request limit exceeded", "REQUEST_LIMIT_EXCEEDED")
-        }
-        ConnectorFailure::ResponseSizeLimit => (
-            "Connector response size limit exceeded",
-            "CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED",
-        ),
-        ConnectorFailure::Status => ("Request failed", "CONNECTOR_FETCH"),
-    };
-    let source_errors = executor
-        .source
-        .as_ref()
-        .and_then(|source| source.errors.as_ref());
-    let connect_errors = executor.connector.errors.as_ref();
-    let mut error = GraphQLError::from_message_and_code(message, code);
-    let mut info = Map::from_iter([(
-        "connector".into(),
-        json!({"coordinate": executor.coordinate}),
-    )]);
-    if let Some((status, data, vars)) = response {
-        info.insert("http".into(), json!({"status": status}));
-        if matches!(failure, ConnectorFailure::Status) {
-            if let Some(selection) = connect_errors
-                .and_then(|e| e.message.as_ref())
-                .or_else(|| source_errors.and_then(|e| e.message.as_ref()))
-            {
-                let value = selection.apply(data, vars, count);
-                error.message = value
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+impl ConnectorExecutor {
+    pub(super) fn failure(
+        &self,
+        failure: ConnectorFailure,
+        response: Option<(u16, &Value, &Variables<'_>)>,
+        count: &mut usize,
+    ) -> GraphQLError {
+        let (message, code) = match failure {
+            ConnectorFailure::Request => ("Failed to build connector request", "CONNECTOR_FETCH"),
+            ConnectorFailure::Response => (
+                "The server returned data in an unexpected format.",
+                "CONNECTOR_RESPONSE_INVALID",
+            ),
+            ConnectorFailure::Transport => ("HTTP client error", "HTTP_CLIENT_ERROR"),
+            ConnectorFailure::Timeout => ("Gateway timeout", "GATEWAY_TIMEOUT"),
+            ConnectorFailure::CircuitOpen => {
+                ("Circuit breaker open", "REQUEST_CIRCUIT_BREAKER_OPEN")
             }
-            for settings in source_errors.into_iter().chain(connect_errors) {
-                if let Some(Value::Object(extensions)) = settings
-                    .extensions
-                    .as_ref()
-                    .and_then(|sel| sel.apply(data, vars, count))
+            ConnectorFailure::RequestLimit => {
+                ("Connector request limit exceeded", "REQUEST_LIMIT_EXCEEDED")
+            }
+            ConnectorFailure::ResponseSizeLimit => (
+                "Connector response size limit exceeded",
+                "CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED",
+            ),
+            ConnectorFailure::Status => ("Request failed", "CONNECTOR_FETCH"),
+        };
+        let source_errors = self
+            .source
+            .as_ref()
+            .and_then(|source| source.errors.as_ref());
+        let connect_errors = self.connector.errors.as_ref();
+        let mut error = GraphQLError::from_message_and_code(message, code);
+        let mut info =
+            Map::from_iter([("connector".into(), json!({"coordinate": self.coordinate}))]);
+        if let Some((status, data, vars)) = response {
+            info.insert("http".into(), json!({"status": status}));
+            if matches!(failure, ConnectorFailure::Status) {
+                if let Some(selection) = connect_errors
+                    .and_then(|e| e.message.as_ref())
+                    .or_else(|| source_errors.and_then(|e| e.message.as_ref()))
                 {
-                    merge_object(&mut info, extensions);
+                    let value = selection.apply(data, vars, count);
+                    error.message = value
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+                for settings in source_errors.into_iter().chain(connect_errors) {
+                    if let Some(Value::Object(extensions)) = settings
+                        .extensions
+                        .as_ref()
+                        .and_then(|sel| sel.apply(data, vars, count))
+                    {
+                        merge_object(&mut info, extensions);
+                    }
                 }
             }
         }
+        if let Some(code) = info.shift_remove("code") {
+            error.extensions.code = Some(code.as_str().unwrap_or_default().to_owned());
+        }
+        info.shift_remove("service");
+        info.shift_remove("affectedPath");
+        error.extensions.service_name = Some(self.service.clone());
+        error.extensions.extensions = info
+            .into_iter()
+            .map(|(name, value)| (name, sonic_rs::to_value(&value).expect("JSON value")))
+            .collect();
+        error
     }
-    if let Some(code) = info.shift_remove("code") {
-        error.extensions.code = Some(code.as_str().unwrap_or_default().to_owned());
-    }
-    info.shift_remove("service");
-    info.shift_remove("affectedPath");
-    error.extensions.service_name = Some(executor.service.clone());
-    error.extensions.extensions = info
-        .into_iter()
-        .map(|(name, value)| (name, sonic_rs::to_value(&value).expect("JSON value")))
-        .collect();
-    error
 }
 
 fn merge_object(target: &mut Map<String, Value>, source: Map<String, Value>) {

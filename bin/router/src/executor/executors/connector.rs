@@ -612,7 +612,7 @@ impl ConnectorExecutor {
                 .unwrap_or(Value::Null));
         };
         let failure = |kind, context: Option<(u16, &Value, &Variables<'_>)>| {
-            Box::new(response::failure(self, kind, context, &mut 0))
+            Box::new(self.failure(kind, context, &mut 0))
         };
         let mut problems = MappingProblems {
             executor: self,
@@ -689,8 +689,7 @@ impl ConnectorExecutor {
                 .apply(&data, &vars, &mut problems.count)
                 .unwrap_or(Value::Null))
         } else {
-            Err(Box::new(response::failure(
-                self,
+            Err(Box::new(self.failure(
                 ConnectorFailure::Status,
                 Some((status, &data, &vars)),
                 &mut problems.count,
