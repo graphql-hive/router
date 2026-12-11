@@ -10,6 +10,9 @@ mod header_propagation_e2e_tests {
             hooks::{
                 on_execute::{OnExecuteStartHookPayload, OnExecuteStartHookResult},
                 on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+                on_subgraph_execute::{
+                    OnSubgraphExecuteStartHookPayload, OnSubgraphExecuteStartHookResult,
+                },
             },
             plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
         },
@@ -142,6 +145,87 @@ mod header_propagation_e2e_tests {
                 "expected x-context header to be propagated as empty"
             );
         }
+    }
+
+    // has an end hook that does nothing: the router reads the body for it
+    #[derive(Default)]
+    struct SubgraphEndHookPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for SubgraphEndHookPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_subgraph_end_hook"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_subgraph_execute<'exec>(
+            &'exec self,
+            payload: OnSubgraphExecuteStartHookPayload<'exec>,
+        ) -> OnSubgraphExecuteStartHookResult<'exec> {
+            payload.on_end(|payload| payload.proceed())
+        }
+    }
+
+    // an unreadable body read for an end hook still hands the subgraph's headers on
+    #[ntex::test]
+    async fn should_propagate_response_headers_of_an_unreadable_body_with_an_end_hook() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let mut accounts_server = mockito::Server::new_async().await;
+        let host = accounts_server.host_with_port();
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph.graphql
+                  headers:
+                    all:
+                      response:
+                        - propagate:
+                            named: x-subgraph
+                            algorithm: last
+                  override_subgraph_urls:
+                      subgraphs:
+                          accounts:
+                              url: "http://{host}/accounts"
+                  plugins:
+                      test_subgraph_end_hook:
+                          enabled: true
+                  "#
+            ))
+            .with_subgraphs(&subgraphs)
+            .register_plugin::<SubgraphEndHookPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let accounts_response_mock = accounts_server
+            .mock("POST", "/accounts")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_header("x-subgraph", "accounts")
+            .with_body("not json")
+            .expect(1)
+            .create();
+
+        let res = router
+            .send_graphql_request("{ users { id } }", None, None)
+            .await;
+
+        assert!(res.status().is_success(), "Expected 200 OK");
+        accounts_response_mock.assert();
+        assert_eq!(
+            res.headers()
+                .get("x-subgraph")
+                .and_then(|v| v.to_str().ok()),
+            Some("accounts"),
+        );
     }
 
     #[ntex::test]

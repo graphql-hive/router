@@ -566,7 +566,16 @@ impl SubgraphExecutorMap {
             if let Some(bytes) = execution_result.bytes.take_if(|_| unparsed) {
                 let headers = execution_result.headers.take();
                 let status = execution_result.status;
-                execution_result = SubgraphResponse::deserialize_from_bytes(bytes, None)?;
+                execution_result = match SubgraphResponse::deserialize_from_bytes(bytes, None) {
+                    Ok(parsed) => parsed,
+                    // the error keeps the subgraph's headers, like a body read right away
+                    Err(SubgraphExecutorError::ResponseDeserializationFailure(err, _)) => {
+                        return Err(SubgraphExecutorError::ResponseDeserializationFailure(
+                            err, headers,
+                        ));
+                    }
+                    Err(other) => return Err(other),
+                };
                 execution_result.headers = headers;
                 execution_result.status = status;
                 write_back = true;
