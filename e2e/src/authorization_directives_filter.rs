@@ -1099,6 +1099,54 @@ mod authorization_directives_in_filter_mode_e2e_tests {
         "#);
     }
 
+    /// A denied non-null field nulls its parent, and the parent's other fields aren't fetched
+    /// either: `price` is `Int!`, so every product is null and there's nothing to ask for
+    #[ntex::test]
+    async fn nulled_parent_of_denied_field_is_not_fetched() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .file_config("configs/jwt_auth.directives.router.yaml")
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                r#"{ topProducts(first: 1) { upc name price } }"#,
+                None,
+                None,
+            )
+            .await;
+        assert!(res.status().is_success(), "Expected 200 OK");
+        let body = res.json_body_string_pretty().await;
+
+        assert_eq!(
+            subgraphs
+                .get_requests_log("products")
+                .map(|r| r.len())
+                .unwrap_or(0),
+            0,
+            "expected no requests to products"
+        );
+        insta::assert_snapshot!(body, @r#"
+        {
+          "data": {
+            "topProducts": null
+          },
+          "errors": [
+            {
+              "message": "Unauthorized field or type",
+              "extensions": {
+                "code": "UNAUTHORIZED_FIELD_OR_TYPE",
+                "affectedPath": "topProducts.price"
+              }
+            }
+          ]
+        }
+        "#);
+    }
+
     /// Test querying interface field directly requires authentication
     /// According to spec: interface field policy is AND of all implementing types
     /// SocialAccount.url requires @authenticated on both TwitterAccount and GitHubAccount

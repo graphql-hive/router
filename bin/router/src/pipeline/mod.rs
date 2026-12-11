@@ -766,7 +766,12 @@ pub async fn execute_pipeline<'exec>(
         request_context,
     )?;
     let (unauthorized, denied) = match unauthorized {
-        Some((paths, errors, denied)) => (Some((paths, errors)), Some(denied)),
+        Some((paths, errors, denied, fields)) => {
+            rejected_fields.extend(fields);
+            rejected_fields.sort_unstable();
+            rejected_fields.dedup();
+            (Some((paths, errors)), Some(denied))
+        }
         None => (None, None),
     };
     // authorization's errors first, then the plugins'
@@ -943,7 +948,14 @@ pub fn hash_graphql_extensions(extensions: &HashMap<String, Value>) -> u64 {
 /// The paths this request may not see, with their errors and the rules it fails (for the
 /// planner), or the request turned down in reject mode. `None` when authorization lets all of
 /// it through.
-type AuthorizeOutput = (Vec<Vec<RejectedSegment>>, Vec<GraphQLError>, DeniedRules);
+/// The written fields it goes without everywhere (`OperationFilterOutput::rejected_fields`) go
+/// to the planner too, so a denied non-null field takes its nulled parent out of the requests.
+type AuthorizeOutput = (
+    Vec<Vec<RejectedSegment>>,
+    Vec<GraphQLError>,
+    DeniedRules,
+    Vec<u32>,
+);
 
 fn authorize(
     router_config: &crate::config::HiveRouterConfig,
@@ -995,7 +1007,7 @@ fn authorize(
         .map(|path| path.iter().map(RejectedSegment::from).collect())
         .collect();
     let denied = DeniedRules::of(auth_metadata, jwt, &granted, router_config.jwt.enabled);
-    Ok(Some((paths, output.errors, denied)))
+    Ok(Some((paths, output.errors, denied, output.rejected_fields)))
 }
 
 #[cfg(test)]
