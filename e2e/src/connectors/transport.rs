@@ -256,7 +256,7 @@ async fn should_map_an_open_circuit_breaker_to_the_root_alias() {
                   enabled: true
                   volume_threshold: 3
                   error_threshold: 50%
-                  reset_timeout: 30s
+                  reset_timeout: 1h
             "#,
         )
         .with_subgraphs_url(server.url())
@@ -561,7 +561,7 @@ async fn should_count_oversized_responses_with_configured_failure_status() {
                   enabled: true
                   volume_threshold: 3
                   error_threshold: 50%
-                  reset_timeout: 30s
+                  reset_timeout: 1h
                   error_status_codes: ["50x"]
             "#,
         )
