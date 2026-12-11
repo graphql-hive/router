@@ -4,7 +4,7 @@ mod request;
 mod response;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, LazyLock, OnceLock},
     time::Duration,
 };
@@ -73,6 +73,7 @@ pub(super) struct ConnectorExecutor {
     env: Value,
     service: String,
     coordinate: String,
+    interface_objects: BTreeSet<String>,
     schema: Arc<SchemaMetadata>,
     arguments: Vec<schema::InputValue>,
     batch_key: Vec<(Vec<String>, bool)>,
@@ -266,8 +267,9 @@ impl ConnectorExecutor {
             let mut vars = vars.clone();
             async move {
                 let field = group[0];
+                let mut untyped = operation::Untyped::new(&self.interface_objects);
                 if field.name == "__typename" {
-                    return (key, Ok(Value::from(root_type)));
+                    return (key, Ok(Value::from(root_type)), untyped);
                 }
                 vars.insert(
                     "args".into(),
@@ -279,9 +281,9 @@ impl ConnectorExecutor {
                         .schema
                         .get_type_fields(root_type)
                         .and_then(|fields| fields.get(&field.name));
-                    operation.project(&mapped, &group, &self.schema, field_type)
+                    operation.project(&mapped, &group, &self.schema, field_type, &mut untyped)
                 });
-                (key, result)
+                (key, result, untyped)
             }
         });
         let results = if mutation {
@@ -293,7 +295,12 @@ impl ConnectorExecutor {
         } else {
             join_all(calls).await
         };
-        for (key, result) in results {
+        for (key, result, untyped) in results {
+            if !untyped.found.is_empty() {
+                let mut path = GraphQLErrorPath::with_capacity(1);
+                path.push_field(key);
+                self.push_untyped_errors(&mut errors, &path, untyped);
+            }
             let value = match result {
                 Ok(value) => value,
                 Err(mut err) => {
@@ -555,6 +562,7 @@ impl ConnectorExecutor {
             env,
             service: synthetic.origin_name.clone(),
             coordinate: synthetic.coordinate.clone(),
+            interface_objects: synthetic.interface_objects.clone(),
             schema,
             arguments,
             batch_key,

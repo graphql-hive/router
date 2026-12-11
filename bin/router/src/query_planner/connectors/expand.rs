@@ -74,6 +74,9 @@ pub struct SyntheticSubgraph {
     pub coordinate: String,
     pub key: Option<String>,
     pub batch_key: Vec<Vec<String>>,
+    /// The `@interfaceObject` types in the connector's output. The connector returns them
+    /// without a concrete `__typename`, which another subgraph resolves.
+    pub interface_objects: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -235,6 +238,7 @@ pub fn expand(
                     coordinate,
                     key: None,
                     batch_key: Vec::new(),
+                    interface_objects: BTreeSet::new(),
                 },
                 entries: BTreeSet::new(),
                 types: BTreeMap::new(),
@@ -610,6 +614,9 @@ impl Service {
             &self.metadata.origin_graph,
         )
         .any(|dir| bool_arg(dir, "isInterfaceObject"));
+        if is_interface_object {
+            self.metadata.interface_objects.insert(name.into());
+        }
         let mut by_member = BTreeMap::<&str, Vec<OutputShape>>::new();
         if matches!(def, Ty::Interface(_) | Ty::Union(_)) && !is_interface_object {
             let origin = self.metadata.origin_graph.as_str();
