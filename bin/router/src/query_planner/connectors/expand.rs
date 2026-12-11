@@ -8,9 +8,8 @@ use crate::query_planner::state::supergraph_state::SchemaDocument;
 
 use super::{
     argument, connector_coordinate,
-    mapping::{OutputShape, Selection, StringTemplate, VariablePath},
+    mapping::{OutputShape, Selection, VariablePath},
     ConnectVersion, Connector, ConnectorDefinitions, ConnectorGraph, ConnectorLoadError,
-    HeaderValue,
 };
 
 type Dir = Directive<'static, String>;
@@ -764,41 +763,15 @@ impl Service {
 }
 
 fn input_paths(graph: &ConnectorGraph, connector: &Connector) -> BTreeSet<VariablePath> {
-    let mut paths = BTreeSet::new();
-    let mut add = |mappings: Vec<&Selection>, templates: Vec<&StringTemplate>| {
-        for selection in mappings
-            .into_iter()
-            .chain(templates.into_iter().flat_map(StringTemplate::expressions))
-        {
-            paths.extend(selection.variable_paths());
-        }
-    };
-    let mut mappings = vec![&connector.selection];
-    let mut templates = Vec::new();
-    if let Some(http) = &connector.http {
-        mappings.extend(&http.path);
-        mappings.extend(&http.query_params);
-        mappings.extend(&http.body);
-        templates.push(&http.url);
-    }
     let source = connector
         .source
         .as_ref()
         .and_then(|name| graph.sources.get(name))
         .map(|source| &source.http);
-    if let Some(source) = source {
-        mappings.extend(&source.path);
-        mappings.extend(&source.query_params);
-        templates.push(&source.base_url);
-    }
-    templates.extend(connector.effective_headers(source).filter_map(
-        |header| match &header.value {
-            HeaderValue::Value(template) => Some(template),
-            HeaderValue::From(_) => None,
-        },
-    ));
-    add(mappings, templates);
-    paths
+    connector
+        .request_selections(source, true)
+        .flat_map(Selection::variable_paths)
+        .collect()
 }
 
 fn rewrite_field(
