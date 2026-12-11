@@ -99,7 +99,7 @@ impl ConnectorOperationState<'_> {
         self.request_context
     }
 
-    pub(super) fn parsed_fetch(&self, query: &str) -> Option<&Option<gql::Document>> {
+    pub(super) fn parsed_fetch(&self, query: &str) -> Option<&gql::Document> {
         self.plan.parsed_fetch(query)
     }
 
@@ -495,7 +495,9 @@ impl SubgraphExecutorMap {
                 if self.connectors.contains_key(service) {
                     let query = operation.document_str.as_ref();
                     if !parsed.contains_key(query) {
-                        parsed.insert(query.into(), parse_operation(query));
+                        if let Some(document) = parse_operation(query) {
+                            parsed.insert(query.into(), document);
+                        }
                     }
                 }
             }
