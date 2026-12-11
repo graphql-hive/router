@@ -31,13 +31,13 @@ pub mod usage_reporting;
 pub mod validation;
 pub mod websocket;
 
-use config_rs::{Config, File, FileFormat, FileSourceFile};
+use config_rs::{builder::DefaultState, Config, ConfigBuilder, File, FileFormat, FileSourceFile};
 use envconfig::Envconfig;
 pub use humantime_serde;
 use ntex::time::Seconds;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{collections::HashMap, convert::Infallible};
 
 use crate::config::error_masking::ErrorMaskingConfig;
@@ -231,6 +231,29 @@ pub fn default_plugin_warn_on_error() -> bool {
 }
 
 impl HiveRouterConfig {
+    /// Parses a config from YAML, and says what the environment may change in it.
+    ///
+    /// - `with_env_overrides`: the environment variable overrides (`PORT`, `LOG_LEVEL`,
+    ///   `HIVE_CDN_ENDPOINT` and the others) are applied on top of the config, as they are on a
+    ///   config file.
+    /// - `with_from_env`: the `from_env` placeholders the config has are replaced with the
+    ///   variables they name. When it's off they're left as they're written: a plugin gets the
+    ///   placeholder in its config, and a field of the router's own fails to parse.
+    ///
+    /// With both off, the config is the YAML and nothing else, whatever the environment of the
+    /// application, or of a test, holds. Neither flag covers the `env` function of an
+    /// expression, which reads a variable when the expression runs.
+    pub fn parse_yaml(
+        yaml: &str,
+        with_env_overrides: bool,
+        with_from_env: bool,
+    ) -> Result<Self, RouterConfigError> {
+        let config_root_path = get_current_dir()?;
+        let config = Config::builder().add_source(File::from_str(yaml, FileFormat::Yaml));
+
+        build_config(config, &config_root_path, with_env_overrides, with_from_env)
+    }
+
     pub fn into_static(self) -> &'static HiveRouterConfig {
         Box::leak(Box::new(self))
     }
@@ -315,10 +338,44 @@ fn get_current_dir() -> Result<PathBuf, RouterConfigError> {
     std::env::current_dir().map_err(RouterConfigError::CurrentDirError)
 }
 
+/// Builds the config from its sources. `env_overrides` says whether the environment variable
+/// overrides go on top of them, and `from_env` whether the `from_env` placeholders they have
+/// are resolved.
+fn build_config(
+    mut config: ConfigBuilder<DefaultState>,
+    config_root_path: &Path,
+    env_overrides: bool,
+    from_env: bool,
+) -> Result<HiveRouterConfig, RouterConfigError> {
+    let mut hive_persisted_documents = None;
+    if env_overrides {
+        let overrides = EnvVarOverrides::init_from_env()?;
+        hive_persisted_documents = Some(overrides.hive_persisted_documents());
+        config = overrides.apply_overrides(config)?;
+    }
+
+    let (mut cfg, from_env_warnings) = with_start_path(config_root_path, || {
+        let mut built = config.build()?;
+        let from_env_warnings = if from_env {
+            from_env::resolve_from_env_placeholders(&mut built.cache)
+        } else {
+            Vec::new()
+        };
+        let cfg = built.try_deserialize::<HiveRouterConfig>()?;
+        Ok::<_, config_rs::ConfigError>((cfg, from_env_warnings))
+    })?;
+
+    if let Some(overrides) = hive_persisted_documents {
+        overrides.apply(&mut cfg.persisted_documents);
+    }
+    cfg.from_env_warnings = from_env_warnings;
+
+    Ok(cfg)
+}
+
 pub fn load_config(
     overide_config_path: Option<String>,
 ) -> Result<HiveRouterConfig, RouterConfigError> {
-    let env_overrides = EnvVarOverrides::init_from_env()?;
     let mut config = Config::builder();
     let mut config_root_path = get_current_dir()?;
 
@@ -338,40 +395,17 @@ pub fn load_config(
         }
     }
 
-    config = env_overrides.apply_overrides(config)?;
-
-    let (mut base_cfg, from_env_warnings) = with_start_path(&config_root_path, || {
-        let mut built = config.build()?;
-        let from_env_warnings = from_env::resolve_from_env_placeholders(&mut built.cache);
-        let cfg = built.try_deserialize::<HiveRouterConfig>()?;
-        Ok::<_, config_rs::ConfigError>((cfg, from_env_warnings))
-    })?;
-
+    let mut base_cfg = build_config(config, &config_root_path, true, true)?;
     base_cfg.root_directory = config_root_path;
-    base_cfg.from_env_warnings = from_env_warnings;
 
     Ok(base_cfg)
 }
 
+/// Parses a config from YAML, with the environment variable overrides (`PORT`, `LOG_LEVEL`,
+/// `HIVE_CDN_ENDPOINT` and the others) applied on top of it, as they are on a config file, and
+/// its `from_env` placeholders resolved. [`HiveRouterConfig::parse_yaml`] can turn either off.
 pub fn parse_yaml_config(config_raw: String) -> Result<HiveRouterConfig, RouterConfigError> {
-    let env_overrides = EnvVarOverrides::init_from_env()?;
-    let config_root_path = get_current_dir()?;
-    let mut config = Config::builder();
-    config = env_overrides.apply_overrides(config)?;
-
-    let (mut cfg, from_env_warnings) = with_start_path(&config_root_path, || {
-        let mut built = config
-            .add_source(File::from_str(&config_raw, FileFormat::Yaml))
-            .build()?;
-        let from_env_warnings = from_env::resolve_from_env_placeholders(&mut built.cache);
-        let cfg = built.try_deserialize::<HiveRouterConfig>()?;
-        Ok::<_, config_rs::ConfigError>((cfg, from_env_warnings))
-    })
-    .map_err(RouterConfigError::ConfigLoadError)?;
-
-    cfg.from_env_warnings = from_env_warnings;
-
-    Ok(cfg)
+    HiveRouterConfig::parse_yaml(&config_raw, true, true)
 }
 
 #[cfg(test)]
@@ -434,5 +468,160 @@ plugins:
         assert_eq!(plugin.config["untouched"], serde_json::json!("literal"));
         assert_eq!(config.from_env_warnings().len(), 1);
         assert!(config.from_env_warnings()[0].contains("FROM_ENV_PLUGIN_TEST_MISSING"));
+    }
+}
+
+#[cfg(test)]
+mod parse_yaml_config_env_tests {
+    use super::*;
+    use crate::config::persisted_documents::{
+        PersistedDocumentsHiveStorageConfig, PersistedDocumentsStorageConfig,
+    };
+    use crate::config::supergraph::SupergraphSource;
+    use crate::pipeline::persisted_documents::resolve::hive::{HiveCDNResolver, HiveResolverError};
+
+    fn hive_documents(config: &HiveRouterConfig) -> &PersistedDocumentsHiveStorageConfig {
+        match &config.persisted_documents.storage {
+            Some(PersistedDocumentsStorageConfig::Hive { config }) => config,
+            other => panic!("unexpected persisted documents storage: {other:?}"),
+        }
+    }
+
+    // One test: the environment is the process's, so tests that change it would get in each
+    // other's way.
+    #[test]
+    fn env_overrides_apply_only_when_asked_for() {
+        let supergraph = concat!(env!("CARGO_MANIFEST_DIR"), "/fixture/supergraph.graphql");
+        let config_with_a_file_supergraph =
+            format!("supergraph:\n  source: file\n  path: {supergraph}\n");
+        let config_with_a_placeholder = r#"
+plugins:
+  my_plugin:
+    config:
+      value:
+        from_env: PARSE_YAML_CONFIG_ENV_TEST
+"#;
+        let hive_documents_storage =
+            "persisted_documents:\n  enabled: true\n  storage:\n    type: hive\n";
+        let config_with_hive_documents =
+            format!("{config_with_a_file_supergraph}{hive_documents_storage}");
+        let hive_documents_of_its_own = format!(
+            "{hive_documents_storage}    endpoint: https://documents.example.com\n    key: its-own-key\n"
+        );
+        let config_with_hive_documents_of_its_own =
+            format!("{config_with_a_file_supergraph}{hive_documents_of_its_own}");
+
+        // what the environment of an application may hold, for something else it runs
+        unsafe {
+            std::env::set_var("HIVE_CDN_ENDPOINT", "https://cdn.example.com/supergraph");
+            std::env::set_var("HIVE_CDN_KEY", "a-key");
+            std::env::set_var("PARSE_YAML_CONFIG_ENV_TEST", "resolved-value");
+        }
+        let with_overrides = parse_yaml_config(String::new());
+        let without_overrides =
+            HiveRouterConfig::parse_yaml(&config_with_a_file_supergraph, false, true);
+        let placeholder = HiveRouterConfig::parse_yaml(config_with_a_placeholder, false, true);
+        let placeholder_as_written =
+            HiveRouterConfig::parse_yaml(config_with_a_placeholder, false, false);
+        let overrides_and_placeholder_as_written =
+            HiveRouterConfig::parse_yaml(config_with_a_placeholder, true, false);
+        let own_field_with_a_placeholder = HiveRouterConfig::parse_yaml(
+            "supergraph:\n  source: file\n  path:\n    from_env: PARSE_YAML_CONFIG_ENV_TEST\n",
+            false,
+            false,
+        );
+        // no supergraph of its own: with the overrides, the variables make it a Hive one
+        let documents_with_overrides = parse_yaml_config(hive_documents_of_its_own);
+        let documents_without_overrides =
+            HiveRouterConfig::parse_yaml(&config_with_hive_documents_of_its_own, false, true);
+        // built while the variables are still set: it reads nothing but the config
+        let documents_resolver_without_overrides =
+            HiveRouterConfig::parse_yaml(&config_with_hive_documents, false, true).map(|config| {
+                HiveCDNResolver::from_storage_config(hive_documents(&config))
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            });
+        unsafe {
+            std::env::remove_var("HIVE_CDN_ENDPOINT");
+            std::env::remove_var("HIVE_CDN_KEY");
+            std::env::remove_var("PARSE_YAML_CONFIG_ENV_TEST");
+        }
+
+        let config = with_overrides.expect("the overrides apply");
+        assert!(
+            matches!(config.supergraph, SupergraphSource::HiveConsole { .. }),
+            "unexpected supergraph source: {:?}",
+            config.supergraph
+        );
+
+        let config = without_overrides.expect("the config is read as it's written");
+        match &config.supergraph {
+            SupergraphSource::File { path, .. } => {
+                assert_eq!(
+                    path.as_ref().map(|path| path.absolute.as_str()),
+                    Some(supergraph)
+                );
+            }
+            other => panic!("unexpected supergraph source: {other:?}"),
+        }
+
+        // the config asks for this one itself
+        let config = placeholder.expect("the placeholder resolves");
+        assert_eq!(
+            config.plugins["my_plugin"].config["value"],
+            serde_json::json!("resolved-value")
+        );
+
+        // with the placeholders off, the variable is set and still isn't read
+        let as_written = serde_json::json!({ "from_env": "PARSE_YAML_CONFIG_ENV_TEST" });
+        let config = placeholder_as_written.expect("a plugin's config is taken as it's written");
+        assert_eq!(config.plugins["my_plugin"].config["value"], as_written);
+        assert!(config.from_env_warnings().is_empty());
+
+        // the two are independent: the overrides apply, the placeholder stays
+        let config = overrides_and_placeholder_as_written.expect("the overrides apply");
+        assert!(matches!(
+            config.supergraph,
+            SupergraphSource::HiveConsole { .. }
+        ));
+        assert_eq!(config.plugins["my_plugin"].config["value"], as_written);
+
+        // a field of the router's own can't hold a placeholder that isn't resolved
+        let error = own_field_with_a_placeholder
+            .expect_err("a path isn't a placeholder")
+            .to_string();
+        assert_eq!(
+            error,
+            "Failed to load configuration: invalid type: map, expected a string representing a file path for key `supergraph`"
+        );
+
+        // nothing past the parser reads the variables either
+        assert_eq!(
+            documents_resolver_without_overrides.expect("the config is read as it's written"),
+            Err(HiveResolverError::MissingEndpoint.to_string())
+        );
+
+        // persisted documents kept in Hive take the same two variables
+        let config = documents_with_overrides.expect("the overrides apply");
+        let documents = hive_documents(&config);
+        assert_eq!(
+            documents
+                .endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.values()),
+            Some(["https://cdn.example.com/supergraph".to_string()].as_slice())
+        );
+        assert_eq!(documents.key.as_deref(), Some("a-key"));
+
+        let config = documents_without_overrides.expect("the config is read as it's written");
+        let documents = hive_documents(&config);
+        assert_eq!(
+            documents
+                .endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.values()),
+            Some(["https://documents.example.com".to_string()].as_slice())
+        );
+        assert_eq!(documents.key.as_deref(), Some("its-own-key"));
     }
 }

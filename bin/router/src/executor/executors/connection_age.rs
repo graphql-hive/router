@@ -238,7 +238,7 @@ mod tests {
     }
 
     fn client(max_age: Option<Duration>, http2: bool) -> HttpClientProvider {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::init_rustls_crypto_provider();
         let traffic_shaping = SupergraphTrafficShapingConfig {
             http_client_mode: HttpClientMode::Shared,
             all: TrafficShapingExecutorGlobalConfig {

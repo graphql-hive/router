@@ -23,6 +23,26 @@ name = "config_schema_generator"
 path = "src/config/config_schema_generator.rs"
 
 [features]
+default = ["aws-lc-rs"]
+# The crypto backends compiled into the router, named as rustls names them: the one
+# `init_rustls_crypto_provider` installs, and the one that signs S3 requests and hashes persisted
+# queries. One of the two has to be on. With both, AWS-LC is the one used.
+aws-lc-rs = [
+    "dep:aws-lc-rs",
+    "rustls/aws-lc-rs",
+    "hyper-rustls/aws-lc-rs",
+    "tonic/tls-aws-lc",
+    "object_store/aws",
+    "opentelemetry-otlp/reqwest-rustls",
+    "opentelemetry-zipkin/reqwest-rustls",
+]
+ring = [
+    "dep:ring",
+    "rustls/ring",
+    "hyper-rustls/ring",
+    "tonic/tls-ring",
+    "object_store/ring",
+]
 noop_otlp_exporter = []
 testing = []
 graphiql = []
@@ -112,12 +132,17 @@ vrl = { workspace = true }
 serde_json = { workspace = true }
 regex-automata = { workspace = true }
 ahash = { workspace = true }
-rustls = { workspace = true, features = ["aws-lc-rs"] }
-hyper-rustls = { workspace = true, features = ["aws-lc-rs"]}
+rustls = { workspace = true }
+hyper-rustls = { workspace = true }
 dashmap = { workspace = true }
 notify = { workspace = true }
 memchr = "2.8.1"
-aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"], optional = true }
+ring = { version = "0.17.14", optional = true }
+# The reqwest of the OTLP, Zipkin and S3 clients, which ask for its TLS with AWS-LC or not at all.
+# This asks for it with no backend of its own, so that without `aws-lc-rs` it uses the one the
+# process installed.
+reqwest-no-provider = { package = "reqwest", version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
 percent-encoding = "2.3.2"
 matchit = "0.9.2"
 
@@ -227,7 +252,8 @@ criterion = { workspace = true }
 insta = { workspace = true }
 mockito = { workspace = true }
 tracing-tree = { workspace = true }
-subgraphs = { path = "../../bench/subgraphs" }
+# without its defaults, which would turn `aws-lc-rs` on in a test build that asked for `ring`
+subgraphs = { path = "../../bench/subgraphs", default-features = false }
 graphql-differential = { path = "../differential" }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

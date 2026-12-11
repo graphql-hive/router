@@ -1,12 +1,18 @@
 // Needed because of ntex's way of defining middlewares
 #![recursion_limit = "256"]
 
+#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+compile_error!(
+    "hive-router needs a crypto backend: enable its `aws-lc-rs` feature (on by default) or its `ring` feature"
+);
+
 mod allocator;
 pub mod anonymize;
 pub mod background_tasks;
 mod cache_state;
 pub mod config;
 mod consts;
+pub mod embedded;
 pub mod error;
 pub mod executor;
 mod http_utils;
@@ -14,6 +20,7 @@ mod jwt;
 pub mod pipeline;
 pub mod plugins;
 pub mod query_planner;
+mod router_runtime;
 mod schema_state;
 mod shared_state;
 mod storage;
@@ -75,6 +82,9 @@ pub use crate::config::humantime_serde;
 use crate::config::{
     http_server::HttpWorkersConfig, load_config, subscriptions::CallbackConfig, HiveRouterConfig,
 };
+pub use crate::embedded::{
+    ExecuteError, ExecutionRequest, ExecutionResponse, Router, RouterBuildError, RouterBuilder,
+};
 pub use crate::executor::execution::plan::PlanExecutionOutput;
 pub use crate::executor::executors::http::SubgraphHttpResponse;
 use crate::executor::headers::response::ResponseHeaderSink;
@@ -83,6 +93,7 @@ pub use crate::pipeline::authorization::user_auth_context::{
     AuthorizationMetadataError, UserAuthContext,
 };
 pub use crate::plugins::registry::PluginRegistry;
+use crate::router_runtime::RouterRuntime;
 use crate::telemetry::external_wait::{ExternalWaitTracker, WithExternalWaitTracker};
 use crate::telemetry::logging::request_id::{self, REQUEST_IDENTIFIERS};
 use crate::telemetry::metrics::catalog::values::GraphQLResponseStatus;
@@ -640,19 +651,14 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
     let websocket_path = router_config.websocket_path().map(|p| p.to_string());
     let callback_conf = router_config.callback_conf().cloned();
     let workers = resolve_http_workers(router_config.workers());
-    let mut bg_tasks_manager = background_tasks::BackgroundTasksManager::new();
-    let (shared_state, schema_state) = configure_app_from_config(
-        router_config,
-        telemetry.context.clone(),
-        &mut bg_tasks_manager,
-        plugin_registry,
-    )
-    .await?;
+    let mut runtime =
+        RouterRuntime::start(router_config, telemetry, plugin_registry, false).await?;
+    let shared_state = runtime.shared_state.clone();
 
     let shared_state_clone = shared_state.clone();
     let app_state = RouterAppState {
         shared: shared_state.clone(),
-        schema: schema_state,
+        schema: runtime.schema_state.clone(),
     };
 
     // when `listen` is set, the callback route lives on a dedicated server bound to that address
@@ -694,7 +700,9 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
                 .map_err(|err| RouterInitError::HttpCallbackServerBindError(cb_addr, err))?
                 .run();
 
-            bg_tasks_manager.register_task(CallbackServer::from(cb_server));
+            runtime
+                .bg_tasks_manager
+                .register_task(CallbackServer::from(cb_server));
 
             None
         }
@@ -787,10 +795,7 @@ pub async fn router_entrypoint(plugin_registry: PluginRegistry) -> Result<(), Ro
     .map_err(RouterInitError::HttpServerStartError);
 
     info!(target: targets::CORE, "router stopped, clearing background tasks");
-    bg_tasks_manager.graceful_shutdown().await;
-    telemetry.graceful_shutdown().await;
-
-    invoke_shutdown_hooks(&shared_state_clone).await;
+    runtime.shutdown().await;
 
     maybe_error
 }
@@ -810,6 +815,25 @@ pub async fn configure_app_from_config(
     telemetry_context: TelemetryContext,
     bg_tasks_manager: &mut background_tasks::BackgroundTasksManager,
     plugin_registry: PluginRegistry,
+) -> Result<(Arc<RouterSharedState>, Arc<SchemaState>), RouterInitError> {
+    configure_app(
+        router_config,
+        telemetry_context,
+        bg_tasks_manager,
+        plugin_registry,
+        false,
+    )
+    .await
+}
+
+/// `in_process`: the router is embedded in an application and runs operations on the
+/// application's runtime, not behind the HTTP server.
+pub(crate) async fn configure_app(
+    router_config: &'static HiveRouterConfig,
+    telemetry_context: TelemetryContext,
+    bg_tasks_manager: &mut background_tasks::BackgroundTasksManager,
+    plugin_registry: PluginRegistry,
+    in_process: bool,
 ) -> Result<(Arc<RouterSharedState>, Arc<SchemaState>), RouterInitError> {
     let jwt_runtime = match router_config.jwt.is_jwt_auth_enabled() {
         true => Some(JwtAuthRuntime::init(bg_tasks_manager, &router_config.jwt).await?),
@@ -839,6 +863,7 @@ pub async fn configure_app_from_config(
         storage_manager.clone(),
         persisted_documents_background_tasks,
         hive_usage_reporting_background_tasks,
+        in_process,
     )
     .await?;
     let schema_state_arc = Arc::new(schema_state);
@@ -1041,7 +1066,8 @@ pub fn configure_ntex_app(
 /// Initializes the rustls cryptographic provider for the entire process.
 ///
 /// Rustls requires a cryptographic provider to be set as the default before any TLS operations occur.
-/// Installs AWS-LC, as `ring` is no longer maintained.
+/// Installs the one the crate is built with: AWS-LC, with the `aws-lc-rs` feature, which is on by
+/// default, and `ring` with the `ring` feature alone.
 ///
 /// This function should be called early in the application startup, before any rustls-based TLS
 /// connections are established.
@@ -1057,10 +1083,12 @@ pub fn configure_ntex_app(
 ///
 /// This function does not return an error. If the provider is already installed, it logs a warning.
 pub fn init_rustls_crypto_provider() {
-    if rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .is_err()
-    {
+    #[cfg(feature = "aws-lc-rs")]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(not(feature = "aws-lc-rs"))]
+    let provider = rustls::crypto::ring::default_provider();
+
+    if provider.install_default().is_err() {
         error!(target: targets::TLS, "rustls crypto provider already installed, ignoring");
     }
 }

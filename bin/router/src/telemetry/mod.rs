@@ -46,7 +46,7 @@ use crate::telemetry::logging::request_id::RequestIdentifierExtractor;
 use crate::telemetry::metrics::Metrics;
 use crate::telemetry::propagation::HeaderMapInjector;
 use crate::telemetry::traces::{
-    build_trace_provider, hive_trace_context::RouteGraphqlDocumentsToHive,
+    build_trace_provider, hive_trace_context::RouteGraphqlDocumentsToHive, InProcessTracing,
 };
 
 use ntex::web::{self};
@@ -102,7 +102,8 @@ pub struct Telemetry {
     pub metrics_provider: Option<SdkMeterProvider>,
     pub prometheus: Option<PrometheusRuntime>,
     pub context: TelemetryContext,
-    pub logging_writer_guard: tracing_appender::non_blocking::WorkerGuard,
+    /// `None` when the router doesn't install its own logging, as when it's embedded.
+    pub logging_writer_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
 }
 
 pub enum PrometheusRuntime {
@@ -195,7 +196,58 @@ impl Telemetry {
             metrics_provider,
             prometheus,
             context,
-            logging_writer_guard: stdout_guard,
+            logging_writer_guard: Some(stdout_guard),
+        })
+    }
+
+    /// Initializes telemetry for a router embedded in another application, without touching
+    /// any process-wide state: no tracing subscriber, no global tracer or meter provider.
+    ///
+    /// The router's logs go to whatever subscriber the host application installed. Router
+    /// metrics are still exported, through the router's own meter. Trace exporters and the
+    /// Prometheus endpoint aren't supported yet and are skipped with a warning.
+    ///
+    /// Whether the router creates spans isn't decided here: the switch for that is
+    /// process-wide, and other routers may run in the process. Each in-process operation
+    /// carries its own setting, see `InProcessTracing`.
+    pub fn init_embedded(config: &HiveRouterConfig) -> Result<Self, TelemetryInitError> {
+        if config.telemetry.is_tracing_enabled() {
+            warn!(
+                target: targets::TELEMETRY,
+                "trace exporters aren't supported for an embedded router yet, skipping them"
+            );
+        }
+
+        let resource = build_resource(&config.telemetry)?;
+        let scope = build_scope();
+        let metrics_result = build_meter_provider_from_config(&config.telemetry, resource)?;
+        if metrics_result
+            .as_ref()
+            .is_some_and(|setup| setup.prometheus.is_some())
+        {
+            warn!(
+                target: targets::TELEMETRY,
+                "the Prometheus endpoint isn't supported for an embedded router yet, skipping it"
+            );
+        }
+
+        let metrics_provider = metrics_result.map(|setup| setup.provider);
+        let context = TelemetryContext::from_propagation_config_with_meter(
+            &config.telemetry.tracing.propagation,
+            &config.log,
+            metrics_provider
+                .as_ref()
+                .map(|provider| provider.meter_with_scope(scope)),
+            // no Datadog tracer runs embedded, so nothing replaces the sampler
+            false,
+        );
+
+        Ok(Self {
+            traces_provider: None,
+            metrics_provider,
+            prometheus: None,
+            context,
+            logging_writer_guard: None,
         })
     }
 
@@ -270,7 +322,7 @@ impl Telemetry {
                 metrics_provider: metrics_result.map(|setup| setup.provider),
                 prometheus,
                 context,
-                logging_writer_guard,
+                logging_writer_guard: Some(logging_writer_guard),
             },
             subscriber,
         ))
@@ -571,6 +623,18 @@ impl TelemetryContext {
 
         if let Some(propagator) = &self.propagator {
             let current_context = tracing::Span::current().context();
+            // An operation that runs in-process may have no trace here: the router's spans
+            // are off and the application has none, or the application records its spans
+            // with an OpenTelemetry version the router can't read. The trace its headers
+            // name is continued then.
+            if !current_context.span().span_context().is_valid()
+                && InProcessTracing::with_parent(|parent| {
+                    propagator.inject_context(parent, injector)
+                })
+                .is_some()
+            {
+                return;
+            }
             propagator.inject_context(&current_context, injector);
         }
     }
@@ -680,4 +744,98 @@ pub fn build_resource(config: &TelemetryConfig) -> Result<Resource, TelemetryErr
     Ok(Resource::builder()
         .with_attributes(resource_attributes)
         .build())
+}
+
+#[cfg(test)]
+mod in_process_tracing_tests {
+    use std::collections::HashMap;
+
+    use opentelemetry::trace::TracerProvider;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use tracing::Level;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::TelemetryContext;
+    use crate::telemetry::traces::{is_level_enabled, InProcessTracing, WithInProcessTracing};
+
+    const PASSED_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
+
+    fn telemetry_context() -> TelemetryContext {
+        TelemetryContext::from_propagation_config(&Default::default(), &Default::default())
+    }
+
+    /// What `Router::execute` sets for an operation whose headers name a trace.
+    fn in_process(context: &TelemetryContext, spans: bool) -> InProcessTracing {
+        let headers = HashMap::from([(
+            "traceparent".to_string(),
+            format!("00-{PASSED_TRACE_ID}-b7ad6b7169203331-01"),
+        )]);
+        InProcessTracing {
+            spans,
+            parent: context.extract_context(&headers),
+        }
+    }
+
+    fn injected_traceparent(context: &TelemetryContext) -> Option<String> {
+        let mut headers = HashMap::<String, String>::new();
+        context.inject_context(&mut headers);
+        headers.remove("traceparent")
+    }
+
+    #[tokio::test]
+    async fn an_operation_decides_its_own_spans() {
+        let context = telemetry_context();
+
+        async { assert!(!is_level_enabled(Level::INFO)) }
+            .with_in_process_tracing(in_process(&context, false))
+            .await;
+
+        async {
+            assert!(is_level_enabled(Level::INFO));
+            assert!(!is_level_enabled(Level::DEBUG));
+        }
+        .with_in_process_tracing(in_process(&context, true))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn injects_nothing_without_a_trace() {
+        assert_eq!(injected_traceparent(&telemetry_context()), None);
+    }
+
+    #[tokio::test]
+    async fn injects_the_passed_trace_when_the_current_span_has_none() {
+        let context = telemetry_context();
+        let traceparent = async { injected_traceparent(&context) }
+            .with_in_process_tracing(in_process(&context, false))
+            .await;
+
+        assert_eq!(
+            traceparent,
+            Some(format!("00-{PASSED_TRACE_ID}-b7ad6b7169203331-01"))
+        );
+    }
+
+    #[tokio::test]
+    async fn injects_the_current_span_over_the_passed_trace() {
+        let context = telemetry_context();
+        // an application whose spans the router can read: same OpenTelemetry versions
+        let provider = SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("application")));
+
+        let traceparent = async {
+            tracing::subscriber::with_default(subscriber, || {
+                let span = tracing::info_span!("application request");
+                let _entered = span.enter();
+                injected_traceparent(&context)
+            })
+        }
+        .with_in_process_tracing(in_process(&context, false))
+        .await
+        .expect("a trace is injected");
+
+        assert!(traceparent.starts_with("00-"), "{traceparent}");
+        assert!(!traceparent.contains(PASSED_TRACE_ID), "{traceparent}");
+    }
 }

@@ -506,12 +506,15 @@ async fn handle_text_frame(
                       )
                       .and_then(|v| v.to_str().ok());
 
-                  let payload = match OperationPreparation::prepare_websocket(
-                      req,
+                  let payload = match OperationPreparation::prepare_with_params(
+                      req.into(),
+                      request_context,
                       shared_state,
                       supergraph,
                       &plugin_req_state,
                       payload,
+                      // a subscribe message carries its document id in `extensions`
+                      None,
                       client_name,
                       client_version,
                   )

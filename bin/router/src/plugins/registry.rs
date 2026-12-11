@@ -7,15 +7,16 @@ use crate::executor::{
     plugin_trait::{RouterPlugin, RouterPluginBoxed},
 };
 use crate::telemetry::logging::targets;
-use crate::utils::BoxError;
 use tracing::{error, info, warn};
 
 type PluginFactory = Box<
     dyn Fn(
-        &serde_json::Value,
-        &HiveRouterConfig,
-        &mut BackgroundTasksManager,
-    ) -> Result<Option<RouterPluginBoxed>, PluginRegistryError>,
+            &serde_json::Value,
+            &HiveRouterConfig,
+            &mut BackgroundTasksManager,
+        ) -> Result<Option<RouterPluginBoxed>, PluginRegistryError>
+        + Send
+        + Sync,
 >;
 
 pub struct PluginRegistry {
@@ -30,8 +31,10 @@ impl Default for PluginRegistry {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginRegistryError {
+    /// Holds the plugin's error message, so the error can be sent across threads even when
+    /// the plugin's own error type can't.
     #[error("Failed to initialize the plugin '{0}': {1}")]
-    Initialization(&'static str, BoxError),
+    Initialization(&'static str, String),
     #[error(
         "Plugin '{0}' is not registered in the registry but is specified in the configuration"
     )]
@@ -54,8 +57,9 @@ impl PluginRegistry {
                  bg_tasks_manager: &mut BackgroundTasksManager| {
                     let payload =
                         OnPluginInitPayload::new(plugin_config, router_config, bg_tasks_manager);
-                    let plugin = P::on_plugin_init(payload)
-                        .map_err(|err| PluginRegistryError::Initialization(plugin_name, err))?;
+                    let plugin = P::on_plugin_init(payload).map_err(|err| {
+                        PluginRegistryError::Initialization(plugin_name, err.to_string())
+                    })?;
                     Ok(Option::map(plugin, |p| Box::new(p) as RouterPluginBoxed))
                 },
             ),

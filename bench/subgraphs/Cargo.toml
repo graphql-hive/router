@@ -12,6 +12,13 @@ path = "main.rs"
 name = "subgraphs"
 path = "lib.rs"
 
+[features]
+default = ["aws-lc-rs"]
+# `hive-router`'s crypto backend. The router's tests depend on this crate, so it can't pick the
+# backend for them.
+aws-lc-rs = ["hive-router/aws-lc-rs"]
+ring = ["hive-router/ring"]
+
 [dependencies]
 lazy_static = { workspace = true }
 rand = { workspace = true }
@@ -23,7 +30,7 @@ serde_json = { workspace = true }
 serde = { workspace = true }
 reqwest = { workspace = true }
 # TODO: can this be a workspace = true?
-hive-router = { path = "../../bin/router" }
+hive-router = { path = "../../bin/router", default-features = false }
 
 bytes = "1.10.1"
 # We need v8 as it's the only version that

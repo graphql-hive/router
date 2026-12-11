@@ -3,6 +3,10 @@ use envconfig::Envconfig;
 use tracing::debug;
 
 use crate::config::log::{LogFormat, LogLevel};
+use crate::config::persisted_documents::{
+    PersistedDocumentsConfig, PersistedDocumentsStorageConfig,
+};
+use crate::config::primitives::single_or_multiple::SingleOrMultiple;
 
 #[derive(Default, Envconfig)]
 #[non_exhaustive]
@@ -103,7 +107,55 @@ pub enum EnvVarOverridesError {
 
 const CONFIG_LOGGING_TARGET: &str = "router::config";
 
+/// What `HIVE_CDN_ENDPOINT` and `HIVE_CDN_KEY` set for persisted documents kept in Hive.
+///
+/// It's applied to the parsed config and not to its sources, as only the parsed config says
+/// which storage the documents are in.
+#[derive(Default)]
+pub(crate) struct HivePersistedDocumentsOverrides {
+    endpoint: Option<String>,
+    key: Option<String>,
+}
+
+impl HivePersistedDocumentsOverrides {
+    pub(crate) fn apply(self, config: &mut PersistedDocumentsConfig) {
+        let Some(PersistedDocumentsStorageConfig::Hive { config }) = &mut config.storage else {
+            return;
+        };
+
+        // a variable that is set but holds nothing leaves the config as it is
+        let mut endpoints: Vec<String> = self
+            .endpoint
+            .iter()
+            .flat_map(|endpoints| endpoints.split(','))
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+            .map(str::to_string)
+            .collect();
+        if endpoints.len() > 1 {
+            debug!(target: CONFIG_LOGGING_TARGET, value = ?endpoints, "overriding 'persisted_documents.storage.endpoint'");
+            config.endpoint = Some(SingleOrMultiple::Multiple(endpoints));
+        } else if let Some(endpoint) = endpoints.pop() {
+            debug!(target: CONFIG_LOGGING_TARGET, value = endpoint, "overriding 'persisted_documents.storage.endpoint'");
+            config.endpoint = Some(SingleOrMultiple::Single(endpoint));
+        }
+
+        if let Some(key) = self.key.filter(|key| !key.trim().is_empty()) {
+            debug!(target: CONFIG_LOGGING_TARGET, "overriding 'persisted_documents.storage.key'");
+            config.key = Some(key);
+        }
+    }
+}
+
 impl EnvVarOverrides {
+    /// Taken before [`Self::apply_overrides`], which moves the two variables into the supergraph.
+    pub(crate) fn hive_persisted_documents(&self) -> HivePersistedDocumentsOverrides {
+        HivePersistedDocumentsOverrides {
+            endpoint: self.hive_console_cdn_endpoint.clone(),
+            key: self.hive_console_cdn_key.clone(),
+        }
+    }
+
     pub fn apply_overrides<T: BuilderState>(
         mut self,
         mut config: ConfigBuilder<T>,
@@ -328,6 +380,45 @@ mod tests {
             .unwrap()
             .try_deserialize::<HiveRouterConfig>()
             .unwrap()
+    }
+
+    fn hive_documents(overrides: HivePersistedDocumentsOverrides) -> serde_json::Value {
+        let mut config: PersistedDocumentsConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "storage": { "type": "hive", "endpoint": "https://its-own.example.com", "key": "its-own-key" },
+        }))
+        .unwrap();
+        overrides.apply(&mut config);
+        let storage = serde_json::to_value(&config.storage).unwrap();
+        serde_json::json!([storage["endpoint"], storage["key"]])
+    }
+
+    #[test]
+    fn hive_persisted_documents_take_the_cdn_variables() {
+        // a list of endpoints, as `HIVE_CDN_ENDPOINT` takes for the supergraph
+        assert_eq!(
+            hive_documents(HivePersistedDocumentsOverrides {
+                endpoint: Some(" https://a.example.com , https://b.example.com,".to_string()),
+                key: Some("a-key".to_string()),
+            }),
+            serde_json::json!([["https://a.example.com", "https://b.example.com"], "a-key"])
+        );
+        // each of the two on its own
+        assert_eq!(
+            hive_documents(HivePersistedDocumentsOverrides {
+                endpoint: Some("https://a.example.com".to_string()),
+                key: None,
+            }),
+            serde_json::json!(["https://a.example.com", "its-own-key"])
+        );
+        // set, but holding nothing
+        assert_eq!(
+            hive_documents(HivePersistedDocumentsOverrides {
+                endpoint: Some(" , ".to_string()),
+                key: Some("  ".to_string()),
+            }),
+            serde_json::json!(["https://its-own.example.com", "its-own-key"])
+        );
     }
 
     #[test]

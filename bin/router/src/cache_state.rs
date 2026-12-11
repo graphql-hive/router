@@ -1,5 +1,5 @@
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::config::cache::CacheLimitsConfig;
 use crate::telemetry::TelemetryContext;
@@ -72,6 +72,11 @@ where
     builder.build()
 }
 
+/// Registers the gauges that report how many entries the router's caches hold.
+///
+/// The gauges hold the states weakly. The meter keeps its callbacks for as long as it lives,
+/// and the states own the meter, so a strong reference here would keep a router that's gone
+/// alive for good: its states, caches and plugins. A gauge whose router is gone reports `0`.
 pub fn register_cache_size_observers(
     telemetry_context: Arc<TelemetryContext>,
     shared_state: Arc<RouterSharedState>,
@@ -79,33 +84,41 @@ pub fn register_cache_size_observers(
 ) {
     let metrics = &telemetry_context.metrics.cache;
 
-    metrics
-        .parse
-        .observe_size_with(move || shared_state.parse_cache.entry_count());
+    let shared_state = Arc::downgrade(&shared_state);
+    metrics.parse.observe_size_with(move || {
+        shared_state
+            .upgrade()
+            .map_or(0, |shared_state| shared_state.parse_cache.entry_count())
+    });
 
     // validate/normalize/plan caches live on `RouterSupergraphRuntime` (one per supergraph variant,
     // dropped with it on retirement) rather than on the shared state, so sum entry counts across
     // every runtime currently alive (the configured default plus any plugin-selected ones still cached)
+    let schema_state = Arc::downgrade(&schema_state);
 
-    let validate_schema_state = Arc::clone(&schema_state);
+    let validate_schema_state = Weak::clone(&schema_state);
     metrics.validate.observe_size_with(move || {
         let mut total = 0;
-        validate_schema_state
-            .for_each_runtime(|runtime| total += runtime.validate_cache.entry_count());
+        if let Some(schema_state) = validate_schema_state.upgrade() {
+            schema_state.for_each_runtime(|runtime| total += runtime.validate_cache.entry_count());
+        }
         total
     });
 
-    let normalize_schema_state = Arc::clone(&schema_state);
+    let normalize_schema_state = Weak::clone(&schema_state);
     metrics.normalize.observe_size_with(move || {
         let mut total = 0;
-        normalize_schema_state
-            .for_each_runtime(|runtime| total += runtime.normalize_cache.entry_count());
+        if let Some(schema_state) = normalize_schema_state.upgrade() {
+            schema_state.for_each_runtime(|runtime| total += runtime.normalize_cache.entry_count());
+        }
         total
     });
 
     metrics.plan.observe_size_with(move || {
         let mut total = 0;
-        schema_state.for_each_runtime(|runtime| total += runtime.plan_cache.entry_count());
+        if let Some(schema_state) = schema_state.upgrade() {
+            schema_state.for_each_runtime(|runtime| total += runtime.plan_cache.entry_count());
+        }
         total
     });
 }
