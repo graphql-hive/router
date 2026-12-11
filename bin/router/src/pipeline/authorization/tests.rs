@@ -891,6 +891,51 @@ mod type_authorization {
             "#);
         }
 
+        /// `user` written twice, one with only a denied field: the other one's fields stay
+        #[test]
+        fn a_field_written_twice_keeps_what_the_other_one_has() {
+            let supergraph_data = build_supergraph_data(
+                r#"
+                type Query {
+                  user: User
+                  me: User!
+                  box: Box
+                }
+
+                type Box {
+                  me: User!
+                }
+
+                type User {
+                  name: String
+                  email: String @requiresScopes(scopes: [["a"]])
+                }
+                "#,
+            );
+            for (query, field) in [
+                ("{ user { email } user { name } }", "user"),
+                ("{ user { name } user { email } }", "user"),
+                ("{ me { email } me { name } }", "me"),
+                ("{ box { me { email } me { name } } }", "box.me"),
+            ] {
+                let decision = supergraph_data.decide(None, query);
+                assert_eq!(
+                    decision.to_string(),
+                    format!(
+                        "[Modified]\nRejected: [\"{field}.email\"]\nErrors:   [\"Unauthorized field or type @ {field}.email\"]"
+                    ),
+                    "{query}"
+                );
+            }
+            // nothing left in either: `user` goes
+            let decision = supergraph_data.decide(None, "{ user { email } user { email } }");
+            insta::assert_snapshot!(decision, @r#"
+            [Modified]
+            Rejected: ["user.email", "user", "user.email", "user"]
+            Errors:   ["Unauthorized field or type @ user.email"]
+            "#);
+        }
+
         /// `... on Node` inside a union: `Doc.note`'s own rule counts, not just `Node.note`'s
         #[test]
         fn interface_fragment_in_a_union_checks_each_member_field() {

@@ -129,8 +129,27 @@ pub fn filter_doc<'exec>(
         result: OperationFilterOutput::default(),
         out: vec![false; doc.fields.len()],
         kept: vec![false; doc.fields.len()],
+        empty: Vec::new(),
+        left_at: ahash::HashSet::default(),
+        known_left: ahash::HashSet::default(),
+        collect_left: false,
     };
     ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
+    // a field with nothing left may be written again where something is: that one walk finds
+    // where things are left, and if it's so, another one leaves those fields be. A request
+    // without an empty field walks once and hashes nothing.
+    if !ctx.empty.is_empty() {
+        let empty = std::mem::take(&mut ctx.empty);
+        ctx.restart();
+        ctx.collect_left = true;
+        ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
+        ctx.collect_left = false;
+        if empty.iter().any(|at| ctx.left_at.contains(at)) {
+            ctx.known_left = std::mem::take(&mut ctx.left_at);
+            ctx.restart();
+            ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
+        }
+    }
     // a field out at one place and in at another (a fragment spread twice) stays in the
     // requests, the writer nulls it where it's out
     ctx.result.rejected_fields = (0..doc.fields.len() as u32)
@@ -151,6 +170,12 @@ struct DocContext<'exec> {
     /// Per written field: rejected at some place, kept at some place
     out: Vec<bool>,
     kept: Vec<bool>,
+    /// Where a field with a selection set had nothing left, and where one kept something
+    empty: Vec<u64>,
+    left_at: ahash::HashSet<u64>,
+    /// `left_at` of an earlier walk
+    known_left: ahash::HashSet<u64>,
+    collect_left: bool,
 }
 
 /// What a walk of a selection set found: whether a null has to go up, and whether anything of
@@ -350,11 +375,29 @@ impl<'exec> DocContext<'exec> {
             FilterDecision::Keep if field.set.0 == field.set.1 => false,
             FilterDecision::Keep => {
                 let w = self.set(self.doc.set(field.set), output_type_name, visitor)?;
-                let gone = w.null.is_propagate() || !w.left;
-                if gone {
+                if w.null.is_propagate() {
                     self.reject_here();
+                } else if !w.left {
+                    // nothing left here, but `{ user { email } user { name } }` still has
+                    // `user`: a later walk knows that and leaves it be
+                    if self.written_twice(i) {
+                        let at = self.path_key();
+                        if self.known_left.contains(&at) {
+                            self.path.pop();
+                            self.out[i as usize] = true;
+                            return Ok(Walked {
+                                null: NullPropagation::None,
+                                left: false,
+                            });
+                        }
+                        self.empty.push(at);
+                    }
+                    self.reject_here();
+                } else if self.collect_left {
+                    let at = self.path_key();
+                    self.left_at.insert(at);
                 }
-                gone
+                w.null.is_propagate() || !w.left
             }
         };
         self.path.pop();
@@ -402,6 +445,29 @@ impl<'exec> DocContext<'exec> {
     }
 
     /// The current path as rejected, once per object type its fragment segments stand for
+    /// Is there another written field with `i`'s response key and a selection set?
+    fn written_twice(&self, i: u32) -> bool {
+        let fields = &self.doc.fields;
+        let f = &fields[i as usize];
+        let key = f.alias.unwrap_or(f.name);
+        fields
+            .iter()
+            .enumerate()
+            .any(|(j, g)| j != i as usize && g.set.0 != g.set.1 && g.alias.unwrap_or(g.name) == key)
+    }
+
+    fn restart(&mut self) {
+        self.seen.clear();
+        self.empty.clear();
+        self.result = OperationFilterOutput::default();
+        self.out.fill(false);
+        self.kept.fill(false);
+    }
+
+    fn path_key(&self) -> u64 {
+        ahash::RandomState::with_seeds(1, 2, 3, 4).hash_one(&self.path)
+    }
+
     fn reject_here(&mut self) {
         let mut paths: Vec<Vec<PathSegment<'exec>>> = vec![Vec::with_capacity(self.path.len())];
         for &segment in &self.path {
