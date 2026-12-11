@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use graphql_tools::parser::schema::{
-    Definition, Directive, Document, EnumValue, Field, Type, TypeDefinition, Value,
+    Definition, Directive, EnumValue, Field, Type, TypeDefinition, Value,
 };
+
+use crate::query_planner::state::supergraph_state::SchemaDocument;
 
 use super::{
     argument, connector_coordinate,
@@ -11,7 +13,6 @@ use super::{
     HeaderValue,
 };
 
-pub type SupergraphDocument = Document<'static, String>;
 type Dir = Directive<'static, String>;
 type Ty = TypeDefinition<'static, String>;
 type Fields = BTreeMap<String, FieldSet>;
@@ -67,16 +68,16 @@ impl FieldSet {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct SyntheticSubgraph {
-    pub origin_graph: String,
-    pub origin_name: String,
-    pub connector_index: usize,
-    pub coordinate: String,
-    pub key: Option<String>,
-    pub batch_key: Vec<Vec<String>>,
+pub(crate) struct SyntheticSubgraph {
+    pub(crate) origin_graph: String,
+    pub(crate) origin_name: String,
+    pub(crate) connector_index: usize,
+    pub(crate) coordinate: String,
+    pub(crate) key: Option<String>,
+    pub(crate) batch_key: Vec<Vec<String>>,
     /// The `@interfaceObject` types in the connector's output. The connector returns them
     /// without a concrete `__typename`, which another subgraph resolves.
-    pub interface_objects: BTreeSet<String>,
+    pub(crate) interface_objects: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -144,10 +145,10 @@ impl Coverage {
     }
 }
 
-pub fn expand(
-    document: &SupergraphDocument,
+pub(crate) fn expand(
+    document: &SchemaDocument,
     definitions: &ConnectorDefinitions,
-) -> Result<(SupergraphDocument, BTreeMap<String, SyntheticSubgraph>), ConnectorLoadError> {
+) -> Result<(SchemaDocument, BTreeMap<String, SyntheticSubgraph>), ConnectorLoadError> {
     let types: Types<'_> = document
         .definitions
         .iter()

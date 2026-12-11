@@ -231,7 +231,11 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         let map = |headers: &HeaderMap, body: &[u8]| {
-            selection.apply(&decode(headers, body).unwrap(), &Variables::new(), &mut 0)
+            selection.apply(
+                &decode(headers, body).unwrap(),
+                &Variables::default(),
+                &mut 0,
+            )
         };
         assert_eq!(map(&headers, b"plain text"), Some(json!("plain text")));
         assert_eq!(map(&headers, b""), Some(Value::Null));

@@ -590,7 +590,7 @@ mod tests {
                 {"kind": "book", "id": "1", "title": "Seed catalog"},
                 {"kind": "note", "id": "2", "text": "Water today"}
             ]),
-            &Variables::new(),
+            &Variables::default(),
             &mut problems,
         );
         assert_eq!(problems, 0);
