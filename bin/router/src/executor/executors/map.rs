@@ -447,6 +447,10 @@ impl SubgraphExecutorMap {
         self.connectors.contains_key(service)
     }
 
+    pub(in crate::executor) fn connector_service(&self, service: &str) -> Option<&str> {
+        self.connectors.get(service).map(ConnectorExecutor::service)
+    }
+
     pub(in crate::executor) fn connector_operation_span(
         &self,
         service: &str,

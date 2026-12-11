@@ -2824,7 +2824,11 @@ impl<'exec> Executor<'exec> {
                 )
                 .await
                 .with_plan_context(LazyPlanContext {
-                    subgraph_name: subgraph_name_factory,
+                    // connector errors carry the original subgraph name so masking matches it
+                    subgraph_name: || {
+                        let name = self.executors.connector_service(opts.subgraph_name);
+                        Some(name.unwrap_or(opts.subgraph_name).to_string())
+                    },
                     affected_path: affected_path_factory,
                 })?;
 
