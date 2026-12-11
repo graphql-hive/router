@@ -212,19 +212,7 @@ impl<'a> Lex<'a> {
     }
 
     fn string(&mut self) {
-        if self.s[self.pos..].starts_with(b"\"\"\"") {
-            self.pos += 3;
-            while self.pos < self.s.len() && !self.s[self.pos..].starts_with(b"\"\"\"") {
-                self.pos += if self.s[self.pos] == b'\\' { 2 } else { 1 };
-            }
-            self.pos = (self.pos + 3).min(self.s.len());
-            return;
-        }
-        self.pos += 1;
-        while self.pos < self.s.len() && self.s[self.pos] != b'"' {
-            self.pos += if self.s[self.pos] == b'\\' { 2 } else { 1 };
-        }
-        self.pos = (self.pos + 1).min(self.s.len());
+        self.pos = string_end(self.s, self.pos);
     }
 
     pub fn expect(&mut self, p: u8) -> Result<(), String> {
@@ -399,6 +387,13 @@ fn string_end(b: &[u8], i: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn block_string_ends_after_an_escaped_one() {
+        // `\\"""` is a backslash and an escaped `"""`, the string goes on to `y`
+        let doc = crate::doc::parse(r#"{ f(a: """x\\""" y""") g }"#).unwrap();
+        assert_eq!(doc.fields.len(), 2);
+    }
+
     #[test]
     fn push_min_drops_comments_and_keeps_strings() {
         let mut out = String::new();
