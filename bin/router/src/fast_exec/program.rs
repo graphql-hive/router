@@ -610,14 +610,17 @@ pub fn build_described(
     build_inner(s, p, requests, true, false, true)
 }
 
+/// A step of a reuse source: response key, type condition, how many lists deep the field is
+pub type SourceStep = (Box<str>, Option<Box<str>>, u8);
+
 /// An alias's `Reuse` in response terms
 pub struct DescribedReuse {
     pub request: u32,
     pub alias: u32,
     /// The entity type the copied fields are on
     pub ty: Box<str>,
-    /// Per source, its steps: response key, type condition, how many lists deep the field is
-    pub sources: Vec<Vec<(Box<str>, Option<Box<str>>, u8)>>,
+    /// Per source, its steps
+    pub sources: Vec<Vec<SourceStep>>,
     /// (response key, field name) of each copied field
     pub copy: Vec<(Box<str>, Box<str>)>,
 }
