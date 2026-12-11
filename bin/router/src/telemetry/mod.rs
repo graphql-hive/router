@@ -169,7 +169,8 @@ impl Telemetry {
             (None, None)
         };
 
-        let (logging_layer, stdout_guard) = init_logging::<Registry>(&config.log)?;
+        let (logging_layer, stdout_guard) =
+            init_logging::<Registry, _>(&config.log, |stdout| stdout)?;
         let registry = tracing_subscriber::registry()
             .with(logging_layer)
             .with(otel_layer);
@@ -203,10 +204,17 @@ impl Telemetry {
     /// Used only for tests because of the global static MAX_LEVEL in tracing, which makes it
     /// impossible to have concurrent telemetry-enabled and telemetry-disabled tests without
     /// affecting each other.
+    ///
+    /// Logs go to stdout like in production and are also copied to `log_writer`
+    /// synchronously, so a test can read the logs of exactly this router.
     #[cfg(feature = "testing")]
-    pub fn init_testing_subscriber(
+    pub fn init_testing_subscriber<W>(
         config: &HiveRouterConfig,
-    ) -> Result<(Self, impl tracing::Subscriber), TelemetryInitError> {
+        log_writer: W,
+    ) -> Result<(Self, impl tracing::Subscriber), TelemetryInitError>
+    where
+        W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+    {
         let resource = build_resource(&config.telemetry)?;
         let scope = build_scope();
         let otel_layer_result = build_otel_layer_from_config(
@@ -253,7 +261,10 @@ impl Telemetry {
                 && !config.telemetry.tracing.collect.parent_based_sampler,
         );
 
-        let (logging_layer, logging_writer_guard) = init_logging::<Registry>(&config.log)?;
+        let (logging_layer, logging_writer_guard) =
+            init_logging::<Registry, _>(&config.log, |stdout| {
+                tracing_subscriber::fmt::writer::MakeWriterExt::and(stdout, log_writer)
+            })?;
 
         let subscriber = tracing_subscriber::Registry::default()
             .with(logging_layer)
@@ -434,12 +445,21 @@ pub(crate) fn build_metrics_response(registry: &prometheus::Registry) -> HttpRes
         .body(buffer)
 }
 
-pub fn init_logging<S>(config: &LoggingConfig) -> Result<(DynLayer<S>, WorkerGuard), ParseError>
+/// Builds the logging layer that writes to stdout through a non-blocking writer.
+///
+/// `writer` receives that stdout writer and returns the writer the layer uses, so
+/// callers can wrap it (tests also copy the logs elsewhere). Pass `|stdout| stdout`
+/// to log to stdout only.
+pub fn init_logging<S, W>(
+    config: &LoggingConfig,
+    writer: impl FnOnce(tracing_appender::non_blocking::NonBlocking) -> W,
+) -> Result<(DynLayer<S>, WorkerGuard), ParseError>
 where
     S: tracing::Subscriber
         + for<'span> tracing_subscriber::registry::LookupSpan<'span>
         + Send
         + Sync,
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
 {
     let stdout_stream = std::io::stdout();
     let is_terminal = stdout_stream.is_terminal();
@@ -447,6 +467,7 @@ where
         tracing_appender::non_blocking::NonBlockingBuilder::default()
             .lossy(false)
             .finish(stdout_stream);
+    let writer = writer(stdout_writer);
     // one filter, not three stacked `with_filter`s: stacked, the outermost one (which takes
     // everything) decides what `enabled!` says and the level hint is lost, so every
     // `debug!` was built and dropped late, and the request summary was collected at any level
@@ -462,7 +483,7 @@ where
     let layer = match config.format {
         LogFormat::Json => stdout_layer
             .event_format(RouterJsonFormat)
-            .with_writer(stdout_writer)
+            .with_writer(writer)
             .with_filter(filter)
             .boxed(),
         LogFormat::Text => {
@@ -475,7 +496,7 @@ where
 
             stdout_layer
                 .event_format(RouterTextFormat(compact))
-                .with_writer(stdout_writer)
+                .with_writer(writer)
                 .with_filter(filter)
                 .boxed()
         }

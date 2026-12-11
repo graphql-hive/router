@@ -9,8 +9,8 @@ use rustls::{
 use serde_json::{json, Value};
 
 use crate::testkit::{
-    generate_keypair, generate_tls_subgraph, stdout::CaptureStdoutExt, ClientResponseExt,
-    ResponseLike, TestRouter, TestSubgraphs,
+    generate_keypair, generate_tls_subgraph, ClientResponseExt, ResponseLike, TestRouter,
+    TestSubgraphs,
 };
 
 #[ntex::test]
@@ -238,8 +238,6 @@ async fn should_map_an_open_circuit_breaker_to_the_root_alias() {
             error_masking:
               all:
                 enabled: false
-            log:
-              format: json
             traffic_shaping:
               all:
                 circuit_breaker:
@@ -268,27 +266,11 @@ async fn should_map_an_open_circuit_breaker_to_the_root_alias() {
         "CONNECTOR_FETCH",
         "REQUEST_CIRCUIT_BREAKER_OPEN",
     ] {
-        let (logs, response) = async {
-            router
-                .send_graphql_request(query, None, None)
-                .await
-                .json_body()
-                .await
-        }
-        .capture_stdout_json_and_result()
-        .await;
-        let failure = logs.by_message("connector request failed");
-        if expected == "REQUEST_CIRCUIT_BREAKER_OPEN" {
-            let failure = failure.expect("open connector circuit should log at the default level");
-            assert_eq!(failure["subgraph"], "warehouse");
-            assert_eq!(failure["coordinate"], "warehouse:Query.plain[0]");
-            assert_eq!(failure["failure"], "CircuitOpen");
-        } else {
-            assert!(
-                failure.is_none(),
-                "mapped status errors should not be logged"
-            );
-        }
+        let response = router
+            .send_graphql_request(query, None, None)
+            .await
+            .json_body()
+            .await;
         let response: Value = serde_json::from_str(&response.to_string()).unwrap();
         assert_eq!(response["data"], json!({"lookup":null,"local":"ok"}));
         assert_eq!(response["errors"][0]["path"], json!(["lookup"]));

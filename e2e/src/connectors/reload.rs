@@ -6,16 +6,13 @@ use std::{
 
 use serde_json::Value;
 
-use crate::testkit::{
-    stdout::CaptureStdoutExt, supergraph_temp_file_with_subgraphs, ClientResponseExt, TestRouter,
-};
+use crate::testkit::{supergraph_temp_file_with_subgraphs, ClientResponseExt, TestRouter};
 
 #[ntex::test]
 async fn should_warn_only_once_per_ignored_setting_and_name() {
-    let (logs, _router) = async {
-        TestRouter::builder()
-            .inline_config(
-                r#"
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
                 supergraph:
                   source: file
                   path: src/connectors/runtime.graphql
@@ -40,15 +37,12 @@ async fn should_warn_only_once_per_ignored_setting_and_name() {
                 error_masking:
                   subgraphs: { warehouse: { enabled: false } }
                 "#,
-            )
-            .with_subgraphs_url("http://127.0.0.1:1".to_owned())
-            .build()
-            .start()
-            .await
-    }
-    .capture_stdout_json_and_result()
-    .await;
-    let logs = logs.lines_json;
+        )
+        .with_subgraphs_url("http://127.0.0.1:1".to_owned())
+        .build()
+        .start()
+        .await;
+    let logs = router.logs().lines_json;
     for (section, name) in [
         ("connectors.sources", "warehouse.dormant"),
         ("headers.subgraphs", "warehouse"),
@@ -130,7 +124,7 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
         .build()
         .start()
         .await;
-    let (logs, result) = async {
+    let result = async {
         for (index, source) in ["bad_tls", "bad_timeout", "bad_header"]
             .into_iter()
             .enumerate()
@@ -191,8 +185,8 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
         }
         Ok(())
     }
-    .capture_stdout_json_and_result()
     .await;
+    let logs = router.logs();
     assert!(
         result.is_ok(),
         "{result:?}: {:?}",
