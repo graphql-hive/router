@@ -1,16 +1,14 @@
 use super::{CATALOG, INVENTORY, LIBRARY, NAMESPACES, NODES, REPORTS};
 use crate::query_planner::{
-    connectors::{
-        expand::{expand, SupergraphDocument},
-        ConnectorDefinitions,
-    },
+    connectors::{expand::expand, ConnectorDefinitions},
     consumer_schema::ConsumerSchema,
+    state::supergraph_state::SchemaDocument,
     tests::testkit::read_supergraph,
     utils::parsing::parse_schema,
 };
 use std::error::Error;
 
-fn expand_and_check_consumer_schema(fixture: &str) -> Result<SupergraphDocument, Box<dyn Error>> {
+fn expand_and_check_consumer_schema(fixture: &str) -> Result<SchemaDocument, Box<dyn Error>> {
     let original = parse_schema(&read_supergraph(fixture));
     let connectors = ConnectorDefinitions::from_supergraph(&original)?.unwrap();
     let (expanded, _) = expand(&original, &connectors)?;
@@ -25,7 +23,7 @@ fn expand_and_check_consumer_schema(fixture: &str) -> Result<SupergraphDocument,
     Ok(expanded)
 }
 
-fn synthetic_join_metadata(expanded: &SupergraphDocument) -> String {
+fn synthetic_join_metadata(expanded: &SchemaDocument) -> String {
     expanded
         .to_string()
         .lines()
@@ -177,7 +175,7 @@ fn preserves_consumer_schema_for_nodes_and_namespaces() -> Result<(), Box<dyn Er
 fn preserves_graphql_join_metadata() {
     use graphql_tools::parser::schema::{Definition, Directive, TypeDefinition, Value};
 
-    let metadata = |sdl: &SupergraphDocument, graph: &str| {
+    let metadata = |sdl: &SchemaDocument, graph: &str| {
         let mut entries = Vec::new();
         let mut record = |coordinate: &str, dirs: &[Directive<'static, String>], implicit_field| {
             for dir in dirs.iter().filter(|dir| dir.name.starts_with("join__")) {

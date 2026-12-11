@@ -377,7 +377,8 @@ mod tests {
                     body: None,
                     headers: Vec::new(),
                 };
-                let uri = uri(Some(&source), None, &connect, &Variables::new(), &mut 0).unwrap();
+                let uri =
+                    uri(Some(&source), None, &connect, &Variables::default(), &mut 0).unwrap();
                 assert_eq!(
                     uri.to_string(),
                     "https://example.test/items/entry?first=1&second=2"

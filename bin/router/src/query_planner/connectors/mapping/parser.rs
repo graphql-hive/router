@@ -7,14 +7,14 @@ const MAX_DEPTH: usize = 64;
 /// A JSONSelection syntax error at a byte offset in the expression.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{reason} at byte {offset}")]
-pub struct ParseError {
-    pub offset: usize,
-    pub reason: String,
+pub(crate) struct ParseError {
+    pub(crate) offset: usize,
+    pub(crate) reason: String,
 }
 
 impl Selection {
     /// Parses a complete JSONSelection using the grammar for `version`.
-    pub fn parse(source: &str, version: ConnectVersion) -> Result<Self, ParseError> {
+    pub(crate) fn parse(source: &str, version: ConnectVersion) -> Result<Self, ParseError> {
         let mut parser = Parser::new(source, version);
         let trial = if parser.modern {
             Some(parser.expr(0))
