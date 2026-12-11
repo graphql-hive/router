@@ -1,0 +1,117 @@
+---
+hive-router: minor
+---
+
+# Apollo Connectors
+
+The router can now resolve fields straight from REST APIs declared with `@source` and `@connect` in a subgraph's schema. No GraphQL server is needed behind such a subgraph.
+
+```graphql
+extend schema
+  @link(url: "https://specs.apollo.dev/connect/v0.3", import: ["@source", "@connect"])
+  @source(name: "rest", http: { baseURL: "https://catalog.example.com" })
+
+type Query {
+  plants(limit: Int = 10): [Plant]
+    @connect(
+      source: "rest"
+      http: { GET: "/plants", queryParams: "limit: $args.limit" }
+      selection: "$.items { id: sku name: label }"
+    )
+}
+```
+
+## Requirements
+
+- A supergraph composed with Apollo composition (Rover or GraphOS). Hive composition does not emit connectors.
+- Connect spec `v0.1` to `v0.4`. A supergraph that links a newer version fails to load.
+- No router configuration is needed. Connectors are on as soon as the supergraph declares them.
+
+## Configuration
+
+All settings are optional and keyed by `"<subgraph>.<source>"`.
+
+```yaml
+connectors:
+  max_requests_per_operation_per_source: 100
+  sources:
+    catalog.rest:
+      override_url: https://catalog.internal/v1
+      $config:
+        token: { from_env: CATALOG_API_TOKEN }
+      max_requests_per_operation: 20
+traffic_shaping:
+  connector:
+    sources:
+      catalog.rest:
+        request_timeout: 2s
+        tls: { cert_file: ./catalog-ca.pem }
+limits:
+  connector:
+    all: { http_max_response_size: 4MiB }
+    sources:
+      catalog.rest: { http_max_response_size: 1MiB }
+headers:
+  connector:
+    all:
+      request:
+        - propagate: { named: x-request-id }
+    sources:
+      catalog.rest:
+        request:
+          - insert: { name: x-client, value: hive-router }
+```
+
+- `connectors.sources.*.override_url`: replaces the source's `baseURL`.
+- `connectors.sources.*.$config`: values available as `$config` in mappings. `from_env` is supported.
+- `connectors.max_requests_per_operation_per_source` and `connectors.sources.*.max_requests_per_operation`: cap on HTTP requests one operation may make to a source. Not capped by default. Requests over the cap fail with `REQUEST_LIMIT_EXCEEDED`.
+- `traffic_shaping.connector.sources.*.request_timeout`: a duration or a VRL expression. Defaults to `traffic_shaping.all.request_timeout`.
+- `traffic_shaping.connector.sources.*.tls`: TLS settings for the source, including client certificates.
+- `limits.connector.{all,sources.*}.http_max_response_size`: largest response body accepted, after decompression. Not capped by default, so set it for APIs you do not control.
+- `headers.connector.{all,sources.*}.request`: `propagate`, `insert` and `remove` rules for requests to the REST API. They run after the headers declared in the schema and take precedence over them.
+
+Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forwarding, subgraph TLS and URL overrides are not inherited. A GraphQL-only setting that names a connector subgraph logs a warning and is ignored. Only `traffic_shaping.all` (timeout, circuit breaker, connection pool) and `traffic_shaping.max_connections_per_host` are shared.
+
+## Behavior
+
+- An `ID` field always returns a string, as the GraphQL spec requires: `1` from the REST API becomes `"1"`. Integer `ID` arguments reach `$args` as strings too. Apollo Router passes the numbers through.
+- A value that does not fit its declared type (`String`, `Int`, `Float`, `Boolean`, an unknown enum value, a non-list where a list is declared) becomes `null`. Custom scalars pass through unchanged.
+- An empty response body maps to `null`. So does a body whose content type is neither JSON nor text.
+- A connector that returns an interface or union must map `__typename` in its `selection` when the operation needs the concrete type. Otherwise the object is `null` and the error names the connector and the possible types.
+- A source `baseURL` may come entirely from configuration, for example `baseURL: "{$env.CATALOG_URL}"`. The value must be an absolute `http` or `https` URL.
+- `$this` fields read only by `isSuccess` or `errors` mappings are not fetched for the connector. Select them in the operation or read them in `selection`.
+- The circuit breaker counts network failures, timeouts, configured status codes and undecodable response bodies.
+- Request budgets count every HTTP request of one operation, including all `@defer` parts. For subscriptions the budget starts over on each event.
+- Identical requests from concurrent operations are not deduplicated.
+
+## Errors
+
+Errors carry the name of the connector subgraph in `extensions.service`, so `error_masking.subgraphs` applies to connectors.
+
+| `extensions.code` | When |
+| --- | --- |
+| `CONNECTOR_FETCH` | The request could not be built, or the response was not successful (by status code or `isSuccess`). |
+| `HTTP_CLIENT_ERROR` | The request could not be sent or the connection failed. |
+| `CONNECTOR_RESPONSE_INVALID` | The response body could not be decoded, or an abstract result has no usable `__typename`. |
+| `CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED` | The body is larger than `http_max_response_size`. |
+| `REQUEST_LIMIT_EXCEEDED` | The operation used up its request budget for the source. |
+| `REQUEST_CIRCUIT_BREAKER_OPEN` | The circuit breaker for the subgraph is open. |
+| `GATEWAY_TIMEOUT` | The request timed out. |
+| `CONNECTOR_SUBSCRIPTION_UNSUPPORTED` | A subscription field is backed by a connector. |
+
+## Telemetry
+
+- Traces: each connector fetch is a `graphql.connector.operation` span with `connector.source.name` and `connector.coordinate`. Its HTTP requests are `http.client` spans with `connector.url.template`. Full URLs and header values are never recorded.
+- Metrics: the `http.client.*` metrics of connector requests carry the `connector.source.name` label. Drop it with `attributes: { connector.source.name: false }` on the instrument.
+- Metrics, logs and Hive Console traces use the name of the subgraph that declares the connector.
+
+## Not supported
+
+- Supergraphs composed by Hive, and Connect spec `v0.5` or newer.
+- Apollo Router's `router.yaml` connector settings. Use the configuration above.
+- Subscriptions backed by a connector.
+- `@requires` with arguments on a connector field.
+- Errors raised by `->withError` in a mapping are not returned to the client.
+- Plugin hooks `on_subgraph_execute` and `on_subgraph_http_request` do not run for connector requests.
+- The `Apollo-Connectors-Debugging` extension, a coprocessor stage for connectors and per-source rate limiting.
+- The `anonymize` command for supergraphs with connectors.
