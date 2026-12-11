@@ -343,8 +343,14 @@ async fn should_map_timeouts_to_the_root_alias() {
 
 #[ntex::test]
 async fn should_redact_transport_failures() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    // keep owning the port and hang up without a response, so nothing else can answer
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
     let router = TestRouter::builder()
         .inline_config(
             r#"
@@ -360,7 +366,6 @@ async fn should_redact_transport_failures() {
         .build()
         .start()
         .await;
-    drop(listener);
     let response = router
         .send_graphql_request(r#"{ lookup: plain(id: "private-value") }"#, None, None)
         .await
