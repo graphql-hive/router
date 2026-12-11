@@ -295,6 +295,59 @@ async fn should_map_an_open_circuit_breaker_to_the_root_alias() {
 }
 
 #[ntex::test]
+async fn should_open_the_circuit_on_malformed_success_responses() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: src/connectors/runtime.graphql
+            error_masking:
+              all:
+                enabled: false
+            traffic_shaping:
+              all:
+                circuit_breaker:
+                  enabled: true
+                  volume_threshold: 3
+                  error_threshold: 50%
+                  reset_timeout: 30s
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let malformed = server
+        .mock("GET", "/plain/malformed")
+        .with_header("content-type", "application/json")
+        .with_body("not json")
+        .expect(4)
+        .create_async()
+        .await;
+    for expected in [
+        "CONNECTOR_RESPONSE_INVALID",
+        "CONNECTOR_RESPONSE_INVALID",
+        "CONNECTOR_RESPONSE_INVALID",
+        "CONNECTOR_RESPONSE_INVALID",
+        "REQUEST_CIRCUIT_BREAKER_OPEN",
+    ] {
+        let response = router
+            .send_graphql_request(r#"{ plain(id: "malformed") }"#, None, None)
+            .await
+            .string_body()
+            .await;
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            response["errors"][0]["extensions"]["code"], expected,
+            "{response}"
+        );
+    }
+    malformed.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_map_timeouts_to_the_root_alias() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
