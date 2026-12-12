@@ -208,28 +208,16 @@ pub fn query_referencing_query_cross_subgraphs() -> Result<(), Box<dyn Error>> {
       fetch               after
       [0] one             -
       [1] two             -
-      [2] one             [1]
-      [3] one             [1]
 
     [0] one
       out
-        { user(id: 1) { name } }
+        { user(id: 1) { ..._s4 } ..._u31 system { ..._u31 } }
+        fragment _s4 on User { name }
+        fragment _u31 on Query { system { user(id: 1) { ..._s4 } } }
 
     [1] two
       out
         { healthCheck system { healthCheck system { healthCheck system { healthCheck } } } }
-
-    [2] one   after [1]
-      merge
-        system
-      out
-        { user(id: 1) { name } }
-
-    [3] one   after [1]
-      merge
-        system.system
-      out
-        { user(id: 1) { name } }
     ");
 
     Ok(())
@@ -276,23 +264,20 @@ pub fn query_referncing_through_inner() -> Result<(), Box<dyn Error>> {
       [0] one             -
       [1] two             -
       [2] one             [1]
-      [3] one             [1]
 
     [0] one
       out
-        { user(id: 1) { id name } }
+        {
+          user(id: 1) { ..._s2 }
+          inner { toQuery { user(id: 1) { ..._s2 } } toMutation { __typename } }
+        }
+        fragment _s2 on User { id name }
 
     [1] two
       out
-        { inner { toQuery { __typename } toMutation { doSomething { ok query { healthCheck } } } } }
+        { inner { toMutation { doSomething { ok query { healthCheck } } } } }
 
     [2] one   after [1]
-      merge
-        inner.toQuery
-      out
-        { user(id: 1) { id name } }
-
-    [3] one   after [1]
       merge
         inner.toMutation.doSomething.query
       out

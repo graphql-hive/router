@@ -4169,8 +4169,15 @@ impl<'s, 'o> Plan<'s, 'o> {
             return self.escape_at(c, e);
         }
         let Some((g, key)) = picked else {
-            // a field of the query type below the root: the owner's own root
-            if o == s.query {
+            // a field of the query type below the root: the owner's own root. Under root
+            // fields only (no fetch yet), it goes with the parent field from its owner instead,
+            // next to the others and not a wave later
+            // (never under a mutation: that would run it again elsewhere)
+            let by_parent = c.fetch == NONE
+                && !self.op.mutation
+                && !self.op.subscription
+                && !self.has_req(fd, owners[0]);
+            if o == s.query && !by_parent {
                 let e = Escape {
                     rel: c.path,
                     ty: o,
@@ -4603,6 +4610,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 let split = child.ty != s.fields[fd as usize].ret;
                 match owned.first().filter(|_| !split) {
                     Some(&g) => self.root_chain(c, fid, k, g),
+                    None if self.reenter(c, fid, fd, child) => {}
                     None => self.spot("no usable key", child.ty, NONE),
                 }
                 continue;
@@ -4618,6 +4626,10 @@ impl<'s, 'o> Plan<'s, 'o> {
                     .iter()
                     .find_map(|&g| self.key_for(c.ty, g, c.sg).map(|key| (g, key)))
             };
+            // nobody owns both: a field of the query type goes back to the root right there
+            if owned.is_empty() && self.reenter(c, fid, fd, child) {
+                continue;
+            }
             // nobody owns both: carried up all the same, reported at the top
             let g0 = owned.first().copied().unwrap_or(NOBODY);
             // abstract with no key: each object by its own key
@@ -4682,6 +4694,39 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             self.escape_at(c, e);
         }
+    }
+
+    /// A field of the query type that couldn't go with its parent field (`escape`): a root
+    /// query of its owner merged in where it is, below field `fid`. False for any other
+    /// escape.
+    #[cold]
+    fn reenter(&mut self, c: Ctx, fid: u32, fd: u32, child: Escape) -> bool {
+        let q = self.s.query;
+        if child.ty != q || child.field & CHN != 0 || child.query || child.rel != 0 {
+            return false;
+        }
+        let (rel, _) = self.child_pos(c, fid, fd);
+        let e = Escape {
+            rel,
+            ty: q,
+            sg: child.sg,
+            field: child.field,
+            conds: child.conds,
+            key: 0,
+            outer: q,
+            range: (0, 0),
+            req: false,
+            hop: false,
+            query: true,
+            pend: NONE,
+            at: q,
+            root_obj: c.root_obj,
+            multi: false,
+            on: NONE,
+            defer: child.defer,
+        };
+        self.escape_at(c, e);
+        true
     }
 
     /// `lift` at an abstract position: the parent field from an owner of
