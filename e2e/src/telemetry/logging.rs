@@ -1151,3 +1151,43 @@ async fn req_summary_counts_the_calls_of_deferred_parts() {
     assert_eq!(req_summary["subgraph_requests"], 2);
     assert_eq!(req_summary["involved_subgraphs"], "accounts,reviews");
 }
+
+#[ntex::test]
+async fn deferred_fetch_logs_are_correlated_with_the_request() {
+    let (_subgraphs, router) = setup_router(router_with_telemetry(
+        "defer:\n  enabled: true\nlog:\n  level: debug\n  format: json\n",
+    ))
+    .await;
+
+    router
+        .send_graphql_request(
+            "{ me { id ... @defer { reviews { id } } } }",
+            None,
+            some_header_map! {
+                http::header::ACCEPT => "multipart/mixed",
+                "traceparent" => TRACEPARENT_VALUE,
+            },
+        )
+        .await
+        .string_body()
+        .await;
+
+    let logs = router.logs();
+    let http_start = log_line(&logs, LOG_HTTP_REQUEST_START);
+    // `reviews` is only called for the deferred part
+    let deferred = logs
+        .lines_json
+        .iter()
+        .find(|log| {
+            log.get("message")
+                .is_some_and(|m| m == LOG_SUBGRAPH_REQUEST_START)
+                && log.get("subgraph").is_some_and(|s| s == "reviews")
+        })
+        .expect("missing log line of the deferred fetch");
+    assert!(req_id_of(http_start).is_some());
+    assert_eq!(req_id_of(deferred), req_id_of(http_start));
+    assert_eq!(
+        find_attr(deferred, "trace_id"),
+        Some(TRACEPARENT_TRACE_ID.to_string())
+    );
+}
