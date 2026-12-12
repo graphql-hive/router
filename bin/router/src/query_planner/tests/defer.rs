@@ -204,6 +204,47 @@ fn conditional_fragment_at_the_root_has_no_type_condition() -> Result<(), Box<dy
 }
 
 #[test]
+fn defer_beside_another_directive_is_deferred() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let plan = build_query_plan_with_defaults(
+        FIXTURE,
+        parse_operation(
+            r#"
+            query {
+              topProducts {
+                upc
+                ... @defer @custom {
+                  reviews { body }
+                }
+              }
+            }
+            "#,
+        ),
+    )?;
+    insta::assert_snapshot!(format!("{}", plan), @r"
+    fetches
+      fetch               after
+      [0] products        -
+      [1] reviews         [0]
+
+    [0] products
+      out
+        { topProducts { upc __typename } }
+
+    [1] reviews   after [0]
+      defer
+        [0] at topProducts.@
+      merge
+        topProducts.@
+      in
+        ... on Product { __typename upc }
+      out
+        ... on Product { ... on Product @custom { reviews { body } } }
+    ");
+    Ok(())
+}
+
+#[test]
 fn defer_with_include_keeps_the_include() -> Result<(), Box<dyn Error>> {
     init_logger();
     let plan = build_query_plan_with_defaults(

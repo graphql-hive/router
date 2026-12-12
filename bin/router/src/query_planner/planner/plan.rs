@@ -1192,15 +1192,23 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.root_set(inner, root_ty, wraps, conds, last_root);
                 continue;
             }
-            // a query's root-level `... @defer`: its fields get root fetches of their own
-            if !op.mutation && !op.subscription && self.bare_defer(dirs) {
+            // a query's root-level `... @defer`: its fields get root fetches of their own, under
+            // the fragment's other directives
+            if !op.mutation && !op.subscription && self.is_defer(dirs) {
                 let id = match sel {
                     Sel::Spread(sid) => sid | SPR,
                     Sel::Inline(i) => i,
                     Sel::Field(_) => unreachable!(),
                 };
+                let mut wraps = wraps.clone();
+                let conds = if self.bare_defer(dirs) {
+                    conds
+                } else {
+                    wraps.push(dirs);
+                    self.push_cond(dirs, conds)
+                };
                 self.root_later
-                    .push((id, inner, wraps.clone(), conds, self.cur_defer));
+                    .push((id, inner, wraps, conds, self.cur_defer));
                 continue;
             }
             let conds = self.push_cond(dirs, conds);
@@ -2594,7 +2602,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
     }
 
-    /// `... @defer` (no `if: false`, nothing else on it but @skip/@include) with no other type
+    /// `... @defer` (no `if: false`; other directives on it go along) with no other type
     /// condition at an object position the subgraph can key itself at:
     /// its fields are fetched again from here, in a deferred block. Anywhere
     /// else it's planned like any fragment (deferring is only a hint).
@@ -2602,10 +2610,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[inline(never)]
     fn deferrable(&self, c: Ctx, dirs: Span) -> bool {
         let s = self.s;
-        crate::fast_exec::program::cond_defer(self.op.text(dirs))
-            && c.ty != s.query
-            && c.ty != s.mutation
-            && c.ty != s.subscription
+        self.is_defer(dirs) && c.ty != s.query && c.ty != s.mutation && c.ty != s.subscription
     }
 
     /// `... @defer(if: $v)`: walked once more, not deferred, into the first part on unless `$v`
@@ -2630,6 +2635,11 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.defer_off = prev;
         let conds = self.push_cond((NONE, on), c.conds);
         Ctx { conds, ..c }
+    }
+
+    /// `@defer` on it, without `if: false`
+    fn is_defer(&self, dirs: Span) -> bool {
+        crate::fast_exec::program::defer_dir(self.op.text(dirs)).is_some()
     }
 
     /// Only `@defer` on it, without `if: false`

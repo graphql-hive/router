@@ -711,6 +711,30 @@ fn defer_fetches_apart() {
     assert!(!texts.iter().any(|t| t.contains("@defer")), "{texts:#?}");
 }
 
+#[test]
+fn defer_beside_another_directive_is_deferred() {
+    // the other directive goes along on the deferred fields
+    let out = run(
+        USERS,
+        "{ me { ... @defer(label: \"x\") @tag { name reviews { body } } } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.ops[0].2, "{me{__typename id}}", "{:#?}", out.ops);
+    let texts: Vec<&str> = out.ops.iter().map(|o| o.2.as_str()).collect();
+    assert!(texts.iter().all(|t| !t.contains("@defer")), "{texts:#?}");
+    assert!(texts[1..].iter().all(|t| t.contains("@tag")), "{texts:#?}");
+    // at the root too: a request of its own, not merged with `users`
+    let out = run(USERS, "{ users { id } ... @defer @tag { me { name } } }");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let texts: Vec<&str> = out.ops.iter().map(|o| o.2.as_str()).collect();
+    assert_eq!(texts.len(), 2, "{texts:#?}");
+    assert!(texts.contains(&"{users{id}}"), "{texts:#?}");
+    assert!(
+        texts.contains(&"{...on Query @tag{me{name}}}"),
+        "{texts:#?}"
+    );
+}
+
 const CTX: &str = r#"
 type Query @join__type(graph: A) { org: Org @join__field(graph: A) }
 type Org @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @context(name: "a__org") {
