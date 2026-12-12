@@ -6,7 +6,10 @@ mod response;
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
-    sync::{Arc, LazyLock, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, LazyLock, OnceLock,
+    },
     time::Duration,
 };
 
@@ -147,6 +150,17 @@ struct Invocation<'a> {
     header_context: RequestExpressionContext<'a>,
     timeout: Option<Duration>,
     operation: &'a ConnectorOperationState<'a>,
+    /// The number of failed calls of this fetch, for the one error line per fetch.
+    failed_calls: AtomicUsize,
+    /// The first failure of this fetch and its HTTP status, when it had one.
+    first_failure: OnceLock<(ConnectorFailure, Option<u16>)>,
+}
+
+impl Invocation<'_> {
+    fn count_failure(&self, failure: ConnectorFailure, status: Option<u16>) {
+        self.failed_calls.fetch_add(1, Ordering::Relaxed);
+        let _ = self.first_failure.set((failure, status));
+    }
 }
 
 impl ConnectorExecutor {
@@ -251,6 +265,8 @@ impl ConnectorExecutor {
             },
             timeout,
             operation: state,
+            failed_calls: AtomicUsize::new(0),
+            first_failure: OnceLock::new(),
         };
         let (entities, fields): (Vec<_>, Vec<_>) = fields
             .into_iter()
@@ -323,6 +339,11 @@ impl ConnectorExecutor {
         )
         .map_err(|_| SubgraphExecutorError::MalformedResponse(None))?;
         result.errors = (!errors.is_empty()).then_some(errors);
+        let connector_source = self.source.as_ref().map(|source| source.name.as_str());
+        if let Some((failure, http_status)) = invocation.first_failure.get() {
+            let failed_calls = invocation.failed_calls.load(Ordering::Relaxed);
+            tracing::error!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source, coordinate = %self.coordinate, ?failure, http_status, failed_calls, "connector fetch failed");
+        }
         Ok(result)
     }
 
@@ -613,6 +634,9 @@ impl ConnectorExecutor {
                 .unwrap_or(Value::Null));
         };
         let failure = |kind, context: Option<(u16, &Value, &Variables<'_>)>| {
+            if !matches!(kind, ConnectorFailure::RequestLimit) {
+                invocation.count_failure(kind, context.map(|(status, _, _)| status));
+            }
             Box::new(self.failure(kind, context, &mut 0))
         };
         let mut problems = MappingProblems {
@@ -696,6 +720,10 @@ impl ConnectorExecutor {
                 .unwrap_or(Value::Null))
         } else {
             tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = source.map(|source| source.name.as_str()), coordinate = %self.coordinate, http_status = status, reason, "connector response rejected");
+            // client errors are the api answering, only server errors count as a failed fetch
+            if parts.status.is_server_error() {
+                invocation.count_failure(ConnectorFailure::Status, Some(status));
+            }
             Err(Box::new(self.failure(
                 ConnectorFailure::Status,
                 Some((status, &data, &vars)),
@@ -794,9 +822,7 @@ impl ConnectorExecutor {
                         .client
                         .request(request, remaining())
                         .await
-                        .map_err(|_| {
-                            fail(ConnectorFailure::Timeout, None, Some("request_timeout"))
-                        })?
+                        .map_err(|_| fail(ConnectorFailure::Timeout, None, Some("request_timeout")))?
                         .map_err(|err| {
                             // the client error only names its kind, the cause chain tells dns from tls
                             // from refused. none of it carries the url or headers
