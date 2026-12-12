@@ -148,14 +148,18 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
                 .replace("source: \"warehouse\",", &format!("source: \"{source}\","));
             assert_ne!(updated, original);
             replace_supergraph(&file, updated);
-            while !router
-                .logs()
-                .lines
-                .iter()
-                .any(|line| line.contains(expected))
-            {
+            let failure = loop {
+                let logs = router.logs();
+                if let Some(i) = logs.lines.iter().position(|line| line.contains(expected)) {
+                    break logs.lines_json[i].clone();
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            };
+            assert_eq!(failure["target"], "router::supergraph");
+            assert_eq!(
+                failure["message"],
+                "supergraph failed to build, keeping the previous one"
+            );
             let response = router
                 .send_graphql_request("{ sourceInputs }", None, None)
                 .await
@@ -169,6 +173,19 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
     })
     .await
     .unwrap_or_else(|_| panic!("reloads did not fail: {:?}", router.logs().lines));
+    let logs = router.logs();
+    let activated = logs
+        .lines_json
+        .iter()
+        .filter(|log| {
+            log.get("message")
+                .is_some_and(|message| message == "new supergraph activated")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(activated.len(), 1, "{activated:?}");
+    assert_eq!(activated[0]["target"], "router::supergraph");
+    assert_eq!(activated[0]["connectors"], 12);
+    assert_eq!(activated[0]["connector_sources"], 2);
     assert!(!router.logs().lines.join("\n").contains("private-marker"));
     old_request.assert_async().await;
 }

@@ -926,6 +926,17 @@ impl SchemaState {
                     .await
                     {
                         Ok(new_configured) => {
+                            let (connectors, connector_sources) = new_configured
+                                .snapshot
+                                .planner
+                                .connectors
+                                .as_deref()
+                                .map(|defs| {
+                                    defs.graphs.values().fold((0, 0), |(c, s), graph| {
+                                        (c + graph.connectors.len(), s + graph.sources.len())
+                                    })
+                                })
+                                .unzip();
                             // swapping in the new value here is enough: the previous
                             // `ConfiguredSupergraph`'s owner `Arc<Supergraph>` is only kept alive
                             // by this slot (ordinary requests only ever hold a snapshot),
@@ -933,12 +944,29 @@ impl SchemaState {
                             // subscription producer selected from it terminates on its own -
                             // no global subscription closure needed here
                             configured_spawn_clone.store(Arc::new(Some(new_configured)));
-                            debug!("Supergraph updated successfully");
+                            info!(
+                                target: targets::SUPERGRAPH,
+                                connectors,
+                                connector_sources,
+                                "new supergraph activated"
+                            );
                             process_capture.finish_ok();
                         }
                         Err(e) => {
                             process_capture.finish_error();
-                            error!("Failed to build new supergraph data: {}", e);
+                            if configured_spawn_clone.load().is_some() {
+                                error!(
+                                    target: targets::SUPERGRAPH,
+                                    error = %e,
+                                    "supergraph failed to build, keeping the previous one"
+                                );
+                            } else {
+                                error!(
+                                    target: targets::SUPERGRAPH,
+                                    error = %e,
+                                    "supergraph failed to build"
+                                );
+                            }
                         }
                     }
                 }
