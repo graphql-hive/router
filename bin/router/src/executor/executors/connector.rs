@@ -315,10 +315,12 @@ impl ConnectorExecutor {
         // json! would deep copy data via to_value, so build the wrapper by moving it
         let bytes =
             Value::Object(Map::from_iter([("data".into(), Value::Object(data))])).to_string();
+        // sonic errors can quote the input, keep them away from logs and clients
         let mut result = SubgraphResponse::deserialize_from_bytes(
             bytes.into_bytes().into(),
             request.custom_scalar_paths,
-        )?;
+        )
+        .map_err(|_| SubgraphExecutorError::MalformedResponse(None))?;
         result.errors = (!errors.is_empty()).then_some(errors);
         Ok(result)
     }
@@ -834,8 +836,9 @@ impl ConnectorExecutor {
             capture.finish_connector(size, started.elapsed(), error_type);
             // decode inside the breaker so garbage bodies count as failures
             let (parts, bytes) = result?;
-            let data = response::decode(&parts.headers, &bytes).map_err(|err| {
-                self.log_failure(ConnectorFailure::Response, Some(&err));
+            let data = response::decode(&parts.headers, &bytes).map_err(|(reason, position)| {
+                let (line, column) = position.map(|[line, column]| (line, column)).unzip();
+                tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = source, coordinate = %self.coordinate, failure = ?ConnectorFailure::Response, reason, line, column, "connector request failed");
                 (ConnectorFailure::Response, Some(parts.status.as_u16()))
             })?;
             Ok((parts, data))
