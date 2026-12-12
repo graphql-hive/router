@@ -629,6 +629,13 @@ async fn should_redact_transport_failures() {
     let failure = serde_json::to_string(failure).unwrap();
     assert!(!failure.contains(url.trim_start_matches("http://")));
     assert!(!failure.contains("private-value"));
+    let fetch = logs
+        .by_message("connector fetch failed")
+        .expect("connector fetch failure log");
+    assert_eq!(fetch["level"], "ERROR");
+    assert_eq!(fetch["target"], "router::graphql_execution");
+    assert_eq!(fetch["failure"], "Transport");
+    assert_eq!(fetch["failed_calls"], 1);
 
     // a dynamic origin gets a fixed reason, the cause chain could name the host
     let (host, port) = url.trim_start_matches("http://").rsplit_once(':').unwrap();

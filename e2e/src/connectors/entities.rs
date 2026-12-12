@@ -87,6 +87,79 @@ async fn should_resolve_entity_keys_and_fields_for_each_list_item() {
 }
 
 #[ntex::test]
+async fn should_log_one_error_for_a_fetch_with_failed_entity_calls() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql
+            log: { format: json, filter: 'info,router::executor=debug' }
+            "#,
+        )
+        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
+        .build()
+        .start()
+        .await;
+    let plants = server
+        .mock("GET", "/store/plants")
+        .match_query(mockito::Matcher::Any)
+        .with_body(r#"{"items":[{"sku":1},{"sku":2},{"sku":"iris"}]}"#)
+        .create_async()
+        .await;
+    let down = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex("^/store/plants/[12]\\?region=eu$".into()),
+        )
+        .with_status(503)
+        .expect(2)
+        .create_async()
+        .await;
+    // a client error is the api answering, not a failed fetch
+    let iris = server
+        .mock("GET", "/store/plants/iris?region=eu")
+        .with_status(404)
+        .create_async()
+        .await;
+    let body = router
+        .send_graphql_request("{ plants { id description } }", None, None)
+        .await
+        .string_body()
+        .await;
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["errors"].as_array().unwrap().len(), 3, "{body}");
+    let logs = router.logs();
+    let failed = logs
+        .lines_json
+        .iter()
+        .filter(|log| {
+            log.get("message")
+                .is_some_and(|message| message == "connector fetch failed")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let failed = failed[0];
+    assert_eq!(failed["level"], "ERROR");
+    assert_eq!(failed["target"], "router::graphql_execution");
+    assert_eq!(failed["subgraph"], "catalog");
+    assert_eq!(failed["connector_source"], "catalog");
+    assert_eq!(failed["coordinate"], "catalog:Query.plant[0]");
+    assert_eq!(failed["failure"], "Status");
+    assert_eq!(failed["http_status"], 503);
+    assert_eq!(failed["failed_calls"], 2);
+    let rejected = logs
+        .by_message("connector response rejected")
+        .expect("rejected response log");
+    assert_eq!(rejected["target"], "router::executor");
+    assert_eq!(rejected["reason"], "is_success");
+    for mock in [plants, down, iris] {
+        mock.assert_async().await;
+    }
+}
+
+#[ntex::test]
 async fn should_call_once_for_the_same_field_under_two_aliases() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
@@ -229,6 +302,7 @@ async fn should_report_each_entity_of_a_failed_batch_chunk() {
             error_masking:
               all:
                 enabled: false
+            log: { format: json, filter: 'info,router::executor=debug' }
             "#,
         )
         .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
@@ -311,6 +385,12 @@ async fn should_report_each_entity_of_a_failed_batch_chunk() {
     for error in errors {
         assert_eq!(error["extensions"]["code"], "CONNECTOR_FETCH");
     }
+    let logs = router.logs();
+    let failed = logs
+        .by_message("connector fetch failed")
+        .expect("fetch failure log");
+    assert_eq!(failed["http_status"], 500);
+    assert_eq!(failed["failed_calls"], 1);
     for mock in [plants, visits, first, second] {
         mock.assert_async().await;
     }
@@ -566,6 +646,7 @@ async fn should_reject_abstract_results_without_a_mapped_typename() {
             error_masking:
               all:
                 enabled: false
+            log: { format: json, filter: 'info,router::executor=debug' }
             "#,
         )
         .with_subgraphs_url_for_origins(server.url(), super::NODES_ORIGINS)

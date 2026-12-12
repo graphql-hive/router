@@ -151,6 +151,8 @@ async fn should_admit_only_two_parallel_query_aliases_with_a_source_budget() {
     assert_eq!(exhausted[0]["subgraph"], "warehouse");
     assert_eq!(exhausted[0]["coordinate"], "warehouse:Query.plain[0]");
     assert_eq!(exhausted[0]["limit"], 2);
+    // a rejected budget is not an upstream failure
+    assert!(logs.by_message("connector fetch failed").is_none());
     request.assert_async().await;
 }
 
