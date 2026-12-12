@@ -401,9 +401,8 @@ impl<'doc> Operation<'doc> {
                 None | Some(Value::Null) => {
                     format!("an object of type {declared_type} without __typename")
                 }
-                Some(value) => {
-                    format!("__typename {value}, which is not a possible type of {declared_type}")
-                }
+                // the value comes from upstream, don't echo it
+                Some(_) => format!("a __typename that is not a possible type of {declared_type}"),
             };
             untyped.found.push((
                 GraphQLErrorPath::default(),
@@ -674,7 +673,7 @@ mod tests {
                 ),
                 (
                     json!(["entries", 2]),
-                    "__typename \"Entry\", which is not a possible type of Entry. Map __typename in the connector selection to one of: Book, Note".to_owned()
+                    "a __typename that is not a possible type of Entry. Map __typename in the connector selection to one of: Book, Note".to_owned()
                 ),
             ]
         );
