@@ -227,6 +227,12 @@ mod http_tests {
                 .len(),
             0
         );
+
+        // nothing to plan: introspection is answered
+        let res = router
+            .send_graphql_request("{ __schema { queryType { name } } }", None, None)
+            .await;
+        assert_eq!(res.status(), 200, "{}", res.string_body().await);
     }
 
     #[ntex::test]

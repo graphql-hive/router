@@ -137,7 +137,8 @@ pub async fn plan_operation_with_cache(
                 // `query_planner.timeout`: a plan that took longer fails and isn't cached.
                 // ponytail: checked once planning is done, the planner isn't stopped midway;
                 // check the token inside its loops if plans ever take seconds
-                if cancellation_token.bail_if_cancelled().is_err() {
+                // One without subgraph requests (introspection) had nothing to plan.
+                if !program.requests.is_empty() && cancellation_token.bail_if_cancelled().is_err() {
                     return Err(ProgramError::Unplannable("query planning timed out"));
                 }
                 let demand_control = supergraph
