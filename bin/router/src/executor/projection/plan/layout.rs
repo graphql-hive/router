@@ -300,7 +300,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         let op = self.op;
         let s = self.s;
-        let types = s.possible_all(ret);
+        let types = s.written_types(ret);
         let saved_types = std::mem::replace(&mut self.pos_types, types);
         let saved_ret = std::mem::replace(&mut self.pos_ret, ret);
         let mut lb = self.layout_bufs.pop().unwrap_or_default();

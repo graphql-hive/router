@@ -371,7 +371,7 @@ pub(crate) fn object_type(run: &Run, e: &Entry, class: u32, first: u32) -> Optio
         return None;
     }
     let schema = run.schema;
-    let types = schema.possible_all(children.ty);
+    let types = schema.written_types(children.ty);
     if types.len() == 1 {
         return Some((children.layout, types[0]));
     }

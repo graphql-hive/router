@@ -107,6 +107,9 @@ pub struct Schema<'a> {
     pub iobjs: Vec<TypeId>,
     /// unions with members some of their subgraphs don't have, sorted
     pub partial_unions: Vec<TypeId>,
+    /// interfaces nothing implements that are an interface object somewhere, sorted, see
+    /// `written_types`
+    lone_iobjs: Vec<TypeId>,
     pub query: TypeId,
     pub mutation: TypeId,
     pub subscription: TypeId,
@@ -179,6 +182,19 @@ impl<'a> Schema<'a> {
     /// The object types `t` can be: itself for an object type
     pub fn possible_all(&self, t: TypeId) -> &[TypeId] {
         &self.objects[t as usize]
+    }
+
+    /// The types an object at a `t` position is written as: `possible_all`, or the interface
+    /// itself when nothing implements it but an interface object subgraph answers for it
+    pub fn written_types(&self, t: TypeId) -> &[TypeId] {
+        let objs = &self.objects[t as usize];
+        if !objs.is_empty() {
+            return objs;
+        }
+        match self.lone_iobjs.binary_search(&t) {
+            Ok(i) => std::slice::from_ref(&self.lone_iobjs[i]),
+            Err(_) => objs,
+        }
     }
 
     /// Can the planner add a field called `name` where an object of type `at` (or one of
@@ -333,6 +349,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         sg_names: Vec::new(),
         iobjs: Vec::new(),
         partial_unions: Vec::new(),
+        lone_iobjs: Vec::new(),
         query: NONE,
         mutation: NONE,
         subscription: NONE,
@@ -510,6 +527,12 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
             v.dedup();
             v.into()
         })
+        .collect();
+    s.lone_iobjs = s
+        .iobjs
+        .iter()
+        .copied()
+        .filter(|&t| s.objects[t as usize].is_empty())
         .collect();
     if !s.ctx_of.is_empty() {
         ctx_to_objects(&mut s);

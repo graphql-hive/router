@@ -503,6 +503,30 @@ enum Color @join__type(graph: A) {
 }
 
 #[test]
+fn an_interface_object_nothing_implements_keeps_its_fields() {
+    // `Node` has no object types; `b` answers for it as an interface object
+    const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) @join__type(graph: B) { b: Node @join__field(graph: B) }
+interface Node @join__type(graph: A, key: "id") @join__type(graph: B, key: "id", resolvable: false, isInterfaceObject: true) {
+  id: ID!
+  field: String @join__field(graph: B)
+}
+"#;
+    let out = run_on(
+        SDL,
+        "{ b { id field } }".into(),
+        b"{}",
+        r#"{"data":{"b":{"__typename":"Node","id":"n1","field":"foo"}}}"#,
+    );
+    assert_eq!(out, r#"{"data":{"b":{"id":"n1","field":"foo"}}}"#);
+}
+
+#[test]
 fn a_root_field_on_an_interface_object_keeps_its_items() {
     // B has `Node` as an interface object and answers with the interface as typename
     const SDL: &str = r#"
