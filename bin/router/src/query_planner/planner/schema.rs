@@ -105,6 +105,8 @@ pub struct Schema<'a> {
     pub sg_names: Vec<&'a str>,
     /// interfaces that are an interface object in some subgraph
     pub iobjs: Vec<TypeId>,
+    /// unions with members some of their subgraphs don't have, sorted
+    pub partial_unions: Vec<TypeId>,
     pub query: TypeId,
     pub mutation: TypeId,
     pub subscription: TypeId,
@@ -330,6 +332,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         sg_ret: FxMap::default(),
         sg_names: Vec::new(),
         iobjs: Vec::new(),
+        partial_unions: Vec::new(),
         query: NONE,
         mutation: NONE,
         subscription: NONE,
@@ -966,6 +969,13 @@ fn finish<'a>(
     }
     s.iobjs = (0..s.types.len() as TypeId)
         .filter(|&t| !s.types[t as usize].iobj.is_empty())
+        .collect();
+    s.partial_unions = (0..s.types.len() as TypeId)
+        .filter(|&t| {
+            let ty = &s.types[t as usize];
+            matches!(ty.kind, Kind::Union)
+                && ty.possible.chunk_by(|a, b| a.0 == b.0).any(|m| m.len() < ty.sgs.len())
+        })
         .collect();
     s.query = s.type_by_name(q).unwrap_or(NONE);
     s.mutation = s.type_by_name(m).unwrap_or(NONE);

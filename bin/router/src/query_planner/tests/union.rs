@@ -62,11 +62,11 @@ fn union_member_unresolvable() -> Result<(), Box<dyn Error>> {
     insta::assert_snapshot!(format!("{}", query_plan), @r"
     fetches
       fetch               after
-      [0] b               -
+      [0] a               -
 
-    [0] b
+    [0] a
       out
-        { media { ... on Movie { title } __typename } }
+        { media { __typename } }
     ");
 
     Ok(())
@@ -283,12 +283,14 @@ fn union_member_entity_call_many() -> Result<(), Box<dyn Error>> {
 
     [0] a
       out
-        { viewer { media { ..._s2 } book { ..._s2 } song { ..._s2 } } }
-        fragment _s2 on ViewerMedia {
-          __typename
-          ... on Song { title aTitle }
-          ... on Book { title aTitle __typename id }
+        {
+          viewer {
+            media { ..._s2 }
+            book { ..._s2 }
+            song { __typename ... on Song { title aTitle } ... on Book { title aTitle __typename id } }
+          }
         }
+        fragment _s2 on ViewerMedia { __typename ... on Book { title aTitle __typename id } }
 
     [1] b   after [0]
       merge
@@ -438,7 +440,7 @@ fn nested_partial_union_entity_representable_a_path_keeps_only_common_members(
 
     [0] a
       out
-        { rootA { wrapper { actions { __typename ... on Common { label } ... on OnlyA { a } } } } }
+        { rootA { wrapper { actions { __typename ... on Common { label } } } } }
     ");
 
     Ok(())
@@ -483,7 +485,7 @@ fn nested_partial_union_entity_representable_b_path_keeps_only_common_members(
 
     [0] b
       out
-        { rootB { wrapper { actions { __typename ... on Common { label } ... on OnlyB { b } } } } }
+        { rootB { wrapper { actions { __typename ... on Common { label } } } } }
     ");
 
     Ok(())
@@ -567,7 +569,7 @@ fn nested_partial_union_ambiguous_shareable_path_keeps_only_common_members(
 
     [0] a
       out
-        { shared { wrapper { actions { __typename ... on Common { label } ... on OnlyA { a } } } } }
+        { shared { wrapper { actions { __typename ... on Common { label } } } } }
     ");
 
     Ok(())
@@ -1035,10 +1037,7 @@ fn conditional_union_type_condition_keeps_only_common_members() -> Result<(), Bo
         {
           rootA {
             wrapper {
-              actions {
-                ... on Action @skip(if: $v) { __typename ... on Common { label } ... on OnlyA { a } }
-                __typename
-              }
+              actions { ... on Action @skip(if: $v) { __typename ... on Common { label } } __typename }
             }
           }
         }

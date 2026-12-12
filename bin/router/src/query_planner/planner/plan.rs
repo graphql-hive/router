@@ -529,6 +529,9 @@ struct Ctx {
     /// right inside a `... @defer` fragment (its index): every field goes
     /// to an entity fetch of its own, in a deferred block
     defer: u32,
+    /// which other subgraphs could fetch the object here too, and below a union field the
+    /// members they all have (index into `scopes`, NONE for none), see `child_scope`
+    scope: u32,
 }
 
 #[allow(clippy::type_complexity)] // memo keys
@@ -597,9 +600,12 @@ pub struct Plan<'s, 'o> {
     deep_cands: Vec<DeepCand>,
     deep_pick: Option<Vec<Option<Sg>>>,
     deep_at: usize,
-    piece_memo: FxMap<(u32, Sg, TypeId, u32), (u32, (u32, u32))>,
+    piece_memo: FxMap<(u32, Sg, TypeId, u32, u32), (u32, (u32, u32))>,
     same_spread: FxMap<(u32, u32, u32), ()>,
-    variant_memo: FxMap<(u32, Sg, TypeId, TypeId, u32), u32>,
+    variant_memo: FxMap<(u32, Sg, TypeId, TypeId, u32, u32), u32>,
+    /// (other subgraphs that could fetch the object, members left at a union field), see
+    /// `child_scope`
+    scopes: Vec<(Vec<Sg>, Option<Vec<TypeId>>)>,
     narrow_memo: FxMap<(TypeId, Sg, TypeId, TypeId), TypeId>,
     branch_memo: FxMap<u32, bool>,
     provs: Vec<&'s KeySel>,
@@ -750,6 +756,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         unit_root: NONE,
         extra_ids: FxMap::default(),
         variant_memo: FxMap::default(),
+        scopes: Vec::new(),
         narrow_memo: FxMap::default(),
         branch_memo: FxMap::default(),
         provs: Vec::new(),
@@ -1399,6 +1406,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             prov: NONE,
             on: NONE,
             defer,
+            scope: NONE,
         };
         let mark = self.pending.len();
         if defer == NONE || !self.defer_below(c, fid) {
@@ -1482,14 +1490,17 @@ impl<'s, 'o> Plan<'s, 'o> {
             prov: NONE,
             on: NONE,
             defer: NONE,
+            scope: NONE,
         };
         let prov = self.child_prov(c, fd);
+        let scope = self.child_scope(c, fd);
         let before = self.spots.len();
         let (root, range) = self.set_piece(
             self.op.fields[fid as usize].set,
             g,
             s.fields[fd as usize].ret,
             prov,
+            scope,
         );
         // missing keys first, then an owner that resolves nothing below (a
         // request only to get in), then how many fields go elsewhere
@@ -2442,8 +2453,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// How a fragment with type condition `cond` applies at a `cur` position in `sg`.
-    fn applies(&mut self, cur: TypeId, outer: TypeId, cond: TypeId, sg: Sg) -> Apply {
-        let s = self.s;
+    fn applies(&mut self, c: Ctx, cond: TypeId) -> Apply {
+        let (s, cur, outer, sg) = (self.s, c.ty, c.outer, c.sg);
         if cond == cur {
             return Apply::Plain(cond);
         }
@@ -2456,7 +2467,8 @@ impl<'s, 'o> Plan<'s, 'o> {
                 };
             }
             let ok = s.ty(cur).possible.binary_search(&(cond, sg)).is_ok()
-                && (outer == cur || self.can_be(outer, sg, cond));
+                && (outer == cur || self.can_be(outer, sg, cond))
+                && self.in_scope(c, cond);
             return if ok { Apply::Plain(cond) } else { Apply::Skip };
         }
         let in_sg = s.in_sg(cond, sg);
@@ -2479,6 +2491,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         for i in a..b {
             let o = self.possible_pool[i as usize];
             if !has_type(&s.ty(cond).possible, o) || (outer != cur && !self.can_be(outer, sg, o)) {
+                continue;
+            }
+            if !self.in_scope(c, o) {
+                known = false;
                 continue;
             }
             known &= s.ty(cond).possible.binary_search(&(o, sg)).is_ok();
@@ -2521,7 +2537,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         if t != c.ty && self.s.is_iobj(c.ty, c.sg) {
             return self.fetch_real(c, iid | INL);
         }
-        match self.applies(c.ty, c.outer, t, c.sg) {
+        match self.applies(c, t) {
             Apply::Skip => {}
             Apply::Plain(ty) => {
                 let node = self.inline_node(c.node, iid);
@@ -2705,7 +2721,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[inline(never)]
     fn defer_spread(&mut self, c: Ctx, sid: u32, t: TypeId) -> bool {
         let set = self.op.frags[self.op.spreads[sid as usize].frag as usize].set;
-        match self.applies(c.ty, c.outer, t, c.sg) {
+        match self.applies(c, t) {
             Apply::Skip => {}
             Apply::Plain(_) if t != c.ty => return false,
             Apply::Plain(_) => self.walk_set(c, set),
@@ -2895,7 +2911,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 return;
             }
         }
-        match self.applies(c.ty, c.outer, t, c.sg) {
+        match self.applies(c, t) {
             Apply::Skip => {}
             Apply::Plain(_) => {
                 // a spread right at its own type keeps what the site was narrowed to
@@ -2995,7 +3011,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn spread_variant(&mut self, c: Ctx, sid: u32, ty: TypeId, outer: TypeId, conds: u32) {
         let s = self.s;
         let frag = self.op.spreads[sid as usize].frag;
-        let v = self.variant(frag, c.sg, ty, outer, c.prov);
+        let v = self.variant(frag, c.sg, ty, outer, c.prov, c.scope);
         // the spread's type condition (or the one the site is already under)
         // goes onto the paths of what the fragment plans below its root
         let written = s
@@ -3150,9 +3166,17 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Plans a fragment body once per (subgraph, type it's planned on). The
     /// type is the fragment's own condition, unless the subgraph can't use it
     /// at a spread; then it's an object type and the copy prints as `F_Type`.
-    fn variant(&mut self, frag: u32, sg: Sg, ty: TypeId, outer: TypeId, prov: u32) -> u32 {
+    fn variant(
+        &mut self,
+        frag: u32,
+        sg: Sg,
+        ty: TypeId,
+        outer: TypeId,
+        prov: u32,
+        scope: u32,
+    ) -> u32 {
         let on = NONE;
-        if let Some(&v) = self.variant_memo.get(&(frag, sg, ty, outer, prov)) {
+        if let Some(&v) = self.variant_memo.get(&(frag, sg, ty, outer, prov, scope)) {
             self.stats.frag_reused += 1;
             return v;
         }
@@ -3174,6 +3198,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             prov,
             on,
             defer: NONE,
+            scope,
         };
         self.walk_set(c, self.op.frags[frag as usize].set);
         let start = self.escapes.len() as u32;
@@ -3189,7 +3214,8 @@ impl<'s, 'o> Plan<'s, 'o> {
             empty,
         });
         let v = self.variants.len() as u32 - 1;
-        self.variant_memo.insert((frag, sg, ty, outer, prov), v);
+        self.variant_memo
+            .insert((frag, sg, ty, outer, prov, scope), v);
         v
     }
 
@@ -3325,7 +3351,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         };
         let (path, ty) = self.child_pos(c, fid, fd);
         let prov = self.child_prov(c, fd);
-        let (root, range) = self.set_piece(self.op.fields[fid as usize].set, c.sg, ty, prov);
+        let scope = self.child_scope(c, fd);
+        let set = self.op.fields[fid as usize].set;
+        let (root, range) = self.set_piece(set, c.sg, ty, prov, scope);
         // planned on the subgraph's narrower type, but the response's is abstract: it needs
         // the object types
         let sup = self.s.fields[fd as usize].ret;
@@ -3944,6 +3972,76 @@ impl<'s, 'o> Plan<'s, 'o> {
             .map(|(_, sub)| sub)
     }
 
+    /// Under field `fd` resolved here: which other subgraphs could fetch the same object (they
+    /// own `fd` and get to its parent too: a key, the query type, or the same way down), and
+    /// for a union they all return the members they all have. `@shareable` is the same data
+    /// whoever answers, so a member one of them can't return isn't there.
+    #[inline]
+    fn child_scope(&mut self, c: Ctx, fd: u32) -> u32 {
+        if self.s.partial_unions.is_empty() {
+            return NONE;
+        }
+        self.scope_of(c, fd)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_of(&mut self, c: Ctx, fd: u32) -> u32 {
+        let s = self.s;
+        let from_parent = |h: Sg| c.scope != NONE && self.scopes[c.scope as usize].0.contains(&h);
+        let keyed = !s.ty(c.ty).keys.is_empty();
+        let others: Vec<Sg> = s
+            .owners(fd)
+            .iter()
+            .copied()
+            .filter(|&h| {
+                h != c.sg
+                    && (c.ty == s.query
+                        || from_parent(h)
+                        || keyed && self.key_for(c.ty, h, c.sg).is_some())
+            })
+            .collect();
+        if others.is_empty() {
+            return NONE;
+        }
+        let ret = s.fields[fd as usize].ret;
+        let members = if s.partial_unions.binary_search(&ret).is_ok() {
+            let (a, b) = self.possible_in(ret, c.sg);
+            let possible = &s.ty(ret).possible;
+            Some(
+                self.possible_pool[a as usize..b as usize]
+                    .iter()
+                    .copied()
+                    .filter(|&o| {
+                        others
+                            .iter()
+                            .all(|&h| possible.binary_search(&(o, h)).is_ok())
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let scope = (others, members);
+        if let Some(i) = self.scopes.iter().position(|x| *x == scope) {
+            return i as u32;
+        }
+        self.scopes.push(scope);
+        self.scopes.len() as u32 - 1
+    }
+
+    /// The object types a union position can be after `child_scope`: false for one the other
+    /// subgraphs that could answer don't have.
+    fn in_scope(&self, c: Ctx, o: TypeId) -> bool {
+        if c.scope == NONE || c.path != 0 {
+            return true;
+        }
+        match &self.scopes[c.scope as usize].1 {
+            Some(members) => members.contains(&o),
+            None => true,
+        }
+    }
+
     /// What's provided under field `fd` resolved here: its own @provides,
     /// else what the parent's @provides lists below it.
     fn child_prov(&mut self, c: Ctx, fd: u32) -> u32 {
@@ -3963,7 +4061,14 @@ impl<'s, 'o> Plan<'s, 'o> {
         id
     }
 
-    fn set_piece(&mut self, set: u32, sg: Sg, ty: TypeId, prov: u32) -> (u32, (u32, u32)) {
+    fn set_piece(
+        &mut self,
+        set: u32,
+        sg: Sg,
+        ty: TypeId,
+        prov: u32,
+        scope: u32,
+    ) -> (u32, (u32, u32)) {
         let on = NONE;
         let ctx = !self.ctx_sets.is_empty() && self.ctx_sets[set as usize];
         // the same written content can be a context position in one place and not another
@@ -3972,6 +4077,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             sg,
             ty,
             prov,
+            scope,
         );
         if let Some(&p) = self.piece_memo.get(&key) {
             self.stats.pieces_reused += 1;
@@ -3992,6 +4098,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             prov,
             on,
             defer: NONE,
+            scope,
         };
         self.walk_set(c, set);
         if ctx {
@@ -4363,7 +4470,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         let fragment = match unit {
             u if u & INL != 0 => {
                 let inl = &op.inlines[(u & !INL) as usize];
-                inl.cond.and_then(|t| s.type_by_name(op.text(t))).map(|t| (t, inl.set))
+                inl.cond
+                    .and_then(|t| s.type_by_name(op.text(t)))
+                    .map(|t| (t, inl.set))
             }
             u if u & SPR != 0 => {
                 let fr = &op.frags[op.spreads[(u & !SPR) as usize].frag as usize];
@@ -4603,6 +4712,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             prov: NONE,
             on: NONE,
             defer: NONE,
+            scope: NONE,
         };
         let prev = std::mem::replace(&mut self.cur_unit, unit);
         // escapes below keep the conditions this one is under
@@ -4954,6 +5064,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             prov: NONE,
             on: NONE,
             defer: NONE,
+            scope: NONE,
         };
         self.add_keys(Pend {
             node,
@@ -5072,6 +5183,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             prov: NONE,
             on: NONE,
             defer: NONE,
+            scope: NONE,
         };
         // deeper down, what another owner of the whole path has: from its root
         let mut tops = Vec::new();
@@ -6407,6 +6519,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             prov: NONE,
             on: NONE,
             defer: NONE,
+            scope: NONE,
         };
         deps.extend(self.providers_of(at, t, anc, sel, &mut Vec::new()));
         // the selection itself is already in `f` (`ctx_select`): this node only collects
@@ -6730,6 +6843,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     prov: NONE,
                     on: NONE,
                     defer: NONE,
+                    scope: NONE,
                 };
                 let more = self.providers(c, t, path, fd, g, &mut vec![(fd, g)]);
                 self.add_deps(ef, more);
@@ -7095,6 +7209,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             prov: NONE,
             on: NONE,
             defer: NONE,
+            scope: NONE,
         };
         if fid & CHN != 0 {
             self.chain_unit(c, fid & !CHN);
