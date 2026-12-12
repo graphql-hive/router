@@ -166,6 +166,7 @@ impl ConnectorExecutor {
                     Value::Array(items) => Ok(items),
                     _ => {
                         tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, failure = ?ConnectorFailure::Response, reason = "batch_not_a_list", "connector request failed");
+                        invocation.count_failure(ConnectorFailure::Response, None);
                         Err(Box::new(self.failure(
                             ConnectorFailure::Response,
                             None,
