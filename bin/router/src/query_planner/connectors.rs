@@ -134,6 +134,29 @@ impl Connector {
             .chain(source_parts)
             .chain(headers)
     }
+
+    pub(crate) fn unnamed_header_namespaces(
+        &self,
+        source: Option<&Source>,
+        base_url: bool,
+    ) -> HashSet<&'static str> {
+        let source = source.filter(|_| self.http.is_some());
+        let errors = source
+            .and_then(|source| source.errors.as_ref())
+            .into_iter()
+            .chain(self.errors.as_ref())
+            .flat_map(|errors| errors.message.iter().chain(&errors.extensions));
+        self.request_selections(source.map(|source| &source.http), base_url)
+            .chain(
+                self.is_success
+                    .as_ref()
+                    .or_else(|| source?.is_success.as_ref()),
+            )
+            .chain(errors)
+            .flat_map(Selection::variable_paths)
+            .filter_map(|path| path.unnamed_header_namespace())
+            .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
