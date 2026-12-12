@@ -172,14 +172,14 @@ impl SubgraphCircuitBreaker {
     pub(super) async fn call<T, E>(
         &self,
         future: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, recloser::Error<E>> {
-        self.recloser.call(future).await
+        is_slot_timeout: impl Fn(&E) -> bool,
+    ) -> Result<Result<T, recloser::Error<E>>, E> {
+        call_unless_slot_timeout(&self.recloser, future, is_slot_timeout).await
     }
 
     pub(super) fn is_failure_status(&self, status: StatusCode) -> bool {
-        self.error_status_codes
-            .iter()
-            .any(|code| code.matches(status))
+        // connector calls use the same status rules as subgraph calls
+        status_counts_as_failure(status, &self.error_status_codes)
     }
 }
 
@@ -195,14 +195,16 @@ type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
 /// Runs `fut` through the circuit breaker, leaving out slot timeouts: they never reached the
 /// subgraph. recloser records a skipped error as a success but a dropped future as nothing, so
 /// on a slot timeout we park the inner future, drop the breaker's, and return the outer `Err`.
-async fn call_unless_slot_timeout<T>(
+/// `is_slot_timeout` tells which errors are slot timeouts.
+async fn call_unless_slot_timeout<T, E>(
     recloser: &AsyncRecloser,
-    fut: impl std::future::Future<Output = Result<T, SubgraphExecutorError>>,
-) -> Result<Result<T, recloser::Error<SubgraphExecutorError>>, SubgraphExecutorError> {
+    fut: impl std::future::Future<Output = Result<T, E>>,
+    is_slot_timeout: impl Fn(&E) -> bool,
+) -> Result<Result<T, recloser::Error<E>>, E> {
     let (slot_timeout_tx, slot_timeout_rx) = tokio::sync::oneshot::channel();
     let fut = async move {
         match fut.await {
-            Err(err @ SubgraphExecutorError::RequestSlotTimeout) => {
+            Err(err) if is_slot_timeout(&err) => {
                 let _ = slot_timeout_tx.send(err);
                 std::future::pending().await
             }
@@ -843,7 +845,11 @@ impl SubgraphExecutorMap {
                         });
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
-                        match call_unless_slot_timeout(&recloser, exec_fut).await {
+                        match call_unless_slot_timeout(&recloser, exec_fut, |err| {
+                            matches!(err, SubgraphExecutorError::RequestSlotTimeout)
+                        })
+                        .await
+                        {
                             Err(slot_timeout) => {
                                 // the breaker let it through, so the gauge can't stay open
                                 circuit_breaker_metrics.record_success(subgraph_name);
@@ -963,7 +969,11 @@ impl SubgraphExecutorMap {
                 let circuit_breaker_metrics = &self.telemetry_context.metrics.circuit_breaker;
                 let subscribe_fut = subscribe_fut
                     .map(|setup| pass_uncounted_setup_failure(setup, &error_status_codes));
-                match call_unless_slot_timeout(&recloser, subscribe_fut).await {
+                match call_unless_slot_timeout(&recloser, subscribe_fut, |err| {
+                    matches!(err, SubgraphExecutorError::RequestSlotTimeout)
+                })
+                .await
+                {
                     Err(slot_timeout) => {
                         // a plugin's executor can run out of slots too. the breaker let the call through
                         circuit_breaker_metrics.record_success(subgraph_name);
@@ -1941,7 +1951,11 @@ mod tests {
     }
 
     async fn call(breaker: &AsyncRecloser, result: Result<(), SubgraphExecutorError>) -> Outcome {
-        match call_unless_slot_timeout(breaker, async { result }).await {
+        match call_unless_slot_timeout(breaker, async { result }, |err| {
+            matches!(err, SubgraphExecutorError::RequestSlotTimeout)
+        })
+        .await
+        {
             Ok(Ok(())) => Outcome::Ok,
             Ok(Err(recloser::Error::Inner(_))) => Outcome::Failed,
             Ok(Err(recloser::Error::Rejected)) => Outcome::Rejected,
