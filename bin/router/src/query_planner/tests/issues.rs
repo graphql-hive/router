@@ -108,7 +108,7 @@ fn issue_281_test() -> Result<(), Box<dyn Error>> {
 
     [2] c   after [0], [1]
       merge
-        viewer.review.product
+        viewer.review|[UserReview].product
       in
         ... on Product { __typename pid }
       out
@@ -116,7 +116,7 @@ fn issue_281_test() -> Result<(), Box<dyn Error>> {
 
     [3] d   after [0], [1]
       merge
-        viewer.review.product
+        viewer.review|[UserReview].product
       in
         ... on Product { __typename pid }
       out

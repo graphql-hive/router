@@ -684,7 +684,7 @@ fn union_overfetching_test() -> Result<(), Box<dyn Error>> {
 
     [1] b   after [0]
       merge
-        review.product
+        review|[AnonymousReview].product
       in
         ... on Product { __typename id }
       out
@@ -692,7 +692,7 @@ fn union_overfetching_test() -> Result<(), Box<dyn Error>> {
 
     [2] c   after [0]
       merge
-        review.product
+        review|[UserReview].product
       in
         ... on Product { __typename id }
       out
@@ -700,7 +700,7 @@ fn union_overfetching_test() -> Result<(), Box<dyn Error>> {
 
     [3] d   after [0]
       merge
-        review.product
+        review|[UserReview].product
       in
         ... on Product { __typename id }
       out
@@ -773,7 +773,7 @@ fn union_list_test() -> Result<(), Box<dyn Error>> {
 
     [1] b   after [0]
       merge
-        orders.items.@.items.@.product
+        orders|[OrdersPageConnections].items.@.items.@|[PaperBook].product
       in
         ... on Product { __typename id }
       out
@@ -977,7 +977,7 @@ fn conditional_member_inside_a_conditional_union_type_condition() -> Result<(), 
 
     [1] product   after [0]
       merge
-        card.components.@.product
+        card.components.@|[ComponentC].product
       in
         ... on Product { __typename id }
       out

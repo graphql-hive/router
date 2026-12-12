@@ -802,7 +802,7 @@ fn union_context_with_type_conditions() -> Result<(), Box<dyn Error>> {
 
     [1] a   after [0]
       merge
-        viewer.txs.@
+        viewer|[User].txs.@
       in
         ... on Transaction { __typename id }
       out

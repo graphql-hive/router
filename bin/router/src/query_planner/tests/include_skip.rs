@@ -1396,7 +1396,7 @@ fn qp_abstract_union_member_conditions_stay_scoped() -> Result<(), Box<dyn Error
 
     [1] b   after [0]
       merge
-        review.product
+        review|[UserReview].product
       in
         ... on Product { __typename id }
       out
@@ -1406,7 +1406,7 @@ fn qp_abstract_union_member_conditions_stay_scoped() -> Result<(), Box<dyn Error
 
     [2] c   after [0]
       merge
-        review.product
+        review|[AnonymousReview].product
       in
         ... on Product { __typename id }
       out

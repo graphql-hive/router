@@ -867,7 +867,7 @@ fn types_grouped_only_where_both_are_for_a_field_with_selections() -> Result<(),
 
     [1] books   after [0]
       merge
-        media.@.author
+        media.@|[Book].author
       in
         ... on Person { __typename id }
       out

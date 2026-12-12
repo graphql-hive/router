@@ -2037,12 +2037,19 @@ impl<'s, 'o> Plan<'s, 'o> {
         if self.cur_defer != NONE && self.fetches[parent as usize].defer != self.cur_defer {
             return self.block_fetch(sg, path, parent, req, v);
         }
+        let typed = path;
         let path = self.fetch_path(path);
         let key = (sg, path, parent | if req { 1 << 31 } else { 0 } | v << 26);
         if let Some(&f) = self.fetch_memo.get(&key) {
+            // reached through another type condition too: the plain path takes both
+            if self.fetches[f as usize].path != typed {
+                self.fetches[f as usize].path = path;
+            }
             return f;
         }
-        let f = self.new_fetch(sg, parent, path, req);
+        // keyed by the plain path, but while only one branch is in it the type conditions
+        // stay: entities under another branch's same field aren't sent for
+        let f = self.new_fetch(sg, parent, typed, req);
         self.fetch_memo.insert(key, f);
         f
     }
