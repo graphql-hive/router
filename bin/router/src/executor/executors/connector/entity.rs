@@ -177,6 +177,7 @@ impl ConnectorExecutor {
             }))
             .await;
             let mut results = Vec::with_capacity(representations.len());
+            let mut missing_count = 0;
             for (chunk, response) in chunks.zip(&batch_responses) {
                 let items = match response {
                     Ok(items) => items,
@@ -191,10 +192,13 @@ impl ConnectorExecutor {
                     .collect();
                 results.extend(chunk.iter().map(|representation| {
                     let mapped = batch_key(representation, &self.batch_key)
-                        .and_then(|key| by_key.get(&key).copied())
-                        .unwrap_or(&null);
-                    Ok(mapped)
+                        .and_then(|key| by_key.get(&key).copied());
+                    missing_count += usize::from(mapped.is_none());
+                    Ok(mapped.unwrap_or(&null))
                 }));
+            }
+            if missing_count > 0 {
+                tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, missing_count, "connector batch response is missing items");
             }
             results
         };
@@ -255,7 +259,7 @@ impl ConnectorExecutor {
                         if let Some(field) = field {
                             path.push_field(field.key);
                         }
-                        self.push_untyped_errors(&mut errors, &path, untyped);
+                        self.push_untyped_errors(&mut errors, &path, untyped, invocation);
                     }
                 }
                 entities.push(if entity_field.is_some() {

@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
+    sync::atomic::Ordering,
 };
 
 use graphql_tools::static_graphql::{query as gql, schema::InputValue};
@@ -12,7 +13,7 @@ use crate::executor::{
     response::graphql_error::{GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment},
 };
 
-use super::{ConnectorExecutor, ConnectorFailure, InputObjects};
+use super::{ConnectorExecutor, ConnectorFailure, InputObjects, Invocation};
 
 /// Collects the objects of an abstract type in a connector result that the operation needs
 /// the concrete type of (it selects `__typename`), but whose `__typename` the connector
@@ -40,7 +41,11 @@ impl ConnectorExecutor {
         errors: &mut Vec<GraphQLError>,
         prefix: &GraphQLErrorPath,
         untyped: Untyped,
+        invocation: &Invocation<'_>,
     ) {
+        invocation
+            .unresolved
+            .fetch_add(untyped.found.len(), Ordering::Relaxed);
         errors.extend(untyped.found.into_iter().map(|(path, problem)| {
             let mut error = self.failure(ConnectorFailure::Response, None, &mut 0);
             error.message = format!("Connector {} returned {problem}", self.coordinate);
