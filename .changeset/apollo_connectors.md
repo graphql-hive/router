@@ -83,6 +83,8 @@ Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forw
 - Circuit breakers are configured by `traffic_shaping.all.circuit_breaker`. Each `@source` has one circuit breaker shared by all its connectors, and a connector without a source has its own. It counts network failures, timeouts, configured status codes and undecodable response bodies.
 - Request budgets count every HTTP request of one operation, including all `@defer` parts. For subscriptions the budget starts over on each event.
 - Identical requests from concurrent operations are not deduplicated.
+- A connector that sends one request for many entities (`$batch`) reports a failed request as one error per affected entity. Entities the REST API leaves out of a successful response are `null` without an error.
+- A mapping that reads `$request.headers` or `$response.headers` with a computed key (not a string literal) gets nothing. The router warns about it when the supergraph loads.
 
 ## Errors
 
@@ -104,6 +106,12 @@ Errors carry the name of the connector subgraph in `extensions.service`, so `err
 - Traces: each connector fetch is a `graphql.connector.operation` span with `connector.source.name` and `connector.coordinate`. Its HTTP requests are `http.client` spans with `connector.url.template`. Full URLs and header values are never recorded.
 - Metrics: the `http.client.*` metrics of connector requests carry the `connector.source.name` label. Drop it with `attributes: { connector.source.name: false }` on the instrument.
 - Metrics, logs and Hive Console traces use the name of the subgraph that declares the connector.
+- Logs carry `subgraph`, `connector_source` and `coordinate`:
+  - `error` "connector fetch failed": once per fetch that had failed requests, with the first failure, its HTTP status and the number of failed requests. A response the connector rejects with a status below 500 is not counted.
+  - `warn` "connector request budget exhausted": once per operation and source, with the limit.
+  - `info` "new supergraph activated": on every load, with the number of connectors and sources.
+  - `debug`, target `router::http_client`: every HTTP request and why it failed (`reason`, `http_status`). Target `router::executor`: rejected responses, mapping problems, missing batch items.
+  - Header values, URLs and bodies are never logged.
 
 ## Not supported
 
