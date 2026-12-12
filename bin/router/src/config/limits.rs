@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[non_exhaustive]
 pub struct LimitsConfig {
+    /// Body size limits for Apollo Connector HTTP responses. Responses are uncapped by default.
+    #[serde(default)]
+    pub connector: super::connectors::ConnectorLimitsConfig,
+
     /// Configuration of limiting the depth of the incoming GraphQL operations.
     /// If not specified, depth limiting is disabled.
     ///
@@ -60,6 +64,7 @@ pub struct LimitsConfig {
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
+            connector: Default::default(),
             max_depth: None,
             max_directives: None,
             max_tokens: None,

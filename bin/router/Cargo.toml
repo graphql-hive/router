@@ -109,7 +109,9 @@ retry-policies = { workspace = true}
 reqwest-retry = { workspace = true }
 reqwest-middleware = { workspace = true }
 vrl = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
+encoding_rs = "0.8.35"
+heck = "0.5"
 regex-automata = { workspace = true }
 ahash = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"] }

@@ -44,7 +44,8 @@ fn augment_field_map(map: &mut Map<String, Value>) {
     recurse_into_properties_and_items(map);
     recurse_into_union_branches(map);
 
-    if !is_object_or_array_only(map) {
+    if map.keys().any(|key| !METADATA_KEYS.contains(&key.as_str())) && !is_object_or_array_only(map)
+    {
         add_from_env_alternative(map);
     }
 }
@@ -55,8 +56,10 @@ fn recurse_into_properties_and_items(map: &mut Map<String, Value>) {
             augment_field_value(value);
         }
     }
-    if let Some(items) = map.get_mut("items") {
-        augment_field_value(items);
+    for key in ["items", "additionalProperties"] {
+        if let Some(value) = map.get_mut(key) {
+            augment_field_value(value);
+        }
     }
 }
 
@@ -184,6 +187,33 @@ mod tests {
         };
         augment_field_map(&mut map);
         Value::Object(map)
+    }
+
+    #[test]
+    fn augments_typed_map_entries_without_restricting_free_form_json() {
+        let mut schema = schemars::generate::SchemaSettings::draft2020_12()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<crate::config::HiveRouterConfig>();
+        augment_with_from_env(&mut schema);
+        let result = schema.to_value();
+        let plugins = &result["properties"]["plugins"]["additionalProperties"]["properties"];
+        assert_eq!(plugins["config"]["default"], json!({}));
+        assert!(plugins["config"].get("oneOf").is_none());
+        assert_eq!(
+            plugins["enabled"]["oneOf"][1]["required"],
+            json!(["from_env"])
+        );
+
+        let sources = &result["properties"]["connectors"]["properties"]["sources"]
+            ["additionalProperties"]["properties"];
+        assert_eq!(sources["$config"]["type"], "object");
+        assert_eq!(sources["$config"]["additionalProperties"], true);
+        assert!(sources["$config"].get("oneOf").is_none());
+        assert_eq!(
+            sources["max_requests_per_operation"]["oneOf"][1]["required"],
+            json!(["from_env"])
+        );
     }
 
     #[test]

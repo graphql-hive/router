@@ -1,4 +1,4 @@
-use crate::executor::execution::plan::DeferExecution;
+use crate::executor::execution::plan::{DeferExecution, ExecutionRequestState};
 use crate::executor::projection::defer::IncrementalFormat;
 use crate::http_utils::body::read_body_stream;
 use crate::pipeline::request_decompression::negotiate_request_encoding;
@@ -831,7 +831,10 @@ pub async fn execute_pipeline<'exec>(
             .chain(plugin_graphql_errors)
             .collect(),
         demand_control_execution_context,
-        plugin_req_state,
+        request_state: match plugin_req_state {
+            Some(state) => ExecutionRequestState::WithPlugins(state),
+            None => ExecutionRequestState::WithoutPlugins(request_context.clone()),
+        },
         connection_fingerprint,
         defer,
     };

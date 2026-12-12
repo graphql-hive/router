@@ -6,3 +6,4 @@ mod otlp_defer;
 mod otlp_ip;
 mod otlp_propagation;
 mod otlp_sampling;
+mod otlp_subscriptions;

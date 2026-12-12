@@ -691,6 +691,33 @@ async fn json_log_default_attrs() {
 }
 
 #[ntex::test]
+async fn step_error_log_has_plain_subgraph_name() {
+    let (_subgraphs, router) = setup_router(router_with_telemetry(
+        "\
+log:
+  format: json
+override_subgraph_urls:
+  subgraphs:
+    accounts:
+      url: http://0.0.0.0:1000/accounts
+",
+    ))
+    .await;
+
+    router
+        .send_graphql_request(TEST_QUERY, None, None)
+        .await
+        .string_body()
+        .await;
+
+    let logs = router.logs();
+    assert_eq!(
+        log_line(&logs, "Error executing step")["subgraph"],
+        "accounts"
+    );
+}
+
+#[ntex::test]
 async fn should_allow_to_customize_req_id_header_name() {
     let (_subgraphs, router) = setup_router(router_with_telemetry(
         "\
@@ -1123,4 +1150,92 @@ async fn req_summary_counts_the_calls_of_deferred_parts() {
     let req_summary = log_line_by_target(&stdout_log, targets::SUMMARY);
     assert_eq!(req_summary["subgraph_requests"], 2);
     assert_eq!(req_summary["involved_subgraphs"], "accounts,reviews");
+}
+
+#[ntex::test]
+async fn deferred_fetch_logs_are_correlated_with_the_request() {
+    let (_subgraphs, router) = setup_router(router_with_telemetry(
+        "defer:\n  enabled: true\nlog:\n  level: debug\n  format: json\n",
+    ))
+    .await;
+
+    router
+        .send_graphql_request(
+            "{ me { id ... @defer { reviews { id } } } }",
+            None,
+            some_header_map! {
+                http::header::ACCEPT => "multipart/mixed",
+                "traceparent" => TRACEPARENT_VALUE,
+            },
+        )
+        .await
+        .string_body()
+        .await;
+
+    let logs = router.logs();
+    let http_start = log_line(&logs, LOG_HTTP_REQUEST_START);
+    // `reviews` is only called for the deferred part
+    let deferred = logs
+        .lines_json
+        .iter()
+        .find(|log| {
+            log.get("message")
+                .is_some_and(|m| m == LOG_SUBGRAPH_REQUEST_START)
+                && log.get("subgraph").is_some_and(|s| s == "reviews")
+        })
+        .expect("missing log line of the deferred fetch");
+    assert!(req_id_of(http_start).is_some());
+    assert_eq!(req_id_of(deferred), req_id_of(http_start));
+    assert_eq!(
+        find_attr(deferred, "trace_id"),
+        Some(TRACEPARENT_TRACE_ID.to_string())
+    );
+}
+
+#[ntex::test]
+async fn ws_req_summary_counts_the_calls_of_deferred_parts() {
+    use futures::StreamExt;
+    use hive_router::executor::executors::{
+        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
+    };
+
+    let (_subgraphs, router) = setup_router(router_with_telemetry(
+        "defer:\n  enabled: true\nwebsocket:\n  enabled: true\nlog:\n  level: info\n  format: json\n",
+    ))
+    .await;
+    let mut client = WsClient::new(router.ws().await)
+        .init(None)
+        .await
+        .expect("Failed to init WsClient");
+    let mut stream = client
+        .subscribe(
+            SubscribePayload {
+                query: "{ me { id ... @defer { reviews { id } } } }".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("Failed to subscribe");
+    while stream.next().await.is_some() {}
+
+    // the summary goes out once the spawned parts are done, right after `complete`
+    let summary = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(summary) = router
+                .logs()
+                .lines_json
+                .into_iter()
+                .find(|v| v.get("target").is_some_and(|v| v == targets::SUMMARY))
+            {
+                return summary;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("missing summary log line");
+    // `reviews` is only called for the deferred part
+    assert_eq!(summary["subgraph_requests"], 2);
+    assert_eq!(summary["involved_subgraphs"], "accounts,reviews");
 }

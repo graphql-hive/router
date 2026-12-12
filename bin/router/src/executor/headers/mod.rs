@@ -1,5 +1,6 @@
 pub mod cache_control;
 pub mod compile;
+pub(in crate::executor) mod connector;
 pub mod errors;
 pub mod expression;
 pub mod plan;

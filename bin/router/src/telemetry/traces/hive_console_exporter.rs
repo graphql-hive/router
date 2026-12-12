@@ -89,6 +89,8 @@ struct SpanBatchContext {
     root_graphql_span_indices: Vec<usize>,
     /// Indices of graphql.subgraph.operation spans in the batch.
     subgraph_graphql_span_indices: Vec<usize>,
+    /// Indices of graphql.connector.operation spans in the batch.
+    connector_graphql_span_indices: Vec<usize>,
     /// SpanId -> batch index lookup for parent/child resolution.
     span_id_to_index: HashMap<SpanId, usize>,
     /// Children grouped by parent span index (parent_idx -> [child_idx...]).
@@ -104,6 +106,7 @@ impl SpanBatchContext {
             http_server_span_indices: Vec::new(),
             root_graphql_span_indices: Vec::new(),
             subgraph_graphql_span_indices: Vec::new(),
+            connector_graphql_span_indices: Vec::new(),
             span_id_to_index: HashMap::default(),
             children_by_parent_index: vec![Vec::new(); batch_size],
             kind_by_index: vec![None; batch_size],
@@ -157,6 +160,9 @@ impl<E: SpanExporter> HiveConsoleExporter<E> {
                 }
                 HiveSpanKind::GraphQLSubgraphOperation => {
                     context.subgraph_graphql_span_indices.push(index);
+                }
+                HiveSpanKind::GraphQLConnectorOperation => {
+                    context.connector_graphql_span_indices.push(index);
                 }
                 _ => {
                     // Leave other spans untouched
@@ -364,9 +370,13 @@ impl<E: SpanExporter> HiveConsoleExporter<E> {
     ) {
         let mut subgraph_names_by_trace: HashMap<TraceId, Vec<&str>> = HashMap::default();
 
-        // Collect all subgraph names from subgraph spans.
+        // collect subgraph names from both graphql and connector spans.
         // We aggregate per trace so the root operation can list all subgraphs used.
-        for graphql_idx in context.subgraph_graphql_span_indices.iter().copied() {
+        for &graphql_idx in context
+            .subgraph_graphql_span_indices
+            .iter()
+            .chain(&context.connector_graphql_span_indices)
+        {
             let trace_id = batch[graphql_idx].span_context.trace_id();
 
             if context.ignored_trace_ids.contains(&trace_id) {
@@ -377,7 +387,7 @@ impl<E: SpanExporter> HiveConsoleExporter<E> {
             let subgraph_name_opt = batch[graphql_idx]
                 .attributes
                 .iter()
-                .find(|kv| kv.key.as_str() == "hive.graphql.subgraph.name")
+                .find(|kv| kv.key.as_str() == attributes::HIVE_GRAPHQL_SUBGRAPH_NAME)
                 .and_then(|kv| match &kv.value {
                     opentelemetry::Value::String(s) => Some(s.as_str()),
                     _ => None,
@@ -434,6 +444,9 @@ impl<E: SpanExporter> HiveConsoleExporter<E> {
             _ if name == HiveSpanKind::GraphQLSubgraphOperation.as_str() => {
                 Some(HiveSpanKind::GraphQLSubgraphOperation)
             }
+            _ if name == HiveSpanKind::GraphQLConnectorOperation.as_str() => {
+                Some(HiveSpanKind::GraphQLConnectorOperation)
+            }
             _ if name == HiveSpanKind::HttpServerRequest.as_str() => {
                 Some(HiveSpanKind::HttpServerRequest)
             }
@@ -475,5 +488,76 @@ impl<E: SpanExporter> SpanExporter for HiveConsoleExporter<E> {
 
     fn set_resource(&mut self, res: &opentelemetry_sdk::Resource) {
         self.inner.set_resource(res);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry::trace::{SpanContext, SpanKind, Status, TraceFlags};
+    use opentelemetry_sdk::trace::InMemorySpanExporter;
+    use std::time::SystemTime;
+
+    #[test]
+    fn includes_original_connector_subgraph_names_in_the_root_rollup() {
+        let span = |kind: HiveSpanKind, id: u64, parent: u64, attributes| SpanData {
+            span_context: SpanContext::new(
+                TraceId::from(1u128),
+                SpanId::from(id),
+                TraceFlags::SAMPLED,
+                false,
+                Default::default(),
+            ),
+            parent_span_id: SpanId::from(parent),
+            parent_span_is_remote: false,
+            span_kind: SpanKind::Internal,
+            name: kind.as_str().into(),
+            start_time: SystemTime::UNIX_EPOCH,
+            end_time: SystemTime::UNIX_EPOCH,
+            attributes,
+            dropped_attributes_count: 0,
+            events: Default::default(),
+            links: Default::default(),
+            status: Status::Unset,
+            instrumentation_scope: Default::default(),
+        };
+        let exporter = HiveConsoleExporter::new(InMemorySpanExporter::default());
+        let connector_only = vec![
+            span(HiveSpanKind::HttpServerRequest, 1, 0, vec![]),
+            span(HiveSpanKind::GraphqlOperation, 2, 1, vec![]),
+            span(
+                HiveSpanKind::GraphQLConnectorOperation,
+                3,
+                2,
+                vec![
+                    KeyValue::new(attributes::HIVE_GRAPHQL_SUBGRAPH_NAME, "warehouse"),
+                    KeyValue::new("connector.source.name", "inventory_api"),
+                ],
+            ),
+        ];
+        let mut mixed = connector_only.clone();
+        mixed.extend([
+            span(
+                HiveSpanKind::GraphQLSubgraphOperation,
+                4,
+                2,
+                vec![KeyValue::new(
+                    attributes::HIVE_GRAPHQL_SUBGRAPH_NAME,
+                    "users",
+                )],
+            ),
+            span(HiveSpanKind::HttpClientRequest, 5, 4, vec![]),
+        ]);
+        for (mut batch, expected) in [(connector_only, "warehouse"), (mixed, "users,warehouse")] {
+            exporter.process_spans(&mut batch);
+            let root = batch
+                .iter()
+                .find(|span| span.span_context.span_id() == SpanId::from(2u64))
+                .unwrap();
+            assert!(root.attributes.contains(&KeyValue::new(
+                "hive.gateway.operation.subgraph.names",
+                expected,
+            )));
+        }
     }
 }

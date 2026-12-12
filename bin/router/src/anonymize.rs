@@ -966,7 +966,11 @@ mod tests {
                     dirs.push(path);
                 // bfg is 30MB, way too slow for a debug build
                 } else if path.metadata().unwrap().len() < 1_000_000
-                    && std::fs::read_to_string(&path).is_ok_and(|sdl| sdl.contains("join__Graph"))
+                    && std::fs::read_to_string(&path).is_ok_and(|sdl| {
+                        // the anonymizer rejects connector mappings
+                        sdl.contains("join__Graph")
+                            && !sdl.contains("https://specs.apollo.dev/connect/")
+                    })
                 {
                     found.push(path);
                 }

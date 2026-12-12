@@ -1,0 +1,24 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.12")
+  @link(url: "https://specs.apollo.dev/connect/v0.3", import: ["@connect", "@source"])
+  @source(name: "parcels", http: {baseURL: "http://0.0.0.0:4200"})
+
+type Query {
+  parcels: [Parcel]
+    @connect(source: "parcels", http: {GET: "/parcels"}, selection: "code depot { region }")
+}
+
+type Parcel
+  @connect(
+    source: "parcels"
+    http: {POST: "/tracking", body: "keys: $batch { code depot { region } }"}
+    selection: "code depot { region } location"
+  ) {
+  code: ID!
+  depot: Depot!
+  location: String
+}
+
+type Depot {
+  region: String!
+}

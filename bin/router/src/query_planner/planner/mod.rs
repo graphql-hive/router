@@ -18,6 +18,7 @@ use crate::query_planner::{
         selection_item::SelectionItem,
         selection_set::{InlineFragmentSelection, SelectionSet},
     },
+    connectors::{expand::expand, ConnectorDefinitions, ConnectorLoadError},
     consumer_schema::ConsumerSchema,
     graph::{edge::PlannerOverrideContext, error::GraphError, Graph},
     planner::{best::find_best_combination, fetch::fetch_graph::FetchGraph},
@@ -100,10 +101,14 @@ pub struct Planner {
     supergraph: Arc<SupergraphState>,
     pub consumer_schema: Arc<ConsumerSchema>,
     options: QueryPlannerOptions,
+    /// Precompiled connector metadata (Apollo `@connect` / `@join__directive`), if any.
+    pub(crate) connectors: Option<Arc<ConnectorDefinitions>>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum PlannerError {
+    #[error(transparent)]
+    ConnectorLoadError(#[from] ConnectorLoadError),
     #[error("failed to initalize relations graph: {0}")]
     GraphInitError(#[from] GraphError),
     #[error("failed to locate operation to execute")]
@@ -123,10 +128,30 @@ impl Planner {
         parsed_supergraph: &schema::Document<'static, String>,
         options: QueryPlannerOptions,
     ) -> Result<Self, PlannerError> {
-        let supergraph_state = SupergraphState::new(parsed_supergraph);
-        Self::new_from_supergraph_state(supergraph_state, parsed_supergraph, options)
+        let (state, connectors) = Self::prepare_supergraph_state(parsed_supergraph)?;
+        let mut planner = Self::new_from_supergraph_state(state, parsed_supergraph, options)?;
+        planner.connectors = connectors.map(Arc::new);
+        Ok(planner)
     }
 
+    /// Loads connectors from the supergraph and returns the planning state, with each connector
+    /// expanded into its own synthetic subgraph, together with the connector metadata.
+    pub fn prepare_supergraph_state(
+        parsed_supergraph: &schema::Document<'static, String>,
+    ) -> Result<(SupergraphState, Option<ConnectorDefinitions>), PlannerError> {
+        let mut connectors = ConnectorDefinitions::from_supergraph(parsed_supergraph)?;
+        let state = if let Some(connectors) = connectors.as_mut() {
+            let (expanded, synthetic) = expand(parsed_supergraph, connectors)?;
+            connectors.synthetic = synthetic;
+            SupergraphState::new(&expanded)
+        } else {
+            SupergraphState::new(parsed_supergraph)
+        };
+        Ok((state, connectors))
+    }
+
+    /// Builds the planner from prepared state, using the document only for the consumer schema.
+    /// Use [`Self::new_from_supergraph`] to expand connectors and load their execution metadata.
     pub fn new_from_supergraph_state(
         supergraph_state: SupergraphState,
         parsed_supergraph: &schema::Document<'static, String>,
@@ -148,6 +173,7 @@ impl Planner {
             consumer_schema: Arc::new(consumer_schema),
             supergraph,
             options,
+            connectors: None,
         })
     }
 

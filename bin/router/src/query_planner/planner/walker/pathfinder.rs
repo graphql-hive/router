@@ -219,7 +219,7 @@ impl<'graph> SearchCache<'graph> {
 }
 
 /// Whether a search for `a` finds what one for `b` does: the same field with the same arguments
-/// and selections, which is all `RequirementCycleChecker` looks at. Not the alias or conditions.
+/// and selections, which is all `RequirementCoverage` looks at. Not the alias or conditions.
 fn same_field(a: &FieldSelection, b: &FieldSelection) -> bool {
     a.name == b.name
         && a.arguments() == b.arguments()
@@ -378,8 +378,7 @@ impl<'graph> PathSearch<'graph> {
             .subgraph_name()
             .ok_or(WalkOperationError::TailMissingInfo(tail_node_index))?;
 
-        let requirement_cycle_checker =
-            RequirementCycleChecker::new(self.supergraph, tail_node.name_str());
+        let requirement_coverage = RequirementCoverage::new(self.supergraph, tail_node.name_str());
 
         // Respect the path's current union scope when targeting a concrete type.
         if let NavigationTarget::ConcreteType(type_name, ..) = target {
@@ -463,10 +462,8 @@ impl<'graph> PathSearch<'graph> {
                 } = target
                 {
                     if let Some(requirements) = edge.requirements() {
-                        if requirement_cycle_checker
-                            .requirements_depend_on_target_field(requirements, target_field)
-                        {
-                            trace!("Ignoring. Edge's requirement depends on search target");
+                        if requirement_coverage.covers_target_field(requirements, target_field) {
+                            trace!("Ignoring. Edge's requirement already covers search target");
                             continue;
                         }
                     }
@@ -1213,12 +1210,49 @@ impl<'graph> PathSearch<'graph> {
     }
 }
 
-struct RequirementCycleChecker<'graph> {
+/// Decides whether an edge can be skipped while searching for a field, because the edge's
+/// requirement already contains the whole field.
+///
+/// An entity-move edge (for example `User/a -> User/b`) carries a requirement: the `@key`
+/// fields of the target subgraph, which must be resolved in the source subgraph before the
+/// move can happen.
+///
+/// If the requirement contains the whole target field, taking the edge is useless: resolving
+/// the requirement already yields the target, locally or through another edge. Skipping such
+/// edges is pure pruning, it never removes the only way to resolve a field.
+///
+/// If the requirement contains only part of the target, the edge must be kept. The key
+/// gives one part of the target and the move gives the rest:
+///
+/// ```graphql
+/// # subgraph a
+/// type User @key(fields: "id") { id: ID! org: Org @shareable }
+/// type Org @shareable { id: ID! }
+/// # subgraph b
+/// type User @key(fields: "id org { id }") { id: ID! org: Org @shareable }
+/// type Org @shareable { id: ID! name: String }
+/// ```
+///
+/// For `{ users { org { id name } } }`, `User/a -> User/b` requires `org { id }` and the
+/// target is `org { id name }`. `name` exists only in `b`, so this edge is the only path.
+/// Skipping it on any overlap (as an earlier version did) fails with `NoPathsFound`.
+///
+/// What must not regress (see the tests in `tests/issues.rs`):
+/// - `requires_self_dependency_false_positive`: a requirement sharing only the top-level
+///   field with the target (`foo { qux }` vs `foo { bar { baz } }`) keeps the edge.
+/// - `entity_key_partially_covers_target`: the partial key case above keeps the edge, and a
+///   target fully covered by the key (`org { id }`) still skips it and plans a single fetch.
+///
+/// Termination does not depend on this check. It is guaranteed by the growing
+/// `excluded.graph_ids`, the `seen` set and the other edge checks in `find_indirect_paths`.
+/// The check only prunes work, but that pruning matters a lot for performance
+/// (see `recursion_bomb_test`).
+struct RequirementCoverage<'graph> {
     supergraph: &'graph SupergraphState,
     current_type_name: &'graph str,
 }
 
-impl<'graph> RequirementCycleChecker<'graph> {
+impl<'graph> RequirementCoverage<'graph> {
     fn new(supergraph: &'graph SupergraphState, current_type_name: &'graph str) -> Self {
         Self {
             supergraph,
@@ -1226,23 +1260,24 @@ impl<'graph> RequirementCycleChecker<'graph> {
         }
     }
 
-    /// If we're searching for a field and edge's
-    /// requirements include the same field (with overlapping selections),
-    /// the edge cannot help us, we skip it.
-    /// We allow other entity-move edge to be used instead,
-    /// that will be used to collect the required fields.
+    /// Returns `true` when the requirement contains the whole target field, so the edge
+    /// can be skipped. See [`RequirementCoverage`] for why.
     ///
-    /// Sharing only the top-level field is fine:
+    /// Sharing only part of the target keeps the edge:
     ///
-    ///   target:      `foo { bar { baz } }`
-    ///   requirement: `foo { qux }`
+    ///   target:      `foo { bar { baz qux } }`
+    ///   requirement: `foo { bar { baz } }`
     ///
-    /// The edge is only rejected when the requirement overlaps the target:
+    /// The edge is only skipped when the requirement covers the target:
     ///
     ///   target:      `foo { bar { baz } }`
     ///   requirement: `foo { bar { baz } }`
     ///
-    fn requirements_depend_on_target_field(
+    /// When unsure, this returns `false`, which only means less pruning, never a wrong plan.
+    /// For example a target fragment is compared against a single requirement field
+    /// (the `(InlineFragment, Field)` arm of `selection_item_covers`), so a fragment whose
+    /// fields are spread over several requirement fields is not seen as covered.
+    fn covers_target_field(
         &self,
         requirements: &TypeAwareSelection<'graph>,
         target_field: &FieldSelection,
@@ -1254,7 +1289,7 @@ impl<'graph> RequirementCycleChecker<'graph> {
             .selection_set
             .items
             .iter()
-            .any(|item| self.requirement_item_depends_on_target_field(item, target_field))
+            .any(|item| self.requirement_item_covers_target_field(item, target_field))
     }
 
     fn type_condition_matches(&self, type_condition: &str) -> bool {
@@ -1271,7 +1306,7 @@ impl<'graph> RequirementCycleChecker<'graph> {
         target.name == requirement.name && target.arguments_hash() == requirement.arguments_hash()
     }
 
-    fn requirement_item_depends_on_target_field(
+    fn requirement_item_covers_target_field(
         &self,
         requirement: &SelectionItem,
         target_field: &FieldSelection,
@@ -1280,7 +1315,7 @@ impl<'graph> RequirementCycleChecker<'graph> {
             SelectionItem::Field(requirement_field)
                 if Self::same_field_identity(requirement_field, target_field) =>
             {
-                self.selection_sets_overlap(&requirement_field.selections, &target_field.selections)
+                self.selection_set_covers(&requirement_field.selections, &target_field.selections)
             }
             SelectionItem::Field(_) => false,
             SelectionItem::InlineFragment(fragment) => {
@@ -1288,7 +1323,7 @@ impl<'graph> RequirementCycleChecker<'graph> {
                     return false;
                 }
                 fragment.selections.items.iter().any(|requirement_item| {
-                    self.requirement_item_depends_on_target_field(requirement_item, target_field)
+                    self.requirement_item_covers_target_field(requirement_item, target_field)
                 })
             }
             // Fragment spreads are inlined by normalization
@@ -1296,44 +1331,41 @@ impl<'graph> RequirementCycleChecker<'graph> {
         }
     }
 
-    fn selection_sets_overlap(&self, requirement: &SelectionSet, target: &SelectionSet) -> bool {
-        if target.is_empty() || requirement.is_empty() {
-            return true;
-        }
-        target.items.iter().any(|target_item| {
+    fn selection_set_covers(&self, requirement: &SelectionSet, target: &SelectionSet) -> bool {
+        target.items.iter().all(|target_item| {
             requirement
                 .items
                 .iter()
-                .any(|requirement_item| self.selection_items_overlap(requirement_item, target_item))
+                .any(|requirement_item| self.selection_item_covers(requirement_item, target_item))
         })
     }
 
-    fn selection_items_overlap(&self, requirement: &SelectionItem, target: &SelectionItem) -> bool {
+    fn selection_item_covers(&self, requirement: &SelectionItem, target: &SelectionItem) -> bool {
         use SelectionItem::*;
 
         match (target, requirement) {
             (Field(t), Field(r)) if Self::same_field_identity(t, r) => {
-                return self.selection_sets_overlap(&t.selections, &r.selections);
+                return self.selection_set_covers(&r.selections, &t.selections);
             }
             (Field(_), InlineFragment(r)) if self.type_condition_matches(&r.type_condition) => {
                 return r
                     .selections
                     .items
                     .iter()
-                    .any(|inner| self.selection_items_overlap(inner, target));
+                    .any(|inner| self.selection_item_covers(inner, target));
             }
             (InlineFragment(t), Field(_)) if self.type_condition_matches(&t.type_condition) => {
                 return t
                     .selections
                     .items
                     .iter()
-                    .any(|target_item| self.selection_items_overlap(requirement, target_item));
+                    .all(|target_item| self.selection_item_covers(requirement, target_item));
             }
             (InlineFragment(t), InlineFragment(r))
                 if self.type_condition_matches(&t.type_condition)
                     && self.type_condition_matches(&r.type_condition) =>
             {
-                return self.selection_sets_overlap(&r.selections, &t.selections);
+                return self.selection_set_covers(&r.selections, &t.selections);
             }
             // Fragment spreads are inlined by normalization, so we don't have to compare them.
             _ => {}

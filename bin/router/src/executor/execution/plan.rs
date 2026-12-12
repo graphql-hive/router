@@ -49,7 +49,6 @@ use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::entity_reuse::{self, Copies};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::operation_name::OperationNameFactory;
-use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
 use crate::executor::{
     execution::{
@@ -61,7 +60,10 @@ use crate::executor::{
         rewrites::FetchRewriteExt,
     },
     execution_context::ExecutionContext,
-    executors::{common::SubgraphExecutionRequest, map::SubgraphExecutorMap},
+    executors::{
+        common::SubgraphExecutionRequest,
+        map::{ConnectorOperationState, SubgraphExecutorMap},
+    },
     extensions::{aggregator::apply_subgraph_extensions, plan::ExtensionsPlan},
     headers::{
         plan::HeaderRulesPlan,
@@ -95,6 +97,9 @@ use crate::executor::{
         value::Value,
     },
     utils::traverse::traverse_and_callback_mut,
+};
+use crate::executor::{
+    executors::common::ConnectionFingerprint, request_context::SharedRequestContext,
 };
 use crate::query_planner::state::entity_keys::KeysByType;
 
@@ -139,6 +144,27 @@ impl CoerceVariablesPayload {
     }
 }
 
+pub enum ExecutionRequestState<'req> {
+    WithPlugins(PluginRequestState<'req>),
+    WithoutPlugins(SharedRequestContext),
+}
+
+impl<'req> ExecutionRequestState<'req> {
+    fn plugins(&self) -> Option<&PluginRequestState<'req>> {
+        match self {
+            Self::WithPlugins(state) => Some(state),
+            Self::WithoutPlugins(_) => None,
+        }
+    }
+
+    fn request_context(&self) -> &SharedRequestContext {
+        match self {
+            Self::WithPlugins(state) => &state.request_context,
+            Self::WithoutPlugins(context) => context,
+        }
+    }
+}
+
 pub struct QueryPlanExecutionOpts<'exec> {
     pub query_plan: &'exec QueryPlan,
     pub operation_for_plan: Arc<OperationDefinition>,
@@ -157,7 +183,7 @@ pub struct QueryPlanExecutionOpts<'exec> {
     pub demand_control_context: Option<Arc<DemandControlExecutionContext>>,
     pub initial_errors: Vec<GraphQLError>,
     pub span: GraphQLOperationSpan,
-    pub plugin_req_state: Option<PluginRequestState<'exec>>,
+    pub request_state: ExecutionRequestState<'exec>,
     pub operation_name_factory: OperationNameFactory,
     pub response_header_sink: ResponseHeaderSink,
     pub error_masking_runtime: Arc<Option<ErrorMaskingRuntime>>,
@@ -289,7 +315,7 @@ fn log_plan_execution_error(error: &PlanExecutionError) {
     if let Some(subgraph_name) = error.subgraph_name() {
         error!(
             target: targets::GRAPHQL_EXECUTION,
-            subgraph = ?subgraph_name,
+            subgraph = %subgraph_name,
             error = ?error,
             "Error executing step",
         );
@@ -403,8 +429,11 @@ pub async fn execute_query_plan<'exec>(
         let error_masking_runtime = opts.error_masking_runtime.clone();
 
         let operation_name_factory = opts.operation_name_factory.clone();
+        let request_context = opts.request_state.request_context().clone();
+        let operation_span = opts.span.span.clone();
+        let execute_span = tracing::Span::current();
 
-        let body_stream = Box::pin(async_stream::stream! {
+        let mut body_stream = Box::pin(async_stream::stream! {
             while let Some(stream_result) = response_stream.next().await {
                 let response = match stream_result.with_plan_context(LazyPlanContext {
                                 subgraph_name: || Some(subgraph_name.to_string()),
@@ -461,7 +490,7 @@ pub async fn execute_query_plan<'exec>(
                     initial_errors,
                     span: GraphQLOperationSpan { span: opts.span.clone() },
                     // TODO: plugins for subscriptions are not yet supported
-                    plugin_req_state: None,
+                    request_state: ExecutionRequestState::WithoutPlugins(request_context.clone()),
                     graphql_error_recorder: None,
                     operation_name_factory: operation_name_factory.clone(),
                     demand_control_context: opts.demand_control_context.clone(),
@@ -481,6 +510,14 @@ pub async fn execute_query_plan<'exec>(
                 }
             }
         });
+
+        // events are executed when the producer polls, outside the request's spans. like the
+        // deferred parts, enter them so the event fetches stay in the subscription's trace
+        let body_stream = Box::pin(futures::stream::poll_fn(move |cx| {
+            let _operation = operation_span.enter();
+            let _execute = execute_span.enter();
+            body_stream.poll_next_unpin(cx)
+        }));
 
         return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
             body: body_stream,
@@ -721,7 +758,7 @@ fn execute_deferred(
         demand_control_context,
         initial_errors,
         span,
-        plugin_req_state,
+        request_state,
         operation_name_factory,
         response_header_sink,
         error_masking_runtime,
@@ -740,7 +777,8 @@ fn execute_deferred(
     let mut extensions_map = extensions.extensions;
     let variables = variable_values.variables_map.clone();
     // the plugin state borrows the request, the stream gets its own copy of what it needs
-    let owned_plugin_state = plugin_req_state.as_ref().map(OwnedPluginRequestState::from);
+    let owned_plugin_state = request_state.plugins().map(OwnedPluginRequestState::from);
+    let request_context = request_state.request_context().clone();
     let error_count = Arc::new(AtomicUsize::new(0));
     let error_count_out = error_count.clone();
 
@@ -780,6 +818,7 @@ fn execute_deferred(
             dedupe_subgraph_requests: operation_kind.is_query(),
             demand_control_context: demand_control_context.clone(),
             plugin_req_state: plugin_state.as_ref(),
+            connector_state: executors.connector_operation_state(&request_context, &defer.query_plan),
             operation_name_factory: &operation_name_factory,
             connection_fingerprint,
             aliased_requests: &aliased_requests,
@@ -1136,10 +1175,12 @@ async fn execute_query_plan_with_data<'exec>(
 
     let dedupe_subgraph_requests = opts.operation_kind.is_query();
 
+    let plugin_req_state = opts.request_state.plugins();
+    let request_context = opts.request_state.request_context();
     let mut on_end_callbacks = vec![];
 
     // TODO: coprocessor.on_execution_request
-    if let Some(plugin_req_state) = opts.plugin_req_state.as_ref() {
+    if let Some(plugin_req_state) = plugin_req_state {
         let start_payload = OnExecuteStartHookPayload {
             router_http_request: &plugin_req_state.router_http_request,
             context: &plugin_req_state.context,
@@ -1188,7 +1229,10 @@ async fn execute_query_plan_with_data<'exec>(
         jwt_forwarding_plan: opts.jwt_auth_forwarding,
         dedupe_subgraph_requests,
         demand_control_context: opts.demand_control_context.clone(),
-        plugin_req_state: opts.plugin_req_state.as_ref(),
+        plugin_req_state,
+        connector_state: opts
+            .executors
+            .connector_operation_state(request_context, opts.query_plan),
         operation_name_factory: &opts.operation_name_factory,
         connection_fingerprint: opts.connection_fingerprint,
         aliased_requests: &aliased_requests,
@@ -1266,11 +1310,7 @@ async fn execute_query_plan_with_data<'exec>(
             errors,
             extensions: opts.extensions.extensions,
             response_size_estimate,
-            request_context: opts
-                .plugin_req_state
-                .as_ref()
-                .map(|state| state.request_context.for_plugin::<hooks::OnExecute>())
-                .expect("plugin state not available, but on_end_callbacks are present"),
+            request_context: request_context.for_plugin::<hooks::OnExecute>(),
             demand_control_cost,
             response_headers,
             has_next: false,
@@ -1304,7 +1344,7 @@ async fn execute_query_plan_with_data<'exec>(
     opts.response_header_sink.store(response_headers);
 
     let (errors, status_code) = errors_for_client(
-        opts.plugin_req_state.as_ref(),
+        plugin_req_state,
         opts.error_masking_runtime.as_ref().as_ref(),
         errors,
     );
@@ -1342,6 +1382,7 @@ pub struct Executor<'exec> {
     pub dedupe_subgraph_requests: bool,
     pub demand_control_context: Option<Arc<DemandControlExecutionContext>>,
     pub plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
+    connector_state: Option<ConnectorOperationState<'exec>>,
     pub operation_name_factory: &'exec OperationNameFactory,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
     pub aliased_requests: &'exec AliasedRequests,
@@ -2712,24 +2753,36 @@ impl<'exec> Executor<'exec> {
         &self,
         opts: PrepareExecutionJobOpts<'exec>,
     ) -> Result<ExecutionJob<'exec>, PlanExecutionError> {
-        let subgraph_operation_span =
-            GraphQLSubgraphOperationSpan::new(opts.subgraph_name, &opts.operation.document_str);
+        let connector_span = self.executors.connector_operation_span(opts.subgraph_name);
+        let (span, subgraph_operation_span) = match &connector_span {
+            Some(span) => (span.clone(), None),
+            None => {
+                let span = GraphQLSubgraphOperationSpan::new(
+                    opts.subgraph_name,
+                    &opts.operation.document_str,
+                );
+                (span.span.clone(), Some(span))
+            }
+        };
 
         async {
             // TODO: We could optimize header map creation by caching them per service name
             let mut headers_map = HeaderMap::new();
             let subgraph_name_factory = || Some(opts.subgraph_name.to_string());
             let affected_path_factory = || opts.affected_path.map(|p| p.to_string());
-            modify_subgraph_request_headers(
-                self.headers_plan,
-                opts.subgraph_name,
-                self.client_request,
-                &mut headers_map,
-            )
-            .with_plan_context(LazyPlanContext {
-                subgraph_name: subgraph_name_factory,
-                affected_path: affected_path_factory,
-            })?;
+            let connector = connector_span.is_some();
+            if !connector {
+                modify_subgraph_request_headers(
+                    self.headers_plan,
+                    opts.subgraph_name,
+                    self.client_request,
+                    &mut headers_map,
+                )
+                .with_plan_context(LazyPlanContext {
+                    subgraph_name: subgraph_name_factory,
+                    affected_path: affected_path_factory,
+                })?;
+            }
             let variable_refs = select_fetch_variables(self.variable_values, opts.variable_usages);
 
             let mut subgraph_request = SubgraphExecutionRequest {
@@ -2748,22 +2801,25 @@ impl<'exec> Executor<'exec> {
                 is_query: matches!(opts.operation_kind, Some(OperationKind::Query)),
             };
 
-            let client_document_hash_str = opts.operation.hash.to_string();
-            subgraph_operation_span.record_operation_identity(GraphQLSpanOperationIdentity {
-                name: subgraph_request.operation_name.as_deref(),
-                operation_type: match opts.operation_kind {
-                    Some(OperationKind::Query) | None => "query",
-                    Some(OperationKind::Mutation) => "mutation",
-                    Some(OperationKind::Subscription) => "subscription",
-                },
-                client_document_hash: &client_document_hash_str,
-            });
+            if let Some(span) = &subgraph_operation_span {
+                span.record_operation_identity(GraphQLSpanOperationIdentity {
+                    name: subgraph_request.operation_name.as_deref(),
+                    operation_type: match opts.operation_kind {
+                        Some(OperationKind::Query) | None => "query",
+                        Some(OperationKind::Mutation) => "mutation",
+                        Some(OperationKind::Subscription) => "subscription",
+                    },
+                    client_document_hash: &opts.operation.hash.to_string(),
+                });
+            }
 
-            if let Some(jwt_forwarding_plan) = &self.jwt_forwarding_plan {
-                subgraph_request.add_request_extensions_field(
-                    jwt_forwarding_plan.extension_field_name.clone(),
-                    jwt_forwarding_plan.extension_field_value.clone(),
-                );
+            if !connector {
+                if let Some(jwt_forwarding_plan) = &self.jwt_forwarding_plan {
+                    subgraph_request.add_request_extensions_field(
+                        jwt_forwarding_plan.extension_field_name.clone(),
+                        jwt_forwarding_plan.extension_field_value.clone(),
+                    );
+                }
             }
 
             let mut response = self
@@ -2774,18 +2830,31 @@ impl<'exec> Executor<'exec> {
                     self.client_request,
                     self.plugin_req_state,
                     self.demand_control_context.as_deref(),
+                    self.connector_state.as_ref(),
                 )
                 .await
                 .with_plan_context(LazyPlanContext {
-                    subgraph_name: subgraph_name_factory,
+                    // connector errors carry the original subgraph name so masking matches it
+                    subgraph_name: || {
+                        let name = self.executors.connector_subgraph(opts.subgraph_name);
+                        Some(name.unwrap_or(opts.subgraph_name).to_string())
+                    },
                     affected_path: affected_path_factory,
                 })?;
 
-            if let Some(errors) = &response.errors {
-                if !errors.is_empty() {
-                    subgraph_operation_span.record_error_count(errors.len());
-                    subgraph_operation_span
-                        .record_errors(|| errors.iter().map(|e| e.into()).collect());
+            if let Some(span) = &connector_span {
+                span.record(
+                    "hive.graphql.error.count",
+                    crate::telemetry::traces::spans::otel_int(
+                        response.errors.as_ref().map_or(0, Vec::len),
+                    ),
+                );
+            } else if let Some(errors) =
+                response.errors.as_ref().filter(|errors| !errors.is_empty())
+            {
+                if let Some(span) = &subgraph_operation_span {
+                    span.record_error_count(errors.len());
+                    span.record_errors(|| errors.iter().map(|e| e.into()).collect());
                 }
             }
 
@@ -2807,11 +2876,14 @@ impl<'exec> Executor<'exec> {
             })
         }
         .inspect_err(|err: &PlanExecutionError| {
-            subgraph_operation_span.record_error_count(1);
-            subgraph_operation_span
-                .record_errors(|| vec![ObservedError::from(&GraphQLError::from(err))]);
+            if let Some(span) = &connector_span {
+                span.record("hive.graphql.error.count", 1i64);
+            } else if let Some(span) = &subgraph_operation_span {
+                span.record_error_count(1);
+                span.record_errors(|| vec![ObservedError::from(&GraphQLError::from(err))]);
+            }
         })
-        .instrument(subgraph_operation_span.clone())
+        .instrument(span)
         .await
     }
 }
@@ -3025,6 +3097,7 @@ mod tests {
 
         let executors = SubgraphExecutorMap::from_http_endpoint_map(
             &subgraph_endpoint_map,
+            None,
             Default::default(),
             Default::default(),
             Default::default(),
@@ -3061,6 +3134,7 @@ mod tests {
             dedupe_subgraph_requests: false,
             demand_control_context: None,
             plugin_req_state: None,
+            connector_state: None,
             operation_name_factory: &OperationNameFactory::default(),
             connection_fingerprint: None,
         };
@@ -3226,6 +3300,7 @@ mod tests {
             schema_metadata: &SchemaMetadata::default(),
             executors: &SubgraphExecutorMap::from_http_endpoint_map(
                 &subgraph_endpoint_map,
+                None,
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -3255,6 +3330,7 @@ mod tests {
             dedupe_subgraph_requests: false,
             demand_control_context: None,
             plugin_req_state: None,
+            connector_state: None,
             operation_name_factory: &OperationNameFactory::default(),
             connection_fingerprint: None,
         };

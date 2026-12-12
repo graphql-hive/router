@@ -1,0 +1,10 @@
+federation_version: =2.12.1
+subgraphs:
+  weather:
+    routing_url: none
+    schema:
+      file: weather.graphql
+  alerts:
+    routing_url: none
+    schema:
+      file: alerts.graphql

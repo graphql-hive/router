@@ -1,0 +1,461 @@
+use std::cmp::Ordering;
+
+use heck::ToLowerCamelCase;
+use serde_json::{json, Map, Number, Value};
+
+use super::eval::{Eval, Scope};
+use super::{Expr, Head, Method};
+
+impl Eval<'_> {
+    pub(super) fn method(
+        &mut self,
+        method: Method,
+        args: Option<&[Expr]>,
+        scope: Scope<'_>,
+    ) -> Option<Value> {
+        use Method::*;
+        let data = scope.at;
+        let fail = |eval: &mut Self| {
+            eval.problems += 1;
+            None
+        };
+        let has_args = args.is_some();
+        let args = args.unwrap_or_default();
+        let arg = |eval: &mut Self| match args.first() {
+            Some(first) => eval.expr(first, scope),
+            None => fail(eval),
+        };
+        if has_args
+            && matches!(
+                method,
+                First
+                    | Last
+                    | Size
+                    | Entries
+                    | Not
+                    | JsonParse
+                    | JsonStringify
+                    | KeysToCamelCase
+                    | KeysToCamelCaseDeep
+                    | Trim
+                    | TrimStart
+                    | TrimEnd
+            )
+        {
+            return fail(self);
+        }
+        match method {
+            Echo => arg(self),
+            As => {
+                let binding = match args.first() {
+                    Some(Expr::Path(Head::Variable(name), steps, None))
+                        if steps.is_empty() && args.len() <= 2 =>
+                    {
+                        Some(name)
+                    }
+                    _ => None,
+                };
+                if let Some(name) = binding {
+                    let value = match args.get(1) {
+                        Some(expr) => self.expr(expr, scope),
+                        None => Some(data.clone()),
+                    };
+                    if let Some(value) = value {
+                        self.bind_local(name.clone(), value);
+                    }
+                } else {
+                    fail(self);
+                }
+                Some(data.clone())
+            }
+            Map | Filter | Find => {
+                let Some(expr) = args.first() else {
+                    return fail(self);
+                };
+                let mut output = Vec::new();
+                let mut invalid = false;
+                let array = data.as_array();
+                for item in array.map_or_else(|| std::slice::from_ref(data), Vec::as_slice) {
+                    let input = if array.is_some() {
+                        scope.at(item)
+                    } else {
+                        scope
+                    };
+                    let result = self.expr(expr, input);
+                    if method == Map {
+                        if array.is_some() {
+                            output.push(result.unwrap_or(Value::Null));
+                        } else {
+                            output.push(result?);
+                        }
+                    } else {
+                        match result {
+                            Some(Value::Bool(true)) if method == Find => return Some(item.clone()),
+                            Some(Value::Bool(true)) => output.push(item.clone()),
+                            Some(Value::Bool(false)) => {}
+                            value => {
+                                // predicate must be a boolean
+                                if value.is_some() || array.is_some() {
+                                    self.problems += 1;
+                                }
+                                if method == Find {
+                                    return None;
+                                }
+                                invalid = true;
+                            }
+                        }
+                    }
+                }
+                (!invalid && method != Find).then_some(Value::Array(output))
+            }
+            Match => {
+                // apollo ignores singleton arms; use [@, value] for a fallback.
+                for pair in args {
+                    let Expr::Array(pair) = pair else {
+                        continue;
+                    };
+                    let [pattern, value] = pair.as_slice() else {
+                        continue;
+                    };
+                    if self.expr(pattern, scope).as_ref() == Some(data) {
+                        return self.expr(value, scope);
+                    }
+                }
+                fail(self)
+            }
+            First | Last => match data {
+                Value::Array(values) => if method == First {
+                    values.first()
+                } else {
+                    values.last()
+                }
+                .cloned(),
+                Value::String(text) => if method == First {
+                    text.chars().next()
+                } else {
+                    text.chars().next_back()
+                }
+                .map(|ch| Value::from(ch.to_string())),
+                _ => {
+                    fail(self);
+                    Some(data.clone())
+                }
+            },
+            Slice => {
+                let length = match data {
+                    Value::String(text) => text.len(),
+                    Value::Array(items) => items.len(),
+                    _ => return fail(self),
+                } as i64;
+                let mut bound = |n, default| {
+                    args.get(n)
+                        .and_then(|arg| self.expr(arg, scope))
+                        .and_then(|value| value.as_i64())
+                        .unwrap_or(default)
+                        .clamp(0, length) as usize
+                };
+                let start = bound(0, 0);
+                let end = bound(1, length).max(start);
+                match data {
+                    Value::String(text) if start == end => Some(Value::from("")),
+                    Value::String(text) => {
+                        text.get(start..end).map(Value::from).or_else(|| fail(self))
+                    }
+                    Value::Array(items) => Some(Value::Array(items[start..end].to_vec())),
+                    _ => unreachable!(),
+                }
+            }
+            Size => Some(Value::from(match data {
+                Value::Array(items) => items.len(),
+                Value::String(text) => text.len(),
+                Value::Object(fields) => fields.len(),
+                _ => return fail(self),
+            })),
+            Entries => {
+                let Some(fields) = data.as_object() else {
+                    return fail(self);
+                };
+                Some(Value::Array(
+                    fields
+                        .iter()
+                        .map(|(key, value)| json!({"key": key, "value": value}))
+                        .collect(),
+                ))
+            }
+            Get => {
+                let key = arg(self)?;
+                let index = |len: usize| {
+                    key.as_i64().and_then(|index| {
+                        let index = if index < 0 { len as i64 + index } else { index };
+                        usize::try_from(index).ok()
+                    })
+                };
+                let result = match data {
+                    Value::Array(values) => {
+                        index(values.len()).and_then(|i| values.get(i)).cloned()
+                    }
+                    Value::String(text) => index(text.len())
+                        .and_then(|i| text.get(i..=i))
+                        .map(Value::from),
+                    Value::Object(fields) => key.as_str().and_then(|key| fields.get(key)).cloned(),
+                    _ => return fail(self),
+                };
+                result.or_else(|| fail(self))
+            }
+            JoinNotNull => {
+                let separator = arg(self)?;
+                let Some(separator) = separator.as_str() else {
+                    return fail(self);
+                };
+                let items = data
+                    .as_array()
+                    .map_or_else(|| std::slice::from_ref(data), Vec::as_slice);
+                let mut strings = Vec::new();
+                for item in items {
+                    if !item.is_null() {
+                        let Ok(text) = scalar_string(item) else {
+                            return fail(self);
+                        };
+                        strings.push(text);
+                    }
+                }
+                Some(Value::from(strings.join(separator)))
+            }
+            Eq | Ne => Some(Value::Bool(equal(data, &arg(self)?) == (method == Eq))),
+            Gt | Gte | Lt | Lte => {
+                let other = arg(self)?;
+                let ordering = match (data, &other) {
+                    (Value::Number(left), Value::Number(right)) => {
+                        left.as_f64()?.partial_cmp(&right.as_f64()?)
+                    }
+                    (Value::String(left), Value::String(right)) => Some(left.cmp(right)),
+                    _ => return fail(self),
+                }?;
+                Some(Value::Bool(match method {
+                    Gt => ordering == Ordering::Greater,
+                    Gte => ordering != Ordering::Less,
+                    Lt => ordering == Ordering::Less,
+                    Lte => ordering != Ordering::Greater,
+                    _ => unreachable!(),
+                }))
+            }
+            Not => data
+                .as_bool()
+                .map(|b| Value::Bool(!b))
+                .or_else(|| fail(self)),
+            And | Or => {
+                let Some(mut result) = data.as_bool() else {
+                    return fail(self);
+                };
+                if !has_args {
+                    return fail(self);
+                }
+                for expr in args {
+                    if result == (method == Or) {
+                        break;
+                    }
+                    if let Some(value) = self.expr(expr, scope)?.as_bool() {
+                        result = value;
+                    } else {
+                        fail(self);
+                    }
+                }
+                Some(Value::Bool(result))
+            }
+            Contains | In => {
+                let value = arg(self)?;
+                let (haystack, needle) = if method == Contains {
+                    (data, &value)
+                } else {
+                    (&value, data)
+                };
+                let Some(haystack) = haystack.as_array() else {
+                    return fail(self);
+                };
+                Some(Value::Bool(haystack.iter().any(|item| equal(item, needle))))
+            }
+            Add | Sub | Mul | Div | Mod => {
+                let Value::Number(mut result) = data.clone() else {
+                    return fail(self);
+                };
+                if !has_args {
+                    return fail(self);
+                }
+                for expr in args {
+                    let Some(Value::Number(value)) = self.expr(expr, scope) else {
+                        return fail(self);
+                    };
+                    let next = if method == Div || result.is_f64() || value.is_f64() {
+                        let (a, b) = (result.as_f64()?, value.as_f64()?);
+                        Number::from_f64(match method {
+                            Add => a + b,
+                            Sub => a - b,
+                            Mul => a * b,
+                            Div => a / b,
+                            Mod => a % b,
+                            _ => unreachable!(),
+                        })
+                    } else if let (Some(a), Some(b)) = (result.as_i64(), value.as_i64()) {
+                        match method {
+                            Add => a.checked_add(b),
+                            Sub => a.checked_sub(b),
+                            Mul => a.checked_mul(b),
+                            Mod => a.checked_rem(b),
+                            _ => unreachable!(),
+                        }
+                        .map(Number::from)
+                    } else {
+                        None
+                    };
+                    let Some(next) = next else {
+                        return fail(self);
+                    };
+                    result = next;
+                }
+                Some(Value::from(result))
+            }
+            ToString => {
+                if !args.is_empty() {
+                    return fail(self);
+                }
+                scalar_string(data)
+                    .ok()
+                    .map(Value::from)
+                    .or_else(|| fail(self))
+            }
+            ParseInt => {
+                if args.len() > 1 {
+                    return fail(self);
+                }
+                let radix = if let Some(arg) = args.first() {
+                    let value = self.expr(arg, scope)?;
+                    let Some(radix @ 2..=36) = value.as_u64() else {
+                        return fail(self);
+                    };
+                    radix as u32
+                } else {
+                    10
+                };
+                let number;
+                let text = match data {
+                    Value::String(text) => text,
+                    Value::Number(value) => {
+                        number = value.as_i64().map_or_else(
+                            || value.as_f64().unwrap().trunc().to_string(),
+                            |n| n.to_string(),
+                        );
+                        &number
+                    }
+                    _ => return fail(self),
+                };
+                i64::from_str_radix(text, radix)
+                    .ok()
+                    .map(Value::from)
+                    .or_else(|| fail(self))
+            }
+            JsonParse => data
+                .as_str()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .or_else(|| fail(self)),
+            JsonStringify => Some(Value::from(data.to_string())),
+            KeysToCamelCase | KeysToCamelCaseDeep => {
+                if !data.is_object() {
+                    return fail(self);
+                }
+                Some(self.camel_case_keys(data, method == KeysToCamelCaseDeep))
+            }
+            Split => {
+                let separator = arg(self)?;
+                let Some(separator) = separator.as_str() else {
+                    return fail(self);
+                };
+                let mut limit = usize::MAX;
+                if let Some(value) = args.get(1).and_then(|expr| self.expr(expr, scope)) {
+                    let Some(n) = value.as_u64() else {
+                        return fail(self);
+                    };
+                    limit = usize::try_from(n).unwrap_or(usize::MAX);
+                }
+                if args.len() > 2 {
+                    return fail(self);
+                }
+                let Some(text) = data.as_str() else {
+                    return fail(self);
+                };
+                let parts = if separator.is_empty() {
+                    text.chars()
+                        .take(limit)
+                        .map(|ch| Value::from(ch.to_string()))
+                        .collect()
+                } else {
+                    text.split(separator).take(limit).map(Value::from).collect()
+                };
+                Some(Value::Array(parts))
+            }
+            Trim | TrimStart | TrimEnd => {
+                let Some(text) = data.as_str() else {
+                    return fail(self);
+                };
+                Some(Value::from(match method {
+                    Trim => text.trim(),
+                    TrimStart => text.trim_start(),
+                    TrimEnd => text.trim_end(),
+                    _ => unreachable!(),
+                }))
+            }
+            WithError | WithWarning => {
+                let [expr] = args else {
+                    return fail(self);
+                };
+                // the message isn't reported to clients, it only counts as a problem
+                self.expr(expr, scope);
+                self.problems += 1;
+                Some(data.clone())
+            }
+        }
+    }
+
+    fn camel_case_keys(&mut self, input: &Value, deep: bool) -> Value {
+        match input {
+            Value::Object(fields) => {
+                let mut result = Map::new();
+                for (key, value) in fields {
+                    let normalized = key.to_lower_camel_case();
+                    let value = if deep {
+                        self.camel_case_keys(value, true)
+                    } else {
+                        value.clone()
+                    };
+                    if result.insert(normalized, value).is_some() {
+                        // key collision after camel case conversion
+                        self.problems += 1;
+                    }
+                }
+                Value::Object(result)
+            }
+            Value::Array(items) if deep => Value::Array(
+                items
+                    .iter()
+                    .map(|item| self.camel_case_keys(item, true))
+                    .collect(),
+            ),
+            _ => input.clone(),
+        }
+    }
+}
+
+fn equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => left.as_f64() == right.as_f64(),
+        _ => left == right,
+    }
+}
+
+pub(crate) fn scalar_string(input: &Value) -> Result<String, &'static str> {
+    match input {
+        Value::Null => Ok(String::new()),
+        Value::String(text) => Ok(text.clone()),
+        Value::Number(_) | Value::Bool(_) => Ok(input.to_string()),
+        _ => Err("template expressions must return a scalar"),
+    }
+}

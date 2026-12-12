@@ -1,0 +1,65 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/cacheTag/v0.1", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/connect/v0.3", for: EXECUTION)
+  @join__directive(graphs: [REPORTS], name: "link", args: {url: "https://specs.apollo.dev/connect/v0.3", import: ["@connect", "@source"]})
+  @join__directive(graphs: [REPORTS], name: "source", args: {name: "reports", http: {baseURL: "https://reports.example.com", headers: [{name: "x-region", value: "{$config.region}"}, {name: "x-tenant", value: "{$context.tenant}"}]}, errors: {message: "$.problem.title", extensions: "region: $config.region"}})
+{
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+scalar join__DirectiveArguments
+
+scalar join__FieldSet
+
+scalar join__FieldValue
+
+enum join__Graph {
+  REPORTS @join__graph(name: "reports", url: "none")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+type Query
+  @join__type(graph: REPORTS)
+{
+  reportTitle: String @join__directive(graphs: [REPORTS], name: "federation__cacheTag", args: {format: "daily-report"}) @join__directive(graphs: [REPORTS], name: "connect", args: {source: "reports", http: {GET: "/title"}, selection: "$.title"})
+  reportText(id: ID!): String @join__directive(graphs: [REPORTS], name: "connect", args: {source: "reports", http: {GET: "/reports/{$args.id}/text", headers: [{name: "Accept", value: "text/plain"}, {name: "x-tenant", from: "x-customer"}, {name: "x-correlation", value: "{$request.headers.'x-correlation-id'->first}"}, {name: "x-api-key", value: "{$env.REPORTS_KEY}"}]}, selection: "$", errors: {message: "$.problem.detail", extensions: "statusCode: $status"}})
+  reportServiceHealth: Boolean @join__directive(graphs: [REPORTS], name: "connect", args: {http: {GET: "https://reports-status.example.com/health", headers: {name: "Accept", value: "application/health+json"}}, selection: "$.healthy", errors: {message: "$.reason"}})
+}

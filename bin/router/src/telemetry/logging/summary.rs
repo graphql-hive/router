@@ -246,19 +246,13 @@ pub struct SummaryOnDrop {
 
 impl SummaryOnDrop {
     pub fn new(started_at: std::time::Instant) -> Self {
-        let (summary, request_ids) = if is_enabled() {
-            (
-                REQUEST_SUMMARY.try_with(Arc::clone).ok(),
-                REQUEST_IDENTIFIERS.try_with(Arc::clone).ok(),
-            )
-        } else {
-            (None, None)
-        };
-
         Self {
             started_at,
-            summary,
-            request_ids,
+            summary: is_enabled()
+                .then(|| REQUEST_SUMMARY.try_with(Arc::clone).ok())
+                .flatten(),
+            // the streamed body needs the ids even when the summary is off
+            request_ids: REQUEST_IDENTIFIERS.try_with(Arc::clone).ok(),
         }
     }
 
@@ -322,11 +316,17 @@ impl MessageBody for SummaryTrackedBody {
         // A streamed body keeps working after the handler returned, like the fetches of a
         // deferred fragment. Polling it in the summary's scope lets that work count too.
         let body = &mut self.body;
-        let poll = match &self.summary.summary {
+        let summary = &self.summary.summary;
+        let mut poll_body = || match summary {
             Some(summary) => {
                 REQUEST_SUMMARY.sync_scope(summary.clone(), || body.poll_next_chunk(cx))
             }
             None => body.poll_next_chunk(cx),
+        };
+        // and in the request ids scope, so logs of that work stay correlated
+        let poll = match &self.summary.request_ids {
+            Some(ids) => REQUEST_IDENTIFIERS.sync_scope(ids.clone(), poll_body),
+            None => poll_body(),
         };
         if let Poll::Ready(Some(Ok(chunk))) = &poll {
             self.payload_bytes = self.payload_bytes.saturating_add(chunk.len() as i64);

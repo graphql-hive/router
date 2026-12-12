@@ -150,6 +150,7 @@ pub mod labels {
     pub const STATUS: &str = "status";
     pub const ERROR_TYPE: &str = "error.type";
     pub const SUBGRAPH_NAME: &str = "subgraph.name";
+    pub const CONNECTOR_SOURCE_NAME: &str = "connector.source.name";
     pub const SUPERGRAPH_NAME: &str = "supergraph.name";
     pub const SUBSCRIPTION_TRANSPORT: &str = "subscription.transport";
     pub const SUBSCRIPTION_END_REASON: &str = "subscription.end_reason";
@@ -444,6 +445,7 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
             labels::NETWORK_PROTOCOL_VERSION,
             labels::URL_SCHEME,
             labels::SUBGRAPH_NAME,
+            labels::CONNECTOR_SOURCE_NAME,
             labels::HTTP_RESPONSE_STATUS_CODE,
             labels::ERROR_TYPE,
             labels::GRAPHQL_RESPONSE_STATUS,
@@ -459,6 +461,7 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
             labels::NETWORK_PROTOCOL_VERSION,
             labels::URL_SCHEME,
             labels::SUBGRAPH_NAME,
+            labels::CONNECTOR_SOURCE_NAME,
             labels::HTTP_RESPONSE_STATUS_CODE,
             labels::ERROR_TYPE,
             labels::GRAPHQL_RESPONSE_STATUS,
@@ -474,6 +477,7 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
             labels::NETWORK_PROTOCOL_VERSION,
             labels::URL_SCHEME,
             labels::SUBGRAPH_NAME,
+            labels::CONNECTOR_SOURCE_NAME,
             labels::HTTP_RESPONSE_STATUS_CODE,
             labels::ERROR_TYPE,
             labels::GRAPHQL_RESPONSE_STATUS,
@@ -487,6 +491,7 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
             labels::SERVER_PORT,
             labels::URL_SCHEME,
             labels::SUBGRAPH_NAME,
+            labels::CONNECTOR_SOURCE_NAME,
         ],
     ),
     (names::SUPERGRAPH_POLL_TOTAL, &[labels::RESULT]),

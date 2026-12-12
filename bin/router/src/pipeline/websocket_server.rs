@@ -427,7 +427,8 @@ async fn handle_text_frame(
                 let headers = Arc::new(headers);
 
                 let inner_res = async {
-                  let _summary = summary::SummaryOnDrop::new(started_at);
+                  // moved into the spawned work of streamed responses, so the summary waits for it
+                  let summary_guard = summary::SummaryOnDrop::new(started_at);
                   let Some(supergraph) = supergraph else {
                       // IMPORTANT: we dont do this earlier because router might be loading the
                       // supergraph as we speak, so we simply reject the operation request instead
@@ -637,6 +638,7 @@ async fn handle_text_frame(
                           let request_scope = RequestTaskScope::capture();
                           rt::spawn(request_scope.scope(async move {
                               let _guard = guard;
+                              let _summary = summary_guard;
                               // every part and the final `complete` go out inside `forward`, so
                               // a client `complete` stops it wherever it is, a send that waits
                               // included, and nothing more goes out under its id
@@ -689,6 +691,7 @@ async fn handle_text_frame(
                           let request_scope = RequestTaskScope::capture();
                           rt::spawn(request_scope.scope(async move {
                               let _guard = guard;
+                              let _summary = summary_guard;
                               let mut client_op_guard = client_op_guard;
                               // every event and the final `complete` go out inside `forward`, so
                               // a client `complete` stops it wherever it is, a send that waits

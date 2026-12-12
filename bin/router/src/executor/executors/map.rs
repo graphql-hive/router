@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    future::Future,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -14,6 +15,9 @@ use crate::config::{
     },
 };
 use crate::executor::executors::inflight::InFlightMap;
+use crate::query_planner::planner::plan_nodes::{
+    dependencies::plan_fetches, ParsedFetches, PlanNode, QueryPlan,
+};
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::TelemetryContext;
 use crate::vrl::expressions::{
@@ -22,6 +26,7 @@ use crate::vrl::expressions::{
 };
 use dashmap::DashMap;
 use futures::{stream::BoxStream, FutureExt};
+use graphql_tools::static_graphql::query as gql;
 use hive_console_sdk::circuit_breaker::{CircuitBreakerBuilder, CircuitBreakerError};
 use http::{StatusCode, Uri};
 use recloser::AsyncRecloser;
@@ -34,6 +39,10 @@ use crate::executor::{
     },
     executors::{
         common::{SubgraphExecutionRequest, SubgraphExecutor, SubgraphExecutorBoxedArc},
+        connector::{
+            connector_input_objects, parse_operation, BudgetKey, ConnectorBuildCache,
+            ConnectorExecutor,
+        },
         error::SubgraphExecutorError,
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
@@ -46,9 +55,12 @@ use crate::executor::{
     hooks::on_subgraph_execute::{
         OnSubgraphExecuteEndHookPayload, OnSubgraphExecuteStartHookPayload,
     },
+    hooks::on_supergraph_load::SupergraphOptions,
+    introspection::schema::SchemaMetadata,
     plugin_context::PluginRequestState,
     plugin_trait::{EndControlFlow, StartControlFlow},
     plugins::hooks,
+    request_context::SharedRequestContext,
     response::subgraph_response::SubgraphResponse,
 };
 
@@ -62,6 +74,52 @@ type WebSocketTargetsBySubgraphMap =
 type StaticEndpointsBySubgraphMap = DashMap<SubgraphName, Arc<str>>;
 type ExpressionEndpointsBySubgraphMap = HashMap<SubgraphName, VrlProgram>;
 type TimeoutsBySubgraph = DashMap<SubgraphName, DurationOrProgram>;
+
+#[derive(Clone, Copy)]
+pub struct ConnectorBuildContext<'a> {
+    pub definitions: &'a crate::query_planner::connectors::ConnectorDefinitions,
+    pub schema: &'a Arc<SchemaMetadata>,
+    pub document: &'a graphql_tools::static_graphql::schema::Document,
+    pub options: &'a SupergraphOptions,
+}
+
+pub struct ConnectorOperationState<'a> {
+    plan: &'a QueryPlan,
+    request_context: &'a SharedRequestContext,
+    admitted: Mutex<HashMap<BudgetKey, (usize, bool)>>,
+}
+
+pub(super) enum BudgetAdmission {
+    Admitted,
+    Rejected { first: bool },
+}
+
+impl ConnectorOperationState<'_> {
+    pub(super) fn request_context(&self) -> &SharedRequestContext {
+        self.request_context
+    }
+
+    pub(super) fn parsed_fetch(&self, query: &str) -> Option<&gql::Document> {
+        self.plan.parsed_fetch(query)
+    }
+
+    pub(super) fn admit(&self, key: &BudgetKey, limit: usize) -> BudgetAdmission {
+        // a poisoned lock still holds valid counts
+        let mut admitted = self
+            .admitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (count, logged) = admitted.entry(key.clone()).or_default();
+        if *count < limit {
+            *count += 1;
+            BudgetAdmission::Admitted
+        } else {
+            BudgetAdmission::Rejected {
+                first: !std::mem::replace(logged, true),
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct GlobalSubgraphUrlOverride {
@@ -100,7 +158,7 @@ impl GlobalSubgraphUrlOverride {
 }
 
 #[derive(Clone)]
-struct SubgraphCircuitBreaker {
+pub(super) struct SubgraphCircuitBreaker {
     recloser: AsyncRecloser,
     /// HTTP status code matchers that should be counted as failures by the
     /// circuit breaker. A response counts as a failure if its status code
@@ -108,19 +166,45 @@ struct SubgraphCircuitBreaker {
     /// out of the `DashMap`.
     error_status_codes: Arc<Vec<StatusCodeMatcher>>,
 }
+
+impl SubgraphCircuitBreaker {
+    pub(super) async fn call<T, E>(
+        &self,
+        future: impl Future<Output = Result<T, E>>,
+        is_slot_timeout: impl Fn(&E) -> bool,
+    ) -> Result<Result<T, recloser::Error<E>>, E> {
+        call_unless_slot_timeout(&self.recloser, future, is_slot_timeout).await
+    }
+
+    pub(super) fn is_failure_status(&self, status: StatusCode) -> bool {
+        self.error_status_codes
+            .iter()
+            .any(|code| code.matches(status))
+    }
+}
+
+pub(super) fn http_origin(endpoint: &Uri) -> String {
+    let (host, port) = endpoint_host_port(endpoint);
+    format!(
+        "{}://{host}:{port}",
+        endpoint.scheme_str().unwrap_or("http")
+    )
+}
 type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
 
 /// Runs `fut` through the circuit breaker, leaving out slot timeouts: they never reached the
 /// subgraph. recloser records a skipped error as a success but a dropped future as nothing, so
 /// on a slot timeout we park the inner future, drop the breaker's, and return the outer `Err`.
-async fn call_unless_slot_timeout<T>(
+/// `is_slot_timeout` tells which errors are slot timeouts.
+async fn call_unless_slot_timeout<T, E>(
     recloser: &AsyncRecloser,
-    fut: impl std::future::Future<Output = Result<T, SubgraphExecutorError>>,
-) -> Result<Result<T, recloser::Error<SubgraphExecutorError>>, SubgraphExecutorError> {
+    fut: impl std::future::Future<Output = Result<T, E>>,
+    is_slot_timeout: impl Fn(&E) -> bool,
+) -> Result<Result<T, recloser::Error<E>>, E> {
     let (slot_timeout_tx, slot_timeout_rx) = tokio::sync::oneshot::channel();
     let fut = async move {
         match fut.await {
-            Err(err @ SubgraphExecutorError::RequestSlotTimeout) => {
+            Err(err) if is_slot_timeout(&err) => {
                 let _ = slot_timeout_tx.send(err);
                 std::future::pending().await
             }
@@ -179,6 +263,7 @@ struct SubgraphExecutorConfig {
 }
 
 pub struct SubgraphExecutorMap {
+    connectors: HashMap<String, ConnectorExecutor>,
     http_executors_by_subgraph: ExecutorsBySubgraphMap,
     subscription_executors_by_subgraph: ExecutorsBySubgraphMap,
     /// Targets of the WebSocket subscription executors, so queries in `reuse_existing` mode
@@ -196,7 +281,7 @@ pub struct SubgraphExecutorMap {
     global_timeout: DurationOrProgram,
     config: Arc<SubgraphExecutorConfig>,
     client: Arc<HttpClientProvider>,
-    semaphores_by_origin: DashMap<String, Arc<Semaphore>>,
+    semaphores_by_origin: Arc<DashMap<String, Arc<Semaphore>>>,
     /// `0` means no limit, so no semaphore is created.
     max_connections_per_host: usize,
     in_flight_requests: InflightRequestsMap,
@@ -229,6 +314,7 @@ impl SubgraphExecutorMap {
         let max_connections_per_host = config.traffic_shaping.max_connections_per_host;
 
         Ok(SubgraphExecutorMap {
+            connectors: Default::default(),
             http_executors_by_subgraph: Default::default(),
             subscription_executors_by_subgraph: Default::default(),
             websocket_targets_by_subgraph: Default::default(),
@@ -249,8 +335,10 @@ impl SubgraphExecutorMap {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_http_endpoint_map(
         subgraph_endpoint_map: &HashMap<SubgraphName, String>,
+        connectors: Option<ConnectorBuildContext<'_>>,
         traffic_shaping: SupergraphTrafficShapingConfig,
         override_subgraph_urls: OverrideSubgraphUrlsConfig,
         subscriptions: SupergraphSubscriptionsConfig,
@@ -281,7 +369,70 @@ impl SubgraphExecutorMap {
         let mut global_url_override =
             GlobalSubgraphUrlOverride::new(config.override_subgraph_urls.get_all_url())?;
 
+        let connector_runtime = connectors
+            .filter(|context| !context.definitions.synthetic.is_empty())
+            .map(|context| {
+                HttpClientProvider::new(
+                    &config.traffic_shaping,
+                    None,
+                    config.traffic_shaping.all.pool_idle_timeout,
+                    false,
+                )
+                .map(|client| {
+                    (
+                        context,
+                        Arc::new(client),
+                        Arc::new(connector_input_objects(context.document)),
+                    )
+                })
+            })
+            .transpose()?;
+        let mut connector_build_cache = ConnectorBuildCache::default();
         for (subgraph_name, original_endpoint_str) in subgraph_endpoint_map.iter() {
+            if let Some((
+                ConnectorBuildContext {
+                    definitions,
+                    schema,
+                    document,
+                    options,
+                },
+                client,
+                input_objects,
+            )) = &connector_runtime
+            {
+                if let Some(synthetic) = definitions.synthetic.get(subgraph_name) {
+                    let graph =
+                        definitions
+                            .graphs
+                            .get(&synthetic.origin_graph)
+                            .ok_or_else(|| {
+                                SubgraphExecutorError::ConnectorBuildFailure(
+                                    subgraph_name.clone(),
+                                    "missing connector graph".into(),
+                                )
+                            })?;
+                    let connector = ConnectorExecutor::new(
+                        subgraph_name.clone(),
+                        synthetic,
+                        graph,
+                        Arc::clone(schema),
+                        document,
+                        client.clone(),
+                        input_objects.clone(),
+                        subgraph_executor_map.max_connections_per_host,
+                        subgraph_executor_map.semaphores_by_origin.clone(),
+                        subgraph_executor_map.telemetry_context.clone(),
+                        subgraph_executor_map
+                            .build_circuit_breaker(&synthetic.origin_name, false)?,
+                        options,
+                        &mut connector_build_cache,
+                    )?;
+                    subgraph_executor_map
+                        .connectors
+                        .insert(subgraph_name.clone(), connector);
+                    continue;
+                }
+            }
             let endpoint_config = config
                 .override_subgraph_urls
                 .get_subgraph_url(subgraph_name);
@@ -311,6 +462,66 @@ impl SubgraphExecutorMap {
         Ok(subgraph_executor_map)
     }
 
+    fn is_connector(&self, service: &str) -> bool {
+        self.connectors.contains_key(service)
+    }
+
+    pub(in crate::executor) fn connector_subgraph(&self, service: &str) -> Option<&str> {
+        self.connectors
+            .get(service)
+            .map(ConnectorExecutor::subgraph)
+    }
+
+    pub(in crate::executor) fn connector_operation_span(
+        &self,
+        service: &str,
+    ) -> Option<tracing::Span> {
+        self.connectors
+            .get(service)
+            .map(|executor| executor.operation_span())
+    }
+
+    pub(crate) fn prepare_connector_operations(&self, plan: &mut QueryPlan) {
+        if self.connectors.is_empty() {
+            return;
+        }
+        if let Some(node) = plan.node() {
+            let mut parsed = ParsedFetches::new();
+            for fetch in plan_fetches(node) {
+                let fetch = match fetch {
+                    PlanNode::Flatten(flatten) => flatten.node.as_ref(),
+                    fetch => fetch,
+                };
+                let (service, operation) = match fetch {
+                    PlanNode::Fetch(fetch) => (&fetch.service_name, &fetch.operation),
+                    PlanNode::BatchFetch(fetch) => (&fetch.service_name, &fetch.operation),
+                    _ => continue,
+                };
+                if self.connectors.contains_key(service) {
+                    let query = operation.document_str.as_ref();
+                    if !parsed.contains_key(query) {
+                        if let Some(document) = parse_operation(query) {
+                            parsed.insert(query.into(), document);
+                        }
+                    }
+                }
+            }
+            plan.install_parsed_fetches(parsed);
+        }
+    }
+
+    pub(in crate::executor) fn connector_operation_state<'a>(
+        &self,
+        request_context: &'a SharedRequestContext,
+        plan: &'a QueryPlan,
+    ) -> Option<ConnectorOperationState<'a>> {
+        (!self.connectors.is_empty()).then(|| ConnectorOperationState {
+            plan,
+            request_context,
+            admitted: Default::default(),
+        })
+    }
+
     pub fn entity_reuse_enabled(&self) -> bool {
         self.config.traffic_shaping.entity_reuse
     }
@@ -327,6 +538,7 @@ impl SubgraphExecutorMap {
         client_request: &ClientRequestDetails<'exec>,
         plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
         demand_control_ctx: Option<&DemandControlExecutionContext>,
+        connector_state: Option<&ConnectorOperationState<'_>>,
     ) -> Result<SubgraphResponse<'exec>, SubgraphExecutorError> {
         if let Some(demand_control_opts) = demand_control_ctx {
             if let Some(subgraph_max_cost) = demand_control_opts
@@ -361,6 +573,33 @@ impl SubgraphExecutorMap {
                     }
                 }
             }
+        }
+
+        if let Some(executor) = self.connectors.get(subgraph_name) {
+            executor.copy_request_headers(&client_request.headers, &mut execution_request.headers);
+            let timeout = executor.resolve_request_timeout(&self.global_timeout, client_request)?;
+            summary::record(|s| s.record_subgraph(executor.subgraph()));
+            let started = Instant::now();
+            let state = connector_state.ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
+                "the operation has no connector state",
+            ))?;
+            let result = executor
+                .execute(execution_request, timeout, state, client_request)
+                .await;
+            summary::record(|s| {
+                s.record_subgraph_call_duration(executor.subgraph(), started.elapsed())
+            });
+            let result = result?;
+            let error_count = result.errors.as_ref().map_or(0, Vec::len);
+            debug!(target: targets::EXECUTOR,
+              subgraph = executor.subgraph(),
+              executor = "connector",
+              error_count,
+              partial_response = error_count > 0 && !result.data.is_null(),
+              http_status = result.status.map(|s| s.as_u16()).unwrap_or(0),
+              "subgraph execution completed"
+            );
+            return Ok(result);
         }
 
         // resolve once because both the normal http executor and any websocket pool lookup must
@@ -516,7 +755,11 @@ impl SubgraphExecutorMap {
                         });
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
-                        match call_unless_slot_timeout(&recloser, exec_fut).await {
+                        match call_unless_slot_timeout(&recloser, exec_fut, |err| {
+                            matches!(err, SubgraphExecutorError::RequestSlotTimeout)
+                        })
+                        .await
+                        {
                             Err(slot_timeout) => Err(slot_timeout),
                             Ok(Err(recloser::Error::Inner(e))) => {
                                 // The call was permitted by the breaker but the
@@ -678,6 +921,9 @@ impl SubgraphExecutorMap {
         subgraph_name: &str,
         client_request: &ClientRequestDetails<'_>,
     ) -> Result<Arc<str>, SubgraphExecutorError> {
+        if self.is_connector(subgraph_name) {
+            return Err(SubgraphExecutorError::ConnectorSubscriptionUnsupported);
+        }
         let expression = self
             .expression_endpoints_by_subgraph
             .get(subgraph_name)
@@ -851,11 +1097,7 @@ impl SubgraphExecutorMap {
             SubgraphExecutorError::EndpointParseFailure(endpoint_str.to_string(), e)
         })?;
 
-        let (host, port) = endpoint_host_port(&endpoint_uri);
-        let origin = format!(
-            "{}://{host}:{port}",
-            endpoint_uri.scheme_str().unwrap_or("http"),
-        );
+        let origin = http_origin(&endpoint_uri);
 
         let semaphore = (self.max_connections_per_host > 0).then(|| {
             self.semaphores_by_origin
@@ -1085,14 +1327,33 @@ impl SubgraphExecutorMap {
         {
             return Ok(());
         }
+        if let Some(breaker) = self.build_circuit_breaker(subgraph_name, true)? {
+            self.telemetry_context
+                .metrics
+                .circuit_breaker
+                .register_subgraph(subgraph_name);
+            self.circuit_breakers_by_subgraph
+                .insert(subgraph_name.to_string(), breaker);
+        }
+        Ok(())
+    }
 
+    fn build_circuit_breaker(
+        &self,
+        subgraph_name: &str,
+        use_subgraph_override: bool,
+    ) -> Result<Option<SubgraphCircuitBreaker>, SubgraphExecutorError> {
         let global_circuit_breaker_cfg = self.config.traffic_shaping.all.circuit_breaker.as_ref();
-        let subgraph_circuit_breaker_cfg = self
-            .config
-            .traffic_shaping
-            .subgraphs
-            .get(subgraph_name)
-            .and_then(|s| s.circuit_breaker.as_ref());
+        let subgraph_circuit_breaker_cfg = use_subgraph_override
+            .then(|| {
+                self.config
+                    .traffic_shaping
+                    .subgraphs
+                    .get(subgraph_name)?
+                    .circuit_breaker
+                    .as_ref()
+            })
+            .flatten();
 
         let circuit_breaker_enabled = subgraph_circuit_breaker_cfg
             .and_then(|c| c.enabled)
@@ -1147,27 +1408,19 @@ impl SubgraphExecutorMap {
                 .map(|codes| Arc::new(codes.clone()))
                 .unwrap_or_else(|| DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES.clone());
 
-            self.circuit_breakers_by_subgraph.insert(
-                subgraph_name.to_string(),
-                SubgraphCircuitBreaker {
-                    recloser,
-                    error_status_codes,
-                },
-            );
-
-            self.telemetry_context
-                .metrics
-                .circuit_breaker
-                .register_subgraph(subgraph_name);
+            return Ok(Some(SubgraphCircuitBreaker {
+                recloser,
+                error_status_codes,
+            }));
         }
 
-        Ok(())
+        Ok(None)
     }
 }
 
 /// Resolves a timeout DurationOrProgram to a concrete Duration.
 /// Optionally includes a default timeout value in the VRL context.
-fn resolve_timeout(
+pub(super) fn resolve_timeout(
     duration_or_program: &DurationOrProgram,
     client_request: &ClientRequestDetails<'_>,
     default_timeout: Option<Duration>,
@@ -1232,7 +1485,11 @@ mod tests {
     }
 
     async fn call(breaker: &AsyncRecloser, result: Result<(), SubgraphExecutorError>) -> Outcome {
-        match call_unless_slot_timeout(breaker, async { result }).await {
+        match call_unless_slot_timeout(breaker, async { result }, |err| {
+            matches!(err, SubgraphExecutorError::RequestSlotTimeout)
+        })
+        .await
+        {
             Ok(Ok(())) => Outcome::Ok,
             Ok(Err(recloser::Error::Inner(_))) => Outcome::Failed,
             Ok(Err(recloser::Error::Rejected)) => Outcome::Rejected,
