@@ -89,20 +89,24 @@ impl InboundRequestFingerprint {
     }
 }
 
+/// A request to a subgraph. Plugins read what it sends with `query()`, `variables()`,
+/// `operation_name()`, `extensions()` and `body()`; they can change the headers, the operation
+/// name (`set_operation_name`) and add extensions (`add_request_extensions_field`), not the
+/// query, the variables or the body.
 #[derive(Clone)]
 pub struct SubgraphExecutionRequest<'a> {
     /// Holds the query string to be executed.
     /// The query string contains an anonymous GraphQL document.
     /// The name is during execution at `document_name_write_pos` position in the query string.
-    pub query: &'a str,
+    pub(crate) query: &'a str,
     pub document_name_write_pos: usize,
     pub dedupe: bool,
-    pub operation_name: Option<String>,
+    pub(crate) operation_name: Option<String>,
     // TODO: variables could be stringified before even executing the request
-    pub variables: Option<HashMap<&'a str, &'a sonic_rs::Value>>,
+    pub(crate) variables: Option<HashMap<&'a str, &'a sonic_rs::Value>>,
     pub headers: HeaderMap,
-    pub raw_variable_values: Option<Vec<(&'a str, Vec<u8>)>>,
-    pub extensions: Option<SubgraphRequestExtensions>,
+    pub(crate) raw_variable_values: Option<Vec<(&'a str, Vec<u8>)>>,
+    pub(crate) extensions: Option<SubgraphRequestExtensions>,
     pub custom_scalar_paths: Option<&'a CustomScalarPaths>,
     /// The fields the response has, to read it faster
     /// Identifies an existing pooled connection that may execute this request.
@@ -114,7 +118,7 @@ pub struct SubgraphExecutionRequest<'a> {
     /// Only a query is sent again after an error, a mutation may have run already.
     pub is_query: bool,
     /// A body the caller built (the fast pipeline): sent as it is, without APQ
-    pub body: Option<Vec<u8>>,
+    pub(crate) body: Option<Vec<u8>>,
     /// Hand the response body back unread, in `SubgraphResponse::bytes`
     pub unparsed_body: bool,
 }
@@ -180,27 +184,47 @@ impl SubgraphExecutionRequest<'_> {
         variables
     }
 
-    /// A query a plugin set goes into the prebuilt body, in place of the planned one
-    pub(crate) fn write_query_into_body(&mut self) {
-        let Some(body) = self.body.as_mut().filter(|_| !self.query.is_empty()) else {
-            return;
-        };
-        let Some((end, _)) = body_query(body) else {
-            return;
-        };
-        let mut rebuilt = Vec::with_capacity(body.len() + self.query.len());
-        rebuilt.extend_from_slice(b"{\"query\":");
-        rebuilt.extend_from_slice(&sonic_rs::to_vec(self.query).unwrap_or_default());
-        rebuilt.extend_from_slice(&body[end..]);
-        *body = rebuilt;
+    /// The operation's name, read from the prebuilt body when there is one
+    pub fn operation_name(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(name) = &self.operation_name {
+            return Some(name.as_str().into());
+        }
+        use sonic_rs::JsonValueTrait;
+        let body = self.body.as_ref()?;
+        let name = sonic_rs::get(body.as_slice(), &["operationName"]).ok()?;
+        name.as_str().map(|n| n.to_string().into())
     }
 
-    /// The `operationName`, `variables` and `extensions` a plugin set go into the prebuilt
-    /// body. A prebuilt body leaves all three empty, so anything there is a plugin's.
+    /// Renames the operation: `operationName` and the name in the query text
+    pub fn set_operation_name(&mut self, name: impl Into<String>) {
+        self.operation_name = Some(name.into());
+    }
+
+    /// The extensions sent with the operation: the prebuilt body's and the ones plugins added.
+    /// Parsed on every call, keep the result if you need it more than once.
+    pub fn extensions(&self) -> HashMap<String, Value> {
+        let mut all: HashMap<String, Value> = self
+            .body
+            .as_ref()
+            .and_then(|body| sonic_rs::get(body.as_slice(), &["extensions"]).ok())
+            .and_then(|v| sonic_rs::from_str(v.as_raw_str()).ok())
+            .unwrap_or_default();
+        for (name, value) in self.extensions.iter().flatten() {
+            all.insert(name.clone(), value.clone());
+        }
+        all
+    }
+
+    /// The request body as it was built, when it was built ahead of time (JSON)
+    pub fn body(&self) -> Option<&[u8]> {
+        self.body.as_deref()
+    }
+
+    /// The `operationName` and `extensions` a plugin set go into the prebuilt body. A prebuilt
+    /// body leaves both empty, so anything there is a plugin's.
     pub(crate) fn write_plugin_fields_into_body(&mut self) {
         use sonic_rs::{JsonValueMutTrait, JsonValueTrait};
-        let set =
-            self.operation_name.is_some() || self.variables.is_some() || self.extensions.is_some();
+        let set = self.operation_name.is_some() || self.extensions.is_some();
         let Some(body) = self.body.as_mut().filter(|_| set) else {
             return;
         };
@@ -229,13 +253,6 @@ impl SubgraphExecutionRequest<'_> {
                 map.insert(&name, value);
             }
         };
-        if let Some(variables) = &self.variables {
-            let entries = variables
-                .iter()
-                .map(|(name, value)| (name.to_string(), (*value).clone()))
-                .collect();
-            merge("variables", entries);
-        }
         if let Some(extensions) = &self.extensions {
             let entries = extensions
                 .iter()

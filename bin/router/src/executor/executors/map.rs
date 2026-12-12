@@ -406,7 +406,6 @@ impl SubgraphExecutorMap {
             // Give the ownership back to variables
             execution_request = start_payload.execution_request;
             executor = start_payload.executor;
-            execution_request.write_query_into_body();
             execution_request.write_plugin_fields_into_body();
         }
 

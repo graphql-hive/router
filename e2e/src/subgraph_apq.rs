@@ -110,7 +110,8 @@ mod subgraph_apq_e2e_tests {
     }
 
     static HTTP_HOOK_RUNS: AtomicUsize = AtomicUsize::new(0);
-    const REWRITTEN: &str = "{users{id __typename}}";
+    /// What the plugin read in `on_subgraph_execute`, in "fields" mode
+    static READ: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     fn denied() -> hive_router::SubgraphHttpResponse {
         let mut headers = HeaderMap::new();
@@ -149,15 +150,20 @@ mod subgraph_apq_e2e_tests {
             mut payload: OnSubgraphExecuteStartHookPayload<'exec>,
         ) -> OnSubgraphExecuteStartHookResult<'exec> {
             use hive_router::plugins::plugin_trait::StartHookPayload;
-            match mode(&payload.execution_request.headers).as_str() {
-                "rewrite" => payload.execution_request.query = REWRITTEN,
-                "fields" => {
-                    let request = &mut payload.execution_request;
-                    request.operation_name = Some("Plugged".to_string());
-                    request.add_request_extensions_field("traceId".to_string(), "abc".into());
-                }
-                _ => {}
+            if mode(&payload.execution_request.headers) != "fields" {
+                return payload.proceed();
             }
+            let request = &mut payload.execution_request;
+            let before = request.operation_name().map(|n| n.to_string());
+            request.set_operation_name("Plugged");
+            request.add_request_extensions_field("traceId".to_string(), "abc".into());
+            *READ.lock().unwrap() = vec![
+                request.query().to_string(),
+                format!("{:?}", request.variables().len()),
+                format!("{before:?} {:?}", request.operation_name()),
+                format!("{:?}", request.extensions().get("traceId")),
+                format!("{}", request.body().is_some()),
+            ];
             payload.proceed()
         }
 
@@ -171,7 +177,7 @@ mod subgraph_apq_e2e_tests {
                 "deny" => payload.end_with_response(denied()),
                 "replace" => payload.on_end(|payload| payload.end_with_response(denied())),
                 "rename" => {
-                    payload.execution_request.operation_name = Some("Hooked".to_string());
+                    payload.execution_request.set_operation_name("Hooked");
                     payload.proceed()
                 }
                 _ => payload.proceed(),
@@ -313,31 +319,7 @@ mod subgraph_apq_e2e_tests {
         );
     }
 
-    #[ntex::test]
-    async fn plugin_query_changes_get_their_own_hash() {
-        let subgraphs = apq_subgraphs().await;
-        let router = start_router(&subgraphs, APQ_ON, true).await;
-        let send = |header| router.send_graphql_request("{ users { id } }", None, header);
-
-        // original, rewritten and original again, against a cache the first one warmed
-        for header in [None, x_test("rewrite"), None] {
-            let body = send(header).await.json_body_string_pretty().await;
-            assert!(!body.contains("errors"), "{body}");
-        }
-        let requests = subgraphs.get_requests_log("accounts").unwrap();
-        let hashes: Vec<_> = requests
-            .iter()
-            .map(|request| apq_hash(&body_json(request)).unwrap().to_string())
-            .collect();
-        let original = sha256(&body_json(&requests[1])["query"]);
-        let rewritten = sha256(&json!(REWRITTEN));
-        assert_eq!(
-            hashes,
-            [&original, &original, &rewritten, &rewritten, &original].map(String::as_str)
-        );
-    }
-
-    /// What a plugin sets besides the query goes into the request too
+    /// A plugin reads what the request sends, and the name and extensions it sets go out
     #[ntex::test]
     async fn plugin_name_and_extensions_go_out() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
@@ -353,6 +335,17 @@ mod subgraph_apq_e2e_tests {
         assert_eq!(sent["operationName"], json!("Plugged"), "{sent}");
         assert_eq!(sent["extensions"]["traceId"], json!("abc"), "{sent}");
         assert!(sent["query"].as_str().unwrap().contains("users"), "{sent}");
+        let read = READ.lock().unwrap().clone();
+        assert!(read[0].contains("users"), "{read:?}");
+        assert_eq!(
+            read[1..],
+            [
+                "0".to_string(),
+                r#"None Some("Plugged")"#.to_string(),
+                r#"Some(Str("abc"))"#.to_string(),
+                "true".to_string()
+            ],
+        );
     }
 
     #[ntex::test]
