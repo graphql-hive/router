@@ -602,3 +602,29 @@ fn unknown_dunder_field_is_unknown() {
     assert_eq!(errs("{ a { __schema } }").len(), 1);
     assert!(errs("{ __typename a { __typename b } __schema { queryType { name } } __type(name: \"A\") { name } }").is_empty());
 }
+
+// past 16 variables the names go in a map: same errors as with few
+#[test]
+fn many_variables_same_errors() {
+    let sdl_text = "scalar Int\ntype Query { a(x: [Int]): Int }\n";
+    let defs: Vec<String> = (0..30).map(|i| format!("$v{i}: Int")).collect();
+    let uses: Vec<String> = (1..30).map(|i| format!("$v{i}")).collect();
+    let q = format!(
+        "query({}, $v3: Int) {{ a(x: [{}, $nope]) }}",
+        defs.join(","),
+        uses.join(",")
+    );
+    let errs = |code| run(sdl_text, &q, &Options::default(), code);
+    assert_eq!(
+        errs("NoUnusedVariables"),
+        ["Variable \"$v0\" is never used."]
+    );
+    assert_eq!(
+        errs("NoUndefinedVariables"),
+        ["Variable \"$nope\" is not defined."]
+    );
+    assert_eq!(
+        errs("UniqueVariableNames"),
+        ["There can only be one variable named \"$v3\"."]
+    );
+}

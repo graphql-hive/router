@@ -230,6 +230,61 @@ impl<'d, T: Default> Scopes<'d, T> {
     }
 }
 
+/// Names to values: a scan while there are few, a hash map once there are many (a client
+/// can send thousands of variables)
+struct Names<'a, V> {
+    list: Vec<(&'a str, V)>,
+    map: FxMap<&'a str, usize>,
+}
+
+impl<'a, V> Default for Names<'a, V> {
+    fn default() -> Self {
+        Names {
+            list: Vec::new(),
+            map: FxMap::default(),
+        }
+    }
+}
+
+impl<'a, V> Names<'a, V> {
+    const SCAN: usize = 16;
+
+    fn get(&self, name: &str) -> Option<&V> {
+        let i = if self.list.len() <= Self::SCAN {
+            self.list.iter().position(|(n, _)| *n == name)?
+        } else {
+            *self.map.get(name)?
+        };
+        Some(&self.list[i].1)
+    }
+
+    /// Adds it unless the name is there already: whether it was added
+    fn insert(&mut self, name: &'a str, value: V) -> bool {
+        if self.get(name).is_some() {
+            return false;
+        }
+        self.list.push((name, value));
+        if self.list.len() > Self::SCAN {
+            if self.map.is_empty() {
+                self.map = self
+                    .list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (n, _))| (*n, i))
+                    .collect();
+            } else {
+                self.map.insert(name, self.list.len() - 1);
+            }
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.list.clear();
+        self.map.clear();
+    }
+}
+
 fn push_unique<'d>(list: &mut Vec<&'d str>, s: &'d str) {
     if !list.contains(&s) {
         list.push(s);
@@ -288,7 +343,7 @@ pub(crate) struct V<'x, 'a> {
     used: Scopes<'a, Vec<&'a str>>,
     var_spreads: Scopes<'a, Vec<&'a str>>,
     // UniqueVariableNames
-    var_names: Vec<(&'a str, u32)>,
+    var_names: Names<'a, u32>,
     // KnownDirectives
     location: Option<Loc>,
     // KnownArgumentNames
@@ -334,7 +389,7 @@ impl<'x, 'a> V<'x, 'a> {
             defined: Vec::new(),
             used: Scopes::new(),
             var_spreads: Scopes::new(),
-            var_names: Vec::new(),
+            var_names: Names::default(),
             location: None,
             known_args: None,
             viap_scope: None,
@@ -701,17 +756,20 @@ impl<'x, 'a> V<'x, 'a> {
             }
             _ => {}
         }
-        if let Some(Scope::Op(name)) = self.var_scope {
-            if let Some((_, vars)) = self.defined.iter_mut().find(|(n, _)| *n == name) {
-                push_unique(vars, var.name);
-            }
-        }
-        match self.var_names.iter().find(|(n, _)| *n == var.name) {
-            Some(&(_, first)) => {
+        match self.var_names.get(var.name) {
+            Some(&first) => {
                 let msg = format!("There can only be one variable named \"${}\".", var.name);
                 self.err("UniqueVariableNames", msg, vec![first, var.pos]);
             }
-            None => self.var_names.push((var.name, var.pos)),
+            None => {
+                self.var_names.insert(var.name, var.pos);
+                // the operation's own, once each (a second one is the error above)
+                if let Some(Scope::Op(name)) = self.var_scope {
+                    if let Some((_, vars)) = self.defined.iter_mut().find(|(n, _)| *n == name) {
+                        vars.push(var.name);
+                    }
+                }
+            }
         }
         if let Some(scope) = self.viap_scope {
             self.viap_defs.entry(scope).push(vi);
@@ -1322,19 +1380,19 @@ impl<'x, 'a> V<'x, 'a> {
         }
     }
 
-    fn reach_vars(&self, from: Scope<'a>, visited: &mut Vec<Scope<'a>>, out: &mut Vec<&'a str>) {
+    fn reach_vars(&self, from: Scope<'a>, visited: &mut Vec<Scope<'a>>, seen: &mut Names<'a, ()>) {
         if visited.contains(&from) {
             return;
         }
         visited.push(from);
         if let Some(used) = self.used.get(from) {
-            for v in used {
-                push_unique(out, v);
+            for &v in used {
+                seen.insert(v, ());
             }
         }
         if let Some(spreads) = self.var_spreads.get(from) {
             for s in spreads {
-                self.reach_vars(Scope::Frag(s), visited, out);
+                self.reach_vars(Scope::Frag(s), visited, seen);
             }
         }
     }
@@ -1342,9 +1400,9 @@ impl<'x, 'a> V<'x, 'a> {
     fn no_unused_variables(&mut self) {
         let mut errs = Vec::new();
         for (op, defined) in &self.defined {
-            let mut used = Vec::new();
+            let mut used = Names::default();
             self.reach_vars(Scope::Op(*op), &mut Vec::new(), &mut used);
-            for v in defined.iter().filter(|v| !used.contains(v)) {
+            for v in defined.iter().filter(|v| used.get(v).is_none()) {
                 errs.push(match op {
                     Some(op) => format!("Variable \"${v}\" is never used in operation \"{op}\"."),
                     None => format!("Variable \"${v}\" is never used."),
@@ -1359,9 +1417,19 @@ impl<'x, 'a> V<'x, 'a> {
     fn no_undefined_variables(&mut self) {
         let mut errs = Vec::new();
         for (op, defined) in &self.defined {
-            let mut used = Vec::new();
+            let mut used = Names::default();
             self.reach_vars(Scope::Op(*op), &mut Vec::new(), &mut used);
-            for v in used.iter().filter(|v| !defined.contains(v)) {
+            let mut names = Names::default();
+            if defined.len() > Names::<()>::SCAN {
+                for &v in defined {
+                    names.insert(v, ());
+                }
+            }
+            let undefined = |v: &&str| match names.list.is_empty() {
+                true => !defined.contains(v),
+                false => names.get(v).is_none(),
+            };
+            for (v, _) in used.list.iter().filter(|(v, _)| undefined(v)) {
                 errs.push(match op {
                     Some(op) => format!("Variable \"${v}\" is not defined by operation \"{op}\"."),
                     None => format!("Variable \"${v}\" is not defined."),
@@ -1375,8 +1443,17 @@ impl<'x, 'a> V<'x, 'a> {
 
     fn variables_in_allowed_position(&mut self) {
         let mut errs = Vec::new();
+        let d = self.d;
         for (k, defs) in self.viap_defs.keys.iter().zip(&self.viap_defs.vals) {
-            self.incorrect_usages(*k, defs, &mut Vec::new(), &mut errs);
+            // by name, the first of a name
+            // by name when there are many, the first of a name
+            let mut by_name = Names::default();
+            if defs.len() > Names::<u32>::SCAN {
+                for &i in defs {
+                    by_name.insert(d.vars[i as usize].name, i);
+                }
+            }
+            self.incorrect_usages(*k, defs, &by_name, &mut Vec::new(), &mut errs);
         }
         for (msg, pos) in errs {
             self.err("VariablesInAllowedPosition", msg, vec![pos]);
@@ -1387,6 +1464,7 @@ impl<'x, 'a> V<'x, 'a> {
         &self,
         from: Scope<'a>,
         defs: &[u32],
+        by_name: &Names<'_, u32>,
         visited: &mut Vec<Scope<'a>>,
         errs: &mut Vec<(String, u32)>,
     ) {
@@ -1396,11 +1474,14 @@ impl<'x, 'a> V<'x, 'a> {
         visited.push(from);
         let d = self.d;
         for &(name, loc, has_default, one_of) in self.viap_usages.get(from).into_iter().flatten() {
-            let Some(var) = defs
-                .iter()
-                .map(|&i| &d.vars[i as usize])
-                .find(|v| v.name == name)
-            else {
+            let var = match by_name.list.is_empty() {
+                true => defs
+                    .iter()
+                    .map(|&i| &d.vars[i as usize])
+                    .find(|v| v.name == name),
+                false => by_name.get(name).map(|&i| &d.vars[i as usize]),
+            };
+            let Some(var) = var else {
                 continue;
             };
             let non_null_default = var.default.as_ref().is_some_and(|v| *v != Value::Null);
@@ -1435,7 +1516,7 @@ impl<'x, 'a> V<'x, 'a> {
         }
         if let Some(spreads) = self.viap_spreads.get(from) {
             for s in spreads {
-                self.incorrect_usages(Scope::Frag(s), defs, visited, errs);
+                self.incorrect_usages(Scope::Frag(s), defs, by_name, visited, errs);
             }
         }
     }
