@@ -34,10 +34,9 @@ jobs:
               | while read -r exe name; do cp "$exe" "$GITHUB_WORKSPACE/bench-out/$name"; echo "built $name"; done
           }
           (cd bin/router && cargo bench --no-run --message-format=json --features testing \
-            --bench qp_benches --bench graph_benches \
-            --bench executor_benches --bench demand_control_benches --bench coprocessor_benches \
+            --bench qp_benches --bench demand_control_benches --bench coprocessor_benches \
             --bench persisted_documents_matcher_benches --bench router_benches) | copy_benches
-          [ "$(ls bench-out | wc -l)" -eq 7 ] || { echo "expected 7 bench executables"; ls bench-out; exit 1; }
+          [ "$(ls bench-out | wc -l)" -eq 5 ] || { echo "expected 5 bench executables"; ls bench-out; exit 1; }
       - name: Upload bench executables
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -83,8 +82,8 @@ jobs:
               echo "::endgroup::"
             done
           done <<'EOF'
-          query-planner bin/router qp_benches graph_benches
-          executor bin/router executor_benches demand_control_benches coprocessor_benches
+          query-planner bin/router qp_benches
+          executor bin/router demand_control_benches coprocessor_benches
           router bin/router persisted_documents_matcher_benches router_benches
           EOF
           # keep going after a failed bench so the others still get measured, fail at the end
