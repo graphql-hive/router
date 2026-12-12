@@ -346,6 +346,20 @@ use crate::fast_exec::program::{Class, Key, NO_CLASS};
 /// A body deeper than this is rejected
 const MAX_DEPTH: u32 = 250;
 
+/// The key a quoted key with escapes stands for: `"na\u006de"` is `name`
+#[cold]
+#[inline(never)]
+fn escaped_key(keys: &[Key], quoted: &[u8]) -> Option<usize> {
+    if !quoted.contains(&b'\\') {
+        return None;
+    }
+    let name: String = sonic_rs::from_slice(quoted).ok()?;
+    keys.iter().position(|k| {
+        let q = &k.quoted_key[..k.quoted as usize];
+        &q[1..q.len() - 1] == name.as_bytes()
+    })
+}
+
 pub struct ParsedBody {
     /// `data`, `Missing` when the body has none
     pub data: Cell,
@@ -613,10 +627,13 @@ impl Parser<'_, '_> {
                         self.field(key, first, at)?;
                     }
                     None => {
-                        // a key we didn't ask for
-                        self.key()?;
+                        // a key we didn't ask for, or one written with escapes
+                        let (a, b) = self.key()?;
                         self.expect(b':')?;
-                        self.skip_value()?;
+                        match escaped_key(keys, &self.input[a - 1..b + 1]) {
+                            Some(at) => self.field(&keys[at], first, at)?,
+                            None => self.skip_value()?,
+                        }
                     }
                 }
             }

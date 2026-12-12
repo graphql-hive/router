@@ -92,6 +92,54 @@ mod error_handling_e2e_tests {
     }
 
     // Subgraph returns non-200, with a valid GraphQL body, and also a custom subgraph error in `errors`
+    /// A key written with escapes is the key it spells: `"na\u006de"` is `name`
+    #[ntex::test]
+    async fn escaped_key_in_a_subgraph_response_is_read() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/products" {
+                    return None;
+                }
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                Some(ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"topProducts":[{"upc":"1","na\u006de":"Table"}]}}"#.to_string(),
+                    ),
+                    Some(headers),
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ topProducts { upc name } }", None, None)
+            .await;
+
+        insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
+        {
+          "data": {
+            "topProducts": [
+              {
+                "upc": "1",
+                "name": "Table"
+              }
+            ]
+          }
+        }
+        "#);
+    }
+
     #[ntex::test]
     async fn should_report_error_when_subgraph_responds_with_non_200_and_custom_error() {
         let subgraphs = TestSubgraphs::builder()
