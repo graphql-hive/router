@@ -64,7 +64,6 @@ use crate::executor::utils::consts::QUOTE;
 use crate::executor::{executors::common::SubgraphExecutor, json_writer::write_and_escape_string};
 use crate::telemetry::traces::spans::http_request::HttpClientRequestSpan;
 use crate::telemetry::traces::spans::http_request::HttpInflightRequestSpan;
-use sonic_rs::JsonValueMutTrait;
 use tracing::Instrument;
 
 pub struct HTTPSubgraphExecutor {
@@ -392,26 +391,11 @@ fn prebuilt_body(
     body: &[u8],
     extensions: Option<&SubgraphRequestExtensions>,
 ) -> Result<Vec<u8>, SubgraphExecutorError> {
-    let Some(extensions) = extensions.filter(|e| !e.is_empty()) else {
-        return Ok(body.to_vec());
-    };
-    let failed =
-        |error| SubgraphExecutorError::VariablesSerializationFailure("body".to_string(), error);
-    let mut value: sonic_rs::Value = sonic_rs::from_slice(body).map_err(failed)?;
-    if let Some(object) = value.as_object_mut() {
-        if object.get(&"extensions").is_none() {
-            object.insert(&"extensions", sonic_rs::Object::new());
-        }
-        if let Some(merged) = object
-            .get_mut(&"extensions")
-            .and_then(|e| e.as_object_mut())
-        {
-            for (key, value) in extensions {
-                merged.insert(key, value.clone());
-            }
-        }
+    let mut body = body.to_vec();
+    if let Some(extensions) = extensions.filter(|e| !e.is_empty()) {
+        super::common::add_extensions(&mut body, extensions);
     }
-    sonic_rs::to_vec(&value).map_err(failed)
+    Ok(body)
 }
 
 pub fn build_request_body_with_apq(

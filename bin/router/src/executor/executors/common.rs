@@ -220,48 +220,18 @@ impl SubgraphExecutionRequest<'_> {
         self.body.as_deref()
     }
 
-    /// The `operationName` and `extensions` a plugin set go into the prebuilt body. A prebuilt
-    /// body leaves both empty, so anything there is a plugin's.
+    /// The `operationName` and `extensions` a plugin set go into the prebuilt body, spliced in
+    /// as bytes: the rest of the body (the variables) goes out as it was written. Taken out of
+    /// the request after, so nothing adds them again.
     pub(crate) fn write_plugin_fields_into_body(&mut self) {
-        use sonic_rs::{JsonValueMutTrait, JsonValueTrait};
-        let set = self.operation_name.is_some() || self.extensions.is_some();
-        let Some(body) = self.body.as_mut().filter(|_| set) else {
+        let Some(body) = self.body.as_mut() else {
             return;
         };
-        let Ok(mut object) = sonic_rs::from_slice::<sonic_rs::Object>(body) else {
-            return;
-        };
-        if let Some(name) = &self.operation_name {
-            object.insert("operationName", Value::from(name.as_str()));
-            // the text's operation takes the name too, or the subgraph can't find it
-            let named = object
-                .get(&"query")
-                .and_then(|q| q.as_str())
-                .map(|text| name_operation(text, name));
-            if let Some(named) = named {
-                object.insert("query", Value::from(named.as_str()));
-            }
+        if let Some(name) = self.operation_name.take() {
+            name_body(body, &name);
         }
-        let mut merge = |key: &str, entries: Vec<(String, Value)>| {
-            if !matches!(object.get(&key), Some(v) if v.is_object()) {
-                object.insert(key, sonic_rs::Object::new());
-            }
-            let Some(map) = object.get_mut(&key).and_then(|v| v.as_object_mut()) else {
-                return;
-            };
-            for (name, value) in entries {
-                map.insert(&name, value);
-            }
-        };
-        if let Some(extensions) = &self.extensions {
-            let entries = extensions
-                .iter()
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect();
-            merge("extensions", entries);
-        }
-        if let Ok(rebuilt) = sonic_rs::to_vec(&object) {
-            *body = rebuilt;
+        if let Some(extensions) = self.extensions.take().filter(|e| !e.is_empty()) {
+            add_extensions(body, &extensions);
         }
     }
 
@@ -289,6 +259,71 @@ fn name_operation(text: &str, name: &str) -> String {
 
 fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// `{"query":"<text>"[,"operationName":"<name>"],…}` with its operation called `name`: the text
+/// and `operationName`, the rest as it is
+fn name_body(body: &mut Vec<u8>, name: &str) {
+    let Some((end, text)) = body_query(body) else {
+        return;
+    };
+    let mut rest = &body[end..];
+    // a name it already has goes
+    if let Some(after) = rest.strip_prefix(b",\"operationName\":\"") {
+        let mut i = 0;
+        while i < after.len() && after[i] != b'"' {
+            i += if after[i] == b'\\' { 2 } else { 1 };
+        }
+        rest = after.get(i + 1..).unwrap_or_default();
+    }
+    let json_string = crate::fast_exec::program::json_string;
+    let mut named = Vec::with_capacity(body.len() + 2 * name.len() + 32);
+    named.extend_from_slice(b"{\"query\":");
+    json_string(&mut named, &name_operation(&text, name));
+    named.extend_from_slice(b",\"operationName\":");
+    json_string(&mut named, name);
+    named.extend_from_slice(rest);
+    *body = named;
+}
+
+/// `extensions` added to a JSON object body: merged into the top-level `extensions` it has
+/// (only that object is parsed and written again), else appended before its last brace. The
+/// router writes `extensions` last, so the one that's followed by just the closing brace is it.
+pub(crate) fn add_extensions(body: &mut Vec<u8>, extensions: &SubgraphRequestExtensions) {
+    const KEY: &[u8] = b",\"extensions\":";
+    if body.last() != Some(&b'}') {
+        return;
+    }
+    let last = body.len() - 1;
+    // a key inside the variables isn't followed by just the body's closing brace, so it
+    // doesn't parse as one object up to there
+    let existing = memchr::memmem::rfind(body, KEY).and_then(|at| {
+        let start = at + KEY.len();
+        let has = sonic_rs::from_slice::<SubgraphRequestExtensions>(&body[start..last]).ok()?;
+        Some((start, has))
+    });
+    let (at, mut members) = match existing {
+        Some((start, has)) => (start, has),
+        None => (last, HashMap::new()),
+    };
+    for (key, value) in extensions {
+        members.insert(key.clone(), value.clone());
+    }
+    let Ok(object) = sonic_rs::to_vec(&members) else {
+        return;
+    };
+    let mut tail = Vec::with_capacity(object.len() + KEY.len() + 1);
+    if at == last {
+        // no `extensions` yet: a new member, after the others if there are any
+        if body.len() > 2 {
+            tail.push(b',');
+        }
+        tail.extend_from_slice(&KEY[1..]);
+    }
+    tail.extend_from_slice(&object);
+    tail.push(b'}');
+    body.truncate(at);
+    body.extend_from_slice(&tail);
 }
 
 /// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
@@ -338,5 +373,71 @@ mod name_operation_tests {
         assert_eq!(name("query($x:Int){a(x:$x)}"), "query Op($x:Int){a(x:$x)}");
         assert_eq!(name("mutation Old__2 {a}"), "mutation Op{a}");
         assert_eq!(name("subscription Old{a}"), "subscription Op{a}");
+    }
+}
+
+#[cfg(test)]
+mod plugin_fields_tests {
+    use super::*;
+    use sonic_rs::JsonValueTrait;
+
+    fn ext(key: &str, value: &str) -> SubgraphRequestExtensions {
+        HashMap::from([(key.to_string(), Value::from(value))])
+    }
+
+    fn named(body: &str, name: &str) -> String {
+        let mut b = body.as_bytes().to_vec();
+        name_body(&mut b, name);
+        String::from_utf8(b).unwrap()
+    }
+
+    fn extended(body: &str, key: &str, value: &str) -> String {
+        let mut b = body.as_bytes().to_vec();
+        add_extensions(&mut b, &ext(key, value));
+        String::from_utf8(b).unwrap()
+    }
+
+    #[test]
+    fn names_the_body_and_keeps_the_rest_as_written() {
+        let vars = r#""variables":{"n":123456789012345678901234567890,"f":1.50}"#;
+        assert_eq!(
+            named(&format!(r#"{{"query":"{{a}}",{vars}}}"#), "P"),
+            format!(r#"{{"query":"query P{{a}}","operationName":"P",{vars}}}"#)
+        );
+        // a name it had is replaced, in the text too
+        assert_eq!(
+            named(
+                &format!(r#"{{"query":"query Old($x:Int){{a}}","operationName":"Old",{vars}}}"#),
+                "P"
+            ),
+            format!(r#"{{"query":"query P($x:Int){{a}}","operationName":"P",{vars}}}"#)
+        );
+    }
+
+    #[test]
+    fn extensions_go_last_or_into_the_ones_there() {
+        assert_eq!(
+            extended(r#"{"query":"{a}","variables":{"n":1.50}}"#, "t", "x"),
+            r#"{"query":"{a}","variables":{"n":1.50},"extensions":{"t":"x"}}"#
+        );
+        let merged = extended(
+            r#"{"query":"{a}","variables":{},"extensions":{"code":"C"}}"#,
+            "t",
+            "x",
+        );
+        let value: sonic_rs::Value = sonic_rs::from_str(&merged).unwrap();
+        assert_eq!(value["extensions"]["code"].as_str(), Some("C"), "{merged}");
+        assert_eq!(value["extensions"]["t"].as_str(), Some("x"), "{merged}");
+        assert!(merged.starts_with(r#"{"query":"{a}","variables":{},"extensions":{"#));
+        assert_eq!(extended("{}", "t", "x"), r#"{"extensions":{"t":"x"}}"#);
+    }
+
+    #[test]
+    fn an_extensions_key_inside_the_variables_is_left_alone() {
+        let body = r#"{"query":"{a}","variables":{"input":{"a":1,"extensions":{"k":1}}}}"#;
+        assert_eq!(
+            extended(body, "t", "x"),
+            r#"{"query":"{a}","variables":{"input":{"a":1,"extensions":{"k":1}}},"extensions":{"t":"x"}}"#
+        );
     }
 }
