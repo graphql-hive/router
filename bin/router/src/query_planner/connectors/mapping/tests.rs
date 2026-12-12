@@ -630,6 +630,24 @@ fn input_dependencies_follow_selections_and_local_bindings() {
 }
 
 #[test]
+fn variable_paths_flag_header_lookups_without_literal_names() {
+    for namespace in ["request", "response"] {
+        for (key, expected) in [("$('x-tag')", Some(namespace)), ("'x-tag'", None)] {
+            let expression = format!("${namespace}.headers->get({key})");
+            let selection = Selection::parse(&expression, V0_4).unwrap();
+            assert_eq!(
+                selection
+                    .variable_paths()
+                    .iter()
+                    .find_map(VariablePath::unnamed_header_namespace),
+                expected,
+                "{expression}"
+            );
+        }
+    }
+}
+
+#[test]
 fn missing_values_inside_paths_count_once() {
     let input = json!({"books": [{"title": "Intro"}, {}]});
     let vars = Variables::from([("args".into(), input.clone())]);

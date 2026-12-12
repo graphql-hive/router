@@ -288,6 +288,44 @@ impl RouterSupergraphRuntime {
                 warn!(target: targets::SUPERGRAPH, setting, source = key, "configuration refers to a connector source absent from the selected supergraph");
             }
         }
+        if let Some(defs) = connectors {
+            for synthetic in defs.synthetic.values() {
+                let Some(graph) = defs.graphs.get(&synthetic.origin_graph) else {
+                    continue;
+                };
+                let Some(connector) = graph.connectors.get(synthetic.connector_index) else {
+                    continue;
+                };
+                let source = connector
+                    .source
+                    .as_ref()
+                    .and_then(|name| graph.sources.get(name))
+                    .map(Arc::as_ref);
+                let has_override_url = source.is_some_and(|source| {
+                    options
+                        .connectors
+                        .sources
+                        .0
+                        .get(&format!("{}.{}", synthetic.origin_name, source.name))
+                        .is_some_and(|config| config.override_url.is_some())
+                });
+                let namespaces = connector.unnamed_header_namespaces(source, !has_override_url);
+                let headers = match (
+                    namespaces.contains("request"),
+                    namespaces.contains("response"),
+                ) {
+                    (true, true) => "request and response",
+                    (true, false) => "request",
+                    (false, true) => "response",
+                    (false, false) => continue,
+                };
+                warn!(
+                    target: targets::SUPERGRAPH,
+                    coordinate = %synthetic.coordinate,
+                    "connector mapping reads {headers} headers without a string literal key; the lookup will be empty unless the header is named elsewhere. Use a literal header name"
+                );
+            }
+        }
         let demand_control_subgraphs = options.demand_control.iter().flat_map(|demand_control| {
             demand_control
                 .default_list_size

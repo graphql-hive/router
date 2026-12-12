@@ -29,6 +29,16 @@ pub(crate) struct VariablePath {
     pub(crate) path: Vec<String>,
 }
 
+impl VariablePath {
+    pub(crate) fn unnamed_header_namespace(&self) -> Option<&'static str> {
+        match (self.variable.as_str(), self.path.as_slice()) {
+            ("request", [key]) if key == "headers" => Some("request"),
+            ("response", [key]) if key == "headers" => Some("response"),
+            _ => None,
+        }
+    }
+}
+
 impl Selection {
     /// Analyzes selected output fields, list methods, and distinct `->match` branches.
     pub(crate) fn output_shape(&self) -> OutputShape {
