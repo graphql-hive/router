@@ -98,6 +98,7 @@ async fn should_admit_only_two_parallel_query_aliases_with_a_source_budget() {
                 enabled: false
             connectors:
               max_requests_per_operation_per_source: 2
+            log: { format: json }
             "#,
         )
         .with_subgraphs_url(upstream.url())
@@ -135,6 +136,21 @@ async fn should_admit_only_two_parallel_query_aliases_with_a_source_budget() {
             }
         );
     }
+    let logs = router.logs();
+    let exhausted = logs
+        .lines_json
+        .iter()
+        .filter(|log| {
+            log.get("message")
+                .is_some_and(|message| message == "connector request budget exhausted")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(exhausted.len(), 1, "{exhausted:?}");
+    assert_eq!(exhausted[0]["level"], "WARN");
+    assert_eq!(exhausted[0]["target"], "router::executor");
+    assert_eq!(exhausted[0]["subgraph"], "warehouse");
+    assert_eq!(exhausted[0]["coordinate"], "warehouse:Query.plain[0]");
+    assert_eq!(exhausted[0]["limit"], 2);
     request.assert_async().await;
 }
 
