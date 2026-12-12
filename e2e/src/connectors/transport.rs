@@ -628,6 +628,44 @@ async fn should_redact_transport_failures() {
     let failure = serde_json::to_string(failure).unwrap();
     assert!(!failure.contains(url.trim_start_matches("http://")));
     assert!(!failure.contains("private-value"));
+
+    // a dynamic origin gets a fixed reason, the cause chain could name the host
+    let (host, port) = url.trim_start_matches("http://").rsplit_once(':').unwrap();
+    let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
+    std::fs::write(
+        supergraph.path(),
+        include_str!("../../../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql")
+            .replace("http://0.0.0.0:4200/v1?scope=base", &format!("http://{{$config.host}}:{port}/v1")),
+    )
+    .unwrap();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+            supergraph:
+              source: file
+              path: {}
+            log: {{ format: json, filter: 'info,router::graphql_execution=debug' }}
+            connectors:
+              sources:
+                warehouse.warehouse:
+                  "$config": {{ host: '{host}', version: v1, token: t }}
+            "#,
+            supergraph.path().display()
+        ))
+        .build()
+        .start()
+        .await;
+    router
+        .send_graphql_request("{ sourceInputs }", None, None)
+        .await
+        .json_body()
+        .await;
+    let logs = router.logs();
+    let failure = logs
+        .by_message("connector request failed")
+        .expect("connector failure log");
+    assert_eq!(failure["failure"], "Transport");
+    assert_eq!(failure["reason"], "send_failed");
 }
 #[ntex::test]
 async fn should_bound_chunked_and_decoded_response_bodies() {
@@ -940,7 +978,7 @@ async fn should_apply_source_timeout_to_the_body() {
             error_masking:
               all:
                 enabled: false
-
+            log: { format: json, filter: 'info,router::graphql_execution=debug' }
             traffic_shaping:
               all: { request_timeout: 30s }
               connector:
@@ -1013,6 +1051,13 @@ async fn should_apply_source_timeout_to_the_body() {
       }
     }
     "#);
+    let logs = router.logs();
+    let timeout = logs
+        .by_message("connector request failed")
+        .expect("connector timeout log");
+    assert_eq!(timeout["failure"], "Timeout");
+    assert_eq!(timeout["reason"], "response_body_timeout");
+    assert_eq!(timeout["http_status"], 200);
     stalled.assert_async().await;
     source_default.assert_async().await;
 }
