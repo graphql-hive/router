@@ -845,6 +845,9 @@ pub async fn execute_pipeline<'exec>(
             // planned like the request's program, from the same text
             let planned = normalize_payload.planned();
             let options = &supergraph.snapshot.options.query_planner;
+            // under `query_planner.timeout` like the request's own plan (it isn't cached)
+            let timeout =
+                CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout);
             let plan = fast
                 .exposed_plan(
                     planned.text(),
@@ -863,6 +866,14 @@ pub async fn execute_pipeline<'exec>(
                     tracing::error!(why, "can't show the operation's plan");
                     InternalPipelineError::QueryPlanBuildFailed("can't show the operation's plan")
                 })?;
+            // one with nothing to plan isn't timed, as for the request's own
+            let nothing = prepared_query_plan.program.requests.is_empty();
+            if !nothing && timeout.bail_if_cancelled().is_err() {
+                return Err(InternalPipelineError::QueryPlanBuildFailed(
+                    "query planning timed out",
+                )
+                .into());
+            }
             let json = sonic_rs::to_vec(&plan)
                 .map_err(InternalPipelineError::QueryPlanSerializationFailed)?;
             Some(ExposedPlan {
