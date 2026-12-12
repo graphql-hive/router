@@ -34,6 +34,40 @@ fn single_simple_overrides() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// `feed` comes from either subgraph: it goes where `bFeed` has to, one request
+#[test]
+fn shared_root_field_joins_the_one_it_must() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(
+        r#"
+        query {
+          feed {
+            id
+          }
+          bFeed {
+            id
+            createdAt
+          }
+        }"#,
+    );
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/tests/simple_overrides.supergraph.graphql",
+        document,
+    )?;
+
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+
+    [0] b
+      out
+        { feed { id } bFeed { id createdAt } }
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn two_fields_simple_overrides() -> Result<(), Box<dyn Error>> {
     init_logger();

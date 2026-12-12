@@ -606,6 +606,8 @@ pub struct Plan<'s, 'o> {
     prov_ids: FxMap<usize, u32>,
     fetch_memo: FxMap<(Sg, u32, u32), u32>,
     root_memo: FxMap<Sg, u32>,
+    /// Subgraphs a root field can only come from: a root field with a choice goes to one
+    root_need: Vec<Sg>,
     /// The first root fetch of a root-level `... @defer` block, per subgraph
     defer_roots: FxMap<(Sg, u32), u32>,
     /// Root-level `... @defer` fragments, planned after the rest of the root: (fragment id,
@@ -775,6 +777,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         fetch_memo: FxMap::default(),
         query_memo: FxMap::default(),
         root_memo: FxMap::default(),
+        root_need: Vec::new(),
         defer_roots: FxMap::default(),
         root_later: Vec::new(),
         possible: FxMap::default(),
@@ -1104,6 +1107,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         let op = self.op;
         let root_ty = self.root_ty();
         let mut last_root = NONE;
+        if !op.mutation {
+            self.root_needs(op.root, root_ty);
+        }
         self.root_set(op.root, root_ty, &mut Vec::new(), NONE, &mut last_root);
         // root-level `... @defer` once the primary root fetches are known, to reuse them
         let mut i = 0;
@@ -1119,6 +1125,27 @@ impl<'s, 'o> Plan<'s, 'o> {
         // owners of multi-owner fields once every root field made its
         // fetches: one that gets a request anyway is free
         self.pick_owners();
+    }
+
+    /// `root_need`: the subgraphs of root fields with one owner, through fragments
+    fn root_needs(&mut self, set: u32, root_ty: TypeId) {
+        let (s, op) = (self.s, self.op);
+        for &sel in op.set(set) {
+            let inner = match sel {
+                Sel::Field(fid) => {
+                    let fd = s.field(root_ty, op.fields[fid as usize].name);
+                    if let Some(&[g]) = fd.map(|fd| s.owners(fd)) {
+                        if !self.root_need.contains(&g) {
+                            self.root_need.push(g);
+                        }
+                    }
+                    continue;
+                }
+                Sel::Inline(i) => op.inlines[i as usize].set,
+                Sel::Spread(sid) => op.frags[op.spreads[sid as usize].frag as usize].set,
+            };
+            self.root_needs(inner, root_ty);
+        }
     }
 
     /// Root selections; fragments at the root just wrap the fields below
@@ -1250,10 +1277,12 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             f
         } else {
+            // an owner with a request already, or one that gets one anyway
             let pref = owners
                 .iter()
                 .copied()
                 .find(|g| self.root_memo.contains_key(g))
+                .or_else(|| owners.iter().copied().find(|g| self.root_need.contains(g)))
                 .unwrap_or(owners[0]);
             let g = self.root_owner(fid, fd, pref);
             match self.root_memo.get(&g) {
