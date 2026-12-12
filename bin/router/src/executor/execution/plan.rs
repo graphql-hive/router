@@ -535,8 +535,10 @@ pub async fn execute_query_plan<'exec>(
 
         let operation_name_factory = opts.operation_name_factory.clone();
         let request_context = opts.request_state.request_context().clone();
+        let operation_span = opts.span.span.clone();
+        let execute_span = tracing::Span::current();
 
-        let body_stream = Box::pin(async_stream::stream! {
+        let mut body_stream = Box::pin(async_stream::stream! {
             while let Some(stream_result) = response_stream.next().await {
                 let mut initial_errors = opts.initial_errors.clone();
                 let response = match stream_result {
@@ -640,6 +642,14 @@ pub async fn execute_query_plan<'exec>(
                 }
             }
         });
+
+        // events are executed when the producer polls, outside the request's spans. like the
+        // deferred parts, enter them so the event fetches stay in the subscription's trace
+        let body_stream = Box::pin(futures::stream::poll_fn(move |cx| {
+            let _operation = operation_span.enter();
+            let _execute = execute_span.enter();
+            body_stream.poll_next_unpin(cx)
+        }));
 
         return Ok(QueryPlanExecutionResult::Stream(PlanSubscriptionOutput {
             body: PlanSubscriptionBody::Live(body_stream),
