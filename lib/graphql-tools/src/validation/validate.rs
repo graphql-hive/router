@@ -818,7 +818,12 @@ impl<'x, 'a> V<'x, 'a> {
         let parent = self.parent_type();
         // FieldsOnCorrectType
         if let Some(p) = parent {
-            if !f.name.starts_with("__") && def.is_none() {
+            // the meta fields: `__typename` anywhere, `__schema` / `__type` on the query type.
+            // Any other `__` name is unknown like the rest
+            let meta = f.name == "__typename"
+                || matches!(f.name, "__schema" | "__type")
+                    && self.s.ty(self.s.query).is_some_and(|q| q.name == p.name);
+            if !meta && def.is_none() {
                 let msg = format!("Cannot query field \"{}\" on type \"{}\".", f.name, p.name);
                 self.err("FieldsOnCorrectType", msg, vec![f.pos]);
             }

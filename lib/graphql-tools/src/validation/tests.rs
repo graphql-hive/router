@@ -593,3 +593,12 @@ fn subscription_root_without_skip_or_include() {
         1
     );
 }
+
+#[test]
+fn unknown_dunder_field_is_unknown() {
+    let sdl_text = "type Query { a: A }\ntype A { b: String }\n";
+    let errs = |q: &str| run(sdl_text, q, &Options::default(), "FieldsOnCorrectType");
+    assert_eq!(errs("{ a { b } __bar }").len(), 1);
+    assert_eq!(errs("{ a { __schema } }").len(), 1);
+    assert!(errs("{ __typename a { __typename b } __schema { queryType { name } } __type(name: \"A\") { name } }").is_empty());
+}
