@@ -998,16 +998,33 @@ fn check_escapes(mut bytes: &[u8]) -> Option<()> {
         match bytes.get(at + 1)? {
             b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => bytes = &bytes[at + 2..],
             b'u' => {
-                let hex = bytes.get(at + 2..at + 6)?;
-                if !hex.iter().all(u8::is_ascii_hexdigit) {
-                    return None;
-                }
+                let unit = hex4(bytes.get(at + 2..at + 6)?)?;
                 bytes = &bytes[at + 6..];
+                // a surrogate only in a high + low pair: a lone one isn't a character
+                match unit {
+                    0xD800..=0xDBFF => {
+                        let low = bytes.strip_prefix(b"\\u").and_then(|b| hex4(b.get(..4)?))?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        bytes = &bytes[6..];
+                    }
+                    0xDC00..=0xDFFF => return None,
+                    _ => {}
+                }
             }
             _ => return None,
         }
     }
     Some(())
+}
+
+/// The value of 4 hex digits
+fn hex4(hex: &[u8]) -> Option<u16> {
+    std::str::from_utf8(hex)
+        .ok()
+        .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|h| u16::from_str_radix(h, 16).ok())
 }
 
 /// Calls `f(key, start, end)` for each entry of the JSON object `input` (the key without its
@@ -1073,6 +1090,17 @@ pub fn array_items(input: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
+
+    #[test]
+    fn surrogate_escapes_come_in_pairs() {
+        let check = |s: &str| super::check_escapes(s.as_bytes()).is_some();
+        assert!(check(r"a\ud83d\ude00b"));
+        assert!(check(r"\u00e9\n"));
+        assert!(!check(r"a\ud800b"));
+        assert!(!check(r"a\ude00b"));
+        assert!(!check(r"\ud83d\u0041"));
+        assert!(!check(r"\ud83d"));
+    }
     use bytes::Bytes;
 
     use crate::executor::response::value::Value;
