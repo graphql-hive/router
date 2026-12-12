@@ -75,6 +75,18 @@ pub fn any_of_for<'o>(
     Some(tidy(out))
 }
 
+/// Is everything under `n` a field added for another fetch (a key, nothing the client asked
+/// for)? Such a fetch only has to run when one that needs it does.
+pub fn keys_only(p: &Plan<'_, '_>, n: u32) -> bool {
+    p.children(n).all(|c| match p.nodes[c as usize].kind {
+        PKind::Added(_) => true,
+        PKind::Inline(_) | PKind::On(_) | PKind::Cond(_) | PKind::Not(_) | PKind::NoneOf(_) => {
+            keys_only(p, c)
+        }
+        _ => false,
+    })
+}
+
 #[inline(always)]
 fn all(_: u32, _: u32) -> bool {
     true

@@ -2314,8 +2314,30 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// When the fetches run, as condition ids.
     fn when(&mut self, fetches: &[u32]) -> When {
+        let mut roots = Vec::new();
+        for &f in fetches {
+            self.run_roots(f, &mut roots);
+        }
+        self.when_of(roots)
+    }
+
+    /// The selections that make fetch `f` run: its own, or for a fetch of keys only
+    /// (`cond::keys_only`) those of the fetches that need it
+    fn run_roots(&self, f: u32, out: &mut Vec<u32>) {
         let p = self.p;
-        self.when_of(fetches.iter().map(|&f| p.fetches[f as usize].root))
+        let root = p.fetches[f as usize].root;
+        if !cond::keys_only(p, root) {
+            return out.push(root);
+        }
+        let start = out.len();
+        for (g, x) in p.fetches.iter().enumerate() {
+            if x.parent == f || x.deps.contains(&f) {
+                self.run_roots(g as u32, out);
+            }
+        }
+        if out.len() == start {
+            out.push(root);
+        }
     }
 
     /// When entities of `types` are asked anything: the `... on T` parts of the fetches
@@ -2974,6 +2996,34 @@ mod tests {
             out,
             "\"query { a(x: \\\"long value\\\") \\\\ }\\t é\"".as_bytes()
         );
+    }
+
+    #[test]
+    fn keys_only_fetch_runs_with_the_one_needing_it() {
+        use crate::query_planner::planner::{op, plan, print, schema};
+        let sdl = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixture/tests/testing.supergraph.graphql"
+        ))
+        .unwrap();
+        let s = schema::load(Box::leak(sdl.into_boxed_str())).unwrap();
+        // `info` only fetches the key `cost` needs, and `cost` only runs with `$b0`
+        let q = "query($b0: Boolean!) { products { price @include(if: $b0) { amount } id } }";
+        let o = op::parse(q, &s).unwrap();
+        let p = plan::plan(&s, &o);
+        let reqs = print::requests(&p);
+        let program = super::build(&s, &p, &reqs);
+        // an entity request's conditions are its aliases'
+        let when = |sg: &str| {
+            let r = program.requests.iter().find(|r| &*r.sg_name == sg).unwrap();
+            match &r.kind {
+                super::RequestKind::Entities(aliases) => aliases[0].when.is_some(),
+                _ => r.when.is_some(),
+            }
+        };
+        assert!(!when("store"));
+        assert!(when("info"));
+        assert!(when("cost"));
     }
 
     #[test]
