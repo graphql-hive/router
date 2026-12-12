@@ -37,9 +37,8 @@ impl SubgraphResponse<'_> {
         }
     }
 
-    /// The response written back to a body, for a reader that only takes bytes. Anything
-    /// read from the old body is dropped together with it.
-    pub(crate) fn into_body(self) -> SubgraphResponse<'static> {
+    /// `data`, `errors` and `extensions` written as a body
+    pub(crate) fn body(&self) -> Vec<u8> {
         #[derive(serde::Serialize)]
         struct Body<'r, 'a> {
             data: &'r Value<'a>,
@@ -48,18 +47,23 @@ impl SubgraphResponse<'_> {
             #[serde(skip_serializing_if = "Option::is_none")]
             extensions: Option<&'r Value<'a>>,
         }
-        let body = sonic_rs::to_vec(&Body {
+        sonic_rs::to_vec(&Body {
             data: &self.data,
             errors: self.errors.as_ref(),
             extensions: self.extensions.as_ref(),
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+    }
+
+    /// The response with `body` in place of what was read from the old one, for a reader that
+    /// only takes bytes. Anything read from the old body is dropped together with it.
+    pub(crate) fn with_body(self, body: Bytes) -> SubgraphResponse<'static> {
         SubgraphResponse {
             data: Value::Null,
             errors: None,
             extensions: None,
             headers: self.headers,
-            bytes: Some(body.into()),
+            bytes: Some(body),
             status: self.status,
         }
     }

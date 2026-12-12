@@ -485,6 +485,9 @@ impl SubgraphExecutorMap {
         let mut write_back = execution_result
             .as_ref()
             .is_some_and(|result| result.bytes.is_none());
+        // a body read for the end hooks, and how it reads written back
+        let mut original = None;
+        let mut read_as = Vec::new();
         let mut execution_result = match execution_result {
             Some(execution_result) => execution_result,
             None => {
@@ -566,6 +569,7 @@ impl SubgraphExecutorMap {
             if let Some(bytes) = execution_result.bytes.take_if(|_| unparsed) {
                 let headers = execution_result.headers.take();
                 let status = execution_result.status;
+                original = Some(bytes.clone());
                 execution_result = match SubgraphResponse::deserialize_from_bytes(bytes, None) {
                     Ok(parsed) => parsed,
                     // the error keeps the subgraph's headers, like a body read right away
@@ -579,6 +583,7 @@ impl SubgraphExecutorMap {
                 execution_result.headers = headers;
                 execution_result.status = status;
                 write_back = true;
+                read_as = execution_result.body();
             }
             if let Some(plugin_req_state) = plugin_req_state.as_ref() {
                 let mut end_payload = OnSubgraphExecuteEndHookPayload {
@@ -623,7 +628,14 @@ impl SubgraphExecutorMap {
         );
 
         if unparsed && write_back {
-            execution_result = execution_result.into_body();
+            // read without the custom scalars' paths (big numbers as floats): a body the hooks
+            // left as read goes on as it came
+            // ponytail: a hook that changes anything gets the whole body written back, rounded
+            let body = execution_result.body();
+            execution_result = match original.filter(|_| body == read_as) {
+                Some(original) => execution_result.with_body(original),
+                None => execution_result.with_body(body.into()),
+            };
         }
         Ok(execution_result)
     }

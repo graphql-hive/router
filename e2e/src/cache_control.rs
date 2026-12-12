@@ -650,6 +650,56 @@ mod cache_control_e2e_tests {
         assert!(subgraphs.get_requests_log("inventory").is_some());
     }
 
+    // an end hook that leaves the body alone: it goes on as the subgraph wrote it, a number
+    // too big for a float included
+    #[ntex::test]
+    async fn end_hook_keeps_the_body_as_written() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                req.path.contains("inventory").then(|| {
+                    ResponseLike::new(
+                        StatusCode::OK,
+                        Some(
+                            r#"{"data":{"_entities":[{"__typename":"Product","shippingEstimate":123456789012345678901234567890}]}}"#
+                                .to_string(),
+                        ),
+                        some_header_map! {
+                            http::header::CONTENT_TYPE => "application/json"
+                        },
+                    )
+                })
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_headerless_inventory:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<HeaderlessInventoryPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                r#"{ topProducts(first: 1) { upc shippingEstimate } }"#,
+                None,
+                None,
+            )
+            .await;
+        let body = crate::testkit::ClientResponseExt::string_body(&res).await;
+        assert!(body.contains("123456789012345678901234567890"), "{body}");
+    }
+
     // scenario 9: subgraph-level insert rule overrides what the subgraph sends
     // by not propagating the subgraph header and inserting a fixed value instead
     #[ntex::test]
