@@ -380,6 +380,74 @@ async fn should_open_the_circuit_on_malformed_success_responses() {
 }
 
 #[ntex::test]
+async fn should_share_the_circuit_breaker_of_a_source() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
+            error_masking:
+              all:
+                enabled: false
+            traffic_shaping:
+              all:
+                circuit_breaker:
+                  enabled: true
+                  volume_threshold: 3
+                  error_threshold: 50%
+                  reset_timeout: 1h
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let stock = server
+        .mock("GET", "/v1/catalog/stock/down/down")
+        .match_query(mockito::Matcher::Any)
+        .with_status(503)
+        .with_body("null")
+        .expect(4)
+        .create_async()
+        .await;
+    let verdict = server
+        .mock("GET", "/v1/catalog/verdict/down")
+        .match_query(mockito::Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
+    let anonymous = server
+        .mock("GET", "/anon")
+        .with_body(r#""ok""#)
+        .expect(1)
+        .create_async()
+        .await;
+    for _ in 0..4 {
+        router
+            .send_graphql_request(r#"{ stock(id: "down") { id } }"#, None, None)
+            .await;
+    }
+    let response = router
+        .send_graphql_request(r#"{ verdict(id: "down") anonymous }"#, None, None)
+        .await
+        .json_body()
+        .await;
+    assert_eq!(
+        response["data"],
+        sonic_rs::json!({"verdict":null,"anonymous":"ok"})
+    );
+    assert_eq!(
+        response["errors"][0]["extensions"]["code"], "REQUEST_CIRCUIT_BREAKER_OPEN",
+        "{response}"
+    );
+    stock.assert_async().await;
+    verdict.assert_async().await;
+    anonymous.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_reject_on_an_open_circuit_without_waiting_for_a_slot() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()

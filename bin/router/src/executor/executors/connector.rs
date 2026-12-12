@@ -113,6 +113,7 @@ pub(super) struct ConnectorBuildCache {
     tls_clients: HashMap<String, Arc<HttpClientProvider>>,
     global_headers: Option<CompiledHeaders>,
     source_headers: HashMap<String, CompiledHeaders>,
+    circuit_breakers: HashMap<String, Option<SubgraphCircuitBreaker>>,
 }
 
 pub(super) fn connector_input_objects(document: &schema::Document) -> InputObjects {
@@ -380,6 +381,15 @@ impl ConnectorExecutor {
         let source_key = source
             .as_ref()
             .map(|source| format!("{}.{}", synthetic.origin_name, source.name));
+        // a source is one upstream api, so its connectors must fail fast together
+        let circuit_breaker = match &source_key {
+            Some(key) => cache
+                .circuit_breakers
+                .entry(key.clone())
+                .or_insert(circuit_breaker)
+                .clone(),
+            None => circuit_breaker,
+        };
         let configured_headers = if connector.http.is_some() {
             let config = &options.headers.connector;
             let compile = |rules: &[RequestHeaderRule]| {
