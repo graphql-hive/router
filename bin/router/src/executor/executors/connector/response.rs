@@ -62,7 +62,12 @@ pub(super) async fn read_http_body(
         })
 }
 
-pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, String> {
+/// Decodes a connector response body. A failure is a fixed reason plus the line and column of a
+/// JSON syntax error, never the parser message, which can quote the body.
+pub(super) fn decode(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Value, (&'static str, Option<[usize; 2]>)> {
     if body.is_empty()
         || headers
             .get(header::CONTENT_LENGTH)
@@ -85,11 +90,12 @@ pub(super) fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Value, String> 
                 .unwrap_or(UTF_8);
             let (text, _, invalid) = encoding.decode(body);
             if invalid {
-                return Err(format!("invalid {} text response", encoding.name()));
+                return Err(("invalid_text_encoding", None));
             }
             Ok(Value::String(text.into_owned()))
         }
-        _ => serde_json::from_slice(body).map_err(|err| err.to_string()),
+        _ => serde_json::from_slice(body)
+            .map_err(|err| ("invalid_json", Some([err.line(), err.column()]))),
     }
 }
 
@@ -191,7 +197,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         assert_eq!(decode(&headers, b"").unwrap(), Value::Null);
         assert_eq!(decode(&headers, b"[1,2]").unwrap(), json!([1, 2]));
-        assert!(decode(&headers, b"not json").is_err());
+        assert_eq!(
+            decode(&headers, br#"{"secret":tru}"#).unwrap_err(),
+            ("invalid_json", Some([1, 14]))
+        );
         for content_type in [
             "APPLICATION/JSON",
             "Application/Item+JSON; charset=UTF-8",
@@ -213,7 +222,10 @@ mod tests {
             HeaderValue::from_static("text/plain; charset=unrecognized"),
         );
         assert_eq!(decode(&headers, "café".as_bytes()).unwrap(), json!("café"));
-        assert!(decode(&headers, b"\xff").is_err());
+        assert_eq!(
+            decode(&headers, b"\xff").unwrap_err(),
+            ("invalid_text_encoding", None)
+        );
         for content_type in ["not a type", "text/plain; charset"] {
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
             assert_eq!(decode(&headers, b"true").unwrap(), json!(true));
