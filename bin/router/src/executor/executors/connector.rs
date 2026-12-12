@@ -154,6 +154,8 @@ struct Invocation<'a> {
     failed_calls: AtomicUsize,
     /// The first failure of this fetch and its HTTP status, when it had one.
     first_failure: OnceLock<(ConnectorFailure, Option<u16>)>,
+    /// The number of abstract results without a usable `__typename` in this fetch.
+    unresolved: AtomicUsize,
 }
 
 impl Invocation<'_> {
@@ -267,6 +269,7 @@ impl ConnectorExecutor {
             operation: state,
             failed_calls: AtomicUsize::new(0),
             first_failure: OnceLock::new(),
+            unresolved: AtomicUsize::new(0),
         };
         let (entities, fields): (Vec<_>, Vec<_>) = fields
             .into_iter()
@@ -315,7 +318,7 @@ impl ConnectorExecutor {
             if !untyped.found.is_empty() {
                 let mut path = GraphQLErrorPath::with_capacity(1);
                 path.push_field(key);
-                self.push_untyped_errors(&mut errors, &path, untyped);
+                self.push_untyped_errors(&mut errors, &path, untyped, &invocation);
             }
             let value = match result {
                 Ok(value) => value,
@@ -340,6 +343,10 @@ impl ConnectorExecutor {
         .map_err(|_| SubgraphExecutorError::MalformedResponse(None))?;
         result.errors = (!errors.is_empty()).then_some(errors);
         let connector_source = self.source.as_ref().map(|source| source.name.as_str());
+        let unresolved = invocation.unresolved.load(Ordering::Relaxed);
+        if unresolved > 0 {
+            tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source, coordinate = %self.coordinate, count = unresolved, "connector response has unresolved abstract types");
+        }
         if let Some((failure, http_status)) = invocation.first_failure.get() {
             let failed_calls = invocation.failed_calls.load(Ordering::Relaxed);
             tracing::error!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source, coordinate = %self.coordinate, ?failure, http_status, failed_calls, "connector fetch failed");

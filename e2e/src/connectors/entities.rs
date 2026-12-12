@@ -386,6 +386,11 @@ async fn should_report_each_entity_of_a_failed_batch_chunk() {
         assert_eq!(error["extensions"]["code"], "CONNECTOR_FETCH");
     }
     let logs = router.logs();
+    let missing = logs
+        .by_message("connector batch response is missing items")
+        .expect("missing items log");
+    assert_eq!(missing["target"], "router::executor");
+    assert_eq!(missing["missing_count"], 1);
     let failed = logs
         .by_message("connector fetch failed")
         .expect("fetch failure log");
@@ -696,6 +701,22 @@ async fn should_reject_abstract_results_without_a_mapped_typename() {
             assert_eq!(error["extensions"]["code"], "CONNECTOR_RESPONSE_INVALID");
             assert_eq!(error["extensions"]["service"], "nodes", "{body}");
         }
+    }
+    let unresolved = router
+        .logs()
+        .lines_json
+        .into_iter()
+        .filter(|log| {
+            log.get("message").is_some_and(|message| {
+                message == "connector response has unresolved abstract types"
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(unresolved.len(), 2, "{unresolved:?}");
+    for log in unresolved {
+        assert_eq!(log["target"], "router::executor");
+        assert_eq!(log["coordinate"], "nodes:Query.nodes[0]");
+        assert_eq!(log["count"], 2);
     }
     for mock in [nodes, film] {
         mock.assert_async().await;
