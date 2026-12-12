@@ -551,3 +551,24 @@ fn finds_a_fragment_cycle_under_nested_fields() {
     let errors = run(sdl, query, &Options::default(), "NoFragmentsCycle");
     assert_eq!(errors, ["Cannot spread fragment \"B\" within itself."]);
 }
+
+// overlapping fields
+
+#[test]
+fn conflict_after_a_fragment_seen_already() {
+    let sdl_text = "type User { id: ID name: String }\ntype Query { me: User }\n";
+    let query = r#"
+        { me { x: id ...A } }
+        fragment A on User { ...B ...C }
+        fragment B on User { y: id }
+        fragment C on User { ...B ...D }
+        fragment D on User { x: name }
+    "#;
+    let errors = run(
+        sdl_text,
+        query,
+        &Options::default(),
+        "OverlappingFieldsCanBeMerged",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}

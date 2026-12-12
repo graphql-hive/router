@@ -223,9 +223,10 @@ impl<'x, 'a> Overlap<'x, 'a> {
         }
         self.between(cx, out, exclusive, map, m2, visited);
         for &f in n2 {
-            // graphql-tools stops at the first visited one, not skips it
+            // skip a visited one only: stopping there missed `x` in
+            // `{ x: id ...A } fragment A { ...B ...C } fragment C { ...B ...D } fragment D { x: name }`
             if visited.contains(&f) {
-                return;
+                continue;
             }
             visited.push(f);
             self.fields_and_fragment(cx, out, map, f, exclusive, visited);
