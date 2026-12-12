@@ -380,6 +380,86 @@ async fn should_open_the_circuit_on_malformed_success_responses() {
 }
 
 #[ntex::test]
+async fn should_reject_on_an_open_circuit_without_waiting_for_a_slot() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
+            error_masking:
+              all:
+                enabled: false
+            traffic_shaping:
+              max_connections_per_host: 1
+              all:
+                circuit_breaker:
+                  enabled: true
+                  volume_threshold: 3
+                  error_threshold: 50%
+                  reset_timeout: 1h
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    let unavailable = server
+        .mock("GET", "/plain/unavailable")
+        .with_status(503)
+        .with_body("null")
+        .expect(4)
+        .create_async()
+        .await;
+    let gate = Gate::default();
+    let wait = gate.waiter();
+    server
+        .mock("GET", "/inspection/held")
+        .with_chunked_body(move |writer| {
+            wait("held");
+            writer.write_all(br#"{"accepted":true,"answer":"ok"}"#)
+        })
+        .create_async()
+        .await;
+    let query = r#"{ plain(id: "unavailable") }"#;
+    for _ in 0..4 {
+        router.send_graphql_request(query, None, None).await;
+    }
+    // another connector on the same host holds the only slot while the open circuit is hit
+    let (held, response) = futures::future::join(
+        async {
+            router
+                .send_graphql_request(r#"{ inspection(id: "held") }"#, None, None)
+                .await
+                .json_body()
+                .await
+        },
+        async {
+            gate.arrivals(1).await;
+            let response = tokio::time::timeout(Duration::from_secs(5), async {
+                router
+                    .send_graphql_request(query, None, None)
+                    .await
+                    .json_body()
+                    .await
+            })
+            .await
+            .expect("the open circuit waited for a connection slot");
+            drop(gate);
+            response
+        },
+    )
+    .await;
+    assert_eq!(
+        response["errors"][0]["extensions"]["code"], "REQUEST_CIRCUIT_BREAKER_OPEN",
+        "{response}"
+    );
+    assert_eq!(held, sonic_rs::json!({"data":{"inspection":"ok"}}));
+    unavailable.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_map_timeouts_to_the_root_alias() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()

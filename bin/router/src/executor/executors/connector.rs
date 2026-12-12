@@ -95,6 +95,7 @@ enum ConnectorFailure {
     Response,
     Transport,
     Timeout,
+    SlotTimeout,
     CircuitOpen,
     RequestLimit,
     ResponseSizeLimit,
@@ -713,24 +714,21 @@ impl ConnectorExecutor {
         };
         let remaining =
             || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let authority = self
-            .static_origin
-            .then(|| endpoint_host_port(request.uri()));
-        let wait = self
-            .telemetry
-            .metrics
-            .connection_limit
-            .slot_wait_attributed(&self.subgraph, authority);
-        let (_permit, _) = acquire_slot(slot.as_deref(), remaining(), &wait)
-            .await
-            .map_err(|_| fail(ConnectorFailure::Timeout, None))?;
-        if remaining().is_some_and(|time| time.is_zero()) {
-            return Err(fail(ConnectorFailure::Timeout, None));
-        }
         let send = async {
             let authority = self
                 .static_origin
                 .then(|| endpoint_host_port(request.uri()));
+            let wait = self
+                .telemetry
+                .metrics
+                .connection_limit
+                .slot_wait_attributed(&self.subgraph, authority);
+            let (_permit, _) = acquire_slot(slot.as_deref(), remaining(), &wait)
+                .await
+                .map_err(|_| fail(ConnectorFailure::SlotTimeout, None))?;
+            if remaining().is_some_and(|time| time.is_zero()) {
+                return Err(fail(ConnectorFailure::SlotTimeout, None));
+            }
             let source = self.source.as_ref().map(|source| source.name.as_str());
             let span = HttpClientRequestSpan::for_connector(
                 &request,
@@ -833,31 +831,36 @@ impl ConnectorExecutor {
             Ok((parts, data))
         };
         if let Some(breaker) = &self.circuit_breaker {
+            // the slot wait runs inside the breaker so an open circuit rejects without queueing
             let result = breaker
-                .call(async {
-                    let fetched = send.await;
-                    let failed = match &fetched {
-                        Ok((parts, _)) => breaker.is_failure_status(parts.status),
-                        Err((ConnectorFailure::ResponseSizeLimit, status)) => status
-                            .and_then(|status| http::StatusCode::from_u16(status).ok())
-                            .is_some_and(|status| breaker.is_failure_status(status)),
-                        Err(_) => true,
-                    };
-                    if failed {
-                        Err(fetched)
-                    } else {
-                        Ok(fetched)
-                    }
-                })
+                .call(
+                    async {
+                        let fetched = send.await;
+                        let failed = match &fetched {
+                            Ok((parts, _)) => breaker.is_failure_status(parts.status),
+                            Err((ConnectorFailure::ResponseSizeLimit, status)) => status
+                                .and_then(|status| http::StatusCode::from_u16(status).ok())
+                                .is_some_and(|status| breaker.is_failure_status(status)),
+                            Err(_) => true,
+                        };
+                        if failed {
+                            Err(fetched)
+                        } else {
+                            Ok(fetched)
+                        }
+                    },
+                    |fetched| matches!(fetched, Err((ConnectorFailure::SlotTimeout, _))),
+                )
                 .await;
             let metrics = &self.telemetry.metrics.circuit_breaker;
             match result {
-                Ok(fetched) => fetched,
-                Err(recloser::Error::Inner(fetched)) => {
+                Err(slot_timeout) => slot_timeout,
+                Ok(Ok(fetched)) => fetched,
+                Ok(Err(recloser::Error::Inner(fetched))) => {
                     metrics.count_failure(&self.subgraph);
                     fetched
                 }
-                Err(recloser::Error::Rejected) => {
+                Ok(Err(recloser::Error::Rejected)) => {
                     metrics.count_short_circuit(&self.subgraph);
                     Err(fail(ConnectorFailure::CircuitOpen, None))
                 }

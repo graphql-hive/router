@@ -171,8 +171,9 @@ impl SubgraphCircuitBreaker {
     pub(super) async fn call<T, E>(
         &self,
         future: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, recloser::Error<E>> {
-        self.recloser.call(future).await
+        is_slot_timeout: impl Fn(&E) -> bool,
+    ) -> Result<Result<T, recloser::Error<E>>, E> {
+        call_unless_slot_timeout(&self.recloser, future, is_slot_timeout).await
     }
 
     pub(super) fn is_failure_status(&self, status: StatusCode) -> bool {
@@ -194,14 +195,16 @@ type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
 /// Runs `fut` through the circuit breaker, leaving out slot timeouts: they never reached the
 /// subgraph. recloser records a skipped error as a success but a dropped future as nothing, so
 /// on a slot timeout we park the inner future, drop the breaker's, and return the outer `Err`.
-async fn call_unless_slot_timeout<T>(
+/// `is_slot_timeout` tells which errors are slot timeouts.
+async fn call_unless_slot_timeout<T, E>(
     recloser: &AsyncRecloser,
-    fut: impl std::future::Future<Output = Result<T, SubgraphExecutorError>>,
-) -> Result<Result<T, recloser::Error<SubgraphExecutorError>>, SubgraphExecutorError> {
+    fut: impl std::future::Future<Output = Result<T, E>>,
+    is_slot_timeout: impl Fn(&E) -> bool,
+) -> Result<Result<T, recloser::Error<E>>, E> {
     let (slot_timeout_tx, slot_timeout_rx) = tokio::sync::oneshot::channel();
     let fut = async move {
         match fut.await {
-            Err(err @ SubgraphExecutorError::RequestSlotTimeout) => {
+            Err(err) if is_slot_timeout(&err) => {
                 let _ = slot_timeout_tx.send(err);
                 std::future::pending().await
             }
@@ -742,7 +745,11 @@ impl SubgraphExecutorMap {
                         });
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
-                        match call_unless_slot_timeout(&recloser, exec_fut).await {
+                        match call_unless_slot_timeout(&recloser, exec_fut, |err| {
+                            matches!(err, SubgraphExecutorError::RequestSlotTimeout)
+                        })
+                        .await
+                        {
                             Err(slot_timeout) => Err(slot_timeout),
                             Ok(Err(recloser::Error::Inner(e))) => {
                                 // The call was permitted by the breaker but the
@@ -1468,7 +1475,11 @@ mod tests {
     }
 
     async fn call(breaker: &AsyncRecloser, result: Result<(), SubgraphExecutorError>) -> Outcome {
-        match call_unless_slot_timeout(breaker, async { result }).await {
+        match call_unless_slot_timeout(breaker, async { result }, |err| {
+            matches!(err, SubgraphExecutorError::RequestSlotTimeout)
+        })
+        .await
+        {
             Ok(Ok(())) => Outcome::Ok,
             Ok(Err(recloser::Error::Inner(_))) => Outcome::Failed,
             Ok(Err(recloser::Error::Rejected)) => Outcome::Rejected,

@@ -107,7 +107,9 @@ impl ConnectorExecutor {
                 "CONNECTOR_RESPONSE_INVALID",
             ),
             ConnectorFailure::Transport => ("HTTP client error", "HTTP_CLIENT_ERROR"),
-            ConnectorFailure::Timeout => ("Gateway timeout", "GATEWAY_TIMEOUT"),
+            ConnectorFailure::Timeout | ConnectorFailure::SlotTimeout => {
+                ("Gateway timeout", "GATEWAY_TIMEOUT")
+            }
             ConnectorFailure::CircuitOpen => {
                 ("Circuit breaker open", "REQUEST_CIRCUIT_BREAKER_OPEN")
             }
