@@ -15,6 +15,7 @@ use crate::{
         response::graphql_error::GraphQLError,
     },
     query_planner::connectors::mapping::Variables,
+    telemetry::logging::targets,
 };
 
 struct Slot<'a> {
@@ -164,11 +165,7 @@ impl ConnectorExecutor {
                 match self.invoke(invocation, vars).await? {
                     Value::Array(items) => Ok(items),
                     _ => {
-                        self.log_failure(
-                            ConnectorFailure::Response,
-                            None,
-                            Some("batch_not_a_list"),
-                        );
+                        tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, failure = ?ConnectorFailure::Response, reason = "batch_not_a_list", "connector request failed");
                         Err(Box::new(self.failure(
                             ConnectorFailure::Response,
                             None,

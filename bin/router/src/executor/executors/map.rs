@@ -589,7 +589,17 @@ impl SubgraphExecutorMap {
             summary::record(|s| {
                 s.record_subgraph_call_duration(executor.subgraph(), started.elapsed())
             });
-            return result;
+            let result = result?;
+            let error_count = result.errors.as_ref().map_or(0, Vec::len);
+            debug!(target: targets::EXECUTOR,
+              subgraph = executor.subgraph(),
+              executor = "connector",
+              error_count,
+              partial_response = error_count > 0 && !result.data.is_null(),
+              http_status = result.status.map(|s| s.as_u16()).unwrap_or(0),
+              "subgraph execution completed"
+            );
+            return Ok(result);
         }
 
         // resolve once because both the normal http executor and any websocket pool lookup must

@@ -648,7 +648,7 @@ impl ConnectorExecutor {
         if let Some((key, limit)) = &self.budget {
             if let BudgetAdmission::Rejected { first } = invocation.operation.admit(key, *limit) {
                 if first {
-                    tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), "connector request budget exhausted");
+                    tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), "connector request budget exhausted");
                 }
                 return Err(failure(ConnectorFailure::RequestLimit, None));
             }
@@ -710,7 +710,18 @@ impl ConnectorExecutor {
         http_status: Option<u16>,
         reason: Option<&str>,
     ) {
-        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, http_status, reason, "connector request failed");
+        let connector_source = self.source.as_ref().map(|source| source.name.as_str());
+        if matches!(
+            failure,
+            ConnectorFailure::Request
+                | ConnectorFailure::SlotTimeout
+                | ConnectorFailure::CircuitOpen
+                | ConnectorFailure::RequestLimit
+        ) {
+            tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source, coordinate = %self.coordinate, ?failure, http_status, reason, "connector request failed");
+        } else {
+            tracing::debug!(target: targets::HTTP_CLIENT, subgraph = %self.subgraph, connector_source, coordinate = %self.coordinate, ?failure, http_status, reason, "connector request failed");
+        }
     }
 
     async fn send(
@@ -810,6 +821,7 @@ impl ConnectorExecutor {
                         })?;
                     let (parts, body) = response.into_parts();
                     let status = parts.status.as_u16();
+                    tracing::debug!(target: targets::HTTP_CLIENT, subgraph = %self.subgraph, connector_source = source, coordinate = %self.coordinate, url_template = %self.url_template, status, "connector http request completed");
                     capture.record_connector_response_head(status, parts.version);
                     span.record("http.response.status_code", otel_int(status));
                     span.record(
@@ -862,7 +874,7 @@ impl ConnectorExecutor {
             let data = response::decode(&parts.headers, &bytes).map_err(|(reason, position)| {
                 let http_status = parts.status.as_u16();
                 let (line, column) = position.map(|[line, column]| (line, column)).unzip();
-                tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = source, coordinate = %self.coordinate, failure = ?ConnectorFailure::Response, http_status, reason, line, column, "connector request failed");
+                tracing::debug!(target: targets::HTTP_CLIENT, subgraph = %self.subgraph, connector_source = source, coordinate = %self.coordinate, failure = ?ConnectorFailure::Response, http_status, reason, line, column, "connector request failed");
                 (ConnectorFailure::Response, Some(http_status))
             })?;
             Ok((parts, data))
@@ -1007,7 +1019,7 @@ impl Drop for MappingProblems<'_> {
     fn drop(&mut self) {
         if self.count != 0 {
             // messages and paths can contain values from the upstream response.
-            tracing::debug!(target: targets::GRAPHQL_EXECUTION,
+            tracing::debug!(target: targets::EXECUTOR,
                 subgraph = %self.executor.subgraph,
                 connector_source = self.executor.source.as_ref().map(|source| source.name.as_str()),
                 coordinate = %self.executor.coordinate,

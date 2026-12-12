@@ -593,7 +593,7 @@ async fn should_redact_transport_failures() {
             error_masking:
               all:
                 enabled: false
-            log: { format: json, filter: 'info,router::graphql_execution=debug' }
+            log: { format: json, filter: 'info,router::http_client=debug' }
             "#,
         )
         .with_subgraphs_url(url.clone())
@@ -618,6 +618,7 @@ async fn should_redact_transport_failures() {
     let failure = logs
         .by_message("connector request failed")
         .expect("connector failure log");
+    assert_eq!(failure["target"], "router::http_client");
     assert_eq!(failure["failure"], "Transport");
     assert!(
         failure["reason"]
@@ -644,7 +645,7 @@ async fn should_redact_transport_failures() {
             supergraph:
               source: file
               path: {}
-            log: {{ format: json, filter: 'info,router::graphql_execution=debug' }}
+            log: {{ format: json, filter: 'info,router::http_client=debug' }}
             connectors:
               sources:
                 warehouse.warehouse:
@@ -978,7 +979,7 @@ async fn should_apply_source_timeout_to_the_body() {
             error_masking:
               all:
                 enabled: false
-            log: { format: json, filter: 'info,router::graphql_execution=debug' }
+            log: { format: json, filter: 'info,router::http_client=debug' }
             traffic_shaping:
               all: { request_timeout: 30s }
               connector:
