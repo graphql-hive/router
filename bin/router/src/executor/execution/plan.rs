@@ -1654,11 +1654,22 @@ pub(crate) async fn run_query_plan<'p>(
             // a mutation's entity calls are queries: APQ retries them with the full text
             let is_query = !body.starts_with(b"{\"query\":\"mutation");
             let mut headers = HeaderMap::new();
-            modify_subgraph_request_headers(headers_plan, sg, client_request, &mut headers)
-                .with_plan_context(LazyPlanContext {
-                    subgraph_name: || Some(sg.to_string()),
-                    affected_path: || None,
-                })?;
+            let affected = program.requests[run.request_of(request) as usize]
+                .affected_path
+                .as_deref();
+            let modified =
+                modify_subgraph_request_headers(headers_plan, sg, client_request, &mut headers)
+                    .with_plan_context(LazyPlanContext {
+                        subgraph_name: || Some(sg.to_string()),
+                        affected_path: || affected.map(str::to_string),
+                    });
+            // a header rule that fails fails this request only, like a subgraph that's down
+            if let Err(err) = modified {
+                log_failure(&err);
+                run.fail_with(request, &error_json(GraphQLError::from(&err), masking));
+                answered = true;
+                continue;
+            }
             let execution_request = SubgraphExecutionRequest {
                 query: "",
                 document_name_write_pos: 0,

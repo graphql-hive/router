@@ -1,7 +1,7 @@
 #[cfg(test)]
 
 mod header_propagation_e2e_tests {
-    use crate::testkit::{some_header_map, Started, TestRouter, TestSubgraphs};
+    use crate::testkit::{some_header_map, ClientResponseExt, Started, TestRouter, TestSubgraphs};
     use futures::join;
     use hive_router::{
         async_trait,
@@ -17,6 +17,7 @@ mod header_propagation_e2e_tests {
             plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
         },
     };
+    use sonic_rs::JsonValueTrait;
 
     // sets client response headers from the on_execute end hook, which deduped joiners never run
     #[derive(Default)]
@@ -694,5 +695,50 @@ mod header_propagation_e2e_tests {
 
         assert!(res.status().is_success(), "Expected 200 OK");
         assert_eq!(subgraph_accept(&subgraphs), ROUTER_SUBGRAPH_ACCEPT);
+    }
+
+    // a header rule that fails at runtime fails the requests it's for: their fields are null
+    // with the error, the rest of the response still comes, with a 200
+    #[ntex::test]
+    async fn failing_header_rule_fails_only_its_requests() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+        supergraph:
+            source: file
+            path: supergraph.graphql
+        error_masking:
+          all:
+            enabled: false
+        headers:
+          subgraphs:
+            reviews:
+              request:
+                - insert:
+                    name: x-custom
+                    expression: string!(.request.headers."x-missing")
+        "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ me { name reviews { body } } }", None, None)
+            .await;
+        assert!(res.status().is_success(), "Expected 200 OK");
+        let json = res.json_body().await;
+        assert_eq!(json["data"]["me"]["name"].as_str(), Some("Uri Goldshtein"));
+        assert!(json["data"]["me"]["reviews"].is_null(), "{json}");
+        let err = &json["errors"][0];
+        assert_eq!(
+            err["extensions"]["code"].as_str(),
+            Some("HEADER_PROPAGATION_FAILURE"),
+            "{json}"
+        );
+        assert_eq!(err["extensions"]["service"].as_str(), Some("reviews"));
+        assert!(subgraphs.get_requests_log("reviews").is_none());
     }
 }
