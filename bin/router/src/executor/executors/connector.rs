@@ -762,7 +762,19 @@ impl ConnectorExecutor {
                         .request(request, remaining())
                         .await
                         .map_err(|_| fail(ConnectorFailure::Timeout, None))?
-                        .map_err(|_| fail(ConnectorFailure::Transport, None))?;
+                        .map_err(|err| {
+                            // the client error only names its kind, the cause chain tells dns from tls
+                            // from refused. none of it carries the url or headers
+                            let reason = std::iter::successors(
+                                Some(&err as &dyn std::error::Error),
+                                |err| err.source(),
+                            )
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(": ");
+                            self.log_failure(ConnectorFailure::Transport, Some(&reason));
+                            (ConnectorFailure::Transport, None)
+                        })?;
                     let (parts, body) = response.into_parts();
                     let status = parts.status.as_u16();
                     capture.record_connector_response_head(status, parts.version);
