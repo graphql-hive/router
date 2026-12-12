@@ -445,6 +445,7 @@ async fn should_redact_transport_failures() {
             error_masking:
               all:
                 enabled: false
+            log: { format: json, filter: 'info,router::graphql_execution=debug' }
             "#,
         )
         .with_subgraphs_url(url.clone())
@@ -465,6 +466,20 @@ async fn should_redact_transport_failures() {
     );
     assert!(!response.to_string().contains(&url));
     assert!(!response.to_string().contains("private-value"));
+    let logs = router.logs();
+    let failure = logs
+        .by_message("connector request failed")
+        .expect("connector failure log");
+    assert_eq!(failure["failure"], "Transport");
+    assert!(
+        failure["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{failure:?}"
+    );
+    let failure = serde_json::to_string(failure).unwrap();
+    assert!(!failure.contains(url.trim_start_matches("http://")));
+    assert!(!failure.contains("private-value"));
 }
 #[ntex::test]
 async fn should_bound_chunked_and_decoded_response_bodies() {
