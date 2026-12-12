@@ -311,8 +311,8 @@ mod entity_batching_e2e_tests {
 
     #[ntex::test]
     /// `c` gets `first` and `second` as two aliases in one request. An error of an alias says
-    /// that alias's path in `affectedPath`, and one that doesn't point at an entity says
-    /// `_entities`, as with one alias, not our `_eN`.
+    /// that alias's path in `affectedPath`, and one that doesn't point at an entity has no
+    /// path: the subgraph's isn't one in the client's response.
     async fn batch_errors_name_their_own_alias() {
         let mock = mock_subgraphs(json!({
             "b": {
@@ -379,8 +379,8 @@ mod entity_batching_e2e_tests {
         assert_eq!(requests.len(), 1, "{body}");
         let errors = body["errors"].as_array().expect("errors");
         // messages are masked, the paths tell them apart
-        let whole = errors.iter().find(|e| e["path"] == json!(["_entities"]));
-        let at = errors.iter().find(|e| e["path"] != json!(["_entities"]));
+        let whole = errors.iter().find(|e| e.get("path").is_none());
+        let at = errors.iter().find(|e| e.get("path").is_some());
         let (at, whole) = (
             at.expect("the entity's error"),
             whole.expect("the alias's error"),

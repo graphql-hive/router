@@ -2697,7 +2697,7 @@ fn subgraph_errors(
     }
     for error in errors {
         // `_entities.<i>.…` points at the places entity `i` went, an error for each. One that
-        // doesn't point at an entity keeps its path as the subgraph sent it.
+        // doesn't point at an entity has no place in the client's response: no path.
         let mapped = entity.and_then(|request| {
             let path = error.path.as_ref()?;
             let paths = target_paths(run, request, path)?;
@@ -2708,14 +2708,8 @@ fn subgraph_errors(
         let affected = batch.unwrap_or(affected);
         let Some(paths) = mapped else {
             let mut error = error;
-            // `_eN` is a name of ours: it's `_entities`, as with one alias
-            if batch.is_some() {
-                let first = error.path.as_mut().and_then(|p| p.segments.first_mut());
-                if let Some(GraphQLErrorPathSegment::String(name)) = first {
-                    if batch_alias(name).is_some() {
-                        *name = "_entities".to_string();
-                    }
-                }
+            if entity.is_some() {
+                error.path = None;
             }
             // a merged query's path goes under where it was merged. Under a list there's no
             // one place: it's dropped, and the nulls the request left are its. A type
