@@ -572,3 +572,24 @@ fn conflict_after_a_fragment_seen_already() {
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
 }
+
+#[test]
+fn subscription_root_without_skip_or_include() {
+    let sdl_text = "type Query { a: String }\ntype Subscription { s: String t: String }\n";
+    let code = "SingleFieldSubscriptions";
+    let opts = Options::default();
+    let errs = |q: &str| run(sdl_text, q, &opts, code);
+    assert!(errs("subscription { s }").is_empty());
+    assert_eq!(
+        errs("subscription($v: Boolean!) { s @include(if: $v) }").len(),
+        1
+    );
+    assert_eq!(
+        errs("subscription S($v: Boolean!) { ... @skip(if: $v) { s } }").len(),
+        1
+    );
+    assert_eq!(
+        errs("subscription { ...F } fragment F on Subscription { s @skip(if: true) }").len(),
+        1
+    );
+}

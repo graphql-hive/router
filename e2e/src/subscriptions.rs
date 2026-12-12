@@ -401,10 +401,10 @@ mod subscriptions_e2e_tests {
         );
     }
 
-    /// With its root field skipped there's nothing to subscribe to: one response, no subgraph
-    /// call
+    /// A subscription's root fields can't have @skip / @include (the spec's "Single root
+    /// field"): refused before anything goes out, over every transport
     #[ntex::test]
-    async fn subscription_with_skipped_root_field() {
+    async fn subscription_with_conditional_root_field_is_invalid() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = TestRouter::builder()
             .with_subgraphs(&subgraphs)
@@ -441,11 +441,12 @@ mod subscriptions_e2e_tests {
                     },
                 )
                 .await;
-            let status = res.status();
             let body = res.body().await.unwrap();
             let body_str = std::str::from_utf8(&body).unwrap();
-            assert!(status.is_success(), "{accept}: {body_str}");
-            assert!(body_str.contains(r#"{"data":{}}"#), "{accept}: {body_str}");
+            assert!(
+                body_str.contains("SingleFieldSubscriptions"),
+                "{accept}: {body_str}"
+            );
         }
         assert!(subgraphs
             .get_requests_log("reviews")

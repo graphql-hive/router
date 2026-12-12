@@ -443,10 +443,6 @@ pub async fn execute_planned_request<'exec>(
         jwt: jwt_request_details.into(),
         path_params,
     };
-    let subscription = matches!(
-        normalize_payload.operation_kind,
-        OperationKind::Subscription
-    );
     match execute_pipeline(
         client_request_details,
         &graphql_params,
@@ -567,15 +563,11 @@ pub async fn execute_planned_request<'exec>(
         }
         // drop the `guard` as soon as the response is ready
         QueryPlanExecutionResult::Single(result) => {
-            // that protocol is for subscriptions, fail here so the request isn't reported as a
-            // success. A subscription answered once (its root field skipped) is one part, as
-            // over SSE and WebSocket
-            if !subscription
-                && matches!(
-                    response_mode,
-                    ResponseMode::StreamOnly(StreamContentType::ApolloMultipartHTTP)
-                )
-            {
+            // that protocol is for subscriptions, fail here so the request isn't reported as a success
+            if matches!(
+                response_mode,
+                ResponseMode::StreamOnly(StreamContentType::ApolloMultipartHTTP)
+            ) {
                 return Err(ClientPipelineError::NotAcceptable.into());
             }
             Ok(single_response(

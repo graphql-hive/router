@@ -1104,6 +1104,19 @@ impl<'x, 'a> V<'x, 'a> {
         let mut names = Vec::new();
         let mut visited = Vec::new();
         self.collect_fields(op.set, sub, &mut names, &mut visited);
+        // the spec's "Single root field": no @skip / @include at the top level, there has to be
+        // a field to subscribe to
+        visited.clear();
+        if self.conditional_root(op.set, &mut visited) {
+            let msg = match op.name {
+                Some(n) => format!(
+                    "Subscription \"{n}\" must not use `@skip` or `@include` directives in the top level selection."
+                ),
+                None => "Anonymous Subscription must not use `@skip` or `@include` directives in the top level selection."
+                    .into(),
+            };
+            self.err("SingleFieldSubscriptions", msg, vec![op.pos]);
+        }
         if names.len() > 1 {
             let msg = match op.name {
                 Some(n) => format!("Subscription \"{n}\" must select only one top level field."),
@@ -1124,6 +1137,33 @@ impl<'x, 'a> V<'x, 'a> {
             };
             self.err("SingleFieldSubscriptions", msg, vec![op.pos]);
         }
+    }
+
+    /// Does a selection in `r` (through fragments, not into fields) carry @skip or @include?
+    fn conditional_root(&self, r: Range, visited: &mut Vec<&'a str>) -> bool {
+        let d = self.d;
+        d.set(r).iter().any(|&sel| {
+            if d.sel_dirs(sel)
+                .iter()
+                .any(|dir| matches!(dir.name, "skip" | "include"))
+            {
+                return true;
+            }
+            match sel {
+                Sel::Field(_) => false,
+                Sel::Inline(i) => self.conditional_root(d.inlines[i as usize].set, visited),
+                Sel::Spread(i) => {
+                    let name = d.spreads[i as usize].name;
+                    if visited.contains(&name) {
+                        return false;
+                    }
+                    visited.push(name);
+                    self.frags
+                        .get(name)
+                        .is_some_and(|&fi| self.conditional_root(d.frags[fi as usize].set, visited))
+                }
+            }
+        })
     }
 
     // graphql-tools' collect_fields, by field name
