@@ -581,6 +581,7 @@ pub(crate) fn defer_end_hooks<'exec>(
     has_next: bool,
     headers: &mut ResponseHeaderAggregator,
     sink: &ResponseHeaderSink,
+    demand_control_cost: Option<DemandControlCost>,
 ) -> Result<DeferEnded, PlanExecutionOutput> {
     if !members.is_empty() {
         let written: HashMap<String, sonic_rs::Value> =
@@ -599,7 +600,7 @@ pub(crate) fn defer_end_hooks<'exec>(
             extensions,
             request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
             response_size_estimate: size,
-            demand_control_cost: None,
+            demand_control_cost,
             response_headers: std::mem::take(headers),
             has_next,
         };

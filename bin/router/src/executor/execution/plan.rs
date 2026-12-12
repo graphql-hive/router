@@ -2067,9 +2067,18 @@ pub(crate) async fn defer_query_plan(
                     // every part, only the primary part's status counts, the head goes with it
                     let mut primary = one_run_hook(|run, errors, members, has_next| {
                         let (callbacks, extensions) = started.take().unwrap_or_default();
+                        // the cost of the primary part, as in `x-cost-actual`
+                        let dc_cost = d.demand_control.as_deref().map(|dc| {
+                            let vars = &d.variable_payload.variables_map;
+                            crate::plugins::hooks::on_execute::DemandControlCost {
+                                estimated: dc.evaluation.estimated_cost,
+                                max: dc.operation.operation_max_cost,
+                                actual: actual_cost(run, cost, dc, vars, rejected),
+                            }
+                        });
                         let ended = crate::pipeline::execution::defer_end_hooks(
                             state, callbacks, extensions, masking, run, rejected, errors, &members,
-                            has_next, headers, sink,
+                            has_next, headers, sink, dc_cost,
                         );
                         match ended {
                             Ok(ended) => {

@@ -42,6 +42,10 @@ impl RouterPlugin for DeferHooksPlugin {
         payload.on_end(|mut end_payload: OnExecuteEndHookPayload<'exec>| {
             let has_next = end_payload.has_next;
             end_payload.add_extension("has_next", has_next);
+            if let Some(cost) = &end_payload.demand_control_cost {
+                let estimated = cost.estimated;
+                end_payload.add_extension("estimated", estimated);
+            }
             end_payload.proceed()
         })
     }
@@ -88,6 +92,46 @@ async fn hooks_run_for_deferred_operations() {
     assert!(body.contains(r#""extensions":{"has_next":true}"#), "{body}");
     // the deferred `reviews` fetch went through the subgraph hook too
     assert_eq!(SUBGRAPH_CALLS.load(Ordering::Relaxed), 2, "{body}");
+}
+
+/// With demand control on, the end hook of a deferred operation gets the cost too
+#[ntex::test]
+async fn end_hook_gets_the_cost_with_defer() {
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            defer:
+                enabled: true
+            demand_control:
+                enabled: true
+                operation_cost:
+                  max: 1000
+                  mode: measure
+                subgraphs_budget:
+                  mode: measure
+            plugins:
+                test_defer_hooks:
+                    enabled: true
+            "#,
+        )
+        .register_plugin::<DeferHooksPlugin>()
+        .build()
+        .start()
+        .await;
+    let setup = Setup { subgraphs, router };
+    let (_, body) = setup
+        .send_raw(
+            "{ topProducts(first: 1) { upc ... @defer { reviews { body } } } }",
+            None,
+            "multipart/mixed",
+        )
+        .await;
+    assert!(body.contains(r#""estimated":"#), "{body}");
 }
 
 /// Answers any GraphQL error with a 500
