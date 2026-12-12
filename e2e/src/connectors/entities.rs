@@ -218,6 +218,105 @@ async fn should_chunk_unique_batch_keys_and_fill_omissions_with_null() {
 }
 
 #[ntex::test]
+async fn should_report_each_entity_of_a_failed_batch_chunk() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/catalog/supergraph.graphql
+            error_masking:
+              all:
+                enabled: false
+            "#,
+        )
+        .with_subgraphs_url_for_origins(server.url(), super::CATALOG_ORIGINS)
+        .build()
+        .start()
+        .await;
+    let plants = server
+        .mock("GET", "/store/plants")
+        .match_query(mockito::Matcher::Any)
+        .with_body(r#"{"items":[{"sku":"rose","label":"Rose"}]}"#)
+        .create_async()
+        .await;
+    let ids = (1..=26).chain([1, 26]).collect::<Vec<_>>();
+    let visits = server
+        .mock("GET", "/store/plants/rose/observations?region=eu")
+        .with_body(
+            json!(ids
+                .iter()
+                .map(|id| json!({"id": id.to_string()}))
+                .collect::<Vec<_>>())
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let first_query = (1..=25).map(|id| format!("&id={id}")).collect::<String>();
+    let first = server
+        .mock(
+            "GET",
+            format!("/store/observations?region=eu{first_query}").as_str(),
+        )
+        .with_body(
+            json!((1..=25)
+                .filter(|&id| id != 2)
+                .map(|id| json!({"id": id.to_string(), "notes": format!("note {id}")}))
+                .collect::<Vec<_>>())
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let second = server
+        .mock("GET", "/store/observations?region=eu&id=26")
+        .with_status(500)
+        .with_body("{}")
+        .expect(1)
+        .create_async()
+        .await;
+    let body = router
+        .send_graphql_request(
+            "{ plants { visits: observations { id note: notes } } }",
+            None,
+            None,
+        )
+        .await
+        .string_body()
+        .await;
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body["data"]["plants"][0]["visits"],
+        json!(ids
+            .iter()
+            .map(|id| json!({
+                "id": id.to_string(), "note": (*id != 2 && *id != 26).then(|| format!("note {id}")),
+            }))
+            .collect::<Vec<_>>()),
+        "{body}"
+    );
+    // the omitted id 2 is a silent null, both positions of the failed id 26 get an error
+    let errors = body["errors"].as_array().unwrap();
+    assert_eq!(
+        errors
+            .iter()
+            .map(|error| &error["path"])
+            .collect::<Vec<_>>(),
+        [
+            &json!(["plants", 0, "visits", 25]),
+            &json!(["plants", 0, "visits", 27]),
+        ],
+        "{body}"
+    );
+    for error in errors {
+        assert_eq!(error["extensions"]["code"], "CONNECTOR_FETCH");
+    }
+    for mock in [plants, visits, first, second] {
+        mock.assert_async().await;
+    }
+}
+
+#[ntex::test]
 async fn should_dedupe_nested_composite_batch_keys_across_entity_aliases() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
@@ -335,12 +434,12 @@ async fn should_match_inaccessible_id_batch_keys() {
 }
 
 #[ntex::test]
-async fn should_report_one_batch_error_for_http_failure() {
+async fn should_report_a_batch_http_failure_for_each_entity() {
     assert_connector_batch_failure(500, "{}", "CONNECTOR_FETCH").await;
 }
 
 #[ntex::test]
-async fn should_report_one_batch_error_for_non_array_mapping() {
+async fn should_report_a_non_array_batch_mapping_for_each_entity() {
     assert_connector_batch_failure(
         200,
         r#"{"code":"1","depot":{"region":"east"},"location":"truck"}"#,
@@ -390,10 +489,11 @@ async fn assert_connector_batch_failure(status: usize, upstream_body: &str, code
         json!({"parcels":[{"location":null},{"location":null}]})
     );
     let errors = body["errors"].as_array().unwrap();
-    assert_eq!(errors.len(), 1, "{body}");
-    assert!(errors[0].get("path").is_none(), "{body}");
-    assert_eq!(errors[0]["extensions"]["code"], code);
-    assert_eq!(errors[0]["extensions"]["affectedPath"], "parcels.@");
+    assert_eq!(errors.len(), 2, "{body}");
+    for (index, error) in errors.iter().enumerate() {
+        assert_eq!(error["path"], json!(["parcels", index]), "{body}");
+        assert_eq!(error["extensions"]["code"], code);
+    }
     parcels.assert_async().await;
     tracking.assert_async().await;
 }
