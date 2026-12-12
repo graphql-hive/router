@@ -315,7 +315,7 @@ fn log_plan_execution_error(error: &PlanExecutionError) {
     if let Some(subgraph_name) = error.subgraph_name() {
         error!(
             target: targets::GRAPHQL_EXECUTION,
-            subgraph = ?subgraph_name,
+            subgraph = %subgraph_name,
             error = ?error,
             "Error executing step",
         );

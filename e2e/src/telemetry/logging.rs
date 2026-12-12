@@ -691,6 +691,33 @@ async fn json_log_default_attrs() {
 }
 
 #[ntex::test]
+async fn step_error_log_has_plain_subgraph_name() {
+    let (_subgraphs, router) = setup_router(router_with_telemetry(
+        "\
+log:
+  format: json
+override_subgraph_urls:
+  subgraphs:
+    accounts:
+      url: http://0.0.0.0:1000/accounts
+",
+    ))
+    .await;
+
+    router
+        .send_graphql_request(TEST_QUERY, None, None)
+        .await
+        .string_body()
+        .await;
+
+    let logs = router.logs();
+    assert_eq!(
+        log_line(&logs, "Error executing step")["subgraph"],
+        "accounts"
+    );
+}
+
+#[ntex::test]
 async fn should_allow_to_customize_req_id_header_name() {
     let (_subgraphs, router) = setup_router(router_with_telemetry(
         "\
