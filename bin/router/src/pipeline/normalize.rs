@@ -1,6 +1,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use crate::executor::variables::VariableDefinition;
@@ -63,6 +64,21 @@ pub struct GraphQLNormalizationPayload {
 }
 
 impl GraphQLNormalizationPayload {
+    /// Whether a `@defer` is on with these variables: its `if:` isn't false, under no
+    /// `@skip`/`@include` that leaves it out
+    pub fn defers_with(&self, variables: &CoerceVariablesPayload) -> bool {
+        let doc = self.doc();
+        let Ok(op) = pick(doc, self.operation_name.as_deref()) else {
+            return false;
+        };
+        Walk {
+            doc,
+            seen: Vec::new(),
+            vars: Some(variables),
+        }
+        .defers(op.set)
+    }
+
     pub fn doc(&self) -> &Doc<'_> {
         self.parsed.doc()
     }
@@ -191,6 +207,7 @@ fn summarize(
     let mut walk = Walk {
         doc,
         seen: Vec::new(),
+        vars: None,
     };
     let has_defer = supergraph.options.query_planner.defer && walk.defers(op.set);
     walk.seen.clear();
@@ -266,6 +283,8 @@ struct RootFields {
 struct Walk<'d> {
     doc: &'d Doc<'d>,
     seen: Vec<&'d str>,
+    /// The request's variables, for an `if: $v`; without them only literals count
+    vars: Option<&'d CoerceVariablesPayload>,
 }
 
 impl<'d> Walk<'d> {
@@ -301,7 +320,7 @@ impl<'d> Walk<'d> {
                     .doc
                     .sel_dirs(sel)
                     .iter()
-                    .any(|dir| dir.name == "defer" && literal_if(self.doc, dir) != Some(false));
+                    .any(|dir| dir.name == "defer" && self.if_value(dir) != Some(false));
             let inner = match sel {
                 Sel::Field(i) => Some(self.doc.fields[i as usize].set),
                 _ => self.inner(sel),
@@ -354,10 +373,21 @@ impl<'d> Walk<'d> {
     /// every request; a variable may turn it on
     fn literally_runs(&self, dirs: &[Dir<'_>]) -> bool {
         dirs.iter().all(|dir| match dir.name {
-            "skip" => literal_if(self.doc, dir) != Some(true),
-            "include" => literal_if(self.doc, dir) != Some(false),
+            "skip" => self.if_value(dir) != Some(true),
+            "include" => self.if_value(dir) != Some(false),
             _ => true,
         })
+    }
+
+    /// `if:` as written, or the variable's value when the walk has them
+    fn if_value(&self, dir: &Dir<'_>) -> Option<bool> {
+        if let Some(vars) = self.vars {
+            let arg = self.doc.args(dir.args).iter().find(|arg| arg.name == "if");
+            if let Some(Value::Var(v)) = arg.map(|arg| &arg.value) {
+                return vars.variable(v).and_then(sonic_rs::JsonValueTrait::as_bool);
+            }
+        }
+        literal_if(self.doc, dir)
     }
 }
 
@@ -383,6 +413,7 @@ mod tests {
         let mut walk = Walk {
             doc: &doc,
             seen: Vec::new(),
+            vars: None,
         };
         let defers = walk.defers(op.set);
         walk.seen.clear();

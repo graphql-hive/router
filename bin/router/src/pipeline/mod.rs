@@ -641,6 +641,13 @@ pub async fn execute_pipeline<'exec>(
     if normalize_payload.has_introspection {
         handle_introspection_policy(&shared_state.introspection_policy, &client_request_details)?;
     }
+    // a client that can't take parts, and the variables turn a `@defer` on: refused before any
+    // stage or plugin sees the operation
+    if defer.is_some_and(|(format, _)| format.is_none())
+        && normalize_payload.defers_with(&variable_payload)
+    {
+        return Err(ClientPipelineError::DeferTransportNotSupported.into());
+    }
 
     // `@policy` requirements are decided outside of the router: published to the request
     // context before the analysis stage, read back after it
