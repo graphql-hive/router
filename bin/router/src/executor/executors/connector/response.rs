@@ -21,23 +21,23 @@ pub(super) async fn read_http_body(
     mut body: hyper::body::Incoming,
     limit: Option<usize>,
     deadline: Option<Instant>,
-) -> Result<(Bytes, u64), ConnectorFailure> {
+) -> Result<(Bytes, u64), (ConnectorFailure, &'static str)> {
     let limit = limit.unwrap_or(usize::MAX);
     let bytes = until(deadline, async {
         let mut bytes = BytesMut::new();
         while let Some(chunk) = next_chunk(&mut body)
             .await
-            .map_err(|_| ConnectorFailure::Response)?
+            .map_err(|_| (ConnectorFailure::Response, "body_read"))?
         {
             if chunk.len() > limit - bytes.len() {
-                return Err(ConnectorFailure::ResponseSizeLimit);
+                return Err((ConnectorFailure::ResponseSizeLimit, "body_size_limit"));
             }
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes.freeze())
     })
     .await
-    .map_err(|_| ConnectorFailure::Timeout)??;
+    .map_err(|_| (ConnectorFailure::Timeout, "response_body_timeout"))??;
     if bytes.is_empty() {
         return Ok((bytes, 0));
     }
@@ -52,13 +52,16 @@ pub(super) async fn read_http_body(
         .to_str()
         .ok()
         .and_then(CompressionAlgorithm::from_token)
-        .ok_or(ConnectorFailure::Response)?;
+        .ok_or((ConnectorFailure::Response, "unsupported_encoding"))?;
     decompress_limited(&bytes, algorithm, limit, deadline)
         .map(|bytes| (Bytes::from(bytes), encoded_size))
         .map_err(|err| match err {
-            LimitedDecodeError::Invalid => ConnectorFailure::Response,
-            LimitedDecodeError::SizeLimit => ConnectorFailure::ResponseSizeLimit,
-            LimitedDecodeError::Timeout => ConnectorFailure::Timeout,
+            LimitedDecodeError::Invalid => (ConnectorFailure::Response, "decompression"),
+            LimitedDecodeError::SizeLimit => (
+                ConnectorFailure::ResponseSizeLimit,
+                "decompressed_size_limit",
+            ),
+            LimitedDecodeError::Timeout => (ConnectorFailure::Timeout, "response_body_timeout"),
         })
 }
 
