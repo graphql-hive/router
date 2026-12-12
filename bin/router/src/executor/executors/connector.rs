@@ -648,7 +648,7 @@ impl ConnectorExecutor {
         if let Some((key, limit)) = &self.budget {
             if let BudgetAdmission::Rejected { first } = invocation.operation.admit(key, *limit) {
                 if first {
-                    tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), "connector request budget exhausted");
+                    tracing::warn!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = source.map(|source| source.name.as_str()), coordinate = %self.coordinate, limit = *limit, "connector request budget exhausted");
                 }
                 return Err(failure(ConnectorFailure::RequestLimit, None));
             }
