@@ -164,7 +164,11 @@ impl ConnectorExecutor {
                 match self.invoke(invocation, vars).await? {
                     Value::Array(items) => Ok(items),
                     _ => {
-                        self.log_failure(ConnectorFailure::Response, None);
+                        self.log_failure(
+                            ConnectorFailure::Response,
+                            None,
+                            Some("batch_not_a_list"),
+                        );
                         Err(Box::new(self.failure(
                             ConnectorFailure::Response,
                             None,
