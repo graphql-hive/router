@@ -173,21 +173,15 @@ impl ConnectorExecutor {
                     }
                 }
             }))
-            .await
-            .into_iter()
-            .map(|result| match result {
-                Ok(items) => Some(items),
-                Err(error) => {
-                    errors.push(*error);
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
+            .await;
             let mut results = Vec::with_capacity(representations.len());
             for (chunk, response) in chunks.zip(&batch_responses) {
-                let Some(items) = response else {
-                    results.resize(results.len() + chunk.len(), Ok(&null));
-                    continue;
+                let items = match response {
+                    Ok(items) => items,
+                    Err(error) => {
+                        results.resize(results.len() + chunk.len(), Err(error.as_ref()));
+                        continue;
+                    }
                 };
                 let by_key: HashMap<_, _> = items
                     .iter()
