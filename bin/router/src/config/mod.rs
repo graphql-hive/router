@@ -445,6 +445,75 @@ headers:
     }
 
     #[test]
+    fn connector_aws_signing_loads_static_credentials_from_env_and_accepts_default_chain() {
+        use connectors::AwsSigV4Credentials;
+
+        let config = parse_yaml_config(
+            r#"
+connectors:
+  sources:
+    'store.dynamodb':
+      aws_sig_v4:
+        region: us-east-1
+        service_name: dynamodb
+        credentials:
+          type: static
+          access_key_id: AKIDEXAMPLE
+          secret_access_key: { from_env: HOME }
+          session_token: example-session-token
+    'app.lambda':
+      aws_sig_v4:
+        region: us-west-2
+        service_name: lambda
+        credentials: { type: default_chain }
+"#
+            .into(),
+        )
+        .unwrap();
+        let dynamodb = config.connectors.sources.0["store.dynamodb"]
+            .aws_sig_v4
+            .as_ref()
+            .unwrap();
+        assert!(
+            matches!(&dynamodb.credentials, AwsSigV4Credentials::Static {
+            access_key_id,
+            secret_access_key,
+            session_token: Some(token),
+        } if access_key_id == "AKIDEXAMPLE" && secret_access_key == &std::env::var("HOME").unwrap() && token == "example-session-token")
+        );
+        assert!(!format!("{dynamodb:?}").contains("example-session-token"));
+        let lambda = config.connectors.sources.0["app.lambda"]
+            .aws_sig_v4
+            .as_ref()
+            .unwrap();
+        assert_eq!(lambda.region, "us-west-2");
+        assert_eq!(lambda.service_name, "lambda");
+        assert!(matches!(
+            lambda.credentials,
+            AwsSigV4Credentials::DefaultChain {}
+        ));
+    }
+
+    #[test]
+    fn connector_aws_signing_rejects_invalid_config() {
+        for (region, credentials) in [
+            ("us-east-1", "{ type: static, access_key_id: AKIDEXAMPLE }"),
+            (
+                "us-east-1",
+                "{ type: default_chain, access_key_id: AKIDEXAMPLE }",
+            ),
+            (
+                "us-east-1",
+                "{ access_key_id: AKIDEXAMPLE, secret_access_key: example }",
+            ),
+            ("'us-east-1/extra'", "{ type: default_chain }"),
+        ] {
+            let yaml = format!("connectors:\n  sources:\n    'store.rest':\n      aws_sig_v4:\n        region: {region}\n        service_name: dynamodb\n        credentials: {credentials}\n");
+            assert!(parse_yaml_config(yaml).is_err(), "{region}, {credentials}");
+        }
+    }
+
+    #[test]
     fn connector_settings_reject_invalid_shapes() {
         let error = parse_yaml_config("connectors: { sources: { store: {} } }".into()).unwrap_err();
         assert!(error

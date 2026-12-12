@@ -2,6 +2,7 @@ mod entity;
 mod operation;
 mod request;
 mod response;
+mod signing;
 
 use std::{
     borrow::Cow,
@@ -24,11 +25,11 @@ use http::{
     header, response::Parts, HeaderMap, HeaderName, HeaderValue as HttpHeaderValue, Request, Uri,
 };
 use http_body_util::Full;
-use hyper::body::Body;
 use serde_json::{json, Map, Value};
 use tokio::{sync::Semaphore, time::Instant};
 use tracing::Instrument;
 
+use self::signing::AwsSigV4Signer;
 use crate::{
     config::{headers::RequestHeaderRule, traffic_shaping::AcceptEncodingConfig},
     executor::{
@@ -70,6 +71,7 @@ pub(super) struct ConnectorExecutor {
     static_origin: bool,
     source: Option<Arc<Source>>,
     override_url: Option<Uri>,
+    aws_signer: Option<Arc<AwsSigV4Signer>>,
     mapping_config: Value,
     env: Value,
     subgraph: String,
@@ -96,6 +98,7 @@ pub(super) struct ConnectorExecutor {
 #[derive(Debug, Clone, Copy)]
 enum ConnectorFailure {
     Request,
+    Signing,
     Response,
     Transport,
     Timeout,
@@ -118,6 +121,7 @@ pub(super) struct ConnectorBuildCache {
     global_headers: Option<CompiledHeaders>,
     source_headers: HashMap<String, CompiledHeaders>,
     circuit_breakers: HashMap<String, Option<SubgraphCircuitBreaker>>,
+    aws_signers: HashMap<String, Arc<AwsSigV4Signer>>,
 }
 
 pub(super) fn connector_input_objects(document: &schema::Document) -> InputObjects {
@@ -470,6 +474,36 @@ impl ConnectorExecutor {
                 (key, limit)
             });
         let override_url = source_config.and_then(|config| config.override_url.clone());
+        let aws_signer = if let Some((key, config)) = source_key
+            .as_ref()
+            .zip(source_config.and_then(|config| config.aws_sig_v4.as_ref()))
+            .filter(|_| connector.http.is_some())
+        {
+            if override_url.is_none()
+                && !source
+                    .as_ref()
+                    .is_some_and(|source| source.http.base_url.has_static_url_origin())
+            {
+                return Err(SubgraphExecutorError::ConnectorBuildFailure(
+                    key.clone(),
+                    "AWS SigV4 requires a static HTTP(S) origin".into(),
+                ));
+            }
+            match cache.aws_signers.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => Some(entry.get().clone()),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let signer = AwsSigV4Signer::new(config).map_err(|err| {
+                        SubgraphExecutorError::ConnectorBuildFailure(
+                            key.clone(),
+                            format!("AWS SigV4: {err}"),
+                        )
+                    })?;
+                    Some(entry.insert(Arc::new(signer)).clone())
+                }
+            }
+        } else {
+            None
+        };
         let response_limits = &options.connector_limits;
         let response_size_limit = source_key
             .as_ref()
@@ -587,6 +621,7 @@ impl ConnectorExecutor {
             static_origin,
             source,
             override_url,
+            aws_signer,
             mapping_config,
             env,
             subgraph: synthetic.origin_name.clone(),
@@ -761,7 +796,7 @@ impl ConnectorExecutor {
 
     async fn send(
         &self,
-        mut request: Request<Full<Bytes>>,
+        mut request: Request<Bytes>,
         timeout: Option<Duration>,
     ) -> Result<(Parts, Value), (ConnectorFailure, Option<u16>)> {
         let fail = |kind, status, reason| {
@@ -809,7 +844,7 @@ impl ConnectorExecutor {
             );
             let mut capture = self.telemetry.metrics.http_client.capture_attributed(
                 &request,
-                request.body().size_hint().exact().unwrap_or_default(),
+                request.body().len() as u64,
                 Some(&self.subgraph),
                 source,
                 authority,
@@ -825,9 +860,24 @@ impl ConnectorExecutor {
                         .or_insert_with(|| value.clone());
                 }
                 let result = async {
+                    if let Some(signer) = &self.aws_signer {
+                        // boxed so the aws credential future does not grow every connector call
+                        let sign = Box::pin(signer.sign(&mut request));
+                        let result = match deadline {
+                            Some(deadline) => tokio::time::timeout_at(deadline, sign)
+                                .await
+                                .map_err(|_| {
+                                    fail(ConnectorFailure::Timeout, None, Some("signing_timeout"))
+                                })?,
+                            None => sign.await,
+                        };
+                        result.map_err(|reason| {
+                            fail(ConnectorFailure::Signing, None, Some(reason))
+                        })?;
+                    }
                     let response = self
                         .client
-                        .request(request, remaining())
+                        .request(request.map(Full::new), remaining())
                         .await
                         .map_err(|_| fail(ConnectorFailure::Timeout, None, Some("request_timeout")))?
                         .map_err(|err| {
@@ -889,6 +939,7 @@ impl ConnectorExecutor {
                         None,
                         Some(match kind {
                             ConnectorFailure::Timeout => "timeout",
+                            ConnectorFailure::Signing => "aws_sig_v4",
                             ConnectorFailure::ResponseSizeLimit => "response_size_limit",
                             ConnectorFailure::Response => "response_body_error",
                             _ => "http_client_error",

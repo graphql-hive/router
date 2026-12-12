@@ -111,6 +111,7 @@ impl ConnectorExecutor {
     ) -> GraphQLError {
         let (message, code) = match failure {
             ConnectorFailure::Request => ("Failed to build connector request", "CONNECTOR_FETCH"),
+            ConnectorFailure::Signing => ("Failed to sign connector request", "CONNECTOR_FETCH"),
             ConnectorFailure::Response => (
                 "The server returned data in an unexpected format.",
                 "CONNECTOR_RESPONSE_INVALID",
