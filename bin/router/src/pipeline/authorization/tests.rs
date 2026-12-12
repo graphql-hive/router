@@ -983,6 +983,48 @@ mod type_authorization {
         }
 
         #[test]
+        fn denied_interface_field_keeps_an_open_type_fragment() {
+            let supergraph_data = build_supergraph_data(
+                r#"
+                type Query {
+                  nodes: [Node!]!
+                }
+
+                interface Node {
+                  id: ID!
+                  label: String @requiresScopes(scopes: [["a"]])
+                }
+
+                type Doc implements Node {
+                  id: ID!
+                  label: String
+                }
+
+                type Img implements Node {
+                  id: ID!
+                  label: String
+                }
+                "#,
+            );
+            // Img's `label` is asked for on Img, which is open: only Doc's goes
+            let query = "
+              query {
+                nodes {
+                  ... on Node { label }
+                  ... on Img { label }
+                }
+              }
+           ";
+
+            let decision = supergraph_data.decide(None, query);
+            insta::assert_snapshot!(decision, @r#"
+            [Modified]
+            Rejected: ["nodes.<Doc>.label"]
+            Errors:   ["Unauthorized field or type @ nodes.label"]
+            "#);
+        }
+
+        #[test]
         fn allows_union_field_with_all_member_scopes() {
             let supergraph_data = build_supergraph_data(UNION_SCHEMA);
             let query = "

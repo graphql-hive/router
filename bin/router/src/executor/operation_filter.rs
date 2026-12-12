@@ -133,6 +133,8 @@ pub fn filter_doc<'exec>(
         left_at: ahash::HashSet::default(),
         known_left: ahash::HashSet::default(),
         collect_left: false,
+        kept_typed: ahash::HashSet::default(),
+        abstract_out: Vec::new(),
     };
     ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
     // a field with nothing left may be written again where something is: that one walk finds
@@ -150,6 +152,7 @@ pub fn filter_doc<'exec>(
             ctx.set(doc.set(op.set), root_type_name, &mut visitor)?;
         }
     }
+    ctx.keep_typed_ones();
     // a field out at one place and in at another (a fragment spread twice) stays in the
     // requests, the writer nulls it where it's out
     ctx.result.rejected_fields = (0..doc.fields.len() as u32)
@@ -176,6 +179,11 @@ struct DocContext<'exec> {
     /// `left_at` of an earlier walk
     known_left: ahash::HashSet<u64>,
     collect_left: bool,
+    /// Kept fields right under an object type's fragment: `nodes|Img.label`
+    kept_typed: ahash::HashSet<u64>,
+    /// Fields denied on an interface or union, with that type: `... on Img { label }` next to
+    /// a denied `Node.label` still gets Img's
+    abstract_out: Vec<(Vec<PathSegment<'exec>>, &'exec str)>,
 }
 
 /// What a walk of a selection set found: whether a null has to go up, and whether anything of
@@ -370,6 +378,9 @@ impl<'exec> DocContext<'exec> {
             FilterDecision::Reject { error } => {
                 self.reject_here();
                 self.error(error);
+                if !self.schema_metadata.is_object_type(parent) {
+                    self.abstract_out.push((self.path.clone(), parent));
+                }
                 true
             }
             FilterDecision::Keep if field.set.0 == field.set.1 => false,
@@ -400,6 +411,13 @@ impl<'exec> DocContext<'exec> {
                 w.null.is_propagate() || !w.left
             }
         };
+        if !gone && self.path.len() >= 2 {
+            if let PathSegment::Fragment(t) = self.path[self.path.len() - 2] {
+                if self.schema_metadata.is_object_type(t) {
+                    self.kept_typed.insert(self.path_key());
+                }
+            }
+        }
         self.path.pop();
         if gone {
             self.out[i as usize] = true;
@@ -456,7 +474,38 @@ impl<'exec> DocContext<'exec> {
             .any(|(j, g)| j != i as usize && g.set.0 != g.set.1 && g.alias.unwrap_or(g.name) == key)
     }
 
+    /// A field denied on an interface but kept under one of its object types' fragments at the
+    /// same key: out for the other types only, the kept one shows
+    fn keep_typed_ones(&mut self) {
+        if self.kept_typed.is_empty() {
+            return;
+        }
+        for (path, parent) in std::mem::take(&mut self.abstract_out) {
+            let Some(possible) = self.schema_metadata.get_possible_types(parent) else {
+                continue;
+            };
+            let typed = |t: &'exec str| {
+                let mut p = path.clone();
+                p.insert(p.len() - 1, PathSegment::Fragment(t));
+                p
+            };
+            let kept = |p: &[PathSegment<'exec>]| self.kept_typed.contains(&hash_path(p));
+            if !possible.iter().any(|t| kept(&typed(t))) {
+                continue;
+            }
+            let out: Vec<_> = possible
+                .iter()
+                .map(|t| typed(t))
+                .filter(|p| !kept(p))
+                .collect();
+            self.result.rejected_paths.retain(|p| *p != path);
+            self.result.rejected_paths.extend(out);
+        }
+    }
+
     fn restart(&mut self) {
+        self.kept_typed.clear();
+        self.abstract_out.clear();
         self.seen.clear();
         self.empty.clear();
         self.result = OperationFilterOutput::default();
@@ -465,7 +514,7 @@ impl<'exec> DocContext<'exec> {
     }
 
     fn path_key(&self) -> u64 {
-        ahash::RandomState::with_seeds(1, 2, 3, 4).hash_one(&self.path)
+        hash_path(&self.path)
     }
 
     fn reject_here(&mut self) {
@@ -548,4 +597,8 @@ impl<'exec> DocContext<'exec> {
             Some(_) => true,
         }
     }
+}
+
+fn hash_path(path: &[PathSegment<'_>]) -> u64 {
+    ahash::RandomState::with_seeds(1, 2, 3, 4).hash_one(path)
 }
