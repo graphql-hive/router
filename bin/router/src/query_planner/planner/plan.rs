@@ -4358,13 +4358,40 @@ impl<'s, 'o> Plan<'s, 'o> {
                 })
                 .count()
         };
+        // the fragment's own fields first: the one that has them answers it in one go
+        let op = self.op;
+        let fragment = match unit {
+            u if u & INL != 0 => {
+                let inl = &op.inlines[(u & !INL) as usize];
+                inl.cond.and_then(|t| s.type_by_name(op.text(t))).map(|t| (t, inl.set))
+            }
+            u if u & SPR != 0 => {
+                let fr = &op.frags[op.spreads[(u & !SPR) as usize].frag as usize];
+                s.type_by_name(op.text(fr.cond)).map(|t| (t, fr.set))
+            }
+            _ => None,
+        };
+        let own = |g: Sg| {
+            let Some((t, set)) = fragment else {
+                return 0;
+            };
+            op.set(set)
+                .iter()
+                .filter(|sel| match **sel {
+                    Sel::Field(f) => s
+                        .field(t, op.fields[f as usize].name)
+                        .is_some_and(|fd| s.owns(fd, g)),
+                    _ => false,
+                })
+                .count()
+        };
         let mut real: Option<(Sg, u32)> = None;
         let mut best = 0;
         for &g in s.ty(i).sgs.iter().filter(|&&g| !s.is_iobj(i, g)) {
             let Some(k) = self.key_for(i, g, c.sg) else {
                 continue;
             };
-            let n = siblings(g);
+            let n = own(g) * 1024 + siblings(g);
             if real.is_none() || n > best {
                 real = Some((g, k));
                 best = n;

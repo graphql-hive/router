@@ -1912,3 +1912,43 @@ fn added_field_merges_when_args_are_under_another_type() -> Result<(), Box<dyn E
     ");
     Ok(())
 }
+
+/// A type condition on an interface object goes to the subgraph that has the fragment's fields
+/// (`b` for `title`), which tells the object type itself: next to `c`, not a wave after it
+#[test]
+fn iobj_fragment_goes_where_its_fields_are() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let document = parse_operation(r#"{ node { ... on Post { id title } a1: name } }"#);
+    let query_plan = build_query_plan_with_defaults(
+        "fixture/issues/iobj-typename.supergraph.graphql",
+        document,
+    )?;
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] c               [0]
+
+    [0] a
+      out
+        { node { __typename id } }
+
+    [1] b   after [0]
+      merge
+        node
+      in
+        ... on Node { __typename id }
+      out
+        ... on Node { ... on Post { id title } __typename }
+
+    [2] c   after [0]
+      merge
+        node
+      in
+        ... on Node { __typename id }
+      out
+        ... on Node { a1: name }
+    ");
+    Ok(())
+}
