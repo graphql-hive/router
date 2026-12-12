@@ -27,7 +27,7 @@ async fn should_emit_redacted_http_spans_and_metrics() {
             error_masking:
               all:
                 enabled: false
-            log: {{ format: json, filter: 'info,router::graphql_execution=debug' }}
+            log: {{ format: json, filter: 'info,router::executor=debug,router::http_client=debug' }}
             connectors:
               sources:
                 warehouse.warehouse:
@@ -73,8 +73,31 @@ async fn should_emit_redacted_http_spans_and_metrics() {
         })
         .collect::<Vec<_>>();
     assert_eq!(diagnostic.len(), 1, "{diagnostic:?}");
+    assert_eq!(diagnostic[0]["target"], "router::executor");
+    assert_eq!(diagnostic[0]["connector_source"], "warehouse");
     assert_eq!(diagnostic[0]["phase"], "response");
     assert!(diagnostic[0]["count"].as_u64().unwrap() > 0);
+    let completed = logs
+        .by_message("connector http request completed")
+        .expect("connector http log");
+    assert_eq!(completed["target"], "router::http_client");
+    assert_eq!(completed["subgraph"], "warehouse");
+    assert_eq!(completed["connector_source"], "warehouse");
+    assert_eq!(completed["coordinate"], "warehouse:Query.sourceInputs[0]");
+    assert_eq!(completed["url_template"], "/inputs/{}");
+    assert_eq!(completed["status"], 200);
+    let fetch = logs
+        .lines_json
+        .iter()
+        .find(|log| {
+            log.get("message")
+                .is_some_and(|message| message == "subgraph execution completed")
+        })
+        .expect("connector fetch log");
+    assert_eq!(fetch["target"], "router::executor");
+    assert_eq!(fetch["subgraph"], "warehouse");
+    assert_eq!(fetch["executor"], "connector");
+    assert_eq!(fetch["error_count"], 0);
     assert!(logs
         .lines
         .iter()
