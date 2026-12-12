@@ -484,7 +484,7 @@ impl ConnectorExecutor {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     if tls.insecure_skip_ca_verification {
-                        tracing::warn!(target: targets::SUPERGRAPH, source = %key, "connector source disables TLS certificate verification");
+                        tracing::warn!(target: targets::SUPERGRAPH, source_key = %key, "connector source disables TLS certificate verification");
                     }
                     let client = HttpClientProvider::new(
                         traffic,
@@ -645,7 +645,7 @@ impl ConnectorExecutor {
         if let Some((key, limit)) = &self.budget {
             if let BudgetAdmission::Rejected { first } = invocation.operation.admit(key, *limit) {
                 if first {
-                    tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, source = self.source.as_ref().map(|source| source.name.as_str()), "connector request budget exhausted");
+                    tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), "connector request budget exhausted");
                 }
                 return Err(failure(ConnectorFailure::RequestLimit, None));
             }
@@ -696,7 +696,7 @@ impl ConnectorExecutor {
     }
 
     fn log_failure(&self, failure: ConnectorFailure, reason: Option<&str>) {
-        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, reason, "connector request failed");
+        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, reason, "connector request failed");
     }
 
     async fn send(
@@ -982,7 +982,7 @@ impl Drop for MappingProblems<'_> {
             // messages and paths can contain values from the upstream response.
             tracing::debug!(target: targets::GRAPHQL_EXECUTION,
                 subgraph = %self.executor.subgraph,
-                source = self.executor.source.as_ref().map(|source| source.name.as_str()),
+                connector_source = self.executor.source.as_ref().map(|source| source.name.as_str()),
                 coordinate = %self.executor.coordinate,
                 phase = self.phase,
                 count = self.count,
