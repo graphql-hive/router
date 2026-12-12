@@ -341,21 +341,22 @@ fn method_shape(
 fn camel_shape(shape: OutputShape, deep: bool) -> OutputShape {
     use heck::ToLowerCamelCase;
     match shape {
-        Object(fields) => Object(
-            fields
-                .into_iter()
-                .map(|(key, value)| {
-                    (
-                        key.to_lower_camel_case(),
+        Object(fields) => {
+            let mut normalized = BTreeMap::new();
+            for (key, value) in fields {
+                normalized
+                    .entry(key.to_lower_camel_case())
+                    .and_modify(|shape| *shape = Unknown)
+                    .or_insert_with(|| {
                         if deep {
                             camel_shape(value, deep)
                         } else {
                             value
-                        },
-                    )
-                })
-                .collect(),
-        ),
+                        }
+                    });
+            }
+            Object(normalized)
+        }
         Array(item) if deep => Array(Box::new(camel_shape(*item, deep))),
         OneOf(shapes) => {
             OutputShape::alternatives(shapes.into_iter().map(|shape| camel_shape(shape, deep)))
