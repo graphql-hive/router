@@ -267,8 +267,17 @@ impl DemandControlRuntime {
                     compile_actual_subgraph_cost_plan(&document, root_type, supergraph_state),
                 );
             }
-            let estimated_expr =
+            let mut estimated_expr =
                 self.request_cost(program, request, &document, &kind, supergraph_state);
+            // entities under a field the client's @skip/@include leave out aren't asked for
+            if let RequestKind::Entities(aliases) = &request.kind {
+                if let Some(groups) = entity_groups(program, doc, operation_name, aliases) {
+                    estimated_expr = CostExpr::AnyOf {
+                        groups,
+                        expr: Box::new(estimated_expr),
+                    };
+                }
+            }
             nodes.push(FormulaPlanNode::Fetch(FormulaFetchNode {
                 service_name: request.sg_name.to_string(),
                 estimated_expr,
@@ -331,6 +340,117 @@ impl DemandControlRuntime {
         let expr = router_vars(program, cost(items));
         when_cost(program, &request.when, expr)
     }
+}
+
+/// When entities of `aliases` can be there at all: any way the client's operation reaches one of
+/// their paths, each with the @skip/@include of the fields and fragments on the way. `None`:
+/// always (a path with no conditions, or one we can't follow).
+fn entity_groups(
+    program: &Program,
+    doc: &Doc,
+    operation_name: Option<&str>,
+    aliases: &[crate::fast_exec::program::Alias],
+) -> Option<Vec<ConditionGroup>> {
+    let op = match operation_name {
+        Some(name) => doc.ops.iter().find(|op| op.name == Some(name))?,
+        None => doc.ops.first()?,
+    };
+    let mut out = Vec::new();
+    for path in aliases.iter().flat_map(|a| a.paths.iter()) {
+        let mut keys = Vec::with_capacity(path.len());
+        let mut class = program.root_class;
+        for step in path.iter() {
+            let key = program
+                .classes
+                .get(class as usize)?
+                .keys
+                .get(step.field as usize)?;
+            keys.push(key.name());
+            class = key.child;
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        let found = out.len();
+        path_groups(
+            doc,
+            op.set,
+            &keys,
+            &mut (Vec::new(), Vec::new()),
+            &mut out,
+            0,
+        );
+        if out.len() == found {
+            return None; // a path the client's text doesn't spell (a planner alias): always
+        }
+    }
+    crate::query_planner::planner::plan_nodes::any_of(out)
+}
+
+/// Every way `set` reaches `keys`, as the conditions on the way (`entity_groups`)
+fn path_groups<'d>(
+    doc: &'d Doc<'d>,
+    set: doc::Range,
+    keys: &[&str],
+    on: &mut (Vec<String>, Vec<String>),
+    out: &mut Vec<ConditionGroup>,
+    depth: u32,
+) {
+    // validated: no fragment cycles, but stay bounded anyway
+    if depth > 256 {
+        return;
+    }
+    for &sel in doc.set(set) {
+        let mark = (on.0.len(), on.1.len());
+        if !push_conds(doc, doc.sel_dirs(sel), on) {
+            on.0.truncate(mark.0);
+            on.1.truncate(mark.1);
+            continue;
+        }
+        match sel {
+            doc::Sel::Field(i) => {
+                let f = &doc.fields[i as usize];
+                if f.alias.unwrap_or(f.name) == keys[0] {
+                    match keys.len() {
+                        1 => out.extend(ConditionGroup::new(on.0.clone(), on.1.clone())),
+                        _ => path_groups(doc, f.set, &keys[1..], on, out, depth + 1),
+                    }
+                }
+            }
+            doc::Sel::Inline(i) => {
+                path_groups(doc, doc.inlines[i as usize].set, keys, on, out, depth + 1)
+            }
+            doc::Sel::Spread(i) => {
+                let name = doc.spreads[i as usize].name;
+                if let Some(fr) = doc.frags.iter().find(|fr| fr.name == name) {
+                    path_groups(doc, fr.set, keys, on, out, depth + 1);
+                }
+            }
+        }
+        on.0.truncate(mark.0);
+        on.1.truncate(mark.1);
+    }
+}
+
+/// `@include`/`@skip` of a selection into `on`; `false` when a literal one leaves it out
+fn push_conds(doc: &Doc, dirs: &[doc::Dir], on: &mut (Vec<String>, Vec<String>)) -> bool {
+    for dir in dirs {
+        let include = match dir.name {
+            "include" => true,
+            "skip" => false,
+            _ => continue,
+        };
+        let Some(arg) = doc.args(dir.args).iter().find(|a| a.name == "if") else {
+            continue;
+        };
+        match &arg.value {
+            doc::Value::Var(v) if include => on.0.push(v.to_string()),
+            doc::Value::Var(v) => on.1.push(v.to_string()),
+            doc::Value::Bool(b) if *b != include => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// A request's text reads the router's own variables in `@include`/`@skip` too, the client
