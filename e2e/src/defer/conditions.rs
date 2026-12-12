@@ -112,11 +112,11 @@ async fn if_true_defers() {
     assert_snapshot!(d, @r#"
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein","reviews":[{"id":"1","product":{"upc":"1","shippingEstimate":50}},{"id":"2","product":{"upc":"1","shippingEstimate":50}}]}}],"completed":[{"id":"0"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{id __typename}}
-    inventory: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{shippingEstimate}}} {"representations":[{"__typename":"Product","upc":"1","price":899,"weight":100}]}
-    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{price weight}}} {"representations":[{"__typename":"Product","upc":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($__none_0:Boolean!){me{id ...on User @include(if:$__none_0){...on User{name __typename id}} __typename}} {"__none_0":false}
+    accounts: query($representations:[_Any!]!,$__none_1:Boolean!){_entities(representations:$representations){...on User{...on User @include(if:$__none_1){name}}}} {"__none_1":true,"representations":[{"__typename":"User","id":"1"}]}
+    inventory: query($representations:[_Any!]!,$__none_1:Boolean!){_entities(representations:$representations){...on Product{...on Product @include(if:$__none_1){shippingEstimate}}}} {"__none_1":true,"representations":[{"__typename":"Product","upc":"1","price":899,"weight":100}]}
+    products: query($representations:[_Any!]!,$__none_1:Boolean!){_entities(representations:$representations){...on Product{...on Product @include(if:$__none_1){price weight}}}} {"__none_1":true,"representations":[{"__typename":"Product","upc":"1"}]}
+    reviews: query($representations:[_Any!]!,$__none_1:Boolean!){_entities(representations:$representations){...on User{...on User @include(if:$__none_1){reviews{id product{upc __typename}}}}}} {"__none_1":true,"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -205,19 +205,19 @@ async fn missing_if_variable_defers() {
     assert_snapshot!(on.text, @r#"
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein","username":"urigo"}}],"completed":[{"id":"0"}]}
-    accounts: query($_d0:Boolean!){me{id ...on User @skip(if: $_d0){name username} ...on User @include(if: $_d0){__typename id}}} {"_d0":true}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($__none_0:Boolean!){me{id ...on User @include(if:$__none_0){...on User{name username}} __typename}} {"__none_0":false}
+    accounts: query($representations:[_Any!]!,$__none_1:Boolean!){_entities(representations:$representations){...on User{...on User @include(if:$__none_1){name username}}}} {"__none_1":true,"representations":[{"__typename":"User","id":"1"}]}
     "#);
     // `if` defaults to `true`, so a variable that isn't sent means deferred
     let missing = setup.send(query, None).await;
     assert_snapshot!(missing.text, @r#"
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein","username":"urigo"}}],"completed":[{"id":"0"}]}
-    accounts: query($_d0:Boolean!){me{id ...on User @skip(if: $_d0){name username} ...on User @include(if: $_d0){__typename id}}} {"_d0":false}
-    accounts: query($_d0:Boolean!){me{id ...on User @skip(if: $_d0){name username} ...on User @include(if: $_d0){__typename id}}} {"_d0":true}
-    accounts: query($_d0:Boolean!){me{id ...on User @skip(if: $_d0){name username} ...on User @include(if: $_d0){__typename id}}} {"_d0":true}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($__none_0:Boolean!){me{id ...on User @include(if:$__none_0){...on User{name username}} __typename}} {"__none_0":false}
+    accounts: query($__none_0:Boolean!){me{id ...on User @include(if:$__none_0){...on User{name username}} __typename}} {"__none_0":false}
+    accounts: query($__none_0:Boolean!){me{id ...on User @include(if:$__none_0){...on User{name username}} __typename}} {"__none_0":true}
+    accounts: query($representations:[_Any!]!,$__none_1:Boolean!){_entities(representations:$representations){...on User{...on User @include(if:$__none_1){name username}}}} {"__none_1":true,"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!,$__none_1:Boolean!){_entities(representations:$representations){...on User{...on User @include(if:$__none_1){name username}}}} {"__none_1":true,"representations":[{"__typename":"User","id":"1"}]}
     "#);
     let (content_type, body) = setup
         .send_raw(
@@ -258,8 +258,8 @@ async fn if_variable_default_applies() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"],"label":"name"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":"Uri Goldshtein"}}],"completed":[{"id":"0"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{id __typename}}
+    accounts: query($__none_0:Boolean!){me{id ...on User @include(if:$__none_0){...on User{name}} __typename}} {"__none_0":false}
+    accounts: query($representations:[_Any!]!,$__none_1:Boolean!){_entities(representations:$representations){...on User{...on User @include(if:$__none_1){name}}}} {"__none_1":true,"representations":[{"__typename":"User","id":"1"}]}
     "#);
     // `if: false` gives a plain response, so a client that only takes multipart should still
     // get one it can read

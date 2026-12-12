@@ -261,7 +261,7 @@ async fn me_defer_duplicate_selection() {
     assert_snapshot!(d.text, @r#"
     {"data":{"me":{"id":"1","name":"Uri Goldshtein","reviews":[{"id":"1","product":{"upc":"1","name":"Table"}},{"id":"2","product":{"upc":"1","name":"Table"}}]}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"username":"urigo"}}],"completed":[{"id":"0"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name username}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{username}}} {"representations":[{"__typename":"User","id":"1"}]}
     accounts: {me{id name __typename}}
     products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","upc":"1"}]}
     reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{id product{upc __typename}}}}} {"representations":[{"__typename":"User","id":"1"}]}

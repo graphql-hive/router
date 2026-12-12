@@ -699,12 +699,27 @@ fn defer_with_multiple_conditions_and_labels() -> Result<(), Box<dyn Error>> {
       fetch               after
       [0] Subgraph1       -
       [1] Subgraph2       [0]
-      [2] Subgraph1       [0]
-      [3] Subgraph3       [2]
+      [2] Subgraph3       [0]
+      [3] Subgraph1       [0]
+      [4] Subgraph2       [0]
+      [5] Subgraph3       [0]
+      [6] Subgraph3       [3]
 
     [0] Subgraph1
       out
-        { t { x __typename id } }
+        {
+          t {
+            x
+            ... on T @include(if: $__none_0) { ... on T { __typename id } }
+            ... on T @include(if: $__none_2) {
+              ... on T {
+                u { a ... on U @include(if: $__none_0) { ... on U { __typename id } } __typename id }
+              }
+            }
+            __typename
+            id
+          }
+        }
 
     [1] Subgraph2   after [0]
       defer
@@ -714,27 +729,67 @@ fn defer_with_multiple_conditions_and_labels() -> Result<(), Box<dyn Error>> {
       in
         ... on T { __typename id }
       out
-        ... on T { y }
+        ... on T { ... on T @include(if: $__none_1) { y } }
 
-    [2] Subgraph1   after [0]
+    [2] Subgraph3   after [0]
       defer
-        [1] at t
-      merge
-        t
-      in
-        ... on T { __typename id }
-      out
-        ... on T { u { a __typename id } }
-
-    [3] Subgraph3   after [2]
-      defer
-        [2] at t.u
+        [1] at t.u
       merge
         t.u
       in
         ... on U { __typename id }
       out
-        ... on U { b }
+        ... on U {
+          ... on U @include(if: $__none_2) { ... on U { ... on U @include(if: $__none_1) { ..._u38 } } }
+          ... on U @include(if: $__none_3) { ... on U @include(if: $__none_1) { ..._u38 } }
+        }
+        fragment _u38 on U { b }
+
+    [3] Subgraph1   after [0]
+      defer
+        [2] at t
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T {
+          ... on T @include(if: $__none_3) {
+            u { a ... on U @include(if: $__none_0) { ... on U { __typename id } } __typename id }
+          }
+        }
+
+    [4] Subgraph2   after [0]
+      merge
+        t
+      in
+        ... on T { __typename id }
+      out
+        ... on T { ... on T @include(if: $__none_0) { ... on T { y } } }
+
+    [5] Subgraph3   after [0]
+      merge
+        t.u
+      in
+        ... on U { __typename id }
+      out
+        ... on U {
+          ... on U @include(if: $__none_2) {
+            ... on U { ... on U @include(if: $__none_0) { ... on U { b } } }
+          }
+        }
+
+    [6] Subgraph3   after [3]
+      defer
+        [2] at t
+      merge
+        t.u
+      in
+        ... on U { __typename id }
+      out
+        ... on U {
+          ... on U @include(if: $__none_3) { ... on U @include(if: $__none_0) { ... on U { b } } }
+        }
     ");
     Ok(())
 }

@@ -673,6 +673,9 @@ pub struct Plan<'s, 'o> {
     apart_owner: u32,
     /// the selection set `walk_set` is in (`fetch_real` looks at the fields next to it)
     cur_set: u32,
+    /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
+    defer_off: u32,
+    defer_ifs: bool,
     pub defers: Vec<Defer>,
     /// (inline fragment, plain path) -> block; (block, subgraph, path) -> fetch
     defer_ids: FxMap<(u32, u32), u32>,
@@ -789,6 +792,8 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         apart_at: Vec::new(),
         apart_owner: NONE,
         cur_set: NONE,
+        defer_off: NONE,
+        defer_ifs: false,
     };
     if !p.ctx_sels.is_empty() {
         p.mark_ctx_sets();
@@ -1320,6 +1325,11 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.mut_keys[i].2.push((fetch, n, dirs));
         }
         self.mut_keys[i].1.push(mine);
+    }
+
+    /// Was a `... @defer(if: $v)` walked both ways (`defer_if`)?
+    pub fn has_defer_if(&self) -> bool {
+        self.defer_ifs
     }
 
     /// The `nones` entry for `atoms`, shared by equal ones
@@ -2449,8 +2459,14 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     fn walk_inline(&mut self, c: Ctx, iid: u32) {
         let inl = &self.op.inlines[iid as usize];
-        let deferred = inl.dirs.0 != inl.dirs.1 && self.deferrable(c, inl.dirs);
-        let c = if deferred { Ctx { defer: iid, ..c } } else { c };
+        let deferred =
+            inl.dirs.0 != inl.dirs.1 && self.defer_off != iid && self.deferrable(c, inl.dirs);
+        let c = if deferred {
+            let c = self.defer_if(c, iid, inl.dirs, |p, c| p.walk_inline(c, iid));
+            Ctx { defer: iid, ..c }
+        } else {
+            c
+        };
         let conds = if inl.dirs.0 == inl.dirs.1 || deferred && self.bare_defer(inl.dirs) {
             c.conds
         } else {
@@ -2540,6 +2556,30 @@ impl<'s, 'o> Plan<'s, 'o> {
             && c.ty != s.subscription
     }
 
+    /// `... @defer(if: $v)`: walked once more, not deferred, into the first part on unless `$v`
+    /// (`walk`), and the deferred copy goes on under on unless `!$v`: the same request runs
+    /// whichever way `$v` goes, never both
+    #[cold]
+    #[inline(never)]
+    fn defer_if(&mut self, c: Ctx, id: u32, dirs: Span, walk: impl Fn(&mut Self, Ctx)) -> Ctx {
+        let Some((_, Some(v))) = crate::fast_exec::program::defer_dir(self.op.text(dirs)) else {
+            return c;
+        };
+        self.defer_ifs = true;
+        let atom = |want| cond::Atom { var: v, want };
+        let (off, on) = (
+            self.none_of(vec![atom(true)]),
+            self.none_of(vec![atom(false)]),
+        );
+        let prev = std::mem::replace(&mut self.defer_off, id);
+        let node = self.find_or_add(c.node, PKind::NoneOf(off));
+        let conds = self.push_cond((NONE, off), c.conds);
+        walk(self, Ctx { node, conds, ..c });
+        self.defer_off = prev;
+        let conds = self.push_cond((NONE, on), c.conds);
+        Ctx { conds, ..c }
+    }
+
     /// Only `@defer` on it, without `if: false`
     fn bare_defer(&self, dirs: Span) -> bool {
         crate::fast_exec::program::bare_defer(self.op.text(dirs))
@@ -2605,7 +2645,21 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[cold]
     #[inline(never)]
     fn forced(&self, c: Ctx, fid: u32, fd: u32) -> bool {
-        c.defer != NONE && !self.stays(c, fid, fd) && self.key_here(c, c.ty, c.sg).is_some()
+        c.defer != NONE
+            && !self.stays(c, fid, fd)
+            && !self.has_here(c.node, fid)
+            && self.key_here(c, c.ty, c.sg).is_some()
+    }
+
+    /// Does `node` hold field `fid` already, its whole selection the same (written outside a
+    /// `... @defer` before it)? Then the deferred copy is in the first part anyway.
+    // ponytail: only one written before the fragment; one after it is fetched twice
+    fn has_here(&self, node: u32, fid: u32) -> bool {
+        let full = self.op.fields[fid as usize].full;
+        self.children(node).any(|n| {
+            matches!(self.nodes[n as usize].kind,
+                PKind::Field(x) if self.op.fields[x as usize].full == full)
+        })
     }
 
     /// A spread in a `... @defer` fragment (or deferred itself): its body is
@@ -2778,8 +2832,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         if t != c.ty && s.is_iobj(c.ty, c.sg) {
             return self.fetch_real(c, sid | SPR);
         }
-        let deferred = sp.dirs.0 != sp.dirs.1 && self.deferrable(c, sp.dirs);
+        let deferred =
+            sp.dirs.0 != sp.dirs.1 && self.defer_off != sid | SPR && self.deferrable(c, sp.dirs);
         let c = if deferred {
+            let c = self.defer_if(c, sid | SPR, sp.dirs, |p, c| p.walk_spread(c, sid));
             Ctx {
                 defer: sid | SPR,
                 ..c
@@ -6971,6 +7027,10 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     fn find_cond(&mut self, parent: u32, span: Span) -> u32 {
+        // (NONE, k): a `PKind::NoneOf(k)` (`defer_if`)
+        if span.0 == NONE {
+            return self.find_or_add(parent, PKind::NoneOf(span.1));
+        }
         let text = self.op.text(span);
         let mut c = self.nodes[parent as usize].first;
         while c != NONE {

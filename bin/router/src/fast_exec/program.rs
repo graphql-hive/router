@@ -1004,6 +1004,18 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .collect::<Vec<_>>();
         // the router's own, right after: the printer numbers them so
         let mut vars = vars;
+        // a `@defer(if: $v)` defers unless `$v` says false: not sent means true
+        if p.has_defer_if() {
+            let dirs = op.inlines.iter().map(|i| i.dirs);
+            for d in dirs.chain(op.spreads.iter().map(|sp| sp.dirs)) {
+                let Some((_, Some(v))) = defer_dir(op.text(d)) else {
+                    continue;
+                };
+                if let Some(var) = vars.iter_mut().find(|x| &*x.name == v) {
+                    var.default_bool.get_or_insert(true);
+                }
+            }
+        }
         for (k, atoms) in p.nones.iter().enumerate() {
             let id = |name: &str| {
                 let at = op
