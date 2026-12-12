@@ -80,7 +80,7 @@ Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forw
 - A connector that returns an interface or union must map `__typename` in its `selection` when the operation needs the concrete type. Otherwise the object is `null` and the error names the connector and the possible types.
 - A source `baseURL` may come entirely from configuration, for example `baseURL: "{$env.CATALOG_URL}"`. The value must be an absolute `http` or `https` URL.
 - `$this` fields read only by `isSuccess` or `errors` mappings are not fetched for the connector. Select them in the operation or read them in `selection`.
-- The circuit breaker counts network failures, timeouts, configured status codes and undecodable response bodies.
+- Each connector has its own circuit breaker, configured by `traffic_shaping.all.circuit_breaker`. It counts network failures, timeouts, configured status codes and undecodable response bodies.
 - Request budgets count every HTTP request of one operation, including all `@defer` parts. For subscriptions the budget starts over on each event.
 - Identical requests from concurrent operations are not deduplicated.
 
@@ -95,7 +95,7 @@ Errors carry the name of the connector subgraph in `extensions.service`, so `err
 | `CONNECTOR_RESPONSE_INVALID` | The response body could not be decoded, or an abstract result has no usable `__typename`. |
 | `CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED` | The body is larger than `http_max_response_size`. |
 | `REQUEST_LIMIT_EXCEEDED` | The operation used up its request budget for the source. |
-| `REQUEST_CIRCUIT_BREAKER_OPEN` | The circuit breaker for the subgraph is open. |
+| `REQUEST_CIRCUIT_BREAKER_OPEN` | The circuit breaker of the connector is open. |
 | `GATEWAY_TIMEOUT` | The request timed out. |
 | `CONNECTOR_SUBSCRIPTION_UNSUPPORTED` | A subscription field is backed by a connector. |
 
