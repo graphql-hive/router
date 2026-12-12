@@ -526,7 +526,19 @@ impl ConnectLink {
             "v0.2" => ConnectVersion::V0_2,
             "v0.3" => ConnectVersion::V0_3,
             "v0.4" => ConnectVersion::V0_4,
-            _ => return Err(format!("unsupported connect version {version}")),
+            // the link url is operator text, only echo it when it looks like a version
+            _ if version
+                .strip_prefix('v')
+                .and_then(|version| version.split_once('.'))
+                .is_some_and(|(major, minor)| {
+                    [major, minor]
+                        .iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                }) =>
+            {
+                return Err(format!("unsupported connect version {version}"))
+            }
+            _ => return Err("unsupported connect version".into()),
         };
         let namespace = match argument(args, "as") {
             None | Some(Value::Null) => "connect",
@@ -816,7 +828,16 @@ fn decode_args<T: DeserializeOwned>(directive: &Directive<'_, String>) -> Result
     if !matches!(args, Value::Object(_)) {
         return Err("args must be an object".into());
     }
-    serde_json::from_value(graphql_value_to_json(args)?).map_err(|error| error.to_string())
+    serde_json::from_value(graphql_value_to_json(args)?).map_err(|error| {
+        let error = error.to_string();
+        // type, value and variant errors quote the offending value, keep only what was expected
+        match error.rsplit_once(", expected ") {
+            Some((found, expected)) if !found.starts_with("unknown field") => {
+                format!("invalid value, expected {expected}")
+            }
+            _ => error,
+        }
+    })
 }
 
 fn graphql_value_to_json(value: &Literal<'_>) -> Result<serde_json::Value, String> {

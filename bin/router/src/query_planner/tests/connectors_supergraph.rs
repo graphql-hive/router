@@ -1620,7 +1620,19 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
             "connect/v0.2",
             "connect/v0.5",
             "schema @link(connect) (status)",
+            "unsupported connect version v0.5",
+        ),
+        (
+            "connect/v0.2",
+            "connect/v0.2?key=private-marker",
+            "schema @link(connect) (status)",
             "unsupported connect version",
+        ),
+        (
+            "maxSize: 25",
+            r#"maxSize: "private-marker, expected nothing""#,
+            "Observation",
+            "invalid value, expected i32",
         ),
     ] {
         assert!(catalog.contains(valid), "missing fixture value {valid}");
@@ -1633,5 +1645,6 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
             error.contains(coordinate) && error.contains(reason),
             "{error}"
         );
+        assert!(!error.contains("private-marker"), "{error}");
     }
 }
