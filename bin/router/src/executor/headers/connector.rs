@@ -10,6 +10,7 @@ use super::{
         build_header_name, build_header_value, materialize_match_spec, HeaderMatchSpecResult,
         HeaderRuleCompiler,
     },
+    errors::HeaderRuleCompileError,
     expression::vrl_value_to_header_value,
     plan::{RequestHeaderRule, RequestInsertExpression, RequestInsertStatic},
     request::RequestExpressionContext,
@@ -31,26 +32,27 @@ enum Rule {
 impl ConnectorHeaderRule {
     pub(in crate::executor) fn compile(
         rule: &config::RequestHeaderRule,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, HeaderRuleCompileError> {
         let rule = match rule {
             config::RequestHeaderRule::Propagate(rule) => {
-                let filter = materialize_match_spec(&rule.spec, None, None)
-                    .map_err(|_| "invalid connector propagation match")?;
-                let rename = rule
-                    .rename
-                    .as_deref()
-                    .map(build_header_name)
-                    .transpose()
-                    .map_err(|_| "invalid connector propagation destination")?;
+                let filter = materialize_match_spec(&rule.spec, None, None)?;
+                let rename = rule.rename.as_deref().map(build_header_name).transpose()?;
                 if rename.as_ref().is_some_and(is_reserved_for_propagation) {
-                    return Err("connector propagation destination is reserved");
+                    return Err(HeaderRuleCompileError::ConnectorPropagationDestinationReserved);
                 }
-                let fallback = rule.default.as_ref().map(|value| {
-                    let name = rename.as_ref().or_else(|| filter.single_name()).filter(|name| !is_reserved_for_propagation(name)).ok_or("connector propagation default needs a single named header or a rename")?;
-                    let value = build_header_value(name.as_str(), value)
-                        .map_err(|_| "invalid connector propagation default")?;
-                    Ok::<_, &'static str>((name.clone(), value))
-                }).transpose()?;
+                let fallback = rule
+                    .default
+                    .as_ref()
+                    .map(|value| {
+                        let name = rename
+                            .as_ref()
+                            .or_else(|| filter.single_name())
+                            .filter(|name| !is_reserved_for_propagation(name))
+                            .ok_or(HeaderRuleCompileError::ConnectorInvalidDefault)?;
+                        let value = build_header_value(name.as_str(), value)?;
+                        Ok::<_, HeaderRuleCompileError>((name.clone(), value))
+                    })
+                    .transpose()?;
                 Rule::Propagate {
                     filter,
                     rename,
@@ -58,23 +60,19 @@ impl ConnectorHeaderRule {
                 }
             }
             config::RequestHeaderRule::Remove(rule) => {
-                let filter = materialize_match_spec(&rule.spec, None, None)
-                    .map_err(|_| "invalid connector removal match")?;
-                Rule::Remove(filter)
+                Rule::Remove(materialize_match_spec(&rule.spec, None, None)?)
             }
             config::RequestHeaderRule::Insert(config) => {
-                let name = build_header_name(&config.name)
-                    .map_err(|_| "invalid connector insertion destination")?;
+                let name = build_header_name(&config.name)?;
                 if is_transport_header(&name) {
-                    return Err("connector insertion destination is reserved");
+                    return Err(HeaderRuleCompileError::ConnectorInsertionDestinationReserved);
                 }
                 let mut actions = Vec::new();
-                rule.compile(&mut actions)
-                    .map_err(|_| "invalid connector header insertion")?;
+                rule.compile(&mut actions)?;
                 match actions.pop() {
                     Some(RequestHeaderRule::InsertStatic(rule)) => Rule::InsertStatic(rule),
                     Some(RequestHeaderRule::InsertExpression(rule)) => Rule::InsertExpression(rule),
-                    _ => return Err("invalid connector header insertion"),
+                    _ => return Err(HeaderRuleCompileError::ConnectorInvalidInsertion),
                 }
             }
         };
@@ -142,4 +140,28 @@ impl ConnectorHeaderRule {
 
 fn is_reserved_for_propagation(name: &HeaderName) -> bool {
     is_transport_header(name) || *name == header::CONTENT_TYPE || *name == header::ACCEPT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connector_propagation_error_includes_invalid_regex_and_cause() {
+        let pattern = "^x-broken[";
+        let rule = config::RequestHeaderRule::Propagate(config::RequestPropagateRule {
+            spec: config::MatchSpec {
+                matching: Some(config::OneOrMany::One(pattern.into())),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let Err(err) = ConnectorHeaderRule::compile(&rule) else {
+            panic!("malformed regex unexpectedly compiled");
+        };
+        let message = err.to_string();
+        assert!(message.contains(pattern), "{message}");
+        assert!(message.contains("unclosed character class"), "{message}");
+    }
 }
