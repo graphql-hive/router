@@ -285,7 +285,7 @@ impl RouterSupergraphRuntime {
             );
         for (setting, key) in configured_sources {
             if !declared_sources.contains(key) {
-                warn!(target: targets::SUPERGRAPH, setting, source = key, "configuration refers to a connector source absent from the selected supergraph");
+                warn!(target: targets::SUPERGRAPH, setting, source_key = key, "configuration refers to a connector source absent from the selected supergraph");
             }
         }
         if let Some(defs) = connectors {

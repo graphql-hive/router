@@ -70,7 +70,7 @@ async fn should_warn_only_once_per_ignored_setting_and_name() {
             .iter()
             .filter(|log| {
                 log.get("setting").is_some_and(|value| value == section)
-                    && ["subgraph", "source"]
+                    && ["subgraph", "source_key"]
                         .iter()
                         .any(|key| log.get(*key).is_some_and(|value| value == name))
             })
