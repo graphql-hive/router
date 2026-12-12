@@ -2849,10 +2849,13 @@ pub(crate) fn cond_defer(text: &str) -> bool {
     defer_args(text).is_some_and(|(.., conds)| conds)
 }
 
-/// `@defer`'s label and `if` variable, whether it's the only directive in
-/// `text`, and whether the others are all `@skip` / `@include`. None: no `@defer`, or `if: false`. Read token by token: a label may
+/// `@defer`'s label and `if` variable, whether it's the only directive, and whether the
+/// others are all `@skip` / `@include`
+type DeferArgs<'a> = (Option<Box<str>>, Option<&'a str>, bool, bool);
+
+/// `DeferArgs` of `text`. None: no `@defer`, or `if: false`. Read token by token: a label may
 /// hold anything, `null` included.
-fn defer_args(text: &str) -> Option<(Option<Box<str>>, Option<&str>, bool, bool)> {
+fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
     use graphql_tools::lex::{Lex, Tk};
     let mut lx = Lex::new(text);
     let mut dirs = 0;
