@@ -4,6 +4,7 @@ mod request;
 mod response;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, LazyLock, OnceLock},
     time::Duration,
@@ -640,7 +641,7 @@ impl ConnectorExecutor {
             },
         )
         .map_err(|err| {
-            self.log_failure(ConnectorFailure::Request, Some(&err));
+            self.log_failure(ConnectorFailure::Request, None, Some(&err));
             failure(ConnectorFailure::Request, None)
         })?;
         drop(problems);
@@ -673,6 +674,11 @@ impl ConnectorExecutor {
             .is_success
             .as_ref()
             .or_else(|| source.and_then(|source| source.is_success.as_ref()));
+        let reason = if success.is_some() {
+            "is_success"
+        } else {
+            "http_status"
+        };
         let success = success.map_or_else(
             || parts.status.is_success(),
             |selection| match selection.apply(&data, &vars, &mut problems.count) {
@@ -689,6 +695,7 @@ impl ConnectorExecutor {
                 .apply(&data, &vars, &mut problems.count)
                 .unwrap_or(Value::Null))
         } else {
+            tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = source.map(|source| source.name.as_str()), coordinate = %self.coordinate, http_status = status, reason, "connector response rejected");
             Err(Box::new(self.failure(
                 ConnectorFailure::Status,
                 Some((status, &data, &vars)),
@@ -697,8 +704,13 @@ impl ConnectorExecutor {
         }
     }
 
-    fn log_failure(&self, failure: ConnectorFailure, reason: Option<&str>) {
-        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, reason, "connector request failed");
+    fn log_failure(
+        &self,
+        failure: ConnectorFailure,
+        http_status: Option<u16>,
+        reason: Option<&str>,
+    ) {
+        tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = self.source.as_ref().map(|source| source.name.as_str()), coordinate = %self.coordinate, ?failure, http_status, reason, "connector request failed");
     }
 
     async fn send(
@@ -706,8 +718,8 @@ impl ConnectorExecutor {
         mut request: Request<Full<Bytes>>,
         timeout: Option<Duration>,
     ) -> Result<(Parts, Value), (ConnectorFailure, Option<u16>)> {
-        let fail = |kind, status| {
-            self.log_failure(kind, None);
+        let fail = |kind, status, reason| {
+            self.log_failure(kind, status, reason);
             (kind, status)
         };
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
@@ -737,9 +749,9 @@ impl ConnectorExecutor {
                 .slot_wait_attributed(&self.subgraph, authority);
             let (_permit, _) = acquire_slot(slot.as_deref(), remaining(), &wait)
                 .await
-                .map_err(|_| fail(ConnectorFailure::SlotTimeout, None))?;
+                .map_err(|_| fail(ConnectorFailure::SlotTimeout, None, None))?;
             if remaining().is_some_and(|time| time.is_zero()) {
-                return Err(fail(ConnectorFailure::SlotTimeout, None));
+                return Err(fail(ConnectorFailure::SlotTimeout, None, None));
             }
             let source = self.source.as_ref().map(|source| source.name.as_str());
             let span = HttpClientRequestSpan::for_connector(
@@ -771,18 +783,29 @@ impl ConnectorExecutor {
                         .client
                         .request(request, remaining())
                         .await
-                        .map_err(|_| fail(ConnectorFailure::Timeout, None))?
+                        .map_err(|_| {
+                            fail(ConnectorFailure::Timeout, None, Some("request_timeout"))
+                        })?
                         .map_err(|err| {
                             // the client error only names its kind, the cause chain tells dns from tls
                             // from refused. none of it carries the url or headers
-                            let reason = std::iter::successors(
-                                Some(&err as &dyn std::error::Error),
-                                |err| err.source(),
-                            )
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(": ");
-                            self.log_failure(ConnectorFailure::Transport, Some(&reason));
+                            // but tls name errors quote the host, so dynamic origins get a fixed reason
+                            let reason = if self.static_origin {
+                                Cow::Owned(
+                                    std::iter::successors(
+                                        Some(&err as &dyn std::error::Error),
+                                        |err| err.source(),
+                                    )
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(": "),
+                                )
+                            } else if err.is_connect() {
+                                Cow::Borrowed("connect_failed")
+                            } else {
+                                Cow::Borrowed("send_failed")
+                            };
+                            self.log_failure(ConnectorFailure::Transport, None, Some(&reason));
                             (ConnectorFailure::Transport, None)
                         })?;
                     let (parts, body) = response.into_parts();
@@ -802,7 +825,7 @@ impl ConnectorExecutor {
                         deadline,
                     )
                     .await
-                    .map_err(|kind| fail(kind, Some(status)))?;
+                    .map_err(|(kind, reason)| fail(kind, Some(status), Some(reason)))?;
                     Ok::<_, (ConnectorFailure, Option<u16>)>((parts, bytes, size))
                 }
                 .await;
@@ -837,9 +860,10 @@ impl ConnectorExecutor {
             // decode inside the breaker so garbage bodies count as failures
             let (parts, bytes) = result?;
             let data = response::decode(&parts.headers, &bytes).map_err(|(reason, position)| {
+                let http_status = parts.status.as_u16();
                 let (line, column) = position.map(|[line, column]| (line, column)).unzip();
-                tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = source, coordinate = %self.coordinate, failure = ?ConnectorFailure::Response, reason, line, column, "connector request failed");
-                (ConnectorFailure::Response, Some(parts.status.as_u16()))
+                tracing::debug!(target: targets::GRAPHQL_EXECUTION, subgraph = %self.subgraph, connector_source = source, coordinate = %self.coordinate, failure = ?ConnectorFailure::Response, http_status, reason, line, column, "connector request failed");
+                (ConnectorFailure::Response, Some(http_status))
             })?;
             Ok((parts, data))
         };
@@ -875,7 +899,7 @@ impl ConnectorExecutor {
                 }
                 Ok(Err(recloser::Error::Rejected)) => {
                     metrics.count_short_circuit(&self.subgraph);
-                    Err(fail(ConnectorFailure::CircuitOpen, None))
+                    Err(fail(ConnectorFailure::CircuitOpen, None, None))
                 }
             }
         } else {
