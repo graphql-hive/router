@@ -1532,13 +1532,22 @@ fn finish_capture_from_subgraph_result(
     transport_duration: Duration,
     response_result: &Result<SubgraphResponse<'_>, SubgraphExecutorError>,
 ) {
+    if capture.get().is_none() {
+        return;
+    }
     let error_code = response_result.as_ref().err().map(|err| err.error_code());
-    let graphql_response_status = if response_result.as_ref().is_ok_and(|response| {
-        response
-            .errors
+    // a body read later (`unparsed_body`) is looked into for `errors` here
+    let ok =
+        response_result
             .as_ref()
-            .is_none_or(|errors| errors.is_empty())
-    }) {
+            .is_ok_and(|response| match (&response.errors, &response.bytes) {
+                (Some(errors), _) => errors.is_empty(),
+                (None, Some(body)) => {
+                    !crate::executor::response::subgraph_response::has_errors(body)
+                }
+                (None, None) => true,
+            });
+    let graphql_response_status = if ok {
         GraphQLResponseStatus::Ok
     } else {
         GraphQLResponseStatus::Error

@@ -665,6 +665,61 @@ async fn test_otlp_http_client_semconv_metrics_for_subgraph_request() {
     );
 }
 
+/// A subgraph answering with GraphQL errors is an error response in the HTTP client metrics.
+#[ntex::test]
+async fn test_otlp_http_client_graphql_errors_set_error_status() {
+    let supergraph_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/issues/supergraph.non-null-root-field.graphql");
+
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.http_metrics_endpoint();
+
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {}
+
+          telemetry:
+            metrics:
+              exporters:
+                - kind: otlp
+                  endpoint: {}
+                  protocol: http
+                  interval: 30ms
+                  max_export_timeout: 2s
+                  temporality: cumulative
+      "#,
+            supergraph_path.to_str().unwrap(),
+            otlp_endpoint
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+
+    router
+        .send_graphql_request("{ nullableFieldThatErrors }", None, None)
+        .await;
+
+    wait_for_metrics_export().await;
+
+    let metrics = otlp_collector.metrics_view().await;
+    let attrs = [
+        (labels::HTTP_REQUEST_METHOD, "POST"),
+        (
+            labels::GRAPHQL_RESPONSE_STATUS,
+            values::GraphQLResponseStatus::Error.as_str(),
+        ),
+    ];
+    assert_histogram_count(&metrics, names::HTTP_CLIENT_REQUEST_DURATION, &attrs, 1);
+}
+
 /// Ensures every declared metric exposes its expected attribute keys on a non-happy path.
 ///
 /// We intentionally use a path where error labels may appear to validate the full catalog shape.

@@ -1027,6 +1027,21 @@ fn hex4(hex: &[u8]) -> Option<u16> {
         .and_then(|h| u16::from_str_radix(h, 16).ok())
 }
 
+/// Whether a response body has errors: a top-level `errors` list that isn't empty. A body
+/// without `"errors"` anywhere takes one memmem pass.
+pub fn has_errors(body: &[u8]) -> bool {
+    if memchr::memmem::find(body, b"\"errors\"").is_none() {
+        return false;
+    }
+    let mut found = false;
+    object_entries(body, |key, start, end| {
+        let value = &body[start as usize..end as usize];
+        let empty = value.iter().filter(|b| !b.is_ascii_whitespace()).eq(b"[]");
+        found |= key == b"errors" && value.first() == Some(&b'[') && !empty;
+    });
+    found
+}
+
 /// Calls `f(key, start, end)` for each entry of the JSON object `input` (the key without its
 /// quotes, the value's range). `None` when it isn't a valid object.
 pub fn object_entries(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
@@ -1090,6 +1105,16 @@ pub fn array_items(input: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
+
+    #[test]
+    fn has_errors_looks_at_top_level_errors() {
+        let has = |s: &str| super::has_errors(s.as_bytes());
+        assert!(has(r#"{"data":null,"errors":[{"message":"x"}]}"#));
+        assert!(!has(r#"{"data":{"a":1}}"#));
+        assert!(!has(r#"{"data":{"a":1},"errors":[ ]}"#));
+        assert!(!has(r#"{"data":{"errors":["x"]}}"#));
+        assert!(!has(r#"{"data":{"a":"\"errors\""}}"#));
+    }
 
     #[test]
     fn surrogate_escapes_come_in_pairs() {
