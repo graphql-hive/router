@@ -864,3 +864,27 @@ fn progressive_override_of_field_that_reenters_root() -> Result<(), Box<dyn Erro
 
     Ok(())
 }
+
+// a supergraph with a field set or graph we can't use is refused at load, not served broken
+#[test]
+fn broken_supergraph_is_refused() {
+    let sdl = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixture/tests/simple_overrides.supergraph.graphql"
+    ))
+    .unwrap();
+    let load = |text: String| {
+        crate::query_planner::planner::schema::load(Box::leak(text.into_boxed_str())).map(|_| ())
+    };
+    assert!(load(sdl.clone()).is_ok());
+    let key = r#"@join__type(graph: A, key: "id")"#;
+    assert!(sdl.contains(key));
+    // a key field the type doesn't have
+    assert!(load(sdl.replace(key, r#"@join__type(graph: A, key: "nope")"#)).is_err());
+    // a field set that doesn't parse
+    assert!(load(sdl.replace(key, r#"@join__type(graph: A, key: "id }")"#)).is_err());
+    // a graph that doesn't say where it is
+    let graph = r#"B @join__graph(name: "b", url: "")"#;
+    assert!(sdl.contains(graph));
+    assert!(load(sdl.replace(graph, "B")).is_err());
+}

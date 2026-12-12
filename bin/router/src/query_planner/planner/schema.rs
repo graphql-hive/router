@@ -302,7 +302,8 @@ struct Pending<'a> {
     members: Vec<(&'a str, TypeId, Sg)>,
     rets: Vec<(u32, &'a str)>,
     sg_rets: Vec<(u32, Sg, &'a str)>,
-    requires: Vec<(u32, Sg, &'a str)>,
+    /// (field, subgraph, field set, the field's type)
+    requires: Vec<(u32, Sg, &'a str, TypeId)>,
     provides: Vec<(u32, Sg, &'a str)>,
     ctx_args: Vec<(u32, Sg, &'a str)>,
     /// progressive override labels that are on; all others are off
@@ -357,6 +358,10 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
         while lx.tk == Tk::Name {
             let v = lx.name()?;
             parse_dirs(&mut lx, &mut dirs);
+            // every graph says where it is: one without is a broken supergraph
+            if !dirs.iter().any(|d| d.name == "join__graph") {
+                return Err(format!("graph {v} has no @join__graph"));
+            }
             let gname = dirs.iter().find_map(|d| d.args.name).unwrap_or(v);
             graph_ids.insert(v, s.sg_names.len() as Sg);
             s.sg_names.push(gname);
@@ -861,7 +866,7 @@ fn parse_fields<'a>(
             }
             if let Some(r) = d.args.requires {
                 flags |= F_REQUIRES;
-                p.requires.push((fid, g, r));
+                p.requires.push((fid, g, r, tid));
             }
             // fetched like a field with @requires (an entity fetch of its own)
             if let Some(c) = d.args.ctx_args {
@@ -926,6 +931,7 @@ fn finish<'a>(
     let mut multi = Vec::new();
     for (tid, g, k, resolvable) in p.keys {
         let sel = parse_key(s, k)?;
+        known_fields(s, tid, &sel)?;
         let keys = &mut s.types[tid as usize].keys;
         keys.push(Key {
             sg: g,
@@ -941,8 +947,9 @@ fn finish<'a>(
     for tid in multi {
         s.types[tid as usize].keys.sort_by_key(|k| k.sel.size());
     }
-    for (fid, g, r) in p.requires {
+    for (fid, g, r, tid) in p.requires {
         let sel = parse_key(s, r)?;
+        known_fields(s, tid, &sel)?;
         s.requires.insert((fid, g), sel);
     }
     for (fid, g, text) in p.ctx_args {
@@ -952,6 +959,9 @@ fn finish<'a>(
     }
     for (fid, g, r) in p.provides {
         let sel = parse_key(s, r)?;
+        // on the subgraph's own return type when it narrows the field's
+        let ret = s.sg_ret.get(&(fid, g)).copied();
+        known_fields(s, ret.unwrap_or(s.fields[fid as usize].ret), &sel)?;
         s.provides.insert((fid, g), sel);
     }
     s.iobjs = (0..s.types.len() as TypeId)
@@ -1027,7 +1037,34 @@ fn parse_field_set<'a>(s: &mut Schema<'a>, text: &'a str) -> Result<KeySel, Stri
         text
     };
     let mut lx = Lex::new(text);
-    parse_key_sel(s, &mut lx)
+    let sel = parse_key_sel(s, &mut lx)?;
+    // anything left is a field set we can't read: refused, not cut short
+    if lx.tk != Tk::Eof {
+        return Err(format!("malformed field set \"{text}\""));
+    }
+    Ok(sel)
+}
+
+/// Every field a key / @requires / @provides field set names is on its type: one that isn't
+/// is a broken supergraph, refused at load
+fn known_fields(s: &Schema<'_>, t: TypeId, sel: &KeySel) -> Result<(), String> {
+    for (n, sub) in &sel.fields {
+        if *n == s.typename {
+            continue;
+        }
+        let Some(f) = s.field(t, *n) else {
+            let ty = s.names.name(s.types[t as usize].name);
+            return Err(format!("field set names {ty}.{} which isn't there", s.names.name(*n)));
+        };
+        known_fields(s, s.fields[f as usize].ret, sub)?;
+    }
+    for (on, sub) in &sel.on {
+        let Some(&o) = s.type_of_name.get(on) else {
+            return Err(format!("field set names type {} which isn't there", s.names.name(*on)));
+        };
+        known_fields(s, o, sub)?;
+    }
+    Ok(())
 }
 
 fn parse_key_sel<'a>(s: &mut Schema<'a>, lx: &mut Lex<'a>) -> Result<KeySel, String> {
