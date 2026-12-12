@@ -421,7 +421,11 @@ mod subscriptions_e2e_tests {
             .start()
             .await;
 
-        for accept in ["text/event-stream", "multipart/mixed"] {
+        for accept in [
+            "text/event-stream",
+            "multipart/mixed",
+            r#"multipart/mixed;subscriptionSpec="1.0""#,
+        ] {
             let res = router
                 .send_graphql_request(
                     r#"
