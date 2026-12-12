@@ -321,8 +321,10 @@ impl RouterSupergraphRuntime {
                 };
                 warn!(
                     target: targets::SUPERGRAPH,
+                    subgraph = %synthetic.origin_name,
                     coordinate = %synthetic.coordinate,
-                    "connector mapping reads {headers} headers without a string literal key; the lookup will be empty unless the header is named elsewhere. Use a literal header name"
+                    headers,
+                    "connector mapping reads headers with a computed key"
                 );
             }
         }

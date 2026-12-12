@@ -15,34 +15,45 @@ fn replace_supergraph(path: &Path, sdl: String) {
 
 #[ntex::test]
 async fn should_warn_only_once_per_ignored_setting_and_name() {
+    let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
+    let sdl = include_str!(
+        "../../../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql"
+    );
+    let computed = sdl.replace(
+        "$request.headers.'x-input'",
+        "$request.headers->get($('x-input'))",
+    );
+    assert_ne!(computed, sdl);
+    fs::write(supergraph.path(), computed).unwrap();
     let router = TestRouter::builder()
-        .inline_config(
+        .inline_config(format!(
             r#"
                 supergraph:
                   source: file
-                  path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
-                log: { format: json }
+                  path: {}
+                log: {{ format: json }}
                 connectors:
                   sources:
-                    warehouse.dormant: {}
+                    warehouse.dormant: {{}}
                 headers:
                   subgraphs:
-                    warehouse: {}
+                    warehouse: {{}}
                 traffic_shaping:
                   subgraphs:
-                    warehouse_Query_plain_0: {}
+                    warehouse_Query_plain_0: {{}}
                 demand_control:
                   enabled: true
-                  operation_cost: { max: 1000, mode: enforce }
+                  operation_cost: {{ max: 1000, mode: enforce }}
                   default_list_size:
-                    subgraphs: { warehouse: 2 }
+                    subgraphs: {{ warehouse: 2 }}
                   subgraphs_budget:
                     mode: enforce
-                    subgraphs: { warehouse: 1 }
+                    subgraphs: {{ warehouse: 1 }}
                 error_masking:
-                  subgraphs: { warehouse: { enabled: false } }
+                  subgraphs: {{ warehouse: {{ enabled: false }} }}
                 "#,
-        )
+            supergraph.path().display()
+        ))
         .with_subgraphs_url("http://127.0.0.1:1".to_owned())
         .build()
         .start()
@@ -79,6 +90,18 @@ async fn should_warn_only_once_per_ignored_setting_and_name() {
     assert!(!logs.iter().any(|log| log
         .get("setting")
         .is_some_and(|setting| setting == "error_masking.subgraphs")));
+    let computed = logs
+        .iter()
+        .filter(|log| {
+            log.get("message").is_some_and(|message| {
+                message == "connector mapping reads headers with a computed key"
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(computed.len(), 1, "{computed:?}");
+    assert_eq!(computed[0]["subgraph"], "warehouse");
+    assert_eq!(computed[0]["coordinate"], "warehouse:Query.sourceInputs[0]");
+    assert_eq!(computed[0]["headers"], "request");
 }
 
 #[ntex::test]
