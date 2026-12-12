@@ -485,6 +485,25 @@ fn selection_shapes_keep_known_fields_and_alternatives() {
 }
 
 #[test]
+fn camel_case_key_collisions_have_unknown_shape() {
+    let selection = Selection::parse(
+        "$({ foo_bar: { name: 'fern' }, FOO_BAR: { id: 1 } })->keysToCamelCase",
+        V0_4,
+    )
+    .unwrap();
+    assert_eq!(
+        selection.output_shape(),
+        OutputShape::Object([("fooBar".into(), OutputShape::Unknown)].into())
+    );
+    let mut problems = 0;
+    assert_eq!(
+        selection.apply(&Value::Null, &Variables::default(), &mut problems),
+        Some(json!({"fooBar": {"id": 1}}))
+    );
+    assert_eq!(problems, 1);
+}
+
+#[test]
 fn selection_shapes_keep_abstract_branches_separate() {
     use OutputShape::*;
     let selection = Selection::parse(
