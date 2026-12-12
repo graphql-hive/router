@@ -1191,3 +1191,51 @@ async fn deferred_fetch_logs_are_correlated_with_the_request() {
         Some(TRACEPARENT_TRACE_ID.to_string())
     );
 }
+
+#[ntex::test]
+async fn ws_req_summary_counts_the_calls_of_deferred_parts() {
+    use futures::StreamExt;
+    use hive_router::executor::executors::{
+        graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
+    };
+
+    let (_subgraphs, router) = setup_router(router_with_telemetry(
+        "defer:\n  enabled: true\nwebsocket:\n  enabled: true\nlog:\n  level: info\n  format: json\n",
+    ))
+    .await;
+    let mut client = WsClient::new(router.ws().await)
+        .init(None)
+        .await
+        .expect("Failed to init WsClient");
+    let mut stream = client
+        .subscribe(
+            SubscribePayload {
+                query: "{ me { id ... @defer { reviews { id } } } }".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("Failed to subscribe");
+    while stream.next().await.is_some() {}
+
+    // the summary goes out once the spawned parts are done, right after `complete`
+    let summary = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(summary) = router
+                .logs()
+                .lines_json
+                .into_iter()
+                .find(|v| v.get("target").is_some_and(|v| v == targets::SUMMARY))
+            {
+                return summary;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("missing summary log line");
+    // `reviews` is only called for the deferred part
+    assert_eq!(summary["subgraph_requests"], 2);
+    assert_eq!(summary["involved_subgraphs"], "accounts,reviews");
+}
