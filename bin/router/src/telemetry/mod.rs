@@ -170,8 +170,7 @@ impl Telemetry {
             (None, None)
         };
 
-        let (logging_layer, stdout_guard) =
-            init_logging::<Registry, _>(&config.log, |stdout| stdout)?;
+        let (logging_layer, stdout_guard) = init_logging::<Registry>(&config.log)?;
         let registry = tracing_subscriber::registry()
             .with(logging_layer)
             .with(otel_layer);
@@ -314,7 +313,7 @@ impl Telemetry {
         );
 
         let (logging_layer, logging_writer_guard) =
-            init_logging::<Registry, _>(&config.log, |stdout| {
+            init_logging_with_writer::<Registry, _>(&config.log, |stdout| {
                 tracing_subscriber::fmt::writer::MakeWriterExt::and(stdout, log_writer)
             })?;
 
@@ -497,12 +496,21 @@ pub(crate) fn build_metrics_response(registry: &prometheus::Registry) -> HttpRes
         .body(buffer)
 }
 
+pub fn init_logging<S>(config: &LoggingConfig) -> Result<(DynLayer<S>, WorkerGuard), ParseError>
+where
+    S: tracing::Subscriber
+        + for<'span> tracing_subscriber::registry::LookupSpan<'span>
+        + Send
+        + Sync,
+{
+    init_logging_with_writer(config, |stdout| stdout)
+}
+
 /// Builds the logging layer that writes to stdout through a non-blocking writer.
 ///
 /// `writer` receives that stdout writer and returns the writer the layer uses, so
-/// callers can wrap it (tests also copy the logs elsewhere). Pass `|stdout| stdout`
-/// to log to stdout only.
-pub fn init_logging<S, W>(
+/// callers can wrap it (tests also copy the logs elsewhere).
+fn init_logging_with_writer<S, W>(
     config: &LoggingConfig,
     writer: impl FnOnce(tracing_appender::non_blocking::NonBlocking) -> W,
 ) -> Result<(DynLayer<S>, WorkerGuard), ParseError>
