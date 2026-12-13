@@ -26,6 +26,7 @@ async fn should_warn_only_once_per_ignored_setting_and_name() {
     assert_ne!(computed, sdl);
     fs::write(supergraph.path(), computed).unwrap();
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(format!(
             r#"
                 supergraph:
@@ -120,6 +121,7 @@ async fn should_reject_invalid_source_settings_on_reload_and_keep_serving() {
         .create_async()
         .await;
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(format!(
             r#"
             supergraph:

@@ -621,6 +621,7 @@ pub struct TestRouterBuilder {
     port: u16,
     listener: Option<std::net::TcpListener>,
     real_http_server: bool,
+    capture_logs: bool,
 }
 
 impl TestRouterBuilder {
@@ -634,6 +635,7 @@ impl TestRouterBuilder {
             port: 0,
             listener: None,
             real_http_server: false,
+            capture_logs: false,
         }
     }
 
@@ -707,6 +709,13 @@ impl TestRouterBuilder {
         self
     }
 
+    /// Keeps an in-memory copy of everything the router logs, so the test can read it with
+    /// [`TestRouter::logs`]. Off by default because the copy grows with every log line.
+    pub fn capture_logs(mut self) -> Self {
+        self.capture_logs = true;
+        self
+    }
+
     pub fn register_plugin<P: RouterPlugin>(mut self) -> Self {
         self.plugins.push(Box::new(|registry: PluginRegistry| {
             registry.register::<P>()
@@ -760,6 +769,7 @@ impl TestRouterBuilder {
             config: Some(config.into_static()),
             plugins: self.plugins,
             real_http_server: self.real_http_server,
+            capture_logs: self.capture_logs,
             handle: None,
             _hold_until_drop,
             _state: PhantomData,
@@ -819,7 +829,7 @@ struct TestRouterHandle {
     serv: ntex::util::Either<test::TestServer, RealHttpServer>,
     bg_tasks_manager: BackgroundTasksManager,
     telemetry: Telemetry,
-    logs: LogSink,
+    logs: Option<LogSink>,
 }
 
 impl Drop for TestRouterHandle {
@@ -896,6 +906,7 @@ pub struct TestRouter<State> {
     config: Option<&'static HiveRouterConfig>,
     plugins: Vec<Box<dyn Fn(PluginRegistry) -> PluginRegistry>>,
     real_http_server: bool,
+    capture_logs: bool,
     handle: Option<TestRouterHandle>,
     _hold_until_drop: Vec<Box<dyn Any>>,
     _state: PhantomData<State>,
@@ -911,11 +922,12 @@ impl TestRouter<Built> {
     pub async fn start_without_healthcheck(mut self) -> TestRouter<Started> {
         init_rustls_crypto_provider();
         let config = self.config.take().unwrap();
-        let logs = LogSink::default();
+        let logs = self.capture_logs.then(LogSink::default);
         let log_writer = logs.clone();
-        let (telemetry, subscriber) =
-            Telemetry::init_testing_subscriber(config, move || log_writer.clone())
-                .expect("failed to initialize telemetry subscriber");
+        let (telemetry, subscriber) = Telemetry::init_testing_subscriber(config, move || {
+            tracing_subscriber::fmt::writer::OptionalWriter::from(log_writer.clone())
+        })
+        .expect("failed to initialize telemetry subscriber");
         let subscription_guard = tracing::subscriber::set_default(subscriber);
         let prometheus = telemetry
             .prometheus
@@ -1135,6 +1147,7 @@ impl TestRouter<Built> {
             config: self.config,
             plugins: self.plugins,
             real_http_server: self.real_http_server,
+            capture_logs: self.capture_logs,
             _hold_until_drop: hold_until_drop,
             _state: PhantomData,
         }
@@ -1189,9 +1202,20 @@ impl TestRouter<Started> {
 
     /// Returns every line this router logged so far, parsed as JSON. Unlike capturing
     /// stdout, this only sees this router and needs no waiting, but the router must be
-    /// configured with `log: { format: json }`.
+    /// configured with `log: { format: json }` and built with
+    /// [`TestRouterBuilder::capture_logs`].
     pub fn logs(&self) -> stdout::StdOutCaptureBridge {
-        let logs = self.handle.as_ref().unwrap().logs.0.lock().unwrap().clone();
+        let logs = self
+            .handle
+            .as_ref()
+            .unwrap()
+            .logs
+            .as_ref()
+            .expect("logs() requires TestRouterBuilder::capture_logs()")
+            .0
+            .lock()
+            .unwrap()
+            .clone();
         stdout::StdOutCaptureBridge::new(
             String::from_utf8_lossy(&logs)
                 .lines()
