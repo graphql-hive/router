@@ -585,6 +585,7 @@ async fn should_redact_transport_failures() {
         }
     });
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(
             r#"
             supergraph:
@@ -647,6 +648,7 @@ async fn should_redact_transport_failures() {
     )
     .unwrap();
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(format!(
             r#"
             supergraph:
@@ -978,6 +980,7 @@ async fn should_resolve_request_timeout_only_for_http() {
 async fn should_apply_source_timeout_to_the_body() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(
             r#"
             supergraph:

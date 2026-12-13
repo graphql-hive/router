@@ -88,6 +88,7 @@ async fn should_share_source_budget_across_fetches_but_not_operations() {
 async fn should_admit_only_two_parallel_query_aliases_with_a_source_budget() {
     let mut upstream = mockito::Server::new_async().await;
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(
             r#"
             supergraph:

@@ -19,6 +19,7 @@ async fn should_emit_redacted_http_spans_and_metrics() {
     .unwrap();
     let supergraph_path = supergraph.path().display();
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(format!(
         r#"
             supergraph:

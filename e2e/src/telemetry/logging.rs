@@ -692,8 +692,9 @@ async fn json_log_default_attrs() {
 
 #[ntex::test]
 async fn step_error_log_has_plain_subgraph_name() {
-    let (_subgraphs, router) = setup_router(router_with_telemetry(
-        "\
+    let (_subgraphs, router) = setup_router(
+        router_with_telemetry(
+            "\
 log:
   format: json
 override_subgraph_urls:
@@ -701,7 +702,9 @@ override_subgraph_urls:
     accounts:
       url: http://0.0.0.0:1000/accounts
 ",
-    ))
+        )
+        .capture_logs(),
+    )
     .await;
 
     router
@@ -1154,9 +1157,10 @@ async fn req_summary_counts_the_calls_of_deferred_parts() {
 
 #[ntex::test]
 async fn deferred_fetch_logs_are_correlated_with_the_request() {
-    let (_subgraphs, router) = setup_router(router_with_telemetry(
-        "defer:\n  enabled: true\nlog:\n  level: debug\n  format: json\n",
-    ))
+    let (_subgraphs, router) = setup_router(
+        router_with_telemetry("defer:\n  enabled: true\nlog:\n  level: debug\n  format: json\n")
+            .capture_logs(),
+    )
     .await;
 
     router
@@ -1201,7 +1205,9 @@ async fn ws_req_summary_counts_the_calls_of_deferred_parts() {
 
     let (_subgraphs, router) = setup_router(router_with_telemetry(
         "defer:\n  enabled: true\nwebsocket:\n  enabled: true\nlog:\n  level: info\n  format: json\n",
-    ))
+        )
+        .capture_logs(),
+    )
     .await;
     let mut client = WsClient::new(router.ws().await)
         .init(None)

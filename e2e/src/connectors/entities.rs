@@ -90,6 +90,7 @@ async fn should_resolve_entity_keys_and_fields_for_each_list_item() {
 async fn should_log_one_error_for_a_fetch_with_failed_entity_calls() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(
             r#"
             supergraph:
@@ -294,6 +295,7 @@ async fn should_chunk_unique_batch_keys_and_fill_omissions_with_null() {
 async fn should_report_each_entity_of_a_failed_batch_chunk() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(
             r#"
             supergraph:
@@ -643,6 +645,7 @@ async fn should_resolve_v04_abstract_entities_through_batch_fetch_aliases() {
 async fn should_reject_abstract_results_without_a_mapped_typename() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(
             r#"
             supergraph:
