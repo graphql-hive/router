@@ -1,4 +1,4 @@
-use crate::executor::execution::plan::{DeferExecution, ExecutionRequestState};
+use crate::executor::execution::plan::DeferExecution;
 use crate::executor::projection::defer::IncrementalFormat;
 use crate::http_utils::body::read_body_stream;
 use crate::pipeline::request_decompression::negotiate_request_encoding;
@@ -707,7 +707,7 @@ pub async fn execute_pipeline<'exec>(
         }
     }
 
-    let client_request_details = Arc::new(client_request_details.freeze());
+    let client_request_details = Arc::new(client_request_details.freeze(request_context.clone()));
 
     let mut plugin_filter_output = None;
     if let Some(plugin_req_state) = &plugin_req_state {
@@ -822,10 +822,7 @@ pub async fn execute_pipeline<'exec>(
             .chain(plugin_graphql_errors)
             .collect(),
         demand_control_execution_context,
-        request_state: match plugin_req_state {
-            Some(state) => ExecutionRequestState::WithPlugins(state),
-            None => ExecutionRequestState::WithoutPlugins(request_context.clone()),
-        },
+        plugin_req_state,
         connection_fingerprint,
         defer,
     };

@@ -60,7 +60,6 @@ use crate::executor::{
     plugin_context::PluginRequestState,
     plugin_trait::{EndControlFlow, StartControlFlow},
     plugins::hooks,
-    request_context::SharedRequestContext,
     response::subgraph_response::SubgraphResponse,
 };
 
@@ -85,7 +84,6 @@ pub struct ConnectorBuildContext<'a> {
 
 pub struct ConnectorOperationState<'a> {
     plan: &'a QueryPlan,
-    request_context: &'a SharedRequestContext,
     admitted: Mutex<HashMap<BudgetKey, (usize, bool)>>,
 }
 
@@ -95,10 +93,6 @@ pub(super) enum BudgetAdmission {
 }
 
 impl ConnectorOperationState<'_> {
-    pub(super) fn request_context(&self) -> &SharedRequestContext {
-        self.request_context
-    }
-
     pub(super) fn parsed_fetch(&self, query: &str) -> Option<&gql::Document> {
         self.plan.parsed_fetch(query)
     }
@@ -512,12 +506,10 @@ impl SubgraphExecutorMap {
 
     pub(in crate::executor) fn connector_operation_state<'a>(
         &self,
-        request_context: &'a SharedRequestContext,
         plan: &'a QueryPlan,
     ) -> Option<ConnectorOperationState<'a>> {
         (!self.connectors.is_empty()).then(|| ConnectorOperationState {
             plan,
-            request_context,
             admitted: Default::default(),
         })
     }
