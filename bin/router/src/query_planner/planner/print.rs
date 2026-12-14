@@ -1288,7 +1288,7 @@ pub fn summary(p: &Plan) -> String {
             } else {
                 p.s.type_name(s.ty)
             };
-            (s.kind, format!("{t}.{f}"))
+            (s.kind.as_str(), format!("{t}.{f}"))
         })
         .collect();
     kinds.sort();

@@ -7,9 +7,10 @@
 // parts that need another subgraph ("escapes") get replayed at each spread.
 
 use super::cond;
-use super::lex::FxMap;
+use super::lex::{Fx, FxMap};
 use super::op::{Op, Sel, Span};
 use super::schema::{KeySel, Schema, SubgraphId, TypeId, F_LIST, F_REQUIRES, LIST_SHIFT, NONE};
+use crate::fast_exec::program::SPREAD;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SelectionKind {
@@ -251,9 +252,7 @@ pub struct Escape {
     rel: u32,
     ty: TypeId,
     sg: SubgraphId,
-    /// NONE: a reference to another escape list (a nested fragment / unit);
-    /// else a written field, or an inline fragment / spread tagged INL / SPR
-    field: u32,
+    field: Item,
     conds: u32,
     key: u32,
     outer: TypeId,
@@ -279,6 +278,31 @@ pub struct Escape {
     on: TypeId,
     /// the `... @defer` fragment (inline fragment index) it's fetched for, NONE if none
     defer: u32,
+}
+
+impl Escape {
+    /// `field` on `ty`, fetched from `sg`: no key, conditions or flags yet
+    fn new(ty: TypeId, sg: SubgraphId, field: Item) -> Self {
+        Escape {
+            rel: 0,
+            ty,
+            sg,
+            field,
+            conds: NONE,
+            key: NONE,
+            outer: ty,
+            range: (0, 0),
+            req: false,
+            hop: false,
+            query: false,
+            pend: NONE,
+            at: NONE,
+            root_obj: NONE,
+            multi: false,
+            on: NONE,
+            defer: NONE,
+        }
+    }
 }
 
 /// Response paths as a trie of (parent, type condition, response key). The
@@ -355,17 +379,73 @@ impl Paths {
     }
 }
 
-/// An escaped inline fragment / fragment spread (index tagged into `Escape::field`).
-const INL: u32 = 1 << 30;
-const SPR: u32 = 1 << 29;
-/// A field fetched through its parent (index into `chains`): the parent's
-/// position has a key the owner can use, the field's own doesn't.
-const CHN: u32 = 1 << 28;
-const TAGS: u32 = INL | SPR | CHN;
+/// What an escape fetches: a written field, inline fragment or fragment spread, a field fetched
+/// through its parent, or `LIST`, a reference to another escape list. The kind goes in the top
+/// bits, so it stays a `u32` and keys memos as one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Item(u32);
+
+#[derive(Clone, Copy)]
+enum ItemKind {
+    List,
+    Field(u32),
+    Inline(u32),
+    Spread(u32),
+    /// index into `chains`: the parent's position has a key the owner can use, the field's
+    /// own doesn't
+    Chain(u32),
+}
+
+impl Item {
+    const LIST: Item = Item(NONE);
+    const INLINE: u32 = 1 << 30;
+    const SPREAD: u32 = 1 << 29;
+    const CHAIN: u32 = 1 << 28;
+    const TAGS: u32 = Self::INLINE | Self::SPREAD | Self::CHAIN;
+
+    fn field(f: u32) -> Self {
+        Item(f)
+    }
+    fn inline(i: u32) -> Self {
+        Item(i | Self::INLINE)
+    }
+    fn spread(sp: u32) -> Self {
+        Item(sp | Self::SPREAD)
+    }
+    fn chain(ci: u32) -> Self {
+        Item(ci | Self::CHAIN)
+    }
+
+    fn kind(self) -> ItemKind {
+        match self.0 {
+            NONE => ItemKind::List,
+            x if x & Self::INLINE != 0 => ItemKind::Inline(x & !Self::INLINE),
+            x if x & Self::SPREAD != 0 => ItemKind::Spread(x & !Self::SPREAD),
+            x if x & Self::CHAIN != 0 => ItemKind::Chain(x & !Self::CHAIN),
+            x => ItemKind::Field(x),
+        }
+    }
+
+    /// The written field, `None` for every other kind
+    fn written(self) -> Option<u32> {
+        (self.0 & Self::TAGS == 0).then_some(self.0)
+    }
+
+    /// The written field, for an item known to be one
+    fn field_id(self) -> u32 {
+        debug_assert!(self.written().is_some());
+        self.0
+    }
+
+    fn chain_index(self) -> Option<u32> {
+        match self.kind() {
+            ItemKind::Chain(ci) => Some(ci),
+            _ => None,
+        }
+    }
+}
 /// Response key ids past the operation's own (see `key_id`).
 const EXTRA_KEY: u32 = 1 << 30;
-/// `PendingKeySelection::req` for a key whose fields come from other subgraphs
-const HOP: u32 = u32::MAX - 1;
 /// subgraph of a lifted escape nobody can fetch
 const NOBODY: SubgraphId = SubgraphId::MAX;
 
@@ -404,6 +484,22 @@ fn has_type(possible: &[(TypeId, SubgraphId)], o: TypeId) -> bool {
 struct DeepCand {
     roots: Vec<SubgraphId>,
     entity: Vec<SubgraphId>,
+}
+
+/// How `split_list` treats the deep escapes it meets (see `split_deep`)
+#[derive(Default)]
+enum DeepPass {
+    /// moves each one that can move, to the owner that has a root request already
+    #[default]
+    Greedy,
+    /// moves nothing, records each one that could move. `entity_below`: something stays
+    /// below the root field as an entity fetch anyway
+    Dry {
+        cands: Vec<DeepCand>,
+        entity_below: bool,
+    },
+    /// moves the ones `deep_choose` picked, in the order the dry pass met them
+    Picked(std::vec::IntoIter<Option<SubgraphId>>),
 }
 
 /// What waits on each fetch (`delay_to_batch`), flat.
@@ -466,6 +562,40 @@ impl ReuseIndex {
     }
 }
 
+/// A mutation root response key: it runs once, where it's first included
+struct MutationKey {
+    key: u32,
+    /// the `@include`/`@skip` of each occurrence
+    occurrences: Vec<Vec<Span>>,
+    /// where it may run: (fetch, node, the field's own directives)
+    places: Vec<(u32, u32, Span)>,
+}
+
+/// A root-level `... @defer` fragment, planned after the rest of the root
+#[derive(Clone)]
+struct DeferredRoot {
+    id: u32,
+    set: u32,
+    /// the directives wrapping it
+    wraps: Vec<Span>,
+    conds: u32,
+    /// the block it's written in
+    parent: u32,
+}
+
+/// A unit placed into an entity fetch by a plain escape (`split_branches`)
+#[derive(Clone, Copy)]
+struct UnitAt {
+    fetch: u32,
+    /// typed path, relative to the fetch
+    path: u32,
+    /// the response key it's selected under
+    key: u32,
+    unit: u32,
+    ty: TypeId,
+    conds: u32,
+}
+
 /// Keys (and @requires fields) to select under `node` once its selection is walked.
 #[derive(Clone, Copy)]
 struct PendingKeySelection {
@@ -488,8 +618,46 @@ struct PendingKeySelection {
     dirs: Span,
 }
 
+/// Why part of an operation can't be planned
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IssueKind {
+    UnresolvableInterfaceObject,
+    UnmergeableFields,
+    NoContextAncestor,
+    AddedKeyClashesWithAlias,
+    RootFragment,
+    UnknownField,
+    NoOwner,
+    RequiresCycle,
+    UnknownType,
+    NoUsableKey,
+    UnprovidableRequires,
+    RequiresLoop,
+}
+
+impl IssueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IssueKind::UnresolvableInterfaceObject => {
+                "interface object no subgraph can resolve the object type of"
+            }
+            IssueKind::UnmergeableFields => "fields that can't merge in one entity selection",
+            IssueKind::NoContextAncestor => "@fromContext with no ancestor that sets the context",
+            IssueKind::AddedKeyClashesWithAlias => "planner-added key clashes with a written alias",
+            IssueKind::RootFragment => "fragment at the root",
+            IssueKind::UnknownField => "unknown field",
+            IssueKind::NoOwner => "no owner",
+            IssueKind::RequiresCycle => "@requires cycle",
+            IssueKind::UnknownType => "unknown type",
+            IssueKind::NoUsableKey => "no usable key",
+            IssueKind::UnprovidableRequires => "@requires field nobody can provide",
+            IssueKind::RequiresLoop => "@requires that loops back on itself",
+        }
+    }
+}
+
 pub struct PlanningIssue {
-    pub kind: &'static str,
+    pub kind: IssueKind,
     pub ty: TypeId,
     pub field: u32,
 }
@@ -537,6 +705,27 @@ struct SelectionContext {
     scope: u32,
 }
 
+impl SelectionContext {
+    /// Selecting on `ty` at `path` into `node` of `fetch`, with no conditions, type
+    /// condition, @provides or @defer around it
+    fn new(sg: SubgraphId, fetch: u32, node: u32, ty: TypeId, path: u32) -> Self {
+        SelectionContext {
+            sg,
+            fetch,
+            node,
+            ty,
+            path,
+            conds: NONE,
+            outer: ty,
+            root_obj: NONE,
+            prov: NONE,
+            on: NONE,
+            defer: NONE,
+            scope: NONE,
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)] // memo keys
 pub struct Plan<'s, 'o> {
     pub s: &'s Schema<'s>,
@@ -564,7 +753,6 @@ pub struct Plan<'s, 'o> {
     pub extra_keys: Vec<String>,
     /// (alias, response key) to rename back in responses (see `SelectionKind::Typed`)
     pub renames: Vec<(String, String)>,
-    alias_next: bool,
     /// built on first use, see `key_shared`
     set_links: Option<SetLinks>,
     /// the field an escape unit is being planned for (see `split_off`)
@@ -572,7 +760,7 @@ pub struct Plan<'s, 'o> {
     extra_ids: FxMap<String, u32>,
     same_field: FxMap<(u32, u32), u32>,
     query_memo: FxMap<(SubgraphId, u32, u32), u32>,
-    replayed: FxMap<(u32, u32, u32, u32, TypeId, TypeId), ()>,
+    replayed: FxSet<(u32, u32, u32, u32, TypeId, TypeId)>,
     unit_memo: FxMap<(u32, SubgraphId, TypeId), (u32, (u32, u32))>,
     /// (node, unit) of an escaped field on an abstract entity type: the object types it was
     /// asked for there, empty for all of them. Entities of other types don't need its
@@ -596,15 +784,9 @@ pub struct Plan<'s, 'o> {
     req_dirs: Span,
     /// escapes recorded with no key: lifted onto their parent field (`lift`)
     keyless: usize,
-    /// `split_deep`: a dry pass records each deep escape that could move
-    /// (`deep_cands`), then the moves picked (`deep_pick`, in the same order)
-    deep_dry: bool,
-    deep_other: bool,
-    deep_cands: Vec<DeepCand>,
-    deep_pick: Option<Vec<Option<SubgraphId>>>,
-    deep_at: usize,
+    deep: DeepPass,
     piece_memo: FxMap<(u32, SubgraphId, TypeId, u32, u32), (u32, (u32, u32))>,
-    same_spread: FxMap<(u32, u32, u32), ()>,
+    same_spread: FxSet<(u32, u32, u32)>,
     variant_memo: FxMap<(u32, SubgraphId, TypeId, TypeId, u32, u32), u32>,
     /// (other subgraphs that could fetch the object, members left at a union field), see
     /// `child_scope`
@@ -619,9 +801,7 @@ pub struct Plan<'s, 'o> {
     root_need: Vec<SubgraphId>,
     /// The first root fetch of a root-level `... @defer` block, per subgraph
     defer_roots: FxMap<(SubgraphId, u32), u32>,
-    /// Root-level `... @defer` fragments, planned after the rest of the root: (fragment id,
-    /// selection, wrapping directives, conditions, block it's written in)
-    root_later: Vec<(u32, u32, Vec<Span>, u32, u32)>,
+    root_later: Vec<DeferredRoot>,
     possible: FxMap<(TypeId, SubgraphId), (u32, u32)>,
     possible_pool: Vec<TypeId>,
     pending: Vec<PendingKeySelection>,
@@ -630,34 +810,31 @@ pub struct Plan<'s, 'o> {
     rec: Vec<Escape>,
     tmp: Vec<TypeId>,
     pub max_wave: u32,
-    /// mutation root response keys: (key, @include/@skip of each occurrence,
-    /// places it may run: (fetch, node, the field's own directives))
-    mut_keys: Vec<(u32, Vec<Vec<Span>>, Vec<(u32, u32, Span)>)>,
+    mut_keys: Vec<MutationKey>,
     /// plain paths whose entity fetches keep their type conditions (second
     /// pass), and all their prefixes
-    typed: FxMap<u32, ()>,
+    typed: FxSet<u32>,
     /// path -> the path entity fetches and replays are keyed by (see `fpath`)
     canon: Vec<u32>,
     /// plain paths where two fields that can't merge met in one entity
     /// selection, and all their prefixes
-    pub clashed: FxMap<u32, ()>,
+    pub clashed: FxSet<u32>,
     /// (selection node, response key) -> unit planned there
     unit_keys: FxMap<(u32, u32), u32>,
     /// plain paths that clashed (no prefixes): entity
     /// fetches there are keyed by their full typed path
-    typed_exact: FxMap<u32, ()>,
-    clashed_exact: FxMap<u32, ()>,
+    typed_exact: FxSet<u32>,
+    clashed_exact: FxSet<u32>,
     /// path -> entity fetch key path, once `typed_exact` is set
     fetch_canon: Vec<u32>,
     /// first pass: every escape placed into an entity fetch, and every
     /// nested replay skipped as already done, so `again` can redo the part
     /// under clashed paths without walking everything again
     placed: Vec<(u32, SelectionContext, Escape)>,
-    /// plain escapes into entity fetches: (fetch, typed path, response key, unit, type,
-    /// conditions), what `split_branches` rebuilds a fetch from
-    unit_at: Vec<(u32, u32, u32, u32, TypeId, u32)>,
+    /// plain escapes into entity fetches: what `split_branches` rebuilds a fetch from
+    unit_at: Vec<UnitAt>,
     /// entity fetches with more than units in them: never split
-    unsplit: FxMap<u32, ()>,
+    unsplit: FxSet<u32>,
     /// unit whose escapes are being replayed, and (fetch, parent fetch, unit) for each
     /// fetch placed from one: a split moves the fetch under the branch holding the unit
     cur_unit: u32,
@@ -712,9 +889,9 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
 /// with fetches that could copy from it, so they can (`ReuseIndex::conflict`).
 pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) -> Plan<'s, 'o> {
     let mut p = Plan {
-        typed: FxMap::default(),
+        typed: FxSet::default(),
         canon: Vec::new(),
-        clashed: FxMap::default(),
+        clashed: FxSet::default(),
         unit_keys: map_for(op.fields.len() * 6),
         filters: Vec::new(),
         clash_memo: FxMap::default(),
@@ -729,12 +906,12 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
             ctx_sels(s, op)
         },
         ctx_sets: Vec::new(),
-        typed_exact: FxMap::default(),
-        clashed_exact: FxMap::default(),
+        typed_exact: FxSet::default(),
+        clashed_exact: FxSet::default(),
         fetch_canon: Vec::new(),
         placed: Vec::new(),
         unit_at: Vec::new(),
-        unsplit: FxMap::default(),
+        unsplit: FxSet::default(),
         cur_unit: NONE,
         from_unit: Vec::new(),
         skipped: Vec::new(),
@@ -754,7 +931,6 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         req_ids: FxMap::default(),
         extra_keys: Vec::new(),
         renames: Vec::new(),
-        alias_next: false,
         set_links: None,
         unit_root: NONE,
         extra_ids: FxMap::default(),
@@ -766,7 +942,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         prov_ids: FxMap::default(),
         // sized from the operation: these grow with every replay
         same_field: map_for(op.fields.len() * 12),
-        replayed: map_for(op.fields.len() * 4),
+        replayed: FxSet::with_capacity_and_hasher(op.fields.len() * 4, Default::default()),
         unit_memo: FxMap::default(),
         unit_objs: FxMap::default(),
         chains: Vec::new(),
@@ -777,13 +953,9 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         req_conds: NONE,
         req_dirs: (0, 0),
         keyless: 0,
-        deep_dry: false,
-        deep_other: false,
-        deep_cands: Vec::new(),
-        deep_pick: None,
-        deep_at: 0,
+        deep: DeepPass::Greedy,
         piece_memo: FxMap::default(),
-        same_spread: FxMap::default(),
+        same_spread: FxSet::default(),
         fetch_memo: FxMap::default(),
         query_memo: FxMap::default(),
         root_memo: FxMap::default(),
@@ -990,6 +1162,8 @@ pub(crate) fn cond_dir_ranges(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Fx>>;
+
 fn map_for<K, V>(n: usize) -> FxMap<K, V> {
     FxMap::with_capacity_and_hasher(n, Default::default())
 }
@@ -1034,7 +1208,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.append_node(parent, kind)
     }
 
-    fn record_issue(&mut self, kind: &'static str, ty: TypeId, field: u32) {
+    fn record_issue(&mut self, kind: IssueKind, ty: TypeId, field: u32) {
         // the second pass can meet the same spot again
         if self.stats.second_pass
             && self
@@ -1132,7 +1306,13 @@ impl<'s, 'o> Plan<'s, 'o> {
         // root-level `... @defer` once the primary root fetches are known, to reuse them
         let mut i = 0;
         while i < self.root_later.len() {
-            let (id, set, mut wraps, conds, parent) = self.root_later[i].clone();
+            let DeferredRoot {
+                id,
+                set,
+                mut wraps,
+                conds,
+                parent,
+            } = self.root_later[i].clone();
             self.cur_defer = parent;
             let b = self.root_block(id);
             self.cur_defer = b;
@@ -1196,7 +1376,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             // `on Query`, or on an interface / union the root type is in
             let fits = |t: TypeId| t == root_ty || has_type(&s.ty(t).possible, root_ty);
             if cond.is_some_and(|cs| !s.type_by_name(op.text(cs)).is_some_and(fits)) {
-                self.record_issue("fragment at the root", root_ty, NONE);
+                self.record_issue(IssueKind::RootFragment, root_ty, NONE);
                 continue;
             }
             if dirs.0 == dirs.1 {
@@ -1207,7 +1387,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             // the fragment's other directives
             if !op.mutation && !op.subscription && self.is_defer(dirs) {
                 let id = match sel {
-                    Sel::Spread(sid) => sid | SPR,
+                    Sel::Spread(sid) => sid | SPREAD,
                     Sel::Inline(i) => i,
                     Sel::Field(_) => unreachable!(),
                 };
@@ -1218,8 +1398,13 @@ impl<'s, 'o> Plan<'s, 'o> {
                     wraps.push(dirs);
                     self.push_cond(dirs, conds)
                 };
-                self.root_later
-                    .push((id, inner, wraps, conds, self.cur_defer));
+                self.root_later.push(DeferredRoot {
+                    id,
+                    set: inner,
+                    wraps,
+                    conds,
+                    parent: self.cur_defer,
+                });
                 continue;
             }
             let conds = self.push_cond(dirs, conds);
@@ -1248,25 +1433,25 @@ impl<'s, 'o> Plan<'s, 'o> {
             if matches!(written, "__schema" | "__type") {
                 return;
             }
-            self.record_issue("unknown field", root_ty, name);
+            self.record_issue(IssueKind::UnknownField, root_ty, name);
             return;
         };
         let owners = s.owners(fd);
         if owners.is_empty() {
-            self.record_issue("no owner", root_ty, name);
+            self.record_issue(IssueKind::NoOwner, root_ty, name);
             return;
         }
         // a mutation root key runs once, where it's first included
         let seen = if op.mutation {
             self.mut_keys
                 .iter()
-                .position(|m| m.0 == op.fields[fid as usize].key)
+                .position(|m| m.key == op.fields[fid as usize].key)
         } else {
             None
         };
         if let Some(i) = seen {
             // merged into each place it may run already...
-            for (sf, sn, sd) in self.mut_keys[i].2.clone() {
+            for (sf, sn, sd) in self.mut_keys[i].places.clone() {
                 let mut node = sn;
                 for d in cond_dirs(op, sd).into_iter().chain(wraps.iter().copied()) {
                     node = self.get_or_append_child(node, SelectionKind::Cond(d));
@@ -1274,7 +1459,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.root_walk(sf, node, root_ty, conds, fid);
             }
             // ...and here only when none of those is included
-            if self.mut_keys[i].1.iter().any(|o| o.is_empty()) {
+            if self.mut_keys[i].occurrences.iter().any(|o| o.is_empty()) {
                 return;
             }
         }
@@ -1338,18 +1523,18 @@ impl<'s, 'o> Plan<'s, 'o> {
             .flat_map(|&d| cond_dirs(op, d))
             .collect();
         let Some(i) = seen else {
-            self.mut_keys.push((
-                op.fields[fid as usize].key,
-                vec![mine],
-                vec![(fetch, node, dirs)],
-            ));
+            self.mut_keys.push(MutationKey {
+                key: op.fields[fid as usize].key,
+                occurrences: vec![mine],
+                places: vec![(fetch, node, dirs)],
+            });
             return self.root_walk(fetch, node, root_ty, conds, fid);
         };
         // not (a and b) as exclusive branches: !a, a !b; for every earlier occurrence. Two
         // directives or more would double the copies per occurrence, so those are one
         // condition the router works out per request (`SelectionKind::NoneOf`)
         let mut leaves = vec![node];
-        for o in self.mut_keys[i].1.clone() {
+        for o in self.mut_keys[i].occurrences.clone() {
             if o.len() >= 2 {
                 let mut atoms = Vec::new();
                 // a literal `if:` that never holds: the earlier one is never on
@@ -1381,9 +1566,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         for n in leaves {
             self.root_walk(fetch, n, root_ty, conds, fid);
-            self.mut_keys[i].2.push((fetch, n, dirs));
+            self.mut_keys[i].places.push((fetch, n, dirs));
         }
-        self.mut_keys[i].1.push(mine);
+        self.mut_keys[i].occurrences.push(mine);
     }
 
     /// Was a `... @defer(if: $v)` walked both ways (`defer_if`)?
@@ -1418,18 +1603,9 @@ impl<'s, 'o> Plan<'s, 'o> {
     ) {
         let sg = self.fetches[fetch as usize].sg;
         let c = SelectionContext {
-            sg,
-            fetch,
-            node,
-            ty: root_ty,
-            path: 0,
             conds,
-            outer: root_ty,
-            root_obj: NONE,
-            prov: NONE,
-            on: NONE,
             defer,
-            scope: NONE,
+            ..SelectionContext::new(sg, fetch, node, root_ty, 0)
         };
         let mark = self.pending.len();
         if defer == NONE || !self.defer_below(c, fid) {
@@ -1452,7 +1628,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let Some(fd) = s.field(c.ty, f.name) else {
             return false;
         };
-        let Some(node) = self.field_node(c, fid, fd) else {
+        let Some(node) = self.field_node(c, fid, false) else {
             return true;
         };
         let (path, ty) = self.child_pos(c, fid, fd);
@@ -1550,20 +1726,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn root_cost(&mut self, fid: u32, fd: u32, g: SubgraphId) -> usize {
         let s = self.s;
         let root_ty = self.root_ty();
-        let c = SelectionContext {
-            sg: g,
-            fetch: NONE,
-            node: NONE,
-            ty: root_ty,
-            path: 0,
-            conds: NONE,
-            outer: root_ty,
-            root_obj: NONE,
-            prov: NONE,
-            on: NONE,
-            defer: NONE,
-            scope: NONE,
-        };
+        let c = SelectionContext::new(g, NONE, NONE, root_ty, 0);
         let prov = self.child_prov(c, fd);
         let scope = self.child_scope(c, fd);
         let before = self.spots.len();
@@ -1613,7 +1776,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn tree_sgs(&mut self, (a, b): (u32, u32), from: SubgraphId, used: &mut Vec<SubgraphId>) {
         for i in a..b {
             let e = self.escapes[i as usize];
-            if e.field == NONE {
+            if e.field == Item::LIST {
                 self.tree_sgs(e.range, from, used);
                 continue;
             }
@@ -1629,10 +1792,10 @@ impl<'s, 'o> Plan<'s, 'o> {
                     }
                 }
             }
-            let g = if e.multi && e.field & TAGS == 0 {
+            let g = if e.multi && e.field.written().is_some() {
                 let owners = self
                     .s
-                    .field(e.ty, self.op.fields[e.field as usize].name)
+                    .field(e.ty, self.op.fields[e.field.field_id() as usize].name)
                     .map_or(&[][..], |fd| self.s.owners(fd));
                 owners
                     .iter()
@@ -1648,7 +1811,9 @@ impl<'s, 'o> Plan<'s, 'o> {
             if !used.contains(&g) {
                 used.push(g);
             }
-            if e.field & TAGS == 0 && e.key != NONE && self.op.fields[e.field as usize].set != NONE
+            if e.field.written().is_some()
+                && e.key != NONE
+                && self.op.fields[e.field.field_id() as usize].set != NONE
             {
                 let (r, _) = self.quiet_unit(e.field, g, e.ty);
                 self.tree_sgs(r, g, used);
@@ -1661,15 +1826,15 @@ impl<'s, 'o> Plan<'s, 'o> {
         let mut n = 0;
         for i in a..b {
             let e = self.escapes[i as usize];
-            if e.field == NONE {
+            if e.field == Item::LIST {
                 n += self.deep_escapes(e.range);
                 continue;
             }
             n += 1;
-            if e.field & TAGS == 0
+            if e.field.written().is_some()
                 && e.key != NONE
                 && !e.multi
-                && self.op.fields[e.field as usize].set != NONE
+                && self.op.fields[e.field.field_id() as usize].set != NONE
             {
                 let (r, _) = self.quiet_unit(e.field, e.sg, e.ty);
                 n += self.deep_escapes(r);
@@ -1721,12 +1886,12 @@ impl<'s, 'o> Plan<'s, 'o> {
         let s = self.s;
         for i in a..b {
             let e = &self.escapes[i as usize];
-            if e.field == NONE {
+            if e.field == Item::LIST {
                 self.escape_owners(e.range, g, out, providers);
                 continue;
             }
-            if e.req && e.field & TAGS == 0 {
-                let fd = s.field(e.ty, self.op.fields[e.field as usize].name);
+            if e.req && e.field.written().is_some() {
+                let fd = s.field(e.ty, self.op.fields[e.field.field_id() as usize].name);
                 let mine = fd
                     .and_then(|fd| s.requires.get(&(fd, e.sg)))
                     .is_some_and(|r| {
@@ -1738,9 +1903,9 @@ impl<'s, 'o> Plan<'s, 'o> {
                     *providers += 1;
                 }
             }
-            let multi = e.multi && e.field & (TAGS | CHN) == 0;
+            let multi = e.multi && e.field.written().is_some();
             let owners = match multi
-                .then(|| s.field(e.ty, self.op.fields[e.field as usize].name))
+                .then(|| s.field(e.ty, self.op.fields[e.field.field_id() as usize].name))
                 .flatten()
             {
                 Some(fd) => s.owners(fd).to_vec(),
@@ -1786,15 +1951,15 @@ impl<'s, 'o> Plan<'s, 'o> {
         let n = self.fetches.len();
         let mut start = vec![0u32; n + 1];
         for x in &at {
-            start[x.0 as usize + 1] += 1;
+            start[x.fetch as usize + 1] += 1;
         }
         for i in 0..n {
             start[i + 1] += start[i];
         }
         let mut fill = start.clone();
-        let mut by = vec![(0, 0, 0, 0, NONE, 0); at.len()];
+        let mut by = at.clone();
         for x in &at {
-            let i = &mut fill[x.0 as usize];
+            let i = &mut fill[x.fetch as usize];
             by[*i as usize] = *x;
             *i += 1;
         }
@@ -1803,15 +1968,15 @@ impl<'s, 'o> Plan<'s, 'o> {
         let mut held: FxMap<(u32, u32), u32> = FxMap::default();
         for ef in 0..n {
             let group = &mut by[start[ef] as usize..start[ef + 1] as usize];
-            let Some(first) = group.first().map(|x| x.1) else {
+            let Some(first) = group.first().map(|x| x.path) else {
                 continue;
             };
-            if group.iter().all(|x| x.1 == first) {
+            if group.iter().all(|x| x.path == first) {
                 continue;
             }
-            group.sort_unstable_by_key(|x| (x.1 as u64) << 32 | x.2 as u64);
+            group.sort_unstable_by_key(|x| (x.path as u64) << 32 | x.key as u64);
             let group = &*group;
-            if !unsplit.contains_key(&(ef as u32)) && self.splits(ef as u32, group) {
+            if !unsplit.contains(&(ef as u32)) && self.splits(ef as u32, group) {
                 let m = self.split(ef as u32, group, &mut held);
                 made.push((ef as u32, m));
             }
@@ -1856,22 +2021,21 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Do the branches in `group` (sorted by typed path) want different fields, and is
     /// `ef` nothing but their units?
-    fn splits(&self, ef: u32, group: &[(u32, u32, u32, u32, TypeId, u32)]) -> bool {
+    fn splits(&self, ef: u32, group: &[UnitAt]) -> bool {
         // sorted by typed path, then response key
-        let first = group[0].1;
-        if group[group.len() - 1].1 == first {
+        let first = group[0].path;
+        if group[group.len() - 1].path == first {
             return false;
         }
         // each branch's keys (deduped) next to the first one's
         let keys_of = |from: usize| {
-            let rel = group[from].1;
-            let n = group[from..].iter().take_while(|x| x.1 == rel).count();
+            let rel = group[from].path;
+            let n = group[from..].iter().take_while(|x| x.path == rel).count();
             (n, &group[from..from + n])
         };
-        let same = |a: &[(u32, u32, u32, u32, TypeId, u32)],
-                    b: &[(u32, u32, u32, u32, TypeId, u32)]| {
-            let mut ka = a.iter().map(|x| x.2);
-            let mut kb = b.iter().map(|x| x.2);
+        let same = |a: &[UnitAt], b: &[UnitAt]| {
+            let mut ka = a.iter().map(|x| x.key);
+            let mut kb = b.iter().map(|x| x.key);
             let (mut pa, mut pb) = (NONE, NONE);
             loop {
                 let na = ka.find(|&k| k != pa);
@@ -1913,7 +2077,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
         units.sort_unstable();
         units.dedup();
-        let mut want: Vec<u32> = group.iter().map(|x| x.3).collect();
+        let mut want: Vec<u32> = group.iter().map(|x| x.unit).collect();
         want.sort_unstable();
         want.dedup();
         units == want
@@ -1932,12 +2096,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     #[cold]
     #[inline(never)]
-    fn split(
-        &mut self,
-        ef: u32,
-        group: &[(u32, u32, u32, u32, TypeId, u32)],
-        held: &mut FxMap<(u32, u32), u32>,
-    ) -> Vec<u32> {
+    fn split(&mut self, ef: u32, group: &[UnitAt], held: &mut FxMap<(u32, u32), u32>) -> Vec<u32> {
         let (sg, parent) = (
             self.fetches[ef as usize].sg,
             self.fetches[ef as usize].parent,
@@ -1945,8 +2104,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         let mut made = Vec::new();
         let mut j = 0;
         while j < group.len() {
-            let rel = group[j].1;
-            let end = j + group[j..].iter().take_while(|x| x.1 == rel).count();
+            let rel = group[j].path;
+            let end = j + group[j..].iter().take_while(|x| x.path == rel).count();
             let f = if j == 0 {
                 let root = self.append_node(NONE, SelectionKind::Root);
                 let x = &mut self.fetches[ef as usize];
@@ -1961,7 +2120,10 @@ impl<'s, 'o> Plan<'s, 'o> {
                 made.push(f);
                 f
             };
-            for &(_, _, _, unit, ty, conds) in &group[j..end] {
+            for &UnitAt {
+                unit, ty, conds, ..
+            } in &group[j..end]
+            {
                 held.entry((ef, unit)).or_insert(f);
                 let root = self.fetches[f as usize].root;
                 let mut node = self.get_or_append_child(root, SelectionKind::On(ty));
@@ -1996,7 +2158,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 x.is_entity()
                     && self
                         .typed_exact
-                        .contains_key(&self.paths.plain[x.path as usize])
+                        .contains(&self.paths.plain[x.path as usize])
             })
             .collect();
         // and what hangs under them or reads from them (a @requires input from another
@@ -2030,13 +2192,11 @@ impl<'s, 'o> Plan<'s, 'o> {
         // for one branch only, which may now be a different fetch
         let skipped = std::mem::take(&mut self.skipped);
         for &(c, e, path, econds) in &skipped {
-            if !dead[c.fetch as usize] && self.typed.contains_key(&self.paths.plain[path as usize])
-            {
+            if !dead[c.fetch as usize] && self.typed.contains(&self.paths.plain[path as usize]) {
                 let fp = self.fpath(path);
                 if self
                     .replayed
-                    .insert((e.range.0, fp, c.fetch, econds, e.ty, e.outer), ())
-                    .is_none()
+                    .insert((e.range.0, fp, c.fetch, econds, e.ty, e.outer))
                 {
                     self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
                 }
@@ -2057,8 +2217,8 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
         }
         self.unit_at.retain_mut(|x| {
-            x.0 = id[x.0 as usize];
-            x.0 != NONE
+            x.fetch = id[x.fetch as usize];
+            x.fetch != NONE
         });
         self.from_unit.retain_mut(|x| {
             (x.0, x.1) = (id[x.0 as usize], id[x.1 as usize]);
@@ -2067,9 +2227,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         if !self.unsplit.is_empty() {
             self.unsplit = self
                 .unsplit
-                .keys()
+                .iter()
                 .filter(|&&f| id[f as usize] != NONE)
-                .map(|&f| (id[f as usize], ()))
+                .map(|&f| id[f as usize])
                 .collect();
         }
         let mut f = 0;
@@ -2126,7 +2286,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             0
         } else {
             let cp = self.fpath(parent);
-            let keep = on != NONE && self.typed.contains_key(&self.paths.plain[path as usize]);
+            let keep = on != NONE && self.typed.contains(&self.paths.plain[path as usize]);
             self.paths
                 .child(cp, key, list, if keep { on } else { NONE })
         };
@@ -2147,7 +2307,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         if let Some(&c) = self.fetch_canon.get(path as usize).filter(|&&c| c != NONE) {
             return c;
         }
-        let c = if self.typed_exact.contains_key(&plain) {
+        let c = if self.typed_exact.contains(&plain) {
             path
         } else {
             plain
@@ -2259,7 +2419,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             // waves only grow past the fetch count when fetches wait on each
             // other in a circle (fields that @require each other)
             if running as usize > self.fetches.len() {
-                self.record_issue("@requires cycle", self.s.query, NONE);
+                self.record_issue(IssueKind::RequiresCycle, self.s.query, NONE);
                 return;
             }
         }
@@ -2644,10 +2804,10 @@ impl<'s, 'o> Plan<'s, 'o> {
             return self.walk_set(SelectionContext { node, conds, ..c }, inl.set);
         };
         let Some(t) = self.s.type_by_name(self.op.text(cs)) else {
-            return self.record_issue("unknown type", c.ty, NONE);
+            return self.record_issue(IssueKind::UnknownType, c.ty, NONE);
         };
         if t != c.ty && self.s.is_iobj(c.ty, c.sg) {
-            return self.fetch_real(c, iid | INL);
+            return self.fetch_real(c, Item::inline(iid));
         }
         match self.applies(c, t) {
             Apply::Skip => {}
@@ -2998,18 +3158,18 @@ impl<'s, 'o> Plan<'s, 'o> {
         let sp = &op.spreads[sid as usize];
         let fr = &op.frags[sp.frag as usize];
         let Some(t) = s.type_by_name(op.text(fr.cond)) else {
-            self.record_issue("unknown type", c.ty, NONE);
+            self.record_issue(IssueKind::UnknownType, c.ty, NONE);
             return;
         };
         if t != c.ty && s.is_iobj(c.ty, c.sg) {
-            return self.fetch_real(c, sid | SPR);
+            return self.fetch_real(c, Item::spread(sid));
         }
         let deferred =
-            sp.dirs.0 != sp.dirs.1 && self.defer_off != sid | SPR && self.deferrable(c, sp.dirs);
+            sp.dirs.0 != sp.dirs.1 && self.defer_off != sid | SPREAD && self.deferrable(c, sp.dirs);
         let c = if deferred {
-            let c = self.defer_if(c, sid | SPR, sp.dirs, |p, c| p.walk_spread(c, sid));
+            let c = self.defer_if(c, sid | SPREAD, sp.dirs, |p, c| p.walk_spread(c, sid));
             SelectionContext {
-                defer: sid | SPR,
+                defer: sid | SPREAD,
                 ..c
             }
         } else {
@@ -3147,7 +3307,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let on = self.branch_on(c, written);
         // Same fragment spread twice into one selection: once is enough, its
         // escapes were replayed for this exact path already.
-        if self.same_spread.insert((c.node, v, conds), ()).is_some() {
+        if !self.same_spread.insert((c.node, v, conds)) {
             return;
         }
         let range = self.variants[v as usize].esc;
@@ -3162,22 +3322,12 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.stats.recorded += 1;
             self.rec.push(Escape {
                 rel: c.path,
-                ty: c.ty,
-                sg: c.sg,
-                field: NONE,
                 conds,
-                key: NONE,
                 outer: c.outer,
                 range,
-                req: false,
-                hop: false,
-                query: false,
-                pend: NONE,
-                at: NONE,
                 root_obj: c.root_obj,
-                multi: false,
                 on,
-                defer: NONE,
+                ..Escape::new(c.ty, c.sg, Item::LIST)
             });
             return;
         }
@@ -3200,7 +3350,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         // fields with @requires, and keys whose fields come from other
         // subgraphs, go last: their providers can then ride along with
         // fetches the plain fields made (`provider_here`)
-        let late = |e: &Escape| (e.req || e.hop) && e.field != NONE;
+        let late = |e: &Escape| (e.req || e.hop) && e.field != Item::LIST;
         let mut reqs = false;
         for i in a..b {
             if late(&self.escapes[i as usize]) {
@@ -3240,7 +3390,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             if probe != NONE && !self.passes(from, c.sg, probe) {
                 return;
             }
-            if e.field != NONE {
+            if e.field != Item::LIST {
                 if e.key == NONE {
                     return; // fetched through its parent, see `lift`
                 }
@@ -3273,9 +3423,9 @@ impl<'s, 'o> Plan<'s, 'o> {
             // for lists below the root, where the filter is fully in the key.
             if !at_root && {
                 let fp = self.fpath(path);
-                self.replayed
-                    .insert((e.range.0, fp, c.fetch, econds, e.ty, e.outer), ())
-                    .is_some()
+                !self
+                    .replayed
+                    .insert((e.range.0, fp, c.fetch, econds, e.ty, e.outer))
             } {
                 if !self.stats.second_pass {
                     self.skipped.push((c, e, path, econds));
@@ -3324,18 +3474,11 @@ impl<'s, 'o> Plan<'s, 'o> {
         let root = self.append_node(NONE, SelectionKind::Root);
         let mark = self.rec.len();
         let c = SelectionContext {
-            sg,
-            fetch: NONE,
-            node: root,
-            ty,
-            path: 0,
-            conds: NONE,
             outer,
-            root_obj: NONE,
             prov,
             on,
-            defer: NONE,
             scope,
+            ..SelectionContext::new(sg, NONE, root, ty, 0)
         };
         self.walk_set(c, self.op.frags[frag as usize].set);
         let start = self.escapes.len() as u32;
@@ -3366,7 +3509,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         if name == s.typename {
             // an interface object doesn't know the real type: ask a subgraph that does
             if s.is_iobj(c.ty, c.sg) {
-                return self.fetch_real(c, fid);
+                return self.fetch_real(c, Item::field(fid));
             }
             let sig = self.op.fields[fid as usize].field_signature;
             if !self.same_field.contains_key(&(c.node, sig)) {
@@ -3376,16 +3519,14 @@ impl<'s, 'o> Plan<'s, 'o> {
             return;
         }
         let Some(fd) = s.field(c.ty, name) else {
-            self.record_issue("unknown field", c.ty, name);
+            self.record_issue(IssueKind::UnknownField, c.ty, name);
             return;
         };
         if s.is_object(c.ty) {
             // @requires needs an entity fetch (even back into this subgraph)
             if (c.defer == NONE || !self.forced(c, fid, fd)) && self.resolves(c, c.ty, fd) {
-                if c.outer != c.ty {
-                    self.typed_here(c.sg, fid, fd);
-                }
-                self.local(c, fid, fd);
+                let alias = c.outer != c.ty && self.typed_here(c.sg, fid, fd);
+                self.local(c, fid, fd, alias);
             } else if c.prov != NONE && self.has_req(fd, c.sg) && self.req_provided(c, fd) {
                 self.local_provided(c, fid, fd);
             } else {
@@ -3432,7 +3573,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     })
             });
             self.tmp = objs;
-            self.local(c, fid, narrow.unwrap_or(fd));
+            self.local(c, fid, narrow.unwrap_or(fd), false);
             return;
         }
         self.stats.splits += 1;
@@ -3441,7 +3582,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         for o in objs_owned {
             let Some(fo) = s.field(o, name) else { continue };
             if self.resolves(c, o, fo) {
-                self.typed_here(c.sg, fid, fo);
+                let alias = self.typed_here(c.sg, fid, fo);
                 let on = self.get_or_append_child(c.node, SelectionKind::On(o));
                 let mark = self.pending.len();
                 self.local(
@@ -3453,6 +3594,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     },
                     fid,
                     fo,
+                    alias,
                 );
                 self.finish_pending(mark);
             } else if c.prov != NONE
@@ -3482,8 +3624,9 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// A field this subgraph resolves. Its sub-selection is a shared piece:
     /// planned once per (written content, subgraph, type), referenced here, and
     /// its escapes replayed for this path.
-    fn local(&mut self, c: SelectionContext, fid: u32, fd: u32) {
-        let Some(node) = self.field_node(c, fid, fd) else {
+    /// `alias`: the subgraph types it unlike a sibling type does (`typed_here`)
+    fn local(&mut self, c: SelectionContext, fid: u32, fd: u32, alias: bool) {
+        let Some(node) = self.field_node(c, fid, alias) else {
             return;
         };
         let (path, ty) = self.child_pos(c, fid, fd);
@@ -3530,22 +3673,12 @@ impl<'s, 'o> Plan<'s, 'o> {
             // `key`: the field the list is below (see `split_list`)
             self.rec.push(Escape {
                 rel: path,
-                ty,
-                sg: c.sg,
-                field: NONE,
                 conds: c.conds,
                 key: fid,
-                outer: ty,
                 range,
-                req: false,
-                hop: false,
-                query: false,
-                pend: NONE,
-                at: NONE,
                 root_obj: c.root_obj,
-                multi: false,
-                on: NONE,
                 defer: c.defer,
+                ..Escape::new(ty, c.sg, Item::LIST)
             });
             return;
         }
@@ -3595,10 +3728,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         // where the child goes instead: a subgraph that owns it and `fid`
         let target = |e: &Escape| -> Option<SubgraphId> {
             // a chain (a deeper child lifted to here) too, at a root field
-            let chained = root && e.field != NONE && e.field & TAGS == CHN;
+            let chained = root && e.field.chain_index().is_some();
             if e.rel != 0
-                || e.field == NONE
-                || (e.field & TAGS != 0 && !chained)
+                || e.field == Item::LIST
+                || (e.field.written().is_none() && !chained)
                 || e.key == NONE
                 || e.req
                 || e.hop
@@ -3614,7 +3747,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             if !e.multi || chained {
                 return fits(e.sg).then_some(e.sg);
             }
-            let x = s.field(e.ty, op.fields[e.field as usize].name)?;
+            let x = s.field(e.ty, op.fields[e.field.field_id() as usize].name)?;
             s.owners(x).iter().copied().find(|&g| fits(g))
         };
         // at a unit's root the chain is keyed to its subgraph from the unit's
@@ -3651,23 +3784,10 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             let ci = self.chain(fid, i, g);
             self.rec.push(Escape {
-                rel: 0,
-                ty: c.ty,
-                sg: g,
-                field: ci | CHN,
                 conds: c.conds,
-                key: NONE,
-                outer: c.ty,
-                range: (0, 0),
-                req: false,
-                hop: false,
-                query: false,
-                pend: NONE,
                 at,
                 root_obj: c.root_obj,
-                multi: false,
-                on: NONE,
-                defer: NONE,
+                ..Escape::new(c.ty, g, Item::chain(ci))
             });
         }
         (start, self.escapes.len() as u32)
@@ -3684,8 +3804,9 @@ impl<'s, 'o> Plan<'s, 'o> {
             return range;
         }
         let mut tops = Vec::new();
-        self.deep_pick = self.deep_choose(sg, fid, fd, range);
-        self.deep_at = 0;
+        self.deep = self
+            .deep_choose(sg, fid, fd, range)
+            .map_or(DeepPass::Greedy, |pick| DeepPass::Picked(pick.into_iter()));
         let list = self.split_list(
             sg,
             s.fields[fd as usize].ret,
@@ -3693,7 +3814,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             &mut vec![(fid, s.query)],
             &mut tops,
         );
-        self.deep_pick = None;
+        self.deep = DeepPass::Greedy;
         if tops.is_empty() {
             return range;
         }
@@ -3733,9 +3854,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         range: (u32, u32),
     ) -> Option<Vec<Option<SubgraphId>>> {
         let s = self.s;
-        self.deep_dry = true;
-        self.deep_other = false;
-        self.deep_cands.clear();
+        self.deep = DeepPass::Dry {
+            cands: Vec::new(),
+            entity_below: false,
+        };
         self.split_list(
             sg,
             s.fields[fd as usize].ret,
@@ -3743,16 +3865,19 @@ impl<'s, 'o> Plan<'s, 'o> {
             &mut vec![(fid, s.query)],
             &mut Vec::new(),
         );
-        self.deep_dry = false;
-        let cands = std::mem::take(&mut self.deep_cands);
-        let stays = self.deep_other || cands.iter().any(|c| c.roots.is_empty());
+        let DeepPass::Dry {
+            cands,
+            entity_below,
+        } = std::mem::take(&mut self.deep)
+        else {
+            return None; // split_list keeps the pass it's given, units never get here
+        };
+        let stays = entity_below || cands.iter().any(|c| c.roots.is_empty());
         if !stays
             || !cands
                 .iter()
                 .any(|c| !c.roots.is_empty() && !c.entity.is_empty())
         {
-            self.deep_cands = cands;
-            self.deep_cands.clear();
             return None;
         }
         // resources: (entity?, subgraph); greedy, made root requests first
@@ -3799,8 +3924,6 @@ impl<'s, 'o> Plan<'s, 'o> {
                 }
             }
         }
-        self.deep_cands = cands;
-        self.deep_cands.clear();
         Some(pick.into_iter().map(Option::flatten).collect())
     }
 
@@ -3809,17 +3932,17 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// its owners anyway. It joins that fetch instead, a request less.
     fn joins_stay(&self, (a, b): (u32, u32), e: &Escape, g: SubgraphId, rf: u32) -> bool {
         let s = self.s;
-        if !e.multi || e.field & TAGS != 0 || self.root_memo.contains_key(&g) {
+        if !e.multi || e.field.written().is_none() || self.root_memo.contains_key(&g) {
             return false;
         }
-        let Some(f) = s.field(e.ty, self.op.fields[e.field as usize].name) else {
+        let Some(f) = s.field(e.ty, self.op.fields[e.field.field_id() as usize].name) else {
             return false;
         };
         let owners = s.owners(f);
         self.escapes[a as usize..b as usize].iter().any(|x| {
             x.rel == 0
-                && x.field != NONE
-                && x.field & TAGS == 0
+                && x.field != Item::LIST
+                && x.field.written().is_some()
                 && x.key != NONE
                 && !x.multi
                 && !x.req
@@ -3858,7 +3981,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             let e = self.escapes[i as usize];
             // a list below a written field of this type, not narrowed
             // a fragment spread right here: its escapes are at this level too
-            if e.field == NONE
+            if e.field == Item::LIST
                 && e.key == NONE
                 && e.rel == 0
                 && e.conds == NONE
@@ -3874,7 +3997,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 out.push(e);
                 continue;
             }
-            if e.field == NONE {
+            if e.field == Item::LIST {
                 let f = e.key;
                 let below = f != NONE
                     && e.conds == NONE
@@ -3896,7 +4019,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             if up.is_empty()
                 || e.rel != 0
-                || e.field & TAGS != 0
+                || e.field.written().is_none()
                 || e.key == NONE
                 || e.req
                 || e.hop
@@ -3905,13 +4028,13 @@ impl<'s, 'o> Plan<'s, 'o> {
                 || e.ty != ty
             {
                 // an entity fetch below the root fetch all the same
-                if e.key != NONE && !e.query && e.defer == NONE {
-                    self.deep_other = true;
+                if let DeepPass::Dry { entity_below, .. } = &mut self.deep {
+                    *entity_below |= e.key != NONE && !e.query && e.defer == NONE;
                 }
                 out.push(e);
                 continue;
             }
-            let Some(lf) = s.field(ty, self.op.fields[e.field as usize].name) else {
+            let Some(lf) = s.field(ty, self.op.fields[e.field.field_id() as usize].name) else {
                 out.push(e);
                 continue;
             };
@@ -3930,7 +4053,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             // an owner with a root request already (or one moved to here) first
             let used =
                 |g: SubgraphId| self.root_memo.contains_key(&g) || tops.iter().any(|t| t.2 == g);
-            if self.deep_dry {
+            if matches!(self.deep, DeepPass::Dry { .. }) {
                 let roots: Vec<SubgraphId> = if e.multi {
                     s.owners(lf)
                         .iter()
@@ -3945,24 +4068,24 @@ impl<'s, 'o> Plan<'s, 'o> {
                 } else {
                     vec![e.sg]
                 };
-                let fid = e.field;
                 let entity: Vec<SubgraphId> = owners
                     .into_iter()
                     .filter(|&h| {
                         h != sg
-                            && (self.op.fields[fid as usize].set == NONE || {
-                                let (r, n) = self.quiet_unit(fid, h, e.ty);
+                            && (self.op.fields[e.field.field_id() as usize].set == NONE || {
+                                let (r, n) = self.quiet_unit(e.field, h, e.ty);
                                 n == 0 && r.0 == r.1
                             })
                     })
                     .collect();
-                self.deep_cands.push(DeepCand { roots, entity });
+                if let DeepPass::Dry { cands, .. } = &mut self.deep {
+                    cands.push(DeepCand { roots, entity });
+                }
                 out.push(e);
                 continue;
             }
-            let g = if let Some(pick) = &self.deep_pick {
-                self.deep_at += 1;
-                pick[self.deep_at - 1]
+            let g = if let DeepPass::Picked(pick) = &mut self.deep {
+                pick.next().flatten()
             } else if e.multi {
                 s.owners(lf)
                     .iter()
@@ -3987,23 +4110,8 @@ impl<'s, 'o> Plan<'s, 'o> {
             for &(f, t) in up[1..].iter().rev() {
                 let ci = self.chain(f, k, g);
                 self.escapes.push(Escape {
-                    rel: 0,
-                    ty: t,
-                    sg: g,
-                    field: ci | CHN,
-                    conds: NONE,
-                    key: NONE,
-                    outer: t,
-                    range: (0, 0),
-                    req: false,
-                    hop: false,
-                    query: false,
-                    pend: NONE,
                     at: if s.is_object(t) { t } else { NONE },
-                    root_obj: NONE,
-                    multi: false,
-                    on: NONE,
-                    defer: NONE,
+                    ..Escape::new(t, g, Item::chain(ci))
                 });
                 k = self.escapes.len() as u32 - 1;
             }
@@ -4024,9 +4132,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// So it's aliased (`typed_alias`), and the response renamed back. Same for a field
     /// typed unlike its sibling type's one in the supergraph already (`JSON` vs `String`),
     /// when another written field has its response key.
-    fn typed_here(&mut self, sg: SubgraphId, fid: u32, fd: u32) {
-        self.alias_next = self.s.sg_typed.contains_key(&(fd, sg))
-            || self.s.field_apart(fd) && self.key_shared(fid);
+    fn typed_here(&mut self, sg: SubgraphId, fid: u32, fd: u32) -> bool {
+        self.s.sg_typed.contains_key(&(fd, sg)) || self.s.field_apart(fd) && self.key_shared(fid)
     }
 
     /// Does another written field of `fid`'s selection set (through fragments) have its
@@ -4095,7 +4202,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[inline(never)]
     fn local_provided(&mut self, c: SelectionContext, fid: u32, fd: u32) {
         self.ensure_sub(c.node, &self.s.requires[&(fd, c.sg)]);
-        self.local(c, fid, fd);
+        self.local(c, fid, fd, false);
     }
 
     /// The provided sub-selection for field `name` on `o`, if it's provided.
@@ -4232,18 +4339,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         let root = self.append_node(NONE, SelectionKind::Root);
         let mark = self.rec.len();
         let c = SelectionContext {
-            sg,
-            fetch: NONE,
-            node: root,
-            ty,
-            path: 0,
-            conds: NONE,
-            outer: ty,
-            root_obj: NONE,
             prov,
             on,
-            defer: NONE,
             scope,
+            ..SelectionContext::new(sg, NONE, root, ty, 0)
         };
         self.walk_set(c, set);
         if ctx {
@@ -4261,12 +4360,11 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// The (deduplicated) node for a written field; None when it has no sub-selection.
-    fn field_node(&mut self, c: SelectionContext, fid: u32, fd: u32) -> Option<u32> {
-        let _ = fd;
+    /// `alias`: under its typed alias (`typed_here`)
+    fn field_node(&mut self, c: SelectionContext, fid: u32, alias: bool) -> Option<u32> {
         // The same written field can reach one selection several times (many
         // fragments on one object, or escapes replayed into one entity fetch).
         // Select it once and merge the sub-selections.
-        let alias = std::mem::take(&mut self.alias_next);
         let f = &self.op.fields[fid as usize];
         let node = match self.same_field.get(&(c.node, f.field_signature)) {
             Some(&n) => n,
@@ -4337,7 +4435,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             &iobj_owners[..]
         };
         if owners.is_empty() {
-            self.record_issue("no owner", o, name);
+            self.record_issue(IssueKind::NoOwner, o, name);
             return;
         }
         // owned here but has @requires: back into this subgraph through _entities
@@ -4382,7 +4480,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 o,
                 key_type: et,
                 key,
-                req: if req { fd } else { HOP },
+                req: if req { fd } else { NONE },
                 target: g,
                 from: c.sg,
                 prov: c.prov,
@@ -4392,22 +4490,14 @@ impl<'s, 'o> Plan<'s, 'o> {
             let at = if s.is_object(o) { o } else { NONE };
             let mut e = Escape {
                 rel: c.path,
-                ty: et,
-                sg: g,
-                field: fid,
                 conds: c.conds,
                 key,
-                outer: et,
-                range: (0, 0),
                 req,
                 hop: true,
-                query: false,
-                pend: NONE,
                 at,
                 root_obj: if c.path == 0 { NONE } else { c.root_obj },
-                multi: false,
-                on: NONE,
                 defer: c.defer,
+                ..Escape::new(et, g, Item::field(fid))
             };
             if c.fetch == NONE {
                 self.pends.push(pend);
@@ -4429,22 +4519,13 @@ impl<'s, 'o> Plan<'s, 'o> {
             if o == s.query && !by_parent {
                 let e = Escape {
                     rel: c.path,
-                    ty: o,
-                    sg: owners[0],
-                    field: fid,
                     conds: c.conds,
                     key: 0,
-                    outer: o,
-                    range: (0, 0),
-                    req: false,
-                    hop: false,
                     query: true,
-                    pend: NONE,
                     at: o,
                     root_obj: c.root_obj,
-                    multi: false,
-                    on: NONE,
                     defer: c.defer,
+                    ..Escape::new(o, owners[0], Item::field(fid))
                 };
                 return self.escape_at(c, e);
             }
@@ -4454,25 +4535,13 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.keyless += 1;
                 self.rec.push(Escape {
                     rel: c.path,
-                    ty: et,
-                    sg: owners[0],
-                    field: fid,
                     conds: c.conds,
-                    key: NONE,
-                    outer: et,
-                    range: (0, 0),
-                    req: false,
-                    hop: false,
-                    query: false,
-                    pend: NONE,
                     at,
                     root_obj: c.root_obj,
-                    multi: false,
-                    on: NONE,
-                    defer: NONE,
+                    ..Escape::new(et, owners[0], Item::field(fid))
                 });
             } else {
-                self.record_issue("no usable key", o, name);
+                self.record_issue(IssueKind::NoUsableKey, o, name);
             }
             return;
         };
@@ -4502,22 +4571,14 @@ impl<'s, 'o> Plan<'s, 'o> {
         let at = if s.is_object(o) { o } else { NONE };
         let mut e = Escape {
             rel: c.path,
-            ty: et,
-            sg: g,
-            field: fid,
             conds: c.conds,
             key,
-            outer: et,
-            range: (0, 0),
             req,
-            hop: false,
-            query: false,
-            pend: NONE,
             at,
             root_obj: if c.path == 0 { NONE } else { c.root_obj },
             multi,
-            on: NONE,
             defer: c.defer,
+            ..Escape::new(et, g, Item::field(fid))
         };
         if c.fetch == NONE || multi {
             // inside a fragment: keys go in when some spread really needs them
@@ -4594,7 +4655,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Something at an interface object position that needs the real object
     /// type (`__typename`, a condition on another type): fetched as an entity
     /// of the interface from a subgraph that knows its objects.
-    fn fetch_real(&mut self, c: SelectionContext, unit: u32) {
+    fn fetch_real(&mut self, c: SelectionContext, unit: Item) {
         let s = self.s;
         let i = c.ty;
         // the one most of the fields next to it go to anyway, so it's no fetch of its own
@@ -4615,15 +4676,15 @@ impl<'s, 'o> Plan<'s, 'o> {
         };
         // the fragment's own fields first: the one that has them answers it in one go
         let op = self.op;
-        let fragment = match unit {
-            u if u & INL != 0 => {
-                let inl = &op.inlines[(u & !INL) as usize];
+        let fragment = match unit.kind() {
+            ItemKind::Inline(iid) => {
+                let inl = &op.inlines[iid as usize];
                 inl.cond
                     .and_then(|t| s.type_by_name(op.text(t)))
                     .map(|t| (t, inl.set))
             }
-            u if u & SPR != 0 => {
-                let fr = &op.frags[op.spreads[(u & !SPR) as usize].frag as usize];
+            ItemKind::Spread(sid) => {
+                let fr = &op.frags[op.spreads[sid as usize].frag as usize];
                 s.type_by_name(op.text(fr.cond)).map(|t| (t, fr.set))
             }
             _ => None,
@@ -4655,11 +4716,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
         }
         let Some((g, key)) = real else {
-            self.record_issue(
-                "interface object no subgraph can resolve the object type of",
-                i,
-                NONE,
-            );
+            self.record_issue(IssueKind::UnresolvableInterfaceObject, i, NONE);
             return;
         };
         let pend = PendingKeySelection {
@@ -4678,22 +4735,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         let root_obj = if c.path == 0 { NONE } else { c.root_obj };
         let mut e = Escape {
             rel: c.path,
-            ty: i,
-            sg: g,
-            field: unit,
             conds: c.conds,
             key,
-            outer: i,
-            range: (0, 0),
-            req: false,
-            hop: false,
-            query: false,
-            pend: NONE,
-            at: NONE,
             root_obj,
-            multi: false,
-            on: NONE,
-            defer: NONE,
+            ..Escape::new(i, g, unit)
         };
         if c.fetch == NONE {
             self.pends.push(pend);
@@ -4790,14 +4835,21 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.note_unit_objs(node, unit, e.at);
         }
         if here || e.req || e.hop || e.query || e.defer != NONE {
-            self.unsplit.insert(ef, ());
+            self.unsplit.insert(ef);
         } else {
-            let key = if e.field & TAGS == 0 {
-                self.op.fields[e.field as usize].key
-            } else {
-                e.field
+            let key = match e.field.written() {
+                Some(f) => self.op.fields[f as usize].key,
+                // any other item stands for itself
+                None => e.field.0,
             };
-            self.unit_at.push((ef, e.rel, key, unit, e.ty, e.conds));
+            self.unit_at.push(UnitAt {
+                fetch: ef,
+                path: e.rel,
+                key,
+                unit,
+                ty: e.ty,
+                conds: e.conds,
+            });
         }
         if !self.stashed.is_empty() {
             if let Some(sp) = self.stashed.remove(&unit) {
@@ -4814,10 +4866,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         {
             return; // already here, escapes already replayed for this path
         }
-        let key = match e.field {
-            f if f & CHN != 0 => self.op.fields[self.chains[(f & !CHN) as usize].0 as usize].key,
-            f if f & TAGS != 0 => NONE,
-            f => self.op.fields[f as usize].key,
+        let key = match e.field.kind() {
+            ItemKind::Field(f) => self.op.fields[f as usize].key,
+            ItemKind::Chain(ci) => self.op.fields[self.chains[ci as usize].0 as usize].key,
+            _ => NONE,
         };
         match if key == NONE {
             None
@@ -4826,18 +4878,18 @@ impl<'s, 'o> Plan<'s, 'o> {
         } {
             Some(other) if other != unit && self.units_clash(other, unit) => {
                 let plain = self.paths.plain[self.fetches[ef as usize].path as usize];
-                if self.typed_exact.contains_key(&plain) {
+                if self.typed_exact.contains(&plain) {
                     // same type conditions, still can't merge: would need aliases
                     self.record_issue(
-                        "fields that can't merge in one entity selection",
+                        IssueKind::UnmergeableFields,
                         e.ty,
-                        self.op.fields[e.field as usize].name,
+                        self.op.fields[e.field.field_id() as usize].name,
                     );
                 }
-                self.clashed_exact.insert(plain, ());
+                self.clashed_exact.insert(plain);
                 // the path and every prefix
                 let mut p = plain;
-                while p != 0 && self.clashed.insert(p, ()).is_none() {
+                while p != 0 && self.clashed.insert(p) {
                     p = self.paths.nodes[p as usize].0;
                 }
             }
@@ -4848,20 +4900,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             None => {}
         }
         self.append_node(node, SelectionKind::Unit(unit, e.ty));
-        let ec = SelectionContext {
-            sg: e.sg,
-            fetch: ef,
-            node,
-            ty: e.ty,
-            path: e.rel,
-            conds: NONE,
-            outer: e.ty,
-            root_obj: NONE,
-            prov: NONE,
-            on: NONE,
-            defer: NONE,
-            scope: NONE,
-        };
+        let ec = SelectionContext::new(e.sg, ef, node, e.ty, e.rel);
         let prev = std::mem::replace(&mut self.cur_unit, unit);
         // escapes below keep the conditions this one is under
         self.replay_one(ec, (a, b), e.rel, e.conds, (e.ty, e.ty), NONE);
@@ -4879,11 +4918,14 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.keyless_in(range, &mut found);
         for k in found {
             let child = self.escapes[k as usize];
-            let cands: Vec<SubgraphId> = if child.field & CHN != 0 {
+            let cands: Vec<SubgraphId> = if child.field.chain_index().is_some() {
                 vec![child.sg]
             } else {
                 let cf = s
-                    .field(child.ty, self.op.fields[child.field as usize].name)
+                    .field(
+                        child.ty,
+                        self.op.fields[child.field.field_id() as usize].name,
+                    )
                     .unwrap();
                 s.owners(cf).to_vec()
             };
@@ -4896,7 +4938,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 match owned.first().filter(|_| !split) {
                     Some(&g) => self.root_chain(c, fid, k, g),
                     None if self.reenter(c, fid, fd, child) => {}
-                    None => self.record_issue("no usable key", child.ty, NONE),
+                    None => self.record_issue(IssueKind::NoUsableKey, child.ty, NONE),
                 }
                 continue;
             }
@@ -4930,29 +4972,17 @@ impl<'s, 'o> Plan<'s, 'o> {
             let at = if s.is_object(c.ty) { c.ty } else { NONE };
             let mut e = Escape {
                 rel: c.path,
-                ty: c.ty,
-                sg: g0,
-                field: ci | CHN,
                 conds: c.conds,
-                key: NONE,
-                outer: c.ty,
-                range: (0, 0),
-                req: false,
-                hop: false,
-                query: false,
-                pend: NONE,
                 at,
                 root_obj: if c.path == 0 { NONE } else { c.root_obj },
-                multi: false,
-                on: NONE,
-                defer: NONE,
+                ..Escape::new(c.ty, g0, Item::chain(ci))
             };
             let Some((g, key)) = picked else {
                 if c.fetch == NONE {
                     self.keyless += 1;
                     self.rec.push(e);
                 } else {
-                    self.record_issue("no usable key", child.ty, NONE);
+                    self.record_issue(IssueKind::NoUsableKey, child.ty, NONE);
                 }
                 continue;
             };
@@ -4987,28 +5017,19 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[cold]
     fn reenter(&mut self, c: SelectionContext, fid: u32, fd: u32, child: Escape) -> bool {
         let q = self.s.query;
-        if child.ty != q || child.field & CHN != 0 || child.query || child.rel != 0 {
+        if child.ty != q || child.field.chain_index().is_some() || child.query || child.rel != 0 {
             return false;
         }
         let (rel, _) = self.child_pos(c, fid, fd);
         let e = Escape {
             rel,
-            ty: q,
-            sg: child.sg,
-            field: child.field,
             conds: child.conds,
             key: 0,
-            outer: q,
-            range: (0, 0),
-            req: false,
-            hop: false,
             query: true,
-            pend: NONE,
             at: q,
             root_obj: c.root_obj,
-            multi: false,
-            on: NONE,
             defer: child.defer,
+            ..Escape::new(q, child.sg, child.field)
         };
         self.escape_at(c, e);
         true
@@ -5042,22 +5063,11 @@ impl<'s, 'o> Plan<'s, 'o> {
             let ci = self.chain(fid, k, g);
             let e = Escape {
                 rel: c.path,
-                ty: o,
-                sg: g,
-                field: ci | CHN,
                 conds: c.conds,
                 key,
-                outer: o,
-                range: (0, 0),
-                req: false,
-                hop: false,
-                query: false,
-                pend: NONE,
                 at: o,
                 root_obj: if c.path == 0 { NONE } else { c.root_obj },
-                multi: false,
-                on: NONE,
-                defer: NONE,
+                ..Escape::new(o, g, Item::chain(ci))
             };
             let pend = PendingKeySelection {
                 node: c.node,
@@ -5098,7 +5108,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             if e.rel != 0 {
                 continue;
             }
-            if e.field == NONE {
+            if e.field == Item::LIST {
                 self.keyless_in(e.range, out);
             } else if e.key == NONE {
                 out.push(i);
@@ -5116,16 +5126,20 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.keyless_in((a, b), &mut found);
         for k in found {
             let child = self.escapes[k as usize];
-            let fid = e.field;
-            let pfd = (fid & TAGS == 0 && e.pend != NONE)
-                .then(|| s.field(e.ty, self.op.fields[fid as usize].name))
-                .flatten();
-            let cands: Vec<SubgraphId> = if child.field & CHN != 0 {
+            let pfd = e
+                .field
+                .written()
+                .filter(|_| e.pend != NONE)
+                .and_then(|f| s.field(e.ty, self.op.fields[f as usize].name));
+            let cands: Vec<SubgraphId> = if child.field.chain_index().is_some() {
                 vec![child.sg]
             } else {
                 s.owners(
-                    s.field(child.ty, self.op.fields[child.field as usize].name)
-                        .unwrap(),
+                    s.field(
+                        child.ty,
+                        self.op.fields[child.field.field_id() as usize].name,
+                    )
+                    .unwrap(),
                 )
                 .to_vec()
             };
@@ -5149,16 +5163,15 @@ impl<'s, 'o> Plan<'s, 'o> {
                 ..p
             });
             // lifted inside the unit already: that chain is `e`'s field with it
-            let ci = if child.field & CHN != 0 {
-                child.field & !CHN
-            } else {
-                self.chain(fid, k, g)
+            let ci = match child.field.chain_index() {
+                Some(ci) => ci,
+                None => self.chain(e.field.field_id(), k, g),
             };
             self.escape_at(
                 c,
                 Escape {
                     sg: g,
-                    field: ci | CHN,
+                    field: Item::chain(ci),
                     key,
                     req: false,
                     hop: false,
@@ -5177,16 +5190,19 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[inline(never)]
     fn keyed_after(&mut self, e: &Escape, k: u32, child: Escape, ef: u32, node: u32) {
         let s = self.s;
-        let fid = e.field;
-        let pfd = (fid & TAGS == 0)
-            .then(|| s.field(e.ty, self.op.fields[fid as usize].name))
-            .flatten();
-        let cands: Vec<SubgraphId> = if child.field & CHN != 0 {
+        let pfd = e
+            .field
+            .written()
+            .and_then(|f| s.field(e.ty, self.op.fields[f as usize].name));
+        let cands: Vec<SubgraphId> = if child.field.chain_index().is_some() {
             vec![child.sg]
         } else {
             s.owners(
-                s.field(child.ty, self.op.fields[child.field as usize].name)
-                    .unwrap(),
+                s.field(
+                    child.ty,
+                    self.op.fields[child.field.field_id() as usize].name,
+                )
+                .unwrap(),
             )
             .to_vec()
         };
@@ -5197,23 +5213,10 @@ impl<'s, 'o> Plan<'s, 'o> {
                 .find_map(|&g| self.key_for(e.ty, g, e.sg).map(|key| (g, key)))
         });
         let Some((g, key)) = picked else {
-            self.record_issue("no usable key", child.ty, NONE);
+            self.record_issue(IssueKind::NoUsableKey, child.ty, NONE);
             return;
         };
-        let ec = SelectionContext {
-            sg: e.sg,
-            fetch: ef,
-            node,
-            ty: e.ty,
-            path: e.rel,
-            conds: NONE,
-            outer: e.ty,
-            root_obj: NONE,
-            prov: NONE,
-            on: NONE,
-            defer: NONE,
-            scope: NONE,
-        };
+        let ec = SelectionContext::new(e.sg, ef, node, e.ty, e.rel);
         self.add_keys(PendingKeySelection {
             node,
             node_ty: e.ty,
@@ -5227,16 +5230,15 @@ impl<'s, 'o> Plan<'s, 'o> {
             hop: false,
             dirs: (0, 0),
         });
-        let ci = if child.field & CHN != 0 {
-            child.field & !CHN
-        } else {
-            self.chain(fid, k, g)
+        let ci = match child.field.chain_index() {
+            Some(ci) => ci,
+            None => self.chain(e.field.field_id(), k, g),
         };
         self.escape_at(
             ec,
             Escape {
                 sg: g,
-                field: ci | CHN,
+                field: Item::chain(ci),
                 key,
                 req: false,
                 hop: false,
@@ -5275,22 +5277,9 @@ impl<'s, 'o> Plan<'s, 'o> {
         if range.0 != range.1 {
             self.rec.push(Escape {
                 rel: path,
-                ty: child.ty,
-                sg: c.sg,
-                field: NONE,
-                conds: NONE,
                 key: pfid,
-                outer: child.ty,
                 range,
-                req: false,
-                hop: false,
-                query: false,
-                pend: NONE,
-                at: NONE,
-                root_obj: NONE,
-                multi: false,
-                on: NONE,
-                defer: NONE,
+                ..Escape::new(child.ty, c.sg, Item::LIST)
             });
         }
     }
@@ -5313,26 +5302,13 @@ impl<'s, 'o> Plan<'s, 'o> {
                 f
             }
         };
-        let (u, range) = self.escape_unit(ci | CHN, g, c.ty);
+        let (u, range) = self.escape_unit(Item::chain(ci), g, c.ty);
         let root = self.fetches[f as usize].root;
         if self.same_field.insert((root, u | 1 << 30), u).is_some() {
             return;
         }
         self.append_node(root, SelectionKind::Unit(u, c.ty));
-        let rc = SelectionContext {
-            sg: g,
-            fetch: f,
-            node: root,
-            ty: c.ty,
-            path: 0,
-            conds: NONE,
-            outer: c.ty,
-            root_obj: NONE,
-            prov: NONE,
-            on: NONE,
-            defer: NONE,
-            scope: NONE,
-        };
+        let rc = SelectionContext::new(g, f, root, c.ty, 0);
         // deeper down, what another owner of the whole path has: from its root
         let mut tops = Vec::new();
         let split = self.split_list(g, c.ty, range, &mut Vec::new(), &mut tops);
@@ -5349,12 +5325,11 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.keyless_in(range, &mut found);
         for k in found {
             let child = self.escapes[k as usize];
-            match child.sg != NOBODY
-                && child.field & CHN != 0
-                && self.chains[(child.field & !CHN) as usize].0 == fid
-            {
-                true => self.root_unit(c, child.field & !CHN, child.sg),
-                false => self.record_issue("no usable key", child.ty, NONE),
+            match child.field.chain_index() {
+                Some(ci) if child.sg != NOBODY && self.chains[ci as usize].0 == fid => {
+                    self.root_unit(c, ci, child.sg)
+                }
+                _ => self.record_issue(IssueKind::NoUsableKey, child.ty, NONE),
             }
         }
     }
@@ -5436,7 +5411,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         // their owner, leaves then follow them there
         let op = self.op;
         self.multi_q
-            .sort_by_key(|(_, e)| op.fields[e.field as usize].set == NONE);
+            .sort_by_key(|(_, e)| op.fields[e.field.field_id() as usize].set == NONE);
         let mut takes: FxMap<(u32, u32, SubgraphId), u32> = FxMap::default();
         let mut i = 0;
         while i < self.multi_q.len() {
@@ -5444,11 +5419,17 @@ impl<'s, 'o> Plan<'s, 'o> {
             i += 1;
             let fd = self
                 .s
-                .field(e.ty, self.op.fields[e.field as usize].name)
+                .field(e.ty, self.op.fields[e.field.field_id() as usize].name)
                 .unwrap();
             self.count_takes(i - 1, &mut takes);
-            let Some((g, key)) = self.cheapest_owner(c, e.ty, e.rel, fd, e.field, &takes) else {
-                self.record_issue("no usable key", e.ty, self.op.fields[e.field as usize].name);
+            let Some((g, key)) =
+                self.cheapest_owner(c, e.ty, e.rel, fd, e.field.field_id(), &takes)
+            else {
+                self.record_issue(
+                    IssueKind::NoUsableKey,
+                    e.ty,
+                    self.op.fields[e.field.field_id() as usize].name,
+                );
                 continue;
             };
             let mut p = self.pends[e.pend as usize];
@@ -5482,7 +5463,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             let fd = self
                 .s
-                .field(ej.ty, self.op.fields[ej.field as usize].name)
+                .field(ej.ty, self.op.fields[ej.field.field_id() as usize].name)
                 .unwrap();
             let owners = self.s.owners(fd);
             if j != i
@@ -5518,10 +5499,10 @@ impl<'s, 'o> Plan<'s, 'o> {
             .collect();
         // some fields below can't be keyed from one owner: take the owners
         // that leave the fewest of those (looked at only when the first does)
-        if owners.len() > 1 && self.unkeyed(fid, owners[0].0, o) > 0 {
+        if owners.len() > 1 && self.unkeyed(Item::field(fid), owners[0].0, o) > 0 {
             let counts: Vec<usize> = owners
                 .iter()
-                .map(|&(g, _)| self.unkeyed(fid, g, o))
+                .map(|&(g, _)| self.unkeyed(Item::field(fid), g, o))
                 .collect();
             let min = counts.iter().copied().min().unwrap_or(0);
             let mut i = 0;
@@ -5536,7 +5517,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             let left: Vec<usize> = owners
                 .iter()
                 .map(|&(g, _)| {
-                    let (r, spots) = self.quiet_unit(fid, g, o);
+                    let (r, spots) = self.quiet_unit(Item::field(fid), g, o);
                     spots * 1000 + self.escape_fetches(r, g)
                 })
                 .collect();
@@ -5585,16 +5566,16 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// How badly escaped field `fid` planned in `g` on `o` misses keys: the
     /// fields below it that can't be keyed (spots count a lot more).
-    fn unkeyed(&mut self, fid: u32, g: SubgraphId, o: TypeId) -> usize {
-        let (r, spots) = self.quiet_unit(fid, g, o);
+    fn unkeyed(&mut self, item: Item, g: SubgraphId, o: TypeId) -> usize {
+        let (r, spots) = self.quiet_unit(item, g, o);
         self.keyless_cost(r) + spots * 1000
     }
 
     /// The unit's escapes, planning it if needed. Spots of a unit that may
     /// never be used wait in `stashed` until it is.
-    fn quiet_unit(&mut self, fid: u32, g: SubgraphId, o: TypeId) -> ((u32, u32), usize) {
+    fn quiet_unit(&mut self, item: Item, g: SubgraphId, o: TypeId) -> ((u32, u32), usize) {
         let before = self.spots.len();
-        let (root, r) = self.escape_unit(fid, g, o);
+        let (root, r) = self.escape_unit(item, g, o);
         let n = self.spots.len() - before;
         if n > 0 {
             let new: Vec<PlanningIssue> = self.spots.drain(before..).collect();
@@ -6181,7 +6162,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     fn requires_fetch(&mut self, c: SelectionContext, e: &Escape) -> u32 {
         let s = self.s;
         let fd = s
-            .field(e.ty, self.op.fields[e.field as usize].name)
+            .field(e.ty, self.op.fields[e.field.field_id() as usize].name)
             .unwrap();
         let mut seen = vec![(fd, e.sg)];
         if e.pend != NONE && !e.multi {
@@ -6198,7 +6179,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             self.apart_owner = self.pends[e.pend as usize].node;
         }
         self.req_conds = e.conds;
-        self.req_dirs = self.op.fields[e.field as usize].dirs;
+        self.req_dirs = self.op.fields[e.field.field_id() as usize].dirs;
         let mut deps = self.providers(c, e.ty, e.rel, fd, e.sg, &mut seen);
         self.req_at = NONE;
         self.req_prov = NONE;
@@ -6479,12 +6460,12 @@ impl<'s, 'o> Plan<'s, 'o> {
         let x = &self.fetches[c.fetch as usize];
         if e.sg != c.sg
             || !x.is_entity()
-            || e.field & TAGS != 0
+            || e.field.written().is_none()
             || (e.rel != c.path && !self.above(c.path, e.rel))
         {
             return NONE;
         }
-        let Some(fd) = s.field(e.ty, self.op.fields[e.field as usize].name) else {
+        let Some(fd) = s.field(e.ty, self.op.fields[e.field.field_id() as usize].name) else {
             return NONE;
         };
         let Some(args) = s.ctx_args.get(&(fd, e.sg)) else {
@@ -6617,11 +6598,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         for (j, a) in s.ctx_args[&(fd, sg)].iter().enumerate() {
             let (anc, t) = self.ctx_anc(rel, a.ctx);
             if anc == NONE {
-                self.record_issue(
-                    "@fromContext with no ancestor that sets the context",
-                    ty,
-                    s.fields[fd as usize].name,
-                );
+                self.record_issue(IssueKind::NoContextAncestor, ty, s.fields[fd as usize].name);
                 continue;
             }
             if !self.fetches[rf as usize]
@@ -6695,20 +6672,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let s = self.s;
         let x = &self.fetches[f as usize];
         let sg = x.sg;
-        let at = SelectionContext {
-            sg,
-            fetch: f,
-            node: x.root,
-            ty: t,
-            path: anc,
-            conds: NONE,
-            outer: t,
-            root_obj: NONE,
-            prov: NONE,
-            on: NONE,
-            defer: NONE,
-            scope: NONE,
-        };
+        let at = SelectionContext::new(sg, f, x.root, t, anc);
         deps.extend(self.providers_of(at, t, anc, sel, &mut Vec::new()));
         // the selection itself is already in `f` (`ctx_select`): this node only collects
         let scratch = self.append_node(NONE, SelectionKind::Root);
@@ -6828,7 +6792,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let sel = &s.requires[&(fd, g)];
         for (n, sub) in &sel.fields {
             if self.provider(o, *n, sub, from).is_err() {
-                self.record_issue("@requires field nobody can provide", o, *n);
+                self.record_issue(IssueKind::UnprovidableRequires, o, *n);
             }
         }
     }
@@ -6896,7 +6860,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 continue; // fetched again by a provider, hops from there
             }
             let Some(target) = target else {
-                self.record_issue("@requires field nobody can provide", ty, *n);
+                self.record_issue(IssueKind::UnprovidableRequires, ty, *n);
                 continue;
             };
             self.req_field(c.fetch, c.sg, target, rel, ty, *n, &sel.fargs[i], sub, deps);
@@ -6950,7 +6914,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             let (ty, nfd) = self.prov_ty(ty, *n);
             let chained = self.has_req(nfd, h);
             if chained && seen.contains(&(nfd, h)) {
-                self.record_issue("@requires that loops back on itself", ty, *n);
+                self.record_issue(IssueKind::RequiresLoop, ty, *n);
                 continue;
             }
             // keyed by a hop key: its fields come from their providers first
@@ -7061,7 +7025,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             let Some((g, k)) = hop else {
                 if f != NONE {
-                    self.record_issue("@requires field nobody can provide", t, n);
+                    self.record_issue(IssueKind::UnprovidableRequires, t, n);
                 }
                 return;
             };
@@ -7082,20 +7046,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             if chained {
                 // its own required fields first, into the representation
                 self.check_required(t, fd, g, sg);
-                let c = SelectionContext {
-                    sg,
-                    fetch: f,
-                    node,
-                    ty: t,
-                    path,
-                    conds: NONE,
-                    outer: t,
-                    root_obj: NONE,
-                    prov: NONE,
-                    on: NONE,
-                    defer: NONE,
-                    scope: NONE,
-                };
+                let c = SelectionContext::new(sg, f, node, t, path);
                 let more = self.providers(c, t, path, fd, g, &mut vec![(fd, g)]);
                 self.add_deps(ef, more);
             }
@@ -7436,18 +7387,17 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Keyed by the field's whole written content, so the same field escaping
     /// from many spread sites is one unit.
-    fn escape_unit(&mut self, fid: u32, sg: SubgraphId, ty: TypeId) -> (u32, (u32, u32)) {
-        self.unit(fid, sg, ty, true)
+    fn escape_unit(&mut self, item: Item, sg: SubgraphId, ty: TypeId) -> (u32, (u32, u32)) {
+        self.unit(item, sg, ty, true)
     }
 
     /// `split`: children another owner of the field has can come from there
     /// (`split_off`), only for units placed by `escape_at` (see `unlifted`).
-    fn unit(&mut self, fid: u32, sg: SubgraphId, ty: TypeId, split: bool) -> (u32, (u32, u32)) {
-        let tagged = fid & (INL | SPR) != 0;
-        let full = if fid & TAGS != 0 {
-            fid
-        } else {
-            self.op.fields[fid as usize].subtree_signature
+    fn unit(&mut self, item: Item, sg: SubgraphId, ty: TypeId, split: bool) -> (u32, (u32, u32)) {
+        let kind = item.kind();
+        let full = match kind {
+            ItemKind::Field(fid) => self.op.fields[fid as usize].subtree_signature,
+            _ => item.0,
         } | if split { 0 } else { 1 << 31 };
         if let Some(&u) = self.unit_memo.get(&(full, sg, ty)) {
             return u;
@@ -7455,38 +7405,25 @@ impl<'s, 'o> Plan<'s, 'o> {
         let root = self.append_node(NONE, SelectionKind::Root);
         let mark = self.rec.len();
         let pmark = self.pending.len();
-        let c = SelectionContext {
-            sg,
-            fetch: NONE,
-            node: root,
-            ty,
-            path: 0,
-            conds: NONE,
-            outer: ty,
-            root_obj: NONE,
-            prov: NONE,
-            on: NONE,
-            defer: NONE,
-            scope: NONE,
-        };
-        if fid & CHN != 0 {
-            self.chain_unit(c, fid & !CHN);
-        } else if fid & INL != 0 {
-            self.walk_inline(c, fid & !INL);
-        } else if fid & SPR != 0 {
-            self.walk_spread(c, fid & !SPR);
-        } else {
-            // a field with @requires is resolved right here, at the entity root
-            let fd = self.s.field(ty, self.op.fields[fid as usize].name);
-            let prev = std::mem::replace(&mut self.unit_root, if split { fid } else { NONE });
-            match fd {
-                Some(fd) if self.has_req(fd, sg) => self.local(c, fid, fd),
-                _ => self.walk_field(c, fid),
+        let c = SelectionContext::new(sg, NONE, root, ty, 0);
+        match kind {
+            ItemKind::Chain(ci) => self.chain_unit(c, ci),
+            ItemKind::Inline(iid) => self.walk_inline(c, iid),
+            ItemKind::Spread(sid) => self.walk_spread(c, sid),
+            ItemKind::Field(fid) => {
+                // a field with @requires is resolved right here, at the entity root
+                let fd = self.s.field(ty, self.op.fields[fid as usize].name);
+                let prev = std::mem::replace(&mut self.unit_root, if split { fid } else { NONE });
+                match fd {
+                    Some(fd) if self.has_req(fd, sg) => self.local(c, fid, fd, false),
+                    _ => self.walk_field(c, fid),
+                }
+                self.unit_root = prev;
             }
-            self.unit_root = prev;
+            ItemKind::List => unreachable!("a unit is planned for what an escape fetches"),
         }
         // escaped for its type condition: the real type comes along
-        if tagged {
+        if matches!(kind, ItemKind::Inline(_) | ItemKind::Spread(_)) {
             self.ensure(root, self.s.typename, &KeySel::default());
         }
         self.finish_pending(pmark);
@@ -7646,43 +7583,33 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     fn add_keys_in(&mut self, p: PendingKeySelection) {
         let s = self.s;
-        {
-            let mut target = if p.node_ty == p.o {
-                p.node
-            } else {
-                self.get_or_append_child(p.node, SelectionKind::On(p.o))
-            };
-            if p.req != NONE && p.req != HOP {
-                // for @requires: only fetched when the field that needs them is
-                for sp in cond_dirs(self.op, p.dirs) {
-                    target = self.find_cond(target, sp);
-                }
+        let mut target = if p.node_ty == p.o {
+            p.node
+        } else {
+            self.get_or_append_child(p.node, SelectionKind::On(p.o))
+        };
+        if p.req != NONE {
+            // for @requires: only fetched when the field that needs them is
+            for sp in cond_dirs(self.op, p.dirs) {
+                target = self.find_cond(target, sp);
             }
-            self.ensure(target, s.typename, &KeySel::default());
-            if p.hop {
-                // what's here, and keys of whoever has the rest
-                self.select_sel(
-                    target,
-                    p.o,
-                    &s.ty(p.key_type).keys[p.key as usize].sel,
-                    p.from,
-                    0,
-                );
-                if p.req == HOP {
-                    return;
-                }
-            } else {
-                for (n, sub) in &s.ty(p.key_type).keys[p.key as usize].sel.fields {
-                    self.ensure(target, *n, sub);
-                }
-            }
-            if p.req == NONE {
-                return;
-            }
-            self.req_prov = p.prov;
-            self.select_required(target, p.o, p.req, p.target, p.from, 0);
-            self.req_prov = NONE;
         }
+        self.ensure(target, s.typename, &KeySel::default());
+        let key = &s.ty(p.key_type).keys[p.key as usize].sel;
+        if p.hop {
+            // what's here, and keys of whoever has the rest
+            self.select_sel(target, p.o, key, p.from, 0);
+        } else {
+            for (n, sub) in &key.fields {
+                self.ensure(target, *n, sub);
+            }
+        }
+        if p.req == NONE {
+            return;
+        }
+        self.req_prov = p.prov;
+        self.select_required(target, p.o, p.req, p.target, p.from, 0);
+        self.req_prov = NONE;
     }
 
     /// Required fields: select them here, or the key of whoever provides them
@@ -7812,11 +7739,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                     }
                     // a written field already uses the key's name as its response key
                     if !same && self.op.keys.name(f.key) == self.s.names.name(name) {
-                        self.record_issue(
-                            "planner-added key clashes with a written alias",
-                            NONE,
-                            name,
-                        );
+                        self.record_issue(IssueKind::AddedKeyClashesWithAlias, NONE, name);
                     }
                 }
                 _ => {}

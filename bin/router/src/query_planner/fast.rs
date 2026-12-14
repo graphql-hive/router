@@ -190,7 +190,7 @@ impl<'s> PlannerSchemas<'s> {
         let p = plan::plan_with(s, &op, reuse);
         // nothing can fetch what the operation asks for there
         if let Some(spot) = p.spots.first() {
-            return Err(ProgramError::Unplannable(spot.kind));
+            return Err(ProgramError::Unplannable(spot.kind.as_str()));
         }
         let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
         let mut program = crate::fast_exec::build_for(s, &p, &requests, reuse, defer);
