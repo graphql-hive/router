@@ -7,10 +7,9 @@ use graphql_tools::static_graphql::schema::{Definition, InputValue, Value};
 
 use super::{
     connectors::{
-        argument, directive_imports,
-        list_or_single,
+        argument, directive_imports, list_or_single,
         mapping::{output_items, OutputShape, Selection, StringTemplate},
-        ConnectVersion,
+        ConnectVersion, ConnectorDefinitions,
     },
     state::supergraph_state::{SchemaDocument, SupergraphState},
 };
@@ -40,7 +39,11 @@ pub(crate) enum EventFormat {
 }
 
 impl EventDefinitions {
-    pub(super) fn load(document: &SchemaDocument, state: &SupergraphState) -> Result<Self, String> {
+    pub(super) fn load(
+        document: &SchemaDocument,
+        original: &mut Option<SupergraphState>,
+        connectors: Option<&ConnectorDefinitions>,
+    ) -> Result<Self, String> {
         let mut events = Self::default();
         let Some(link) = document.definitions.iter().find_map(|def| {
             let Definition::SchemaDefinition(schema) = def else { return None };
@@ -56,6 +59,7 @@ impl EventDefinitions {
         let Some(root) = document.subscription_type() else {
             return Ok(events);
         };
+        let state = original.get_or_insert_with(|| SupergraphState::new(document));
         for field in &root.fields {
             let Some(directive) = field.directives.iter().find(|d| d.name == name) else {
                 continue;
@@ -69,6 +73,13 @@ impl EventDefinitions {
             let [owner] = definition.resolvable_in.as_ref() else {
                 return Err(fail("@subscribe needs exactly one owning subgraph"));
             };
+            let graph = &state.subgraph_names[*owner as usize];
+            if connectors.is_some_and(|defs| defs.graphs.values().any(|def| &def.subgraph == graph))
+            {
+                return Err(fail(&format!(
+                    "event subgraph '{graph}' cannot link the connect spec"
+                )));
+            }
             let args = &directive.arguments;
             let Some(Value::String(provider)) = argument(args, "provider") else {
                 return Err(fail("expected a provider name"));
@@ -149,7 +160,6 @@ impl EventDefinitions {
                 .filter(|path| path.variable == "context")
                 .filter_map(|path| path.path.into_iter().next())
                 .collect();
-            let graph = &state.subgraph_names[*owner as usize];
             events.graphs.entry(graph.clone()).or_default().insert(
                 field.name.clone(),
                 Arc::new(EventField {
@@ -197,6 +207,18 @@ mod tests {
             assert!(fields["quote"].context_keys.contains("userId"));
             assert_eq!(fields["updates"].format, EventFormat::Json);
         }
+    }
+
+    #[test]
+    fn rejects_a_connect_link_on_an_event_subgraph_without_connectors() {
+        let sdl = read_supergraph(EVENTS).replace(
+            "schema\n",
+            "schema\n  @join__directive(graphs: [EVENTS], name: \"link\", args: {url: \"https://specs.apollo.dev/connect/v0.4\"})\n",
+        );
+        let error = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
+            .err()
+            .unwrap();
+        insta::assert_snapshot!(error, @"failed to build plan: Internal Error: invalid events declaration: Subscription.quote: event subgraph 'events' cannot link the connect spec");
     }
 
     #[test]

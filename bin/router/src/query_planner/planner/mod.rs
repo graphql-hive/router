@@ -134,11 +134,10 @@ impl Planner {
         parsed_supergraph: &schema::Document<'static, String>,
         options: QueryPlannerOptions,
     ) -> Result<Self, PlannerError> {
-        let (state, connectors) = Self::prepare_supergraph_state(parsed_supergraph)?;
+        let (state, connectors, events) = Self::prepare(parsed_supergraph)?;
         let mut planner = Self::new_from_supergraph_state(state, parsed_supergraph, options)?;
         planner.connectors = connectors.map(Arc::new);
-        planner.events = EventDefinitions::load(parsed_supergraph, planner.supergraph())
-            .map_err(|reason| QueryPlanError::Internal(format!("invalid events declaration: {reason}")))?;
+        planner.events = events;
         Ok(planner)
     }
 
@@ -147,15 +146,35 @@ impl Planner {
     pub fn prepare_supergraph_state(
         parsed_supergraph: &schema::Document<'static, String>,
     ) -> Result<(SupergraphState, Option<ConnectorDefinitions>), PlannerError> {
+        let (state, connectors, _) = Self::prepare(parsed_supergraph)?;
+        Ok((state, connectors))
+    }
+
+    fn prepare(
+        parsed_supergraph: &schema::Document<'static, String>,
+    ) -> Result<
+        (
+            SupergraphState,
+            Option<ConnectorDefinitions>,
+            EventDefinitions,
+        ),
+        PlannerError,
+    > {
         let mut connectors = ConnectorDefinitions::from_supergraph(parsed_supergraph)?;
+        // expansion can remove the original owner, even if it only linked connect
+        let mut original = None;
+        let events = EventDefinitions::load(parsed_supergraph, &mut original, connectors.as_ref())
+            .map_err(|reason| {
+                QueryPlanError::Internal(format!("invalid events declaration: {reason}"))
+            })?;
         let state = if let Some(connectors) = connectors.as_mut() {
             let (expanded, synthetic) = expand(parsed_supergraph, connectors)?;
             connectors.synthetic = synthetic;
             SupergraphState::new(&expanded)
         } else {
-            SupergraphState::new(parsed_supergraph)
+            original.unwrap_or_else(|| SupergraphState::new(parsed_supergraph))
         };
-        Ok((state, connectors))
+        Ok((state, connectors, events))
     }
 
     /// Builds the planner from prepared state, using the document only for the consumer schema.
