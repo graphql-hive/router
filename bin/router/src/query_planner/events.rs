@@ -172,23 +172,24 @@ mod tests {
     use crate::query_planner::{
         connectors::mapping::Variables,
         planner::Planner,
-        tests::testkit::build_query_plan_from_sdl,
+        tests::testkit::{build_query_plan_with_defaults, init_logger, read_supergraph},
         utils::parsing::{parse_operation, parse_schema},
     };
     use serde_json::json;
 
-    const SDL: &str = include_str!("tests/fixtures/events/supergraph.graphql");
+    const EVENTS: &str = "src/query_planner/tests/fixtures/events/supergraph.graphql";
 
     #[test]
     fn loads_imports_and_single_owner() {
-        let aliased = SDL
+        let original = read_supergraph(EVENTS);
+        let aliased = original
             .replace("@subscribe", "@x")
             .replace(r#"["@x"]"#, r#"[{name: "@subscribe", as: "@x"}]"#)
             .replace(
                 "quote(instrumentId: ID!): Quote",
                 "quote(instrumentId: ID!): Quote @join__field(graph: EVENTS)",
             );
-        for sdl in [SDL, &aliased] {
+        for sdl in [&original, &aliased] {
             let planner =
                 Planner::new_from_supergraph(&parse_schema(sdl), Default::default()).unwrap();
             let fields = &planner.events.graphs["events"];
@@ -200,20 +201,21 @@ mod tests {
 
     #[test]
     fn rejects_incomplete_selection_and_invalid_template() {
+        let sdl = read_supergraph(EVENTS);
         for (old, new, reason) in [
             ("id price", "id", "Quote.price"),
             ("{$args.ids}", "{$args.ids", "unterminated"),
             ("{$args.ids}", "{$args.ids}:{$args.ids}", "multiple lists"),
         ] {
             let error = Planner::new_from_supergraph(
-                &parse_schema(&SDL.replace(old, new)),
+                &parse_schema(&sdl.replace(old, new)),
                 Default::default(),
             )
             .err()
             .unwrap();
             assert!(error.to_string().contains(reason), "{error}");
         }
-        let unlinked = SDL.replace("/events/v0.1", "/other/v0.1");
+        let unlinked = sdl.replace("/events/v0.1", "/other/v0.1");
         let planner =
             Planner::new_from_supergraph(&parse_schema(&unlinked), Default::default()).unwrap();
         assert!(planner.events.graphs.is_empty());
@@ -240,25 +242,42 @@ mod tests {
     }
 
     #[test]
-    fn resolves_main_only_fields_per_event() {
-        let plan = build_query_plan_from_sdl(
-            SDL,
-            parse_operation("subscription { quote(instrumentId: 1) { price name } }"),
-            Default::default(),
-            Default::default(),
-        )
-        .unwrap();
-        let (subscription, rest) = plan.split_subscription().unwrap();
-        assert_eq!(subscription.primary.service_name, "events");
-        let primary = &subscription.primary.operation.operation.document_str;
-        assert!(
-            primary.contains("price") && primary.contains("id") && !primary.contains(" name"),
-            "{primary}"
-        );
-        let rest = rest.to_string();
-        assert!(
-            rest.contains("\"main\"") && rest.contains("name") && !rest.contains("price"),
-            "{rest}"
-        );
+    fn resolves_main_only_fields_per_event() -> Result<(), Box<dyn std::error::Error>> {
+        init_logger();
+        let document = parse_operation("subscription { quote(instrumentId: 1) { price name } }");
+        let plan = build_query_plan_with_defaults(EVENTS, document)?;
+        insta::assert_snapshot!(format!("{plan}"), @r#"
+        QueryPlan {
+          Sequence {
+            Subscription {
+              Fetch(service: "events") {
+                subscription {
+                  quote(instrumentId: 1) {
+                    __typename
+                    price
+                    id
+                  }
+                }
+              },
+            },
+            Flatten(path: "quote") {
+              Fetch(service: "main") {
+                {
+                  ... on Quote {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on Quote {
+                    name
+                  }
+                }
+              },
+            },
+          },
+        },
+        "#);
+        Ok(())
     }
 }
