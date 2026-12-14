@@ -7,6 +7,14 @@ use std::time::Duration;
 use crate::config::primitives::absolute_path::AbsolutePath;
 use crate::config::primitives::value_or_expression::ValueOrExpression;
 
+/// Selects the transport for a named subscription event provider.
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EventProviderConfig {
+    /// Broadcasts bytes within this router process for integration tests.
+    Memory {},
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Default, Clone)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
