@@ -8,7 +8,10 @@ The router can now resolve fields straight from REST APIs declared with `@source
 
 ```graphql
 extend schema
-  @link(url: "https://specs.apollo.dev/connect/v0.3", import: ["@source", "@connect"])
+  @link(
+    url: "https://specs.apollo.dev/connect/v0.3"
+    import: ["@source", "@connect"]
+  )
   @source(name: "rest", http: { baseURL: "https://catalog.example.com" })
 
 type Query {
@@ -74,7 +77,6 @@ Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forw
 
 ## Behavior
 
-- Embedded routers run connectors through `Router::execute`, including mappings that read `$context` from the `graphql.request` coprocessor stage.
 - An `ID` field always returns a string, as the GraphQL spec requires: `1` from the REST API becomes `"1"`. Integer `ID` arguments reach `$args` as strings too. Apollo Router passes the numbers through.
 - A value that does not fit its declared type (`String`, `Int`, `Float`, `Boolean`, an unknown enum value, a non-list where a list is declared) becomes `null`. Custom scalars pass through unchanged.
 - An empty response body maps to `null`. So does a body whose content type is neither JSON nor text.
@@ -91,16 +93,16 @@ Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forw
 
 Errors carry the name of the connector subgraph in `extensions.service`, so `error_masking.subgraphs` applies to connectors.
 
-| `extensions.code` | When |
-| --- | --- |
-| `CONNECTOR_FETCH` | The request could not be built, or the response was not successful (by status code or `isSuccess`). |
-| `HTTP_CLIENT_ERROR` | The request could not be sent or the connection failed. |
-| `CONNECTOR_RESPONSE_INVALID` | The response body could not be decoded, or an abstract result has no usable `__typename`. |
-| `CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED` | The body is larger than `http_max_response_size`. |
-| `REQUEST_LIMIT_EXCEEDED` | The operation used up its request budget for the source. |
-| `REQUEST_CIRCUIT_BREAKER_OPEN` | The circuit breaker of the connector's source (or of the connector, when it has no source) is open. |
-| `GATEWAY_TIMEOUT` | The request timed out. |
-| `CONNECTOR_SUBSCRIPTION_UNSUPPORTED` | A subscription field is backed by a connector. |
+| `extensions.code`                        | When                                                                                                |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `CONNECTOR_FETCH`                        | The request could not be built, or the response was not successful (by status code or `isSuccess`). |
+| `HTTP_CLIENT_ERROR`                      | The request could not be sent or the connection failed.                                             |
+| `CONNECTOR_RESPONSE_INVALID`             | The response body could not be decoded, or an abstract result has no usable `__typename`.           |
+| `CONNECTOR_RESPONSE_SIZE_LIMIT_EXCEEDED` | The body is larger than `http_max_response_size`.                                                   |
+| `REQUEST_LIMIT_EXCEEDED`                 | The operation used up its request budget for the source.                                            |
+| `REQUEST_CIRCUIT_BREAKER_OPEN`           | The circuit breaker of the connector's source (or of the connector, when it has no source) is open. |
+| `GATEWAY_TIMEOUT`                        | The request timed out.                                                                              |
+| `CONNECTOR_SUBSCRIPTION_UNSUPPORTED`     | A subscription field is backed by a connector.                                                      |
 
 ## Telemetry
 
@@ -113,14 +115,3 @@ Errors carry the name of the connector subgraph in `extensions.service`, so `err
   - `info` "new supergraph activated": on every load, with the number of connectors and sources.
   - `debug`, target `router::http_client`: every HTTP request and why it failed (`reason`, `http_status`). Target `router::executor`: rejected responses, mapping problems, missing batch items.
   - Header values, URLs and bodies are never logged.
-
-## Not supported
-
-- Supergraphs composed by Hive, and Connect spec `v0.5` or newer.
-- Apollo Router's `router.yaml` connector settings. Use the configuration above.
-- Subscriptions backed by a connector.
-- `@requires` with arguments on a connector field.
-- Errors raised by `->withError` in a mapping are not returned to the client.
-- Plugin hooks `on_subgraph_execute` and `on_subgraph_http_request` do not run for connector requests.
-- The `Apollo-Connectors-Debugging` extension, a coprocessor stage for connectors and per-source rate limiting.
-- The `anonymize` command for supergraphs with connectors.
