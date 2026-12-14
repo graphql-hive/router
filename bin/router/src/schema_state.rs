@@ -1581,6 +1581,23 @@ mod plugin_runtime_cache_tests {
     }
 
     #[ntex::test]
+    async fn events_require_a_configured_provider_before_activation() {
+        crate::init_rustls_crypto_provider();
+        let state = test_schema_state();
+        let owner = Supergraph::from_sdl(
+            "test",
+            include_str!("query_planner/tests/fixtures/events/supergraph.graphql"),
+            SupergraphOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            RouterSupergraphRuntime::build(&owner.snapshot(), &state.runtime_context).await,
+            Err(RouterSupergraphRuntimeError::ConnectorInitError(error))
+                if error.to_string() == "Unknown event provider 'bus' for subgraph 'events'"
+        ));
+    }
+
+    #[ntex::test]
     async fn graph_bound_options_stay_isolated_between_live_owners() {
         crate::init_rustls_crypto_provider();
         let state = test_schema_state();
