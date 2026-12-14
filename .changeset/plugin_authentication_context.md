@@ -24,6 +24,21 @@ fn on_http_request<'req>(
 
 `set_authenticated(scopes)` and `set_unauthenticated()` are available in `on_http_request`, `on_graphql_params`, `on_graphql_parse`, `on_graphql_validation` and `on_graphql_analysis`. What a plugin sets replaces what the `jwt` module found for that request. The `jwt` module's own settings, like `require_authentication`, still apply.
 
+A coprocessor can do the same from its context patch, at the `router.request`, `graphql.request` or `graphql.analysis` stage:
+
+```json
+{
+  "version": 1,
+  "control": "continue",
+  "context": {
+    "hive::authentication::jwt_status": true,
+    "hive::authentication::jwt_scopes": ["read:price"]
+  }
+}
+```
+
+`jwt_status` takes a boolean or `null`, `jwt_scopes` an array of strings or `null`. Both used to be refused as forbidden mutations.
+
 ## Breaking: `@authenticated` and `@requiresScopes` are enforced without the `jwt` module
 
 They used to be skipped when the `jwt` module was off. Now a request that nothing authenticated is anonymous: fields with `@authenticated` or `@requiresScopes` are denied for it. To keep skipping them when the `jwt` module is off:

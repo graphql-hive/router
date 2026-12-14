@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 
 use serde::ser::SerializeMap;
-use sonic_rs::Value;
+use sonic_rs::{JsonValueTrait, Value};
 
 use crate::pipeline::authorization::user_auth_context::RequestAuthentication;
 use crate::plugins::hooks;
 
 use super::super::api::plugin::{RequestContextPluginRead, RequestContextPluginWrite};
+use super::super::deser::RequestContextValueExt;
 use super::RequestContextDomain;
 use super::RequestContextError;
 
@@ -31,11 +32,40 @@ pub struct AuthenticationContext {
     /// Authentication status. If `Some(true)`, the request has been verified as authenticated,
     /// by the JWT module or by a plugin.
     pub jwt_status: Option<bool>,
-    /// A plugin set the state, so the JWT module's result doesn't replace it
-    pub(crate) set_by_plugin: bool,
+    /// A plugin or a coprocessor set the state, so the JWT module's result doesn't replace it
+    pub(crate) set_by_extension: bool,
 }
 
 impl AuthenticationContext {
+    fn set_status_value(&mut self, value: Value) -> Result<(), RequestContextError> {
+        self.jwt_status = if value.is_null() {
+            None
+        } else {
+            Some(value.expect_bool(JWT_STATUS_KEY, "boolean or null")?)
+        };
+        self.set_by_extension = true;
+        Ok(())
+    }
+
+    fn set_scopes_value(&mut self, value: Value) -> Result<(), RequestContextError> {
+        if value.is_null() {
+            self.jwt_scopes = None;
+            self.set_by_extension = true;
+            return Ok(());
+        }
+        let array = value.expect_array(JWT_SCOPES_KEY, "array of strings or null")?;
+        let mut scopes = HashSet::with_capacity(array.len());
+        for item in array {
+            scopes.insert(
+                item.expect_str(JWT_SCOPES_KEY, "array of strings or null")?
+                    .to_string(),
+            );
+        }
+        self.jwt_scopes = Some(scopes);
+        self.set_by_extension = true;
+        Ok(())
+    }
+
     /// What authorization checks `@authenticated` and `@requiresScopes` against
     pub(crate) fn request_authentication(&self) -> RequestAuthentication<'_> {
         RequestAuthentication {
@@ -82,7 +112,7 @@ impl RequestContextAuthenticationWrite<'_> {
     ) -> &mut Self {
         self.context.jwt_status = Some(true);
         self.context.jwt_scopes = Some(scopes.into_iter().map(Into::into).collect());
-        self.context.set_by_plugin = true;
+        self.context.set_by_extension = true;
         self
     }
 
@@ -90,7 +120,7 @@ impl RequestContextAuthenticationWrite<'_> {
     pub fn set_unauthenticated(&mut self) -> &mut Self {
         self.context.jwt_status = Some(false);
         self.context.jwt_scopes = None;
-        self.context.set_by_plugin = true;
+        self.context.set_by_extension = true;
         self
     }
 }
@@ -117,10 +147,12 @@ impl<Hook> RequestContextPluginRead<Hook> {
 impl RequestContextDomain for AuthenticationContext {
     const DOMAIN_PREFIX: &'static str = "hive::authentication::";
 
-    fn set_key_value(&mut self, key: &str, _value: Value) -> Result<(), RequestContextError> {
+    // a coprocessor authenticates the request: `jwt_status: true` with its `jwt_scopes`, before
+    // authorization runs (the `router.request`, `graphql.request` and `graphql.analysis` stages)
+    fn set_key_value(&mut self, key: &str, value: Value) -> Result<(), RequestContextError> {
         match key {
-            JWT_SCOPES_KEY => self.forbidden_mutation(key),
-            JWT_STATUS_KEY => self.forbidden_mutation(key),
+            JWT_SCOPES_KEY => self.set_scopes_value(value),
+            JWT_STATUS_KEY => self.set_status_value(value),
             _ => self.unknown_key(key),
         }
     }
