@@ -368,6 +368,18 @@ mod tests {
     }
 
     #[test]
+    fn comments_after_the_name_stay_comments() {
+        assert_eq!(
+            run("query GetUser # c\n{ user(id: \"1\") { id } }"),
+            "query GetUser($_v0: ID!) # c\n{ user(id: $_v0) { id } }\n_v0 = \"1\" at Query.user(id:)"
+        );
+        assert_eq!(
+            run("query # c\n{ user(id: \"1\") { id } }"),
+            "query($_v0: ID!) # c\n{ user(id: $_v0) { id } }\n_v0 = \"1\" at Query.user(id:)"
+        );
+    }
+
+    #[test]
     fn nothing_to_extract() {
         assert_eq!(run("query($id: ID!) { user(id: $id) { id } }"), "<nothing>");
     }

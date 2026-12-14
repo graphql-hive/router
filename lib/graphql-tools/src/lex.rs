@@ -86,6 +86,8 @@ pub struct Lex<'a> {
     pub tk: Tk,
     pub start: usize,
     pub end: usize,
+    /// End of the token before the current one
+    prev: usize,
     /// Tokens it may still read (`limits.max_tokens`)
     left: u32,
     /// It stopped at the token limit: what's left reads as the end of the text
@@ -106,6 +108,7 @@ impl<'a> Lex<'a> {
             tk: Tk::Eof,
             start: 0,
             end: 0,
+            prev: 0,
             left: max_tokens,
             over_limit: false,
         };
@@ -130,6 +133,7 @@ impl<'a> Lex<'a> {
     }
 
     pub fn bump(&mut self) {
+        self.prev = self.end;
         self.skip_ignored();
         self.start = self.pos;
         if self.pos >= self.s.len() {
@@ -307,14 +311,9 @@ impl<'a> Lex<'a> {
         (start as u32, end as u32)
     }
 
-    // End of the token just consumed. We only call this right after bump(), so we
-    // walk back over ignored bytes from the current start.
+    /// End of the token just consumed, before any whitespace or comments after it
     pub fn prev_end(&self) -> usize {
-        let mut e = self.start;
-        while e > 0 && matches!(self.s[e - 1], b' ' | b'\t' | b'\n' | b'\r' | b',') {
-            e -= 1;
-        }
-        e
+        self.prev
     }
 }
 
