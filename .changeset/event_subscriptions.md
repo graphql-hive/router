@@ -75,6 +75,7 @@ event_providers:
 ## Behavior
 
 - Channel templates and `selection` use the Connect v0.4 mapping language. `$args` contains the subscription field arguments and `$context` reads custom request context keys, for example those set by a coprocessor. In `selection`, `$` is the decoded JSON (default) or MessagePack event.
+- Only root field arguments feed `$args`. A nested argument such as `quote(currency:)` cannot select a channel. Use a root argument or `$context` instead.
 - Read `$context` through a statically named key such as `$context.userId`. Reading the whole context or computing a key, for example `$context->get($args.key)`, prevents the supergraph from loading. Subscriptions that read context are not deduplicated across clients because the analysis stage can still change those values.
 - Each template renders independently. Null or invalid expressions skip the channel. One list expression can produce several channels, one per non-null scalar item. Messages from all channels arrive on one subscription.
 - The router checks that the selection can produce the fields the event subgraph declares on the return type. Use `selection: "$"` for messages that already match the schema. Map `__typename` for abstract types.
