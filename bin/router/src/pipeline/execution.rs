@@ -37,11 +37,9 @@ use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::trie::Trie;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
-use crate::telemetry::logging::targets;
 use crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder;
 use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperationSpan};
 use std::collections::HashMap;
-use tracing::warn;
 
 pub static EXPOSE_QUERY_PLAN_HEADER: HeaderName = HeaderName::from_static("hive-expose-query-plan");
 
@@ -371,16 +369,6 @@ pub async fn execute_plan<'exec>(
                 let actual = executed.actual_cost(dc, variables, rejected.as_ref());
                 let name = planned_request.client_request_details.operation.name;
                 let max = dc.operation.operation_max_cost;
-                if actual > max {
-                    warn!(
-                        target: targets::DEMAND_CONTROL,
-                        operation_name = ?name,
-                        actual_cost = actual,
-                        estimated_cost = dc.evaluation.estimated_cost,
-                        max_cost = max,
-                        "actual cost exceeds max cost (not enforced)"
-                    );
-                }
                 dc.apply_expose_headers(&mut executed.response_headers, actual);
                 dc.report_telemetry(actual, name, &span);
                 DemandControlCost {

@@ -718,3 +718,30 @@ async fn timeout_part_keeps_subgraph_extensions() {
         "{body}"
     );
 }
+
+/// The "actual cost exceeds max cost" warning goes out for a deferred operation too
+#[ntex::test]
+async fn deferred_operation_over_max_cost_is_logged() {
+    use crate::testkit::stdout::CaptureStdoutExt;
+    let setup = start_on(
+        "supergraph.graphql",
+        crate::testkit::TestSubgraphs::builder(),
+        "log:\n  level: warn\n  format: json\ndemand_control:\n  enabled: true\n  operation_cost:\n    max: 0\n    mode: measure\n  subgraphs_budget:\n    mode: measure\n",
+    )
+    .await;
+
+    let logs = setup
+        .send_raw(
+            "{ topProducts(first: 1) { upc ... @defer { inStock } } }",
+            None,
+            "multipart/mixed",
+        )
+        .capture_stdout_json()
+        .await;
+    let warned = logs.lines_json.iter().any(|line| {
+        line.get("target").and_then(|t| t.as_str()) == Some("router::demand_control")
+            && line.get("message").and_then(|m| m.as_str())
+                == Some("actual cost exceeds max cost (not enforced)")
+    });
+    assert!(warned, "{:?}", logs.lines);
+}

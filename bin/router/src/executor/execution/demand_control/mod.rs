@@ -101,6 +101,17 @@ impl DemandControlExecutionContext {
         operation_name: Option<&str>,
         operation_span: &GraphQLOperationSpan,
     ) {
+        let max = self.operation.operation_max_cost;
+        if actual > max {
+            tracing::warn!(
+                target: crate::telemetry::logging::targets::DEMAND_CONTROL,
+                operation_name = ?operation_name,
+                actual_cost = actual,
+                estimated_cost = self.evaluation.estimated_cost,
+                max_cost = max,
+                "actual cost exceeds max cost (not enforced)"
+            );
+        }
         let delta = actual as i128 - self.evaluation.estimated_cost as i128;
         let delta_i64 = delta.max(i64::MIN as i128).min(i64::MAX as i128) as i64;
         let result_code = DemandControlResultCode::from_artifacts(
