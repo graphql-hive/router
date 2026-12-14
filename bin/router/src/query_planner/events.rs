@@ -165,8 +165,13 @@ impl EventDefinitions {
                 .chain([&selection])
                 .flat_map(Selection::variable_paths)
                 .filter(|path| path.variable == "context")
-                .filter_map(|path| path.path.into_iter().next())
-                .collect();
+                .map(|path| {
+                    path.path
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| fail("$context requires a statically named key"))
+                })
+                .collect::<Result<_, _>>()?;
             events.graphs.entry(graph.clone()).or_default().insert(
                 field.name.clone(),
                 Arc::new(EventField {
@@ -336,6 +341,29 @@ mod tests {
                 .unwrap();
             assert_eq!(error.to_string(), format!("invalid events declaration: {coordinate}: event subgraph 'events' cannot be the only owner"));
         }
+    }
+
+    #[test]
+    fn rejects_whole_or_computed_context_reads_in_channels_and_selections() {
+        let sdl = read_supergraph(EVENTS);
+        for read in ["$context", "$context->get($args.instrumentId)"] {
+            for invalid in [
+                sdl.replace("$context.userId", read),
+                sdl.replace("id price", &format!("id price: {read}")),
+            ] {
+                let error =
+                    Planner::new_from_supergraph(&parse_schema(&invalid), Default::default())
+                        .err()
+                        .unwrap();
+                assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Subscription.quote: $context requires a statically named key");
+            }
+        }
+        let literal = sdl.replace("$context.userId", "$context->get('userId')");
+        let planner =
+            Planner::new_from_supergraph(&parse_schema(&literal), Default::default()).unwrap();
+        assert!(planner.events.graphs["events"]["quote"]
+            .context_keys
+            .contains("userId"));
     }
 
     #[test]
