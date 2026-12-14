@@ -300,7 +300,7 @@ async fn should_end_with_one_provider_error_when_a_memory_subscriber_lags() {
           {
             "errors": [
               {
-                "message": "Event provider failed",
+                "message": "Event provider failed: subscriber lagged",
                 "extensions": {
                   "code": "EVENT_PROVIDER_ERROR",
                   "service": "events"
