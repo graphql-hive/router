@@ -927,13 +927,13 @@ unsafe fn nibbles(mask: std::arch::aarch64::uint8x16_t) -> u64 {
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn chunk16(input: &[u8], pos: usize) -> (usize, bool) {
-    let a = word(input, pos);
-    let at = special(a);
+    let a = load_padded_u64_le(input, pos);
+    let at = first_special_offset(a);
     if at < 8 {
         return (at, a & HIGH != 0);
     }
-    let b = word(input, pos + 8);
-    (8 + special(b), (a | b) & HIGH != 0)
+    let b = load_padded_u64_le(input, pos + 8);
+    (8 + first_special_offset(b), (a | b) & HIGH != 0)
 }
 
 /// The first quote, backslash or control byte at or after `pos`, in one pass. ORs the bytes
