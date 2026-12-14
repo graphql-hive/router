@@ -316,6 +316,67 @@ async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
 }
 
 #[ntex::test]
+async fn should_not_trip_the_breaker_on_invalid_event_subscriptions() {
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"{CONFIG}
+traffic_shaping:
+  all:
+    circuit_breaker:
+      enabled: true
+      error_threshold: 50%
+      volume_threshold: 2
+      reset_timeout: 30s
+"#
+        ))
+        .build()
+        .start()
+        .await;
+    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        for _ in 0..3 {
+            let mut stream = client
+                .subscribe(
+                    SubscribePayload {
+                        query: "subscription { updates { id } }".into(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let response = stream.next().await.unwrap().unwrap();
+            assert_eq!(
+                json!(response.errors)[0]["extensions"]["code"],
+                "EVENT_SUBSCRIPTION_NO_CHANNELS"
+            );
+        }
+        let mut stream = client
+            .subscribe(
+                SubscribePayload {
+                    query: "subscription { updates(ids: [7]) { id } }".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        publish_when_ready(&router, "quote:7", r#"{"id":7}"#.into()).await;
+        insta::assert_json_snapshot!(payload(stream.next().await.unwrap().unwrap()), @r#"
+        {
+          "data": {
+            "updates": {
+              "id": "7"
+            }
+          }
+        }
+        "#);
+    })
+    .await
+    .unwrap();
+}
+
+#[ntex::test]
 async fn should_report_no_channels_and_complete_the_subscription() {
     let router = TestRouter::builder()
         .inline_config(CONFIG)

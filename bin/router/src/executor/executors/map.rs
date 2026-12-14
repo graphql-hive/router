@@ -171,9 +171,9 @@ impl SubgraphCircuitBreaker {
     pub(super) async fn call<T, E>(
         &self,
         future: impl Future<Output = Result<T, E>>,
-        is_slot_timeout: impl Fn(&E) -> bool,
+        exclude: impl Fn(&E) -> bool,
     ) -> Result<Result<T, recloser::Error<E>>, E> {
-        call_unless_slot_timeout(&self.recloser, future, is_slot_timeout).await
+        call_unless_excluded(&self.recloser, future, exclude).await
     }
 
     pub(super) fn is_failure_status(&self, status: StatusCode) -> bool {
@@ -191,20 +191,20 @@ pub(super) fn http_origin(endpoint: &Uri) -> String {
 }
 type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
 
-/// Runs `fut` through the circuit breaker, leaving out slot timeouts: they never reached the
-/// subgraph. recloser records a skipped error as a success but a dropped future as nothing, so
-/// on a slot timeout we park the inner future, drop the breaker's, and return the outer `Err`.
-/// `is_slot_timeout` tells which errors are slot timeouts.
-async fn call_unless_slot_timeout<T, E>(
+/// Runs `fut` through the circuit breaker, excluding errors such as slot timeouts that never
+/// reached the subgraph. Recloser records a skipped error as a success but a dropped future as
+/// nothing, so for excluded errors we park the inner future, drop the breaker's, and return the
+/// outer `Err`.
+async fn call_unless_excluded<T, E>(
     recloser: &AsyncRecloser,
     fut: impl std::future::Future<Output = Result<T, E>>,
-    is_slot_timeout: impl Fn(&E) -> bool,
+    exclude: impl Fn(&E) -> bool,
 ) -> Result<Result<T, recloser::Error<E>>, E> {
-    let (slot_timeout_tx, slot_timeout_rx) = tokio::sync::oneshot::channel();
+    let (excluded_tx, excluded_rx) = tokio::sync::oneshot::channel();
     let fut = async move {
         match fut.await {
-            Err(err) if is_slot_timeout(&err) => {
-                let _ = slot_timeout_tx.send(err);
+            Err(err) if exclude(&err) => {
+                let _ = excluded_tx.send(err);
                 std::future::pending().await
             }
             other => other,
@@ -213,7 +213,7 @@ async fn call_unless_slot_timeout<T, E>(
     tokio::select! {
         biased;
         res = recloser.call(fut) => Ok(res),
-        Ok(slot_timeout) = slot_timeout_rx => Err(slot_timeout),
+        Ok(err) = excluded_rx => Err(err),
     }
 }
 
@@ -229,7 +229,7 @@ fn status_counts_as_failure(status: StatusCode, error_status_codes: &[StatusCode
 /// close code that encodes one, counts only when `error_status_codes` lists that status, so by
 /// default a subgraph refusing credentials (`401`, `403`, `4403`) doesn't open the
 /// breaker for every other client. A failure without a status, like an unreachable subgraph,
-/// counts unless it's a request slot timeout.
+/// counts unless the call is excluded, as for a slot timeout or invalid event input.
 fn pass_uncounted_setup_failure<T>(
     setup: Result<T, SubgraphExecutorError>,
     error_status_codes: &[StatusCodeMatcher],
@@ -536,14 +536,16 @@ impl SubgraphExecutorMap {
                 let config = context.options.event_providers.get(key).ok_or_else(|| {
                     ConnectorBuildError::EventProviderUnknown(key.clone(), name.clone())
                 })?;
-                let provider = providers.entry(key.clone()).or_insert_with(|| match config {
-                    EventProviderConfig::Memory {} => {
-                        let bus = MemoryProvider::default();
-                        #[cfg(feature = "testing")]
-                        self.memory_providers.insert(key.clone(), bus.clone());
-                        Arc::new(bus)
-                    }
-                });
+                let provider = providers
+                    .entry(key.clone())
+                    .or_insert_with(|| match config {
+                        EventProviderConfig::Memory {} => {
+                            let bus = MemoryProvider::default();
+                            #[cfg(feature = "testing")]
+                            self.memory_providers.insert(key.clone(), bus.clone());
+                            Arc::new(bus)
+                        }
+                    });
                 fields.insert(field.clone(), (definition.clone(), provider.clone()));
             }
             self.register_subgraph_timeout(name)?;
@@ -560,7 +562,12 @@ impl SubgraphExecutorMap {
                 }),
             );
         }
-        let Some(definitions) = context.planner.connectors.as_deref().filter(|defs| !defs.synthetic.is_empty()) else {
+        let Some(definitions) = context
+            .planner
+            .connectors
+            .as_deref()
+            .filter(|defs| !defs.synthetic.is_empty())
+        else {
             return Ok(());
         };
         let traffic = &self.config.traffic_shaping;
@@ -899,7 +906,7 @@ impl SubgraphExecutorMap {
                         });
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
-                        match call_unless_slot_timeout(&recloser, exec_fut, |err| {
+                        match call_unless_excluded(&recloser, exec_fut, |err| {
                             matches!(err, SubgraphExecutorError::RequestSlotTimeout)
                         })
                         .await
@@ -1032,15 +1039,24 @@ impl SubgraphExecutorMap {
                 let circuit_breaker_metrics = &self.telemetry_context.metrics.circuit_breaker;
                 let subscribe_fut = subscribe_fut
                     .map(|setup| pass_uncounted_setup_failure(setup, &error_status_codes));
-                match call_unless_slot_timeout(&recloser, subscribe_fut, |err| {
-                    matches!(err, SubgraphExecutorError::RequestSlotTimeout)
+                match call_unless_excluded(&recloser, subscribe_fut, |err| {
+                    // invalid inputs never reach the provider, so they say nothing about its health
+                    matches!(
+                        err,
+                        SubgraphExecutorError::RequestSlotTimeout
+                            | SubgraphExecutorError::EventNoChannels
+                            | SubgraphExecutorError::EventTooManyChannels
+                            | SubgraphExecutorError::EventMultipleLists
+                            | SubgraphExecutorError::EventInvalidOperation
+                            | SubgraphExecutorError::EventContextUnavailable(_)
+                    )
                 })
                 .await
                 {
-                    Err(slot_timeout) => {
+                    Err(err) => {
                         // a plugin's executor can run out of slots too. the breaker let the call through
                         circuit_breaker_metrics.record_success(subgraph_name);
-                        Err(slot_timeout)
+                        Err(err)
                     }
                     // a stream, or a refusal with an unlisted status
                     Ok(Ok(setup)) => {
@@ -1993,7 +2009,7 @@ mod tests {
     use http::StatusCode;
 
     use super::{
-        call_unless_slot_timeout, pass_uncounted_setup_failure,
+        call_unless_excluded, pass_uncounted_setup_failure,
         DEFAULT_CIRCUIT_BREAKER_ERROR_STATUS_CODES,
     };
     use crate::config::traffic_shaping::StatusCodeMatcher;
@@ -2020,7 +2036,7 @@ mod tests {
     }
 
     async fn call(breaker: &AsyncRecloser, result: Result<(), SubgraphExecutorError>) -> Outcome {
-        match call_unless_slot_timeout(breaker, async { result }, |err| {
+        match call_unless_excluded(breaker, async { result }, |err| {
             matches!(err, SubgraphExecutorError::RequestSlotTimeout)
         })
         .await
