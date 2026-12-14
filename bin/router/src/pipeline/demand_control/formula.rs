@@ -16,8 +16,10 @@ use crate::query_planner::{
         selection_set::{FieldSelection, SelectionSet},
         value::Value as AstValue,
     },
-    planner::plan_nodes::{display_run_if, ConditionGroup},
-    state::supergraph_state::{OperationKind, SupergraphDefinition, SupergraphState, TypeNode},
+    planner::plan_nodes::{display_run_if, ConditionGroup, FetchNodePathSegment, FetchRewrite},
+    state::supergraph_state::{
+        OperationKind, SupergraphDefinition, SupergraphField, SupergraphState, TypeNode,
+    },
 };
 use crate::telemetry::logging::targets;
 use ahash::AHashMap;
@@ -428,6 +430,7 @@ pub(crate) fn compile_cost_expr_for_operation(
     default_list_size: usize,
     default_costs: &DemandControlDefaultCosts,
     abstract_types: DemandControlAbstractTypes,
+    entity_count: Option<&CostExpr>,
 ) -> CostExpr {
     let mut compiler = CostCompiler {
         fragments: operation_fragments,
@@ -435,6 +438,7 @@ pub(crate) fn compile_cost_expr_for_operation(
         default_costs,
         default_list_size,
         abstract_types,
+        entity_count,
         compiled: AHashMap::default(),
         grouped: false,
     };
@@ -456,6 +460,9 @@ struct CostCompiler<'a> {
     default_costs: &'a DemandControlDefaultCosts,
     default_list_size: usize,
     abstract_types: DemandControlAbstractTypes,
+    /// How many entities the `_entities` of an entity fetch asks for, when the plan has a
+    /// count for it, see `compile_entity_count`
+    entity_count: Option<&'a CostExpr>,
     /// Selection sets compiled under `max`, by what they're compiled from, see `SetKey`
     compiled: AHashMap<SetKey<'a>, CostExpr>,
     /// Compiling the fields of an abstract type's groups, which can share sub-selections, the
@@ -694,15 +701,7 @@ impl<'a> CostCompiler<'a> {
         }
 
         let field_name = field.name.as_str();
-        let override_list_size = overrides
-            .iter()
-            .find(|(path, _)| path.len() == 1 && path[0] == field_name)
-            .map(|(_, expr)| expr.clone());
-        let mut child_overrides: SizeOverrides = overrides
-            .iter()
-            .filter(|(path, _)| path.len() > 1 && path[0] == field_name)
-            .map(|(path, expr)| (path[1..].to_vec(), expr.clone()))
-            .collect();
+        let (override_list_size, mut child_overrides) = split_size_overrides(overrides, field_name);
 
         let supergraph_state = self.supergraph;
         let parent_type_name = merged.parent_type;
@@ -738,37 +737,14 @@ impl<'a> CostCompiler<'a> {
             if base_cost > 0 {
                 base_parts.insert(0, CostExpr::Const(base_cost));
             }
-            if let Some(list_size_directive) = &def.list_size {
-                let size_expr = compile_cost_expr_for_list_size(
-                    list_size_directive,
-                    field,
-                    self.default_list_size,
-                );
-                // the slicing arguments are checked even when the size isn't the list's own, a
-                // `sizedFields` one or a parent's sets it
-                let require_one = matches!(
-                    size_expr,
-                    CostExpr::ListSize {
-                        require_one: true,
-                        ..
-                    }
-                );
-                if let Some(sized_fields) = &list_size_directive.sized_fields {
-                    for path in sized_fields {
-                        child_overrides.push((path.clone(), size_expr.clone()));
-                    }
-                    if require_one {
-                        base_parts.push(CostExpr::Check(Box::new(size_expr)));
-                    }
-                } else if def.field_type.is_list() && own_list_size_expr.is_none() {
-                    own_list_size_expr = Some(size_expr);
-                } else if require_one {
-                    base_parts.push(CostExpr::Check(Box::new(size_expr)));
-                }
-            }
-            if own_list_size_expr.is_none() && def.field_type.is_list() {
-                own_list_size_expr = Some(CostExpr::Const(self.default_list_size as u64));
-            }
+            own_list_size_expr = compile_list_size_for_field(
+                def,
+                field,
+                own_list_size_expr,
+                &mut child_overrides,
+                &mut base_parts,
+                self.default_list_size,
+            );
             def.field_type.inner_type()
         } else {
             parent_type_name
@@ -805,13 +781,16 @@ impl<'a> CostCompiler<'a> {
     fn entities(&mut self, merged: FieldRef<'_, 'a>) -> CostExpr {
         // The `representations` argument is injected by the query planner at runtime
         // and is not part of the user-provided variables payload, so it cannot be
-        // resolved during estimated-cost evaluation. Conceptually the entity list
-        // mirrors the parent list that produced those representations, so we
-        // approximate its size with the configured default `list_size`. We always
-        // count at least one entity, otherwise an `_entities` fetch coming from a
-        // singleton parent (or a configuration with `list_size: 0`) would be
-        // estimated as zero work.
-        let entity_count = CostExpr::Const(self.default_list_size.max(1) as u64);
+        // resolved during estimated-cost evaluation. The plan says how many objects
+        // the fetch extends, and an entity fetch is costed with that count, see
+        // `compile_entity_count`. Without one we approximate it with the configured
+        // default `list_size`. We always count at least one entity, otherwise an
+        // `_entities` fetch coming from a singleton parent (or a configuration with
+        // `list_size: 0`) would be estimated as zero work.
+        let entity_count = match self.entity_count {
+            Some(entity_count) => entity_count.clone(),
+            None => CostExpr::Const(self.default_list_size.max(1) as u64),
+        };
 
         let mut types: Vec<&'a str> = merged
             .selections
@@ -858,6 +837,323 @@ impl<'a> CostCompiler<'a> {
 
         CostExpr::mul(entity_count, per_entity)
     }
+}
+
+/// What one fetch of the plan selects, and the response path it writes that under.
+pub(crate) struct ResponseSource<'plan> {
+    /// Response keys from the root, without `@` and type conditions. Empty for a root fetch.
+    pub(crate) path: Vec<&'plan str>,
+    pub(crate) selections: &'plan [SelectionItem],
+    pub(crate) fragments: &'plan [FragmentDefinition],
+    pub(crate) root_type_name: &'plan str,
+    /// How the planner's aliases go back to the client's keys, which are the ones in paths.
+    pub(crate) output_rewrites: &'plan [FetchRewrite],
+    /// Of the subgraph the fetch goes to: a list is sized by the subgraph that returns it.
+    pub(crate) default_list_size: usize,
+}
+
+impl ResponseSource<'_> {
+    /// Whether the field the fetch writes as `written_key`, below the response keys
+    /// `keys_above`, is in the response as `key`.
+    fn writes_key(&self, keys_above: &[&str], written_key: &str, key: &str) -> bool {
+        if written_key == key {
+            return true;
+        }
+        self.output_rewrites.iter().any(|rewrite| {
+            let FetchRewrite::KeyRenamer(renamer) = rewrite else {
+                return false;
+            };
+            // a rename's path reads the fields above it by the keys they're renamed to
+            renamer.rename_key_to == key
+                && renamer
+                    .path
+                    .iter()
+                    .filter_map(|segment| match segment {
+                        FetchNodePathSegment::Key(key) => Some(key.as_str()),
+                        _ => None,
+                    })
+                    .eq(keys_above.iter().copied().chain([written_key]))
+        })
+    }
+}
+
+/// How many entities a fetch at `paths` sends: the objects at each path, added up, and at
+/// least one. A path no fetch of the plan selects counts `fallback`.
+pub(crate) fn compile_entity_count(
+    paths: &[Vec<&str>],
+    sources: &[ResponseSource<'_>],
+    supergraph_state: &SupergraphState,
+    fallback: usize,
+) -> CostExpr {
+    let counts = paths
+        .iter()
+        .map(|path| {
+            compile_object_count(path, sources, supergraph_state)
+                .unwrap_or(CostExpr::Const(fallback as u64))
+        })
+        .collect();
+    CostExpr::max(vec![CostExpr::add_nonzero(counts), CostExpr::Const(1)])
+}
+
+/// The objects at `path`, the product of the list sizes on it. `None` when no fetch selects
+/// it. A fetch that selects part of the way down starts from the objects at its own path, and
+/// when fetches size a list differently, they fill the same objects, so the largest count wins.
+fn compile_object_count(
+    path: &[&str],
+    sources: &[ResponseSource<'_>],
+    supergraph_state: &SupergraphState,
+) -> Option<CostExpr> {
+    compile_object_count_at(
+        path.len(),
+        path,
+        sources,
+        supergraph_state,
+        &mut AHashMap::new(),
+    )
+}
+
+/// The objects at the first `depth` keys of `path`. `known` keeps each count once it's worked
+/// out, `None` when no fetch selects that far.
+fn compile_object_count_at(
+    depth: usize,
+    path: &[&str],
+    sources: &[ResponseSource<'_>],
+    supergraph_state: &SupergraphState,
+    known: &mut AHashMap<usize, Option<CostExpr>>,
+) -> Option<CostExpr> {
+    if depth == 0 {
+        return Some(CostExpr::Const(1));
+    }
+    if let Some(count) = known.get(&depth) {
+        return count.clone();
+    }
+
+    let mut candidates = Vec::new();
+    for source in sources {
+        let above = source.path.len();
+        if above >= depth || !path.starts_with(&source.path) {
+            continue;
+        }
+        let Some(list_sizes) = PathWalk::new(source, supergraph_state).compile_list_sizes(
+            source.selections,
+            source.root_type_name,
+            &path[above..depth],
+            &Vec::new(),
+        ) else {
+            continue;
+        };
+        let Some(objects_above) =
+            compile_object_count_at(above, path, sources, supergraph_state, known)
+        else {
+            continue;
+        };
+        candidates.push(CostExpr::mul(objects_above, list_sizes));
+    }
+
+    let count = (!candidates.is_empty()).then(|| CostExpr::max(candidates));
+    known.insert(depth, count.clone());
+    count
+}
+
+/// A walk down the selections of one fetch, along a response path.
+struct PathWalk<'walk, 'plan> {
+    source: &'walk ResponseSource<'plan>,
+    supergraph_state: &'plan SupergraphState,
+    /// The response keys walked into so far.
+    keys_above: Vec<&'walk str>,
+    visited_fragments: Vec<&'plan str>,
+}
+
+impl<'walk, 'plan> PathWalk<'walk, 'plan> {
+    fn new(source: &'walk ResponseSource<'plan>, supergraph_state: &'plan SupergraphState) -> Self {
+        Self {
+            source,
+            supergraph_state,
+            keys_above: Vec::new(),
+            visited_fragments: Vec::new(),
+        }
+    }
+
+    /// The list sizes of the fields `keys` names, one inside the other, multiplied. `None`
+    /// when the selections don't go all the way down. A key selected in fragments on several
+    /// types counts with its largest size: a path doesn't say which type its objects have.
+    fn compile_list_sizes(
+        &mut self,
+        selections: &'plan [SelectionItem],
+        parent_type_name: &'plan str,
+        keys: &[&'walk str],
+        inherited_overrides: &SizeOverrides,
+    ) -> Option<CostExpr> {
+        let (key, keys_below) = keys.split_first()?;
+        let mut sizes = Vec::new();
+
+        for item in selections {
+            let size = match item {
+                // the entities of an entity fetch are the objects at the fetch's own path
+                SelectionItem::Field(field) if field.name == "_entities" => self
+                    .compile_list_sizes(
+                        &field.selections.items,
+                        parent_type_name,
+                        keys,
+                        inherited_overrides,
+                    ),
+                SelectionItem::Field(field) => {
+                    if !self
+                        .source
+                        .writes_key(&self.keys_above, field.selection_identifier(), key)
+                    {
+                        continue;
+                    }
+                    let (self_override, mut child_overrides) =
+                        split_size_overrides(inherited_overrides, field.name.as_str());
+                    let field_def = self
+                        .supergraph_state
+                        .definitions
+                        .get(parent_type_name)
+                        .and_then(|def| def.fields().get(field.name.as_str()));
+                    let (list_size, return_type_name) = match field_def {
+                        Some(def) => (
+                            compile_list_size_for_field(
+                                def,
+                                field,
+                                self_override,
+                                &mut child_overrides,
+                                // the fetch's own cost checks them
+                                &mut Vec::new(),
+                                self.source.default_list_size,
+                            ),
+                            def.field_type.inner_type(),
+                        ),
+                        None => (self_override, parent_type_name),
+                    };
+                    let list_size = list_size.unwrap_or(CostExpr::Const(1));
+                    let size = if keys_below.is_empty() {
+                        Some(list_size)
+                    } else {
+                        self.keys_above.push(key);
+                        let sizes_below = self.compile_list_sizes(
+                            &field.selections.items,
+                            return_type_name,
+                            keys_below,
+                            &child_overrides,
+                        );
+                        self.keys_above.pop();
+                        sizes_below.map(|sizes_below| CostExpr::mul(list_size, sizes_below))
+                    };
+                    // a field that's off puts no objects there, and its size isn't read
+                    size.map(|size| {
+                        apply_conditions(
+                            field.include_if.as_deref(),
+                            field.skip_if.as_deref(),
+                            size,
+                        )
+                    })
+                }
+                SelectionItem::InlineFragment(fragment) => self
+                    .compile_list_sizes(
+                        &fragment.selections.items,
+                        fragment.type_condition.as_str(),
+                        keys,
+                        inherited_overrides,
+                    )
+                    .map(|size| {
+                        apply_conditions(
+                            fragment.include_if.as_deref(),
+                            fragment.skip_if.as_deref(),
+                            size,
+                        )
+                    }),
+                SelectionItem::FragmentSpread(fragment_name) => {
+                    if self.visited_fragments.contains(&fragment_name.as_str()) {
+                        continue;
+                    }
+                    let Some(fragment_def) = self
+                        .source
+                        .fragments
+                        .iter()
+                        .find(|fragment| fragment.name == *fragment_name)
+                    else {
+                        continue;
+                    };
+                    self.visited_fragments.push(fragment_name.as_str());
+                    let size = self.compile_list_sizes(
+                        &fragment_def.selection_set.items,
+                        fragment_def.type_condition.as_str(),
+                        keys,
+                        inherited_overrides,
+                    );
+                    self.visited_fragments.pop();
+                    size
+                }
+            };
+            sizes.extend(size);
+        }
+
+        (!sizes.is_empty()).then(|| CostExpr::max(sizes))
+    }
+}
+
+/// The sizes a parent's `@listSize(sizedFields:)` handed down, split into the one for the
+/// field itself and the ones for the fields under it.
+fn split_size_overrides(
+    inherited_overrides: &SizeOverrides,
+    field_name: &str,
+) -> (Option<CostExpr>, SizeOverrides) {
+    let self_override = inherited_overrides
+        .iter()
+        .find(|(path, _)| path.len() == 1 && path[0] == field_name)
+        .map(|(_, expr)| expr.clone());
+    let child_inherited = inherited_overrides
+        .iter()
+        .filter(|(path, _)| path.len() > 1 && path[0] == field_name)
+        .map(|(path, expr)| (path[1..].to_vec(), expr.clone()))
+        .collect();
+    (self_override, child_inherited)
+}
+
+/// The size a field multiplies its contents by, `None` when it isn't a list: the size a
+/// parent's `sizedFields` gave it, then its own `@listSize`, then the default list size.
+/// A `@listSize(sizedFields:)` on the field sizes the fields under it instead, those go
+/// to `child_overrides`. Slicing arguments that have to be checked though they don't size
+/// the field go to `checks`.
+fn compile_list_size_for_field(
+    def: &SupergraphField,
+    field: &FieldSelection,
+    override_list_size: Option<CostExpr>,
+    child_overrides: &mut SizeOverrides,
+    checks: &mut Vec<CostExpr>,
+    default_list_size: usize,
+) -> Option<CostExpr> {
+    let mut own_list_size_expr = override_list_size;
+    if let Some(list_size_directive) = &def.list_size {
+        let size_expr =
+            compile_cost_expr_for_list_size(list_size_directive, field, default_list_size);
+        // the slicing arguments are checked even when the size isn't the list's own, a
+        // `sizedFields` one or a parent's sets it
+        let require_one = matches!(
+            size_expr,
+            CostExpr::ListSize {
+                require_one: true,
+                ..
+            }
+        );
+        if let Some(sized_fields) = &list_size_directive.sized_fields {
+            for path in sized_fields {
+                child_overrides.push((path.clone(), size_expr.clone()));
+            }
+            if require_one {
+                checks.push(CostExpr::Check(Box::new(size_expr)));
+            }
+        } else if def.field_type.is_list() && own_list_size_expr.is_none() {
+            own_list_size_expr = Some(size_expr);
+        } else if require_one {
+            checks.push(CostExpr::Check(Box::new(size_expr)));
+        }
+    }
+    if own_list_size_expr.is_none() && def.field_type.is_list() {
+        own_list_size_expr = Some(CostExpr::Const(default_list_size as u64));
+    }
+    own_list_size_expr
 }
 
 fn apply_conditions(
@@ -1493,6 +1789,7 @@ mod tests {
                 10,
                 &DemandControlDefaultCosts::default(),
                 abstract_types,
+                None,
             );
             let variables = CoerceVariablesPayload {
                 variables_map: None,
@@ -1571,6 +1868,7 @@ mod tests {
                 10,
                 &default_costs,
                 DemandControlAbstractTypes::Max,
+                None,
             );
             nodes(&expr, &mut Default::default())
         };
