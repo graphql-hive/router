@@ -2,6 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use crate::config::primitives::absolute_path::AbsolutePath;
@@ -16,7 +17,7 @@ pub enum EventProviderConfig {
     Memory {},
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Default, Clone)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SubscriptionsConfig {
@@ -58,7 +59,11 @@ pub struct SubscriptionsConfig {
     /// matter.
     ///
     /// Defaults to 1024.
-    #[serde(default = "default_subgraph_buffer_capacity")]
+    #[serde(
+        default = "default_subgraph_buffer_capacity",
+        deserialize_with = "deserialize_capacity"
+    )]
+    #[schemars(with = "NonZeroUsize")]
     pub subgraph_buffer_capacity: usize,
     /// Configuration for subgraphs using the HTTP Callback protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +71,18 @@ pub struct SubscriptionsConfig {
     /// Configuration for subgraphs using WebSocket protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub websocket: Option<WebSocketConfig>,
+}
+
+impl Default for SubscriptionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            broadcast_capacity: default_broadcast_capacity(),
+            subgraph_buffer_capacity: default_subgraph_buffer_capacity(),
+            callback: None,
+            websocket: None,
+        }
+    }
 }
 
 /// Configuration for the HTTP Callback subscription mode.
@@ -120,6 +137,12 @@ fn default_broadcast_capacity() -> usize {
 
 fn default_subgraph_buffer_capacity() -> usize {
     1024
+}
+
+fn deserialize_capacity<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    NonZeroUsize::deserialize(deserializer).map(NonZeroUsize::get)
 }
 
 fn default_callback_path() -> AbsolutePath {
@@ -230,6 +253,20 @@ impl SupergraphSubscriptionsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subgraph_buffer_capacity_must_be_positive() {
+        assert!(
+            serde_json::from_str::<SubscriptionsConfig>(r#"{"subgraph_buffer_capacity":0}"#)
+                .is_err()
+        );
+        let config: SubscriptionsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.subgraph_buffer_capacity, 1024);
+        assert_eq!(
+            config.subgraph_buffer_capacity,
+            SubscriptionsConfig::default().subgraph_buffer_capacity
+        );
+    }
 
     #[test]
     fn callback_path_must_be_absolute() {
