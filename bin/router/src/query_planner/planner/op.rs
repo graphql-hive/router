@@ -466,7 +466,7 @@ impl Mask<'_, '_> {
             left |= self.fragment(inner, on, ty, within, all_out);
         }
         if first {
-            self.first[set as usize] = (ty, within_id, 4 | 2 * left as u8 | all_out as u8);
+            self.first[set as usize] = (ty, within_id, 4 | (2 * left as u8) | all_out as u8);
         } else {
             self.seen.insert((set, ty, within_id, all_out), left);
         }
