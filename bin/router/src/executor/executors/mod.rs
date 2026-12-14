@@ -3,6 +3,7 @@ pub mod connection_age;
 mod connector;
 pub mod dedupe;
 pub mod error;
+pub mod event_provider;
 pub mod graphql_transport_ws;
 pub mod http;
 pub mod http_callback;
