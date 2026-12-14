@@ -79,7 +79,7 @@ event_providers:
 - Read `$context` through a statically named key such as `$context.userId`. Reading the whole context or computing a key, for example `$context->get($args.key)`, prevents the supergraph from loading. Subscriptions that read context are not deduplicated across clients because the analysis stage can still change those values.
 - Each template renders independently. Null or invalid expressions skip the channel. One list expression can produce several channels, one per non-null scalar item. Messages from all channels arrive on one subscription.
 - The router checks that the selection can produce the fields the event subgraph declares on the return type. Use `selection: "$"` for messages that already match the schema. Map `__typename` for abstract types.
-- Events that cannot be decoded or mapped are skipped. The router logs a debug message without the payload and increments `hive.router.subscriptions.dropped_events_total` for the subgraph.
+- Events that cannot be decoded or mapped are skipped. The router logs a debug message without the payload and increments `hive.router.subscriptions.subgraphs.dropped_events_total` for the subgraph.
 
 ## Errors
 
