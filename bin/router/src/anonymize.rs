@@ -25,6 +25,9 @@ use graphql_tools::parser::schema::{
 use graphql_tools::parser::{parse_query, Style};
 use rand::TryRng;
 
+use crate::query_planner::connectors::{expand::expand, ConnectorDefinitions, CONNECT_SPEC};
+use crate::query_planner::utils::parsing::safe_parse_schema;
+
 const KEY_ENV: &str = "HIVE_ANON_KEY";
 
 const SPEC_URL: &str = "https://specs.apollo.dev/";
@@ -187,6 +190,8 @@ impl Anonymizer {
         sdl: &str,
         output: &mut impl std::io::Write,
     ) -> Result<(), String> {
+        let expanded = expand_connectors(sdl)?;
+        let sdl = expanded.as_deref().unwrap_or(sdl);
         let arena = Bump::new();
         let mut run = Run::new(&self.key, &arena);
         run.aliases = run.spec_aliases(sdl)?;
@@ -203,6 +208,32 @@ impl Anonymizer {
         let arena = Bump::new();
         Run::new(&self.key, &arena).name(kind, input).to_string()
     }
+}
+
+// share the planner's synthetic subgraphs, not the rest endpoints or mappings
+fn expand_connectors(sdl: &str) -> Result<Option<String>, String> {
+    if !sdl.contains(CONNECT_SPEC) {
+        return Ok(None);
+    }
+    let document = safe_parse_schema(sdl).map_err(|err| err.to_string())?;
+    let Some(connectors) =
+        ConnectorDefinitions::from_supergraph(&document).map_err(|err| err.to_string())?
+    else {
+        return Ok(None);
+    };
+    let (mut expanded, _) = expand(&document, &connectors).map_err(|err| err.to_string())?;
+    for definition in &mut expanded.definitions {
+        if let Definition::SchemaDefinition(schema) = definition {
+            schema.directives.retain(|directive| {
+                directive.name != "link"
+                    || !directive.arguments.iter().any(|(arg, value)| {
+                        arg == "url"
+                            && matches!(value, Value::String(url) if url.starts_with(CONNECT_SPEC))
+                    })
+            });
+        }
+    }
+    Ok(Some(expanded.format(&Style::default())))
 }
 
 // one document's worth of work. Names live in the arena, so the AST borrows them instead of
@@ -499,11 +530,11 @@ impl<'a> Run<'a> {
 
     fn directives(&self, directives: &mut [Directive<'a, &'a str>]) {
         for directive in directives {
-            // join v0.5 defines it, but only Apollo Connectors and the like use it, and those
-            // aren't supported by our composition or router
+            // join v0.5 defines it, but connector expansion should have removed the mappings
+            // other composed directives can still contain values we can't anonymize
             if directive.name == "join__directive" {
                 self.unsupported.replace(Some(
-                    "the supergraph uses @join__directive, which Hive's composition and router don't support".into(),
+                    "the supergraph contains an unsupported @join__directive".into(),
                 ));
             }
             if let Some(spec) = self.aliases.get(directive.name).copied() {
@@ -967,7 +998,7 @@ mod tests {
                 // bfg is 30MB, way too slow for a debug build
                 } else if path.metadata().unwrap().len() < 1_000_000
                     && std::fs::read_to_string(&path).is_ok_and(|sdl| {
-                        // the anonymizer rejects connector mappings
+                        // connector expansion changes the graph, so compare plans separately
                         sdl.contains("join__Graph")
                             && !sdl.contains("https://specs.apollo.dev/connect/")
                     })
@@ -1098,6 +1129,42 @@ mod tests {
             planned += 1;
         }
         assert!(planned > 100, "planned only {planned} cases");
+    }
+
+    #[test]
+    fn connectors_keep_the_plan_without_rest_details() {
+        let anonymizer = anonymizer(7);
+        let plan = |schema: &str, query: &str| {
+            let plan = build_query_plan_from_sdl(
+                schema,
+                parse_operation(query),
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+            shape(&serde_json::to_value(plan).unwrap())
+        };
+        for (sdl, operation) in [
+            (
+                include_str!("../fixture/many-connectors/entities.supergraph.graphql"),
+                "{ stations { summary } }",
+            ),
+            (
+                include_str!("query_planner/tests/fixtures/connectors/batch/supergraph.graphql"),
+                "{ parcels { location } }",
+            ),
+            (
+                include_str!("query_planner/tests/fixtures/connectors/batch/supergraph.hive.graphql"),
+                "{ parcels { location } }",
+            ),
+        ] {
+            let anonymous = anonymizer.anonymize_supergraph(sdl).unwrap();
+            for detail in ["specs.apollo.dev/connect/", "metrics.example.com", "0.0.0.0:4200", "/stations", "/summaries", "/parcels", "/tracking", "$batch"] {
+                assert!(!anonymous.contains(detail), "leaked {detail}");
+            }
+            let query = anonymizer.anonymize_operation(operation).unwrap();
+            assert_eq!(plan(sdl, operation), plan(&anonymous, &query));
+        }
     }
 
     #[test]
