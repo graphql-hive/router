@@ -17,7 +17,7 @@ use super::{
     state::supergraph_state::{SchemaDocument, SubgraphName, SupergraphState},
 };
 
-const EVENTS_SPEC: &str = "https://specs.graphql-hive.com/events/v0.1";
+const EVENTS_SPEC: &str = "https://specs.graphql-hive.com/events/";
 const GRAMMAR: ConnectVersion = ConnectVersion::V0_4;
 
 #[derive(Debug, Default)]
@@ -48,12 +48,23 @@ impl EventDefinitions {
         connectors: Option<&ConnectorDefinitions>,
     ) -> Result<Self, String> {
         let mut events = Self::default();
-        let Some(link) = document.definitions.iter().find_map(|def| {
-            let Definition::SchemaDefinition(schema) = def else { return None };
-            schema.directives.iter().find(|d| {
-                d.name == "link" && matches!(argument(&d.arguments, "url"), Some(Value::String(url)) if url == EVENTS_SPEC)
-            })
-        }) else { return Ok(events) };
+        let mut link = None;
+        for def in &document.definitions {
+            let Definition::SchemaDefinition(schema) = def else {
+                continue;
+            };
+            for directive in schema.directives.iter().filter(|dir| dir.name == "link") {
+                let Some(Value::String(url)) = argument(&directive.arguments, "url") else {
+                    continue;
+                };
+                match url.strip_prefix(EVENTS_SPEC) {
+                    Some("v0.1") => link = Some(directive),
+                    Some(_) => return Err("unsupported events version".into()),
+                    None => continue,
+                }
+            }
+        }
+        let Some(link) = link else { return Ok(events) };
         let [alias] = directive_imports(&link.arguments, ["@subscribe"])?;
         let name = alias.unwrap_or_else(|| match argument(&link.arguments, "as") {
             Some(Value::String(namespace)) => format!("{namespace}__subscribe"),
@@ -555,7 +566,17 @@ mod tests {
             .unwrap();
             assert!(error.to_string().contains(reason), "{error}");
         }
-        let unlinked = sdl.replace("/events/v0.1", "/other/v0.1");
+    }
+
+    #[test]
+    fn rejects_unsupported_events_versions_but_ignores_other_specs() {
+        let sdl = read_supergraph(EVENTS);
+        let unsupported = sdl.replace("/events/v0.1", "/events/v0.2");
+        let error = Planner::new_from_supergraph(&parse_schema(&unsupported), Default::default())
+            .err()
+            .unwrap();
+        insta::assert_snapshot!(error, @"failed to build plan: Internal Error: invalid events declaration: unsupported events version");
+        let unlinked = sdl.replace("/events/", "/other/");
         let planner =
             Planner::new_from_supergraph(&parse_schema(&unlinked), Default::default()).unwrap();
         assert!(planner.events.graphs.is_empty());
