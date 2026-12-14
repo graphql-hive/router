@@ -684,6 +684,29 @@ where
     }
 }
 
+pub(super) async fn deduplicate<V, F, Fut>(
+    claim: InFlightClaim<u128, (V, u64)>,
+    timeout: Option<Duration>,
+    span: &HttpInflightRequestSpan,
+    init: F,
+) -> Result<(Arc<(V, u64)>, InFlightRole), SubgraphExecutorError>
+where
+    F: FnOnce(Option<Duration>) -> Fut,
+    Fut: std::future::Future<Output = Result<V, SubgraphExecutorError>>,
+{
+    let external_wait_guard = external_wait::enter();
+    let (shared, role) = get_or_init_by(claim, timeout, |remaining| async move {
+        Ok((init(remaining).await?, unique_leader_fingerprint()))
+    })
+    .await?;
+    drop(external_wait_guard);
+    match role {
+        InFlightRole::Leader => span.record_as_leader(&shared.1),
+        InFlightRole::Joiner => span.record_as_joiner(&shared.1),
+    }
+    Ok((shared, role))
+}
+
 async fn send_request<'a>(
     opts: SendRequestOpts<'a>,
 ) -> Result<FetchedSubgraphResponse<'a>, SubgraphExecutorError> {
@@ -937,11 +960,11 @@ impl HTTPSubgraphExecutor {
                     let result: Result<_, SubgraphExecutorError> = async {
                         let claim = self.in_flight_requests.claim(fingerprint);
                         let mut leader_http_request_capture = None;
-                        let external_wait_guard = external_wait::enter();
                         let leader_capture = &mut leader_http_request_capture;
-                        let init_result = get_or_init_by(
+                        let (shared_response, role) = deduplicate(
                             claim,
                             send_request_opts.timeout,
+                            &inflight_span,
                             |timeout| async move {
                                 let (_permit, timeout) = acquire_slot(
                                     self.semaphore.as_deref(),
@@ -961,23 +984,15 @@ impl HTTPSubgraphExecutor {
                                             as u64,
                                         transport_duration: fetched_response.transport_duration,
                                     });
-                                    (fetched_response.response, unique_leader_fingerprint())
+                                    fetched_response.response
                                 })
                             },
                         )
-                        .await;
-                        drop(external_wait_guard);
-                        let (shared_response, role) = init_result?;
+                        .await?;
 
                         let (shared_response, leader_id) = shared_response.as_ref();
                         let shared_response = shared_response.clone();
                         let leader_id = *leader_id;
-
-                        if role == InFlightRole::Leader {
-                            inflight_span.record_as_leader(&leader_id);
-                        } else {
-                            inflight_span.record_as_joiner(&leader_id);
-                        }
 
                         inflight_span
                             .record_response(&shared_response.body, &shared_response.status);
