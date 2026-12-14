@@ -163,6 +163,7 @@ impl SupergraphTestData {
             may_defer: false,
             has_unconditional_defer: false,
             has_introspection: false,
+            introspects: false,
             rewritten_document: None,
             extracted_arguments: Default::default(),
             parsed,

@@ -640,7 +640,7 @@ pub async fn execute_pipeline<'exec>(
     defer: Option<(Option<IncrementalFormat>, Option<Instant>)>,
     client_operation: ClientOperation,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
-    if normalize_payload.has_introspection {
+    if normalize_payload.introspects {
         handle_introspection_policy(&shared_state.introspection_policy, &client_request_details)?;
     }
     // a client that can't take parts, and the variables turn a `@defer` on: refused before any

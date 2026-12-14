@@ -56,6 +56,9 @@ pub struct GraphQLNormalizationPayload {
     pub has_unconditional_defer: bool,
     /// `__schema` or `__type` at the root
     pub has_introspection: bool,
+    /// `__schema` or `__type` anywhere (a field returning the query type has them too): the
+    /// introspection policy applies
+    pub introspects: bool,
     /// The text the planner plans when hard-coded arguments became variables
     /// (`query_planner.arguments_to_variables`), else `None`: it plans the client's
     pub rewritten_document: Option<Arc<Parsed>>,
@@ -249,6 +252,11 @@ fn summarize(
         may_defer: has_defer,
         has_unconditional_defer: defers_surely,
         has_introspection: root.introspection,
+        introspects: root.introspection
+            || doc
+                .fields
+                .iter()
+                .any(|f| matches!(f.name, "__schema" | "__type")),
         extracted_arguments: extracted,
         rewritten_document: planned,
         parsed: parsed.clone(),

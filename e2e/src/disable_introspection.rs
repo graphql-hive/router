@@ -231,4 +231,31 @@ mod disable_introspection_e2e_tests {
         }
         "#);
     }
+
+    /// `__schema` under a field that returns the query type is introspection too
+    #[ntex::test]
+    async fn nested_introspection_is_refused() {
+        let router = TestRouter::builder()
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph-self-query.graphql
+                introspection: false
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        for query in [
+            "{ self { __schema { queryType { name } } } }",
+            r#"{ self { __type(name: "Query") { name } } }"#,
+        ] {
+            let res = router.send_graphql_request(query, None, None).await;
+            assert_eq!(res.status().as_u16(), 403, "{query}");
+            let body = res.json_body_string_pretty().await;
+            assert!(body.contains("INTROSPECTION_DISABLED"), "{query}: {body}");
+        }
+    }
 }
