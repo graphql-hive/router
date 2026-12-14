@@ -2,10 +2,12 @@ use std::{collections::HashMap, time::Duration};
 
 use futures::StreamExt;
 use hive_router::executor::executors::{
-    graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
+    graphql_transport_ws::{ConnectionInitPayload, SubscribePayload},
+    websocket_client::WsClient,
 };
 use hive_router::executor::response::subgraph_response::SubgraphResponse;
 use serde_json::{json, Value};
+use sonic_rs::JsonValueTrait;
 use tokio::time::timeout;
 
 use crate::testkit::{coprocessor::TestCoprocessor, Gate, Started, TestRouter};
@@ -158,7 +160,14 @@ async fn should_not_share_an_event_subscription_across_analysis_contexts() {
     let mut coprocessor = TestCoprocessor::new().await;
     let patches = ["alice", "bob"].map(|user| {
         coprocessor
-            .mock_stage("graphql.analysis")
+            .mock_stage_with_matcher("graphql.analysis", move |payload| {
+                payload["headers"]
+                    .get("authorization")
+                    .is_some_and(|value| {
+                        let token = format!("Bearer {user}");
+                        value == &sonic_rs::json!([token]) || value == &sonic_rs::json!(token)
+                    })
+            })
             .with_header("content-type", "application/json")
             .with_body(
                 json!({"version":1, "control":"continue", "context":{"userId":user}}).to_string(),
@@ -179,15 +188,27 @@ coprocessor:
   stages:
     graphql:
       analysis:
-        include: {{ context: true }}
+        include: {{ headers: true }}
 "#,
             coprocessor.host_with_port()
         ))
         .build()
         .start()
         .await;
-    let mut alice = WsClient::new(router.ws().await).init(None).await.unwrap();
-    let mut bob = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let auth = |user: &str| {
+        Some(ConnectionInitPayload::new(HashMap::from([(
+            "authorization".to_string(),
+            sonic_rs::json!(format!("Bearer {user}")),
+        )])))
+    };
+    let mut alice = WsClient::new(router.ws().await)
+        .init(auth("alice"))
+        .await
+        .unwrap();
+    let mut bob = WsClient::new(router.ws().await)
+        .init(auth("bob"))
+        .await
+        .unwrap();
     let request = || SubscribePayload {
         query: "subscription { ... on Subscription { tick: quote(instrumentId: 7) { id } } }"
             .into(),
