@@ -2,6 +2,7 @@
 name = "qp-dev-cli"
 edition = "2021"
 publish = false
+default-run = "qp-dev-cli"
 
 [[bin]]
 name = "qp-dev-cli"
