@@ -18,7 +18,8 @@ pub struct EventProviderError(pub String);
 /// The router calls `subscribe` once per client subscription with all rendered channels.
 /// Providers should multiplex subscribers to the same channel. Dropping the returned
 /// stream unsubscribes that subscriber. Delivery is best effort: skip messages lost to
-/// lag and reserve errors for failures that terminate the subscription.
+/// lag and reserve errors for failures that terminate the subscription. The router
+/// also drops incoming messages when its downstream subscription buffer is full.
 #[async_trait]
 pub trait EventProvider: Send + Sync {
     /// Subscribes to all channels and delivers their raw messages in a single stream.
@@ -77,9 +78,11 @@ impl EventProvider for MemoryProvider {
             channels: channels.to_vec(),
             receivers,
         };
-        Ok(Box::pin(async_stream::try_stream! {
+        Ok(Box::pin(async_stream::stream! {
             while let Some(message) = subscription.receivers.next().await {
-                yield message.map_err(|_| EventProviderError("subscriber lagged".into()))?;
+                if let Ok(bytes) = message {
+                    yield Ok(bytes);
+                }
             }
         }))
     }
@@ -88,6 +91,16 @@ impl EventProvider for MemoryProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn skips_lagged_messages_without_unsubscribing() {
+        let bus = MemoryProvider::default();
+        let mut stream = bus.subscribe(&["a".into()]).await.unwrap();
+        for id in 0..129 {
+            assert!(bus.publish("a", id.to_string().into()));
+        }
+        assert_eq!(stream.next().await.unwrap().unwrap(), "1");
+    }
 
     #[tokio::test]
     async fn merges_channels_until_the_last_subscriber_leaves() {

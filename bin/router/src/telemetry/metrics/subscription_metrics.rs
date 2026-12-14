@@ -232,10 +232,11 @@ impl SubscriptionMetrics {
 
     /// Records a single subgraph message dropped because of a slow consumer.
     pub fn record_message_dropped(&self, transport: SubscriptionTransport) {
-        let attrs = [KeyValue::new(
-            labels::SUBSCRIPTION_TRANSPORT,
-            transport.as_str(),
-        )];
+        self.record_message_dropped_for(transport.as_str());
+    }
+
+    pub(crate) fn record_message_dropped_for(&self, transport: &'static str) {
+        let attrs = [KeyValue::new(labels::SUBSCRIPTION_TRANSPORT, transport)];
         #[cfg(debug_assertions)]
         debug_assert_attrs(
             names::SUBSCRIPTIONS_SUBGRAPHS_DROPPED_MESSAGES_TOTAL,
