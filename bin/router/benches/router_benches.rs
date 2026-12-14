@@ -9,6 +9,7 @@ use hive_router::executor::{
     projection::plan::ProjectionPlan,
 };
 use hive_router::pipeline::authorization::metadata::AuthorizationMetadata;
+use hive_router::pipeline::authorization::user_auth_context::UserAuthContext;
 use hive_router::pipeline::normalize::hash_normalized_operation;
 use hive_router::pipeline::{
     authorization::apply_authorization_to_operation,
@@ -107,8 +108,7 @@ fn authorization_benchmark(c: &mut Criterion) {
                     bubble_up.auth_metadata,
                     bubble_up.schema_metadata,
                     bubble_up.variable_payload,
-                    &(&jwt_req_details).into(),
-                    &Default::default(),
+                    &UserAuthContext::from_jwt(&jwt_req_details, bubble_up.auth_metadata),
                     true,
                     false,
                 )
@@ -142,8 +142,7 @@ fn authorization_benchmark(c: &mut Criterion) {
                     complex.auth_metadata,
                     complex.schema_metadata,
                     complex.variable_payload,
-                    &(&jwt_req_details).into(),
-                    &Default::default(),
+                    &UserAuthContext::from_jwt(&jwt_req_details, complex.auth_metadata),
                     true,
                     false,
                 )
@@ -182,8 +181,7 @@ fn authorization_benchmark(c: &mut Criterion) {
                     complex_partially.auth_metadata,
                     complex_partially.schema_metadata,
                     complex_partially.variable_payload,
-                    &(&jwt_req_details).into(),
-                    &Default::default(),
+                    &UserAuthContext::from_jwt(&jwt_req_details, complex_partially.auth_metadata),
                     true,
                     false,
                 )
@@ -268,8 +266,7 @@ fn authorization_benchmark(c: &mut Criterion) {
                     large_mostly_auth.auth_metadata,
                     large_mostly_auth.schema_metadata,
                     large_mostly_auth.variable_payload,
-                    &(&jwt_req_details).into(),
-                    &Default::default(),
+                    &UserAuthContext::from_jwt(&jwt_req_details, large_mostly_auth.auth_metadata),
                     true,
                     false,
                 )
@@ -341,8 +338,10 @@ fn authorization_benchmark(c: &mut Criterion) {
                     large_partially_denied.auth_metadata,
                     large_partially_denied.schema_metadata,
                     large_partially_denied.variable_payload,
-                    &(&jwt_req_details).into(),
-                    &Default::default(),
+                    &UserAuthContext::from_jwt(
+                        &jwt_req_details,
+                        large_partially_denied.auth_metadata,
+                    ),
                     true,
                     false,
                 )
@@ -425,8 +424,7 @@ fn authorization_benchmark(c: &mut Criterion) {
                     deep_nested.auth_metadata,
                     deep_nested.schema_metadata,
                     deep_nested.variable_payload,
-                    &(&jwt_req_details).into(),
-                    &Default::default(),
+                    &UserAuthContext::from_jwt(&jwt_req_details, deep_nested.auth_metadata),
                     true,
                     false,
                 )
@@ -485,8 +483,7 @@ fn authorization_benchmark(c: &mut Criterion) {
                     large_unauth.auth_metadata,
                     large_unauth.schema_metadata,
                     large_unauth.variable_payload,
-                    &(&jwt_req_details).into(),
-                    &Default::default(),
+                    &UserAuthContext::from_jwt(&jwt_req_details, large_unauth.auth_metadata),
                     true,
                     false,
                 )
@@ -534,8 +531,10 @@ fn authorization_benchmark(c: &mut Criterion) {
                     interface_auth_inline_unauth.auth_metadata,
                     interface_auth_inline_unauth.schema_metadata,
                     interface_auth_inline_unauth.variable_payload,
-                    &(&jwt_req_details).into(),
-                    &Default::default(),
+                    &UserAuthContext::from_jwt(
+                        &jwt_req_details,
+                        interface_auth_inline_unauth.auth_metadata,
+                    ),
                     true,
                     false,
                 )
@@ -589,8 +588,10 @@ fn authorization_benchmark(c: &mut Criterion) {
                     interface_auth_inline_auth.auth_metadata,
                     interface_auth_inline_auth.schema_metadata,
                     interface_auth_inline_auth.variable_payload,
-                    &(&jwt_req_details).into(),
-                    &Default::default(),
+                    &UserAuthContext::from_jwt(
+                        &jwt_req_details,
+                        interface_auth_inline_auth.auth_metadata,
+                    ),
                     true,
                     false,
                 )

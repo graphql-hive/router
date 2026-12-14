@@ -13,28 +13,6 @@ use crate::query_planner::federation_spec::directives::PolicyDirective;
 use crate::query_planner::state::supergraph_state::{SupergraphDefinition, SupergraphState};
 use ahash::{HashMap, HashSet};
 
-/// Who sent the request, as `@authenticated` and `@requiresScopes` see it: what the JWT module
-/// found, or what a plugin set
-pub struct RequestAuthentication<'a> {
-    pub is_authenticated: bool,
-    pub scopes: Vec<&'a str>,
-}
-
-impl<'a> From<&'a JwtRequestDetails> for RequestAuthentication<'a> {
-    fn from(jwt: &'a JwtRequestDetails) -> Self {
-        match jwt {
-            JwtRequestDetails::Authenticated { scopes, .. } => Self {
-                is_authenticated: true,
-                scopes: scopes.iter().flatten().map(String::as_str).collect(),
-            },
-            JwtRequestDetails::Unauthenticated => Self {
-                is_authenticated: false,
-                scopes: Vec::new(),
-            },
-        }
-    }
-}
-
 /// Authorization context for a single incoming request.
 #[derive(Debug)]
 pub struct UserAuthContext {
@@ -45,19 +23,35 @@ pub struct UserAuthContext {
 }
 
 impl UserAuthContext {
-    /// Creates a context from who sent the request. Unknown scopes are silently ignored.
-    pub fn new(
-        authentication: &RequestAuthentication<'_>,
+    /// Creates a context from who sent the request: what the `jwt` module found, or what a
+    /// plugin or a coprocessor set. Unknown scopes are silently ignored.
+    pub fn new<'a>(
+        is_authenticated: bool,
+        scopes: impl IntoIterator<Item = &'a str>,
         auth_metadata: &AuthorizationMetadata,
     ) -> Self {
         Self {
-            is_authenticated: authentication.is_authenticated,
-            scope_ids: authentication
-                .scopes
-                .iter()
-                .filter_map(|s| auth_metadata.scopes.get(*s))
+            is_authenticated,
+            scope_ids: scopes
+                .into_iter()
+                .filter_map(|s| auth_metadata.scopes.get(s))
                 .collect(),
             granted_policy_ids: HashSet::default(),
+        }
+    }
+
+    /// Creates a context from what the `jwt` module found
+    pub fn from_jwt(
+        jwt_request_details: &JwtRequestDetails,
+        auth_metadata: &AuthorizationMetadata,
+    ) -> Self {
+        match jwt_request_details {
+            JwtRequestDetails::Authenticated { scopes, .. } => Self::new(
+                true,
+                scopes.iter().flatten().map(String::as_str),
+                auth_metadata,
+            ),
+            JwtRequestDetails::Unauthenticated => Self::new(false, [], auth_metadata),
         }
     }
 

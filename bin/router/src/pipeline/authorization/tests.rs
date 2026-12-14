@@ -1,6 +1,7 @@
-use std::{collections::HashSet, fmt::Display, sync::Arc};
+use std::{fmt::Display, sync::Arc};
 
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
+use crate::pipeline::authorization::user_auth_context::UserAuthContext;
 use crate::query_planner::{
     ast::normalization::normalize_operation,
     consumer_schema::ConsumerSchema,
@@ -100,17 +101,15 @@ impl SupergraphTestData {
             JwtRequestDetails::Unauthenticated
         };
 
-        // TODO: Fix this
-        let granted_policies: HashSet<String> =
-            granted_policies.iter().map(|s| s.to_string()).collect();
+        let user_context = UserAuthContext::from_jwt(&jwt, &self.auth_metadata)
+            .with_granted_policies(granted_policies.iter().copied(), &self.auth_metadata);
 
         apply_authorization_to_operation(
             &payload,
             &self.auth_metadata,
             &self.schema_metadata,
             &Default::default(),
-            &(&jwt).into(),
-            &granted_policies,
+            &user_context,
             true,
             false,
         )

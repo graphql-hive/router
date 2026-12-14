@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use serde::ser::SerializeMap;
 use sonic_rs::{JsonValueTrait, Value};
 
-use crate::pipeline::authorization::user_auth_context::RequestAuthentication;
+use crate::pipeline::authorization::metadata::AuthorizationMetadata;
+use crate::pipeline::authorization::user_auth_context::UserAuthContext;
 use crate::plugins::hooks;
 
 use super::super::api::plugin::{RequestContextPluginRead, RequestContextPluginWrite};
@@ -67,16 +68,15 @@ impl AuthenticationContext {
     }
 
     /// What authorization checks `@authenticated` and `@requiresScopes` against
-    pub(crate) fn request_authentication(&self) -> RequestAuthentication<'_> {
-        RequestAuthentication {
-            is_authenticated: self.jwt_status == Some(true),
-            scopes: self
-                .jwt_scopes
-                .iter()
-                .flatten()
-                .map(String::as_str)
-                .collect(),
-        }
+    pub(crate) fn user_auth_context(
+        &self,
+        auth_metadata: &AuthorizationMetadata,
+    ) -> UserAuthContext {
+        UserAuthContext::new(
+            self.jwt_status == Some(true),
+            self.jwt_scopes.iter().flatten().map(String::as_str),
+            auth_metadata,
+        )
     }
 }
 

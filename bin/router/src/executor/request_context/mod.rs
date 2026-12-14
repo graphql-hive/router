@@ -6,6 +6,9 @@ mod web;
 
 pub use api::coprocessor::RequestContextPatch;
 pub use api::plugin::RequestContextPluginApi;
+pub use domains::authentication::{
+    RequestContextAuthenticationRead, RequestContextAuthenticationWrite,
+};
 pub use domains::authorization::{
     RequestContextAuthorizationRead, RequestContextAuthorizationWrite,
 };

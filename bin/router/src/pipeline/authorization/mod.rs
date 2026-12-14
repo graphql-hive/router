@@ -15,7 +15,8 @@ use crate::executor::projection::defer::DeferPlans;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::pipeline::authorization::user_auth_context::{RequestAuthentication, UserAuthContext};
+use crate::executor::request_context::SharedRequestContext;
+use crate::pipeline::authorization::user_auth_context::UserAuthContext;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
 use crate::pipeline::nullify::rebuilder::rebuild_nulled_operation;
@@ -243,11 +244,11 @@ pub fn enforce_operation_authorization(
     auth_metadata: &AuthorizationMetadata,
     schema_metadata: &SchemaMetadata,
     variable_payload: &CoerceVariablesPayload,
-    // what the `jwt` module found, or what a plugin set
-    authentication: &RequestAuthentication<'_>,
-    granted_policies: &HashSet<String>,
+    // who sent the request (what the `jwt` module found, or what a plugin or a coprocessor set)
+    // and the `@policy` decisions
+    request_context: &SharedRequestContext,
 ) -> Result<(Arc<GraphQLNormalizationPayload>, Vec<AuthorizationError>), PipelineError> {
-    if !router_config.authorization.directives.enabled {
+    if !router_config.authorization.directives.enabled || auth_metadata.is_empty() {
         return Ok((normalized_payload.clone(), vec![]));
     }
 
@@ -262,6 +263,21 @@ pub fn enforce_operation_authorization(
         return Ok((normalized_payload.clone(), vec![]));
     }
 
+    // the lock is held only to read these out, not while the operation is filtered
+    let user_context = {
+        let context = request_context.read_lock()?;
+        let granted_policies = context
+            .authorization
+            .required_policies
+            .iter()
+            .flatten()
+            .filter_map(|(policy, granted)| (*granted == Some(true)).then_some(policy.as_str()));
+        context
+            .authentication
+            .user_auth_context(auth_metadata)
+            .with_granted_policies(granted_policies, auth_metadata)
+    };
+
     let span = GraphQLAuthorizeSpan::new();
     let _guard = span.span.enter();
 
@@ -273,8 +289,7 @@ pub fn enforce_operation_authorization(
         auth_metadata,
         schema_metadata,
         variable_payload,
-        authentication,
-        granted_policies,
+        &user_context,
         enforce_authentication_rules,
         reject_mode,
     )?;
@@ -306,10 +321,8 @@ pub fn apply_authorization_to_operation(
     auth_metadata: &AuthorizationMetadata,
     schema_metadata: &SchemaMetadata,
     variable_payload: &CoerceVariablesPayload,
-    // what the `jwt` module found, or what a plugin set
-    authentication: &RequestAuthentication<'_>,
-    // The `@policy` policies granted for this request by a coprocessor or a plugin.
-    granted_policies: &HashSet<String>,
+    // who sent the request, and the `@policy` policies a coprocessor or a plugin granted
+    user_context: &UserAuthContext,
     // `false` skips `@authenticated`/`@requiresScopes`; `@policy` stays enforced either way.
     enforce_authentication_rules: bool,
     reject_mode: bool,
@@ -317,9 +330,6 @@ pub fn apply_authorization_to_operation(
     if auth_metadata.is_empty() {
         return Ok(AuthorizationDecision::NoChange);
     }
-
-    let user_context = UserAuthContext::new(authentication, auth_metadata)
-        .with_granted_policies(granted_policies.iter().map(String::as_str), auth_metadata);
 
     // Early exit if authenticated users satisfy all rules
     if user_context.is_authenticated
@@ -335,7 +345,7 @@ pub fn apply_authorization_to_operation(
 
     let mut checker = AuthorizationChecker {
         auth_metadata,
-        user_context: &user_context,
+        user_context,
         enforce_authentication_rules,
         cache: HashMap::default(),
     };
