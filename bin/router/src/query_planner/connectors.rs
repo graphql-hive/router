@@ -17,7 +17,7 @@ use super::{
 
 pub(crate) mod expand;
 
-const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
+pub(crate) const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
 
 type Literal<'a> = Value<'a, String>;
 
