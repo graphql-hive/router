@@ -928,7 +928,7 @@ type Subscription @join__type(graph: A) {{ noop: Boolean }}
                     "/b" => r#"{"data":{"top":null},"errors":[{"message":"x","path":["top"]}]}"#,
                     _ => return None,
                 };
-                Some(crate::testkit::ResponseLike::new(
+                Some(ResponseLike::new(
                     http::StatusCode::OK,
                     Some(body.to_string()),
                     crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
@@ -976,5 +976,73 @@ type Subscription @join__type(graph: A) {{ noop: Boolean }}
         assert_eq!(response.status().as_u16(), 400);
         let body = response.string_body().await;
         assert!(body.contains("OPERATION_RESOLUTION_FAILURE"), "{body}");
+    }
+
+    /// A failed request carrying entity fetches at several paths names none of them
+    #[ntex::test]
+    async fn batched_entity_request_failure_has_no_affected_path() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/inventory" {
+                    return None;
+                }
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                Some(ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some("{}".to_string()),
+                    Some(headers),
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                error_masking:
+                    all:
+                        enabled: false
+                traffic_shaping:
+                    all:
+                        dedupe_enabled: false
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(include_str!("../../bench/operation.graphql"), None, None)
+            .await;
+        assert!(res.status().is_success());
+        let body: serde_json::Value = serde_json::from_str(&res.string_body().await).unwrap();
+        let inventory_errors: Vec<&serde_json::Value> = body["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .filter(|e| e["extensions"]["service"] == "inventory")
+            .collect();
+        assert_eq!(
+            subgraphs
+                .get_requests_log("inventory")
+                .map_or(0, |r| r.len()),
+            1,
+            "one batched inventory request expected"
+        );
+        assert!(!inventory_errors.is_empty());
+        for e in inventory_errors {
+            assert!(
+                e["extensions"]["affectedPath"].is_null(),
+                "a request with fetches at several paths has no affectedPath: {e}"
+            );
+        }
     }
 }

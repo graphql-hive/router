@@ -2128,7 +2128,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 });
                 (None, class, RequestKind::Entities(aliases.into()))
             };
-            let affected_path = (!at_root).then(|| self.affected_path(first.path));
+            // a request carrying fetches at several paths names none of them
+            let one_path = r
+                .aliases
+                .iter()
+                .flat_map(|a| &a.fetches)
+                .all(|&f| p.fetches[f as usize].path == first.path);
+            let affected_path = (!at_root && one_path).then(|| self.affected_path(first.path));
             out.push(RequestTemplate {
                 affected_path,
                 root_cells,

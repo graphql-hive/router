@@ -1826,11 +1826,10 @@ pub(crate) async fn run_query_plan<'p>(
                 errors: Some((a, b)),
                 ..
             } => {
-                let entity = program.requests[index].affected_path.is_some()
-                    && matches!(
-                        program.requests[index].kind,
-                        crate::fast_exec::program::RequestKind::Entities(_)
-                    );
+                let entity = matches!(
+                    program.requests[index].kind,
+                    crate::fast_exec::program::RequestKind::Entities(_)
+                );
                 subgraph_errors(
                     &mut run,
                     &span,
