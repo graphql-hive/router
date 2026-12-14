@@ -124,9 +124,9 @@ impl ConnectorExecutor {
 }
 
 pub(in crate::executor::executors) struct Operation<'a> {
-    document: &'a gql::Document,
-    inputs: Option<HashMap<&'a str, &'a sonic_rs::Value>>,
-    variables: HashMap<&'a str, Value>,
+    pub(in crate::executor::executors) document: &'a gql::Document,
+    pub(in crate::executor::executors) inputs: Option<HashMap<&'a str, &'a sonic_rs::Value>>,
+    pub(in crate::executor::executors) variables: HashMap<&'a str, Value>,
 }
 
 impl<'doc> Operation<'doc> {
