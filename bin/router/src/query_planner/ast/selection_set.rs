@@ -990,7 +990,7 @@ pub fn response_keys_conflict(a: &SelectionSet, b: &SelectionSet) -> bool {
 
 /// Like `fields_through_fragments`, without collecting them, so the check runs on every merge
 /// candidate without allocating.
-fn any_field_through_fragments(
+pub(crate) fn any_field_through_fragments(
     selection_set: &SelectionSet,
     predicate: &impl Fn(&FieldSelection) -> bool,
 ) -> bool {

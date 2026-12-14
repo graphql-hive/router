@@ -154,6 +154,87 @@ coprocessor:
 }
 
 #[ntex::test]
+async fn should_not_share_an_event_subscription_across_analysis_contexts() {
+    let mut coprocessor = TestCoprocessor::new().await;
+    let patches = ["alice", "bob"].map(|user| {
+        coprocessor
+            .mock_stage("graphql.analysis")
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({"version":1, "control":"continue", "context":{"userId":user}}).to_string(),
+            )
+            .expect(1)
+            .create()
+    });
+    let router = TestRouter::builder()
+        .capture_logs()
+        .inline_config(format!(
+            r#"{CONFIG}
+traffic_shaping:
+  router:
+    dedupe: {{ enabled: true, headers: none }}
+coprocessor:
+  url: http://{}/coprocessor
+  protocol: http1
+  stages:
+    graphql:
+      analysis:
+        include: {{ context: true }}
+"#,
+            coprocessor.host_with_port()
+        ))
+        .build()
+        .start()
+        .await;
+    let mut alice = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut bob = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let request = || SubscribePayload {
+        query: "subscription { ... on Subscription { tick: quote(instrumentId: 7) { id } } }"
+            .into(),
+        ..Default::default()
+    };
+    let mut first = alice.subscribe(request(), None).await.unwrap();
+    wait_for_subscriptions(&router, 1).await;
+    let mut second = bob.subscribe(request(), None).await.unwrap();
+    wait_for_subscriptions(&router, 2).await;
+    let runtime = router.schema_state().configured_runtime().unwrap();
+    for user in ["alice", "bob"] {
+        let bytes = rmp_serde::to_vec_named(&json!({"payload":{"id":user}})).unwrap();
+        assert!(runtime.subgraph_executor_map.publish_event(
+            "bus",
+            &format!("user:{user}"),
+            bytes.into()
+        ));
+    }
+    let (first, second) = timeout(Duration::from_secs(5), async {
+        tokio::join!(first.next(), second.next())
+    })
+    .await
+    .unwrap();
+    insta::assert_json_snapshot!([payload(first.unwrap().unwrap()), payload(second.unwrap().unwrap())], @r#"
+    [
+      {
+        "data": {
+          "tick": {
+            "id": "alice"
+          }
+        }
+      },
+      {
+        "data": {
+          "tick": {
+            "id": "bob"
+          }
+        }
+      }
+    ]
+    "#);
+    for patch in patches {
+        patch.assert_async().await;
+    }
+}
+
+#[ntex::test]
 async fn should_report_no_channels_and_complete_the_subscription() {
     let router = TestRouter::builder()
         .inline_config(CONFIG)
