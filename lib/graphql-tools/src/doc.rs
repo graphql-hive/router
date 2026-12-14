@@ -283,7 +283,7 @@ struct P<'a> {
 }
 
 /// Why a text doesn't parse, and where: the token it stopped at, line and column from 1,
-/// columns in characters
+/// counted like the validation errors' locations (a tab is 8 columns, a BOM and `\r` none)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub line: u32,
@@ -296,11 +296,10 @@ pub struct ParseError {
 impl ParseError {
     #[cold]
     fn at(src: &str, at: usize, message: String, token_limit: bool) -> Self {
-        let before = &src[..at];
-        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let (line, column) = crate::validation::fmt::positions(src, &[at as u32])[0];
         ParseError {
-            line: before.matches('\n').count() as u32 + 1,
-            column: before[line_start..].chars().count() as u32 + 1,
+            line: line as u32,
+            column: column as u32,
             message,
             token_limit,
         }
@@ -904,6 +903,19 @@ mod tests {
 
     fn error(text: &str) -> String {
         parse(text).err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    /// Columns count like the validation errors' locations: a tab is 8, a BOM and `\r` none
+    #[test]
+    fn columns_count_tabs_like_validation() {
+        let at = |text: &str| {
+            let e = limited(text, 1);
+            (e.line, e.column)
+        };
+        assert_eq!(at("{\tme { id } }"), (1, 10));
+        assert_eq!(at("{\n\t\tme"), (2, 17));
+        assert_eq!(at("\u{feff}{ me"), (1, 3));
+        assert_eq!(at("{\r\nme"), (2, 1));
     }
 
     #[test]
