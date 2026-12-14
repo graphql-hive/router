@@ -450,15 +450,25 @@ fn frag_name(p: &Plan, v: u32) -> String {
     format!("{name}_in_{}", p.s.type_name(v.outer))
 }
 
+/// The variables `a` and `b` use; a `$` inside a string (`"$s"`) isn't one
 fn used_vars<'t>(a: &'t str, b: &'t str) -> Vec<&'t str> {
     let mut v = Vec::new();
     for t in [a, b] {
-        for (i, _) in t.match_indices('$') {
-            let rest = &t[i + 1..];
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            v.push(&rest[..end]);
+        let bytes = t.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => i = crate::fast_exec::program::skip_string(bytes, i),
+                b'$' => {
+                    let rest = &t[i + 1..];
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    v.push(&rest[..end]);
+                }
+                _ => {}
+            }
+            i += 1;
         }
     }
     v

@@ -1017,3 +1017,27 @@ fn denied_fields_stay_out_of_the_requests() {
     );
     assert!(out.ops.is_empty(), "{:?}", out.ops);
 }
+
+#[test]
+fn a_dollar_in_a_string_is_not_a_variable() {
+    let sdl = r#"
+type Query @join__type(graph: A) {
+  me: User @join__field(graph: A)
+}
+type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  name(x: String): String @join__field(graph: A)
+  reviews(y: String): [Review] @join__field(graph: B)
+}
+type Review @join__type(graph: B) { body: String }
+"#;
+    let out = run(
+        sdl,
+        r#"query($s: String) { me { name(x: "$s") reviews(y: $s) { body } } }"#,
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let a = &out.ops.iter().find(|o| o.0 == "a").unwrap().2;
+    let b = &out.ops.iter().find(|o| o.0 == "b").unwrap().2;
+    assert!(!a.contains("$s:"), "{a}");
+    assert!(b.contains("$s:String"), "{b}");
+}
