@@ -1,0 +1,236 @@
+//! Run conditions: interned atoms over the variables and @defer blocks.
+
+use super::*;
+
+impl<'a, 's, 'o> Builder<'a, 's, 'o> {
+    /// When the fetches run, as condition ids.
+    pub(super) fn when(&mut self, fetches: &[u32]) -> RunConditions {
+        let mut roots = Vec::new();
+        for &f in fetches {
+            self.collect_activation_roots(f, &mut roots);
+        }
+        self.when_of(roots)
+    }
+
+    /// The selections that make fetch `f` run: its own, or for a fetch of keys only
+    /// (`cond::keys_only`) those of the fetches that need it
+    pub(super) fn collect_activation_roots(&self, f: u32, out: &mut Vec<u32>) {
+        let p = self.p;
+        let root = p.fetches[f as usize].root;
+        if !cond::keys_only(p, root) {
+            return out.push(root);
+        }
+        let start = out.len();
+        for (g, x) in p.fetches.iter().enumerate() {
+            if x.parent == f || x.extra_dependencies.contains(&f) {
+                self.collect_activation_roots(g as u32, out);
+            }
+        }
+        if out.len() == start {
+            out.push(root);
+        }
+    }
+
+    /// When entities of `types` are asked anything: the `... on T` parts of the fetches
+    /// that match them.
+    pub(super) fn rep_when(&mut self, fetches: &[u32], types: &[TypeId]) -> RunConditions {
+        let parts = self.rep_parts(fetches, types)?;
+        self.when_of(parts)
+    }
+
+    /// `rep_when` for entities of one object type: escaped fields asked for only on other
+    /// object types don't count.
+    pub(super) fn obj_when(&mut self, fetches: &[u32], obj: TypeId) -> RunConditions {
+        let parts = self.rep_parts(fetches, &[obj])?;
+        let w = cond::any_of_for(self.p, parts, &[obj]);
+        self.when_from(w)
+    }
+
+    /// The `... on T` parts of the fetches that match `types`, `None` when a fetch isn't split
+    /// by type (its own condition covers it).
+    pub(super) fn rep_parts(&self, fetches: &[u32], types: &[TypeId]) -> Option<Vec<u32>> {
+        let (p, s) = (self.p, self.s);
+        let mut parts = Vec::new();
+        for &f in fetches {
+            for c in p.children(p.fetches[f as usize].root) {
+                let SelectionKind::On(t) = p.nodes[c as usize].kind else {
+                    return None; // not split by type: the fetch's own condition covers it
+                };
+                let hit = |t: &TypeId| types.binary_search(t).is_ok();
+                if hit(&t) || s.possible_all(t).iter().any(hit) {
+                    parts.push(c);
+                }
+            }
+        }
+        Some(parts)
+    }
+
+    pub(super) fn when_of(&mut self, nodes: impl IntoIterator<Item = u32>) -> RunConditions {
+        let w = cond::any_of(self.p, nodes);
+        self.when_from(w)
+    }
+
+    pub(super) fn when_from(&mut self, w: cond::RunsWhen) -> RunConditions {
+        let w = w?;
+        let mut ids: Vec<u32> = Vec::with_capacity(w.len());
+        for chain in w {
+            let id = self.cond_of(&chain);
+            if id == 0 {
+                return None;
+            }
+            if id != NEVER && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Some(ids.into())
+    }
+
+    pub(super) fn cond_of(&mut self, chain: &[Atom]) -> u32 {
+        let mut atoms: Vec<(u16, bool)> =
+            chain.iter().map(|a| (self.var_id(a.var), a.want)).collect();
+        self.intern_cond(&mut atoms)
+    }
+
+    pub(super) fn var_id(&mut self, name: &str) -> u16 {
+        if let Some(i) = self.vars.iter().position(|v| &*v.name == name) {
+            return i as u16;
+        }
+        // not declared: never true
+        self.vars.push(Var {
+            name: name.into(),
+            json_key: format!("\"{name}\":").into_bytes().into(),
+            default_bool: None,
+            none_of: None,
+        });
+        (self.vars.len() - 1) as u16
+    }
+
+    pub(super) fn intern_cond(&mut self, atoms: &mut Vec<(u16, bool)>) -> u32 {
+        atoms.sort_unstable();
+        atoms.dedup();
+        if atoms.windows(2).any(|w| w[0].0 == w[1].0) {
+            return NEVER;
+        }
+        if let Some(&id) = self.cond_ids.get(atoms) {
+            return id;
+        }
+        let id = self.conds.len() as u32;
+        self.conds.push(atoms.clone().into());
+        self.cond_ids.insert(atoms.clone(), id);
+        id
+    }
+
+    /// `a` and `b`
+    pub(crate) fn and(&mut self, a: u32, b: u32) -> u32 {
+        if a == NEVER || b == NEVER {
+            return NEVER;
+        }
+        if a == 0 {
+            return b;
+        }
+        if b == 0 || a == b {
+            return a;
+        }
+        let mut atoms: Vec<(u16, bool)> = self.conds[a as usize]
+            .iter()
+            .chain(self.conds[b as usize].iter())
+            .copied()
+            .collect();
+        self.intern_cond(&mut atoms)
+    }
+
+    /// `cond` with the block of the `@defer` in `dirs`, when there's one: the fragment `frag`
+    /// sits under `cond`, its fields are written in the block's part. Its anchor goes to the
+    /// layout being built.
+    pub(crate) fn defer_block(&mut self, frag: u32, dirs: Span, cond: u32, types: u32) -> u32 {
+        if dirs.0 == dirs.1 {
+            return cond;
+        }
+        let Some((label, var)) = defer_dir(self.op.text(dirs)) else {
+            return cond;
+        };
+        let parent = innermost(&self.conds[cond as usize]);
+        let block = match self.block_ids.get(&(frag, parent)) {
+            Some(&b) => b,
+            None => {
+                let var = var.map(|v| self.var_id(v));
+                let b = self.blocks.len() as u32;
+                self.blocks.push(DeferBlock {
+                    parent,
+                    frag,
+                    label,
+                    var,
+                    conds: Vec::new(),
+                });
+                self.block_ids.insert((frag, parent), b);
+                b
+            }
+        };
+        if !self.blocks[block as usize].conds.contains(&cond) {
+            self.blocks[block as usize].conds.push(cond);
+        }
+        self.anchors
+            .push(crate::executor::projection::plan::layout::DeferAnchor { block, cond, types });
+        let atom = self.intern_cond(&mut vec![(DEFER_ATOM + block as u16, true)]);
+        self.and(cond, atom)
+    }
+
+    /// The condition of the `@include`/`@skip` in `dirs`.
+    pub(crate) fn dirs(&mut self, dirs: Span) -> u32 {
+        use crate::query_planner::planner::cond::{parse_dir, Value};
+        if dirs.0 == dirs.1 {
+            return 0;
+        }
+        let mut atoms = Vec::new();
+        for span in crate::query_planner::planner::plan::cond_dirs(self.op, dirs) {
+            match parse_dir(self.op.text(span)) {
+                Some((include, Value::Var(var))) => atoms.push((self.var_id(var), include)),
+                Some((include, Value::Lit(v))) if v != include => return NEVER,
+                _ => {}
+            }
+        }
+        if atoms.is_empty() {
+            return 0;
+        }
+        self.intern_cond(&mut atoms)
+    }
+
+    /// The names of the types that set context `cx`, and of their object types
+    #[cold]
+    pub(super) fn ctx_type_set(&mut self, cx: u32) -> u32 {
+        let s = self.s;
+        let mut names: Vec<Box<[u8]>> = Vec::new();
+        for (&t, cxs) in s.ctx_of.iter() {
+            if !cxs.contains(&cx) {
+                continue;
+            }
+            names.push(quoted(s.type_name(t)));
+            for &o in s.possible_all(t) {
+                names.push(quoted(s.type_name(o)));
+            }
+        }
+        names.sort();
+        names.dedup();
+        let id = self.type_sets.len() as u32;
+        self.type_sets.push(names.into());
+        id
+    }
+
+    /// The names of `t` and its object types
+    pub(super) fn type_set(&mut self, t: TypeId) -> u32 {
+        if let Some(&id) = self.type_set_ids.get(&t) {
+            return id;
+        }
+        let s = self.s;
+        let mut names: Vec<Box<[u8]>> = vec![quoted(s.type_name(t))];
+        for &o in s.possible_all(t) {
+            if o != t {
+                names.push(quoted(s.type_name(o)));
+            }
+        }
+        let id = self.type_sets.len() as u32;
+        self.type_sets.push(names.into());
+        self.type_set_ids.insert(t, id);
+        id
+    }
+}
