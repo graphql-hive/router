@@ -162,17 +162,47 @@ impl EventDefinitions {
                 }),
             );
         }
-        for root in std::iter::once(&state.query_type).chain(state.mutation_type.iter()) {
-            let Some(output) = state.definitions.get(root) else {
+        if events.graphs.is_empty() {
+            return Ok(events);
+        }
+        for ty in [&state.query_type, &root.name]
+            .into_iter()
+            .chain(state.mutation_type.iter())
+        {
+            let Some(output) = state.definitions.get(ty) else {
                 continue;
             };
             for field in output.fields().values() {
-                if let [owner] = field.resolvable_in.as_ref() {
-                    let graph = &state.subgraph_names[*owner as usize];
-                    if events.graphs.contains_key(graph) {
+                for &owner in field.resolvable_in.iter() {
+                    let graph = &state.subgraph_names[owner as usize];
+                    let Some(fields) = events.graphs.get(graph) else {
+                        continue;
+                    };
+                    if ty != &root.name {
                         return Err(format!(
-                            "{root}.{}: event subgraph '{graph}' cannot be the only owner",
+                            "{ty}.{}: event subgraph '{graph}' cannot resolve this field",
                             field.name
+                        ));
+                    }
+                    if !fields.contains_key(&field.name) {
+                        return Err(format!(
+                            "{ty}.{}: event subgraph '{graph}' requires @{name}",
+                            field.name
+                        ));
+                    }
+                }
+            }
+        }
+        for (ty, definition) in &state.definitions {
+            for join in definition.join_types() {
+                if join.resolvable && join.key.is_some() {
+                    if let Some(graph) = state
+                        .known_subgraphs
+                        .get(&join.graph_id)
+                        .filter(|graph| events.graphs.contains_key(*graph))
+                    {
+                        return Err(format!(
+                            "{ty}: event subgraph '{graph}' cannot resolve entity keys"
                         ));
                     }
                 }
@@ -333,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_query_or_mutation_fields_owned_only_by_an_event_subgraph() {
+    fn rejects_query_or_mutation_fields_resolved_by_an_event_subgraph() {
         let sdl = read_supergraph(EVENTS);
         let query = sdl.replace(
             "quote(id: ID!): Quote @join__field(graph: MAIN)",
@@ -341,11 +371,36 @@ mod tests {
         );
         let mutation = sdl.replace("query: Query", "query: Query mutation: Mutation")
             + "\ntype Mutation @join__type(graph: EVENTS) { publish: Boolean }";
-        for (sdl, coordinate) in [(query, "Query.quote"), (mutation, "Mutation.publish")] {
+        let shared = query.replace(
+            "quote(id: ID!): Quote",
+            "quote(id: ID!): Quote @join__field(graph: MAIN)",
+        );
+        for (sdl, coordinate) in [
+            (query, "Query.quote"),
+            (shared, "Query.quote"),
+            (mutation, "Mutation.publish"),
+        ] {
             let error = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
                 .err()
                 .unwrap();
-            assert_eq!(error.to_string(), format!("invalid events declaration: {coordinate}: event subgraph 'events' cannot be the only owner"));
+            assert_eq!(error.to_string(), format!("failed to build plan: Internal Error: invalid events declaration: {coordinate}: event subgraph 'events' cannot resolve this field"));
+        }
+    }
+
+    #[test]
+    fn rejects_non_event_subscriptions_and_resolvable_keys_on_event_graphs() {
+        let sdl = read_supergraph(EVENTS);
+        let invalid = sdl.replace("updates(ids:", "other: String updates(ids:");
+        let error = Planner::new_from_supergraph(&parse_schema(&invalid), Default::default())
+            .err()
+            .unwrap();
+        insta::assert_snapshot!(error, @"failed to build plan: Internal Error: invalid events declaration: Subscription.other: event subgraph 'events' requires @subscribe");
+        for key in ["", ", resolvable: true"] {
+            let invalid = sdl.replace(", resolvable: false", key);
+            let error = Planner::new_from_supergraph(&parse_schema(&invalid), Default::default())
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Quote: event subgraph 'events' cannot resolve entity keys");
         }
     }
 
