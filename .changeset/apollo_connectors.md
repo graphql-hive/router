@@ -70,7 +70,7 @@ headers:
 - `limits.connector.{all,sources.*}.http_max_response_size`: largest response body accepted, after decompression. Not capped by default, so set it for APIs you do not control.
 - `headers.connector.{all,sources.*}.request`: `propagate`, `insert` and `remove` rules for requests to the REST API. They run after the headers declared in the schema and take precedence over them.
 
-Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forwarding, subgraph TLS and URL overrides are not inherited. A GraphQL-only setting that names a connector subgraph logs a warning and is ignored. Only `traffic_shaping.all` (timeout, circuit breaker, connection pool) and `traffic_shaping.max_connections_per_host` are shared.
+Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forwarding, subgraph TLS and URL overrides are not inherited. A GraphQL-only setting that names a connector subgraph logs a warning and is ignored. Only `traffic_shaping.all` (timeout, circuit breaker, connection pool, request deduplication) and `traffic_shaping.max_connections_per_host` are shared.
 
 ## Behavior
 
@@ -82,7 +82,7 @@ Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forw
 - `$this` fields read only by `isSuccess` or `errors` mappings are not fetched for the connector. Select them in the operation or read them in `selection`.
 - Circuit breakers are configured by `traffic_shaping.all.circuit_breaker`. Each `@source` has one circuit breaker shared by all its connectors, and a connector without a source has its own. It counts network failures, timeouts, configured status codes and undecodable response bodies.
 - Request budgets count every HTTP request of one operation, including all `@defer` parts. For subscriptions the budget starts over on each event.
-- Identical requests from concurrent operations are not deduplicated.
+- By default, concurrent queries share identical in-flight connector requests. The router compares the HTTP method, full URL, all outgoing headers and body before injecting tracing headers. Set `traffic_shaping.all.dedupe_enabled: false` to disable sharing. Mutations never share requests.
 - A connector that sends one request for many entities (`$batch`) reports a failed request as one error per affected entity. Entities the REST API leaves out of a successful response are `null` without an error.
 - A mapping that reads `$request.headers` or `$response.headers` with a computed key (not a string literal) gets nothing. The router warns about it when the supergraph loads.
 
