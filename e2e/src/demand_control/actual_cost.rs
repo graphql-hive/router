@@ -1194,4 +1194,62 @@ mod actual_cost_tests {
             .expect("estimated should be present");
         assert!(actual_total > estimated_total);
     }
+
+    /// A fragment with a type condition counts by the object's type, `__typename` asked for or not
+    #[ntex::test]
+    async fn response_shape_cost_counts_type_conditioned_fragments() {
+        let subgraphs = crate::testkit::TestSubgraphs::builder()
+            .with_on_request(crate::testkit::mock_subgraphs::mock_subgraphs(
+                serde_json::json!({
+                    "products": {
+                        "query": {
+                            "someUnion": {
+                                "__typename": "FirstObjectType",
+                                "innerList": [
+                                    { "__typename": "SecondObjectType", "field1": 1 },
+                                    { "__typename": "SecondObjectType", "field1": 2 }
+                                ]
+                            }
+                        }
+                    }
+                }),
+            ))
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: "{e2e}/fixtures/demand_control/basic_supergraph_schema.graphql"
+                demand_control:
+                    enabled: true
+                    operation_cost:
+                        max: 1000
+                        mode: measure
+                        expose_headers:
+                            estimated: true
+                            actual: true
+                    subgraphs_budget:
+                        mode: measure
+                    actual_cost_mode: by_response_shape
+                "#,
+                e2e = env!("CARGO_MANIFEST_DIR"),
+            ))
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                "{ someUnion { ... on FirstObjectType { innerList { field1 } } } }",
+                None,
+                None,
+            )
+            .await;
+        let actual = res.cost_header("x-cost-actual");
+        assert_eq!(actual, Some(3));
+    }
 }

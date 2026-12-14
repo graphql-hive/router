@@ -71,6 +71,14 @@ pub(crate) fn data(
     null_errors(run, &w.open)
 }
 
+/// `data` with each object's `__typename` first, asked for or not: what the response-shape
+/// cost walk reads to tell which fragments apply
+pub(crate) fn typed_data(run: &OperationRun, rejected: Option<&Trie>, out: &mut Vec<u8>) {
+    let mut w = Writer::new(run, rejected);
+    w.typenames = true;
+    w.root(None, out);
+}
+
 /// A null the writer found, or an enum value the schema doesn't have
 pub(crate) struct Found<'p> {
     pub(crate) path: Vec<Seg>,
@@ -456,6 +464,8 @@ struct Writer<'r, 'p, 's> {
     rejected: Option<&'r Trie<'r>>,
     /// The nulls in non-null places and invalid enum values so far, see the module docs
     open: Vec<Open<'p>>,
+    /// every object gets its `__typename`, see `typed_data`
+    typenames: bool,
 }
 
 /// How a value went
@@ -475,6 +485,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             run,
             rejected,
             open: Vec::new(),
+            typenames: false,
         }
     }
 
@@ -564,6 +575,11 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         };
         let l: &ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
+        if self.typenames {
+            out.extend_from_slice(b",\"__typename\":\"");
+            out.extend_from_slice(self.run.schema.type_name(ty).as_bytes());
+            out.push(b'"');
+        }
         let mut dirty = false;
         let mut dups = 0u64;
         // more than 64 repeated keys: a bit per key in a vector (rare, so it allocates)

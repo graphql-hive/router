@@ -1899,8 +1899,7 @@ fn actual_cost(
         return subgraph_cost;
     };
     let mut body = b"{\"data\":".to_vec();
-    crate::executor::projection::response::data(run, rejected, None, &mut body);
-
+    crate::executor::projection::response::typed_data(run, rejected, &mut body);
     body.push(b'}');
     let Ok(response) = SubgraphResponse::deserialize_from_bytes(body.into(), None) else {
         return 0;
