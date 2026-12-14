@@ -1154,12 +1154,23 @@ mod tests {
                 "{ parcels { location } }",
             ),
             (
-                include_str!("query_planner/tests/fixtures/connectors/batch/supergraph.hive.graphql"),
+                include_str!(
+                    "query_planner/tests/fixtures/connectors/batch/supergraph.hive.graphql"
+                ),
                 "{ parcels { location } }",
             ),
         ] {
             let anonymous = anonymizer.anonymize_supergraph(sdl).unwrap();
-            for detail in ["specs.apollo.dev/connect/", "metrics.example.com", "0.0.0.0:4200", "/stations", "/summaries", "/parcels", "/tracking", "$batch"] {
+            for detail in [
+                "specs.apollo.dev/connect/",
+                "metrics.example.com",
+                "0.0.0.0:4200",
+                "/stations",
+                "/summaries",
+                "/parcels",
+                "/tracking",
+                "$batch",
+            ] {
                 assert!(!anonymous.contains(detail), "leaked {detail}");
             }
             let query = anonymizer.anonymize_operation(operation).unwrap();
