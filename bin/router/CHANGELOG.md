@@ -116,6 +116,195 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Other
 
 - *(deps)* update release-plz/action action to v0.5.113 ([#389](https://github.com/graphql-hive/router/pull/389))
+## 0.4.0 (2026-12-14)
+
+### Breaking Changes
+
+#### Run the router inside another application
+
+The router can now run inside another application, such as an Axum server, without its own HTTP server. `Router::builder(config).build()` starts it on the application's Tokio runtime, and `Router::execute` runs a GraphQL operation through the router's pipeline:
+
+```rust
+// once per process, see "Startup, readiness and shutdown"
+hive_router::init_rustls_crypto_provider();
+
+let router = hive_router::Router::builder(config)
+    .plugins(PluginRegistry::new().register::<MyPlugin>())
+    .build()
+    .await?;
+
+let response = router
+    .execute(
+        ExecutionRequest::new("query User($id: ID!) { user(id: $id) { name } }")
+            .variable("id", "1")
+            .headers(headers),
+    )
+    .await?;
+
+// when the application shuts down
+router.shutdown().await;
+```
+
+`Router` is `Clone + Send + Sync`, and `execute` returns a `Send` future, so it can be called from any handler. The new `embedded_axum` example serves GraphQL from an Axum server this way.
+
+### What runs for an operation
+
+`execute` runs the same pipeline as an HTTP request to the router's GraphQL endpoint, from the GraphQL params on:
+
+- Client identification, from the passed headers
+- JWT authentication, from the passed headers
+- Plugin hooks, from `on_graphql_params` on: parse, validation, analysis, query plan, execute, subgraph execute, subgraph HTTP request and `on_graphql_error`
+- Coprocessor stages `graphql.request`, `graphql.analysis` and `graphql.response`
+- Persisted documents, including `require_id` (see [Persisted documents](#persisted-documents))
+- Parsing, validation (including operation limits) and normalization, with their caches
+- Introspection policy and authorization
+- Progressive override
+- Query planning and execution against the subgraphs, including demand control
+- Header propagation and response header rules
+- The router's `request_timeout`
+- Inbound request deduplication
+- Usage reporting and metrics
+
+The response is what an HTTP client would get, in the GraphQL over HTTP format (`application/graphql-response+json`): its status, headers and body. Pipeline errors, such as validation errors, failed authorization or a timeout, are part of the response, with the same status the HTTP server uses. `execute` returns an error only after `shutdown`, or when a plugin ends the operation with a streamed body.
+
+Plugins and coprocessors see the operation as a `POST` to the configured GraphQL endpoint.
+
+### What doesn't run
+
+These belong to the router's HTTP server, so the application handles them:
+
+- CORS
+- CSRF prevention
+- Content negotiation (the response is always `application/graphql-response+json`)
+- Request body reading, decompression and size limits
+- HTTP server metrics, the health and readiness endpoints, and the landing page
+- The `on_http_request` plugin hook, so a plugin's `set_supergraph` doesn't apply (see [Choosing the supergraph](#choosing-the-supergraph))
+- Coprocessor stages `router.request` and `router.response`
+
+### Persisted documents
+
+`persisted_documents` applies as it does over HTTP. With `require_id`, an operation sent as text gets the `PERSISTED_DOCUMENT_ID_REQUIRED` error response, so an application that passes its clients' operations on keeps its safelist.
+
+`ExecutionRequest::document_id` runs a persisted document:
+
+```rust
+let response = router
+    .execute(ExecutionRequest::document_id("sha256:abc123").variable("id", "1"))
+    .await?;
+```
+
+The router looks the id up in the configured storage. The configured `selectors` don't apply to it: they say where an HTTP request carries the id, and here the application names it. An id in `extensions`, such as `persistedQuery.sha256Hash`, is found through the selectors, as over HTTP.
+
+### Choosing the supergraph
+
+An operation runs against the router's configured supergraph. `ExecutionRequest::supergraph` runs it against another one, a `Supergraph` or a snapshot of it:
+
+```rust
+let supergraph = Supergraph::from_sdl("variant-a", &sdl, SupergraphOptions::default())?;
+
+let response = router
+    .execute(ExecutionRequest::new(query).supergraph(&supergraph))
+    .await?;
+```
+
+Over HTTP, a plugin picks a supergraph per request with `set_supergraph` in `on_http_request`. That hook doesn't run in-process, so the application picks it instead. Keep the `Supergraph` alive for as long as operations should use it, as a plugin does.
+
+With `supergraph.source: plugin`, the router has no supergraph of its own: every operation needs one, and one without it gets `503 Service Unavailable`.
+
+### Tracing
+
+The router creates no spans of its own by default. `RouterBuilder::spans(true)` turns them on:
+
+```rust
+let router = hive_router::Router::builder(config).spans(true).build().await?;
+```
+
+- The spans are the ones the HTTP server creates for an operation: the operation, its parsing, validation, planning and execution, and each subgraph request.
+- They go to the application's `tracing` subscriber, with the target `hive-router`, under the span that's current when `execute` is called.
+- The setting belongs to that router. It doesn't change the tracing of other routers in the process.
+
+Requests to subgraphs and coprocessors continue a trace, with spans on or off:
+
+- The trace of the current span, when the router can read it. That needs the application to use the router's versions of `opentelemetry` and `tracing-opentelemetry`.
+- Otherwise, the trace the passed headers name: `traceparent`, or whichever format `telemetry.tracing.propagation` enables. This works with any OpenTelemetry version, and without OpenTelemetry.
+
+So an application that wants subgraph spans under its own span, whatever its versions, injects its current trace context into the headers it passes to `execute`.
+
+### Not supported yet
+
+- Subscriptions. They get an error response.
+- `@defer`. An in-process response is a single one, so an operation that defers something gets a `406` error response (`DEFER_TRANSPORT_NOT_SUPPORTED`) before anything runs.
+- Queries and mutations to a subgraph over WebSocket. A supergraph is refused when one of its subgraphs takes subscriptions over WebSocket (`subscriptions.websocket`) and resolves to `traffic_shaping` `websocket.execute_mode: websocket`. The setting alone is fine when no subgraph ends up with it, or when a subgraph overrides it with `http`. A configured supergraph that's refused isn't loaded: the error is logged, the one before it keeps serving, and when there's none the router stays not ready. One passed with the operation gets a `500` response (`SUPERGRAPH_RUNTIME_ERROR`), with the reason in the logs.
+- Plugin hooks that call `ntex::rt::spawn`. Hooks run on the application's runtime, so this panics. Background tasks plugins register aren't affected.
+- Trace exporters and the Prometheus endpoint. They're skipped with a warning.
+
+### Startup, readiness and shutdown
+
+- The application installs the process's rustls crypto provider before `build`, which returns an error when there's none. `hive_router::init_rustls_crypto_provider()` installs the one the crate is built with, which is AWS-LC by default and the one the router's binary uses, and an application can install another instead. The router doesn't pick one, because there's one per process.
+- `build` returns once plugins are initialized and background tasks are running. The router's startup and background work (supergraph polling, JWKS refresh, usage reporting, and plugin background tasks) run on one thread the router owns, which runs an ntex runtime on the application's Tokio runtime. No second Tokio runtime is created.
+- The configured supergraph loads in the background after `build` returns. `Router::is_ready` reports when it has. Until then, `execute` responds with `503 Service Unavailable` and a `Retry-After` header, as the HTTP server does, unless the operation brings its own supergraph. With `supergraph.source: plugin` there's nothing to load, so the router is ready once `build` returns.
+- `shutdown` refuses new operations, waits for the running ones to finish, then stops the background tasks, flushes telemetry and runs the plugins' `on_shutdown`. Running operations get `http.shutdown_timeout` to finish, as requests to the HTTP server do. Dropping the last `Router` clone stops the router without waiting for it.
+- The router doesn't install a tracing subscriber or global OpenTelemetry providers. Its logs go to the application's subscriber, and its metrics are still exported. For spans, see [Tracing](#tracing).
+
+The HTTP server now starts and stops through the same code as an embedded router, so its behavior doesn't change.
+
+Closes https://github.com/graphql-hive/router/issues/1964
+
+### Features
+
+#### Build the router with `ring` in place of AWS-LC
+
+The `hive-router` crate now has a feature for each crypto backend of rustls, named as rustls names them:
+
+- `aws-lc-rs`: AWS-LC. It's on by default, so a build that doesn't touch the features is the one it was.
+- `ring`: [`ring`](https://docs.rs/ring).
+
+To build without AWS-LC, turn the default features off and `ring` on:
+
+```toml
+hive-router = { version = "0.3", default-features = false, features = ["ring"] }
+```
+
+That build has no `aws-lc-rs` and no `aws-lc-sys` in it.
+
+The features decide which backends are compiled into the router, and which one `init_rustls_crypto_provider()` installs. The router's TLS (the subgraph and coprocessor clients, WebSocket connections to subgraphs, the OTLP and Zipkin exporters, S3 storage) keeps using the provider the process installed, whichever it is. Two things follow the feature itself: the signing of S3 requests, and the SHA-256 of persisted queries sent to subgraphs.
+
+- With both features on, which happens when another crate of the application depends on `hive-router` with its defaults, AWS-LC is the one used.
+- With neither, the crate doesn't compile, and says which features to pick from. `default-features = false` by itself built before, as the crate had no default features, and now needs one of the two next to it.
+
+The router's binary and Docker image don't change: they're built with the default.
+
+#### Parse a config without the environment
+
+`parse_yaml_config` applies the environment variable overrides (`PORT`, `LOG_LEVEL`, `HIVE_CDN_ENDPOINT` and the others) on top of the config it's given, as the router does for a config file. An application that embeds the router, or a test, may have those variables set for something else, and they changed the config it passed, or made it fail to parse.
+
+The new `HiveRouterConfig::parse_yaml` takes a flag for the overrides, and one for the `from_env` placeholders a config has:
+
+```rust
+use hive_router::config::HiveRouterConfig;
+
+// only what the YAML says, with its `from_env` placeholders resolved
+let config = HiveRouterConfig::parse_yaml(yaml, false, true)?;
+```
+
+| `with_env_overrides` | `with_from_env` | The config is |
+| --- | --- | --- |
+| `true` | `true` | what `parse_yaml_config(yaml)` gives, whose behavior doesn't change |
+| `false` | `true` | the YAML, with its `from_env` placeholders resolved |
+| `false` | `false` | the YAML as it's written |
+
+With the placeholders off, a plugin gets the placeholder in its config as it's written, and a field of the router's own that holds one fails to parse.
+
+### Fixes
+
+#### Persisted documents in Hive take `HIVE_CDN_ENDPOINT` and `HIVE_CDN_KEY` with the other overrides
+
+Persisted documents kept in Hive (`persisted_documents.storage.type: hive`) read `HIVE_CDN_ENDPOINT` and `HIVE_CDN_KEY` from the environment when the router started, whatever the config said about the environment. A config parsed without the environment variable overrides still got its endpoint and key replaced by them.
+
+The two variables are now applied with the other overrides, when the config is loaded. A config file and `parse_yaml_config` get them as before, and they still win over `endpoint` and `key` in the config. A config parsed with the overrides off keeps its own.
+
+A config that isn't loaded with `load_config` or parsed with one of the parse functions, such as one deserialized directly, doesn't get the two variables for persisted documents any more, as it never got the other overrides.
+
 ## 0.3.27 (2026-12-09)
 
 ### Features
