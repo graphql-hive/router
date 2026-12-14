@@ -1157,7 +1157,7 @@ fn cross_subgraph_merges_into_two_fetches() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn context_in_requires_selection_is_unsupported() {
+fn context_in_requires_selection_is_fetched_with_its_context() {
     // inline, not a fixture, so `generated` doesn't plan random operations against it
     let supergraph = r#"
         enum join__Graph {
@@ -1195,13 +1195,24 @@ fn context_in_requires_selection_is_unsupported() {
     fetches
       fetch               after
       [0] a               -
-      [1] b               [0]
+      [1] a               [0]
+      [2] b               [0], [1]
 
     [0] a
       out
-        { outer { user { __typename id txs } } }
+        { outer { user { __typename id txs { __typename id } } __typename code } }
 
-    [1] b   after [0]
+    [1] a   after [0]
+      merge
+        outer.user.txs.@
+      in
+        ... on Transaction { __typename id }
+      out
+        ... on Transaction { amount(code: $__context_0) }
+      context
+        $__context_0 = outer { code }
+
+    [2] b   after [0], [1]
       merge
         outer.user
       in
@@ -1383,13 +1394,24 @@ fn requires_selection_that_sets_its_own_context() -> Result<(), Box<dyn Error>> 
     fetches
       fetch               after
       [0] a               -
-      [1] b               [0]
+      [1] a               [0]
+      [2] b               [0], [1]
 
     [0] a
       out
-        { plan { __typename id offer } }
+        { plan { __typename tier id offer { __typename id } } }
 
-    [1] b   after [0]
+    [1] a   after [0]
+      merge
+        plan.offer
+      in
+        ... on Offer { __typename id }
+      out
+        ... on Offer { value(tier: $__context_0) }
+      context
+        $__context_0 = plan { tier }
+
+    [2] b   after [0], [1]
       merge
         plan
       in
@@ -1407,23 +1429,33 @@ fn requires_selection_that_sets_its_own_context() -> Result<(), Box<dyn Error>> 
       fetch               after
       [0] a               -
       [1] a               [0]
-      [2] b               [0]
+      [2] b               [0], [1]
 
     [0] a
       out
-        { plan { offer { __typename id } __typename tier id offer } }
+        { plan { offer { __typename id } __typename tier id offer { __typename id } } }
 
     [1] a   after [0]
-      merge
-        plan.offer
-      in
-        ... on Offer { __typename id }
-      out
-        ... on Offer { value(tier: $__context_0) }
-      context
-        $__context_0 = plan { tier }
+      alias _e0
+        merge
+          plan.offer
+        in
+          ... on Offer { __typename id }
+        out
+          ... on Offer { value(tier: $__context_0) }
+        context
+          $__context_0 = plan { tier }
+      alias _e1
+        merge
+          plan.offer
+        in
+          ... on Offer { __typename id }
+        out
+          ... on Offer { value(tier: $__context_0) }
+        context
+          $__context_0 = plan { tier }
 
-    [2] b   after [0]
+    [2] b   after [0], [1]
       merge
         plan
       in

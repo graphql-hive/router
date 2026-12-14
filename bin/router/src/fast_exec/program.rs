@@ -1674,7 +1674,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let mut src_fields = Vec::new();
             self.rep_fields(key_sel, c, false, &mut src_fields);
             for q in &rep.requiring_fields {
-                self.rep_fields(&s.requires[&(*q, fetch.sg)], c, true, &mut src_fields);
+                let sel = &s.requires[&(*q, fetch.sg)];
+                self.rep_fields(sel, c, true, &mut src_fields);
+                let mut types = s.possible_all(rep.ty).to_vec();
+                types.push(rep.ty);
+                self.rep_top_on(sel, &types, c, &mut src_fields);
             }
             if src_fields
                 .iter()
@@ -2680,6 +2684,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 for q in &r.requiring_fields {
                     let sel = &s.requires[&(*q, x.sg)];
                     self.rep_fields(sel, class, true, &mut fields);
+                    self.rep_top_on(sel, &types, class, &mut fields);
                 }
                 let when = self.rep_when(fetches, &types);
                 let send_as = if s.is_iobj(r.ty, x.sg) {
@@ -2822,6 +2827,33 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 typename: !sub.on.is_empty(),
                 nullable,
             });
+        }
+    }
+
+    /// The top-level `... on T` parts of a @requires `sel`, for a representation of `types`:
+    /// a part that applies to all of them adds its fields right in (`... on Product { price }`).
+    fn rep_top_on(
+        &mut self,
+        sel: &KeySel,
+        types: &[TypeId],
+        class: u32,
+        fields: &mut Vec<RepresentationField>,
+    ) {
+        let s = self.s;
+        for (t, osub) in &sel.on {
+            let Some(&ty) = s.type_of_name.get(t) else {
+                continue;
+            };
+            // ponytail: a part that applies to only some of the types is left out; per-type
+            // fields at the top of a representation if an entity interface ever needs it
+            if !types
+                .iter()
+                .all(|&o| o == ty || s.possible_all(ty).contains(&o))
+            {
+                continue;
+            }
+            self.rep_fields(osub, class, true, fields);
+            self.rep_top_on(osub, types, class, fields);
         }
     }
 

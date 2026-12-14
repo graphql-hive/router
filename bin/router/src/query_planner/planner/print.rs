@@ -969,6 +969,9 @@ impl<'a, 'p> Printer<'a, 'p> {
                         }
                         SelectionKind::Added(nm) => {
                             head.push_str(s.names.name(nm));
+                            if !s.ctx_args.is_empty() && ty != NONE {
+                                ctx_args(p, self.sg, ty, nm, head);
+                            }
                             nm
                         }
                         SelectionKind::Req(i) => {

@@ -96,6 +96,7 @@ mod probes;
 mod query_plan_cache;
 #[cfg(test)]
 mod read_deadline;
+mod requires_inputs;
 #[cfg(test)]
 mod router_timeout;
 #[cfg(test)]

@@ -832,9 +832,20 @@ fn ctx_sels<'s>(s: &'s Schema<'s>, op: &Op) -> Vec<(u32, &'s KeySel)> {
     let mut out: Vec<(u32, &'s KeySel)> = Vec::new();
     let mut keys: Vec<&(u32, SubgraphId)> = s.ctx_args.keys().collect();
     keys.sort_unstable();
+    // the fields a @requires of a written field selects read contexts too
+    let mut required: Vec<u32> = Vec::new();
+    for (&(fd, _), sel) in &s.requires {
+        if op
+            .fields
+            .iter()
+            .any(|f| f.name == s.fields[fd as usize].name)
+        {
+            key_sel_names(sel, &mut required);
+        }
+    }
     for k in keys {
         let name = s.fields[k.0 as usize].name;
-        if !op.fields.iter().any(|f| f.name == name) {
+        if !op.fields.iter().any(|f| f.name == name) && !required.contains(&name) {
             continue;
         }
         for a in &s.ctx_args[k] {
@@ -847,6 +858,14 @@ fn ctx_sels<'s>(s: &'s Schema<'s>, op: &Op) -> Vec<(u32, &'s KeySel)> {
         }
     }
     out
+}
+
+/// Every field name in `sel`, at any depth
+fn key_sel_names(sel: &KeySel, out: &mut Vec<u32>) {
+    for (n, sub) in sel.fields.iter().chain(&sel.on) {
+        out.push(*n);
+        key_sel_names(sub, out);
+    }
 }
 
 /// Names written as an alias of another field (or with arguments) where the planner may add
@@ -2197,6 +2216,13 @@ impl<'s, 'o> Plan<'s, 'o> {
             && self.s.requires.contains_key(&(fd, sg))
     }
 
+    /// Does field `fd` read @fromContext arguments in `sg`? A planner-added one is then fetched
+    /// apart, through an entity fetch that gets the context value (`req_field`)
+    #[inline]
+    fn reads_ctx(&self, fd: u32, sg: SubgraphId) -> bool {
+        !self.s.ctx_args.is_empty() && self.s.ctx_args.contains_key(&(fd, sg))
+    }
+
     /// Who provides required field `n` of `o` to a fetch whose parent is in
     /// `from`: Ok(None) when `from` has it, else (owner, key).
     /// `sub`: what's required below the field; when `from` has the field but
@@ -2228,7 +2254,10 @@ impl<'s, 'o> Plan<'s, 'o> {
         let ret = s.fields[f as usize].ret;
         // with its own @requires here it's fetched like any other provider:
         // through an entity call with those fields first
-        let here = s.owns(f, from) && !self.has_req(f, from) && self.objects_have(o, n, from);
+        let here = s.owns(f, from)
+            && !self.has_req(f, from)
+            && !self.reads_ctx(f, from)
+            && self.objects_have(o, n, from);
         if here
             && (sub.fields.is_empty() && sub.on.is_empty() || self.key_selectable(ret, sub, from))
         {
@@ -2430,7 +2459,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         };
         let ret = s.fields[f as usize].ret;
         let trivial = sub.fields.is_empty() && sub.on.is_empty();
-        if s.owns(f, sg) {
+        if s.owns(f, sg) && !self.reads_ctx(f, sg) {
             return trivial || self.reachable(ret, sub, sg);
         }
         // abstract: only to an interface object, which takes the interface
@@ -6217,6 +6246,12 @@ impl<'s, 'o> Plan<'s, 'o> {
                             }
                         }
                     }
+                    // what its @requires selects can read a context too
+                    if s.fields[fd as usize].flags & F_REQUIRES != 0 {
+                        for ((_, _), sel) in s.requires.iter().filter(|((d, _), _)| *d == fd) {
+                            self.mark_req_ctx(ty, sel, cxs, above, &here);
+                        }
+                    }
                     if f.set != NONE {
                         let ret = s.fields[fd as usize].ret;
                         self.mark_ctx_in(f.set, f.set, ret, ret, cxs, &here);
@@ -6235,6 +6270,36 @@ impl<'s, 'o> Plan<'s, 'o> {
                     let t = s.type_by_name(op.text(fr.cond)).unwrap_or(ty);
                     self.mark_ctx_in(fr.set, pos, pos_ty, t, cxs, above);
                 }
+            }
+        }
+    }
+
+    /// `mark_ctx_in` for a @requires selection `sel` on `ty`: a field in it that reads a context
+    /// reads it from the nearest position that sets it, above `ty`'s for a field right on `ty`
+    /// (`above`), from `ty`'s own position on for one deeper (`here`)
+    #[cold]
+    #[inline(never)]
+    fn mark_req_ctx(&mut self, ty: TypeId, sel: &KeySel, cxs: &[u32], at: &[u32], below: &[u32]) {
+        let s = self.s;
+        for (n, sub) in &sel.fields {
+            let Some(fd) = s.field(ty, *n) else { continue };
+            for ((_, _), args) in s.ctx_args.iter().filter(|((d, _), _)| *d == fd) {
+                for a in args {
+                    let Ok(k) = cxs.binary_search(&a.ctx) else {
+                        continue;
+                    };
+                    if at[k] != NONE {
+                        self.ctx_sets[at[k] as usize] = true;
+                    }
+                }
+            }
+            if !sub.fields.is_empty() || !sub.on.is_empty() {
+                self.mark_req_ctx(s.fields[fd as usize].ret, sub, cxs, below, below);
+            }
+        }
+        for (tn, sub) in &sel.on {
+            if let Some(&t) = s.type_of_name.get(tn) {
+                self.mark_req_ctx(t, sub, cxs, at, below);
             }
         }
     }
@@ -6505,13 +6570,18 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[cold]
     #[inline(never)]
     fn ctx_link(&mut self, c: SelectionContext, e: &Escape, fd: u32, rf: u32) {
+        self.ctx_link_at(c.fetch, e.rel, e.sg, e.ty, fd, rf);
+    }
+
+    /// `ctx_link` for field `fd` on `ty` at `rel` in `sg`, planned from fetch `from`
+    fn ctx_link_at(&mut self, from: u32, rel: u32, sg: SubgraphId, ty: TypeId, fd: u32, rf: u32) {
         let s = self.s;
-        for (j, a) in s.ctx_args[&(fd, e.sg)].iter().enumerate() {
-            let (anc, t) = self.ctx_anc(e.rel, a.ctx);
+        for (j, a) in s.ctx_args[&(fd, sg)].iter().enumerate() {
+            let (anc, t) = self.ctx_anc(rel, a.ctx);
             if anc == NONE {
                 self.record_issue(
                     "@fromContext with no ancestor that sets the context",
-                    e.ty,
+                    ty,
                     s.fields[fd as usize].name,
                 );
                 continue;
@@ -6524,12 +6594,12 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.fetches[rf as usize].ctx.push((fd, j as u32, anc));
             }
             if anc == 0 {
-                self.ctx_root(c.fetch, t, &a.sel, rf);
+                self.ctx_root(from, t, &a.sel, rf);
                 continue;
             }
             // the fetch that selected the ancestor's field
             let pa = self.paths.plain[anc as usize];
-            let mut f = c.fetch;
+            let mut f = from;
             while f != NONE
                 && !self.above(self.paths.plain[self.fetches[f as usize].path as usize], pa)
             {
@@ -6884,8 +6954,8 @@ impl<'s, 'o> Plan<'s, 'o> {
         if self.req_split(f, sg, node, path, t, n, args, sub, deps) {
             return;
         }
-        // owned with its own @requires: fetched like it's not here
-        if !s.owns(fd, sg) || self.has_req(fd, sg) {
+        // owned with its own @requires or @fromContext arguments: fetched like it's not here
+        if !s.owns(fd, sg) || self.has_req(fd, sg) || self.reads_ctx(fd, sg) {
             if f == NONE && !self.sel_keys {
                 return; // selecting only, the hops come later
             }
@@ -6953,6 +7023,9 @@ impl<'s, 'o> Plan<'s, 'o> {
             let on = self.get_or_append_child(self.fetches[ef as usize].root, SelectionKind::On(t));
             let on = self.under_req_conds(on);
             self.req_here(ef, g, on, path, fd, n, args, sub, deps);
+            if self.reads_ctx(fd, g) {
+                self.ctx_link_at(f, path, g, t, fd, ef);
+            }
             deps.push(ef);
             return;
         }
@@ -7465,6 +7538,7 @@ impl<'s, 'o> Plan<'s, 'o> {
                 return false;
             };
             s.owns(f, from)
+                && !self.reads_ctx(f, from)
                 && ((sub.fields.is_empty() && sub.on.is_empty())
                     || self.key_selectable(s.fields[f as usize].ret, sub, from))
         });
