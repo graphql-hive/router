@@ -172,7 +172,7 @@ Decided right after the request is parsed by fast-qp, before anything else is bu
 - no plugins, coprocessors, authorization rules, demand control configured
 - fast-qp covers the plan: today that means no `spots`, `defers`, `renames`, no `@fromContext`
   (`Fetch.ctx`), no `Rep.objs`, no interface objects. These are the same checks as
-  `FastSchema::plan` in `bin/router/src/query_planner/fast.rs`. Each one removed later is a
+  `PlannerSchemas::plan` in `bin/router/src/query_planner/fast.rs`. Each one removed later is a
   coverage step.
 - alias limits (`max_aliases_per_request`, per subgraph) not set, until the new pipeline
   splits batches itself

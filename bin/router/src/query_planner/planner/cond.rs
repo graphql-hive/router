@@ -2,10 +2,10 @@
 // planned selection (not the printed text).
 
 use super::op::{Op, Span};
-use super::plan::{cond_dirs, PKind, Plan};
+use super::plan::{cond_dirs, Plan, SelectionKind};
 use super::schema::{TypeId, NONE};
 
-/// The variable the router fills in for `PKind::NoneOf(k)`
+/// The variable the router fills in for `SelectionKind::NoneOf(k)`
 // ponytail: names are leaked once per index and kept for good, as many as the biggest plan
 // ever needed
 pub fn none_name(k: u32) -> &'static str {
@@ -79,10 +79,12 @@ pub fn any_of_for<'o>(
 /// for)? Such a fetch only has to run when one that needs it does.
 pub fn keys_only(p: &Plan<'_, '_>, n: u32) -> bool {
     p.children(n).all(|c| match p.nodes[c as usize].kind {
-        PKind::Added(_) => true,
-        PKind::Inline(_) | PKind::On(_) | PKind::Cond(_) | PKind::Not(_) | PKind::NoneOf(_) => {
-            keys_only(p, c)
-        }
+        SelectionKind::Added(_) => true,
+        SelectionKind::Inline(_)
+        | SelectionKind::On(_)
+        | SelectionKind::Cond(_)
+        | SelectionKind::Not(_)
+        | SelectionKind::NoneOf(_) => keys_only(p, c),
         _ => false,
     })
 }
@@ -105,33 +107,37 @@ fn walk<'o, K: Fn(u32, u32) -> bool>(
     for c in p.children(n) {
         let mark = chain.len();
         let ok = match p.nodes[c as usize].kind {
-            PKind::Root => true,
-            PKind::Field(fid) | PKind::Typed(fid, _) => {
+            SelectionKind::Root => true,
+            SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => {
                 let f = &op.fields[fid as usize];
                 push_dirs(op, f.dirs, false, chain) && leaf(chain, out)
             }
-            PKind::Added(_) | PKind::Req(_) => leaf(chain, out),
-            PKind::Inline(iid) => {
+            SelectionKind::Added(_) | SelectionKind::Req(_) => leaf(chain, out),
+            SelectionKind::Inline(iid) => {
                 let inl = &op.inlines[iid as usize];
                 push_dirs(op, inl.dirs, false, chain) && walk(p, c, chain, out, keep)
             }
-            PKind::On(_) => walk(p, c, chain, out, keep),
-            PKind::Cond(span) => push_dirs(op, span, false, chain) && walk(p, c, chain, out, keep),
-            PKind::Not(span) => push_dirs(op, span, true, chain) && walk(p, c, chain, out, keep),
-            PKind::NoneOf(k) => {
+            SelectionKind::On(_) => walk(p, c, chain, out, keep),
+            SelectionKind::Cond(span) => {
+                push_dirs(op, span, false, chain) && walk(p, c, chain, out, keep)
+            }
+            SelectionKind::Not(span) => {
+                push_dirs(op, span, true, chain) && walk(p, c, chain, out, keep)
+            }
+            SelectionKind::NoneOf(k) => {
                 chain.push(Atom {
                     var: none_name(k),
                     want: true,
                 });
                 walk(p, c, chain, out, keep)
             }
-            PKind::Spread(v, sid) => {
+            SelectionKind::Spread(v, sid) => {
                 let root = p.variants[v as usize].root;
                 push_dirs(op, op.spreads[sid as usize].dirs, false, chain)
                     && piece(p, root, chain, out, keep)
             }
-            PKind::Shared(root, _) => piece(p, root, chain, out, keep),
-            PKind::Unit(root, _) => keep(n, root) && piece(p, root, chain, out, keep),
+            SelectionKind::Shared(root, _) => piece(p, root, chain, out, keep),
+            SelectionKind::Unit(root, _) => keep(n, root) && piece(p, root, chain, out, keep),
         };
         chain.truncate(mark);
         if ok {
@@ -149,7 +155,7 @@ fn piece<'o, K: Fn(u32, u32) -> bool>(
     keep: &K,
 ) -> bool {
     // the printer skips a piece nothing in was needed
-    if p.nodes[root as usize].first == NONE {
+    if p.nodes[root as usize].first_child == NONE {
         return false;
     }
     walk(p, root, chain, out, keep)

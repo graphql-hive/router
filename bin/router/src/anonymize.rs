@@ -875,7 +875,7 @@ mod tests {
     use graphql_tools::sdl::{self, Def, Kind as TypeKind};
 
     use super::{is_kept_directive, is_spec, Anonymizer, Kind, KEPT_TYPES};
-    use crate::query_planner::fast::FastSchema;
+    use crate::query_planner::fast::PlannerSchemas;
     use crate::query_planner::tests::testkit::build_query_plan_from_sdl;
     use crate::query_planner::utils::parsing::parse_operation;
 
@@ -1056,15 +1056,15 @@ mod tests {
         let anonymizer = anonymizer(7);
         for path in supergraph_fixtures() {
             let sdl = std::fs::read_to_string(&path).unwrap();
-            let Ok(expected) = FastSchema::new(&sdl) else {
+            let Ok(expected) = PlannerSchemas::new(&sdl) else {
                 continue;
             };
             let anonymous = anonymizer
                 .anonymize_supergraph(&sdl)
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-            let actual = FastSchema::new(&anonymous)
+            let actual = PlannerSchemas::new(&anonymous)
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-            let size = |f: &FastSchema<'_>| (f.schema().types.len(), f.schema().fields.len());
+            let size = |f: &PlannerSchemas<'_>| (f.schema().types.len(), f.schema().fields.len());
             assert_eq!(size(&expected), size(&actual), "{}", path.display());
         }
     }

@@ -26,7 +26,7 @@ use crate::query_planner::{
 };
 
 /// The supergraph as the fast planner reads it. It borrows the SDL it was loaded from.
-pub struct FastSchema<'s> {
+pub struct PlannerSchemas<'s> {
     /// the schema per set of progressive override labels that are on (bit i: label i of
     /// `schema.override_labels`), loaded the first time a request has that set
     // a Mutex: under threads it beats RwLock (~20x) and moka (~9x) on hits
@@ -38,10 +38,10 @@ pub struct FastSchema<'s> {
     sdl: &'s str,
 }
 
-/// label sets kept at once, see `FastSchema::schema_on`
+/// label sets kept at once, see `PlannerSchemas::schema_for_mask`
 const VARIANTS: usize = 64;
 
-impl<'s> FastSchema<'s> {
+impl<'s> PlannerSchemas<'s> {
     pub fn new(sdl: &'s str) -> Result<Self, String> {
         let schema = schema::load(sdl)?;
         if schema.override_labels.len() > 64 {
@@ -74,21 +74,21 @@ impl<'s> FastSchema<'s> {
 
     /// The labels on for this request, as bits (see `variants`). Same rules as the router's
     /// planner: a flag when it's active, a percentage when the request's value is below it.
-    pub fn labels_on(&self, overrides: &RequestOverrideContext) -> u64 {
-        let mut on = 0;
+    pub fn active_label_mask(&self, overrides: &RequestOverrideContext) -> u64 {
+        let mut mask = 0;
         for (i, l) in self.labels.iter().enumerate() {
-            let yes = match l {
+            let is_active = match l {
                 OverrideLabel::Custom(flag) => overrides.active_flags.contains(flag),
                 OverrideLabel::Percentage(p) => overrides.percentage_value < *p,
             };
-            on |= (yes as u64) << i;
+            mask |= (is_active as u64) << i;
         }
-        on
+        mask
     }
 
     /// The schema with labels `on`, None when it can't load (it loaded with all of them off,
     /// so it shouldn't happen).
-    fn schema_on(&self, on: u64) -> Option<std::sync::Arc<schema::Schema<'s>>> {
+    fn schema_for_mask(&self, on: u64) -> Option<std::sync::Arc<schema::Schema<'s>>> {
         if let Some(schema) = self.variants.lock().ok()?.get(&on) {
             return Some(std::sync::Arc::clone(schema));
         }
@@ -115,14 +115,14 @@ impl<'s> FastSchema<'s> {
     }
 
     /// The plan for `query` as text (see `crate::query_planner::planner::display`), with override labels `on` (see
-    /// `labels_on`). For people and snapshots: dev-cli and the planner tests.
+    /// `active_label_mask`). For people and snapshots: dev-cli and the planner tests.
     pub fn render(&self, query: &str, on: u64) -> Result<String, String> {
         let held;
         let s = if on == 0 {
             &self.schema
         } else {
             held = self
-                .schema_on(on)
+                .schema_for_mask(on)
                 .ok_or("can't load the supergraph for these override labels")?;
             &*held
         };
@@ -164,9 +164,11 @@ impl<'s> FastSchema<'s> {
         let s = if labels == 0 {
             &self.schema
         } else {
-            held = self.schema_on(labels).ok_or(ProgramError::Unplannable(
-                "the supergraph can't load with these override labels",
-            ))?;
+            held = self
+                .schema_for_mask(labels)
+                .ok_or(ProgramError::Unplannable(
+                    "the supergraph can't load with these override labels",
+                ))?;
             &*held
         };
         let held_doc;
@@ -340,7 +342,7 @@ impl<'s> FastSchema<'s> {
             &self.schema
         } else {
             held = self
-                .schema_on(labels)
+                .schema_for_mask(labels)
                 .ok_or("the supergraph can't load with these override labels")?;
             &*held
         };
@@ -505,7 +507,7 @@ fn plan_nodes(
         let mut depends_on = FetchIdList::new();
         for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
             let x = &p.fetches[f as usize];
-            for &d in std::iter::once(&x.parent).chain(&x.deps) {
+            for &d in std::iter::once(&x.parent).chain(&x.extra_dependencies) {
                 if d == schema::NONE || owner[d as usize] == i || !runs[owner[d as usize] as usize]
                 {
                     continue;
@@ -516,7 +518,7 @@ fn plan_nodes(
                 }
             }
         }
-        let at_root = !r.entity && !first.query;
+        let at_root = !r.entity && !first.is_nested_query;
         // a mutation field starts once everything before it is done, its whole value
         // included: the planner gives it the wave after all of that
         if at_root && p.op.mutation {
@@ -1004,7 +1006,7 @@ fn requires(p: &plan::Plan, fetches: &[u32]) -> Option<RequiresSelectionSet> {
         for r in &x.reps {
             let mut fields = String::new();
             push_requires(&mut fields, p, &p.s.ty(r.ty).keys[r.key as usize].sel);
-            for q in &r.reqs {
+            for q in &r.requiring_fields {
                 fields.push(' ');
                 push_requires(&mut fields, p, &p.s.requires[&(*q, x.sg)]);
             }
@@ -1079,7 +1081,7 @@ fn path(p: &plan::Plan, at: u32) -> FlattenNodePath {
 
 #[cfg(test)]
 mod tests {
-    use super::FastSchema;
+    use super::PlannerSchemas;
     use crate::query_planner::tests::testkit::read_supergraph_state;
 
     /// The operations plan fully against `supergraph`, and the plans are ones the executor takes.
@@ -1087,7 +1089,7 @@ mod tests {
     fn plans_operations(supergraph: &str, operations: &[&str]) {
         let sdl = std::fs::read_to_string(supergraph).unwrap();
         let state = read_supergraph_state(supergraph);
-        let fast = FastSchema::new(&sdl).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
         for operation in operations {
             let query = std::fs::read_to_string(operation).unwrap();
             let plan = fast
@@ -1103,7 +1105,7 @@ mod tests {
     fn program_lists_the_masked_fields() {
         let path = "fixture/tests/abstract-types.supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = FastSchema::new(&sdl).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
         let query = "{ products { id dimensions { size } } }";
         let deny = |ty: &str, field: Option<&str>| ty == "ProductDimension" && field.is_none();
         let program = fast
@@ -1148,7 +1150,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
   price: String @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
 }
 "#;
-        let fast = FastSchema::new(SDL).unwrap();
+        let fast = PlannerSchemas::new(SDL).unwrap();
         let query = "query Shop { ps { items { price } } }";
         let config = OperationNameForwardConfig::all();
         let program = fast
@@ -1228,7 +1230,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn mutation_plan() {
         let path = "fixture/tests/mutation-stops-on-null.supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = FastSchema::new(&sdl).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = |query| {
             fast.plan(query, &state, 0)
@@ -1250,7 +1252,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn run_if_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = FastSchema::new(&sdl).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = fast
             .plan(
@@ -1266,7 +1268,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn products_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = FastSchema::new(&sdl).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = fast
             .plan(
@@ -1285,7 +1287,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn literal_if_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = FastSchema::new(&sdl).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let plan = |query| {
             fast.plan(query, &state, 0)
@@ -1306,7 +1308,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn exposed_defer_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = FastSchema::new(&sdl).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
         let show = |query| {
             let plan = fast
                 .exposed_plan(query, None, 0, false, None, &[], None, false, &|_| {
@@ -1329,7 +1331,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn exposed_plan_shapes() {
         let show = |path: &str, query: &str| {
             let sdl = std::fs::read_to_string(path).unwrap();
-            let fast = FastSchema::new(&sdl).unwrap();
+            let fast = PlannerSchemas::new(&sdl).unwrap();
             let state = read_supergraph_state(path);
             let plan = fast.plan(query, &state, 0).unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
@@ -1354,7 +1356,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn exposed_fetch_kinds() {
         let show = |path: &str, query: &str| {
             let sdl = std::fs::read_to_string(path).unwrap();
-            let fast = FastSchema::new(&sdl).unwrap();
+            let fast = PlannerSchemas::new(&sdl).unwrap();
             let plan = fast
                 .exposed_plan(query, None, 0, false, None, &[], None, false, &|_| {
                     usize::MAX
@@ -1386,7 +1388,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     fn flat_defer_plan() {
         let path = "../../bench/supergraph.graphql";
         let sdl = std::fs::read_to_string(path).unwrap();
-        let fast = FastSchema::new(&sdl).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
         let state = read_supergraph_state(path);
         let deferred =
             "{ topProducts { upc name ... @defer { reviews { body author { name } } } } }";
@@ -1474,7 +1476,7 @@ fn named_head(head: &[u8], full: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Why `FastSchema::program` has no program
+/// Why `PlannerSchemas::program` has no program
 #[derive(Debug, Clone)]
 pub enum ProgramError {
     /// The document has no operation to plan: validation catches it, unless a plugin skipped it

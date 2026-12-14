@@ -1,8 +1,8 @@
 // Turns a plan into requests (merged per subgraph + wave) and operation text.
 
 use super::lex::{push_min, FxMap, Lex, Tk};
-use super::plan::{PKind, Plan};
-use super::schema::{KeySel, Kind, Sg, TypeId, LIST_SHIFT, NONE};
+use super::plan::{Plan, SelectionKind};
+use super::schema::{KeySel, Kind, SubgraphId, TypeId, LIST_SHIFT, NONE};
 
 pub struct Alias {
     pub fetches: Vec<u32>,
@@ -28,7 +28,7 @@ pub enum KeyStep {
 }
 
 pub struct Request {
-    pub sg: Sg,
+    pub sg: SubgraphId,
     pub wave: u32,
     /// deferred block (NONE: primary)
     pub defer: u32,
@@ -51,7 +51,7 @@ pub fn requests(p: &Plan) -> Vec<Request> {
 
 /// `requests`, with at most `max_aliases(subgraph)` aliases in one entity request: a batch
 /// that would have more goes in more requests.
-pub fn requests_capped(p: &Plan, max_aliases: impl Fn(Sg) -> usize) -> Vec<Request> {
+pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> Vec<Request> {
     let mut order: Vec<u32> = (0..p.fetches.len() as u32).collect();
     order.sort_by_key(|&f| {
         let x = &p.fetches[f as usize];
@@ -134,7 +134,7 @@ fn root_type(p: &Plan, f: u32) -> TypeId {
     let x = &p.fetches[f as usize];
     if x.is_entity() {
         NONE
-    } else if x.query {
+    } else if x.is_nested_query {
         p.s.query
     } else {
         p.root_ty()
@@ -246,7 +246,7 @@ fn print_request(
             var_ids.push(i as u16);
         }
     }
-    // the ones the router works out (`PKind::NoneOf`), numbered after the operation's own
+    // the ones the router works out (`SelectionKind::NoneOf`), numbered after the operation's own
     for k in 0..p.nones.len() as u32 {
         let name = super::cond::none_name(k);
         if used.contains(&name) {
@@ -262,7 +262,7 @@ fn print_request(
         && r.aliases
             .iter()
             .flat_map(|a| &a.fetches)
-            .all(|&f| !p.fetches[f as usize].query);
+            .all(|&f| !p.fetches[f as usize].is_nested_query);
     let kind = match () {
         _ if !at_root => "query",
         _ if p.op.mutation => "mutation",
@@ -389,7 +389,7 @@ fn ctx_rename(p: &Plan, f: u32, text: &str) -> String {
 
 /// Adds a field's @fromContext arguments (as variables) to what's written.
 #[cold]
-fn ctx_args(p: &Plan, sg: Sg, ty: TypeId, name: u32, head: &mut String) {
+fn ctx_args(p: &Plan, sg: SubgraphId, ty: TypeId, name: u32, head: &mut String) {
     let Some(fd) = p.s.field(ty, name) else {
         return;
     };
@@ -474,7 +474,7 @@ pub struct Classes {
     id: Vec<u32>,
     rep: Vec<u32>,
     /// the node kind that first referenced each representative root, for its name
-    kind: FxMap<u32, PKind>,
+    kind: FxMap<u32, SelectionKind>,
 }
 
 pub fn classes(p: &Plan) -> Classes {
@@ -517,7 +517,7 @@ struct ClassBuilder<'a, 'p> {
     rep: Vec<u32>,
     /// the type `rep` was found for
     rep_ty: Vec<TypeId>,
-    kind: FxMap<u32, PKind>,
+    kind: FxMap<u32, SelectionKind>,
 }
 
 impl<'a, 'p> ClassBuilder<'a, 'p> {
@@ -526,7 +526,7 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
             return self.id[n as usize];
         }
         let p = self.p;
-        if p.nodes[n as usize].first == NONE {
+        if p.nodes[n as usize].first_child == NONE {
             self.id[n as usize] = 0;
             return 0;
         }
@@ -550,7 +550,7 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
         id
     }
 
-    fn piece(&mut self, root: u32, ty: TypeId, kind: PKind) -> u32 {
+    fn piece(&mut self, root: u32, ty: TypeId, kind: SelectionKind) -> u32 {
         // a piece referenced again: the same answer
         if self.rep[root as usize] != NONE && self.rep_ty[root as usize] == ty {
             return self.rep[root as usize];
@@ -577,24 +577,24 @@ impl<'a, 'p> ClassBuilder<'a, 'p> {
         let p = self.p;
         let sub = self.class(c) as u64;
         let (tag, a, b): (u64, u64, u64) = match p.nodes[c as usize].kind {
-            PKind::Root => (0, 0, 0),
-            PKind::Field(fid) => (1, p.op.fields[fid as usize].sig as u64, sub),
-            PKind::Added(nm) => (2, nm as u64, sub),
-            PKind::Req(i) => (7, i as u64, sub),
-            PKind::Typed(fid, t) => (
+            SelectionKind::Root => (0, 0, 0),
+            SelectionKind::Field(fid) => (1, p.op.fields[fid as usize].field_signature as u64, sub),
+            SelectionKind::Added(nm) => (2, nm as u64, sub),
+            SelectionKind::Req(i) => (7, i as u64, sub),
+            SelectionKind::Typed(fid, t) => (
                 8,
-                (p.op.fields[fid as usize].sig as u64) << 24 ^ t as u64,
+                (p.op.fields[fid as usize].field_signature as u64) << 24 ^ t as u64,
                 sub,
             ),
-            PKind::Inline(iid) => {
+            SelectionKind::Inline(iid) => {
                 let inl = &p.op.inlines[iid as usize];
                 let cond = inl.cond.map_or(NONE as u64, |cs| self.text(cs));
                 (3, cond << 24 ^ self.text(inl.dirs), sub)
             }
-            PKind::On(t) => (4, t as u64, sub),
-            PKind::Cond(span) => (5, self.text(span), sub),
-            PKind::Not(span) => (9, self.text(span), sub),
-            PKind::NoneOf(k) => (10, k as u64, sub),
+            SelectionKind::On(t) => (4, t as u64, sub),
+            SelectionKind::Cond(span) => (5, self.text(span), sub),
+            SelectionKind::Not(span) => (9, self.text(span), sub),
+            SelectionKind::NoneOf(k) => (10, k as u64, sub),
             kind => {
                 let (root, ty, _, dirs) = shared_piece(p, kind).unwrap();
                 let rep = self.piece(root, ty, kind) as u64;
@@ -642,20 +642,20 @@ struct Printer<'a, 'p> {
     defs: Vec<(u32, TypeId, String)>,
     defined: FxMap<u32, ()>,
     /// subgraph of the request (for @fromContext arguments)
-    sg: Sg,
+    sg: SubgraphId,
     /// `KeyStep`s of what's printed
     keys: Vec<KeyStep>,
 }
 
 /// A planned piece referenced from several places: (root, type, the kind it's named after,
 /// directives). The name itself is `piece_name`'s, made only when it's printed.
-fn shared_piece(p: &Plan, kind: PKind) -> Option<(u32, TypeId, PKind, (u32, u32))> {
+fn shared_piece(p: &Plan, kind: SelectionKind) -> Option<(u32, TypeId, SelectionKind, (u32, u32))> {
     match kind {
-        PKind::Spread(v, sid) => {
+        SelectionKind::Spread(v, sid) => {
             let var = &p.variants[v as usize];
             Some((var.root, var.ty, kind, p.op.spreads[sid as usize].dirs))
         }
-        PKind::Shared(root, ty) => {
+        SelectionKind::Shared(root, ty) => {
             // a piece that's just one other piece (`{ ...U }`) prints as that piece
             let mut kids = p.children(root);
             if let (Some(only), None) = (kids.next(), kids.next()) {
@@ -667,17 +667,17 @@ fn shared_piece(p: &Plan, kind: PKind) -> Option<(u32, TypeId, PKind, (u32, u32)
             }
             Some((root, ty, kind, (0, 0)))
         }
-        PKind::Unit(root, ty) => Some((root, ty, kind, (0, 0))),
+        SelectionKind::Unit(root, ty) => Some((root, ty, kind, (0, 0))),
         _ => None,
     }
 }
 
 /// The fragment name of a piece named after `kind` (`shared_piece`'s third)
-fn piece_name(p: &Plan, kind: PKind) -> String {
+fn piece_name(p: &Plan, kind: SelectionKind) -> String {
     match kind {
-        PKind::Spread(v, _) => frag_name(p, v),
-        PKind::Shared(root, _) => format!("_s{root}"),
-        PKind::Unit(root, _) => format!("_u{root}"),
+        SelectionKind::Spread(v, _) => frag_name(p, v),
+        SelectionKind::Shared(root, _) => format!("_s{root}"),
+        SelectionKind::Unit(root, _) => format!("_u{root}"),
         _ => unreachable!(),
     }
 }
@@ -906,7 +906,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     shared_piece(p, self.cls.kind[&rep]).unwrap().2
                 };
                 let root = rep;
-                if p.nodes[root as usize].first == NONE {
+                if p.nodes[root as usize].first_child == NONE {
                     continue; // nothing in it was needed
                 }
                 let named = self.uses.get(&root).copied().unwrap_or(0) > 1;
@@ -932,8 +932,11 @@ impl<'a, 'p> Printer<'a, 'p> {
                 continue;
             }
             match kind {
-                PKind::Root => {}
-                PKind::Field(_) | PKind::Added(_) | PKind::Req(_) | PKind::Typed(..) => {
+                SelectionKind::Root => {}
+                SelectionKind::Field(_)
+                | SelectionKind::Added(_)
+                | SelectionKind::Req(_)
+                | SelectionKind::Typed(..) => {
                     // written straight out; a repeated leaf is taken back below
                     let was_first = *first;
                     let mark = self.out.len();
@@ -941,9 +944,9 @@ impl<'a, 'p> Printer<'a, 'p> {
                     let start = self.out.len();
                     let head = &mut self.out;
                     let name = match kind {
-                        PKind::Field(fid) | PKind::Typed(fid, _) => {
+                        SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => {
                             let f = &op.fields[fid as usize];
-                            if let PKind::Typed(_, t) = kind {
+                            if let SelectionKind::Typed(_, t) = kind {
                                 // `typed_alias`
                                 head.push_str(op.keys.name(f.key));
                                 head.push_str("__");
@@ -964,11 +967,11 @@ impl<'a, 'p> Printer<'a, 'p> {
                             }
                             f.name
                         }
-                        PKind::Added(nm) => {
+                        SelectionKind::Added(nm) => {
                             head.push_str(s.names.name(nm));
                             nm
                         }
-                        PKind::Req(i) => {
+                        SelectionKind::Req(i) => {
                             let (nm, args, tag) = &p.reqf[i as usize];
                             let name = s.names.name(*nm);
                             super::plan::push_req_alias(head, name, args, *tag);
@@ -979,8 +982,13 @@ impl<'a, 'p> Printer<'a, 'p> {
                         }
                         _ => unreachable!(),
                     };
-                    if p.nodes[c as usize].first == NONE {
-                        if matches!(kind, PKind::Added(_) | PKind::Req(_) | PKind::Typed(..)) {
+                    if p.nodes[c as usize].first_child == NONE {
+                        if matches!(
+                            kind,
+                            SelectionKind::Added(_)
+                                | SelectionKind::Req(_)
+                                | SelectionKind::Typed(..)
+                        ) {
                             self.keys.push(KeyStep::Leaf(c));
                         }
                         // same leaf twice in one selection: once is enough
@@ -999,14 +1007,14 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.set(c, child);
                     // a client field with nothing added inside: no need to go in (an aliased one
                     // goes in, the reader needs its alias)
-                    let client = matches!(kind, PKind::Field(_));
+                    let client = matches!(kind, SelectionKind::Field(_));
                     if client && self.keys.last() == Some(&KeyStep::Enter(c)) {
                         self.keys.pop();
                     } else {
                         self.keys.push(KeyStep::Exit);
                     }
                 }
-                PKind::Inline(iid) => {
+                SelectionKind::Inline(iid) => {
                     let inl = &op.inlines[iid as usize];
                     let cty = inl
                         .cond
@@ -1027,7 +1035,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.dirs(inl.dirs);
                     self.fragment_set(c, cty, undo, first);
                 }
-                PKind::On(t) => {
+                SelectionKind::On(t) => {
                     if t == ty {
                         self.items(c, ty, seen, first);
                         continue;
@@ -1037,14 +1045,14 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.out.push_str(s.type_name(t));
                     self.fragment_set(c, t, undo, first);
                 }
-                PKind::Cond(span) => {
+                SelectionKind::Cond(span) => {
                     self.sep(first);
                     self.out.push_str("...");
                     self.on(ty);
                     self.dirs(span);
                     self.fragment_set(c, ty, undo, first);
                 }
-                PKind::Not(span) => {
+                SelectionKind::Not(span) => {
                     self.sep(first);
                     let t = self.p.op.text(span);
                     let (to, rest) = match t.strip_prefix("@include") {
@@ -1057,7 +1065,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     push_min(&mut self.out, rest);
                     self.fragment_set(c, ty, undo, first);
                 }
-                PKind::NoneOf(k) => {
+                SelectionKind::NoneOf(k) => {
                     self.sep(first);
                     self.out.push_str("...");
                     self.on(ty);
@@ -1301,7 +1309,7 @@ pub fn render(p: &Plan, reqs: &[Request], json: bool) -> String {
             .iter()
             .flat_map(|r| {
                 let mut f = key_string(p, &p.s.ty(r.ty).keys[r.key as usize].sel);
-                for q in &r.reqs {
+                for q in &r.requiring_fields {
                     f.push(' ');
                     f.push_str(&key_string(p, &p.s.requires[&(*q, x.sg)]));
                 }
@@ -1327,7 +1335,7 @@ pub fn render(p: &Plan, reqs: &[Request], json: bool) -> String {
             "{{\"id\":{i},\"subgraph\":{},\"wave\":{},\"dependsOn\":[{}],\"kind\":\"{}\",\"path\":{},\"requires\":{},\"keys\":{}{}{}}}",
             json_str(p.s.sg_names[x.sg as usize]),
             x.wave,
-            std::iter::once(x.parent).chain(x.deps.iter().copied()).filter(|&d| d != NONE).map(|d| d.to_string()).collect::<Vec<_>>().join(","),
+            std::iter::once(x.parent).chain(x.extra_dependencies.iter().copied()).filter(|&d| d != NONE).map(|d| d.to_string()).collect::<Vec<_>>().join(","),
             if x.is_entity() { "entity" } else { "root" },
             json_str(&path_string(p, x.path)),
             json_str(&reps.join(" ")),

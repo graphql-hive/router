@@ -14,7 +14,7 @@ use crate::executor::projection::plan::layout::{Children, Layout, LayoutBufs};
 use crate::query_planner::planner::cond::{self, Atom};
 use crate::query_planner::planner::lex::FxMap;
 use crate::query_planner::planner::op::{Op, Sel, Span};
-use crate::query_planner::planner::plan::{req_alias, typed_alias, PKind, Plan};
+use crate::query_planner::planner::plan::{req_alias, typed_alias, Plan, SelectionKind};
 use crate::query_planner::planner::print::{KeyStep, Request as Printed};
 use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, LIST_SHIFT, NONE};
 
@@ -92,7 +92,7 @@ pub struct Var {
     pub json_key: Box<[u8]>,
     /// The default when it's a literal boolean, for conditions
     pub default_bool: Option<bool>,
-    /// One the router works out (`PKind::NoneOf`): true unless all of these (variable id,
+    /// One the router works out (`SelectionKind::NoneOf`): true unless all of these (variable id,
     /// wanted value) hold. The client doesn't send it.
     pub none_of: Option<Box<[(u16, bool)]>>,
 }
@@ -897,7 +897,7 @@ struct ClassB {
     parent: u32,
     /// (key, child class or NO_CLASS), in the order seen
     kids: Vec<(u32, u32)>,
-    /// (key, alias) of fields the planner aliased per type, see `PKind::Typed`
+    /// (key, alias) of fields the planner aliased per type, see `SelectionKind::Typed`
     aliases: Vec<(u32, u32)>,
 }
 
@@ -1400,7 +1400,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// A field the planner aliased per type comes back under `key__Type`: the reader puts it
     /// in the cell of `key`
     fn note_alias(&mut self, class: u32, n: u32, k: u32) {
-        let PKind::Typed(_, t) = self.p.nodes[n as usize].kind else {
+        let SelectionKind::Typed(_, t) = self.p.nodes[n as usize].kind else {
             return;
         };
         let alias = self.key(&typed_alias(
@@ -1417,9 +1417,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     fn node_key(&mut self, n: u32) -> u32 {
         let (p, op, s) = (self.p, self.op, self.s);
         match p.nodes[n as usize].kind {
-            PKind::Field(fid) | PKind::Typed(fid, _) => op.fields[fid as usize].key,
-            PKind::Added(nm) => self.key(s.names.name(nm)),
-            PKind::Req(i) => {
+            SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => op.fields[fid as usize].key,
+            SelectionKind::Added(nm) => self.key(s.names.name(nm)),
+            SelectionKind::Req(i) => {
                 let (nm, args, tag) = &p.reqf[i as usize];
                 self.key(&req_alias(s.names.name(*nm), args, *tag))
             }
@@ -1490,17 +1490,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut stack: Vec<u32> = r.aliases[0]
             .fetches
             .iter()
-            .map(|&f| p.nodes[p.fetches[f as usize].root as usize].first)
+            .map(|&f| p.nodes[p.fetches[f as usize].root as usize].first_child)
             .collect();
         while let Some(n) = stack.pop() {
             if n == NONE {
                 continue;
             }
             let node = &p.nodes[n as usize];
-            stack.push(node.next);
-            let PKind::Field(fid) = node.kind else {
+            stack.push(node.next_sibling);
+            let SelectionKind::Field(fid) = node.kind else {
                 // `@include` / `@skip` wrappers hold fields too
-                stack.push(node.first);
+                stack.push(node.first_child);
                 continue;
             };
             let key = p.op.keys.name(p.op.fields[fid as usize].key);
@@ -1535,7 +1535,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut nodes = Vec::new();
         for &f in fetches {
             nodes.clear();
-            let first = p.nodes[p.fetches[f as usize].root as usize].first;
+            let first = p.nodes[p.fetches[f as usize].root as usize].first_child;
             self.children_through_on(first, true, &mut nodes)?;
             for &n in &nodes {
                 let leaf = self.leaf(n, NONE, 0)?;
@@ -1574,7 +1574,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .iter()
             .map(|(n, _)| s.names.name(*n))
             .collect();
-        for q in &rep.reqs {
+        for q in &rep.requiring_fields {
             let sel = &s.requires[&(*q, fetch.sg)];
             if !flat(sel) {
                 return None;
@@ -1663,7 +1663,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             // `reps` matter here, and the alias has a single one
             let mut src_fields = Vec::new();
             self.rep_fields(key_sel, c, false, &mut src_fields);
-            for q in &rep.reqs {
+            for q in &rep.requiring_fields {
                 self.rep_fields(&s.requires[&(*q, fetch.sg)], c, true, &mut src_fields);
             }
             if src_fields
@@ -1779,7 +1779,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     seg,
                     list: out.seg_lists.pop().unwrap_or(0),
                     possible: x.reps[0].types(),
-                    first: p.nodes[x.root as usize].first,
+                    first: p.nodes[x.root as usize].first_child,
                     ret: x.reps[0].ty,
                     sg: x.sg,
                     leaves: None,
@@ -1796,7 +1796,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             out.seg_lists.push(list);
         }
         self.find_positions(
-            p.nodes[x.root as usize].first,
+            p.nodes[x.root as usize].first_child,
             ty,
             NONE,
             x.sg,
@@ -1814,21 +1814,21 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         while n != NONE {
             let node = &p.nodes[n as usize];
             match node.kind {
-                PKind::On(_) => self.children_through_on(node.first, strict, out)?,
+                SelectionKind::On(_) => self.children_through_on(node.first_child, strict, out)?,
                 // a selection planned once, printed as a fragment
-                PKind::Unit(root, _) | PKind::Shared(root, _) => {
-                    self.children_through_on(p.nodes[root as usize].first, strict, out)?
+                SelectionKind::Unit(root, _) | SelectionKind::Shared(root, _) => {
+                    self.children_through_on(p.nodes[root as usize].first_child, strict, out)?
                 }
                 // a fragment's body, planned once per subgraph
-                PKind::Spread(variant, _) => {
+                SelectionKind::Spread(variant, _) => {
                     let root = p.variants[variant as usize].root;
-                    self.children_through_on(p.nodes[root as usize].first, strict, out)?
+                    self.children_through_on(p.nodes[root as usize].first_child, strict, out)?
                 }
-                PKind::Field(_) | PKind::Added(_) => out.push(n),
+                SelectionKind::Field(_) | SelectionKind::Added(_) => out.push(n),
                 _ if strict => return None,
                 _ => {}
             }
-            n = node.next;
+            n = node.next_sibling;
         }
         Some(())
     }
@@ -1838,12 +1838,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     fn leaf(&self, n: u32, ty: TypeId, sg: u16) -> Option<Leaf<'a>> {
         let (p, s, op) = (self.p, self.s, self.op);
         let node = &p.nodes[n as usize];
-        if node.first != NONE {
+        if node.first_child != NONE {
             return None;
         }
         let owned = |name: u32| ty != NONE && s.field(ty, name).is_some_and(|f| s.owns(f, sg));
         match node.kind {
-            PKind::Field(fid) => {
+            SelectionKind::Field(fid) => {
                 let f = &op.fields[fid as usize];
                 Some(Leaf {
                     key: op.keys.name(f.key),
@@ -1852,7 +1852,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     owned: owned(f.name),
                 })
             }
-            PKind::Added(nm) => Some(Leaf {
+            SelectionKind::Added(nm) => Some(Leaf {
                 key: s.names.name(nm),
                 name: nm,
                 args: "",
@@ -1876,16 +1876,18 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         while n != NONE {
             let node = &p.nodes[n as usize];
             match node.kind {
-                PKind::On(t) => self.find_positions(node.first, t, t, sg, parent, out),
-                PKind::Unit(root, _) | PKind::Shared(root, _) => {
-                    let first = p.nodes[root as usize].first;
+                SelectionKind::On(t) => {
+                    self.find_positions(node.first_child, t, t, sg, parent, out)
+                }
+                SelectionKind::Unit(root, _) | SelectionKind::Shared(root, _) => {
+                    let first = p.nodes[root as usize].first_child;
                     self.find_positions(first, ty, on, sg, parent, out);
                 }
-                PKind::Spread(variant, _) => {
-                    let first = p.nodes[p.variants[variant as usize].root as usize].first;
+                SelectionKind::Spread(variant, _) => {
+                    let first = p.nodes[p.variants[variant as usize].root as usize].first_child;
                     self.find_positions(first, ty, on, sg, parent, out);
                 }
-                PKind::Field(fid) if node.first != NONE && ty != NONE => {
+                SelectionKind::Field(fid) if node.first_child != NONE && ty != NONE => {
                     let f = &op.fields[fid as usize];
                     if let Some(fd) = s.field(ty, f.name) {
                         let ret = s.fields[fd as usize].ret;
@@ -1896,17 +1898,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                             seg: (op.keys.name(f.key), on),
                             list: s.fields[fd as usize].flags >> LIST_SHIFT,
                             possible: s.possible_all(ret),
-                            first: node.first,
+                            first: node.first_child,
                             ret,
                             sg,
                             leaves: None,
                         });
-                        self.find_positions(node.first, ret, NONE, sg, at, out);
+                        self.find_positions(node.first_child, ret, NONE, sg, at, out);
                     }
                 }
                 _ => {}
             }
-            n = node.next;
+            n = node.next_sibling;
         }
     }
 
@@ -1964,7 +1966,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             let mut deps: Vec<u32> = Vec::new();
             for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
                 let x = &p.fetches[f as usize];
-                for &d in std::iter::once(&x.parent).chain(&x.deps) {
+                for &d in std::iter::once(&x.parent).chain(&x.extra_dependencies) {
                     if d == NONE || owner[d as usize] == i as u32 {
                         continue;
                     }
@@ -1973,7 +1975,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                 }
             }
-            let at_root = !r.entity && !first.query;
+            let at_root = !r.entity && !first.is_nested_query;
             // a mutation field starts once everything before it is done
             if at_root && p.op.mutation {
                 for (j, earlier) in requests[..i].iter().enumerate() {
@@ -2331,7 +2333,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         }
         let start = out.len();
         for (g, x) in p.fetches.iter().enumerate() {
-            if x.parent == f || x.deps.contains(&f) {
+            if x.parent == f || x.extra_dependencies.contains(&f) {
                 self.run_roots(g as u32, out);
             }
         }
@@ -2362,7 +2364,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut parts = Vec::new();
         for &f in fetches {
             for c in p.children(p.fetches[f as usize].root) {
-                let PKind::On(t) = p.nodes[c as usize].kind else {
+                let SelectionKind::On(t) = p.nodes[c as usize].kind else {
                     return None; // not split by type: the fetch's own condition covers it
                 };
                 let hit = |t: &TypeId| types.binary_search(t).is_ok();
@@ -2661,7 +2663,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     false,
                     &mut fields,
                 );
-                for q in &r.reqs {
+                for q in &r.requiring_fields {
                     let sel = &s.requires[&(*q, x.sg)];
                     self.rep_fields(sel, class, true, &mut fields);
                 }

@@ -162,7 +162,7 @@ impl Out {
         self.after.clear();
         for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
             let x = &p.fetches[f as usize];
-            for d in std::iter::once(x.parent).chain(x.deps.iter().copied()) {
+            for d in std::iter::once(x.parent).chain(x.extra_dependencies.iter().copied()) {
                 if d != NONE && self.req_of[d as usize] != i as u32 {
                     self.after.push(self.req_of[d as usize]);
                 }
@@ -188,7 +188,7 @@ impl Out {
             self.out.push('\n');
         }
         if !r.entity {
-            if first.query {
+            if first.is_nested_query {
                 self.out.push_str(IND);
                 self.out.push_str("merge\n");
                 self.out.push_str(IND2);
@@ -202,7 +202,7 @@ impl Out {
             }
             fragments(&mut self.out, text, IND2);
             self.vars(p, text, IND);
-            if p.op.mutation && !first.query {
+            if p.op.mutation && !first.is_nested_query {
                 self.out.push_str(IND);
                 self.out.push_str("mutation\n");
             }
@@ -252,7 +252,7 @@ impl Out {
                     let at = self.tmp.len();
                     let _ = write!(self.tmp, " ...on {}{{__typename ", p.s.type_name(t));
                     push_key(&mut self.tmp, p, &p.s.ty(r.ty).keys[r.key as usize].sel);
-                    for q in &r.reqs {
+                    for q in &r.requiring_fields {
                         self.tmp.push(' ');
                         push_key(&mut self.tmp, p, &p.s.requires[&(*q, x.sg)]);
                     }
@@ -355,7 +355,7 @@ fn root_op(p: &Plan, r: &Request) -> bool {
         && r.aliases
             .iter()
             .flat_map(|a| &a.fetches)
-            .all(|&f| !p.fetches[f as usize].query)
+            .all(|&f| !p.fetches[f as usize].is_nested_query)
 }
 
 fn name_len(p: &Plan, i: usize, r: &Request) -> usize {
@@ -922,7 +922,7 @@ impl Out {
                     self.call(p, &r.aliases[j].fetches, text, alias)
                 })
                 .collect();
-        } else if first.query {
+        } else if first.is_nested_query {
             fetch.kind = "Path";
             fetch.merge = Some(self.path_string(p, first.path));
         } else {
@@ -958,7 +958,7 @@ impl Out {
                     }
                     let _ = write!(reps, "...on {}{{__typename ", p.s.type_name(t));
                     push_key(&mut reps, p, &p.s.ty(r.ty).keys[r.key as usize].sel);
-                    for q in &r.reqs {
+                    for q in &r.requiring_fields {
                         reps.push(' ');
                         push_key(&mut reps, p, &p.s.requires[&(*q, x.sg)]);
                         // a field with only `@fromContext` arguments requires nothing

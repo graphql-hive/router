@@ -295,8 +295,8 @@ fn checker_catches_a_missing_key() {
     // break the plan: drop the key the planner added
     let id = s.names.get("id").unwrap();
     for n in p.nodes.iter_mut() {
-        if n.kind == plan::PKind::Added(id) {
-            n.kind = plan::PKind::Added(s.typename);
+        if n.kind == plan::SelectionKind::Added(id) {
+            n.kind = plan::SelectionKind::Added(s.typename);
         }
     }
     let errors = check::run(&p, &[]);
@@ -311,9 +311,9 @@ fn checker_catches_a_dropped_field() {
     let mut p = plan::plan(&s, &o);
     let body = s.names.get("body").unwrap();
     for i in 0..p.nodes.len() {
-        if let plan::PKind::Field(fid) = p.nodes[i].kind {
+        if let plan::SelectionKind::Field(fid) = p.nodes[i].kind {
             if o.fields[fid as usize].name == body {
-                p.nodes[i].kind = plan::PKind::Added(s.typename);
+                p.nodes[i].kind = plan::SelectionKind::Added(s.typename);
             }
         }
     }
@@ -376,7 +376,7 @@ fn checker_catches_requires_missing_from_representation() {
     assert!(check::run(&p, &[]).is_empty());
     for f in p.fetches.iter_mut() {
         for r in f.reps.iter_mut() {
-            r.reqs.clear();
+            r.requiring_fields.clear();
         }
     }
     let errors = check::run(&p, &[]);
@@ -466,12 +466,12 @@ type User @join__type(graph: A, key: "org { id } id") @join__type(graph: B, key:
     // break the plan: `org { id }` loses its `id`, the top-level `id` stays
     let (org, id) = (s.names.get("org").unwrap(), s.names.get("id").unwrap());
     let org_node = (0..p.nodes.len() as u32)
-        .find(|&n| p.nodes[n as usize].kind == plan::PKind::Added(org))
+        .find(|&n| p.nodes[n as usize].kind == plan::SelectionKind::Added(org))
         .unwrap();
     let kids: Vec<u32> = p.children(org_node).collect();
     for k in kids {
-        if p.nodes[k as usize].kind == plan::PKind::Added(id) {
-            p.nodes[k as usize].kind = plan::PKind::Added(s.typename);
+        if p.nodes[k as usize].kind == plan::SelectionKind::Added(id) {
+            p.nodes[k as usize].kind = plan::SelectionKind::Added(s.typename);
         }
     }
     let errors = check::run(&p, &[]);

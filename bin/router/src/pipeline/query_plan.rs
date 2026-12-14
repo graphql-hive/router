@@ -90,7 +90,7 @@ pub async fn plan_operation_with_cache(
         let fast = &supergraph.snapshot.schemas().fast_planner;
         let query = parsed.text();
         let labels = if fast.has_labels() {
-            fast.labels_on(request_override_context)
+            fast.active_label_mask(request_override_context)
         } else {
             0
         };

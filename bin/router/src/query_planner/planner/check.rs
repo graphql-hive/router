@@ -10,9 +10,9 @@
 
 use super::lex::FxMap;
 use super::op::Sel;
-use super::plan::{PKind, Plan};
+use super::plan::{Plan, SelectionKind};
 use super::print::Request;
-use super::schema::{KeySel, Sg, TypeId, NONE};
+use super::schema::{KeySel, SubgraphId, TypeId, NONE};
 
 struct C<'a> {
     p: &'a Plan<'a, 'a>,
@@ -26,10 +26,10 @@ struct C<'a> {
     /// (fetch, path, object type, field) for fields with @requires, and whether at the entity root
     req_uses: Vec<(u32, u32, TypeId, u32, bool)>,
     // (child path, parent object type) -> (subgraph, field return type)
-    producers: FxMap<(u32, TypeId), Vec<(Sg, TypeId)>>,
+    producers: FxMap<(u32, TypeId), Vec<(SubgraphId, TypeId)>>,
     errors: Vec<String>,
     /// (path, object type) the parent fetch can actually have there
-    seen: FxMap<(u32, TypeId, Sg), ()>,
+    seen: FxMap<(u32, TypeId, SubgraphId), ()>,
     pub wasted: usize,
 }
 
@@ -103,7 +103,7 @@ impl<'a> C<'a> {
                     self.objects(r.ty, x.sg, &mut v);
                 }
                 v
-            } else if x.query {
+            } else if x.is_nested_query {
                 vec![p.s.query]
             } else {
                 vec![p.root_ty()]
@@ -116,7 +116,7 @@ impl<'a> C<'a> {
     fn plan_children(
         &mut self,
         n: u32,
-        sg: Sg,
+        sg: SubgraphId,
         path: u32,
         types: &[TypeId],
         prov: Option<&'a KeySel>,
@@ -142,41 +142,51 @@ impl<'a> C<'a> {
             .map(|(_, sub)| sub)
     }
 
-    fn plan_node(&mut self, n: u32, sg: Sg, path: u32, types: &[TypeId], prov: Option<&'a KeySel>) {
+    fn plan_node(
+        &mut self,
+        n: u32,
+        sg: SubgraphId,
+        path: u32,
+        types: &[TypeId],
+        prov: Option<&'a KeySel>,
+    ) {
         let (p, s, op) = (self.p, self.p.s, self.p.op);
         match p.nodes[n as usize].kind {
-            PKind::Root => self.plan_children(n, sg, path, types, prov),
-            PKind::Cond(_) | PKind::Not(_) | PKind::NoneOf(_) => {
+            SelectionKind::Root => self.plan_children(n, sg, path, types, prov),
+            SelectionKind::Cond(_) | SelectionKind::Not(_) | SelectionKind::NoneOf(_) => {
                 self.plan_children(n, sg, path, types, prov)
             }
-            PKind::On(t) => {
+            SelectionKind::On(t) => {
                 let ts = self.filter(types, s.type_name(t));
                 self.plan_children(n, sg, path, &ts, prov);
             }
-            PKind::Inline(iid) => {
+            SelectionKind::Inline(iid) => {
                 let ts = match op.inlines[iid as usize].cond {
                     Some(c) => self.filter(types, op.text(c)),
                     None => types.to_vec(),
                 };
                 self.plan_children(n, sg, path, &ts, prov);
             }
-            PKind::Shared(root, _) | PKind::Unit(root, _) => {
+            SelectionKind::Shared(root, _) | SelectionKind::Unit(root, _) => {
                 self.plan_children(root, sg, path, types, prov)
             }
-            PKind::Spread(v, _) => {
+            SelectionKind::Spread(v, _) => {
                 let v = &p.variants[v as usize];
                 let ts = self.filter(types, s.type_name(v.ty));
                 self.plan_children(v.root, sg, path, &ts, prov);
             }
-            PKind::Field(_) | PKind::Added(_) | PKind::Req(_) | PKind::Typed(..) => {
+            SelectionKind::Field(_)
+            | SelectionKind::Added(_)
+            | SelectionKind::Req(_)
+            | SelectionKind::Typed(..) => {
                 let (name, key) = match p.nodes[n as usize].kind {
                     // renamed back to the written key in the response
-                    PKind::Field(fid) | PKind::Typed(fid, _) => {
+                    SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => {
                         let f = &op.fields[fid as usize];
                         (f.name, op.text(f.alias.unwrap_or(f.name_span)))
                     }
-                    PKind::Added(nm) => (nm, s.names.name(nm)),
-                    PKind::Req(i) => {
+                    SelectionKind::Added(nm) => (nm, s.names.name(nm)),
+                    SelectionKind::Req(i) => {
                         let (nm, args, tag) = &p.reqf[i as usize];
                         (
                             *nm,
@@ -188,7 +198,7 @@ impl<'a> C<'a> {
                     }
                     _ => unreachable!(),
                 };
-                let has_kids = p.nodes[n as usize].first != NONE;
+                let has_kids = p.nodes[n as usize].first_child != NONE;
                 let cp = if has_kids { self.path(path, key) } else { NONE };
                 let mut child_types = Vec::new();
                 let mut child_prov = None;
@@ -274,7 +284,7 @@ impl<'a> C<'a> {
 
     /// What can be at a `t` position in `sg`: its objects there, or the
     /// interface itself where it's an interface object.
-    fn objects(&self, t: TypeId, sg: Sg, out: &mut Vec<TypeId>) {
+    fn objects(&self, t: TypeId, sg: SubgraphId, out: &mut Vec<TypeId>) {
         let s = self.p.s;
         if s.is_object(t) || s.is_iobj(t, sg) {
             out.push(t);
@@ -343,7 +353,7 @@ impl<'a> C<'a> {
                 );
                 // key fields may come from fetches it waits for
                 let mut from = vec![x.parent];
-                from.extend(&x.deps);
+                from.extend(&x.extra_dependencies);
                 for (n, sub) in &p.s.ty(r.ty).keys[r.key as usize].sel.fields {
                     self.need(&from, path, r.ty, key_of(p, *n, ""), sub, i, &at);
                 }
@@ -439,13 +449,16 @@ impl<'a> C<'a> {
                 ));
                 continue;
             }
-            let in_rep = x.reps.iter().any(|r| r.ty == o && r.reqs.contains(&f));
+            let in_rep = x
+                .reps
+                .iter()
+                .any(|r| r.ty == o && r.requiring_fields.contains(&f));
             if !in_rep {
                 self.errors.push(format!("requires: fetch {fi} resolves {what} without its required fields in the representation"));
                 continue;
             }
             let mut from = vec![x.parent];
-            from.extend(&x.deps);
+            from.extend(&x.extra_dependencies);
             let at = super::print::path_string(p, x.path);
             let sel = &p.s.requires[&(f, x.sg)];
             for (i, (n, sub)) in sel.fields.iter().enumerate() {
@@ -472,7 +485,7 @@ impl<'a> C<'a> {
         let mut todo = vec![fi];
         while let Some(g) = todo.pop() {
             let y = &p.fetches[g as usize];
-            for d in std::iter::once(y.parent).chain(y.deps.iter().copied()) {
+            for d in std::iter::once(y.parent).chain(y.extra_dependencies.iter().copied()) {
                 if d != NONE && !before.contains(&d) {
                     before.push(d);
                     todo.push(d);
@@ -530,7 +543,7 @@ impl<'a> C<'a> {
             if !x.is_entity() {
                 continue;
             }
-            for &d in x.deps.iter().chain([x.parent].iter()) {
+            for &d in x.extra_dependencies.iter().chain([x.parent].iter()) {
                 if p.fetches[d as usize].wave >= x.wave {
                     self.errors.push(format!(
                         "wave: fetch {i} (wave {}) doesn't run after fetch {d}",

@@ -2,7 +2,7 @@ use std::env;
 use std::process;
 
 use hive_router::query_planner::consumer_schema::ConsumerSchema;
-use hive_router::query_planner::fast::FastSchema;
+use hive_router::query_planner::fast::PlannerSchemas;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
 
 fn main() {
@@ -23,7 +23,7 @@ fn main() {
         "plan" => {
             let supergraph_sdl = read(&args[2]);
             let query = read(&args[3]);
-            let fast = FastSchema::new(&supergraph_sdl).expect("failed to load the supergraph");
+            let fast = PlannerSchemas::new(&supergraph_sdl).expect("failed to load the supergraph");
             if args.contains(&"--json".into()) {
                 // the router's plan format, for what it covers so far
                 let supergraph =

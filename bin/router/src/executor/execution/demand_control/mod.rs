@@ -835,7 +835,7 @@ mod tests {
     };
     use crate::executor::response::value::Value;
     use crate::query_planner::{
-        fast::FastSchema,
+        fast::PlannerSchemas,
         planner::plan_nodes::planning::PlanNode,
         state::supergraph_state::SupergraphState,
         tests::testkit::{read_supergraph, read_supergraph_state},
@@ -887,7 +887,7 @@ mod tests {
         let by_response_shape = response_shape_cost(query);
 
         let sdl = read_supergraph(FIXTURE);
-        let query_plan = FastSchema::new(&sdl)
+        let query_plan = PlannerSchemas::new(&sdl)
             .unwrap()
             .plan(query, &supergraph, 0)
             .unwrap();

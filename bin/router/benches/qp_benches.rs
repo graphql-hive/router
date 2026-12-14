@@ -1,12 +1,12 @@
 use criterion::{criterion_group, criterion_main, measurement::WallTime, Bencher, Criterion};
-use hive_router::query_planner::fast::FastSchema;
+use hive_router::query_planner::fast::PlannerSchemas;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
 use std::hint::black_box;
 use std::time::Duration;
 
 /// The planner and the supergraph it plans over
 struct Planner {
-    fast: FastSchema<'static>,
+    fast: PlannerSchemas<'static>,
     supergraph: SupergraphState<'static>,
 }
 
@@ -18,7 +18,7 @@ impl Planner {
             .leak();
         Self {
             supergraph: SupergraphState::new(&hive_router::sdl::parse(sdl).unwrap()),
-            fast: FastSchema::new(sdl).expect("failed to create planner"),
+            fast: PlannerSchemas::new(sdl).expect("failed to create planner"),
         }
     }
 }

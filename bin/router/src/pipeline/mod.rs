@@ -837,7 +837,7 @@ pub async fn execute_pipeline<'exec>(
         ExposeQueryPlanMode::No => None,
         mode => {
             let fast = &supergraph.snapshot.schemas().fast_planner;
-            let labels = fast.labels_on(&progressive_override_ctx);
+            let labels = fast.active_label_mask(&progressive_override_ctx);
             let flat = !supergraph.snapshot.options.query_planner.defer;
             let deny = denied
                 .as_ref()

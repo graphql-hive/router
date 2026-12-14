@@ -11,7 +11,7 @@ use hive_router::{
     },
     pipeline::progressive_override::RequestOverrideContext,
     query_planner::{
-        fast::FastSchema,
+        fast::PlannerSchemas,
         federation_spec::join_field::PERCENTAGE_SCALE_FACTOR,
         planner::{
             doc::{ParseError, Parsed},
@@ -50,7 +50,7 @@ pub struct Planner {
 }
 
 impl Planner {
-    pub fn fast(&self) -> &FastSchema<'_> {
+    pub fn fast(&self) -> &PlannerSchemas<'_> {
         &self.schemas.get().fast_planner
     }
 
@@ -70,7 +70,7 @@ impl Planner {
 
     /// The override labels the request turns on
     fn labels(&self, active_labels: HashSet<String>, percentage_value: f64) -> u64 {
-        self.fast().labels_on(&RequestOverrideContext {
+        self.fast().active_label_mask(&RequestOverrideContext {
             active_flags: active_labels,
             percentage_value: (percentage_value * (PERCENTAGE_SCALE_FACTOR as f64)) as u64,
         })

@@ -2,7 +2,7 @@
 
 use super::lex::{FxMap, Interner, Lex, Tk};
 
-pub type Sg = u16;
+pub type SubgraphId = u16;
 pub type TypeId = u32;
 pub const NONE: u32 = u32::MAX;
 
@@ -40,7 +40,7 @@ impl KeySel {
 }
 
 pub struct Key {
-    pub sg: Sg,
+    pub sg: SubgraphId,
     pub resolvable: bool,
     pub sel: KeySel,
 }
@@ -48,12 +48,12 @@ pub struct Key {
 pub struct TypeDef {
     pub name: u32,
     pub kind: Kind,
-    pub sgs: Vec<Sg>,
+    pub sgs: Vec<SubgraphId>,
     pub keys: Vec<Key>,
     /// (object type, subgraph) pairs, sorted. Only for interfaces/unions.
-    pub possible: Vec<(TypeId, Sg)>,
+    pub possible: Vec<(TypeId, SubgraphId)>,
     /// subgraphs that see this interface as an object type (@interfaceObject)
-    pub iobj: Vec<Sg>,
+    pub iobj: Vec<SubgraphId>,
     /// `@inaccessible`: clients never see an object of this type
     pub hidden: bool,
 }
@@ -92,16 +92,16 @@ pub struct Schema<'a> {
     pub type_of_name: FxMap<u32, TypeId>,
     pub fields: Vec<FieldDef>,
     pub field_map: FxMap<(TypeId, u32), u32>,
-    pub owners: Vec<Sg>,
+    pub owners: Vec<SubgraphId>,
     /// (field, subgraph) -> parsed @requires field set
-    pub requires: FxMap<(u32, Sg), KeySel>,
+    pub requires: FxMap<(u32, SubgraphId), KeySel>,
     /// (field, subgraph) -> parsed @provides field set
-    pub provides: FxMap<(u32, Sg), KeySel>,
+    pub provides: FxMap<(u32, SubgraphId), KeySel>,
     /// (field, subgraph) where the subgraph's type for the field differs
-    pub sg_typed: FxMap<(u32, Sg), ()>,
+    pub sg_typed: FxMap<(u32, SubgraphId), ()>,
     /// (field, subgraph) -> the named type the subgraph returns, where it isn't the
     /// supergraph's (`media: [Book]` in a subgraph, `[Media]` in the supergraph)
-    pub sg_ret: FxMap<(u32, Sg), TypeId>,
+    pub sg_ret: FxMap<(u32, SubgraphId), TypeId>,
     pub sg_names: Vec<&'a str>,
     /// interfaces that are an interface object in some subgraph
     pub iobjs: Vec<TypeId>,
@@ -115,7 +115,7 @@ pub struct Schema<'a> {
     pub subscription: TypeId,
     pub typename: u32,
     /// (field, subgraph) -> its @fromContext arguments
-    pub ctx_args: FxMap<(u32, Sg), Vec<CtxArg<'a>>>,
+    pub ctx_args: FxMap<(u32, SubgraphId), Vec<CtxArg<'a>>>,
     /// type -> names of the contexts it sets (interned)
     pub ctx_of: FxMap<TypeId, Vec<u32>>,
     /// enum type -> its values
@@ -140,11 +140,11 @@ impl<'a> Schema<'a> {
     pub fn field(&self, ty: TypeId, name: u32) -> Option<u32> {
         self.field_map.get(&(ty, name)).copied()
     }
-    pub fn owners(&self, f: u32) -> &[Sg] {
+    pub fn owners(&self, f: u32) -> &[SubgraphId] {
         let fd = &self.fields[f as usize];
         &self.owners[fd.own_start as usize..(fd.own_start + fd.own_len) as usize]
     }
-    pub fn owns(&self, f: u32, sg: Sg) -> bool {
+    pub fn owns(&self, f: u32, sg: SubgraphId) -> bool {
         self.owners(f).contains(&sg)
     }
     pub fn ty(&self, t: TypeId) -> &TypeDef {
@@ -157,10 +157,10 @@ impl<'a> Schema<'a> {
         matches!(self.types[t as usize].kind, Kind::Interface | Kind::Union)
     }
     /// Is `t` an interface object in `sg` (an object there, an interface elsewhere)?
-    pub fn is_iobj(&self, t: TypeId, sg: Sg) -> bool {
+    pub fn is_iobj(&self, t: TypeId, sg: SubgraphId) -> bool {
         self.types[t as usize].iobj.contains(&sg)
     }
-    pub fn in_sg(&self, t: TypeId, sg: Sg) -> bool {
+    pub fn in_sg(&self, t: TypeId, sg: SubgraphId) -> bool {
         self.types[t as usize].sgs.contains(&sg)
     }
     pub fn type_name(&self, t: TypeId) -> &'a str {
@@ -170,7 +170,7 @@ impl<'a> Schema<'a> {
         self.type_of_name.get(&self.names.get(name)?).copied()
     }
     /// Object types of an abstract type that subgraph `sg` can return.
-    pub fn possible_in(&self, t: TypeId, sg: Sg, out: &mut Vec<TypeId>) {
+    pub fn possible_in(&self, t: TypeId, sg: SubgraphId, out: &mut Vec<TypeId>) {
         out.clear();
         for &(o, s) in &self.types[t as usize].possible {
             if s == sg && self.is_object(o) {
@@ -314,16 +314,16 @@ fn parse_dirs<'a>(lx: &mut Lex<'a>, out: &mut Vec<Dir<'a>>) {
 }
 
 struct Pending<'a> {
-    keys: Vec<(TypeId, Sg, &'a str, bool)>,
+    keys: Vec<(TypeId, SubgraphId, &'a str, bool)>,
     // (abstract type name, object type, sg) and (member name, union, sg)
-    impls: Vec<(&'a str, TypeId, Sg)>,
-    members: Vec<(&'a str, TypeId, Sg)>,
+    impls: Vec<(&'a str, TypeId, SubgraphId)>,
+    members: Vec<(&'a str, TypeId, SubgraphId)>,
     rets: Vec<(u32, &'a str)>,
-    sg_rets: Vec<(u32, Sg, &'a str)>,
+    sg_rets: Vec<(u32, SubgraphId, &'a str)>,
     /// (field, subgraph, field set, the field's type)
-    requires: Vec<(u32, Sg, &'a str, TypeId)>,
-    provides: Vec<(u32, Sg, &'a str)>,
-    ctx_args: Vec<(u32, Sg, &'a str)>,
+    requires: Vec<(u32, SubgraphId, &'a str, TypeId)>,
+    provides: Vec<(u32, SubgraphId, &'a str)>,
+    ctx_args: Vec<(u32, SubgraphId, &'a str)>,
     /// progressive override labels that are on; all others are off
     labels: Vec<&'a str>,
 }
@@ -368,7 +368,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
     for b in ["ID", "String", "Int", "Float", "Boolean"] {
         add_type(&mut s, b, Kind::Other);
     }
-    let mut graph_ids: FxMap<&str, Sg> = FxMap::default();
+    let mut graph_ids: FxMap<&str, SubgraphId> = FxMap::default();
     // the graph enum first: types printed before it already name graphs
     let mut dirs = Vec::new();
     if let Some(at) = src.find("enum join__Graph") {
@@ -383,7 +383,7 @@ pub fn load_with<'s>(src: &'s str, labels: Vec<&'s str>) -> Result<Schema<'s>, S
                 return Err(format!("graph {v} has no @join__graph"));
             }
             let gname = dirs.iter().find_map(|d| d.args.name).unwrap_or(v);
-            graph_ids.insert(v, s.sg_names.len() as Sg);
+            graph_ids.insert(v, s.sg_names.len() as SubgraphId);
             s.sg_names.push(gname);
         }
     }
@@ -776,7 +776,7 @@ fn add_type<'a>(s: &mut Schema<'a>, name: &'a str, kind: Kind) -> TypeId {
 fn type_dirs<'a>(
     s: &mut Schema<'a>,
     p: &mut Pending<'a>,
-    graphs: &FxMap<&'a str, Sg>,
+    graphs: &FxMap<&'a str, SubgraphId>,
     tid: TypeId,
     dirs: &[Dir<'a>],
 ) {
@@ -814,7 +814,7 @@ fn parse_fields<'a>(
     lx: &mut Lex<'a>,
     s: &mut Schema<'a>,
     p: &mut Pending<'a>,
-    graphs: &FxMap<&'a str, Sg>,
+    graphs: &FxMap<&'a str, SubgraphId>,
     tid: TypeId,
     dirs: &mut Vec<Dir<'a>>,
 ) -> Result<(), String> {

@@ -51,7 +51,7 @@ use crate::fast_exec::program::{
     NO_CLASS, NO_FIELD, NO_SET,
 };
 use crate::pipeline::error::PipelineError;
-use crate::query_planner::fast::FastSchema;
+use crate::query_planner::fast::PlannerSchemas;
 use crate::query_planner::planner::plan_nodes::hash_minified_query;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
@@ -1588,7 +1588,7 @@ impl Executed<'_, '_> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_query_plan<'p>(
     program: &'p Program,
-    fast: &'p FastSchema<'_>,
+    fast: &'p PlannerSchemas<'_>,
     variables: &'p [u8],
     supergraph: &SelectedSupergraph,
     shared_state: &RouterSharedState,

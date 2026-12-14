@@ -25,9 +25,9 @@ pub struct Field {
     pub dirs: Span,
     pub set: u32,
     /// same id = same alias, name, arguments and directives (as written)
-    pub sig: u32,
+    pub field_signature: u32,
     /// same id = same field including its whole sub-selection (as written)
-    pub full: u32,
+    pub subtree_signature: u32,
 }
 
 pub struct Inline {
@@ -339,8 +339,8 @@ impl<'a> Build<'_, '_, 'a> {
             args,
             dirs,
             set,
-            sig,
-            full,
+            field_signature: sig,
+            subtree_signature: full,
         });
         (
             Sel::Field(op.fields.len() as u32 - 1),
