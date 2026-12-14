@@ -682,3 +682,39 @@ async fn dedupe_leaves_defer_requests_alone() {
         );
     }
 }
+
+/// The timeout part keeps the `extensions` that came in for the parts it ends
+#[ntex::test]
+async fn timeout_part_keeps_subgraph_extensions() {
+    let setup = start_on(
+        "supergraph.graphql",
+        crate::testkit::TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/reviews" {
+                    return None;
+                }
+                respond(serde_json::json!({
+                    "data": { "_entities": [{ "reviews": [] }] },
+                    "extensions": { "from": "reviews" }
+                }))
+            })
+            .with_path_delay("/inventory", std::time::Duration::from_millis(3000)),
+        "traffic_shaping:\n  router:\n    request_timeout: 1s\nresponse_extensions:\n  propagate:\n    algorithm: last\n",
+    )
+    .await;
+    let (_, body) = setup
+        .send_raw(
+            r#"{ topProducts(first: 1) { upc ... @defer(label: "slow") { inStock reviews { body } } } }"#,
+            None,
+            "multipart/mixed",
+        )
+        .await;
+    let parts = multipart_parts(&body);
+    let last = parts.last().expect("parts");
+    assert!(body.contains("GATEWAY_TIMEOUT"), "{body}");
+    assert_eq!(
+        last["extensions"],
+        serde_json::json!({ "from": "reviews" }),
+        "{body}"
+    );
+}

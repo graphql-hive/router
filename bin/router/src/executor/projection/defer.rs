@@ -1376,6 +1376,15 @@ impl<'a> Incremental<'a> {
         }
         body.push(b']');
         self.error_count += pending.iter().map(|p| p.errors.len() + 1).sum::<usize>();
+        // the `extensions` that came in for the parts failed here go out with them
+        let mut bodies = Vec::new();
+        for b in 0..self.extensions.len() {
+            bodies.append(&mut self.extensions[b]);
+        }
+        if !bodies.is_empty() {
+            self.extensions[slot(pending[0].at.block)] = bodies;
+            self.write_extensions(pending[0].at.block, &mut body);
+        }
         write_has_next(&mut body, false);
         body.push(b'}');
         Some(body)
