@@ -126,7 +126,7 @@ impl EventExecutor {
                     yield response;
                 } else {
                     graph.metrics.subscriptions.record_event_dropped(&graph.name);
-                    tracing::warn!(target: targets::EXECUTOR, subgraph = %graph.name, field = %field.name, "dropped undecodable or unmappable subscription event");
+                    tracing::debug!(target: targets::EXECUTOR, subgraph = %graph.name, field = %field.name, "dropped undecodable or unmappable subscription event");
                 }
             }
         }))
