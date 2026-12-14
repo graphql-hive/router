@@ -1598,7 +1598,7 @@ fn context_fields_under_a_conditional_field_merge_into_their_fragment() -> Resul
 
     [0] b
       out
-        { customer { __typename identifiers { id5 __typename id } mid id } }
+        { customer { __typename identifiers { id5 __typename id id2 id3 } mid id } }
 
     [1] a   after [0]
       merge

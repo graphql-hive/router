@@ -6846,6 +6846,20 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             deps.push(hf);
         }
+        for (tn, sub) in &sel.on {
+            let Some(&t) = s.type_of_name.get(tn) else {
+                continue;
+            };
+            let on = if t == ty || s.is_object(ty) && s.possible_all(t).contains(&ty) {
+                ty
+            } else if !s.is_object(ty) && s.possible_all(ty).contains(&t) {
+                t
+            } else {
+                continue;
+            };
+            let more = self.providers_of(c, on, rel, sub, seen);
+            deps.extend(more);
+        }
         deps
     }
 
@@ -6906,7 +6920,12 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.ensure(node, *kn, ks);
             }
             if f == NONE {
-                return; // selecting only, the hops come later
+                // selecting only, the hops come later; what the owner requires goes in the
+                // representation too, so it's selected here with the key
+                if self.has_req(fd, g) {
+                    self.select_required(node, t, fd, g, sg, 1);
+                }
+                return;
             }
             let chained = self.has_req(fd, g);
             let ef = self.entity_fetch(g, path, f, chained);
@@ -7540,8 +7559,8 @@ impl<'s, 'o> Plan<'s, 'o> {
     ) {
         let s = self.s;
         for (i, (n, sub)) in sel.fields.iter().enumerate() {
-            if depth == 0
-                && sel.fargs[i].is_empty()
+            // every depth here is on `o`, where the parent's @provides applies too (a hop key)
+            if sel.fargs[i].is_empty()
                 && self
                     .provided(self.req_prov, o, *n)
                     .is_some_and(|k| covers(k, sub))
@@ -7578,6 +7597,20 @@ impl<'s, 'o> Plan<'s, 'o> {
                     }
                 }
                 Err(()) => {}
+            }
+        }
+        // `... on T { }` parts: on the object itself (or an interface it implements) they're its
+        // own fields, under an abstract type they go under `... on T`
+        for (tn, sub) in &sel.on {
+            let Some(&t) = s.type_of_name.get(tn) else {
+                continue;
+            };
+            if t == o || s.is_object(o) && s.possible_all(t).contains(&o) {
+                self.select_sel(target, o, sub, from, depth);
+            } else if !s.is_object(o) && s.possible_all(o).contains(&t) {
+                self.ensure(target, s.typename, &KeySel::default());
+                let node = self.get_or_append_child(target, SelectionKind::On(t));
+                self.select_sel(node, t, sub, from, depth);
             }
         }
     }

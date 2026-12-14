@@ -1520,7 +1520,7 @@ fn requires_jump_key_provided_to_the_subgraph_holding_the_objects() -> Result<()
 
     [0] source
       out
-        { items { __typename code } }
+        { items { __typename code id } }
 
     [1] other   after [0]
       merge

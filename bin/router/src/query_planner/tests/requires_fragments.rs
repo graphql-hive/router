@@ -146,7 +146,7 @@ fn requires_root_fragment_on_inapplicable_type() -> Result<(), Box<dyn Error>> {
 
     [0] products
       out
-        { products { __typename upc } }
+        { products { __typename upc price } }
 
     [1] inventory   after [0]
       merge
