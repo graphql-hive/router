@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
-use crate::executor::variables::{collect_variables_with_options, VariableCoercionError};
+use crate::executor::variables::{
+    collect_variables_with_options, validate_runtime_value, VariableCoercionError,
+};
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::GraphQLVariableCoercionSpan;
 use sonic_rs::Value;
@@ -21,61 +23,58 @@ pub fn coerce_request_variables(
 ) -> Result<CoerceVariablesPayload, PipelineError> {
     let span = GraphQLVariableCoercionSpan::new();
     let _guard = span.span.enter();
-    // the hard-coded arguments the planner reads as variables; demand control and the
-    // subgraph requests read their values from the request's variables like any other
-    variables.reserve(normalized_operation.extracted_arguments.len());
-    for extracted in normalized_operation.extracted_arguments.iter() {
-        variables.insert(extracted.name.clone(), extracted.value.clone());
-    }
-    match collect_variables_with_options(
-        &normalized_operation.variable_definitions,
-        variables,
-        &supergraph.schemas().metadata,
-        validation_options,
-    ) {
-        Ok(values) => {
-            debug!(
-                target: targets::COERCE_VARIABLES,
-                variables = ?values,
-                "successfully collected variables from incoming request",
-            );
-
-            Ok(CoerceVariablesPayload {
-                variables_map: values,
-            })
+    // the hard-coded arguments the planner reads as variables come last in the definitions,
+    // in the same order. They go straight into the coerced values, not through the client's map.
+    let extracted = &normalized_operation.extracted_arguments;
+    let definitions = &normalized_operation.variable_definitions;
+    let (client_definitions, extracted_definitions) =
+        definitions.split_at(definitions.len() - extracted.len());
+    let metadata = &supergraph.schemas().metadata;
+    let mut values =
+        collect_variables_with_options(client_definitions, variables, metadata, validation_options)
+            .map_err(|err| {
+                warn!(
+                    target: targets::COERCE_VARIABLES,
+                    error = %err,
+                    "failed to collect variables from incoming request",
+                );
+                ClientPipelineError::VariablesCoercionError(err)
+            })?;
+    if !extracted.is_empty() {
+        let values = values.get_or_insert_with(|| HashMap::with_capacity(extracted.len()));
+        for (definition, extracted) in extracted_definitions.iter().zip(extracted.iter()) {
+            debug_assert_eq!(definition.name, extracted.name);
+            // inline values are validated before they're turned into variables, so this
+            // shouldn't fail. If it does, the error names the argument the client wrote, not
+            // `$_v0`.
+            if let Err(invalid) = validate_runtime_value(
+                extracted.value.as_ref(),
+                &definition.ty,
+                metadata,
+                validation_options,
+            ) {
+                let (path, reason) = invalid.path();
+                let err = VariableCoercionError::InvalidArgumentValue {
+                    argument: extracted.argument.clone(),
+                    path,
+                    reason,
+                };
+                warn!(
+                    target: targets::COERCE_VARIABLES,
+                    error = %err,
+                    "failed to collect variables from incoming request",
+                );
+                return Err(ClientPipelineError::VariablesCoercionError(err).into());
+            }
+            values.insert(extracted.name.clone(), extracted.value.clone());
         }
-        Err(err) => {
-            let err = point_at_argument(err, normalized_operation);
-            warn!(
-                target: targets::COERCE_VARIABLES,
-                error = %err,
-                "failed to collect variables from incoming request",
-            );
-            Err(ClientPipelineError::VariablesCoercionError(err).into())
-        }
     }
-}
-
-/// Inline values are validated before they're turned into variables, so this shouldn't
-/// happen. But if validation lets something through that coercion doesn't, the error names the
-/// argument the client wrote, not `$_v0`.
-fn point_at_argument(
-    err: VariableCoercionError,
-    normalized_operation: &GraphQLNormalizationPayload,
-) -> VariableCoercionError {
-    let VariableCoercionError::InvalidValue { name, path, reason } = err else {
-        return err;
-    };
-    match normalized_operation
-        .extracted_arguments
-        .iter()
-        .find(|extracted| extracted.name == name)
-    {
-        Some(extracted) => VariableCoercionError::InvalidArgumentValue {
-            argument: extracted.argument.clone(),
-            path,
-            reason,
-        },
-        None => VariableCoercionError::InvalidValue { name, path, reason },
-    }
+    debug!(
+        target: targets::COERCE_VARIABLES,
+        variables = ?values,
+        "successfully collected variables from incoming request",
+    );
+    Ok(CoerceVariablesPayload {
+        variables_map: values,
+    })
 }

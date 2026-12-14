@@ -135,7 +135,7 @@ impl fmt::Display for ValuePath {
 /// An invalid value found by `validate_runtime_value`. The path is collected while the error
 /// travels up, so it holds the innermost segment first.
 #[derive(Debug, PartialEq)]
-struct InvalidValue {
+pub(crate) struct InvalidValue {
     reversed_path: Vec<PathSegment>,
     reason: InvalidValueReason,
 }
@@ -148,7 +148,7 @@ impl InvalidValue {
         }
     }
 
-    fn path(mut self) -> (ValuePath, Box<InvalidValueReason>) {
+    pub(crate) fn path(mut self) -> (ValuePath, Box<InvalidValueReason>) {
         self.reversed_path.reverse();
         (ValuePath(self.reversed_path), Box::new(self.reason))
     }
@@ -292,7 +292,7 @@ pub fn collect_variables_with_options(
 }
 
 #[inline]
-fn validate_runtime_value(
+pub(crate) fn validate_runtime_value(
     value: ValueRef,
     type_node: &TypeNode,
     schema_metadata: &SchemaMetadata,
