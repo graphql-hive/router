@@ -11,19 +11,20 @@ pub const KEY_WINDOW: usize = 24;
 
 /// One object of the client response. Shared by every concrete type that ends up with the same
 /// entries, so the writer gets the type from the child list.
-pub struct Layout {
-    pub entries: Box<[Entry]>,
-    /// Slots of keys that may be written at more than one place (see `Entry::dup`)
-    pub dups: u16,
+pub struct ObjectLayout {
+    pub entries: Box<[FieldLayout]>,
+    /// Slots of keys that may be written at more than one place (see
+    /// `FieldLayout::duplicate_slot`)
+    pub duplicate_slot_count: u16,
     /// The `@defer` fragments written right in this object
-    pub anchors: Box<[Anchor]>,
+    pub anchors: Box<[DeferAnchor]>,
     /// (entry, field name) for the entries whose key is an alias: null errors name the field
     pub aliased: Box<[(u16, Box<str>)]>,
 }
 
-impl Layout {
+impl ObjectLayout {
     /// The field name of entry `i`, its key when it isn't aliased
-    pub fn field_name<'a>(&'a self, i: usize, e: &'a Entry) -> &'a str {
+    pub fn field_name<'a>(&'a self, i: usize, e: &'a FieldLayout) -> &'a str {
         match self.aliased.iter().find(|a| a.0 as usize == i) {
             Some(a) => &a.1,
             None => e.response_key(),
@@ -32,7 +33,7 @@ impl Layout {
 }
 
 /// A `@defer` fragment in an object: each object it applies to is one deferred part
-pub struct Anchor {
+pub struct DeferAnchor {
     /// Index into `ExecutionProgram::blocks`
     pub block: u32,
     /// The condition the fragment sits under, its own block left out
@@ -43,24 +44,24 @@ pub struct Anchor {
 
 pub const NO_DUP: u16 = u16::MAX;
 
-pub struct Entry {
+pub struct FieldLayout {
     pub key: [u8; KEY_WINDOW],
     /// Length of `,"key":`, 0 when it doesn't fit the window (then `long_key` has it). The
     /// writer writes every key with its comma and turns the first one into the `{`.
     pub key_len: u8,
     pub kind: EntryKind,
     /// List depth of the field's type
-    pub depth: u8,
+    pub list_depth: u8,
     /// Bit `i`: level `i` is non-null (0 the field, `depth` the items)
-    pub non_null: u16,
+    pub non_null_mask: u16,
     /// The cell in the store class, `NO_FIELD` when nothing writes it
-    pub field: u16,
+    pub cell_index: u16,
     /// Condition id, 0 always
     pub cond: u32,
     /// The object types it's written for (`ExecutionProgram::guards`), 0 every type
-    pub types: u32,
+    pub type_guard: u32,
     /// A key written at its first place that holds: the slot that says it's written
-    pub dup: u16,
+    pub duplicate_slot: u16,
     /// `Children` index of an object, enum index of an enum
     pub child: u32,
     pub long_key: Option<Box<[u8]>>,
@@ -86,7 +87,7 @@ pub struct Children {
 /// A field's definition on `t`: name, and return type mixed with list shape and nullability.
 /// `None` when `t` has no such field
 #[inline]
-fn def_sig(s: &Schema, t: TypeId, nm: u32) -> Option<(u32, u32)> {
+fn field_shape_signature(s: &Schema, t: TypeId, nm: u32) -> Option<(u32, u32)> {
     if nm == s.typename {
         return Some((nm, NONE));
     }
@@ -136,7 +137,7 @@ pub(crate) struct LayoutBufs {
     /// (field, condition, type set) per place
     occ: Vec<(u32, u32, u32)>,
     /// entries, and (place, entry) to put them in place order
-    ents: Vec<Option<Entry>>,
+    ents: Vec<Option<FieldLayout>>,
     placed: Vec<(u32, u32)>,
     places: Vec<usize>,
     sub: Vec<(u32, u32)>,
@@ -322,9 +323,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let anchors = std::mem::take(&mut self.anchors).into_boxed_slice();
         let id = self.layouts.len() as u32;
         self.layout_ids.insert((group, class, ret), id);
-        self.layouts.push(Layout {
+        self.layouts.push(ObjectLayout {
             entries: Box::new([]),
-            dups: 0,
+            duplicate_slot_count: 0,
             anchors,
             aliased: Box::new([]),
         });
@@ -428,7 +429,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     } else {
                         let first = kg[mask.trailing_zeros() as usize].1 as usize;
                         // same definition = same name, return type, list shape and nullability
-                        let Some(d) = def_sig(s, t, op.fields[occ[first].0 as usize].name) else {
+                        let Some(d) =
+                            field_shape_signature(s, t, op.fields[occ[first].0 as usize].name)
+                        else {
                             continue;
                         };
                         Some(d)
@@ -505,7 +508,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         let at = mask.iter().position(|&v| v != 0).unwrap_or(0);
                         let first = kg[at * 64 + mask[at].trailing_zeros() as usize].1 as usize;
                         // same definition = same name, return type, list shape and nullability
-                        let Some(d) = def_sig(s, t, op.fields[occ[first].0 as usize].name) else {
+                        let Some(d) =
+                            field_shape_signature(s, t, op.fields[occ[first].0 as usize].name)
+                        else {
                             continue;
                         };
                         Some(d)
@@ -595,8 +600,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     }
                     let mut e = template.clone_entry();
                     e.cond = occ[i].1;
-                    e.types = guard;
-                    e.dup = dup;
+                    e.type_guard = guard;
+                    e.duplicate_slot = dup;
                     placed.push((i as u32, ents.len() as u32));
                     ents.push(Some(e));
                 }
@@ -618,7 +623,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .iter()
             .map(|&(_, x)| ents[x as usize].take().unwrap())
             .collect();
-        l.dups = dups;
+        l.duplicate_slot_count = dups;
         self.layout_bufs.push(lb);
         self.pos_types = saved_types;
         self.pos_ret = saved_ret;
@@ -637,20 +642,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         child_class: u32,
         sub: &[(u32, u32)],
         intro: bool,
-    ) -> Option<Entry> {
+    ) -> Option<FieldLayout> {
         let s = self.s;
         let (mut window, key_len, long_key) = key_window(key);
         let _ = &mut window;
-        let base = Entry {
+        let base = FieldLayout {
             key: window,
             key_len,
             kind: EntryKind::Typename,
-            depth: 0,
-            non_null: 1,
-            field,
+            list_depth: 0,
+            non_null_mask: 1,
+            cell_index: field,
             cond: 0,
-            types: 0,
-            dup: NO_DUP,
+            type_guard: 0,
+            duplicate_slot: NO_DUP,
             child: 0,
             long_key,
         };
@@ -658,18 +663,18 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             return Some(base);
         }
         if intro {
-            return Some(Entry {
+            return Some(FieldLayout {
                 kind: EntryKind::Scalar,
-                non_null: 0,
+                non_null_mask: 0,
                 ..base
             });
         }
         let fd = &s.fields[s.field(ty, name)? as usize];
         let depth = fd.flags >> crate::query_planner::planner::schema::LIST_SHIFT;
         let ret = fd.ret;
-        let mut e = Entry {
-            depth,
-            non_null: fd.non_null,
+        let mut e = FieldLayout {
+            list_depth: depth,
+            non_null_mask: fd.non_null,
             ..base
         };
         match s.ty(ret).kind {
@@ -712,7 +717,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 }
 
-impl Entry {
+impl FieldLayout {
     /// The response key, read back from its `,"key":`
     pub fn response_key(&self) -> &str {
         let quoted = match &self.long_key {
@@ -722,17 +727,17 @@ impl Entry {
         std::str::from_utf8(&quoted[2..quoted.len() - 2]).unwrap_or_default()
     }
 
-    fn clone_entry(&self) -> Entry {
-        Entry {
+    fn clone_entry(&self) -> FieldLayout {
+        FieldLayout {
             key: self.key,
             key_len: self.key_len,
             kind: self.kind,
-            depth: self.depth,
-            non_null: self.non_null,
-            field: self.field,
+            list_depth: self.list_depth,
+            non_null_mask: self.non_null_mask,
+            cell_index: self.cell_index,
             cond: self.cond,
-            types: self.types,
-            dup: self.dup,
+            type_guard: self.type_guard,
+            duplicate_slot: self.duplicate_slot,
             child: self.child,
             long_key: self.long_key.clone(),
         }

@@ -360,15 +360,15 @@ fn escaped_key(keys: &[Key], quoted: &[u8]) -> Option<usize> {
     })
 }
 
-pub struct ParsedBody {
+pub struct ParsedSubgraphBody {
     /// `data`, `Missing` when the body has none
     pub data: Cell,
     /// Where the body's `errors` value is, `start..end`
-    pub errors: Option<(u32, u32)>,
+    pub errors_range: Option<(u32, u32)>,
     /// Where the body's `extensions` value is, `start..end`
-    pub extensions: Option<(u32, u32)>,
+    pub extensions_range: Option<(u32, u32)>,
     /// The body's index in the arena
-    pub body: u32,
+    pub body_id: u32,
 }
 
 /// Reads `body` with `data` of class `class`. `None` when it isn't a valid response.
@@ -378,10 +378,10 @@ pub fn parse_body(
     widths: &[u16],
     class: u32,
     body: &Bytes,
-) -> Option<ParsedBody> {
+) -> Option<ParsedSubgraphBody> {
     let index = arena.bodies.len() as u32;
     arena.bodies.push(body.clone());
-    let scratch = arena.scratch.len();
+    let scratch_len = arena.scratch.len();
     let mut parser = Parser {
         input: body,
         pos: 0,
@@ -393,7 +393,7 @@ pub fn parse_body(
     };
     let parsed = parser.response(class);
     // a failed parse can leave items behind
-    parser.arena.scratch.truncate(scratch);
+    parser.arena.scratch.truncate(scratch_len);
     parsed
 }
 
@@ -403,7 +403,7 @@ const ONES: u64 = 0x0101_0101_0101_0101;
 const HIGH: u64 = 0x8080_8080_8080_8080;
 
 #[inline(always)]
-fn word(input: &[u8], pos: usize) -> u64 {
+fn load_padded_u64_le(input: &[u8], pos: usize) -> u64 {
     match input.get(pos..pos + 8) {
         Some(bytes) => u64::from_le_bytes(bytes.try_into().expect("8 bytes")),
         None => {
@@ -418,7 +418,7 @@ fn word(input: &[u8], pos: usize) -> u64 {
 /// The index of the first quote, backslash or control byte in the chunk, 8 when none.
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-fn special(chunk: u64) -> usize {
+fn first_special_offset(chunk: u64) -> usize {
     let zero = |bytes: u64| bytes.wrapping_sub(ONES) & !bytes & HIGH;
     let quote = zero(chunk ^ (ONES * b'"' as u64));
     let backslash = zero(chunk ^ (ONES * b'\\' as u64));
@@ -438,45 +438,45 @@ struct Parser<'a, 'p> {
 }
 
 impl Parser<'_, '_> {
-    fn response(&mut self, class: u32) -> Option<ParsedBody> {
-        let mut parsed = ParsedBody {
+    fn response(&mut self, class: u32) -> Option<ParsedSubgraphBody> {
+        let mut parsed = ParsedSubgraphBody {
             data: Cell::Missing,
-            errors: None,
-            extensions: None,
-            body: self.body,
+            errors_range: None,
+            extensions_range: None,
+            body_id: self.body,
         };
-        let mut data = false;
+        let mut saw_data = false;
         self.whitespace();
         if self.peek() != Some(b'{') {
             return None;
         }
         self.pos += 1;
-        if !self.empty(b'}') {
+        if !self.consume_if_closed(b'}') {
             loop {
                 self.whitespace();
-                let (start, end) = self.key()?;
+                let (start, end) = self.read_key_range()?;
                 self.expect(b':')?;
                 match &self.input[start..end] {
-                    b"data" if !data => {
-                        data = true;
+                    b"data" if !saw_data => {
+                        saw_data = true;
                         parsed.data = self.value(class)?;
                     }
-                    b"errors" if parsed.errors.is_none() => {
+                    b"errors" if parsed.errors_range.is_none() => {
                         self.whitespace();
                         let start = self.pos as u32;
                         self.skip_value()?;
-                        parsed.errors = Some((start, self.pos as u32));
+                        parsed.errors_range = Some((start, self.pos as u32));
                     }
-                    b"extensions" if parsed.extensions.is_none() => {
+                    b"extensions" if parsed.extensions_range.is_none() => {
                         self.whitespace();
                         let start = self.pos as u32;
                         self.skip_value()?;
-                        parsed.extensions = Some((start, self.pos as u32));
+                        parsed.extensions_range = Some((start, self.pos as u32));
                     }
                     b"data" | b"errors" | b"extensions" => return None,
                     _ => self.skip_value()?,
                 }
-                if !self.more(b'}')? {
+                if !self.consume_separator_or_end(b'}')? {
                     break;
                 }
             }
@@ -510,7 +510,7 @@ impl Parser<'_, '_> {
     }
 
     #[inline]
-    fn more(&mut self, close: u8) -> Option<bool> {
+    fn consume_separator_or_end(&mut self, close: u8) -> Option<bool> {
         let mut byte = self.peek()?;
         if byte != b',' && byte != close {
             self.whitespace();
@@ -525,7 +525,7 @@ impl Parser<'_, '_> {
     }
 
     #[inline]
-    fn empty(&mut self, close: u8) -> bool {
+    fn consume_if_closed(&mut self, close: u8) -> bool {
         self.whitespace();
         let empty = self.peek() == Some(close);
         self.pos += empty as usize;
@@ -592,7 +592,7 @@ impl Parser<'_, '_> {
         let c = &classes[class as usize];
         let first = self.arena.object(c.keys.len());
         let result = Cell::Object { class, first };
-        if self.empty(b'}') {
+        if self.consume_if_closed(b'}') {
             return Some(result);
         }
         self.enter()?;
@@ -612,7 +612,7 @@ impl Parser<'_, '_> {
                 self.field(key, first, next)?;
             } else {
                 self.whitespace();
-                let word = word(self.input, self.pos);
+                let word = load_padded_u64_le(self.input, self.pos);
                 let found = match keys.get(next) {
                     Some(k) if self.starts_with_key(word, k) => Some(next),
                     _ => keys.iter().position(|k| self.starts_with_key(word, k)),
@@ -628,7 +628,7 @@ impl Parser<'_, '_> {
                     }
                     None => {
                         // a key we didn't ask for, or one written with escapes
-                        let (a, b) = self.key()?;
+                        let (a, b) = self.read_key_range()?;
                         self.expect(b':')?;
                         match escaped_key(keys, &self.input[a - 1..b + 1]) {
                             Some(at) => self.field(&keys[at], first, at)?,
@@ -637,7 +637,7 @@ impl Parser<'_, '_> {
                     }
                 }
             }
-            if !self.more(b'}')? {
+            if !self.consume_separator_or_end(b'}')? {
                 self.depth -= 1;
                 return Some(result);
             }
@@ -698,7 +698,7 @@ impl Parser<'_, '_> {
 
     fn list(&mut self, object: u32) -> Option<Cell> {
         self.pos += 1;
-        if self.empty(b']') {
+        if self.consume_if_closed(b']') {
             return Some(Cell::List { start: 0, len: 0 });
         }
         self.enter()?;
@@ -706,7 +706,7 @@ impl Parser<'_, '_> {
         loop {
             let value = self.value(object)?;
             self.arena.scratch.push(value);
-            if !self.more(b']')? {
+            if !self.consume_separator_or_end(b']')? {
                 break;
             }
         }
@@ -733,18 +733,18 @@ impl Parser<'_, '_> {
             _ => return None,
         };
         self.pos += 1;
-        if self.empty(close) {
+        if self.consume_if_closed(close) {
             return Some(());
         }
         self.enter()?;
         loop {
             if close == b'}' {
                 self.whitespace();
-                self.key()?;
+                self.read_key_range()?;
                 self.expect(b':')?;
             }
             self.skip_value()?;
-            if !self.more(close)? {
+            if !self.consume_separator_or_end(close)? {
                 break;
             }
         }
@@ -754,12 +754,12 @@ impl Parser<'_, '_> {
 
     /// A key, as the range between its quotes. A key with escapes is checked like any string;
     /// it never matches a field of the class (those have none), so it's skipped or kept raw.
-    fn key(&mut self) -> Option<(usize, usize)> {
+    fn read_key_range(&mut self) -> Option<(usize, usize)> {
         if self.peek() != Some(b'"') {
             return None;
         }
         let start = self.pos + 1;
-        let (end, escaped) = self.string_end()?;
+        let (end, escaped) = self.scan_string_end()?;
         if escaped {
             check_escapes(&self.input[start..end])?;
         }
@@ -770,7 +770,7 @@ impl Parser<'_, '_> {
     #[inline]
     fn string(&mut self) -> Option<()> {
         let start = self.pos + 1;
-        let (end, escaped) = self.string_end()?;
+        let (end, escaped) = self.scan_string_end()?;
         if escaped {
             check_escapes(&self.input[start..end])?;
         }
@@ -782,7 +782,7 @@ impl Parser<'_, '_> {
     /// UTF-8: two 8 byte steps for short
     /// strings, then memchr and a check pass the compiler vectorizes. (A single 8 byte SWAR
     /// pass for every length was 7–12% slower on the bench op and ct.)
-    fn string_end(&mut self) -> Option<(usize, bool)> {
+    fn scan_string_end(&mut self) -> Option<(usize, bool)> {
         let start = self.pos + 1;
         let mut end = start;
         let mut escaped = false;
@@ -1078,18 +1078,18 @@ pub fn object_entries(input: &[u8], mut f: impl FnMut(&[u8], u32, u32)) -> Optio
     };
     p.whitespace();
     p.expect(b'{')?;
-    if p.empty(b'}') {
+    if p.consume_if_closed(b'}') {
         return Some(());
     }
     loop {
         p.whitespace();
-        let (ks, ke) = p.key()?;
+        let (ks, ke) = p.read_key_range()?;
         p.expect(b':')?;
         p.whitespace();
         let start = p.pos;
         p.skip_value()?;
         f(&input[ks..ke], start as u32, p.pos as u32);
-        if !p.more(b'}')? {
+        if !p.consume_separator_or_end(b'}')? {
             return Some(());
         }
     }
@@ -1109,7 +1109,7 @@ pub fn array_items(input: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
     };
     p.whitespace();
     p.expect(b'[')?;
-    if p.empty(b']') {
+    if p.consume_if_closed(b']') {
         return Some(());
     }
     loop {
@@ -1117,7 +1117,7 @@ pub fn array_items(input: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
         let start = p.pos;
         p.skip_value()?;
         f(&input[start..p.pos]);
-        if !p.more(b']')? {
+        if !p.consume_separator_or_end(b']')? {
             return Some(());
         }
     }

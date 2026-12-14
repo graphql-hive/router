@@ -271,8 +271,8 @@ fn fields(program: &ExecutionProgram, schema: &Schema, layout: u32, class: u32) 
         .map(|e| {
             // a key's own cell is its position, the keys the planner aliased per type
             // (`key__Type`) come after every own key
-            let stored = (e.field != NO_FIELD)
-                .then(|| keys.get(e.field as usize))
+            let stored = (e.cell_index != NO_FIELD)
+                .then(|| keys.get(e.cell_index as usize))
                 .flatten();
             let from = (e.kind != EntryKind::Typename).then(|| {
                 stored
@@ -308,11 +308,13 @@ fn fields(program: &ExecutionProgram, schema: &Schema, layout: u32, class: u32) 
                     EntryKind::Object => "object",
                 },
                 from,
-                non_null: (0..=e.depth).map(|l| e.non_null & (1 << l) != 0).collect(),
+                non_null: (0..=e.list_depth)
+                    .map(|l| e.non_null_mask & (1 << l) != 0)
+                    .collect(),
                 condition: (e.cond != 0)
                     .then(|| condition(program, &program.conds[e.cond as usize])),
-                parent_types: (e.types != 0).then(|| {
-                    program.guards[e.types as usize]
+                parent_types: (e.type_guard != 0).then(|| {
+                    program.guards[e.type_guard as usize]
                         .iter()
                         .map(|&t| schema.type_name(t).to_string())
                         .collect()

@@ -10,7 +10,9 @@
 
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, KEY_WINDOW, NO_DUP};
+use crate::executor::projection::plan::layout::{
+    EntryKind, FieldLayout, ObjectLayout, KEY_WINDOW, NO_DUP,
+};
 use crate::executor::response::graphql_error::{
     GraphQLError, GraphQLErrorPath, GraphQLErrorPathSegment as Seg,
 };
@@ -215,7 +217,7 @@ pub(crate) fn failed_places(run: &OperationRun) -> FailedPlaces {
                 program.layouts[program.root_layout as usize]
                     .entries
                     .iter()
-                    .filter(|e| r.root_cells.contains(&e.field))
+                    .filter(|e| r.root_cells.contains(&e.cell_index))
                     .map(|e| vec![Some(e.response_key().to_string())]),
             ),
         }
@@ -345,21 +347,25 @@ pub(crate) fn visible_entries<'p>(
     run: &OperationRun<'p, '_>,
     layout: u32,
     ty: TypeId,
-) -> Vec<&'p Entry> {
+) -> Vec<&'p FieldLayout> {
     let program = run.program;
-    let l: &Layout = &program.layouts[layout as usize];
-    let mut seen = vec![false; l.dups as usize];
+    let l: &ObjectLayout = &program.layouts[layout as usize];
+    let mut seen = vec![false; l.duplicate_slot_count as usize];
     l.entries
         .iter()
         .filter(|e| {
             if e.cond != 0 && !run.buffers.cond_ok[e.cond as usize] {
                 return false;
             }
-            if e.types != 0 && program.guards[e.types as usize].binary_search(&ty).is_err() {
+            if e.type_guard != 0
+                && program.guards[e.type_guard as usize]
+                    .binary_search(&ty)
+                    .is_err()
+            {
                 return false;
             }
-            if e.dup != NO_DUP {
-                return !std::mem::replace(&mut seen[e.dup as usize], true);
+            if e.duplicate_slot != NO_DUP {
+                return !std::mem::replace(&mut seen[e.duplicate_slot as usize], true);
             }
             true
         })
@@ -370,7 +376,7 @@ pub(crate) fn visible_entries<'p>(
 #[inline(always)]
 pub(crate) fn object_type(
     run: &OperationRun,
-    e: &Entry,
+    e: &FieldLayout,
     class: u32,
     first: u32,
 ) -> Option<(u32, TypeId)> {
@@ -412,7 +418,7 @@ pub(crate) fn object_type(
 
 /// Whether the enum value in `cell` is one `e`'s enum has; others are written as null
 #[inline(always)]
-pub(crate) fn valid_enum(run: &OperationRun, e: &Entry, cell: Cell) -> bool {
+pub(crate) fn valid_enum(run: &OperationRun, e: &FieldLayout, cell: Cell) -> bool {
     let values = &run.program.enums[e.child as usize];
     run.arena
         .raw(cell)
@@ -426,7 +432,7 @@ pub fn root_is_null(run: &OperationRun, done: impl Fn(u16) -> bool) -> bool {
     let l = &run.program.layouts[run.program.root_layout as usize];
     let mut scratch = Vec::new();
     for e in l.entries.iter() {
-        if e.kind == EntryKind::Typename || e.field == NO_FIELD || !done(e.field) {
+        if e.kind == EntryKind::Typename || e.cell_index == NO_FIELD || !done(e.cell_index) {
             continue;
         }
         if e.cond != 0 && !run.buffers.cond_ok[e.cond as usize] {
@@ -434,7 +440,7 @@ pub fn root_is_null(run: &OperationRun, done: impl Fn(u16) -> bool) -> bool {
         }
         // nothing merged yet: every field done so far came back null
         let cell = match run.root {
-            Cell::Object { first, .. } => run.arena.cells[(first + e.field as u32) as usize],
+            Cell::Object { first, .. } => run.arena.cells[(first + e.cell_index as u32) as usize],
             _ => Cell::Missing,
         };
         scratch.clear();
@@ -520,7 +526,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
     /// The errors under key `n` of an object of type `ty`
     #[cold]
     #[inline(never)]
-    fn up_key(&mut self, depth: u16, l: &'p Layout, n: usize, ty: TypeId, first: u32) {
+    fn up_key(&mut self, depth: u16, l: &'p ObjectLayout, n: usize, ty: TypeId, first: u32) {
         let e = &l.entries[n];
         let field = Some((ty, l.field_name(n, e)));
         self.up(depth, Step::Key(e.response_key(), first), field);
@@ -556,13 +562,13 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 .map(|(i, _)| i),
             _ => None,
         };
-        let l: &Layout = &program.layouts[layout as usize];
+        let l: &ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
         let mut dirty = false;
         let mut dups = 0u64;
         // more than 64 repeated keys: a bit per key in a vector (rare, so it allocates)
-        let mut wide = if l.dups > 64 {
-            vec![0u64; (l.dups as usize).div_ceil(64)]
+        let mut wide = if l.duplicate_slot_count > 64 {
+            vec![0u64; (l.duplicate_slot_count as usize).div_ceil(64)]
         } else {
             Vec::new()
         };
@@ -570,15 +576,19 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             if e.cond != 0 && !self.run.buffers.cond_ok[e.cond as usize] {
                 continue;
             }
-            if e.types != 0 && program.guards[e.types as usize].binary_search(&ty).is_err() {
+            if e.type_guard != 0
+                && program.guards[e.type_guard as usize]
+                    .binary_search(&ty)
+                    .is_err()
+            {
                 continue;
             }
-            if e.dup != NO_DUP {
-                let bit = 1u64 << (e.dup & 63);
+            if e.duplicate_slot != NO_DUP {
+                let bit = 1u64 << (e.duplicate_slot & 63);
                 let word = if wide.is_empty() {
                     &mut dups
                 } else {
-                    &mut wide[e.dup as usize / 64]
+                    &mut wide[e.duplicate_slot as usize / 64]
                 };
                 if *word & bit != 0 {
                     continue;
@@ -595,10 +605,10 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                 out.push(b'"');
                 continue;
             }
-            let cell = if e.field == NO_FIELD {
+            let cell = if e.cell_index == NO_FIELD {
                 Cell::Missing
             } else {
-                self.run.arena.cells[(first + e.field as u32) as usize]
+                self.run.arena.cells[(first + e.cell_index as u32) as usize]
             };
             let mut below = None;
             // authorization or a plugin nulled it: it has an error, or needs none
@@ -626,14 +636,14 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             }
             if forced {
                 out.extend_from_slice(b"null");
-                if e.non_null & 1 != 0 {
+                if e.non_null_mask & 1 != 0 {
                     out.truncate(mark);
                     return W::Null;
                 }
                 continue;
             }
             // most entries: a scalar the subgraph sent, copied as it is
-            if let (EntryKind::Scalar, 0, Cell::Raw(span)) = (e.kind, e.depth, cell) {
+            if let (EntryKind::Scalar, 0, Cell::Raw(span)) = (e.kind, e.list_depth, cell) {
                 put(out, self.run.arena.json(span));
                 continue;
             }
@@ -666,7 +676,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
     #[allow(clippy::too_many_arguments)]
     fn value<const PATCHED: bool>(
         &mut self,
-        e: &Entry,
+        e: &FieldLayout,
         cell: Cell,
         level: u8,
         at: Option<PathIndex>,
@@ -674,7 +684,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         depth: u16,
         out: &mut Vec<u8>,
     ) -> W {
-        let non_null = e.non_null & (1 << level) != 0;
+        let non_null = e.non_null_mask & (1 << level) != 0;
         // a null from below stopped here when this is nullable: errors under it may want their
         // path, so it's dirty
         let null = |out: &mut Vec<u8>| {
@@ -697,7 +707,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         };
         match cell {
             Cell::Missing | Cell::Null => start(self, out),
-            Cell::List { start: first, len } if level < e.depth => {
+            Cell::List { start: first, len } if level < e.list_depth => {
                 let mark = out.len();
                 let mut dirty = false;
                 out.push(b'[');
@@ -710,7 +720,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                     if let Some(p) = patch.filter(|_| PATCHED).and_then(|p| p.index(i)) {
                         match &p.change {
                             // a plugin nulled it: no error of ours
-                            Some(Change::Null) if e.non_null & (2 << level) != 0 => {
+                            Some(Change::Null) if e.non_null_mask & (2 << level) != 0 => {
                                 out.truncate(mark);
                                 return null(out);
                             }
@@ -743,7 +753,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
                     W::Clean
                 }
             }
-            _ if level < e.depth => start(self, out),
+            _ if level < e.list_depth => start(self, out),
             Cell::Object { class, first } if e.kind == EntryKind::Object => {
                 let Some((layout, ty)) = object_type(self.run, e, class, first) else {
                     return start(self, out);
@@ -782,7 +792,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
 }
 
 /// An entry's response key, read back from its `,"key":`
-pub(crate) fn entry_key(e: &Entry) -> &str {
+pub(crate) fn entry_key(e: &FieldLayout) -> &str {
     e.response_key()
 }
 

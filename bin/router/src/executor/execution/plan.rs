@@ -43,7 +43,7 @@ use crate::executor::projection::request::mix_cell;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::executor::response::graphql_error::{GraphQLErrorPath, GraphQLErrorPathSegment};
 use crate::executor::response::storage::{Arena, Cell};
-use crate::executor::response::subgraph_response::ParsedBody;
+use crate::executor::response::subgraph_response::ParsedSubgraphBody;
 use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::executor::response::value::Value;
@@ -822,7 +822,8 @@ impl<'p, 's> OperationRun<'p, 's> {
         {
             // no data and no errors isn't a GraphQL response
             Some(parsed)
-                if parsed.errors.is_none() && matches!(parsed.data, Cell::Missing | Cell::Null) =>
+                if parsed.errors_range.is_none()
+                    && matches!(parsed.data, Cell::Missing | Cell::Null) =>
             {
                 Completion::Invalid
             }
@@ -833,8 +834,8 @@ impl<'p, 's> OperationRun<'p, 's> {
                 }
                 self.merge(i, group, parsed.data);
                 Completion::Done {
-                    errors: parsed.errors,
-                    extensions: parsed.extensions,
+                    errors: parsed.errors_range,
+                    extensions: parsed.extensions_range,
                 }
             }
             None => Completion::Invalid,
@@ -2677,14 +2678,14 @@ fn error_json(mut error: GraphQLError, masking: Option<&ErrorMaskingRuntime>) ->
 
 /// The parser only skips `errors`: they're read here, `None` (an invalid body) when they
 /// aren't a list of errors, as the usual reader fails them. `"errors":null` is no errors.
-fn readable_errors(mut parsed: ParsedBody, body: &[u8]) -> Option<ParsedBody> {
-    let Some((a, b)) = parsed.errors else {
+fn readable_errors(mut parsed: ParsedSubgraphBody, body: &[u8]) -> Option<ParsedSubgraphBody> {
+    let Some((a, b)) = parsed.errors_range else {
         return Some(parsed);
     };
     let errors =
         sonic_rs::from_slice::<Option<Vec<GraphQLError>>>(&body[a as usize..b as usize]).ok()?;
     if errors.is_none() {
-        parsed.errors = None;
+        parsed.errors_range = None;
     }
     Some(parsed)
 }

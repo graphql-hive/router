@@ -10,7 +10,7 @@
 //!   representations.
 //! - **Client layouts**: how to write the client response, see `executor/projection/plan/layout.rs`.
 
-use crate::executor::projection::plan::layout::{Children, Layout, LayoutBufs};
+use crate::executor::projection::plan::layout::{Children, LayoutBufs, ObjectLayout};
 use crate::query_planner::planner::cond::{self, Atom};
 use crate::query_planner::planner::lex::FxMap;
 use crate::query_planner::planner::op::{Op, Sel, Span};
@@ -32,7 +32,7 @@ pub struct ExecutionProgram {
     pub widths: Vec<u16>,
     pub root_class: u32,
     pub requests: Vec<RequestTemplate>,
-    pub layouts: Vec<Layout>,
+    pub layouts: Vec<ObjectLayout>,
     /// For an object field: the layout per concrete type of its value
     pub children: Vec<Children>,
     pub root_layout: u32,
@@ -41,13 +41,13 @@ pub struct ExecutionProgram {
     pub vars: Vec<Var>,
     /// Conditions as all-of atoms (variable id, wanted value); 0 always holds
     pub conds: Vec<Box<[(u16, bool)]>>,
-    /// Enum values, by `Entry::child` of an enum leaf
+    /// Enum values, by `FieldLayout::child` of an enum leaf
     pub enums: Vec<Box<[Box<[u8]>]>>,
     pub mutation: bool,
     pub root_type: Box<str>,
     /// Type names a step keeps (an abstract type's objects, or one object type)
     pub type_sets: Vec<Box<[Box<[u8]>]>>,
-    /// Type sets of `Entry::types`, sorted
+    /// Type sets of `FieldLayout::type_guard`, sorted
     pub guards: Vec<Box<[TypeId]>>,
     /// Size of the last client response, to size the next one's buffer
     pub output_hint: std::sync::atomic::AtomicU32,
@@ -931,13 +931,13 @@ pub(crate) struct Builder<'a, 's, 'o> {
     pub(crate) canon_sets: Vec<u32>,
     pub(crate) canon_ids: FxMap<u32, u32>,
     root_group: u32,
-    pub(crate) layouts: Vec<Layout>,
+    pub(crate) layouts: Vec<ObjectLayout>,
     /// layouts by (group, class, field type): one per place in the response, shared by every
     /// concrete type there
     pub(crate) layout_ids: FxMap<(u32, u32, TypeId), u32>,
     /// the field type of the layout being built
     pub(crate) pos_ret: TypeId,
-    /// type sets entries are kept to (`Entry::types`), 0 for none
+    /// type sets entries are kept to (`FieldLayout::type_guard`), 0 for none
     pub(crate) guards: Vec<Box<[TypeId]>>,
     pub(crate) guard_ids: FxMap<Box<[TypeId]>, u32>,
     /// the object types of the layout being built
@@ -983,7 +983,7 @@ pub(crate) struct Builder<'a, 's, 'o> {
     pub(crate) blocks: Vec<DeferBlock>,
     block_ids: FxMap<(u32, u32), u32>,
     /// The anchors `collect` found for the layout being built
-    pub(crate) anchors: Vec<crate::executor::projection::plan::layout::Anchor>,
+    pub(crate) anchors: Vec<crate::executor::projection::plan::layout::DeferAnchor>,
 }
 
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
@@ -2495,7 +2495,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             self.blocks[block as usize].conds.push(cond);
         }
         self.anchors
-            .push(crate::executor::projection::plan::layout::Anchor { block, cond, types });
+            .push(crate::executor::projection::plan::layout::DeferAnchor { block, cond, types });
         let atom = self.intern_cond(&mut vec![(DEFER_ATOM + block as u16, true)]);
         self.and(cond, atom)
     }

@@ -29,7 +29,7 @@ use serde::Serialize;
 
 use crate::executor::execution::plan::OperationRun;
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::projection::plan::layout::{Entry, EntryKind};
+use crate::executor::projection::plan::layout::{EntryKind, FieldLayout};
 use crate::executor::projection::response::{
     self, entry_key, object_type, valid_enum, visible_entries, Change, Patch, PatchKey,
 };
@@ -306,7 +306,7 @@ impl ObjectCursor<'_> {
 /// A value in the run: a field's, or an item of a list at `level`
 #[derive(Clone)]
 struct ValueCursor<'a> {
-    e: &'a Entry,
+    e: &'a FieldLayout,
     cell: Cell,
     level: u8,
     /// The type of the object the field is on, for `__typename`
@@ -329,12 +329,16 @@ enum Resolved<'a> {
     ScalarList,
 }
 
-fn field<'a>(run: &OperationRun<'a, 'a>, obj: &ObjectCursor<'a>, e: &'a Entry) -> ValueCursor<'a> {
+fn field<'a>(
+    run: &OperationRun<'a, 'a>,
+    obj: &ObjectCursor<'a>,
+    e: &'a FieldLayout,
+) -> ValueCursor<'a> {
     let mut cell =
-        if e.field == crate::fast_exec::program::NO_FIELD || e.kind == EntryKind::Typename {
+        if e.cell_index == crate::fast_exec::program::NO_FIELD || e.kind == EntryKind::Typename {
             Cell::Missing
         } else {
-            run.arena.cells[(obj.first + e.field as u32) as usize]
+            run.arena.cells[(obj.first + e.cell_index as u32) as usize]
         };
     // same lookups as the writer: the field under the object, and under a fragment on its type
     let mut below = None;
@@ -377,8 +381,8 @@ fn resolve<'a>(
     }
     match val.cell {
         Cell::Missing | Cell::Null => Resolved::Null,
-        Cell::List { start, len } if val.level < e.depth => Resolved::List(start, len),
-        _ if val.level < e.depth => Resolved::Null,
+        Cell::List { start, len } if val.level < e.list_depth => Resolved::List(start, len),
+        _ if val.level < e.list_depth => Resolved::Null,
         Cell::Object { class, first } if e.kind == EntryKind::Object => {
             match object_type(run, e, class, first) {
                 Some((layout, ty)) => Resolved::Object(layout, ty, first),
@@ -532,7 +536,7 @@ impl<'a> ValueRef<'a> {
 
     /// Whether the position is Non-Null: a null here bubbles up
     pub fn is_non_null(&self) -> bool {
-        self.val.e.non_null & (1 << self.val.level) != 0
+        self.val.e.non_null_mask & (1 << self.val.level) != 0
     }
 
     pub fn kind(&self) -> DataKind {
@@ -762,7 +766,7 @@ impl<'a> ValueMut<'a> {
         if e.kind == EntryKind::Typename || matches!(self.val.cell, Cell::Missing) {
             return Err(DataEditError::RouterOwned);
         }
-        if e.kind == EntryKind::Object || self.val.level < e.depth {
+        if e.kind == EntryKind::Object || self.val.level < e.list_depth {
             return Err(DataEditError::NotAScalar);
         }
         let json = sonic_rs::to_vec(&value).map_err(|_| DataEditError::WrongType)?;

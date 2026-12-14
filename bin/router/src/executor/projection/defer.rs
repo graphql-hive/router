@@ -2,12 +2,12 @@
 //! atom (`ExecutionProgram::blocks`), so the primary part is the usual writer with those atoms off. This
 //! writer writes one part: the entries whose innermost block goes out in that part. Objects on
 //! the way that an earlier part sent are walked for what this part adds below them. Each object
-//! a fragment applies to (`Layout::anchors`) is announced as a pending part.
+//! a fragment applies to (`ObjectLayout::anchors`) is announced as a pending part.
 
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::operation_filter::PathSegment;
-use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, NO_DUP};
+use crate::executor::projection::plan::layout::{EntryKind, FieldLayout, ObjectLayout, NO_DUP};
 use crate::executor::projection::response::{
     entry_key, explained, failed_places, object_type, put, valid_enum, Change, Found, Patch, W,
 };
@@ -28,7 +28,7 @@ pub enum IncrementalFormat {
 }
 
 /// An object a deferred fragment applies to: one pending part
-pub(crate) struct Instance {
+pub(crate) struct DeferInstance {
     pub(crate) block: u32,
     /// Its path, as JSON array items with a comma before each
     pub(crate) path: Vec<u8>,
@@ -39,9 +39,9 @@ pub(crate) struct Instance {
     rejected_at: Option<PathIndex>,
 }
 
-impl Instance {
+impl DeferInstance {
     /// `[…]`
-    pub(crate) fn path_json(&self, out: &mut Vec<u8>) {
+    pub(crate) fn write_path_json(&self, out: &mut Vec<u8>) {
         out.push(b'[');
         if self.path.len() > 1 {
             out.extend_from_slice(&self.path[1..]);
@@ -56,8 +56,8 @@ pub(crate) struct Failed<'p>(Vec<Found<'p>>);
 
 /// What a written part found: the parts it announced, and the nulls in non-null places and
 /// invalid enum values it wrote
-pub(crate) struct Written<'p> {
-    pub(crate) found: Vec<Instance>,
+pub(crate) struct PartWriteResult<'p> {
+    pub(crate) announced_parts: Vec<DeferInstance>,
     pub(crate) nulls: Vec<Found<'p>>,
 }
 
@@ -68,7 +68,7 @@ pub(crate) fn primary<'p>(
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
-) -> Written<'p> {
+) -> PartWriteResult<'p> {
     let mut w = PartWriter::new(run, rejected, NONE, Vec::new());
     if patches.is_some_and(|p| matches!(p.change, Some(Change::Null))) {
         out.extend_from_slice(b"null");
@@ -112,10 +112,10 @@ pub(crate) fn part<'p>(
     run: &OperationRun<'p, '_>,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
-    at: &Instance,
+    at: &DeferInstance,
     path: &mut Vec<u8>,
     out: &mut Vec<u8>,
-) -> Result<Written<'p>, Failed<'p>> {
+) -> Result<PartWriteResult<'p>, Failed<'p>> {
     let mut buf = std::mem::take(path);
     buf.clear();
     buf.extend_from_slice(&at.path);
@@ -137,19 +137,19 @@ pub(crate) fn part<'p>(
 
 /// A bit per repeated key of an object. More than 64 of them: a bit per key in a vector (rare,
 /// so it allocates)
-struct Dups {
+struct WrittenKeys {
     word: u64,
     wide: Vec<u64>,
 }
 
-impl Dups {
+impl WrittenKeys {
     fn new(dups: u16) -> Self {
         let wide = if dups > 64 {
             vec![0u64; (dups as usize).div_ceil(64)]
         } else {
             Vec::new()
         };
-        Dups { word: 0, wide }
+        WrittenKeys { word: 0, wide }
     }
 
     fn has(&self, d: usize) -> bool {
@@ -172,7 +172,7 @@ impl Dups {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
+enum FieldDelivery {
     /// This part writes it
     Owned,
     /// An earlier part wrote it: an object is walked for what this part adds under it
@@ -187,7 +187,7 @@ struct PartWriter<'r, 'p, 's> {
     /// The part being written, `NONE` for the primary one
     ctx: u32,
     path: Vec<u8>,
-    found: Vec<Instance>,
+    found: Vec<DeferInstance>,
     /// Entries this part wrote so far
     owned: usize,
     nulls: Vec<Found<'p>>,
@@ -218,9 +218,9 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         }
     }
 
-    fn done(self) -> Written<'p> {
-        Written {
-            found: self.found,
+    fn done(self) -> PartWriteResult<'p> {
+        PartWriteResult {
+            announced_parts: self.found,
             nulls: self.nulls,
         }
     }
@@ -275,17 +275,17 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
 
     /// Whether part `o` went out before this one: the primary part, or a part this one is
     /// nested in
-    fn before(&self, o: u32) -> bool {
+    fn is_ancestor_part(&self, candidate_part: u32) -> bool {
         if self.ctx == NONE {
             return false;
         }
-        if o == NONE {
+        if candidate_part == NONE {
             return true;
         }
         let blocks = &self.run.program.blocks;
         let mut b = blocks[self.ctx as usize].parent;
         while b != NONE {
-            if b == o {
+            if b == candidate_part {
                 return true;
             }
             b = blocks[b as usize].parent;
@@ -294,7 +294,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     }
 
     /// The part condition `cond`'s fields go out in, `None` when its variables don't hold
-    fn part_of(&self, cond: u32) -> Option<u32> {
+    fn delivery_part(&self, cond: u32) -> Option<u32> {
         if cond == 0 {
             return Some(NONE);
         }
@@ -310,20 +310,31 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         })
     }
 
-    fn status(&self, e: &Entry, ty: TypeId) -> Status {
+    fn field_delivery(&self, e: &FieldLayout, ty: TypeId) -> FieldDelivery {
         let program = self.run.program;
-        if e.types != 0 && program.guards[e.types as usize].binary_search(&ty).is_err() {
-            return Status::Skip;
+        if e.type_guard != 0
+            && program.guards[e.type_guard as usize]
+                .binary_search(&ty)
+                .is_err()
+        {
+            return FieldDelivery::Skip;
         }
-        match self.part_of(e.cond) {
-            Some(o) if o == self.ctx => Status::Owned,
-            Some(o) if self.before(o) => Status::Sent,
-            _ => Status::Skip,
+        match self.delivery_part(e.cond) {
+            Some(o) if o == self.ctx => FieldDelivery::Owned,
+            Some(o) if self.is_ancestor_part(o) => FieldDelivery::Sent,
+            _ => FieldDelivery::Skip,
         }
     }
 
     /// The fragments in `l` that make parts nested right in this one
-    fn announce(&mut self, l: &Layout, layout: u32, ty: TypeId, first: u32, at: Option<PathIndex>) {
+    fn announce(
+        &mut self,
+        l: &ObjectLayout,
+        layout: u32,
+        ty: TypeId,
+        first: u32,
+        at: Option<PathIndex>,
+    ) {
         let program = self.run.program;
         let s = &self.run.buffers;
         for a in l.anchors.iter() {
@@ -348,7 +359,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 i.block == b && i.first == first && i.path == self.path && i.layout == layout
             });
             if parent == self.ctx && !dup {
-                self.found.push(Instance {
+                self.found.push(DeferInstance {
                     block: b,
                     path: self.path.clone(),
                     layout,
@@ -377,7 +388,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         out: &mut Vec<u8>,
     ) -> W {
         let program: &'p crate::fast_exec::program::ExecutionProgram = self.run.program;
-        let l: &'p Layout = &program.layouts[layout as usize];
+        let l: &'p ObjectLayout = &program.layouts[layout as usize];
         let mark = out.len();
         let found_mark = self.found.len();
         if !l.anchors.is_empty() {
@@ -391,33 +402,37 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
             _ => None,
         };
         // keys an earlier part wrote at some place, and keys written here
-        let mut sent = Dups::new(l.dups);
-        let mut written = Dups::new(l.dups);
+        let mut sent = WrittenKeys::new(l.duplicate_slot_count);
+        let mut written = WrittenKeys::new(l.duplicate_slot_count);
         let mut dirty = false;
-        if self.ctx != NONE && l.dups > 0 {
+        if self.ctx != NONE && l.duplicate_slot_count > 0 {
             // only what an earlier part has for sure: no type condition or variable on it
-            for e in l.entries.iter().filter(|e| e.dup != NO_DUP && e.types == 0) {
+            for e in l
+                .entries
+                .iter()
+                .filter(|e| e.duplicate_slot != NO_DUP && e.type_guard == 0)
+            {
                 let plain = program.conds[e.cond as usize]
                     .iter()
                     .all(|a| a.0 >= DEFER_ATOM);
-                if plain && self.status(e, ty) == Status::Sent {
-                    sent.set(e.dup as usize);
+                if plain && self.field_delivery(e, ty) == FieldDelivery::Sent {
+                    sent.set(e.duplicate_slot as usize);
                 }
             }
         }
         for (n, e) in l.entries.iter().enumerate() {
-            let status = self.status(e, ty);
-            if status == Status::Skip {
+            let status = self.field_delivery(e, ty);
+            if status == FieldDelivery::Skip {
                 continue;
             }
-            if e.dup != NO_DUP {
-                let d = e.dup as usize;
-                if status == Status::Owned && sent.has(d) || written.has(d) {
+            if e.duplicate_slot != NO_DUP {
+                let d = e.duplicate_slot as usize;
+                if status == FieldDelivery::Owned && sent.has(d) || written.has(d) {
                     continue;
                 }
                 written.set(d);
             }
-            if status == Status::Sent && e.kind != EntryKind::Object {
+            if status == FieldDelivery::Sent && e.kind != EntryKind::Object {
                 continue;
             }
             let key_mark = out.len();
@@ -433,10 +448,10 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 self.owned += 1;
                 continue;
             }
-            let mut cell = if e.field == NO_FIELD {
+            let mut cell = if e.cell_index == NO_FIELD {
                 Cell::Missing
             } else {
-                self.run.arena.cells[(first + e.field as u32) as usize]
+                self.run.arena.cells[(first + e.cell_index as u32) as usize]
             };
             let mut below = None;
             let mut forced = false;
@@ -460,7 +475,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                         forced = true;
                     }
                     // only scalars change, an earlier part's aren't written again
-                    Some(Change::Json(json)) if status == Status::Owned => {
+                    Some(Change::Json(json)) if status == FieldDelivery::Owned => {
                         out.extend_from_slice(json);
                         self.owned += 1;
                         continue;
@@ -477,7 +492,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 e,
                 cell,
                 0,
-                status == Status::Sent,
+                status == FieldDelivery::Sent,
                 below,
                 changed,
                 depth + 1,
@@ -494,7 +509,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 dirty = true;
             }
             match status {
-                Status::Owned => self.owned += 1,
+                FieldDelivery::Owned => self.owned += 1,
                 // nothing of this part under it
                 _ if self.owned == before => out.truncate(key_mark),
                 _ => {}
@@ -519,7 +534,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     #[allow(clippy::too_many_arguments)]
     fn value<const CHANGED: bool>(
         &mut self,
-        e: &Entry,
+        e: &FieldLayout,
         cell: Cell,
         level: u8,
         sent: bool,
@@ -528,7 +543,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         depth: u16,
         out: &mut Vec<u8>,
     ) -> W {
-        let non_null = !sent && e.non_null & (1 << level) != 0;
+        let non_null = !sent && e.non_null_mask & (1 << level) != 0;
         // a null written here, `below` when it came up from under it: a nullable place still
         // has errors under it then
         let null = |out: &mut Vec<u8>, below: bool| {
@@ -547,7 +562,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         };
         match cell {
             Cell::Missing | Cell::Null => start(self, out),
-            Cell::List { start: first, len } if level < e.depth => {
+            Cell::List { start: first, len } if level < e.list_depth => {
                 let mark = out.len();
                 let mut dirty = false;
                 out.push(b'[');
@@ -595,7 +610,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     W::Clean
                 }
             }
-            _ if level < e.depth => start(self, out),
+            _ if level < e.list_depth => start(self, out),
             Cell::Object { class, first } if e.kind == EntryKind::Object => {
                 let Some((layout, ty)) = object_type(self.run, e, class, first) else {
                     return start(self, out);
@@ -618,7 +633,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                     null(out, true)
                 }
             }
-            Cell::Raw(span) if e.kind == EntryKind::Scalar && level == e.depth => {
+            Cell::Raw(span) if e.kind == EntryKind::Scalar && level == e.list_depth => {
                 put(out, self.run.arena.json(span));
                 W::Clean
             }
@@ -641,7 +656,7 @@ const NULL_ERROR: &str = "Cannot return null for non-nullable field.";
 /// An announced part that hasn't gone out, with the errors that go with it
 struct Pending {
     id: u32,
-    at: Instance,
+    at: DeferInstance,
     errors: Vec<GraphQLError>,
 }
 
@@ -874,7 +889,7 @@ impl<'a> Incremental<'a> {
     }
 
     /// Gives the parts one written part found their ids, a fragment's objects together
-    fn announce(&mut self, mut found: Vec<Instance>) {
+    fn announce(&mut self, mut found: Vec<DeferInstance>) {
         found.sort_by_key(|i| i.block);
         for at in found {
             self.pending.push(Pending {
@@ -898,9 +913,9 @@ impl<'a> Incremental<'a> {
                 let Some(l) = layout else { break };
                 let found = program.layouts[l as usize].entries.iter().find(|e| {
                     entry_key(e) == key
-                        && match w.part_of(e.cond) {
+                        && match w.delivery_part(e.cond) {
                             Some(o) if o == part => true,
-                            Some(o) => w.before(o) && e.kind == EntryKind::Object,
+                            Some(o) => w.is_ancestor_part(o) && e.kind == EntryKind::Object,
                             None => false,
                         }
                 });
@@ -917,7 +932,7 @@ impl<'a> Incremental<'a> {
 
     /// How much of `error`'s path pending part `p` has, `None` when the path doesn't go
     /// through its object
-    fn matched(run: &OperationRun, p: &Instance, error: &GraphQLError) -> Option<usize> {
+    fn matched(run: &OperationRun, p: &DeferInstance, error: &GraphQLError) -> Option<usize> {
         let path = error_path(error)?;
         let own = p.path_values();
         let same = |a: &Seg, b: &Seg| match (a, b) {
@@ -962,7 +977,7 @@ impl<'a> Incremental<'a> {
         let Some(hooks) = hooks else {
             let written = primary(run, self.rejected, None, &mut body);
             let nulls = self.null_errors(run, written.nulls, &[&errors]);
-            self.announce(written.found);
+            self.announce(written.announced_parts);
             let mut errors = errors;
             errors.append(&mut self.orphans(run));
             let mut errors = self.route(run, errors);
@@ -1000,7 +1015,7 @@ impl<'a> Incremental<'a> {
         self.patches = patches;
         let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
         let nulls = self.null_errors(run, written.nulls, &[&errors, &later]);
-        self.announce(written.found);
+        self.announce(written.announced_parts);
         // a later part's error whose object a plugin nulled stays here, like errors under a
         // null do. Those and null errors didn't go through the hooks: `on_graphql_error` then
         let mut later = later;
@@ -1155,7 +1170,7 @@ impl<'a> Incremental<'a> {
                     let nulls = self.null_errors(run, written.nulls, &[&p.errors]);
                     p.errors.extend(nulls);
                     let first_child = self.pending.len();
-                    self.announce(written.found);
+                    self.announce(written.announced_parts);
                     // errors on what a nested part delivers go with that part
                     let mut kept = Vec::new();
                     for mut error in std::mem::take(&mut p.errors) {
@@ -1239,7 +1254,7 @@ impl<'a> Incremental<'a> {
                     let written = data.as_ref().map_or(&b"null"[..], |r| &datas[r.clone()]);
                     body.extend_from_slice(written);
                     body.extend_from_slice(b",\"path\":");
-                    p.at.path_json(&mut body);
+                    p.at.write_path_json(&mut body);
                     write_label(run.program, &p.at, &mut body);
                     if data.is_none() {
                         write_null_errors(&p.at, &p.errors, &mut body);
@@ -1320,7 +1335,7 @@ impl<'a> Incremental<'a> {
                         body.push(b',');
                     }
                     body.extend_from_slice(b"{\"data\":null,\"path\":");
-                    p.at.path_json(&mut body);
+                    p.at.write_path_json(&mut body);
                     write_label(program, &p.at, &mut body);
                     write_failed(&mut body, &p.errors, error);
                     body.push(b'}');
@@ -1335,10 +1350,10 @@ impl<'a> Incremental<'a> {
     }
 }
 
-impl Instance {
+impl DeferInstance {
     fn path_values(&self) -> Vec<Seg> {
         let mut json = Vec::new();
-        self.path_json(&mut json);
+        self.write_path_json(&mut json);
         sonic_rs::from_slice(&json).unwrap_or_default()
     }
 }
@@ -1376,7 +1391,7 @@ fn write_pending(run: &OperationRun, pending: &[Pending], out: &mut Vec<u8>) {
         }
         write_id(out, p.id);
         out.extend_from_slice(b",\"path\":");
-        p.at.path_json(out);
+        p.at.write_path_json(out);
         write_label(run.program, &p.at, out);
         out.push(b'}');
     }
@@ -1410,18 +1425,18 @@ fn write_errors(out: &mut Vec<u8>, errors: &[GraphQLError]) {
 }
 
 /// The errors of a part that went null, a generic one when it has none of its own
-fn write_null_errors(i: &Instance, errors: &[GraphQLError], out: &mut Vec<u8>) {
+fn write_null_errors(i: &DeferInstance, errors: &[GraphQLError], out: &mut Vec<u8>) {
     if !errors.is_empty() {
         return write_errors(out, errors);
     }
     out.extend_from_slice(b",\"errors\":[{\"message\":");
     json_string(out, NULL_ERROR);
     out.extend_from_slice(b",\"path\":");
-    i.path_json(out);
+    i.write_path_json(out);
     out.extend_from_slice(b"}]");
 }
 
-fn write_label(program: &ExecutionProgram, i: &Instance, out: &mut Vec<u8>) {
+fn write_label(program: &ExecutionProgram, i: &DeferInstance, out: &mut Vec<u8>) {
     if let Some(label) = &program.blocks[i.block as usize].label {
         out.extend_from_slice(b",\"label\":");
         json_string(out, label);
