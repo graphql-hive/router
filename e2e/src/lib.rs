@@ -45,6 +45,8 @@ mod error_handling;
 #[cfg(test)]
 mod error_masking;
 #[cfg(test)]
+mod events;
+#[cfg(test)]
 mod extensions_propagation;
 #[cfg(test)]
 mod fetch_scheduling;
