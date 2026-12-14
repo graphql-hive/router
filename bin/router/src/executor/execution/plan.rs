@@ -370,6 +370,9 @@ impl<'p, 's> OperationRun<'p, 's> {
                     None => v.default_bool.unwrap_or(false),
                 }),
         );
+        if !self.program.blocks.is_empty() {
+            defer_null_is_true(&self.program.blocks, &s.var_spans, variables, &mut s.values);
+        }
         // the router's own, from the client's
         for (i, v) in self.program.vars.iter().enumerate() {
             if let Some(atoms) = &v.none_of {
@@ -1427,6 +1430,24 @@ impl<'p, 's> OperationRun<'p, 's> {
 
 /// The objects in `cell`, lists flattened, into `out`
 #[inline]
+/// `@defer(if: $d)` with `"d": null` defers, like a missing `if` (its default is `true`):
+/// fetch conditions read `$d` as true then, the same as the deferral does
+#[cold]
+fn defer_null_is_true(
+    blocks: &[crate::fast_exec::program::DeferBlock],
+    spans: &[Option<(u32, u32)>],
+    variables: &[u8],
+    values: &mut [bool],
+) {
+    for v in blocks.iter().filter_map(|b| b.var) {
+        if let Some((a, z)) = spans[v as usize] {
+            if &variables[a as usize..z as usize] == b"null" {
+                values[v as usize] = true;
+            }
+        }
+    }
+}
+
 fn flatten(arena: &Arena, cell: Cell, out: &mut Vec<Cell>) {
     match cell {
         Cell::Object { .. } => out.push(cell),

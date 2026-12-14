@@ -314,3 +314,13 @@ async fn include_false_drops_the_deferred_fragment() {
     accounts: query($_v0:ID!){user(id:$_v0){name}} {"_v0":"1"}
     "#);
 }
+
+/// `"d": null` defers like `true` (the default of `if`): the fragment's fields are fetched
+/// for the deferred part, not in the primary one
+#[ntex::test]
+async fn null_if_defers_like_true() {
+    let query = r#"query ($d: Boolean) { me { id ... @defer(if: $d) { name reviews { id product { upc shippingEstimate } } } } }"#;
+    let null = demo().await.send(query, Some(json!({ "d": null }))).await;
+    let yes = demo().await.send(query, Some(json!({ "d": true }))).await;
+    assert_eq!(null.text, yes.text);
+}
