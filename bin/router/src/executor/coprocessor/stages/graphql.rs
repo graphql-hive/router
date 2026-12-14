@@ -7,8 +7,8 @@ use crate::config::coprocessor::{
 };
 use crate::vrl::expressions::url_to_vrl_value;
 use crate::vrl::expressions::BooleanOrProgram;
-use ntex::http::body::{Body, ResponseBody};
-use ntex::web;
+use ntex::http::{HeaderMap, StatusCode};
+use ntex::util::Bytes;
 
 use crate::executor::coprocessor::error::CoprocessorError;
 use crate::executor::coprocessor::protocol::COPROCESSOR_VERSION;
@@ -20,6 +20,7 @@ use crate::executor::coprocessor::stage::{
 use crate::executor::execution::client_request_details::ntex_header_map_to_vrl_value;
 use crate::executor::plugins::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::request_context::{SelectedRequestContext, SharedRequestContext};
+use crate::pipeline::request_view::RequestView;
 
 pub struct GraphqlRequestStage {
     condition: Option<BooleanOrProgram>,
@@ -42,9 +43,21 @@ pub struct GraphqlRequestInput<'a> {
     sdl: Option<&'a str>,
 }
 
+/// The parts of a GraphQL response the `graphql.response` stage reads and changes.
+///
+/// The stage works on these rather than on the ntex response, which isn't `Send`, so
+/// operations executed in-process can run the stage too.
+pub struct GraphqlResponseParts {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    /// `None` for a streamed body, which isn't sent to the coprocessor. A body the
+    /// coprocessor returns replaces it.
+    pub body: Option<Bytes>,
+}
+
 pub struct GraphqlResponseInput<'a> {
-    pub(crate) response: web::HttpResponse,
-    request: &'a web::HttpRequest,
+    pub(crate) response: GraphqlResponseParts,
+    request: RequestView<'a>,
     sdl: Option<&'a str>,
 }
 
@@ -129,8 +142,8 @@ impl<'a> GraphqlAnalysisInput<'a> {
 
 impl<'a> GraphqlResponseInput<'a> {
     pub fn new(
-        response: web::HttpResponse,
-        request: &'a web::HttpRequest,
+        response: GraphqlResponseParts,
+        request: RequestView<'a>,
         sdl: Option<&'a str>,
     ) -> Self {
         Self {
@@ -321,17 +334,17 @@ impl Stage for GraphqlResponseStage {
         evaluate_condition(self.condition.as_ref(), |hints| {
             hints.context_builder(|root| {
                 root.insert_object("request", |req| {
-                    req.insert_lazy("method", || input.request.method().as_str().into())
+                    req.insert_lazy("method", || input.request.method.as_str().into())
                         .insert_lazy("headers", || {
-                            ntex_header_map_to_vrl_value(input.request.headers())
+                            ntex_header_map_to_vrl_value(input.request.headers)
                         })
-                        .insert_lazy("url", || url_to_vrl_value(input.request.uri()));
+                        .insert_lazy("url", || url_to_vrl_value(input.request.uri));
                 });
                 root.insert_object("response", |res| {
                     res.insert_lazy("headers", || {
-                        ntex_header_map_to_vrl_value(input.response.headers())
+                        ntex_header_map_to_vrl_value(&input.response.headers)
                     })
-                    .insert_lazy("status_code", || input.response.status().as_u16().into());
+                    .insert_lazy("status_code", || input.response.status.as_u16().into());
                 });
             })
         })
@@ -349,13 +362,13 @@ impl Stage for GraphqlResponseStage {
             Some(context.snapshot()?)
         };
         let body = if self.include.body {
-            match input.response.body() {
-                ResponseBody::Body(Body::Bytes(bytes)) => Some(
+            match &input.response.body {
+                Some(bytes) => Some(
                     CoprocessorRequestBody::from(bytes)
                         .try_to_utf8(Self::STAGE_NAME)?
                         .into(),
                 ),
-                _ => None,
+                None => None,
             }
         } else {
             None
@@ -368,7 +381,7 @@ impl Stage for GraphqlResponseStage {
             headers: self
                 .include
                 .headers
-                .then(|| HeaderMapJsonRef(input.response.headers())),
+                .then_some(HeaderMapJsonRef(&input.response.headers)),
             body,
             context: context_snapshot
                 .as_ref()
@@ -376,7 +389,7 @@ impl Stage for GraphqlResponseStage {
             status_code: self
                 .include
                 .status_code
-                .then_some(input.response.status().as_u16()),
+                .then_some(input.response.status.as_u16()),
             sdl: self.include.sdl.then_some(input.sdl).flatten(),
         };
 
@@ -393,19 +406,12 @@ impl Stage for GraphqlResponseStage {
     ) -> Result<(), CoprocessorError> {
         // GraphQL response stage mutates headers and body only. The status property is controlled by break.
         if let Some(headers) = parsed.headers {
-            headers.replace_into(input.response.headers_mut())?;
+            headers.replace_into(&mut input.response.headers)?;
         }
 
         if let Some(body) = parsed.body {
             let body = Self::parse_json_body(&body)?;
-            let new_body = ntex::http::body::Body::Bytes(
-                CoprocessorResponseBody::from(body).into_ntex_bytes(),
-            );
-            input.response = std::mem::replace(
-                &mut input.response,
-                web::HttpResponse::new(ntex::http::StatusCode::OK),
-            )
-            .set_body(new_body);
+            input.response.body = Some(CoprocessorResponseBody::from(body).into_ntex_bytes());
         }
 
         Ok(())

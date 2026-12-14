@@ -8,14 +8,13 @@ use crate::executor::hooks::on_graphql_params::{
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
-use crate::executor::request_context::RequestContextExt;
+use crate::executor::request_context::SharedRequestContext;
 use crate::telemetry::logging::targets;
 use crate::telemetry::metrics::Metrics;
 use crate::utils::MapAccessSerdeExt;
 use http::{header::CONTENT_TYPE, Method};
 use ntex::util::Bytes;
 use ntex::web::types::Query;
-use ntex::web::HttpRequest;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use std::sync::Arc;
 use tracing::{debug, warn};
@@ -28,6 +27,7 @@ use crate::pipeline::persisted_documents::extract::{
 use crate::pipeline::persisted_documents::resolve::PersistedDocumentResolveInput;
 use crate::pipeline::persisted_documents::types::{ClientIdentity, PersistedDocumentId};
 use crate::pipeline::persisted_documents::PersistedDocumentsRuntime;
+use crate::pipeline::request_view::RequestView;
 use crate::schema_state::SelectedSupergraph;
 use crate::shared_state::RouterSharedState;
 
@@ -306,7 +306,8 @@ pub enum OperationPreparationResult {
 }
 
 pub struct OperationPreparation<'a, 'p> {
-    req: &'a HttpRequest,
+    request: RequestView<'a>,
+    request_context: &'a SharedRequestContext,
     persisted_documents_runtime: &'a PersistedDocumentsRuntime,
     plugin_req_state: &'p Option<PluginRequestState<'a>>,
     body: Bytes,
@@ -318,8 +319,10 @@ pub struct OperationPreparation<'a, 'p> {
 
 impl<'a, 'p> OperationPreparation<'a, 'p> {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub async fn prepare_http(
-        req: &'a HttpRequest,
+        request: RequestView<'a>,
+        request_context: &'a SharedRequestContext,
         shared_state: &'a Arc<RouterSharedState>,
         supergraph: &'a SelectedSupergraph,
         plugin_req_state: &'p Option<PluginRequestState<'a>>,
@@ -328,7 +331,8 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
         client_version: Option<&'a str>,
     ) -> Result<OperationPreparationResult, PipelineError> {
         Self {
-            req,
+            request,
+            request_context,
             persisted_documents_runtime: &supergraph.runtime.persisted_documents,
             plugin_req_state,
             body,
@@ -344,21 +348,31 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
             },
             metrics: shared_state.telemetry_context.metrics.clone(),
         }
-        .extract_and_resolve(None)
+        .extract_and_resolve(None, None)
         .await
     }
 
-    pub async fn prepare_websocket(
-        req: &'a HttpRequest,
+    /// Prepares an operation whose GraphQL params arrived without an HTTP body, like a
+    /// WebSocket subscribe message or an in-process call.
+    ///
+    /// `document_id` is the persisted document the caller asks for, when it names one
+    /// itself. The configured selectors don't apply to it: they say where an HTTP request
+    /// carries the id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_with_params(
+        request: RequestView<'a>,
+        request_context: &'a SharedRequestContext,
         shared_state: &'a Arc<RouterSharedState>,
         supergraph: &'a SelectedSupergraph,
         plugin_req_state: &'p Option<PluginRequestState<'a>>,
         graphql_params: GraphQLParams,
+        document_id: Option<PersistedDocumentId>,
         client_name: Option<&'a str>,
         client_version: Option<&'a str>,
     ) -> Result<OperationPreparationResult, PipelineError> {
         Self {
-            req,
+            request,
+            request_context,
             persisted_documents_runtime: &supergraph.runtime.persisted_documents,
             plugin_req_state,
             body: Bytes::new(),
@@ -374,7 +388,7 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
             },
             metrics: shared_state.telemetry_context.metrics.clone(),
         }
-        .extract_and_resolve(Some(graphql_params))
+        .extract_and_resolve(Some(graphql_params), document_id)
         .await
     }
 }
@@ -383,6 +397,7 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
     async fn extract_and_resolve(
         mut self,
         mut graphql_params: Option<GraphQLParams>,
+        document_id: Option<PersistedDocumentId>,
     ) -> Result<OperationPreparationResult, PipelineError> {
         let mut graphql_params_end_callbacks = Vec::new();
 
@@ -416,7 +431,7 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
             self.body = deserialization_payload.body;
         }
 
-        let mut operation = self.decode_or_use_graphql_params(graphql_params)?;
+        let mut operation = self.decode_or_use_graphql_params(graphql_params, document_id)?;
 
         if self.persisted_documents_enabled && operation.resolved_document_id.is_none() {
             self.metrics.persisted_documents.record_missing_id();
@@ -429,8 +444,8 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
             debug!(
                 target: targets::PERSISTED_DOCUMENTS,
                 event = "persisted_documents.missing_id_request",
-                method = %self.req.method(),
-                path = %self.req.uri().path(),
+                method = %self.request.method,
+                path = %self.request.uri.path(),
                 operation_name = operation.graphql_params.operation_name.as_deref().unwrap_or(""),
                 operation_body = operation.graphql_params.query.as_deref().unwrap_or(""),
                 client_name = self.client_identity.name.unwrap_or(""),
@@ -477,31 +492,43 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
     fn decode_or_use_graphql_params(
         &self,
         graphql_params_override: Option<GraphQLParams>,
+        document_id: Option<PersistedDocumentId>,
     ) -> Result<PreparedOperation, PipelineError> {
         if let Some(graphql_params) = graphql_params_override {
+            if document_id.is_some() {
+                // the caller named the document, so there's nothing to look for
+                return Ok(PreparedOperation {
+                    graphql_params,
+                    resolved_document_id: document_id,
+                });
+            }
+
             return Ok(PreparedOperation::from_graphql_params(
                 graphql_params,
                 &self.persisted_documents_runtime.document_id_resolver,
-                self.req.into(),
+                self.request.into(),
                 None,
                 None,
             ));
         }
 
-        match *self.req.method() {
+        match *self.request.method {
             Method::GET => self.decode_get(),
             Method::POST => self.decode_post(),
             _ => {
-                warn!(target: targets::HTTP_SERVER, method = ?self.req.method(), "unsupported HTTP method");
+                warn!(target: targets::HTTP_SERVER, method = ?self.request.method, "unsupported HTTP method");
 
-                Err(ClientPipelineError::UnsupportedHttpMethod(self.req.method().to_owned()).into())
+                Err(
+                    ClientPipelineError::UnsupportedHttpMethod(self.request.method.to_owned())
+                        .into(),
+                )
             }
         }
     }
 
     #[inline]
     fn decode_get(&self) -> Result<PreparedOperation, PipelineError> {
-        let query_params_str = self.req.uri().query().map(|q| q.as_str());
+        let query_params_str = self.request.uri.query().map(|q| q.as_str());
         let query_params = if let Some(q) = query_params_str {
             Query::<GraphQLGetInput>::from_query(q)?.0
         } else {
@@ -512,13 +539,13 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
         PreparedOperation::from_get(
             query_params,
             &self.persisted_documents_runtime.document_id_resolver,
-            self.req.into(),
+            self.request.into(),
         )
     }
 
     #[inline]
     fn decode_post(&self) -> Result<PreparedOperation, PipelineError> {
-        match self.req.headers().get(CONTENT_TYPE) {
+        match self.request.headers.get(CONTENT_TYPE) {
             Some(value) => {
                 let content_type_str = value
                     .to_str()
@@ -559,7 +586,7 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
         Ok(PreparedOperation::from_post(
             post_input,
             &self.persisted_documents_runtime.document_id_resolver,
-            self.req.into(),
+            self.request.into(),
         ))
     }
 
@@ -575,17 +602,13 @@ impl<'a, 'p> OperationPreparation<'a, 'p> {
             return Ok(());
         }
 
-        let require_id = self.persisted_documents_runtime.require_id(self.req)?;
+        let require_id = self.persisted_documents_runtime.require_id(self.request)?;
         if require_id {
             let skip_enforcement = self
-                .req
-                .read_request_context()
+                .request_context
+                .read_lock()
                 .ok()
-                .and_then(|ctx| {
-                    ctx.read_lock()
-                        .ok()
-                        .and_then(|guard| guard.persisted_documents.skip_enforcement)
-                })
+                .and_then(|guard| guard.persisted_documents.skip_enforcement)
                 // If the read_lock() fails to be acquired,
                 // treat it as skip_enforcement = false, to avoid failing the request.
                 // When skip_enforcement is None, treat it as `false`.
@@ -710,6 +733,7 @@ mod tests {
     #[ntex::test]
     async fn resolves_query_from_persisted_document_id() {
         let req = request();
+        let request_context = SharedRequestContext::default();
         let resolver = Arc::new(document_id_resolver());
         let persisted_resolver: Arc<dyn PersistedDocumentResolver> = Arc::new(StaticResolver {
             document: Arc::<str>::from("query { me { id } }"),
@@ -721,7 +745,8 @@ mod tests {
         };
         let plugin_req_state: Option<PluginRequestState<'_>> = None;
         let prep = OperationPreparation {
-            req: &req,
+            request: (&req).into(),
+            request_context: &request_context,
             persisted_documents_runtime: &persisted_documents_runtime,
             plugin_req_state: &plugin_req_state,
             body: Bytes::new(),
@@ -769,6 +794,7 @@ mod tests {
     #[test]
     fn require_id_enabled_drops_query_and_keeps_id() {
         let req = request();
+        let request_context = SharedRequestContext::default();
         let resolver = Arc::new(document_id_resolver());
         let persisted_documents_runtime = PersistedDocumentsRuntime {
             document_id_resolver: resolver,
@@ -777,7 +803,8 @@ mod tests {
         };
         let plugin_req_state: Option<PluginRequestState<'_>> = None;
         let prep = OperationPreparation {
-            req: &req,
+            request: (&req).into(),
+            request_context: &request_context,
             persisted_documents_runtime: &persisted_documents_runtime,
             plugin_req_state: &plugin_req_state,
             body: Bytes::new(),
@@ -798,6 +825,7 @@ mod tests {
     #[test]
     fn require_id_enabled_without_id_returns_required_error() {
         let req = request();
+        let request_context = SharedRequestContext::default();
         let resolver = Arc::new(document_id_resolver());
         let persisted_documents_runtime = PersistedDocumentsRuntime {
             document_id_resolver: resolver,
@@ -806,7 +834,8 @@ mod tests {
         };
         let plugin_req_state: Option<PluginRequestState<'_>> = None;
         let prep = OperationPreparation {
-            req: &req,
+            request: (&req).into(),
+            request_context: &request_context,
             persisted_documents_runtime: &persisted_documents_runtime,
             plugin_req_state: &plugin_req_state,
             body: Bytes::new(),
@@ -830,6 +859,7 @@ mod tests {
     #[test]
     fn require_id_disabled_query_wins_and_drops_id() {
         let req = request();
+        let request_context = SharedRequestContext::default();
         let resolver = Arc::new(document_id_resolver());
         let persisted_documents_runtime = PersistedDocumentsRuntime {
             document_id_resolver: resolver,
@@ -838,7 +868,8 @@ mod tests {
         };
         let plugin_req_state: Option<PluginRequestState<'_>> = None;
         let prep = OperationPreparation {
-            req: &req,
+            request: (&req).into(),
+            request_context: &request_context,
             persisted_documents_runtime: &persisted_documents_runtime,
             plugin_req_state: &plugin_req_state,
             body: Bytes::new(),
@@ -859,6 +890,7 @@ mod tests {
     #[test]
     fn persisted_documents_disabled_always_drops_id() {
         let req = request();
+        let request_context = SharedRequestContext::default();
         let resolver = Arc::new(document_id_resolver());
         let persisted_documents_runtime = PersistedDocumentsRuntime {
             document_id_resolver: resolver,
@@ -867,7 +899,8 @@ mod tests {
         };
         let plugin_req_state: Option<PluginRequestState<'_>> = None;
         let prep = OperationPreparation {
-            req: &req,
+            request: (&req).into(),
+            request_context: &request_context,
             persisted_documents_runtime: &persisted_documents_runtime,
             plugin_req_state: &plugin_req_state,
             body: Bytes::new(),
@@ -888,6 +921,7 @@ mod tests {
     #[test]
     fn query_missing_with_require_id_disabled_keeps_persisted_id() {
         let req = request();
+        let request_context = SharedRequestContext::default();
         let resolver = Arc::new(document_id_resolver());
         let persisted_documents_runtime = PersistedDocumentsRuntime {
             document_id_resolver: resolver,
@@ -896,7 +930,8 @@ mod tests {
         };
         let plugin_req_state: Option<PluginRequestState<'_>> = None;
         let prep = OperationPreparation {
-            req: &req,
+            request: (&req).into(),
+            request_context: &request_context,
             persisted_documents_runtime: &persisted_documents_runtime,
             plugin_req_state: &plugin_req_state,
             body: Bytes::new(),
@@ -935,10 +970,11 @@ mod tests {
             plugins: Arc::new(Vec::new()),
             router_http_request: (&req).into(),
             context: Arc::new(PluginContext::default()),
-            request_context,
+            request_context: request_context.clone(),
         });
         let prep = OperationPreparation {
-            req: &req,
+            request: (&req).into(),
+            request_context: &request_context,
             persisted_documents_runtime: &persisted_documents_runtime,
             plugin_req_state: &plugin_req_state,
             body: Bytes::new(),
@@ -977,7 +1013,8 @@ mod tests {
         req.write_request_context(request_context.clone());
         let plugin_req_state: Option<PluginRequestState<'_>> = None;
         let prep = OperationPreparation {
-            req: &req,
+            request: (&req).into(),
+            request_context: &request_context,
             persisted_documents_runtime: &persisted_documents_runtime,
             plugin_req_state: &plugin_req_state,
             body: Bytes::new(),

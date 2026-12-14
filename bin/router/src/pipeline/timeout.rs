@@ -31,3 +31,24 @@ pub async fn handle_timeout<TFuture: Future<Output = Result<web::HttpResponse, P
         Either::Right(res) => res,
     }
 }
+
+/// Like [`handle_timeout`], on Tokio's timer instead of ntex's, so the returned future is
+/// `Send` when `res_fut` is. For operations executed off the ntex runtime.
+#[inline]
+pub async fn handle_timeout_on_tokio<
+    TFuture: Future<Output = Result<web::HttpResponse, PipelineError>>,
+>(
+    res_fut: TFuture,
+    shared_state: &RouterSharedState,
+) -> TFuture::Output {
+    let timeout = shared_state
+        .router_config
+        .traffic_shaping
+        .router
+        .request_timeout;
+
+    match tokio::time::timeout(timeout, res_fut).await {
+        Ok(res) => res,
+        Err(_) => Err(ClientPipelineError::TimeoutError.into()),
+    }
+}

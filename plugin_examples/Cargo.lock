@@ -2116,6 +2116,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "embedded-axum-example"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "hive-router",
+ "http",
+ "serde",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ena"
 version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

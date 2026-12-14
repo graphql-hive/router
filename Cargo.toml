@@ -74,7 +74,7 @@ ntex-server = { version = "=4.6.3" }
 ntex-service = { version = "=5.10.1" }
 ntex-tls = { version = "=4.9.0" }
 ntex-util = { version = "=4.11.1" }
-tonic = { version = "0.14.6", features = ["tls-aws-lc"] }
+tonic = { version = "0.14.6" }
 reqwest = { version = "0.12.23", default-features = false, features = ["http2", "rustls-tls"] }
 reqwest-retry = "0.8.0"
 reqwest-middleware = "0.4.2"
@@ -87,7 +87,8 @@ ahash = "0.8.12"
 arc-swap = "1.7.1"
 anyhow = "1.0.100"
 moka = { version = "0.12.11", features = ["future", "sync"] }
-hyper-rustls = { version = "0.27.7", features = ["http1", "http2"] }
+# its defaults, without the crypto backend: `hive-router`'s `aws-lc-rs` and `ring` features pick it
+hyper-rustls = { version = "0.27.7", default-features = false, features = ["http1", "http2", "native-tokio", "tls12", "logging"] }
 combine = "4.6.6"
 strum = { version = "0.28.0", features = ["derive"] }
 mockito = "1.7.0"
@@ -105,14 +106,14 @@ opentelemetry = "0.32.0"
 opentelemetry_sdk = "0.32.1"
 opentelemetry-prometheus = "0.32.0"
 prometheus = "0.14.0"
-opentelemetry-http = { version = "0.31.0", default-features = false, features = ["internal-logs", "reqwest", "reqwest-rustls"]}
-opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["reqwest-client", "reqwest-rustls", "http-proto", "internal-logs", "logs", "metrics", "trace"] }
+opentelemetry-http = { version = "0.31.0", default-features = false, features = ["internal-logs", "reqwest"]}
+opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["reqwest-client", "http-proto", "internal-logs", "logs", "metrics", "trace"] }
 opentelemetry-proto = "0.32.0"
 prost = "0.14.2"
 opentelemetry-stdout = "0.32.0"
 opentelemetry-appender-tracing = "0.32.0"
 opentelemetry-jaeger-propagator = "0.32.0"
-opentelemetry-zipkin = { version = "0.32.0", default-features = false, features=["reqwest-rustls", "reqwest-client"] }
+opentelemetry-zipkin = { version = "0.32.0", default-features = false, features=["reqwest-client"] }
 tracing = { version = "0.1.44", features = ["release_max_level_debug", "max_level_trace"] }
 tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { version = "0.3.22", features = [
@@ -124,4 +125,4 @@ tracing-tree = "0.4.0"
 tracing-appender = "0.2.5"
 
 # Storage
-object_store = { version = "0.14.2", features = ["aws"] }
+object_store = { version = "0.14.2", features = ["aws-base", "reqwest"] }

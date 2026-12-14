@@ -467,6 +467,11 @@ impl SubgraphExecutorMap {
                         // the configured WebSocket executor initializes a pooled connection when
                         // reuse is enabled, or creates a dedicated connection for this operation
                         // when reuse is disabled
+                        //
+                        // it spawns on the ntex runtime, which an in-process operation doesn't
+                        // run on: `reject_websocket_execution` in `schema_state.rs` refuses a
+                        // supergraph that can get here in-process, and resolves subgraphs with
+                        // the same two lookups as above, so keep them in step
                         executor =
                             self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
                     }

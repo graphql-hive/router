@@ -426,17 +426,23 @@ mod tests {
 
 #[inline]
 pub fn request_details_from_ntex_request(req: &ntex::web::HttpRequest) -> RequestDetails {
-    let mut headers = Vec::with_capacity(req.headers().len());
-    for (name, value) in req.headers().iter() {
+    request_details_from_view(req.into())
+}
+
+pub fn request_details_from_view(
+    request: crate::pipeline::request_view::RequestView<'_>,
+) -> RequestDetails {
+    let mut headers = Vec::with_capacity(request.headers.len());
+    for (name, value) in request.headers.iter() {
         if let Ok(val_str) = value.to_str() {
             headers.push((name.to_string(), val_str.to_string()));
         }
     }
 
     RequestDetails {
-        method: req.method().clone(),
+        method: request.method.clone(),
         // the usage agent works with `http::Uri`, an unconvertible target falls back to "/"
-        url: http::Uri::try_from(req.uri()).unwrap_or_default(),
+        url: http::Uri::try_from(request.uri).unwrap_or_default(),
         headers,
     }
 }

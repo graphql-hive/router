@@ -7,14 +7,14 @@ use tokio::sync::Mutex;
 use crate::testkit::{TestRouter, TestSubgraphs};
 
 /// A simple mock HTTP server that captures usage report requests.
-struct MockUsageEndpoint {
-    address: String,
+pub(crate) struct MockUsageEndpoint {
+    pub(crate) address: String,
     reports: Arc<Mutex<Vec<serde_json::Value>>>,
     _handle: std::thread::JoinHandle<()>,
 }
 
 impl MockUsageEndpoint {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let server =
             tiny_http::Server::http("127.0.0.1:0").expect("Failed to start mock usage endpoint");
         let address = format!("http://{}", server.server_addr());
@@ -51,7 +51,7 @@ impl MockUsageEndpoint {
     }
 
     /// Wait until at least `count` reports have been received, with a timeout.
-    async fn wait_for_reports(&self, count: usize) {
+    pub(crate) async fn wait_for_reports(&self, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if self.reports.lock().await.len() >= count {
@@ -81,7 +81,7 @@ impl MockUsageEndpoint {
         );
     }
 
-    async fn reports(&self) -> Vec<serde_json::Value> {
+    pub(crate) async fn reports(&self) -> Vec<serde_json::Value> {
         self.reports.lock().await.clone()
     }
 

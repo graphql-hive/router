@@ -140,6 +140,35 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all
 
+  # `hive-router` as an application gets it with `default-features = false, features = ["ring"]`
+  ring:
+    name: check / ring
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: setup rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: clippy
+      # A dependency can turn AWS-LC back on with a feature of its own, on any target.
+      - name: no AWS-LC in the build
+        run: |
+          tree() { cargo tree --color never -p hive-router --edges normal,build --target all "$@"; }
+          tree --prefix none --no-default-features --features ring > "$RUNNER_TEMP/ring.txt"
+          tree --prefix none > "$RUNNER_TEMP/default.txt"
+          # the default build has AWS-LC in it, so the search that follows is able to find it
+          if ! grep -q '^aws-lc-sys ' "$RUNNER_TEMP/default.txt"; then
+            echo "::error::aws-lc-sys isn't in the default build of hive-router, so this check can't tell that the ring build is free of it"
+            exit 1
+          fi
+          if grep '^aws-lc' "$RUNNER_TEMP/ring.txt"; then
+            echo "::error::hive-router depends on AWS-LC when built with the ring feature alone"
+            tree --no-default-features --features ring --invert aws-lc-rs || true
+            exit 1
+          fi
+      - name: cargo clippy
+        run: cargo clippy -p hive-router --no-default-features --features ring
+
   semver-checks:
     name: breaking changes / hive-router crate
     runs-on: ubuntu-latest

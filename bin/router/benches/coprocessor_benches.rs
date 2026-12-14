@@ -9,7 +9,8 @@ use hive_router::config::coprocessor::{
 use hive_router::executor::coprocessor::runtime::MutableRequestState;
 use hive_router::executor::coprocessor::stage::Stage;
 use hive_router::executor::coprocessor::stages::graphql::{
-    GraphqlRequestInput, GraphqlRequestStage, GraphqlResponseInput, GraphqlResponseStage,
+    GraphqlRequestInput, GraphqlRequestStage, GraphqlResponseInput, GraphqlResponseParts,
+    GraphqlResponseStage,
 };
 use hive_router::executor::coprocessor::stages::router::{
     RouterRequestInput, RouterRequestStage, RouterResponseInput, RouterResponseStage,
@@ -202,18 +203,22 @@ fn make_graphql_params() -> GraphQLParams {
     }
 }
 
-fn make_graphql_http_response(
+fn make_graphql_response_parts(
     status: StatusCode,
     body: &'static [u8],
     header_count: usize,
-) -> web::HttpResponse {
-    let mut response = web::HttpResponse::builder(status);
+) -> GraphqlResponseParts {
+    let mut headers = HeaderMap::with_capacity(header_count);
     for i in 0..header_count {
         let name = HeaderName::from_bytes(format!("x-graphql-resp-{i}").as_bytes()).unwrap();
-        response.set_header(name, HeaderValue::from_static("value"));
+        headers.insert(name, HeaderValue::from_static("value"));
     }
 
-    response.body(NtexBytes::from_static(body))
+    GraphqlResponseParts {
+        status,
+        headers,
+        body: Some(NtexBytes::from_static(body)),
+    }
 }
 
 fn bench_router_request_stage(c: &mut Criterion, pool: &RequestPool) {
@@ -490,10 +495,10 @@ fn bench_graphql_response_stage(c: &mut Criterion) {
 
     group.bench_function("end_to_end/minimal_continue", |b| {
         b.iter_batched(
-            || make_graphql_http_response(StatusCode::OK, b"{\"data\":{}}", 8),
+            || make_graphql_response_parts(StatusCode::OK, b"{\"data\":{}}", 8),
             |graphql_response| {
                 let context = SharedRequestContext::default();
-                let input = GraphqlResponseInput::new(graphql_response, &request, None);
+                let input = GraphqlResponseInput::new(graphql_response, (&request).into(), None);
 
                 let response_bytes = HyperBytes::from_static(MINIMAL_CONTINUE_RESPONSE_JSON);
                 let id = "id";
@@ -511,10 +516,10 @@ fn bench_graphql_response_stage(c: &mut Criterion) {
 
     group.bench_function("end_to_end/full_continue", |b| {
         b.iter_batched(
-            || make_graphql_http_response(StatusCode::OK, b"{\"data\":{\"hello\":\"world\"}}", 32),
+            || make_graphql_response_parts(StatusCode::OK, b"{\"data\":{\"hello\":\"world\"}}", 32),
             |graphql_response| {
                 let context = SharedRequestContext::default();
-                let input = GraphqlResponseInput::new(graphql_response, &request, None);
+                let input = GraphqlResponseInput::new(graphql_response, (&request).into(), None);
 
                 let response_bytes = HyperBytes::from_static(CONTINUE_RESPONSE_JSON);
                 let id = "id";
@@ -532,10 +537,10 @@ fn bench_graphql_response_stage(c: &mut Criterion) {
 
     group.bench_function("end_to_end/minimal_break", |b| {
         b.iter_batched(
-            || make_graphql_http_response(StatusCode::OK, b"{\"data\":{}}", 8),
+            || make_graphql_response_parts(StatusCode::OK, b"{\"data\":{}}", 8),
             |graphql_response| {
                 let context = SharedRequestContext::default();
-                let input = GraphqlResponseInput::new(graphql_response, &request, None);
+                let input = GraphqlResponseInput::new(graphql_response, (&request).into(), None);
 
                 let response_bytes = HyperBytes::from_static(MINIMAL_BREAK_RESPONSE_JSON);
                 let id = "id";
@@ -553,10 +558,10 @@ fn bench_graphql_response_stage(c: &mut Criterion) {
 
     group.bench_function("end_to_end/full_break", |b| {
         b.iter_batched(
-            || make_graphql_http_response(StatusCode::OK, b"{\"data\":{\"hello\":\"world\"}}", 32),
+            || make_graphql_response_parts(StatusCode::OK, b"{\"data\":{\"hello\":\"world\"}}", 32),
             |graphql_response| {
                 let context = SharedRequestContext::default();
-                let input = GraphqlResponseInput::new(graphql_response, &request, None);
+                let input = GraphqlResponseInput::new(graphql_response, (&request).into(), None);
 
                 let response_bytes = HyperBytes::from_static(GRAPHQL_BREAK_RESPONSE_JSON);
                 let id = "id";

@@ -4,7 +4,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::digest;
+#[cfg(not(feature = "aws-lc-rs"))]
+use ring::digest;
 
 use crate::executor::response::shaped::ResponseShape;
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;

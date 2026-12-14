@@ -45,6 +45,7 @@ use crate::telemetry::{
 };
 
 pub use control::{disabled_span, is_level_enabled, set_tracing_enabled};
+pub(crate) use control::{InProcessTracing, WithInProcessTracing};
 pub use hive_trace_context::record_graphql_document;
 
 pub mod compatibility;

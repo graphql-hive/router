@@ -9,9 +9,9 @@ use crate::config::persisted_documents::{
 };
 use crate::config::primitives::value_or_expression::ValueOrExpression;
 use crate::executor::execution::client_request_details::ntex_header_map_to_vrl_value;
+use crate::pipeline::request_view::RequestView;
 use crate::vrl::expressions::{url_to_vrl_value, ValueOrProgram};
 use hive_console_sdk::expressions::{CompileExpression, ProgramHints};
-use ntex::web::HttpRequest;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::pipeline::error::{InternalPipelineError, PipelineError};
@@ -291,17 +291,17 @@ impl PersistedDocumentsRuntime {
         !is_root_endpoint
     }
 
-    pub fn require_id(&self, request: &HttpRequest) -> Result<bool, PipelineError> {
+    pub fn require_id(&self, request: RequestView<'_>) -> Result<bool, PipelineError> {
         let require_id = self
             .require_id
             .resolve_with_hints(|hints| {
                 hints.context_builder(|root| {
                     root.insert_object("request", |req| {
-                        req.insert_lazy("method", || request.method().as_str().into())
+                        req.insert_lazy("method", || request.method.as_str().into())
                             .insert_lazy("headers", || {
-                                ntex_header_map_to_vrl_value(request.headers())
+                                ntex_header_map_to_vrl_value(request.headers)
                             })
-                            .insert_lazy("url", || url_to_vrl_value(request.uri()));
+                            .insert_lazy("url", || url_to_vrl_value(request.uri));
                     });
                 })
             })
