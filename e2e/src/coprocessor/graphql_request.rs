@@ -1037,7 +1037,9 @@ mod validation_hooks_once {
             .send_graphql_request("{ topProducts(first: 1) { upc } }", None, None)
             .await;
         assert_eq!(res.status().as_u16(), 200);
+        // the query the coprocessor put in place is the one that ran
         let body = res.json_body_string_pretty_stable().await;
+        assert!(body.contains("\"me\""), "{body}");
         stage.assert_async().await;
 
         let count = VALIDATIONS.load(Ordering::SeqCst);
