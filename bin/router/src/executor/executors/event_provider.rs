@@ -10,10 +10,15 @@ use futures::{
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
+/// A client-visible failure. Never include channel names or message contents.
 #[derive(Debug, thiserror::Error)]
-#[error("Event provider failed")]
-pub struct EventProviderError;
+#[error("Event provider failed: {0}")]
+pub struct EventProviderError(pub String);
 
+/// The router calls `subscribe` once per client subscription with all rendered channels.
+/// Providers should multiplex subscribers to the same channel. Dropping the returned
+/// stream unsubscribes that subscriber. Delivery is best effort: skip messages lost to
+/// lag and reserve errors for failures that terminate the subscription.
 #[async_trait]
 pub trait EventProvider: Send + Sync {
     /// Subscribes to all channels and delivers their raw messages in a single stream.
@@ -74,7 +79,7 @@ impl EventProvider for MemoryProvider {
         };
         Ok(Box::pin(async_stream::try_stream! {
             while let Some(message) = subscription.receivers.next().await {
-                yield message.map_err(|_| EventProviderError)?;
+                yield message.map_err(|_| EventProviderError("subscriber lagged".into()))?;
             }
         }))
     }
