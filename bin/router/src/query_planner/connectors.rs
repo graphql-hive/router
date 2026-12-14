@@ -87,38 +87,7 @@ impl ConnectLink {
             Some(Value::String(namespace)) if is_name(namespace) => namespace,
             _ => return Err("connect link 'as' must be a namespace name".into()),
         };
-        let mut source = None;
-        let mut connect = None;
-        if let Some(imports) = argument(args, "import").filter(|v| !matches!(v, Value::Null)) {
-            for import in list_or_single(imports) {
-                let (name, alias) = match import {
-                    Value::String(name) => (name, name),
-                    Value::Object(import) => {
-                        let Some(Value::String(name)) = argument(import, "name") else {
-                            return Err("link import 'name' must be a string".into());
-                        };
-                        match argument(import, "as") {
-                            Some(Value::String(alias)) => (name, alias),
-                            None | Some(Value::Null) => (name, name),
-                            _ => return Err("link import 'as' must be a string".into()),
-                        }
-                    }
-                    _ => return Err("link import must be a string or an object".into()),
-                };
-                let slot = match name.as_str() {
-                    "@source" => &mut source,
-                    "@connect" => &mut connect,
-                    _ => continue,
-                };
-                let alias = alias
-                    .strip_prefix('@')
-                    .filter(|name| is_name(name))
-                    .ok_or("directive import must start with @ followed by a name")?;
-                if slot.replace(alias.to_owned()).is_some() {
-                    return Err(format!("duplicate import of {name}"));
-                }
-            }
-        }
+        let [source, connect] = directive_imports(args, ["@source", "@connect"])?;
         let source = source.unwrap_or_else(|| format!("{namespace}__source"));
         let connect = connect.unwrap_or_else(|| namespace.to_owned());
         if source == connect {
@@ -130,6 +99,43 @@ impl ConnectLink {
             version,
         })
     }
+}
+
+pub(super) fn directive_imports<const N: usize>(
+    args: &[(String, Literal<'_>)],
+    names: [&str; N],
+) -> Result<[Option<String>; N], String> {
+    let mut aliases = [const { None }; N];
+    if let Some(imports) = argument(args, "import").filter(|v| !matches!(v, Value::Null)) {
+        for import in list_or_single(imports) {
+            let (name, alias) = match import {
+                Value::String(name) => (name, name),
+                Value::Object(import) => {
+                    let Some(Value::String(name)) = argument(import, "name") else {
+                        return Err("link import 'name' must be a string".into());
+                    };
+                    match argument(import, "as") {
+                        Some(Value::String(alias)) => (name, alias),
+                        None | Some(Value::Null) => (name, name),
+                        _ => return Err("link import 'as' must be a string".into()),
+                    }
+                }
+                _ => return Err("link import must be a string or an object".into()),
+            };
+            let Some(index) = names.iter().position(|candidate| *candidate == name) else {
+                continue;
+            };
+            let slot = &mut aliases[index];
+            let alias = alias
+                .strip_prefix('@')
+                .filter(|name| is_name(name))
+                .ok_or("directive import must start with @ followed by a name")?;
+            if slot.replace(alias.to_owned()).is_some() {
+                return Err(format!("duplicate import of {name}"));
+            }
+        }
+    }
+    Ok(aliases)
 }
 
 impl ConnectorDefinitions {
@@ -303,7 +309,7 @@ impl ConnectorDefinitions {
     }
 }
 
-fn argument<'a, 'doc>(
+pub(super) fn argument<'a, 'doc>(
     arguments: &'a [(String, Literal<'doc>)],
     key: &str,
 ) -> Option<&'a Literal<'doc>> {
@@ -326,7 +332,7 @@ fn directive_graphs<'a>(directive: &'a Directive<'_, String>) -> Result<Vec<&'a 
         .collect()
 }
 
-fn list_or_single<'a, 'doc>(value: &'a Literal<'doc>) -> &'a [Literal<'doc>] {
+pub(super) fn list_or_single<'a, 'doc>(value: &'a Literal<'doc>) -> &'a [Literal<'doc>] {
     match value {
         Value::List(values) => values,
         value => std::slice::from_ref(value),

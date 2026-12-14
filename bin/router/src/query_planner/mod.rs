@@ -4,6 +4,7 @@
 pub mod ast;
 pub(crate) mod connectors;
 pub mod consumer_schema;
+pub(crate) mod events;
 pub mod federation_spec;
 pub mod graph;
 pub mod utils;
