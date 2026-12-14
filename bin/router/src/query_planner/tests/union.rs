@@ -285,12 +285,11 @@ fn union_member_entity_call_many() -> Result<(), Box<dyn Error>> {
       out
         {
           viewer {
-            media { ..._s2 }
-            book { ..._s2 }
+            media { __typename ... on Book { title aTitle __typename id } }
+            book { ... on Book { __typename title aTitle id } }
             song { __typename ... on Song { title aTitle } ... on Book { title aTitle __typename id } }
           }
         }
-        fragment _s2 on ViewerMedia { __typename ... on Book { title aTitle __typename id } }
 
     [1] b   after [0]
       merge

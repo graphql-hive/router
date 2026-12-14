@@ -878,8 +878,9 @@ fn types_grouped_only_where_both_are_for_a_field_with_selections() -> Result<(),
 }
 
 /// `media` is `[Book]` in a and `[Media]` in b, so it holds `Book`s only: a can't return a
-/// `Movie` there. `... on Movie` gets `__typename` only, in b too, and the rest, a field of the
-/// interface among it, is read in a.
+/// `Movie` there. `... on Movie` is left out of a's request (a fragment on `Movie` under a
+/// `[Book]` field isn't valid there), and the rest, a field of the interface among it, is read
+/// in a.
 #[test]
 fn interface_field_narrowed_in_a_subgraph_gets_no_other_types_there() -> Result<(), Box<dyn Error>>
 {
@@ -895,7 +896,7 @@ fn interface_field_narrowed_in_a_subgraph_gets_no_other_types_there() -> Result<
 
     [0] a
       out
-        { media { ... on Movie { length } ... on Book { title } __typename } }
+        { media { ... on Book { title __typename } } }
     ");
 
     let query_plan = build_query_plan_with_defaults(
@@ -909,7 +910,7 @@ fn interface_field_narrowed_in_a_subgraph_gets_no_other_types_there() -> Result<
 
     [0] a
       out
-        { media { ... on Book { title } __typename } }
+        { media { ... on Book { title __typename } } }
     ");
 
     let query_plan = build_query_plan_with_defaults(
@@ -923,7 +924,7 @@ fn interface_field_narrowed_in_a_subgraph_gets_no_other_types_there() -> Result<
 
     [0] a
       out
-        { media { id ... on Movie { length } __typename } }
+        { media { ... on Book { id __typename } } }
     ");
 
     Ok(())
@@ -1257,7 +1258,7 @@ fn interface_field_narrowed_under_an_entity_reads_its_fields_there() -> Result<(
 
     [0] a
       out
-        { shelf { media { id __typename } } }
+        { shelf { media { ... on Book { id __typename } } } }
     ");
 
     let query_plan = build_query_plan_with_defaults(
@@ -1271,7 +1272,7 @@ fn interface_field_narrowed_under_an_entity_reads_its_fields_there() -> Result<(
 
     [0] a
       out
-        { shelf { media { id ... on Book { title } __typename } } }
+        { shelf { media { ... on Book { id title __typename } } } }
     ");
 
     let query_plan = build_query_plan_with_defaults(
@@ -1285,7 +1286,7 @@ fn interface_field_narrowed_under_an_entity_reads_its_fields_there() -> Result<(
 
     [0] a
       out
-        { shelf { media { ... on Movie { title } ... on Book { title } __typename } } }
+        { shelf { media { ... on Book { title __typename } } } }
     ");
 
     Ok(())
@@ -1307,7 +1308,7 @@ fn interface_field_narrowed_to_another_interface() -> Result<(), Box<dyn Error>>
 
     [0] a
       out
-        { media { ... on Book { pages } __typename } }
+        { media { ... on Readable { ... on Book { pages } __typename } } }
     ");
 
     let query_plan = build_query_plan_with_defaults(
@@ -1321,15 +1322,15 @@ fn interface_field_narrowed_to_another_interface() -> Result<(), Box<dyn Error>>
 
     [0] a
       out
-        { media { id ... on Movie { length } __typename } }
+        { media { ... on Readable { id __typename } } }
     ");
 
     Ok(())
 }
 
 /// A field one subgraph narrows holds only the types every subgraph that resolves it can return
-/// there: a returns `[Book]`, b `[Media]`, so `media` holds `Book`s. A fragment on `Movie` gets
-/// `__typename` only, in every subgraph, so a field of the interface beside it is read where the
+/// there: a returns `[Book]`, b `[Media]`, so `media` holds `Book`s. A fragment on `Movie` is
+/// left out, in every subgraph, so a field of the interface beside it is read where the
 /// rest is, and neither the subgraphs' names nor a key changes that.
 #[test]
 fn narrowed_field_holds_the_types_every_subgraph_returns() -> Result<(), Box<dyn Error>> {
@@ -1367,7 +1368,7 @@ fn narrowed_field_holds_the_types_every_subgraph_returns() -> Result<(), Box<dyn
 
     [0] a
       out
-        { shelf { media { ... on Book { title } ... on Movie { title } __typename } } }
+        { shelf { media { ... on Book { title __typename } } } }
 
     { shelf { media { id ... on Book { title } ... on Movie { title } } } }
     fetches
@@ -1376,7 +1377,7 @@ fn narrowed_field_holds_the_types_every_subgraph_returns() -> Result<(), Box<dyn
 
     [0] a
       out
-        { shelf { media { id ... on Book { title } ... on Movie { title } __typename } } }
+        { shelf { media { ... on Book { id title __typename } } } }
 
     { media { ... on Book { id } ... on Movie { id } } }
     fetches
@@ -1385,7 +1386,7 @@ fn narrowed_field_holds_the_types_every_subgraph_returns() -> Result<(), Box<dyn
 
     [0] a
       out
-        { media { ... on Book { id } ... on Movie { id } __typename } }
+        { media { ... on Book { id __typename } } }
 
     { media { id ... on Book { isbn } ... on Movie { title } } }
     fetches
@@ -1448,7 +1449,7 @@ fn conditional_interface_wrapper_under_a_narrowed_field() -> Result<(), Box<dyn 
 
     [0] a
       out
-        { media { ... on Media @include(if: $v) { id } __typename } }
+        { media { ... on Book { ... on Media @include(if: $v) { id } __typename } } }
       vars
         $v
 
@@ -1462,7 +1463,7 @@ fn conditional_interface_wrapper_under_a_narrowed_field() -> Result<(), Box<dyn 
 
     [0] a
       out
-        { media { ... on Media @include(if: $v) { id ... on Movie { length } } __typename } }
+        { media { ... on Book { ... on Media @include(if: $v) { id } __typename } } }
       vars
         $v
 
@@ -1476,7 +1477,7 @@ fn conditional_interface_wrapper_under_a_narrowed_field() -> Result<(), Box<dyn 
 
     [0] a
       out
-        { shelf { media { ... on Media @include(if: $v) { id } __typename } } }
+        { shelf { media { ... on Book { ... on Media @include(if: $v) { id } __typename } } } }
       vars
         $v
 
@@ -1490,7 +1491,7 @@ fn conditional_interface_wrapper_under_a_narrowed_field() -> Result<(), Box<dyn 
 
     [0] a
       out
-        { media { ... on Media @include(if: $v) { id } __typename } }
+        { media { ... on Readable { ... on Media @include(if: $v) { id } __typename } } }
       vars
         $v
     ");
@@ -1524,7 +1525,7 @@ fn conditional_fragment_under_a_narrowed_field_gets_its_typename() -> Result<(),
 
     [0] a
       out
-        { media { ... on Book @include(if: $v) { title } __typename } }
+        { media { ... on Book { ... on Book @include(if: $v) { title } __typename } } }
       vars
         $v
 
@@ -1538,7 +1539,7 @@ fn conditional_fragment_under_a_narrowed_field_gets_its_typename() -> Result<(),
 
     [0] a
       out
-        { media @include(if: $x) { ... on Book { title } __typename } }
+        { media @include(if: $x) { ... on Book { title __typename } } }
       vars
         $x
 
@@ -1552,7 +1553,7 @@ fn conditional_fragment_under_a_narrowed_field_gets_its_typename() -> Result<(),
 
     [0] a
       out
-        { shelf { media { ... on Book @include(if: $v) { title } __typename } } }
+        { shelf { media { ... on Book { ... on Book @include(if: $v) { title } __typename } } } }
       vars
         $v
     ");
@@ -1584,7 +1585,7 @@ fn narrowed_field_in_a_subgraph_that_sorts_last() -> Result<(), Box<dyn Error>> 
 
     [0] b
       out
-        { media { ... on Book { isbn } __typename } }
+        { media { ... on Book { isbn __typename } } }
 
     { shelf { media { ... on Book { title } } } }
     fetches
@@ -1593,7 +1594,7 @@ fn narrowed_field_in_a_subgraph_that_sorts_last() -> Result<(), Box<dyn Error>> 
 
     [0] a
       out
-        { shelf { media { ... on Book { title } __typename } } }
+        { shelf { media { ... on Book { title __typename } } } }
 
     { shelf { media { ... on Movie { title } ... on Book { title } } } }
     fetches
@@ -1602,7 +1603,7 @@ fn narrowed_field_in_a_subgraph_that_sorts_last() -> Result<(), Box<dyn Error>> 
 
     [0] a
       out
-        { shelf { media { ... on Movie { title } ... on Book { title } __typename } } }
+        { shelf { media { ... on Book { title __typename } } } }
     ");
     Ok(())
 }
@@ -1656,7 +1657,7 @@ fn provides_on_a_narrowed_field() -> Result<(), Box<dyn Error>> {
 
     [0] a
       out
-        { media { title __typename } }
+        { media { ... on Book { title __typename } } }
 
     { media { ... on Book { title } } }
     fetches
@@ -1665,7 +1666,7 @@ fn provides_on_a_narrowed_field() -> Result<(), Box<dyn Error>> {
 
     [0] a
       out
-        { media { ... on Book { title } __typename } }
+        { media { ... on Book { title __typename } } }
 
     { media { ... on Movie { title } ... on Book { title aOnly } } }
     fetches
@@ -1674,7 +1675,7 @@ fn provides_on_a_narrowed_field() -> Result<(), Box<dyn Error>> {
 
     [0] a
       out
-        { media { ... on Book { title aOnly } __typename } }
+        { media { ... on Book { title aOnly __typename } } }
     ");
     // `pages` is only on `Book`, the type a has there
     let plans = narrowed_plans(
@@ -1689,7 +1690,7 @@ fn provides_on_a_narrowed_field() -> Result<(), Box<dyn Error>> {
 
     [0] a
       out
-        { media { ... on Book { title pages } __typename } }
+        { media { ... on Book { title pages __typename } } }
     ");
     Ok(())
 }
@@ -1715,7 +1716,11 @@ fn interface_field_under_a_narrowed_field_is_not_narrowed() -> Result<(), Box<dy
 
     [0] a
       out
-        { books { next { ... on Movie { title } ... on Book { title } __typename } __typename } }
+        {
+          books {
+            ... on Book { next { ... on Movie { title } ... on Book { title } __typename } __typename }
+          }
+        }
 
     { books { next { ... on Book { title } ... on Movie { title } } } }
     fetches
@@ -1724,7 +1729,11 @@ fn interface_field_under_a_narrowed_field_is_not_narrowed() -> Result<(), Box<dy
 
     [0] a
       out
-        { books { next { ... on Book { title } ... on Movie { title } __typename } __typename } }
+        {
+          books {
+            ... on Book { next { ... on Book { title } ... on Movie { title } __typename } __typename }
+          }
+        }
 
     { books { ... on Book { title } next { id } } }
     fetches
@@ -1733,7 +1742,7 @@ fn interface_field_under_a_narrowed_field_is_not_narrowed() -> Result<(), Box<dy
 
     [0] a
       out
-        { books { ... on Book { title } next { id __typename } __typename } }
+        { books { ... on Book { title next { id __typename } __typename } } }
     ");
     // two narrowed fields in a: `books: [Book]` and `Shelf.top: Book`
     let plans = narrowed_plans(
@@ -1751,7 +1760,11 @@ fn interface_field_under_a_narrowed_field_is_not_narrowed() -> Result<(), Box<dy
 
     [0] a
       out
-        { books { next { ... on Movie { title } ... on Book { title } __typename } __typename } }
+        {
+          books {
+            ... on Book { next { ... on Movie { title } ... on Book { title } __typename } __typename }
+          }
+        }
 
     { shelf { top { next { ... on Movie { title } } } } }
     fetches
@@ -1760,7 +1773,7 @@ fn interface_field_under_a_narrowed_field_is_not_narrowed() -> Result<(), Box<dy
 
     [0] a
       out
-        { shelf { top { next { ... on Movie { title } __typename } __typename } } }
+        { shelf { top { ... on Book { next { ... on Movie { title } __typename } __typename } } } }
     ");
     Ok(())
 }
@@ -1856,19 +1869,37 @@ fn narrowed_field_whose_type_does_not_implement_the_interface_there() -> Result<
     fetches
       fetch               after
       [0] a               -
+      [1] b               [0]
 
     [0] a
       out
-        { media { title __typename } }
+        { media { ... on Book { __typename id } } }
+
+    [1] b   after [0]
+      merge
+        media.@
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { title }
 
     { media { title ... on Book { isbn } } }
     fetches
       fetch               after
       [0] a               -
+      [1] b               [0]
 
     [0] a
       out
-        { media { title __typename } }
+        { media { ... on Book { isbn __typename id } } }
+
+    [1] b   after [0]
+      merge
+        media.@
+      in
+        ... on Book { __typename id }
+      out
+        ... on Book { title }
 
     { media { id ... on Book { isbn } } }
     fetches
@@ -1877,7 +1908,7 @@ fn narrowed_field_whose_type_does_not_implement_the_interface_there() -> Result<
 
     [0] a
       out
-        { media { id __typename } }
+        { media { ... on Book { id isbn __typename } } }
     ");
     Ok(())
 }
@@ -1929,8 +1960,8 @@ fn narrowed_to_an_interface_in_a_subgraph_without_the_outer_one() -> Result<(), 
     Ok(())
 }
 
-/// a returns `[Book]`, b `[Media]`, so `media` holds `Book`s only and `... on Movie` gets
-/// `__typename` only. `id`, a field of the interface, is read in a with `isbn`, whichever
+/// a returns `[Book]`, b `[Media]`, so `media` holds `Book`s only and `... on Movie` is left
+/// out. `id`, a field of the interface, is read in a with `isbn`, whichever
 /// subgraph sorts first.
 #[test]
 fn interface_field_beside_fragments_read_with_them() -> Result<(), Box<dyn Error>> {
@@ -1958,7 +1989,7 @@ fn interface_field_beside_fragments_read_with_them() -> Result<(), Box<dyn Error
 
     [0] a
       out
-        { media { id ... on Book { pages } ... on Movie { title } __typename } }
+        { media { ... on Readable { id ... on Book { pages } __typename } } }
     ");
     Ok(())
 }
@@ -2121,7 +2152,7 @@ fn emptied_fragment_under_a_shareable_interface_field_rules_out_no_path(
 
     [0] a
       out
-        { media { title ... on Book @include(if: $v) { __typename } __typename } }
+        { media { ... on Book { title ... on Book @include(if: $v) { __typename } __typename } } }
       vars
         $v
     ");
@@ -2148,7 +2179,7 @@ fn field_with_only_emptied_fragments_reads_its_typename() -> Result<(), Box<dyn 
 
     [0] a
       out
-        { media { ... on Book @include(if: $v) { __typename } __typename } }
+        { media { ... on Book { ... on Book @include(if: $v) { __typename } __typename } } }
       vars
         $v
     ");

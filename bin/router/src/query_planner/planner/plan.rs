@@ -4218,17 +4218,14 @@ impl<'s, 'o> Plan<'s, 'o> {
             fdef.flags >> LIST_SHIFT,
             c.on,
         );
-        // a subgraph without the supergraph's type (`[Media]`) returns its own (`[Book]`):
+        // a subgraph that returns its own type (`[Book]` where the supergraph has `[Media]`):
         // what's under the field is planned on that one there
         let narrowed = if self.s.sg_ret.is_empty() {
             None
         } else {
             self.s.sg_ret.get(&(fd, c.sg))
         };
-        let ret = match narrowed {
-            Some(&t) if !self.s.in_sg(fdef.ret, c.sg) => t,
-            _ => fdef.ret,
-        };
+        let ret = narrowed.copied().unwrap_or(fdef.ret);
         (path, ret)
     }
 
