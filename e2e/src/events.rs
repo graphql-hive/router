@@ -19,6 +19,7 @@ supergraph:
   path: ../bin/router/src/query_planner/tests/fixtures/events/supergraph.graphql
 subscriptions:
   enabled: true
+  subgraph_buffer_capacity: 1
 websocket:
   enabled: true
 event_providers:
@@ -240,18 +241,19 @@ coprocessor:
 }
 
 #[ntex::test]
-async fn should_end_with_one_provider_error_when_a_memory_subscriber_lags() {
+async fn should_keep_delivering_events_after_a_slow_entity_fetch() {
     let mut main = mockito::Server::new_async().await;
     let gate = Gate::default();
     let wait = gate.waiter();
+    let first_fetch = std::sync::Once::new();
     let entities = main
         .mock("POST", "/")
         .with_header("content-type", "application/json")
         .with_chunked_body(move |writer| {
-            wait("main");
+            first_fetch.call_once(|| wait("main"));
             writer.write_all(br#"{"data":{"_entities":[{"name":"Example"}]}}"#)
         })
-        .expect(1)
+        .expect_at_least(2)
         .create_async()
         .await;
     let router = TestRouter::builder()
@@ -275,22 +277,19 @@ async fn should_end_with_one_provider_error_when_a_memory_subscriber_lags() {
         .unwrap();
     publish_when_ready(&router, "quote:7", r#"{"id":7}"#.into()).await;
     timeout(Duration::from_secs(5), async {
-        let publish = || {
-            assert!(runtime.subgraph_executor_map.publish_event(
-                "bus",
-                "quote:7",
-                r#"{"id":7}"#.into()
-            ))
-        };
         assert_eq!(gate.arrivals(1).await, ["main"]);
         // keep the first entity fetch in flight while overflowing the 128-message channel
         for _ in 0..129 {
-            publish();
+            assert!(runtime.subgraph_executor_map.publish_event(
+                "bus",
+                "quote:7",
+                r#"{"id":8}"#.into()
+            ));
         }
         gate.release();
         let first = payload(stream.next().await.unwrap().unwrap());
-        let error = payload(stream.next().await.unwrap().unwrap());
-        insta::assert_json_snapshot!([first, error], @r#"
+        let second = payload(stream.next().await.unwrap().unwrap());
+        insta::assert_json_snapshot!([first, second], @r#"
         [
           {
             "data": {
@@ -301,19 +300,15 @@ async fn should_end_with_one_provider_error_when_a_memory_subscriber_lags() {
             }
           },
           {
-            "errors": [
-              {
-                "message": "Event provider failed: subscriber lagged",
-                "extensions": {
-                  "code": "EVENT_PROVIDER_ERROR",
-                  "service": "events"
-                }
+            "data": {
+              "updates": {
+                "id": "8",
+                "name": "Example"
               }
-            ]
+            }
           }
         ]
         "#);
-        assert!(stream.next().await.is_none());
     })
     .await
     .unwrap();

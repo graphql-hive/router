@@ -13,6 +13,8 @@ use crate::executor::response::subgraph_response::SubgraphResponse;
 
 type SubscriptionItem = Result<SubgraphResponse<'static>, SubgraphExecutorError>;
 
+pub(super) const EVENTS: &str = "events";
+
 /// Outcome of `try_send_or_drop`, so callers can decide what to do about a closed receiver
 /// (the full/dropped case needs no follow-up, it's already been recorded).
 pub enum SendOutcome {
@@ -33,6 +35,24 @@ pub fn try_send_or_drop<T>(
     subgraph_name: &str,
     endpoint: &str,
 ) -> SendOutcome {
+    send(
+        tx,
+        item,
+        telemetry_context,
+        transport.as_str(),
+        subgraph_name,
+        endpoint,
+    )
+}
+
+fn send<T>(
+    tx: &mpsc::Sender<T>,
+    item: T,
+    telemetry_context: &TelemetryContext,
+    transport: &'static str,
+    subgraph_name: &str,
+    endpoint: &str,
+) -> SendOutcome {
     match tx.try_send(item) {
         Ok(()) => SendOutcome::Sent,
         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -48,7 +68,7 @@ pub fn try_send_or_drop<T>(
             telemetry_context
                 .metrics
                 .subscriptions
-                .record_message_dropped(transport);
+                .record_message_dropped_for(transport);
             SendOutcome::Dropped
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -74,7 +94,7 @@ pub fn try_send_or_drop<T>(
 /// and must be driven on the caller's local runtime task. For Send sources prefer `buffered`,
 /// which spawns the drainer for you.
 pub async fn drain_into<S>(
-    mut source: S,
+    source: S,
     tx: mpsc::Sender<SubscriptionItem>,
     telemetry_context: &TelemetryContext,
     transport: SubscriptionTransport,
@@ -83,6 +103,25 @@ pub async fn drain_into<S>(
 ) where
     S: Stream<Item = SubscriptionItem> + Unpin,
 {
+    drain_results(
+        source,
+        tx,
+        telemetry_context,
+        transport.as_str(),
+        subgraph_name,
+        endpoint,
+    )
+    .await;
+}
+
+async fn drain_results<T, E>(
+    mut source: impl Stream<Item = Result<T, E>> + Unpin,
+    tx: mpsc::Sender<Result<T, E>>,
+    telemetry_context: &TelemetryContext,
+    transport: &'static str,
+    subgraph_name: &str,
+    endpoint: &str,
+) {
     loop {
         // waiting only for source.next() keeps a silent upstream operation alive after the
         // receiver is dropped, so watch tx.closed() to cancel it immediately
@@ -91,8 +130,13 @@ pub async fn drain_into<S>(
                 let Some(item) = item else {
                     break;
                 };
+                // a provider error is terminal, not a message we can skip under backpressure
+                if transport == EVENTS && item.is_err() {
+                    let _ = tx.send(item).await;
+                    break;
+                }
                 if matches!(
-                    try_send_or_drop(
+                    send(
                         &tx,
                         item,
                         telemetry_context,
@@ -127,14 +171,32 @@ pub fn buffered<S>(
 where
     S: Stream<Item = SubscriptionItem> + Unpin + 'static,
 {
-    let (tx, mut rx) = mpsc::channel::<SubscriptionItem>(buffer_size);
+    buffered_results(
+        source,
+        buffer_size,
+        telemetry_context,
+        transport.as_str(),
+        subgraph_name,
+        endpoint,
+    )
+}
+
+pub(super) fn buffered_results<T: Send + 'static, E: Send + 'static>(
+    source: impl Stream<Item = Result<T, E>> + Unpin + 'static,
+    buffer_size: usize,
+    telemetry_context: std::sync::Arc<TelemetryContext>,
+    transport: &'static str,
+    subgraph_name: String,
+    endpoint: String,
+) -> BoxStream<'static, Result<T, E>> {
+    let (tx, mut rx) = mpsc::channel(buffer_size);
 
     // ntex::rt::spawn keeps the drainer on the local ntex runtime, matching the rest of the
     // subscription pipeline. the logging context is carried over so logs / access log stay correlated
     // with the request that opened the subscription.
     let request_scope = RequestTaskScope::capture();
     drop(rt::spawn(request_scope.scope(async move {
-        drain_into(
+        drain_results(
             source,
             tx,
             &telemetry_context,

@@ -434,7 +434,8 @@ impl SubgraphExecutorMap {
                     fields,
                     schema: context.schema.clone(),
                     input_objects: input_objects.clone(),
-                    metrics: self.telemetry_context.metrics.clone(),
+                    telemetry_context: self.telemetry_context.clone(),
+                    buffer_capacity: self.config.subscriptions.subgraph_buffer_capacity,
                 }),
             );
         }
