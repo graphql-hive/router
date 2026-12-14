@@ -3,9 +3,22 @@ use std::collections::HashSet;
 use serde::ser::SerializeMap;
 use sonic_rs::Value;
 
-use super::super::api::plugin::RequestContextPluginRead;
+use crate::pipeline::authorization::user_auth_context::RequestAuthentication;
+use crate::plugins::hooks;
+
+use super::super::api::plugin::{RequestContextPluginRead, RequestContextPluginWrite};
 use super::RequestContextDomain;
 use super::RequestContextError;
+
+/// Hooks that run before authorization, so what a plugin sets there is what `@authenticated`
+/// and `@requiresScopes` are checked against
+pub trait CanWriteAuthentication {}
+
+impl CanWriteAuthentication for hooks::OnHttpRequest {}
+impl CanWriteAuthentication for hooks::OnGraphqlParams {}
+impl CanWriteAuthentication for hooks::OnGraphqlParse {}
+impl CanWriteAuthentication for hooks::OnGraphqlValidation {}
+impl CanWriteAuthentication for hooks::OnGraphqlAnalysis {}
 
 pub(crate) const JWT_SCOPES_KEY: &str = "hive::authentication::jwt_scopes";
 pub(crate) const JWT_STATUS_KEY: &str = "hive::authentication::jwt_status";
@@ -13,10 +26,28 @@ pub(crate) const JWT_STATUS_KEY: &str = "hive::authentication::jwt_status";
 /// Context domain for authentication state.
 #[derive(Debug, Clone, Default)]
 pub struct AuthenticationContext {
-    /// Scopes extracted from the current authenticated user's JWT.
+    /// The authenticated user's scopes: from the JWT, or set by a plugin.
     pub jwt_scopes: Option<HashSet<String>>,
-    /// Authentication status. If `Some(true)`, the request has been verified as authenticated.
+    /// Authentication status. If `Some(true)`, the request has been verified as authenticated,
+    /// by the JWT module or by a plugin.
     pub jwt_status: Option<bool>,
+    /// A plugin set the state, so the JWT module's result doesn't replace it
+    pub(crate) set_by_plugin: bool,
+}
+
+impl AuthenticationContext {
+    /// What authorization checks `@authenticated` and `@requiresScopes` against
+    pub(crate) fn request_authentication(&self) -> RequestAuthentication<'_> {
+        RequestAuthentication {
+            is_authenticated: self.jwt_status == Some(true),
+            scopes: self
+                .jwt_scopes
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .collect(),
+        }
+    }
 }
 
 /// A read-only view of authentication state for plugins.
@@ -33,6 +64,44 @@ impl RequestContextAuthenticationRead<'_> {
     /// Returns the authentication status if known.
     pub fn jwt_status(&self) -> Option<&bool> {
         self.context.jwt_status.as_ref()
+    }
+}
+
+/// A writable interface for the authentication state for plugins: for requests the plugin
+/// authenticates itself, like a session cookie it decrypts, without a JWT.
+pub struct RequestContextAuthenticationWrite<'a> {
+    context: &'a mut AuthenticationContext,
+}
+
+impl RequestContextAuthenticationWrite<'_> {
+    /// Marks the request as authenticated, with these scopes for `@requiresScopes`. It replaces
+    /// what the JWT module found, if it's on.
+    pub fn set_authenticated<S: Into<String>>(
+        &mut self,
+        scopes: impl IntoIterator<Item = S>,
+    ) -> &mut Self {
+        self.context.jwt_status = Some(true);
+        self.context.jwt_scopes = Some(scopes.into_iter().map(Into::into).collect());
+        self.context.set_by_plugin = true;
+        self
+    }
+
+    /// Marks the request as not authenticated, even with a valid JWT
+    pub fn set_unauthenticated(&mut self) -> &mut Self {
+        self.context.jwt_status = Some(false);
+        self.context.jwt_scopes = None;
+        self.context.set_by_plugin = true;
+        self
+    }
+}
+
+impl<Hook: CanWriteAuthentication> RequestContextPluginWrite<'_, Hook> {
+    /// Returns the authentication write API.
+    /// Only available in hooks that implement `CanWriteAuthentication`.
+    pub fn authentication(&mut self) -> RequestContextAuthenticationWrite<'_> {
+        RequestContextAuthenticationWrite {
+            context: &mut self.context.authentication,
+        }
     }
 }
 

@@ -109,7 +109,7 @@ impl SupergraphTestData {
             &self.auth_metadata,
             &self.schema_metadata,
             &Default::default(),
-            &jwt,
+            &(&jwt).into(),
             &granted_policies,
             true,
             false,

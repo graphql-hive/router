@@ -173,6 +173,8 @@ impl JwtRequestDetails {
         request_context: &SharedRequestContext,
     ) -> Result<(), RequestContextError> {
         request_context.update(|ctx| match self {
+            // a plugin authenticated the request itself
+            _ if ctx.authentication.set_by_plugin => {}
             JwtRequestDetails::Authenticated { scopes, .. } => {
                 ctx.authentication.jwt_status = Some(true);
                 ctx.authentication.jwt_scopes = scopes

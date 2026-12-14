@@ -748,13 +748,17 @@ pub async fn execute_pipeline<'exec>(
         .filter_map(|(policy, granted)| granted.unwrap_or(false).then_some(policy))
         .collect();
 
+    // what the `jwt` module found, unless a plugin authenticated the request itself
     let (mut normalize_payload, authorization_errors) = enforce_operation_authorization(
         shared_state.router_config,
         &normalize_payload,
         &supergraph.runtime.authorization,
         &supergraph.snapshot.metadata,
         &variable_payload,
-        &client_request_details.jwt,
+        &request_context
+            .read_lock()?
+            .authentication
+            .request_authentication(),
         &granted_policies,
     )?;
 
