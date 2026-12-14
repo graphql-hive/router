@@ -105,6 +105,7 @@ impl EventExecutor {
                 Err(Error::EventNoChannels)?;
             }
             let mut messages = provider.subscribe(&channels).await?;
+            tracing::debug!(target: targets::EXECUTOR, subgraph = %graph.name, field = %field.name, "subscribed to event channels");
             let _active = graph.metrics.subscriptions.active_subgraph_operation(&graph.name);
             let interface_objects = BTreeSet::new();
             while let Some(message) = messages.next().await {

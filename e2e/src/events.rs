@@ -4,15 +4,17 @@ use futures::StreamExt;
 use hive_router::executor::executors::{
     graphql_transport_ws::SubscribePayload, websocket_client::WsClient,
 };
-use serde_json::json;
+use hive_router::executor::response::subgraph_response::SubgraphResponse;
+use serde_json::{json, Value};
 use tokio::time::timeout;
 
-use crate::testkit::{coprocessor::TestCoprocessor, TestRouter};
+use crate::testkit::{coprocessor::TestCoprocessor, Started, TestRouter};
 
 const CONFIG: &str = r#"
 supergraph:
   source: file
   path: ../bin/router/src/query_planner/tests/fixtures/events/supergraph.graphql
+log: { format: json, filter: 'info,router::executor=debug' }
 subscriptions:
   enabled: true
 websocket:
@@ -23,8 +25,32 @@ error_masking:
   all: { enabled: false }
 "#;
 
+async fn wait_for_subscriptions(router: &TestRouter<Started>, count: usize) {
+    timeout(Duration::from_secs(5), async {
+        while router
+            .logs()
+            .lines_json
+            .iter()
+            .filter(|log| {
+                log.get("message")
+                    .is_some_and(|msg| msg == "subscribed to event channels")
+            })
+            .count()
+            < count
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("subscription not ready: {:?}", router.logs().lines));
+}
+
+fn payload(response: SubgraphResponse<'_>) -> Value {
+    serde_json::from_slice(response.bytes.as_deref().unwrap()).unwrap()
+}
+
 #[ntex::test]
-async fn maps_events_from_argument_and_context_channels_and_fetches_main_only_fields() {
+async fn should_map_events_from_argument_and_context_channels_and_fetch_main_only_fields() {
     let mut main = mockito::Server::new_async().await;
     let entities = main
         .mock("POST", "/")
@@ -51,6 +77,7 @@ async fn maps_events_from_argument_and_context_channels_and_fetches_main_only_fi
         .expect(1)
         .create();
     let router = TestRouter::builder()
+        .capture_logs()
         .inline_config(format!(
             r#"{CONFIG}
 coprocessor:
@@ -77,14 +104,10 @@ coprocessor:
         ..Default::default()
     }, None).await.unwrap();
 
+    // graphql-ws doesn't acknowledge individual subscriptions
+    wait_for_subscriptions(&router, 1).await;
     timeout(Duration::from_secs(5), async {
-        // graphql-ws doesn't acknowledge individual subscriptions
-        while !bus.publish_event("bus", "quote:7", vec![0xc1].into()) {
-            tokio::select! {
-                response = stream.next() => panic!("unexpected response: {response:?}"),
-                _ = tokio::task::yield_now() => {}
-            }
-        }
+        assert!(bus.publish_event("bus", "quote:7", vec![0xc1].into()));
         assert!(bus.publish_event(
             "bus",
             "quote:7",
@@ -92,19 +115,37 @@ coprocessor:
                 .unwrap()
                 .into()
         ));
-        for (channel, payload, price) in [
-            ("quote:7", json!({"id":7,"price":"4.20"}), json!("4.20")),
-            ("user:alice", json!({"id":7}), json!(null)),
+        let mut responses = Vec::new();
+        for (channel, event) in [
+            ("quote:7", json!({"id":7,"price":"4.20"})),
+            ("user:alice", json!({"id":7})),
         ] {
-            let bytes = rmp_serde::to_vec_named(&json!({"payload":payload})).unwrap();
+            let bytes = rmp_serde::to_vec_named(&json!({"payload":event})).unwrap();
             assert!(bus.publish_event("bus", channel, bytes.into()));
-            let response = stream.next().await.unwrap().unwrap();
-            assert!(response.errors.is_none(), "{:?}", response.errors);
-            assert_eq!(
-                serde_json::to_value(response.data).unwrap(),
-                json!({"tick":{"id":"7","price":price,"name":"Example"}})
-            );
+            responses.push(payload(stream.next().await.unwrap().unwrap()));
         }
+        insta::assert_json_snapshot!(responses, @r#"
+        [
+          {
+            "data": {
+              "tick": {
+                "id": "7",
+                "price": "4.20",
+                "name": "Example"
+              }
+            }
+          },
+          {
+            "data": {
+              "tick": {
+                "id": "7",
+                "price": null,
+                "name": "Example"
+              }
+            }
+          }
+        ]
+        "#);
     })
     .await
     .unwrap();
@@ -113,7 +154,7 @@ coprocessor:
 }
 
 #[ntex::test]
-async fn reports_no_channels_and_completes_the_subscription() {
+async fn should_report_no_channels_and_complete_the_subscription() {
     let router = TestRouter::builder()
         .inline_config(CONFIG)
         .build()
@@ -132,12 +173,19 @@ async fn reports_no_channels_and_completes_the_subscription() {
         .unwrap();
     timeout(Duration::from_secs(5), async {
         let response = stream.next().await.unwrap().unwrap();
-        let errors = response.errors.unwrap();
-        assert_eq!(
-            errors[0].extensions.code.as_deref(),
-            Some("EVENT_SUBSCRIPTION_NO_CHANNELS")
-        );
-        assert_eq!(errors[0].extensions.service_name.as_deref(), Some("events"));
+        insta::assert_json_snapshot!(payload(response), @r#"
+        {
+          "errors": [
+            {
+              "message": "No channels rendered for the event subscription",
+              "extensions": {
+                "code": "EVENT_SUBSCRIPTION_NO_CHANNELS",
+                "service": "events"
+              }
+            }
+          ]
+        }
+        "#);
         assert!(stream.next().await.is_none());
     })
     .await
