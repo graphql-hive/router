@@ -248,7 +248,7 @@ fn print_request(
     }
     // the ones the router works out (`SelectionKind::NoneOf`), numbered after the operation's own
     for k in 0..p.nones.len() as u32 {
-        let name = super::cond::none_name(k);
+        let name = super::cond::none_var(p.op, k);
         if used.contains(&name) {
             vars.push(format!("${name}:Boolean!"));
             var_ids.push((p.op.vars.len() as u32 + k) as u16);
@@ -1083,7 +1083,7 @@ impl<'a, 'p> Printer<'a, 'p> {
                     self.out.push_str("...");
                     self.on(ty);
                     self.out.push_str(" @include(if:$");
-                    self.out.push_str(super::cond::none_name(k));
+                    self.out.push_str(super::cond::none_var(self.p.op, k));
                     self.out.push(')');
                     self.fragment_set(c, ty, undo, first);
                 }

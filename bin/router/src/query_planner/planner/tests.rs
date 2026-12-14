@@ -1041,3 +1041,21 @@ type Review @join__type(graph: B) { body: String }
     assert!(!a.contains("$s:"), "{a}");
     assert!(b.contains("$s:String"), "{b}");
 }
+
+#[test]
+fn a_client_variable_keeps_its_name_from_the_routers_own() {
+    let out = run(
+        USERS,
+        "query Q($__none_0: Boolean) { me { id ... @defer(if: $__none_0) { reviews { body } } } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    // the router's own conditions are named apart from the client's `$__none_0`
+    for (_, _, text) in &out.ops {
+        assert!(!text.contains("$__none_0"), "{text}");
+    }
+    assert!(
+        out.ops[0].2.contains("@include(if:$__none_1)"),
+        "{:?}",
+        out.ops
+    );
+}

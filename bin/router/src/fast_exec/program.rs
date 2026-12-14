@@ -1031,7 +1031,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 // not declared: never true, like `var_id`'s
                 at.map_or(u16::MAX, |i| i as u16)
             };
-            let name = crate::query_planner::planner::cond::none_name(k as u32);
+            let name = crate::query_planner::planner::cond::none_var(op, k as u32);
             vars.push(Var {
                 name: name.into(),
                 json_key: format!("\"{name}\":").into_bytes().into(),

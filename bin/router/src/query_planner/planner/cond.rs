@@ -18,6 +18,30 @@ pub fn none_name(k: u32) -> &'static str {
     names[k as usize]
 }
 
+/// The name of the router's `k`-th variable in `op`: `none_name`, skipping the ones the client
+/// declared (`query($__none_0: Boolean)`)
+pub fn none_var(op: &Op, k: u32) -> &'static str {
+    let taken = |name: &str| op.vars.iter().any(|&(n, _)| op.text(n) == name);
+    if !op
+        .vars
+        .iter()
+        .any(|&(n, _)| op.text(n).starts_with("__none_"))
+    {
+        return none_name(k);
+    }
+    let (mut i, mut left) = (0, k);
+    loop {
+        let name = none_name(i);
+        if !taken(name) {
+            if left == 0 {
+                return name;
+            }
+            left -= 1;
+        }
+        i += 1;
+    }
+}
+
 /// Holds when variable `var` is `want`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct Atom<'o> {
@@ -126,7 +150,7 @@ fn walk<'o, K: Fn(u32, u32) -> bool>(
             }
             SelectionKind::NoneOf(k) => {
                 chain.push(Atom {
-                    var: none_name(k),
+                    var: none_var(p.op, k),
                     want: true,
                 });
                 walk(p, c, chain, out, keep)
