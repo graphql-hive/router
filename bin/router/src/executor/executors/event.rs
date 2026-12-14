@@ -130,8 +130,7 @@ impl SubgraphExecutor for EventExecutor {
             while let Some(message) = messages.next().await {
                 let bytes = message?;
                 let response = event.format.decode(&bytes).and_then(|input| {
-                    // a partial object is valid even when individual keys are absent
-                    let mapped = event.selection.apply(&input, &vars, &mut 0)?;
+                    let mapped = event.selection.apply_event(&input, &vars)?;
                     let mut untyped = Untyped::new(&interface_objects);
                     let value = operation.project(&mapped, group, schema, field_type, &mut untyped);
                     if !untyped.found.is_empty() || (value.is_null() && !mapped.is_null()) {
@@ -157,6 +156,21 @@ impl SubgraphExecutor for EventExecutor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn accepts_missing_properties_but_drops_failed_mappings() {
+        use crate::query_planner::connectors::{mapping::Selection, ConnectVersion};
+        let selection = Selection::parse("id price: price->trim", ConnectVersion::V0_4).unwrap();
+        let vars = Variables::default();
+        assert_eq!(
+            selection.apply_event(&json!({"id": 1}), &vars),
+            Some(json!({"id": 1}))
+        );
+        assert_eq!(
+            selection.apply_event(&json!({"id": 1, "price": {}}), &vars),
+            None
+        );
+    }
 
     #[test]
     fn decodes_one_json_or_msgpack_message() {
