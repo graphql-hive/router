@@ -124,6 +124,9 @@ impl EventDefinitions {
                         Ok(template)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+            if channels.is_empty() {
+                return Err(fail("expected at least one channel"));
+            }
             let Some(Value::String(source)) = argument(args, "selection") else {
                 return Err(fail("missing selection"));
             };
@@ -137,19 +140,35 @@ impl EventDefinitions {
                 &[&selection.output_shape()],
             )
             .map_err(|reason| fail(&reason))?;
-            let context_keys = channels
+            let mut context_keys = HashSet::new();
+            for read in channels
                 .iter()
                 .flat_map(StringTemplate::expressions)
-                .chain([&selection])
-                .flat_map(Selection::variable_paths)
-                .filter(|path| path.variable == "context")
-                .map(|path| {
-                    path.path
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| fail("$context requires a statically named key"))
-                })
-                .collect::<Result<_, _>>()?;
+                .flat_map(|expr| expr.event_variable_paths(true))
+                .chain(selection.event_variable_paths(false))
+            {
+                match read.variable.as_str() {
+                    "context" => {
+                        let key = read
+                            .path
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| fail("$context requires a statically named key"))?;
+                        context_keys.insert(key);
+                    }
+                    "args" => {
+                        if let Some(arg) = read
+                            .path
+                            .first()
+                            .filter(|name| !definition.argument_types.contains_key(*name))
+                        {
+                            return Err(fail(&format!("unknown argument $args.{arg}")));
+                        }
+                    }
+                    "" => return Err(fail("$ is not available in channel templates")),
+                    name => return Err(fail(&format!("unknown variable ${name}"))),
+                }
+            }
             events.graphs.entry(graph.clone()).or_default().insert(
                 field.name.clone(),
                 Arc::new(EventField {
@@ -401,6 +420,35 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Quote: event subgraph 'events' cannot resolve entity keys");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_channels_and_unknown_event_inputs() {
+        let sdl = read_supergraph(EVENTS);
+        let rejects = |schema: String, reason: &str| {
+            let error = Planner::new_from_supergraph(&parse_schema(&schema), Default::default())
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(reason), "{error}");
+        };
+        rejects(
+            sdl.replace(r#"["quote:{$args.ids}"]"#, "[]"),
+            "at least one channel",
+        );
+        for read in ["$", "$.id"] {
+            rejects(sdl.replace("$args.ids", read), "$ is not available");
+        }
+        for (read, reason) in [
+            ("$args.typo", "unknown argument $args.typo"),
+            ("$env.secret", "unknown variable $env"),
+            ("$typo", "unknown variable $typo"),
+        ] {
+            rejects(sdl.replace("$args.ids", read), reason);
+            rejects(
+                sdl.replace("id price", &format!("id price: {read}")),
+                reason,
+            );
         }
     }
 
