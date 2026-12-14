@@ -532,6 +532,8 @@ pub struct TrafficShapingExecutorGlobalConfig {
     ///
     /// When requests exactly matches the hashing mechanism (e.g., subgraph name, URL, headers, query, variables), and are executed at the same time, they will
     /// be deduplicated by sharing the response of other in-flight requests.
+    ///
+    /// This setting also applies to connector requests from queries. Per-subgraph overrides do not apply to connectors.
     #[serde(default = "default_dedupe_enabled")]
     pub dedupe_enabled: bool,
 
