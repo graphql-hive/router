@@ -1,0 +1,276 @@
+//! What a request sends: the entities it's for, found by walking paths in the response.
+
+use super::*;
+
+pub(super) fn flatten(arena: &Arena, cell: Cell, out: &mut Vec<Cell>) {
+    match cell {
+        Cell::Object { .. } => out.push(cell),
+        Cell::List { start, len } => {
+            let items = arena.list(start, len);
+            out.reserve(items.len());
+            for &item in items {
+                match item {
+                    Cell::Object { .. } => out.push(item),
+                    Cell::List { .. } => flatten_nested(arena, item, out),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline(never)]
+pub(super) fn flatten_nested(arena: &Arena, cell: Cell, out: &mut Vec<Cell>) {
+    flatten(arena, cell, out)
+}
+
+impl<'p, 's> OperationRun<'p, 's> {
+    /// The body of request `i`, `None` when there's nothing to send.
+    pub(super) fn prepare(&mut self, i: u32) -> Option<Vec<u8>> {
+        let program = self.program;
+        let r = &program.requests[i as usize];
+        if !self.conditions_met(&r.when) {
+            return None;
+        }
+        // a query merged in at a path goes only when there's something at that path
+        if let RequestKind::Query(path) = &r.kind {
+            let mut found = std::mem::take(&mut self.buffers.found);
+            found.clear();
+            self.walk(path, &mut found);
+            let none = found.is_empty();
+            self.buffers.found = found;
+            if none {
+                return None;
+            }
+        }
+        let hint = r.last_body_size.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let mut body = Vec::with_capacity(hint.max(r.body_prefix.len()) + 64);
+        body.extend_from_slice(&r.body_prefix);
+        let mut comma = false;
+        for &v in r.vars.iter() {
+            let Some(value) = self.var_value(v) else {
+                continue;
+            };
+            if comma {
+                body.push(b',');
+            }
+            comma = true;
+            body.extend_from_slice(&program.vars[v as usize].json_key);
+            body.extend_from_slice(value);
+        }
+        if let RequestKind::Entities(aliases) = &r.kind {
+            let mut targets = std::mem::take(&mut self.buffers.targets[i as usize]);
+            targets.resize_with(aliases.len(), Vec::new);
+            let mut any = false;
+            // the alias whose walk is in `found`: aliases of one request often walk the same
+            // paths, and nothing merges between them
+            let mut walked: Option<&Alias> = None;
+            for (a, alias) in aliases.iter().enumerate() {
+                let mut t = std::mem::take(&mut targets[a]);
+                t.clear();
+                // every alias gets its variable, `[]` when it's off or has nothing: the text
+                // declares them all non-null
+                if comma {
+                    body.push(b',');
+                }
+                comma = true;
+                body.extend_from_slice(&alias.var_key);
+                body.push(b'[');
+                if self.conditions_met(&alias.when) {
+                    let same = walked.is_some_and(|w| w.paths == alias.paths);
+                    walked = Some(alias);
+                    if self.collect(alias, same, &mut body, &mut t) > 0 {
+                        any = true;
+                    }
+                }
+                body.push(b']');
+                targets[a] = t;
+            }
+            self.buffers.targets[i as usize] = targets;
+            if !any {
+                return None;
+            }
+        }
+        // no variables: no `"variables":{}` either
+        if !comma {
+            body.truncate(body.len() - b",\"variables\":{".len());
+            body.push(b'}');
+        } else {
+            body.extend_from_slice(b"}}");
+        }
+        r.last_body_size
+            .store(body.len() as u32, std::sync::atomic::Ordering::Relaxed);
+        Some(body)
+    }
+
+    /// Where entity `index` of an entity request's alias (`_entities`, or `_e<n>` when there are
+    /// several) landed in the response: keys and list indexes from the root, one path per place
+    /// (an entity asked for at several places is sent once). For errors only, it walks the
+    /// alias's paths again.
+    pub fn entity_target_paths(
+        &self,
+        ticket: Ticket,
+        alias: &str,
+        index: u32,
+    ) -> Option<Vec<Vec<PathSeg<'p>>>> {
+        let (request, group) = self.part_of(ticket);
+        let RequestKind::Entities(aliases) = &self.program.requests[request as usize].kind else {
+            return None;
+        };
+        // copies of the aliases end in `_<k>`, the wave after the part's first
+        let (alias, wave) = if group.has_copies() {
+            let (name, k) = alias.rsplit_once('_')?;
+            (name, group.first_wave() + k.parse::<usize>().ok()?)
+        } else {
+            (alias, group.first_wave())
+        };
+        let a = match alias.strip_prefix("_e") {
+            Some(n) if aliases.len() > 1 => n.parse::<usize>().ok()?,
+            _ if alias == "_entities" => 0,
+            _ => return None,
+        };
+        let at = if aliases[0].ctx.is_empty() {
+            a
+        } else {
+            wave * aliases.len() + a
+        };
+        let targets = self.buffers.targets.get(request as usize)?.get(at)?;
+        let alias_paths = &aliases.get(a)?.paths;
+        // an object can sit at several places too: merged duplicates share what's under them
+        let mut objects: Vec<u32> = (targets.iter().filter(|t| t.1 == index))
+            .map(|t| t.0)
+            .collect();
+        objects.sort_unstable();
+        objects.dedup();
+        let mut paths = Vec::new();
+        for steps in alias_paths.iter() {
+            self.find_paths(self.root, steps, &objects, &mut Vec::new(), &mut paths);
+        }
+        Some(paths)
+    }
+
+    /// Every path along `steps` that ends at one of `objects` (sorted)
+    pub(super) fn find_paths(
+        &self,
+        cell: Cell,
+        steps: &[crate::fast_exec::program::Step],
+        objects: &[u32],
+        path: &mut Vec<PathSeg<'p>>,
+        out: &mut Vec<Vec<PathSeg<'p>>>,
+    ) {
+        match cell {
+            Cell::List { start, len } => {
+                for i in 0..len {
+                    path.push(PathSeg::Index(i as usize));
+                    let item = self.arena.items[(start + i) as usize];
+                    self.find_paths(item, steps, objects, path, out);
+                    path.pop();
+                }
+            }
+            Cell::Object { class, first } => {
+                let Some((step, rest)) = steps.split_first() else {
+                    if objects.binary_search(&first).is_ok() {
+                        out.push(path.clone());
+                    }
+                    return;
+                };
+                if step.field == NO_FIELD {
+                    return;
+                }
+                let program = self.program;
+                if step.on != NO_SET {
+                    let tn = self.typename(first, program.classes[class as usize].typename);
+                    let names = &program.type_sets[step.on as usize];
+                    if !tn.is_some_and(|n| names.iter().any(|t| &**t == n)) {
+                        return;
+                    }
+                }
+                path.push(PathSeg::Key(
+                    program.classes[class as usize].keys[step.field as usize].name(),
+                ));
+                let v = self.arena.cells[(first + step.field as u32) as usize];
+                self.find_paths(v, rest, objects, path, out);
+                path.pop();
+            }
+            _ => {}
+        }
+    }
+
+    /// The `__typename` of the object at `first`, quotes and all
+    #[inline]
+    pub(crate) fn typename(&self, first: u32, typename: u16) -> Option<&[u8]> {
+        if typename == NO_FIELD {
+            return None;
+        }
+        self.arena
+            .raw(self.arena.cells[(first + typename as u32) as usize])
+    }
+
+    /// The type of the object at `first` from its `__typename` cell, `NONE` when unknown
+    pub(crate) fn type_of(&self, first: u32, typename: u16) -> TypeId {
+        if typename == NO_FIELD {
+            return NONE;
+        }
+        let cell = self.arena.cells[(first + typename as u32) as usize];
+        let Some(name) = self.arena.plain_str(cell) else {
+            return NONE;
+        };
+        std::str::from_utf8(name)
+            .ok()
+            .and_then(|n| self.schema.type_by_name(n))
+            .unwrap_or(NONE)
+    }
+
+    /// The objects at the end of `path`, lists flattened, into `out`.
+    pub(crate) fn walk(&mut self, path: &Path, out: &mut Vec<Cell>) {
+        let mut frontier = std::mem::take(&mut self.buffers.frontier);
+        let mut next = std::mem::take(&mut self.buffers.next);
+        frontier.clear();
+        frontier.push(self.root);
+        for step in path.iter() {
+            next.clear();
+            for &cell in &frontier {
+                self.step(cell, step.on, step.field, &mut next);
+            }
+            std::mem::swap(&mut frontier, &mut next);
+            if frontier.is_empty() {
+                break;
+            }
+        }
+        if path.iter().any(|s| s.field == NO_FIELD) {
+            frontier.clear();
+        }
+        for &cell in &frontier {
+            flatten(&self.arena, cell, out);
+        }
+        self.buffers.frontier = frontier;
+        self.buffers.next = next;
+    }
+
+    pub(super) fn step(&self, cell: Cell, on: u32, field: u16, out: &mut Vec<Cell>) {
+        match cell {
+            Cell::Object { class, first } => {
+                if field == NO_FIELD {
+                    return;
+                }
+                if on != NO_SET {
+                    let tn = self.typename(first, self.program.classes[class as usize].typename);
+                    let names = &self.program.type_sets[on as usize];
+                    if !tn.is_some_and(|n| names.iter().any(|t| &**t == n)) {
+                        return;
+                    }
+                }
+                let v = self.arena.cells[(first + field as u32) as usize];
+                flatten(&self.arena, v, out);
+            }
+            Cell::List { start, len } => {
+                for i in 0..len {
+                    let item = self.arena.items[(start + i) as usize];
+                    self.step(item, on, field, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
