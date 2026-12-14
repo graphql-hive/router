@@ -244,8 +244,8 @@ pub mod names {
         "hive.router.subscriptions.subgraphs.started_total";
     pub const SUBSCRIPTIONS_SUBGRAPHS_ENDED_TOTAL: &str =
         "hive.router.subscriptions.subgraphs.ended_total";
-    pub const SUBSCRIPTIONS_DROPPED_EVENTS_TOTAL: &str =
-        "hive.router.subscriptions.dropped_events_total";
+    pub const SUBSCRIPTIONS_SUBGRAPHS_DROPPED_EVENTS_TOTAL: &str =
+        "hive.router.subscriptions.subgraphs.dropped_events_total";
     pub const SUBSCRIPTIONS_SUBGRAPHS_DROPPED_MESSAGES_TOTAL: &str =
         "hive.router.subscriptions.subgraphs.dropped_messages_total";
     pub const SUBSCRIPTIONS_CLIENTS_LAGGED_MESSAGES_TOTAL: &str =
@@ -336,7 +336,7 @@ pub(crate) const METRIC_SPECS: &[(&str, &[&str])] = &[
         &[labels::SUBGRAPH_NAME],
     ),
     (
-        names::SUBSCRIPTIONS_DROPPED_EVENTS_TOTAL,
+        names::SUBSCRIPTIONS_SUBGRAPHS_DROPPED_EVENTS_TOTAL,
         &[labels::SUBGRAPH_NAME],
     ),
     (

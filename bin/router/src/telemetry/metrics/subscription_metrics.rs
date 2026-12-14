@@ -120,7 +120,7 @@ impl SubscriptionMetrics {
             subgraphs_ended_total,
             subgraphs_dropped_messages_total,
             dropped_events_total: meter.map(|m| {
-                m.u64_counter(names::SUBSCRIPTIONS_DROPPED_EVENTS_TOTAL)
+                m.u64_counter(names::SUBSCRIPTIONS_SUBGRAPHS_DROPPED_EVENTS_TOTAL)
                     .with_description("Events dropped because decoding or mapping failed.")
                     .with_unit(units::MESSAGES)
                     .build()
@@ -225,7 +225,7 @@ impl SubscriptionMetrics {
                 subgraph_name.to_owned(),
             )];
             #[cfg(debug_assertions)]
-            debug_assert_attrs(names::SUBSCRIPTIONS_DROPPED_EVENTS_TOTAL, &attrs);
+            debug_assert_attrs(names::SUBSCRIPTIONS_SUBGRAPHS_DROPPED_EVENTS_TOTAL, &attrs);
             counter.add(1, &attrs);
         }
     }
