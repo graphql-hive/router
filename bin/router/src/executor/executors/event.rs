@@ -147,7 +147,6 @@ impl SubgraphExecutor for EventExecutor {
             Some(timeout) => tokio::time::timeout(timeout, subscribe).await.map_err(super::error::SubgraphExecutorError::from)??,
             None => subscribe.await?,
         };
-        tracing::debug!(target: targets::EXECUTOR, subgraph = %graph.name, field = %field.name, "subscribed to event channels");
         let mut variables = Vec::new();
         for (name, value) in operation.inputs.into_iter().flatten() {
             variables.push((

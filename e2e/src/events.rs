@@ -1,5 +1,6 @@
 use std::{collections::HashMap, time::Duration};
 
+use bytes::Bytes;
 use futures::StreamExt;
 use hive_router::executor::executors::{
     graphql_transport_ws::{ConnectionInitPayload, SubscribePayload},
@@ -16,7 +17,6 @@ const CONFIG: &str = r#"
 supergraph:
   source: file
   path: ../bin/router/src/query_planner/tests/fixtures/events/supergraph.graphql
-log: { format: json, filter: 'info,router::executor=debug' }
 subscriptions:
   enabled: true
 websocket:
@@ -27,24 +27,18 @@ error_masking:
   all: { enabled: false }
 "#;
 
-async fn wait_for_subscriptions(router: &TestRouter<Started>, count: usize) {
+async fn publish_when_ready(router: &TestRouter<Started>, channel: &str, message: Bytes) {
+    let runtime = router.schema_state().configured_runtime().unwrap();
     timeout(Duration::from_secs(5), async {
-        while router
-            .logs()
-            .lines_json
-            .iter()
-            .filter(|log| {
-                log.get("message")
-                    .is_some_and(|msg| msg == "subscribed to event channels")
-            })
-            .count()
-            < count
+        while !runtime
+            .subgraph_executor_map
+            .publish_event("bus", channel, message.clone())
         {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("subscription not ready: {:?}", router.logs().lines));
+    .expect("event subscription not ready");
 }
 
 fn payload(response: SubgraphResponse<'_>) -> Value {
@@ -79,7 +73,6 @@ async fn should_map_events_from_argument_and_context_channels_and_fetch_main_onl
         .expect(1)
         .create();
     let router = TestRouter::builder()
-        .capture_logs()
         .inline_config(format!(
             r#"{CONFIG}
 coprocessor:
@@ -107,9 +100,8 @@ coprocessor:
     }, None).await.unwrap();
 
     // graphql-ws doesn't acknowledge individual subscriptions
-    wait_for_subscriptions(&router, 1).await;
+    publish_when_ready(&router, "quote:7", vec![0xc1].into()).await;
     timeout(Duration::from_secs(5), async {
-        assert!(bus.publish_event("bus", "quote:7", vec![0xc1].into()));
         assert!(bus.publish_event(
             "bus",
             "quote:7",
@@ -176,7 +168,6 @@ async fn should_not_share_an_event_subscription_across_analysis_contexts() {
             .create()
     });
     let router = TestRouter::builder()
-        .capture_logs()
         .inline_config(format!(
             r#"{CONFIG}
 traffic_shaping:
@@ -215,17 +206,10 @@ coprocessor:
         ..Default::default()
     };
     let mut first = alice.subscribe(request(), None).await.unwrap();
-    wait_for_subscriptions(&router, 1).await;
     let mut second = bob.subscribe(request(), None).await.unwrap();
-    wait_for_subscriptions(&router, 2).await;
-    let runtime = router.schema_state().configured_runtime().unwrap();
     for user in ["alice", "bob"] {
         let bytes = rmp_serde::to_vec_named(&json!({"payload":{"id":user}})).unwrap();
-        assert!(runtime.subgraph_executor_map.publish_event(
-            "bus",
-            &format!("user:{user}"),
-            bytes.into()
-        ));
+        publish_when_ready(&router, &format!("user:{user}"), bytes.into()).await;
     }
     let (first, second) = timeout(Duration::from_secs(5), async {
         tokio::join!(first.next(), second.next())
@@ -271,7 +255,6 @@ async fn should_end_with_one_provider_error_when_a_memory_subscriber_lags() {
         .create_async()
         .await;
     let router = TestRouter::builder()
-        .capture_logs()
         .inline_config(CONFIG)
         .with_subgraphs_url(main.url())
         .with_subgraph_origins(&["http://main"])
@@ -290,7 +273,7 @@ async fn should_end_with_one_provider_error_when_a_memory_subscriber_lags() {
         )
         .await
         .unwrap();
-    wait_for_subscriptions(&router, 1).await;
+    publish_when_ready(&router, "quote:7", r#"{"id":7}"#.into()).await;
     timeout(Duration::from_secs(5), async {
         let publish = || {
             assert!(runtime.subgraph_executor_map.publish_event(
@@ -299,7 +282,6 @@ async fn should_end_with_one_provider_error_when_a_memory_subscriber_lags() {
                 r#"{"id":7}"#.into()
             ))
         };
-        publish();
         assert_eq!(gate.arrivals(1).await, ["main"]);
         // keep the first entity fetch in flight while overflowing the 128-message channel
         for _ in 0..129 {
