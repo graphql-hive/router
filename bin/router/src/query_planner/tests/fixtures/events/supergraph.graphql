@@ -37,7 +37,7 @@ scalar join__DirectiveArguments
 scalar join__FieldSet
 
 enum join__Graph {
-  EVENTS @join__graph(name: "events", url: "")
+  EVENTS @join__graph(name: "events", url: "none")
   MAIN @join__graph(name: "main", url: "http://main")
 }
 
