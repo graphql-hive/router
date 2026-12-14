@@ -16,7 +16,7 @@ use super::{
         mapping::{output_items, OutputShape, Selection, StringTemplate},
         ConnectVersion, ConnectorDefinitions,
     },
-    state::supergraph_state::{SchemaDocument, SupergraphState},
+    state::supergraph_state::{SchemaDocument, SubgraphName, SupergraphState},
 };
 
 const EVENTS_SPEC: &str = "https://specs.graphql-hive.com/events/v0.1";
@@ -81,8 +81,11 @@ impl EventDefinitions {
                 return Err(fail("@subscribe needs exactly one owning subgraph"));
             };
             let graph = &state.subgraph_names[*owner as usize];
-            if connectors.is_some_and(|defs| defs.graphs.values().any(|def| &def.subgraph == graph))
-            {
+            let graph_id = &state
+                .subgraph_state(&SubgraphName(graph.clone()))
+                .map_err(|err| fail(&err.to_string()))?
+                .graph_id;
+            if connectors.is_some_and(|defs| defs.graphs.contains_key(graph_id)) {
                 return Err(fail(&format!(
                     "event subgraph '{graph}' cannot link the connect spec"
                 )));
@@ -128,37 +131,14 @@ impl EventDefinitions {
             };
             let selection =
                 Selection::parse(source, GRAMMAR).map_err(|err| fail(&err.to_string()))?;
-            let ty = definition.field_type.inner_type();
-            if source.trim() != "$" {
-                if let Some(output) = state
-                    .definitions
-                    .get(ty)
-                    .filter(|ty| ty.is_composite_type())
-                {
-                    let shape = selection.output_shape();
-                    let mut items = Vec::new();
-                    output_items(&shape, &mut items);
-                    for field in output
-                        .fields()
-                        .values()
-                        .filter(|f| f.resolvable_in.contains(owner))
-                    {
-                        if !items.iter().any(|item| {
-                            let OutputShape::Object(fields) = item else {
-                                return false;
-                            };
-                            fields
-                                .get(&field.name)
-                                .is_some_and(|s| *s != OutputShape::Missing)
-                        }) {
-                            return Err(fail(&format!(
-                                "selection cannot produce {ty}.{}",
-                                field.name
-                            )));
-                        }
-                    }
-                }
-            }
+            validate_selection(
+                state,
+                *owner,
+                graph_id,
+                definition.inner_type_in(Some(graph_id)),
+                &[&selection.output_shape()],
+            )
+            .map_err(|reason| fail(&reason))?;
             let context_keys = channels
                 .iter()
                 .flat_map(StringTemplate::expressions)
@@ -202,6 +182,69 @@ impl EventDefinitions {
         }
         Ok(events)
     }
+}
+
+fn validate_selection(
+    state: &SupergraphState,
+    owner: u16,
+    graph_id: &str,
+    ty: &str,
+    shapes: &[&OutputShape],
+) -> Result<(), String> {
+    let Some(types) = state.possible_types_in_subgraph(ty, graph_id) else {
+        return Ok(());
+    };
+    let mut items = Vec::new();
+    for shape in shapes {
+        output_items(shape, &mut items);
+    }
+    // a passthrough like $ or instrument: $.instrument has no known child fields
+    if items.contains(&&OutputShape::Unknown) {
+        return Ok(());
+    }
+    for member in types
+        .iter()
+        .map(String::as_str)
+        .chain(types.is_empty().then_some(ty))
+    {
+        let Some(output) = state.definitions.get(member) else {
+            continue;
+        };
+        let objects = items
+            .iter()
+            .filter_map(|shape| {
+                let OutputShape::Object(fields) = shape else {
+                    return None;
+                };
+                match fields.get("__typename") {
+                    Some(OutputShape::StringLiteral(name)) if name != member => None,
+                    _ => Some(fields),
+                }
+            })
+            .collect::<Vec<_>>();
+        for field in output
+            .fields()
+            .values()
+            .filter(|f| f.resolvable_in.contains(&owner))
+        {
+            let children = objects
+                .iter()
+                .filter_map(|fields| fields.get(&field.name))
+                .filter(|shape| **shape != OutputShape::Missing)
+                .collect::<Vec<_>>();
+            if children.is_empty() {
+                return Err(format!("selection cannot produce {member}.{}", field.name));
+            }
+            validate_selection(
+                state,
+                owner,
+                graph_id,
+                field.inner_type_in(Some(graph_id)),
+                &children,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_locations(
@@ -364,6 +407,58 @@ mod tests {
         assert!(planner.events.graphs["events"]["quote"]
             .context_keys
             .contains("userId"));
+    }
+
+    #[test]
+    fn validates_nested_event_fields_but_not_passthrough_objects() {
+        let base = read_supergraph(EVENTS).replace(
+            "price: String",
+            "price: String instrument: Instrument @join__field(graph: EVENTS)",
+        ) + r#"
+            type Instrument @join__type(graph: EVENTS, key: "id", resolvable: false) @join__type(graph: MAIN, key: "id") {
+              id: ID!
+              ticker: String @join__field(graph: EVENTS)
+              name: String @join__field(graph: MAIN)
+            }
+            "#;
+        let load = |mapping: &str| {
+            Planner::new_from_supergraph(
+                &parse_schema(&base.replace("id price", &format!("id price {mapping}"))),
+                Default::default(),
+            )
+        };
+        let error = load("instrument { id }").err().unwrap();
+        insta::assert_snapshot!(error, @"failed to build plan: Internal Error: invalid events declaration: Subscription.quote: selection cannot produce Instrument.ticker");
+        load("instrument { id ticker }").unwrap();
+        load("instrument: $.instrument").unwrap();
+    }
+
+    #[test]
+    fn checks_concrete_selection_branches_for_unions_and_interfaces() {
+        for (abstract_type, implementation) in [
+            (
+                r#"union Asset @join__type(graph: EVENTS) @join__unionMember(graph: EVENTS, member: "Stock") @join__unionMember(graph: EVENTS, member: "Bond") = Stock | Bond"#,
+                "",
+            ),
+            (
+                "interface Asset @join__type(graph: EVENTS) { id: ID! }",
+                r#"implements Asset @join__implements(graph: EVENTS, interface: "Asset")"#,
+            ),
+        ] {
+            let sdl = read_supergraph(EVENTS).replace("instrumentId: ID!): Quote", "instrumentId: ID!): Asset")
+                .replace("$.payload { id price }", "$.kind->match(['stock', {__typename: 'Stock' id}], [@, {__typename: 'Bond' id ticker}])")
+                + &format!(r#"
+                    {abstract_type}
+                    type Stock {implementation} @join__type(graph: EVENTS) {{ id: ID! ticker: String }}
+                    type Bond {implementation} @join__type(graph: EVENTS) {{ id: ID! ticker: String }}
+                "#);
+            let error = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Subscription.quote: selection cannot produce Stock.ticker");
+            let valid = sdl.replace("'Stock' id", "'Stock' id ticker");
+            Planner::new_from_supergraph(&parse_schema(&valid), Default::default()).unwrap();
+        }
     }
 
     #[test]
