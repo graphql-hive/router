@@ -158,12 +158,98 @@ impl SubgraphExecutor for EventExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        executor::{
+            executors::event_provider::EventProviderError,
+            introspection::schema::SchemaWithMetadata,
+        },
+        query_planner::{
+            connectors::{
+                mapping::{Selection, StringTemplate},
+                ConnectVersion::V0_4,
+            },
+            consumer_schema::ConsumerSchema,
+            utils::parsing::parse_schema,
+        },
+    };
+    use bytes::Bytes;
     use serde_json::json;
+
+    struct TestProvider;
+
+    #[async_trait]
+    impl EventProvider for TestProvider {
+        async fn subscribe(
+            &self,
+            _: &[String],
+        ) -> Result<BoxStream<'static, Result<Bytes, EventProviderError>>, EventProviderError>
+        {
+            Ok(futures::stream::iter([Ok(r#"{"__typename":"Stock","id":7}"#.into())]).boxed())
+        }
+    }
+
+    fn subscription(
+        provider: impl EventProvider + 'static,
+    ) -> (EventExecutor, SubgraphExecutionRequest<'static>) {
+        let schema = ConsumerSchema::from(Arc::new(parse_schema("schema { query: Query subscription: Subscription } type Query { ok: Boolean } type Subscription { asset: Asset } union Asset = Stock type Stock { id: ID! }"))).schema_metadata();
+        let field = EventField {
+            provider: "bus".into(),
+            channels: vec![StringTemplate::parse("assets", V0_4).unwrap()],
+            format: EventFormat::Json,
+            selection: Selection::parse("$", V0_4).unwrap(),
+            arguments: vec![],
+            context_keys: Default::default(),
+        };
+        let provider: Arc<dyn EventProvider> = Arc::new(provider);
+        let executor = EventExecutor {
+            graph: Arc::new(EventGraph {
+                name: "events".into(),
+                fields: HashMap::from([("asset".into(), (Arc::new(field), provider))]),
+                schema: Arc::new(schema),
+                input_objects: Default::default(),
+                metrics: Arc::new(Metrics::new(None)),
+            }),
+            context: Default::default(),
+        };
+        let request = SubgraphExecutionRequest {
+            query: "subscription { asset { __typename ... on Stock { id } } }",
+            document_name_write_pos: 0,
+            dedupe: false,
+            operation_name: None,
+            variables: None,
+            headers: Default::default(),
+            raw_variable_values: None,
+            extensions: None,
+            custom_scalar_paths: None,
+            response_shape: None,
+            connection_fingerprint: None,
+            query_hash: None,
+            is_query: false,
+        };
+        (executor, request)
+    }
+
+    #[ntex::test]
+    async fn projects_abstract_events_using_the_passthrough_typename() {
+        let (executor, request) = subscription(TestProvider);
+        let mut stream = executor.subscribe(request, None).await.unwrap();
+        let response = stream.next().await.unwrap().unwrap();
+        let payload: Value = serde_json::from_slice(response.bytes.as_deref().unwrap()).unwrap();
+        insta::assert_json_snapshot!(payload, @r#"
+        {
+          "data": {
+            "asset": {
+              "__typename": "Stock",
+              "id": "7"
+            }
+          }
+        }
+        "#);
+    }
 
     #[test]
     fn accepts_missing_properties_but_drops_failed_mappings() {
-        use crate::query_planner::connectors::{mapping::Selection, ConnectVersion};
-        let selection = Selection::parse("id price: price->trim", ConnectVersion::V0_4).unwrap();
+        let selection = Selection::parse("id price: price->trim", V0_4).unwrap();
         let vars = Variables::default();
         assert_eq!(
             selection.apply_event(&json!({"id": 1}), &vars).as_deref(),
