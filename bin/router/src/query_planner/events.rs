@@ -5,9 +5,7 @@ use std::{
 
 use graphql_tools::{
     ast::TypeDefinitionFields,
-    static_graphql::schema::{
-        Definition, Directive, InputValue, TypeDefinition, TypeExtension, Value,
-    },
+    static_graphql::schema::{Definition, InputValue, Value},
 };
 
 use super::{
@@ -252,56 +250,21 @@ fn validate_locations(
     name: &str,
     root: Option<&str>,
 ) -> Result<(), String> {
-    let applied = |directives: &[Directive]| directives.iter().any(|dir| dir.name == name);
-    let invalid = |coordinate: &str| {
-        format!("{coordinate}: @{name} is only allowed on subscription root fields")
-    };
     for def in &document.definitions {
-        let ty = def.name().unwrap_or("schema");
-        let directives = match def {
-            Definition::TypeDefinition(TypeDefinition::Scalar(scalar)) => &scalar.directives,
-            _ => def.directives().unwrap_or_default(),
+        let (Some(ty), Some(TypeDefinitionFields::Fields(fields))) = (def.name(), def.fields())
+        else {
+            continue;
         };
-        if applied(directives) {
-            return Err(invalid(ty));
+        if Some(ty) == root {
+            continue;
         }
-        let fields = match def {
-            Definition::TypeExtension(TypeExtension::InputObject(input)) => {
-                Some(TypeDefinitionFields::InputValues(&input.fields))
+        for field in fields {
+            if field.directives.iter().any(|dir| dir.name == name) {
+                return Err(format!(
+                    "{ty}.{}: @{name} is only allowed on subscription root fields",
+                    field.name
+                ));
             }
-            Definition::TypeExtension(TypeExtension::Enum(enumeration)) => {
-                Some(TypeDefinitionFields::EnumValues(&enumeration.values))
-            }
-            Definition::DirectiveDefinition(dir) => {
-                if let Some(arg) = dir.arguments.iter().find(|arg| applied(&arg.directives)) {
-                    return Err(invalid(&format!("@{ty}({}:)", arg.name)));
-                }
-                continue;
-            }
-            _ => def.fields(),
-        };
-        match fields {
-            Some(TypeDefinitionFields::Fields(fields)) => {
-                for field in fields {
-                    if Some(ty) != root && applied(&field.directives) {
-                        return Err(invalid(&format!("{ty}.{}", field.name)));
-                    }
-                    if let Some(arg) = field.arguments.iter().find(|arg| applied(&arg.directives)) {
-                        return Err(invalid(&format!("{ty}.{}({}:)", field.name, arg.name)));
-                    }
-                }
-            }
-            Some(TypeDefinitionFields::InputValues(fields)) => {
-                if let Some(field) = fields.iter().find(|field| applied(&field.directives)) {
-                    return Err(invalid(&format!("{ty}.{}", field.name)));
-                }
-            }
-            Some(TypeDefinitionFields::EnumValues(values)) => {
-                if let Some(value) = values.iter().find(|value| applied(&value.directives)) {
-                    return Err(invalid(&format!("{ty}.{}", value.name)));
-                }
-            }
-            None => {}
         }
     }
     Ok(())
