@@ -1,5 +1,5 @@
 mod entity;
-mod operation;
+pub(super) mod operation;
 mod request;
 mod response;
 mod signing;
@@ -37,6 +37,7 @@ use crate::{
         headers::{connector::ConnectorHeaderRule, request::RequestExpressionContext},
         hooks::on_supergraph_load::SupergraphOptions,
         introspection::schema::SchemaMetadata,
+        request_context::{RequestContextError, SharedRequestContext},
         response::{
             graphql_error::{GraphQLError, GraphQLErrorPath},
             subgraph_response::SubgraphResponse,
@@ -109,7 +110,7 @@ pub(super) struct ConnectorExecutor {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ConnectorFailure {
+pub(super) enum ConnectorFailure {
     Request,
     Signing,
     Response,
@@ -125,7 +126,7 @@ enum ConnectorFailure {
 static DEFAULT_ACCEPT_ENCODING: LazyLock<Option<HttpHeaderValue>> =
     LazyLock::new(|| accept_encoding_header(&AcceptEncodingConfig::default()));
 
-type InputObjects = HashMap<String, Vec<schema::InputValue>>;
+pub(super) type InputObjects = HashMap<String, Vec<schema::InputValue>>;
 type CompiledHeaders = Arc<[ConnectorHeaderRule]>;
 type ConnectorResult = Result<(Parts, Value), (ConnectorFailure, Option<u16>)>;
 type ConnectorRequests = InFlightMap<u128, (ConnectorResult, u64)>;
@@ -151,6 +152,24 @@ pub(super) fn connector_input_objects(document: &schema::Document) -> InputObjec
             _ => None,
         })
         .collect()
+}
+
+pub(super) fn context_variables(
+    request_context: &SharedRequestContext,
+    keys: &HashSet<String>,
+) -> Result<Value, RequestContextError> {
+    if keys.is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    let context = request_context.read_lock()?;
+    Ok(Value::Object(
+        keys.iter()
+            .filter_map(|key| {
+                let value = sonic_rs::from_value(context.custom.get(key)?).ok()?;
+                Some((key.clone(), value))
+            })
+            .collect(),
+    ))
 }
 
 pub(super) fn parse_operation(query: &str) -> Option<gql::Document> {
@@ -238,46 +257,38 @@ impl ConnectorExecutor {
                 (&parsed, &pruned)
             }
         };
-        let operation = operation::Operation::new(document, &mut request).map_err(|_| {
-            SubgraphExecutorError::ConnectorInvalidOperation(
-                "the fetch operation could not be read",
-            )
-        })?;
-        let (mutation, selections, _) = operation.root().map_err(|_| {
+        let operation = operation::Operation::request_variables(&mut request)
+            .and_then(|vars| operation::Operation::new(document, request.variables.take(), vars))
+            .map_err(|_| {
+                SubgraphExecutorError::ConnectorInvalidOperation(
+                    "the fetch operation could not be read",
+                )
+            })?;
+        use crate::query_planner::state::supergraph_state::OperationKind;
+        let (kind, selections, _) = operation.root().map_err(|_| {
             SubgraphExecutorError::ConnectorInvalidOperation("the fetch has no query or mutation")
         })?;
-        let root_type = (if mutation {
-            &self.schema.mutation_type_name
-        } else {
-            &self.schema.query_type_name
-        })
+        let mutation = matches!(kind, OperationKind::Mutation);
+        let root_type = match kind {
+            OperationKind::Mutation => &self.schema.mutation_type_name,
+            OperationKind::Query => &self.schema.query_type_name,
+            OperationKind::Subscription => {
+                return Err(SubgraphExecutorError::ConnectorSubscriptionUnsupported)
+            }
+        }
         .as_deref()
         .ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
             "the schema has no root type for the fetch",
         ))?;
         let fields = operation.fields([selections], &self.schema, root_type);
-        let context = if self.header_variables.context.is_empty() {
-            Map::new()
-        } else {
-            let context = state
-                .request_context
-                .read_lock()
-                .map_err(SubgraphExecutorError::ConnectorRequestContextUnavailable)?;
-            self.header_variables
-                .context
-                .iter()
-                .filter_map(|key| {
-                    let value = sonic_rs::from_value(context.custom.get(key)?).ok()?;
-                    Some((key.clone(), value))
-                })
-                .collect()
-        };
+        let context = context_variables(&state.request_context, &self.header_variables.context)
+            .map_err(SubgraphExecutorError::ConnectorRequestContextUnavailable)?;
         let mut vars = Variables::from([
             (
                 "request".into(),
                 header_variable(&request.headers, &self.header_variables.request),
             ),
-            ("context".into(), Value::Object(context)),
+            ("context".into(), context),
             ("args".into(), json!({})),
             ("this".into(), json!({})),
             ("batch".into(), json!([])),
