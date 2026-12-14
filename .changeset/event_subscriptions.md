@@ -88,5 +88,6 @@ Subscription errors include the event subgraph name in `extensions.service`.
 | `extensions.code` | When |
 | --- | --- |
 | `EVENT_SUBSCRIPTION_NO_CHANNELS` | No channel rendered. |
+| `EVENT_SUBSCRIPTION_TOO_MANY_CHANNELS` | More than 100 distinct channels rendered for one subscription. |
 | `EVENT_SUBSCRIPTION_MULTIPLE_LISTS` | More than one expression in a template returned a list. Statically known cases fail at load time. |
 | `EVENT_PROVIDER_ERROR` | The provider could not subscribe or its stream failed. The subscription ends. |
