@@ -144,8 +144,8 @@ mod tests {
         let selection = Selection::parse("id price: price->trim", ConnectVersion::V0_4).unwrap();
         let vars = Variables::default();
         assert_eq!(
-            selection.apply_event(&json!({"id": 1}), &vars),
-            Some(json!({"id": 1}))
+            selection.apply_event(&json!({"id": 1}), &vars).as_deref(),
+            Some(&json!({"id": 1}))
         );
         assert_eq!(
             selection.apply_event(&json!({"id": 1, "price": {}}), &vars),
