@@ -245,6 +245,11 @@ fn validate_selection(
     for shape in shapes {
         output_items(shape, &mut items);
     }
+    if !types.contains(ty) && items.iter().any(|shape| {
+        matches!(shape, OutputShape::Object(fields) if matches!(fields.get("__typename"), None | Some(OutputShape::Missing | OutputShape::Null)))
+    }) {
+        return Err(format!("selection must map {ty}.__typename"));
+    }
     // a passthrough like $ or instrument: $.instrument has no known child fields
     if items.contains(&&OutputShape::Unknown) {
         return Ok(());
@@ -524,6 +529,13 @@ mod tests {
             assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Subscription.quote: selection cannot produce Stock.ticker");
             let valid = sdl.replace("'Stock' id", "'Stock' id ticker");
             Planner::new_from_supergraph(&parse_schema(&valid), Default::default()).unwrap();
+            let missing = valid.replace("__typename: 'Stock' ", "");
+            let error = Planner::new_from_supergraph(&parse_schema(&missing), Default::default())
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Subscription.quote: selection must map Asset.__typename");
+            let dynamic = valid.replace("'Stock'", "$.type");
+            Planner::new_from_supergraph(&parse_schema(&dynamic), Default::default()).unwrap();
         }
     }
 
