@@ -1,5 +1,5 @@
 use ahash::RandomState;
-use http::{HeaderMap, HeaderName};
+use http::{HeaderMap, HeaderName, Method, Uri};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,11 +10,27 @@ use crate::executor::executors::http::SendRequestOpts;
 
 impl Hash for SendRequestOpts<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.method.hash(state);
-        self.endpoint.hash(state);
-        hash_headers(&self.headers, state);
-        self.body.hash(state);
+        hash_request(
+            &self.method,
+            self.endpoint,
+            &self.headers,
+            &self.body,
+            state,
+        );
     }
+}
+
+pub(super) fn hash_request(
+    method: &Method,
+    endpoint: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+    state: &mut impl Hasher,
+) {
+    method.hash(state);
+    endpoint.hash(state);
+    hash_headers(headers, state);
+    body.hash(state);
 }
 
 fn hash_headers<H: Hasher>(headers: &HeaderMap, state: &mut H) {
