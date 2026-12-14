@@ -106,19 +106,24 @@ async fn should_emit_redacted_http_spans_and_metrics() {
     let spans = collector
         .wait_for_spans(|spans| {
             // the parent can be exported in a later batch than the http span
-            spans_by_hive_kind(spans, "http.client")
-                .first()
-                .is_some_and(|http| {
-                    spans_by_hive_kind(spans, "graphql.connector.operation")
-                        .iter()
-                        .any(|span| span.id == http.parent_span_id)
-                })
+            !spans_by_hive_kind(spans, "http.client").is_empty()
+                && spans_by_hive_kind(spans, "http.inflight")
+                    .first()
+                    .is_some_and(|inflight| {
+                        spans_by_hive_kind(spans, "graphql.connector.operation")
+                            .iter()
+                            .any(|span| span.id == inflight.parent_span_id)
+                    })
         })
         .await;
     let http = spans_by_hive_kind(&spans, "http.client")[0];
+    let inflight = spans_by_hive_kind(&spans, "http.inflight")[0];
+    assert_eq!(http.parent_span_id, inflight.id);
+    assert_eq!(inflight.attributes["hive.inflight.role"], "leader");
+    assert!(inflight.attributes.contains_key("hive.inflight.key"));
     let connector = spans_by_hive_kind(&spans, "graphql.connector.operation")
         .into_iter()
-        .find(|span| span.id == http.parent_span_id)
+        .find(|span| span.id == inflight.parent_span_id)
         .expect("connector operation span");
     assert_eq!(
         connector.attributes["hive.graphql.subgraph.name"],
@@ -132,7 +137,7 @@ async fn should_emit_redacted_http_spans_and_metrics() {
             "unexpected span attribute: {key}"
         );
     }
-    for span in [connector, http] {
+    for span in [connector, inflight, http] {
         assert!(span
             .attributes
             .values()

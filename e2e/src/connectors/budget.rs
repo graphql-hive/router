@@ -109,7 +109,7 @@ async fn should_admit_only_two_parallel_query_aliases_with_a_source_budget() {
     let request = upstream
         .mock("GET", "/plain/same")
         .with_body(r#""ok""#)
-        .expect(2)
+        .expect(1)
         .create_async()
         .await;
     let response = router

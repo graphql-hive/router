@@ -9,7 +9,8 @@ use rustls::{
 use serde_json::{json, Value};
 
 use crate::testkit::{
-    generate_keypair, ClientResponseExt, Gate, ResponseLike, TestRouter, TestSubgraphs,
+    generate_keypair, some_header_map, ClientResponseExt, Gate, ResponseLike, TestRouter,
+    TestSubgraphs,
 };
 
 #[ntex::test]
@@ -201,6 +202,176 @@ async fn should_run_query_aliases_concurrently_over_http1() {
       }
     }
     "#);
+}
+
+#[ntex::test]
+async fn should_dedupe_connector_queries_until_each_joiners_deadline() {
+    let mut server = mockito::Server::new_async().await;
+    let router = TestRouter::builder()
+        .inline_config(
+            r#"
+            supergraph:
+              source: file
+              path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
+            error_masking:
+              all: { enabled: false }
+            traffic_shaping:
+              all:
+                request_timeout:
+                  expression: '.request.headers."x-upstream-timeout"'
+                circuit_breaker: { enabled: true }
+            telemetry:
+              metrics:
+                exporters: [{ kind: prometheus, path: /metrics }]
+            "#,
+        )
+        .with_subgraphs_url(server.url())
+        .build()
+        .start()
+        .await;
+    for (id, status, body) in [
+        ("ok", 200, r#"[{"id":"1"}]"#),
+        ("down", 500, r#"{"detail":"unavailable"}"#),
+    ] {
+        let gate = Gate::default();
+        let wait = gate.waiter();
+        let upstream = server
+            .mock("GET", format!("/v1/catalog/stock/{id}/{id}").as_str())
+            .match_query(mockito::Matcher::Any)
+            .with_status(status)
+            .with_header("x-origin", "bin-1")
+            .with_chunked_body(move |writer| {
+                wait(id);
+                writer.write_all(body.as_bytes())
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let query = format!(r#"{{ stock(id: "{id}") {{ id origin }} }}"#);
+        let send = async |timeout: &str| {
+            router
+                .send_graphql_request(
+                    &query,
+                    None,
+                    some_header_map!("x-upstream-timeout" => timeout),
+                )
+                .await
+                .json_body()
+                .await
+        };
+        let (leader, (joiner, expired)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(send("30s"), async {
+                gate.arrivals(1).await;
+                // keep the leader in flight until the short-lived joiner gives up
+                tokio::join!(send("30s"), async {
+                    let expired = send("500ms").await;
+                    drop(gate);
+                    expired
+                })
+            })
+        })
+        .await
+        .expect("the joiner waited for the leader's deadline");
+        assert_eq!(
+            expired["errors"][0]["extensions"]["code"], "GATEWAY_TIMEOUT",
+            "{expired}"
+        );
+        assert_eq!(leader, joiner);
+        if status == 200 {
+            assert_eq!(
+                leader,
+                sonic_rs::json!({"data":{"stock":[{"id":"1","origin":"bin-1"}]}})
+            );
+        } else {
+            assert_eq!(
+                leader["errors"][0]["extensions"]["code"], "CONNECTOR_FETCH",
+                "{leader}"
+            );
+            assert_eq!(leader["errors"][0]["extensions"]["http"]["status"], 500);
+            assert_eq!(leader["errors"][0]["message"], "unavailable");
+        }
+        upstream.assert_async().await;
+    }
+    let scrape = router
+        .serv()
+        .get("/metrics")
+        .send()
+        .await
+        .unwrap()
+        .string_body()
+        .await;
+    let failures = scrape
+        .lines()
+        .find(|line| line.starts_with("hive_router_circuit_breaker_failures_total{"))
+        .expect("breaker failures");
+    assert!(failures.ends_with(" 1"), "{failures}");
+}
+
+#[ntex::test]
+async fn should_not_dedupe_different_connector_headers_mutations_or_disabled_queries() {
+    for (method, path, query, enabled, second_header) in [
+        (
+            "GET",
+            "/v1/catalog/stock/default/default",
+            "{ stock { id } }",
+            true,
+            "other",
+        ),
+        (
+            "POST",
+            "/v1/catalog/update",
+            r#"mutation { update(id: "1") }"#,
+            true,
+            "same",
+        ),
+        (
+            "GET",
+            "/v1/catalog/stock/default/default",
+            "{ stock { id } }",
+            false,
+            "same",
+        ),
+    ] {
+        let mut server = mockito::Server::new_async().await;
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                supergraph:
+                  source: file
+                  path: ../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql
+                traffic_shaping:
+                  all: {{ dedupe_enabled: {enabled} }}
+                "#,
+            ))
+            .with_subgraphs_url(server.url())
+            .build()
+            .start()
+            .await;
+        let gate = Gate::default();
+        let wait = gate.waiter();
+        let upstream = server
+            .mock(method, path)
+            .match_query(mockito::Matcher::Any)
+            .with_chunked_body(move |writer| {
+                wait(path);
+                writer.write_all(b"null")
+            })
+            .expect(2)
+            .create_async()
+            .await;
+        let send = |track: &str| {
+            router.send_graphql_request(query, None, some_header_map!("x-client-track" => track))
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(send("same"), send(second_header), async {
+                gate.arrivals(2).await;
+                drop(gate);
+            });
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected two calls for {query}, dedupe_enabled: {enabled}"));
+        upstream.assert_async().await;
+    }
 }
 
 #[ntex::test]

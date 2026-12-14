@@ -409,6 +409,8 @@ async fn should_dedupe_nested_composite_batch_keys_across_entity_aliases() {
     let router = TestRouter::builder()
         .inline_config(
             r#"
+            traffic_shaping:
+              all: { dedupe_enabled: false }
             supergraph:
               source: file
               path: ../bin/router/src/query_planner/tests/fixtures/connectors/batch/supergraph.graphql

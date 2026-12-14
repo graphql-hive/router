@@ -6,6 +6,7 @@ mod response;
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
+    hash::Hash,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, LazyLock, OnceLock,
@@ -20,14 +21,13 @@ use graphql_tools::{
     parser::parse_query,
     static_graphql::{query as gql, schema},
 };
-use http::{
-    header, response::Parts, HeaderMap, HeaderName, HeaderValue as HttpHeaderValue, Request, Uri,
-};
+use http::{response::Parts, HeaderMap, HeaderName, HeaderValue as HttpHeaderValue, Request, Uri};
 use http_body_util::Full;
 use hyper::body::Body;
 use serde_json::{json, Map, Value};
 use tokio::{sync::Semaphore, time::Instant};
-use tracing::Instrument;
+use tracing::{field::Empty, Instrument, Level};
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::{
     config::{headers::RequestHeaderRule, traffic_shaping::AcceptEncodingConfig},
@@ -48,7 +48,15 @@ use crate::{
     },
     telemetry::{
         logging::targets,
-        traces::spans::{connector::operation_span, http_request::HttpClientRequestSpan, otel_int},
+        traces::{
+            disabled_span, is_level_enabled,
+            spans::{
+                connector::operation_span,
+                http_request::{HttpClientRequestSpan, HttpInflightRequestSpan},
+                kind::HiveSpanKind,
+                otel_int, TARGET_NAME,
+            },
+        },
         TelemetryContext,
     },
     vrl::expressions::DurationOrProgram,
@@ -56,8 +64,12 @@ use crate::{
 
 use super::{
     common::SubgraphExecutionRequest,
+    dedupe::hash_request,
     error::SubgraphExecutorError,
-    http::{accept_encoding_header, acquire_slot, endpoint_host_port, HttpClientProvider},
+    http::{
+        accept_encoding_header, acquire_slot, deduplicate, endpoint_host_port, HttpClientProvider,
+    },
+    inflight::{InFlightMap, InFlightRole},
     map::{
         compile_duration_or_expression, http_origin, resolve_timeout, BudgetAdmission,
         ConnectorOperationState, SubgraphCircuitBreaker,
@@ -83,6 +95,7 @@ pub(super) struct ConnectorExecutor {
     configured_headers: [Option<CompiledHeaders>; 2],
     header_variables: HeaderVariables,
     client: Arc<HttpClientProvider>,
+    in_flight_requests: Option<ConnectorRequests>,
     max_connections: usize,
     slots: Arc<DashMap<String, Arc<Semaphore>>>,
     static_slot: OnceLock<Option<Arc<Semaphore>>>,
@@ -111,9 +124,12 @@ static DEFAULT_ACCEPT_ENCODING: LazyLock<Option<HttpHeaderValue>> =
 
 type InputObjects = HashMap<String, Vec<schema::InputValue>>;
 type CompiledHeaders = Arc<[ConnectorHeaderRule]>;
+type ConnectorResult = Result<(Parts, Value), (ConnectorFailure, Option<u16>)>;
+type ConnectorRequests = InFlightMap<u128, (ConnectorResult, u64)>;
 
 #[derive(Default)]
 pub(super) struct ConnectorBuildCache {
+    in_flight_requests: Option<ConnectorRequests>,
     tls_clients: HashMap<String, Arc<HttpClientProvider>>,
     global_headers: Option<CompiledHeaders>,
     source_headers: HashMap<String, CompiledHeaders>,
@@ -149,6 +165,7 @@ struct Invocation<'a> {
     incoming: &'a HeaderMap,
     header_context: RequestExpressionContext<'a>,
     timeout: Option<Duration>,
+    in_flight_requests: Option<&'a ConnectorRequests>,
     operation: &'a ConnectorOperationState<'a>,
     /// The number of failed calls of this fetch, for the one error line per fetch.
     failed_calls: AtomicUsize,
@@ -266,6 +283,7 @@ impl ConnectorExecutor {
                 client_request,
             },
             timeout,
+            in_flight_requests: self.in_flight_requests.as_ref().filter(|_| request.dedupe),
             operation: state,
             failed_calls: AtomicUsize::new(0),
             first_failure: OnceLock::new(),
@@ -581,6 +599,8 @@ impl ConnectorExecutor {
                 (path.clone(), ty == Some("ID"))
             })
             .collect();
+        let in_flight_requests = (traffic.all.dedupe_enabled && connector.http.is_some())
+            .then(|| cache.in_flight_requests.get_or_insert_default().clone());
         Ok(Self {
             connector,
             url_template,
@@ -600,6 +620,7 @@ impl ConnectorExecutor {
             configured_headers,
             header_variables,
             client,
+            in_flight_requests,
             max_connections,
             slots,
             static_slot: OnceLock::new(),
@@ -684,12 +705,40 @@ impl ConnectorExecutor {
                 return Err(failure(ConnectorFailure::RequestLimit, None));
             }
         }
-        let (parts, data) =
-            self.send(request, invocation.timeout)
-                .await
-                .map_err(|(err, status)| {
-                    failure(err, status.map(|status| (status, &Value::Null, &vars)))
-                })?;
+        let (shared, role);
+        let single;
+        let result = if let Some(requests) = invocation.in_flight_requests {
+            let mut hasher = Xxh3::new();
+            // never share across tls clients or let a larger response bypass a source's cap
+            Arc::as_ptr(&self.client).hash(&mut hasher);
+            self.response_size_limit.hash(&mut hasher);
+            hash_request(
+                request.method(),
+                request.uri(),
+                request.headers(),
+                request.body(),
+                &mut hasher,
+            );
+            let span = HttpInflightRequestSpan::for_connector(&self.url_template);
+            (shared, role) = deduplicate(
+                requests.claim(hasher.digest128()),
+                invocation.timeout,
+                &span,
+                // share failures too, so only a cancelled leader needs a replacement
+                |timeout| Box::pin(async move { Ok(self.send(request, timeout).await) }),
+            )
+            .instrument(span.span.clone())
+            .await
+            .map_err(|_| failure(ConnectorFailure::Timeout, None))?;
+            &shared.0
+        } else {
+            role = InFlightRole::Leader;
+            single = self.send(request, invocation.timeout).await;
+            &single
+        };
+        let (parts, data) = result.as_ref().map_err(|&(err, status)| {
+            failure(err, status.map(|status| (status, &Value::Null, &vars)))
+        })?;
         let status = parts.status.as_u16();
         vars.insert("status".into(), Value::from(status));
         vars.insert(
@@ -712,7 +761,7 @@ impl ConnectorExecutor {
         };
         let success = success.map_or_else(
             || parts.status.is_success(),
-            |selection| match selection.apply(&data, &vars, &mut problems.count) {
+            |selection| match selection.apply(data, &vars, &mut problems.count) {
                 Some(Value::Bool(success)) => success,
                 _ => {
                     problems.count += 1;
@@ -723,17 +772,19 @@ impl ConnectorExecutor {
         if success {
             Ok(connector
                 .selection
-                .apply(&data, &vars, &mut problems.count)
+                .apply(data, &vars, &mut problems.count)
                 .unwrap_or(Value::Null))
         } else {
-            tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = source.map(|source| source.name.as_str()), coordinate = %self.coordinate, http_status = status, reason, "connector response rejected");
+            if role == InFlightRole::Leader {
+                tracing::debug!(target: targets::EXECUTOR, subgraph = %self.subgraph, connector_source = source.map(|source| source.name.as_str()), coordinate = %self.coordinate, http_status = status, reason, "connector response rejected");
+            }
             // client errors are the api answering, only server errors count as a failed fetch
             if parts.status.is_server_error() {
                 invocation.count_failure(ConnectorFailure::Status, Some(status));
             }
             Err(Box::new(self.failure(
                 ConnectorFailure::Status,
-                Some((status, &data, &vars)),
+                Some((status, data, &vars)),
                 &mut problems.count,
             )))
         }
@@ -759,11 +810,8 @@ impl ConnectorExecutor {
         }
     }
 
-    async fn send(
-        &self,
-        mut request: Request<Full<Bytes>>,
-        timeout: Option<Duration>,
-    ) -> Result<(Parts, Value), (ConnectorFailure, Option<u16>)> {
+    async fn send(&self, request: Request<Bytes>, timeout: Option<Duration>) -> ConnectorResult {
+        let mut request = request.map(Full::new);
         let fail = |kind, status, reason| {
             self.log_failure(kind, status, reason);
             (kind, status)
@@ -818,12 +866,6 @@ impl ConnectorExecutor {
             let (result, size, error_type) = async {
                 self.telemetry
                     .inject_context_into_http_headers(request.headers_mut());
-                if let Some(value) = DEFAULT_ACCEPT_ENCODING.as_ref() {
-                    request
-                        .headers_mut()
-                        .entry(header::ACCEPT_ENCODING)
-                        .or_insert_with(|| value.clone());
-                }
                 let result = async {
                     let response = self
                         .client
@@ -950,6 +992,24 @@ impl ConnectorExecutor {
         } else {
             send.await
         }
+    }
+}
+
+impl HttpInflightRequestSpan {
+    fn for_connector(template: &str) -> Self {
+        if !is_level_enabled(Level::INFO) {
+            return Self {
+                span: disabled_span(),
+            };
+        }
+        let span = tracing::info_span!(target: TARGET_NAME, "http.inflight",
+            "hive.kind" = HiveSpanKind::HttpInflightRequest.as_str(),
+            "otel.kind" = "Internal",
+            "hive.inflight.role" = Empty,
+            "hive.inflight.key" = Empty,
+            "connector.url.template" = template,
+        );
+        Self { span }
     }
 }
 
