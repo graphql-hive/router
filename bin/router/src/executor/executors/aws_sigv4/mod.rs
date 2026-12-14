@@ -36,6 +36,8 @@ pub enum AwsSigV4Error {
     HostMismatch,
     #[error("A header required for AWS SigV4 signing has an invalid value")]
     InvalidRequiredHeader,
+    #[error("The subgraph request timeout elapsed before the signed request could be sent")]
+    SigningTimedOut,
     #[error("Failed to sign the request with AWS SigV4")]
     Signing,
 }

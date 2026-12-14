@@ -662,8 +662,10 @@ pub struct TrafficShapingExecutorGlobalConfig {
 /// Credentials come from the AWS default credential provider chain: environment variables,
 /// shared config and credentials files, web identity token (EKS IRSA), ECS and EKS container
 /// credentials, EC2 instance metadata. Profiles that use SSO or `credential_process` are not
-/// supported. Providers that call AWS STS, like web identity, use the region of the environment
-/// (`AWS_REGION`), not `region`.
+/// supported. Providers that call AWS STS, like web identity, use the AWS SDK's default region
+/// chain (`AWS_REGION`, shared config, EC2 instance metadata). The configured `region` is used
+/// for signing subgraph requests. Set `AWS_EC2_METADATA_DISABLED=true` if the router doesn't
+/// use EC2 instance metadata.
 ///
 /// Credentials are loaded on the first signed request, then refreshed in the background up to 5
 /// minutes before they expire. When a refresh fails, the previous ones are used until they
@@ -680,9 +682,12 @@ pub struct TrafficShapingExecutorGlobalConfig {
 ///
 /// Signed requests are sent over HTTPS only, unless `allow_http` is `true`. With
 /// `tls.insecure_skip_ca_verification`, the router doesn't check who it sends them to, so anyone
-/// who can intercept the connection gets the signature and the session token. Amazon S3 is not
-/// supported, and WebSocket requests can't be signed, so a subgraph that signs can't use
-/// WebSocket subscriptions.
+/// who can intercept the connection gets the signature and the session token.
+/// Restrict `override_subgraph_urls` expressions to trusted destinations because the resolved
+/// endpoint receives the signature and any session token.
+///
+/// Amazon S3 is not supported, and WebSocket requests can't be signed, so a subgraph that
+/// signs can't use WebSocket subscriptions.
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]

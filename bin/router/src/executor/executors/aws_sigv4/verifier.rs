@@ -115,7 +115,9 @@ fn canonical_query(query: &str) -> Result<String, String> {
         .map(|pair| {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             let encode = |part: &str| -> Result<String, String> {
-                let decoded = percent_decode_str(part)
+                // In query parameters a literal '+' is a space, while %2B is a plus.
+                let part = part.replace('+', " ");
+                let decoded = percent_decode_str(&part)
                     .decode_utf8()
                     .map_err(|error| error.to_string())?;
                 Ok(utf8_percent_encode(&decoded, AWS_UNRESERVED).to_string())

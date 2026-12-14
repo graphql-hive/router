@@ -8,6 +8,7 @@ use aws_credential_types::provider::ProvideCredentials;
 use aws_credential_types::Credentials;
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request};
+use http_body_util::Full;
 use tracing_subscriber::fmt::writer::{MakeWriter, MutexGuardWriter};
 
 use super::verifier::verify;
@@ -15,6 +16,7 @@ use super::{AwsCredentials, AwsCredentialsTask, AwsSigV4Error, AwsSigV4Signer};
 use crate::background_tasks::{BackgroundTask, CancellationToken};
 use crate::config::traffic_shaping::{AwsSigV4Config, AwsSigV4PayloadSigning};
 use crate::executor::executors::error::SubgraphExecutorError;
+use crate::executor::executors::http::sign_request;
 
 // Credentials and signing time of the AWS SigV4 test suite.
 const ACCESS_KEY_ID: &str = "AKIDEXAMPLE";
@@ -650,6 +652,28 @@ fn signs_non_trivial_paths_and_query_strings() {
 }
 
 #[test]
+fn distinguishes_encoded_plus_from_spaces_in_query_strings() {
+    let signer = signer("eu-west-1", "execute-api", AwsSigV4PayloadSigning::Signed);
+    let sign = |query: &str| {
+        let uri = format!("https://example.amazonaws.com/graphql?q={query}");
+        let signed = signer
+            .sign_with(
+                request(Method::GET, &uri, &[], ""),
+                suite_credentials(None),
+                suite_time(),
+            )
+            .unwrap();
+        assert_eq!(signed.uri().to_string(), uri);
+        verify(&signed, SECRET_ACCESS_KEY).unwrap();
+        header(&signed, "authorization").unwrap().to_owned()
+    };
+
+    let space = sign("a%20b");
+    assert_eq!(sign("a+b"), space);
+    assert_ne!(sign("a%2Bb"), space);
+}
+
+#[test]
 fn builds_signers_from_config() {
     let (credentials, _) = AwsCredentialsTask::new();
     let config = |region: Option<&str>, service: Option<&str>, payload| AwsSigV4Config {
@@ -669,6 +693,23 @@ fn builds_signers_from_config() {
         AwsSigV4Signer::from_config("accounts", config, Some(&credentials))
     };
     assert!(signer(&lattice).is_ok());
+    assert!(signer(&config(Some("eu--west-1"), Some("-api2-"), lattice.payload)).is_ok());
+    for value in [" ", "---", "UPPER", "trailing ", "a/b", "a_b", "café"] {
+        assert!(matches!(
+            signer(&config(Some(value), Some("execute-api"), lattice.payload)),
+            Err(SubgraphExecutorError::AwsSigV4InvalidConfig(
+                _,
+                "invalid AWS SigV4 `region`"
+            ))
+        ));
+        assert!(matches!(
+            signer(&config(Some("eu-west-1"), Some(value), lattice.payload)),
+            Err(SubgraphExecutorError::AwsSigV4InvalidConfig(
+                _,
+                "invalid AWS SigV4 `service`"
+            ))
+        ));
+    }
     for (invalid, reason) in [
         (
             config(
@@ -906,6 +947,32 @@ fn sends_tracing_and_forwarding_headers_outside_the_signature() {
     );
     headers.append("x-forwarded-for", HeaderValue::from_static("10.0.0.1"));
     verify(&updated_by_a_proxy, SECRET_ACCESS_KEY).unwrap();
+}
+
+#[tokio::test]
+async fn does_not_dispatch_a_signed_request_with_no_time_left() {
+    let (credentials, _token, _task) = running(suite_credentials(None));
+    let signer = api_gateway_signer(credentials);
+    signer.wait_for_credentials().await.unwrap();
+    let req = || {
+        request(
+            Method::POST,
+            "https://example.amazonaws.com/graphql",
+            &[],
+            "{}",
+        )
+        .map(Full::new)
+    };
+
+    assert!(matches!(
+        sign_request(Some(&signer), req(), Some(Duration::ZERO)),
+        Err(SubgraphExecutorError::AwsSigV4(
+            AwsSigV4Error::SigningTimedOut
+        ))
+    ));
+    assert!(sign_request(Some(&signer), req(), None).is_ok());
+    let (_, timeout) = sign_request(None, req(), Some(Duration::ZERO)).unwrap();
+    assert_eq!(timeout, Some(Duration::ZERO));
 }
 
 #[tokio::test]

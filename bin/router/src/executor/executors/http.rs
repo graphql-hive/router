@@ -649,6 +649,12 @@ pub(crate) fn sign_request(
         .map(Full::new);
     // a signed payload hashes the body, which counts toward the timeout too
     let timeout = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
+    // Tokio polls the request before checking the timeout, even with no time left.
+    if timeout == Some(Duration::ZERO) {
+        let error = AwsSigV4Error::SigningTimedOut;
+        warn!(target: targets::HTTP_CLIENT, %error, "skipping AWS SigV4 request");
+        return Err(error.into());
+    }
     Ok((req, timeout))
 }
 

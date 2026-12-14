@@ -251,15 +251,23 @@ mod aws_sigv4_e2e_tests {
         let request_count = 12;
         let mut requests = FuturesUnordered::new();
         for _ in 0..request_count {
-            requests.push(router.send_graphql_request("{ topProducts { upc } }", None, None));
+            requests.push(router.send_graphql_request(
+                "{ topProducts(first: 1) { upc } }",
+                None,
+                None,
+            ));
         }
         while let Some(res) = requests.next().await {
             assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.json_body().await,
+                json!({ "data": { "topProducts": [{ "upc": "1" }] } })
+            );
         }
 
         let products = subgraphs.get_requests_log("products").unwrap();
         assert!(
-            products.len() < request_count,
+            (1..request_count).contains(&products.len()),
             "{} requests",
             products.len()
         );

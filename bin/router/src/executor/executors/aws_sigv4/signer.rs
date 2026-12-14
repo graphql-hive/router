@@ -68,6 +68,18 @@ impl AwsSigV4Signer {
         let service = (config.service.as_deref())
             .filter(|service| !service.is_empty())
             .ok_or_else(|| invalid("`service` is required"))?;
+        let valid_scope_part = |value: &str| {
+            value.bytes().any(|b| b.is_ascii_alphanumeric())
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if !valid_scope_part(region) {
+            return Err(invalid("invalid AWS SigV4 `region`"));
+        }
+        if !valid_scope_part(service) {
+            return Err(invalid("invalid AWS SigV4 `service`"));
+        }
         let payload = config
             .payload
             .ok_or_else(|| invalid("`payload` is required"))?;
