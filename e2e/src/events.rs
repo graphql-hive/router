@@ -38,7 +38,7 @@ async fn wait_for_subscriptions(router: &TestRouter<Started>, count: usize) {
             .count()
             < count
         {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
