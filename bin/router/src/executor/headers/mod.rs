@@ -101,6 +101,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
 
         let mut out = HeaderMap::new();
@@ -136,6 +137,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
         let mut out = HeaderMap::new();
         modify_subgraph_request_headers(&plan, "any", &client_details, &mut out).unwrap();
@@ -184,6 +186,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
 
         let mut out = HeaderMap::new();
@@ -223,6 +226,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
 
         let mut out = HeaderMap::new();
@@ -258,6 +262,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
 
         let mut out = HeaderMap::new();
@@ -299,6 +304,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
 
         // For "accounts" subgraph, the specific rule should apply.
@@ -344,6 +350,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
 
         let mut accumulator = ResponseHeaderAggregator::default();
@@ -413,6 +420,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
 
         let mut accumulator = ResponseHeaderAggregator::default();
@@ -481,6 +489,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
         let mut accumulator = ResponseHeaderAggregator::default();
 
@@ -542,6 +551,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
         let mut accumulator = ResponseHeaderAggregator::default();
 
@@ -604,6 +614,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
 
         let mut accumulator = ResponseHeaderAggregator::default();
@@ -667,6 +678,7 @@ mod tests {
             },
             jwt: JwtRequestDetails::Unauthenticated.into(),
             path_params: Default::default(),
+            request_context: Default::default(),
         };
 
         let mut out = HeaderMap::new();

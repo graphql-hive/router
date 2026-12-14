@@ -250,8 +250,8 @@ impl ConnectorExecutor {
         let context = if self.header_variables.context.is_empty() {
             Map::new()
         } else {
-            let context = state
-                .request_context()
+            let context = client_request
+                .request_context
                 .read_lock()
                 .map_err(SubgraphExecutorError::ConnectorRequestContextUnavailable)?;
             self.header_variables
