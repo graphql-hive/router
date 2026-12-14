@@ -23,8 +23,8 @@ pub fn coerce_request_variables(
     let _guard = span.span.enter();
     // the hard-coded arguments the planner reads as variables; demand control and the
     // subgraph requests read their values from the request's variables like any other
-    variables.reserve(normalized_operation.extracted.len());
-    for extracted in normalized_operation.extracted.iter() {
+    variables.reserve(normalized_operation.extracted_arguments.len());
+    for extracted in normalized_operation.extracted_arguments.iter() {
         variables.insert(extracted.name.clone(), extracted.value.clone());
     }
     match collect_variables_with_options(
@@ -67,7 +67,7 @@ fn point_at_argument(
         return err;
     };
     match normalized_operation
-        .extracted
+        .extracted_arguments
         .iter()
         .find(|extracted| extracted.name == name)
     {

@@ -115,19 +115,19 @@ impl<'exec> ResponseData<'exec> {
     pub(crate) fn into_parts(
         self,
     ) -> (OperationRun<'exec, 'exec>, Option<Patch>, Vec<GraphQLError>) {
-        let patches = tree(&self.edits.patches);
+        let patches = build_patch_tree(&self.edits.patches);
         (self.run, patches, self.edits.errors)
     }
 
-    fn root_obj(&self) -> Option<Obj<'exec>> {
-        if change_at(&self.edits.patches, &[]).is_some() {
+    fn root_obj(&self) -> Option<ObjectCursor<'exec>> {
+        if latest_change_at(&self.edits.patches, &[]).is_some() {
             return None;
         }
         let run = &self.run;
         let Cell::Object { first, .. } = run.root else {
             return None;
         };
-        Some(Obj {
+        Some(ObjectCursor {
             layout: run.program.root_layout,
             ty: run.program.root_ty,
             first,
@@ -184,7 +184,7 @@ impl<'exec> ResponseData<'exec> {
     /// the data out to get it, so it costs as much as writing the response does.
     pub fn to_json(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        let patches = tree(&self.edits.patches);
+        let patches = build_patch_tree(&self.edits.patches);
         response::data(&self.run, self.rejected, patches.as_ref(), &mut out);
         out
     }
@@ -194,7 +194,7 @@ fn walk<'r>(
     run: &'r OperationRun<'r, 'r>,
     trie: Option<&'r Trie<'r>>,
     edits: &mut Edits,
-    obj: Obj<'r>,
+    obj: ObjectCursor<'r>,
     visit: &mut dyn FnMut(&mut ObjectMut<'_>),
 ) {
     visit(&mut ObjectMut {
@@ -202,7 +202,7 @@ fn walk<'r>(
         edits,
         obj: obj.clone(),
     });
-    if change_at(&edits.patches, &obj.path).is_some() {
+    if latest_change_at(&edits.patches, &obj.path).is_some() {
         return;
     }
     let mut next = Vec::new();
@@ -220,7 +220,11 @@ fn walk<'r>(
 }
 
 /// The objects in `value`, lists flattened, borrowing `trie` instead of what the value does
-fn objects_in<'r>(value: ValueRef<'_>, trie: Option<&'r Trie<'r>>, out: &mut Vec<Obj<'r>>) {
+fn objects_in<'r>(
+    value: ValueRef<'_>,
+    trie: Option<&'r Trie<'r>>,
+    out: &mut Vec<ObjectCursor<'r>>,
+) {
     if let Some(obj) = value.as_object() {
         out.push(obj.obj.with_trie(trie));
         return;
@@ -233,7 +237,7 @@ fn objects_in<'r>(value: ValueRef<'_>, trie: Option<&'r Trie<'r>>, out: &mut Vec
 }
 
 /// The patches as the writer follows them
-fn tree(patches: &Patches) -> Option<Patch> {
+fn build_patch_tree(patches: &Patches) -> Option<Patch> {
     if patches.is_empty() {
         return None;
     }
@@ -246,7 +250,7 @@ fn tree(patches: &Patches) -> Option<Patch> {
 
 /// The last change at `path`
 // ponytail: a scan per read, a map by path if plugins ever make thousands of changes
-fn change_at<'a>(patches: &'a Patches, path: &[PatchKey]) -> Option<&'a Change> {
+fn latest_change_at<'a>(patches: &'a Patches, path: &[PatchKey]) -> Option<&'a Change> {
     patches
         .iter()
         .rev()
@@ -277,7 +281,7 @@ type Rejected<'a> = Option<(&'a Trie<'a>, PathIndex)>;
 
 /// An object in the run
 #[derive(Clone)]
-struct Obj<'a> {
+struct ObjectCursor<'a> {
     layout: u32,
     ty: TypeId,
     first: u32,
@@ -285,11 +289,11 @@ struct Obj<'a> {
     rejected: Rejected<'a>,
 }
 
-impl Obj<'_> {
+impl ObjectCursor<'_> {
     /// The same object, its place in the rejected paths kept, borrowing `trie` instead: a view's
     /// objects borrow the changes too, this lets them go
-    fn with_trie<'b>(self, trie: Option<&'b Trie<'b>>) -> Obj<'b> {
-        Obj {
+    fn with_trie<'b>(self, trie: Option<&'b Trie<'b>>) -> ObjectCursor<'b> {
+        ObjectCursor {
             layout: self.layout,
             ty: self.ty,
             first: self.first,
@@ -301,7 +305,7 @@ impl Obj<'_> {
 
 /// A value in the run: a field's, or an item of a list at `level`
 #[derive(Clone)]
-struct Val<'a> {
+struct ValueCursor<'a> {
     e: &'a Entry,
     cell: Cell,
     level: u8,
@@ -325,7 +329,7 @@ enum Resolved<'a> {
     ScalarList,
 }
 
-fn field<'a>(run: &OperationRun<'a, 'a>, obj: &Obj<'a>, e: &'a Entry) -> Val<'a> {
+fn field<'a>(run: &OperationRun<'a, 'a>, obj: &ObjectCursor<'a>, e: &'a Entry) -> ValueCursor<'a> {
     let mut cell =
         if e.field == crate::fast_exec::program::NO_FIELD || e.kind == EntryKind::Typename {
             Cell::Missing
@@ -346,7 +350,7 @@ fn field<'a>(run: &OperationRun<'a, 'a>, obj: &Obj<'a>, e: &'a Entry) -> Val<'a>
             }
         }
     }
-    Val {
+    ValueCursor {
         e,
         cell,
         level: 0,
@@ -359,7 +363,7 @@ fn field<'a>(run: &OperationRun<'a, 'a>, obj: &Obj<'a>, e: &'a Entry) -> Val<'a>
 /// Same checks as the writer, in the same order, so what plugins see is what gets written
 fn resolve<'a>(
     run: &'a OperationRun<'a, 'a>,
-    val: &Val<'a>,
+    val: &ValueCursor<'a>,
     change: Option<&'a Change>,
 ) -> Resolved<'a> {
     match change {
@@ -402,7 +406,7 @@ fn resolve<'a>(
 pub struct ObjectRef<'a> {
     run: &'a OperationRun<'a, 'a>,
     patches: &'a Patches,
-    obj: Obj<'a>,
+    obj: ObjectCursor<'a>,
 }
 
 impl<'a> ObjectRef<'a> {
@@ -447,9 +451,9 @@ fn is_a(run: &OperationRun<'_, '_>, ty: TypeId, type_name: &str) -> bool {
 fn value_ref<'a>(
     run: &'a OperationRun<'a, 'a>,
     patches: &'a Patches,
-    val: Val<'a>,
+    val: ValueCursor<'a>,
 ) -> ValueRef<'a> {
-    let change = change_at(patches, &val.path);
+    let change = latest_change_at(patches, &val.path);
     ValueRef {
         run,
         patches,
@@ -463,7 +467,7 @@ pub struct ListRef<'a> {
     run: &'a OperationRun<'a, 'a>,
     patches: &'a Patches,
     /// The list itself, its cell a `Cell::List`
-    val: Val<'a>,
+    val: ValueCursor<'a>,
     start: u32,
     len: u32,
 }
@@ -489,15 +493,15 @@ impl<'a> ListRef<'a> {
 
 fn item<'a>(
     run: &OperationRun<'a, 'a>,
-    list: &Val<'a>,
+    list: &ValueCursor<'a>,
     start: u32,
     len: u32,
     index: usize,
-) -> Option<Val<'a>> {
+) -> Option<ValueCursor<'a>> {
     if index >= len as usize {
         return None;
     }
-    Some(Val {
+    Some(ValueCursor {
         e: list.e,
         cell: run.arena.items[start as usize + index],
         level: list.level + 1,
@@ -512,7 +516,7 @@ fn item<'a>(
 pub struct ValueRef<'a> {
     run: &'a OperationRun<'a, 'a>,
     patches: &'a Patches,
-    val: Val<'a>,
+    val: ValueCursor<'a>,
     change: Option<&'a Change>,
 }
 
@@ -601,7 +605,7 @@ impl<'a> ValueRef<'a> {
         Some(ObjectRef {
             run: self.run,
             patches: self.patches,
-            obj: Obj {
+            obj: ObjectCursor {
                 layout,
                 ty,
                 first,
@@ -634,7 +638,7 @@ impl<'a> ValueRef<'a> {
 pub struct ObjectMut<'a> {
     run: &'a OperationRun<'a, 'a>,
     edits: &'a mut Edits,
-    obj: Obj<'a>,
+    obj: ObjectCursor<'a>,
 }
 
 impl<'a> ObjectMut<'a> {
@@ -706,7 +710,7 @@ impl<'a> ObjectMut<'a> {
 pub struct ListMut<'a> {
     run: &'a OperationRun<'a, 'a>,
     edits: &'a mut Edits,
-    val: Val<'a>,
+    val: ValueCursor<'a>,
     start: u32,
     len: u32,
 }
@@ -739,7 +743,7 @@ impl<'a> ListMut<'a> {
 pub struct ValueMut<'a> {
     run: &'a OperationRun<'a, 'a>,
     edits: &'a mut Edits,
-    val: Val<'a>,
+    val: ValueCursor<'a>,
 }
 
 impl<'a> ValueMut<'a> {

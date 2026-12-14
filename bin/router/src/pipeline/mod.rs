@@ -70,7 +70,7 @@ use crate::{
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
         execution::{
             execute_plan, expose_mode, ClientOperation, ExposeQueryPlanMode, ExposedPlan,
-            PlannedRequest, RejectedSegment,
+            PlannedRequest, RejectedPathSegment,
         },
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
@@ -417,13 +417,15 @@ pub async fn execute_planned_request<'exec>(
     // decided before anything runs, so a client that can't take the parts costs no subgraph calls
     // the format goes with the plans it's for
     // a client that can't take parts is refused once the variables say something is deferred
-    let defer = normalize_payload.has_defer.then(|| {
+    let defer = normalize_payload.may_defer.then(|| {
         let format = response_mode
             .stream_content_type()
             .and_then(StreamContentType::defer_format);
         (format, deadline)
     });
-    if normalize_payload.defers_surely && defer.is_some_and(|(format, _)| format.is_none()) {
+    if normalize_payload.has_unconditional_defer
+        && defer.is_some_and(|(format, _)| format.is_none())
+    {
         return Err(ClientPipelineError::DeferTransportNotSupported.into());
     }
 
@@ -644,7 +646,7 @@ pub async fn execute_pipeline<'exec>(
     // a client that can't take parts, and the variables turn a `@defer` on: refused before any
     // stage or plugin sees the operation
     if defer.is_some_and(|(format, _)| format.is_none())
-        && normalize_payload.defers_with(&variable_payload)
+        && normalize_payload.defer_enabled_for(&variable_payload)
     {
         return Err(ClientPipelineError::DeferTransportNotSupported.into());
     }
@@ -753,10 +755,10 @@ pub async fn execute_pipeline<'exec>(
             // the planner leaves these out of the subgraph requests, the writer nulls their
             // paths and adds the errors
             rejected_fields = std::mem::take(&mut filtered.rejected_fields);
-            let paths: Vec<Vec<RejectedSegment>> = filtered
+            let paths: Vec<Vec<RejectedPathSegment>> = filtered
                 .rejected_paths
                 .iter()
-                .map(|path| path.iter().map(RejectedSegment::from).collect())
+                .map(|path| path.iter().map(RejectedPathSegment::from).collect())
                 .collect();
             plugin_filtered = Some((paths, filtered.errors));
         }
@@ -803,8 +805,8 @@ pub async fn execute_pipeline<'exec>(
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
         denied.as_ref(),
-        &normalize_payload.planned_fields(&rejected_fields),
-        normalize_payload.planned(),
+        &normalize_payload.remap_rejected_fields(&rejected_fields),
+        normalize_payload.planner_document(),
         plugin_req_state.is_some().then(|| {
             client_operation.view(
                 &supergraph.snapshot.schemas().metadata,
@@ -843,7 +845,7 @@ pub async fn execute_pipeline<'exec>(
                 .as_ref()
                 .map(|d| move |ty: &str, field: Option<&str>| d.denies(ty, field));
             // planned like the request's program, from the same text
-            let planned = normalize_payload.planned();
+            let planned = normalize_payload.planner_document();
             let options = &supergraph.snapshot.options.query_planner;
             // under `query_planner.timeout` like the request's own plan (it isn't cached)
             let timeout =
@@ -856,7 +858,7 @@ pub async fn execute_pipeline<'exec>(
                     flat,
                     deny.as_ref()
                         .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
-                    &normalize_payload.planned_fields(&rejected_fields),
+                    &normalize_payload.remap_rejected_fields(&rejected_fields),
                     Some(planned),
                     options.entity_reuse,
                     &|sg| options.max_aliases_per_request(sg),
@@ -905,7 +907,7 @@ pub async fn execute_pipeline<'exec>(
         rejected,
         demand_control,
         defer,
-        local,
+        introspection_data: local,
     };
 
     execute_plan(
@@ -974,7 +976,7 @@ pub fn hash_graphql_extensions(extensions: &HashMap<String, Value>) -> u64 {
 /// The written fields it goes without everywhere (`OperationFilterOutput::rejected_fields`) go
 /// to the planner too, so a denied non-null field takes its nulled parent out of the requests.
 type AuthorizeOutput = (
-    Vec<Vec<RejectedSegment>>,
+    Vec<Vec<RejectedPathSegment>>,
     Vec<GraphQLError>,
     DeniedRules,
     Vec<u32>,
@@ -1027,7 +1029,7 @@ fn authorize(
     let paths = output
         .rejected_paths
         .iter()
-        .map(|path| path.iter().map(RejectedSegment::from).collect())
+        .map(|path| path.iter().map(RejectedPathSegment::from).collect())
         .collect();
     let denied = DeniedRules::of(auth_metadata, jwt, &granted, router_config.jwt.enabled);
     Ok(Some((paths, output.errors, denied, output.rejected_fields)))

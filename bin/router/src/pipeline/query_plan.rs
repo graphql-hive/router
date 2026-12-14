@@ -131,7 +131,7 @@ pub async fn plan_operation_with_cache(
                     deny.as_ref()
                         .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
                     rejected_fields,
-                    normalized_operation.has_defer,
+                    normalized_operation.may_defer,
                     Some(parsed),
                 )?;
                 // `query_planner.timeout`: a plan that took longer fails and isn't cached.

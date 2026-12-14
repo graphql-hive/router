@@ -50,30 +50,30 @@ pub struct GraphQLNormalizationPayload {
     /// What coercion checks the request's variables against
     pub variable_definitions: Arc<[VariableDefinition]>,
     /// A `@defer` the variables can turn on, with `@defer` support on
-    pub has_defer: bool,
+    pub may_defer: bool,
     /// A `@defer` that's on whatever the variables say: a client that can't take parts is
     /// refused before anything runs
-    pub defers_surely: bool,
+    pub has_unconditional_defer: bool,
     /// `__schema` or `__type` at the root
     pub has_introspection: bool,
     /// The text the planner plans when hard-coded arguments became variables
     /// (`query_planner.arguments_to_variables`), else `None`: it plans the client's
-    pub planned: Option<Arc<Parsed>>,
+    pub rewritten_document: Option<Arc<Parsed>>,
     /// The values of those variables, put into the request's variables before coercion
-    pub extracted: Arc<[ExtractedArgument]>,
+    pub extracted_arguments: Arc<[ExtractedArgument]>,
 }
 
 impl GraphQLNormalizationPayload {
     /// Whether a `@defer` is on with these variables: its `if:` isn't false, under no
     /// `@skip`/`@include` that leaves it out
-    pub fn defers_with(&self, variables: &CoerceVariablesPayload) -> bool {
+    pub fn defer_enabled_for(&self, variables: &CoerceVariablesPayload) -> bool {
         let doc = self.doc();
-        let Ok(op) = pick(doc, self.operation_name.as_deref()) else {
+        let Ok(op) = select_operation(doc, self.operation_name.as_deref()) else {
             return false;
         };
-        Walk {
+        SelectionWalker {
             doc,
-            seen: Vec::new(),
+            visited_fragments: Vec::new(),
             vars: Some(variables),
         }
         .defers(op.set)
@@ -84,16 +84,16 @@ impl GraphQLNormalizationPayload {
     }
 
     /// What the planner plans: the client's text, or it with hard-coded arguments as variables
-    pub fn planned(&self) -> &Arc<Parsed> {
-        self.planned.as_ref().unwrap_or(&self.parsed)
+    pub fn planner_document(&self) -> &Arc<Parsed> {
+        self.rewritten_document.as_ref().unwrap_or(&self.parsed)
     }
 
-    /// The client's fields at `rejected` (indexes into its parse) as indexes into `planned()`.
-    /// That text drops the other operations, so a field after one moves up; the rest keep
-    /// their order.
-    pub fn planned_fields<'r>(&self, rejected: &'r [u32]) -> std::borrow::Cow<'r, [u32]> {
+    /// The client's fields at `rejected` (indexes into its parse) as indexes into
+    /// `planner_document()`. That text drops the other operations, so a field after one moves
+    /// up; the rest keep their order.
+    pub fn remap_rejected_fields<'r>(&self, rejected: &'r [u32]) -> std::borrow::Cow<'r, [u32]> {
         let doc = self.doc();
-        if self.planned.is_none() || rejected.is_empty() || doc.ops.len() < 2 {
+        if self.rewritten_document.is_none() || rejected.is_empty() || doc.ops.len() < 2 {
             return rejected.into();
         }
         let op = self.op();
@@ -108,21 +108,22 @@ impl GraphQLNormalizationPayload {
                 (o.pos, end.unwrap_or(u32::MAX))
             })
             .collect();
-        let gone = |i: u32| {
+        let is_dropped = |i: u32| {
             let at = doc.fields[i as usize].pos;
             dropped.iter().any(|&(a, b)| a <= at && at < b)
         };
         rejected
             .iter()
-            .filter(|&&i| !gone(i))
-            .map(|&i| i - (0..i).filter(|&j| gone(j)).count() as u32)
+            .filter(|&&i| !is_dropped(i))
+            .map(|&i| i - (0..i).filter(|&j| is_dropped(j)).count() as u32)
             .collect::<Vec<_>>()
             .into()
     }
 
     /// The operation the request runs; there's always one, picking it is checked up front
     pub fn op(&self) -> &Op<'_> {
-        pick(self.doc(), self.operation_name.as_deref()).expect("the operation was picked once")
+        select_operation(self.doc(), self.operation_name.as_deref())
+            .expect("the operation was picked once")
     }
 }
 
@@ -190,7 +191,7 @@ fn summarize(
     let parsed = &parser_payload.parsed;
     let doc = parsed.doc();
     let name = graphql_params.operation_name.as_deref();
-    let op = pick(doc, name)?;
+    let op = select_operation(doc, name)?;
     let operation_kind = match op.kind {
         OpKind::Shorthand | OpKind::Query => OperationKind::Query,
         OpKind::Mutation => OperationKind::Mutation,
@@ -204,17 +205,17 @@ fn summarize(
             kind: operation_kind.as_str(),
         })?
         .to_string();
-    let mut walk = Walk {
+    let mut walk = SelectionWalker {
         doc,
-        seen: Vec::new(),
+        visited_fragments: Vec::new(),
         vars: None,
     };
     let has_defer = supergraph.options.query_planner.defer && walk.defers(op.set);
-    walk.seen.clear();
-    let defers_surely = has_defer && walk.defers_surely(op.set);
-    walk.seen.clear();
+    walk.visited_fragments.clear();
+    let defers_surely = has_defer && walk.has_unconditional_defer(op.set);
+    walk.visited_fragments.clear();
     let mut root = RootFields::default();
-    walk.root(op.set, &mut root);
+    walk.collect_root_field_kinds(op.set, &mut root);
     let extracted = supergraph
         .options
         .query_planner
@@ -245,17 +246,20 @@ fn summarize(
             client_document_hash: parser_payload.cache_key_string.clone(),
         },
         variable_definitions: VariableDefinition::of_doc(variables_doc, name).into(),
-        has_defer,
-        defers_surely,
+        may_defer: has_defer,
+        has_unconditional_defer: defers_surely,
         has_introspection: root.introspection,
-        extracted,
-        planned,
+        extracted_arguments: extracted,
+        rewritten_document: planned,
         parsed: parsed.clone(),
     })
 }
 
 /// The operation `name` picks, or the only one there is
-fn pick<'d>(doc: &'d Doc<'d>, name: Option<&str>) -> Result<&'d Op<'d>, NormalizationError> {
+fn select_operation<'d>(
+    doc: &'d Doc<'d>,
+    name: Option<&str>,
+) -> Result<&'d Op<'d>, NormalizationError> {
     if let Some(wanted) = name {
         return doc
             .ops
@@ -280,26 +284,26 @@ struct RootFields {
 }
 
 /// Walks selections through their fragments, each fragment once
-struct Walk<'d> {
+struct SelectionWalker<'d> {
     doc: &'d Doc<'d>,
-    seen: Vec<&'d str>,
+    visited_fragments: Vec<&'d str>,
     /// The request's variables, for an `if: $v`; without them only literals count
     vars: Option<&'d CoerceVariablesPayload>,
 }
 
-impl<'d> Walk<'d> {
+impl<'d> SelectionWalker<'d> {
     /// A selection's inner selections: an inline fragment's, or the fragment a spread names the
     /// first time it's met
-    fn inner(&mut self, sel: Sel) -> Option<Range> {
+    fn fragment_selection_set(&mut self, sel: Sel) -> Option<Range> {
         match sel {
             Sel::Field(_) => None,
             Sel::Inline(i) => Some(self.doc.inlines[i as usize].set),
             Sel::Spread(i) => {
                 let name = self.doc.spreads[i as usize].name;
-                if self.seen.contains(&name) {
+                if self.visited_fragments.contains(&name) {
                     return None;
                 }
-                self.seen.push(name);
+                self.visited_fragments.push(name);
                 self.doc
                     .frags
                     .iter()
@@ -312,7 +316,7 @@ impl<'d> Walk<'d> {
     fn defers(&mut self, set: Range) -> bool {
         self.doc.set(set).iter().any(|&sel| {
             // a `@defer` under `@skip(if: true)` never runs
-            if !self.literally_runs(self.doc.sel_dirs(sel)) {
+            if !self.may_execute(self.doc.sel_dirs(sel)) {
                 return false;
             }
             let deferred = !matches!(sel, Sel::Field(_))
@@ -323,7 +327,7 @@ impl<'d> Walk<'d> {
                     .any(|dir| dir.name == "defer" && self.if_value(dir) != Some(false));
             let inner = match sel {
                 Sel::Field(i) => Some(self.doc.fields[i as usize].set),
-                _ => self.inner(sel),
+                _ => self.fragment_selection_set(sel),
             };
             deferred || inner.is_some_and(|set| self.defers(set))
         })
@@ -331,7 +335,7 @@ impl<'d> Walk<'d> {
 
     /// A `@defer` without `if:` (or `if: true`), under no `@skip`/`@include`: it's deferred
     /// whatever the variables say
-    fn defers_surely(&mut self, set: Range) -> bool {
+    fn has_unconditional_defer(&mut self, set: Range) -> bool {
         self.doc.set(set).iter().any(|&sel| {
             let dirs = self.doc.sel_dirs(sel);
             if dirs.iter().any(|d| d.name == "skip" || d.name == "include") {
@@ -344,15 +348,15 @@ impl<'d> Walk<'d> {
                 });
             let inner = match sel {
                 Sel::Field(i) => Some(self.doc.fields[i as usize].set),
-                _ => self.inner(sel),
+                _ => self.fragment_selection_set(sel),
             };
-            deferred || inner.is_some_and(|set| self.defers_surely(set))
+            deferred || inner.is_some_and(|set| self.has_unconditional_defer(set))
         })
     }
 
-    fn root(&mut self, set: Range, out: &mut RootFields) {
+    fn collect_root_field_kinds(&mut self, set: Range, out: &mut RootFields) {
         for &sel in self.doc.set(set) {
-            if !self.literally_runs(self.doc.sel_dirs(sel)) {
+            if !self.may_execute(self.doc.sel_dirs(sel)) {
                 continue;
             }
             if let Sel::Field(i) = sel {
@@ -363,15 +367,15 @@ impl<'d> Walk<'d> {
                 }
                 continue;
             }
-            if let Some(inner) = self.inner(sel) {
-                self.root(inner, out);
+            if let Some(inner) = self.fragment_selection_set(sel) {
+                self.collect_root_field_kinds(inner, out);
             }
         }
     }
 
     /// `@skip(if: true)` and `@include(if: false)` written as literals turn a selection off for
     /// every request; a variable may turn it on
-    fn literally_runs(&self, dirs: &[Dir<'_>]) -> bool {
+    fn may_execute(&self, dirs: &[Dir<'_>]) -> bool {
         dirs.iter().all(|dir| match dir.name {
             "skip" => self.if_value(dir) != Some(true),
             "include" => self.if_value(dir) != Some(false),
@@ -409,16 +413,16 @@ mod tests {
 
     fn walk(text: &str) -> (bool, RootFields) {
         let doc = crate::query_planner::planner::doc::parse(text).unwrap();
-        let op = pick(&doc, None).unwrap();
-        let mut walk = Walk {
+        let op = select_operation(&doc, None).unwrap();
+        let mut walk = SelectionWalker {
             doc: &doc,
-            seen: Vec::new(),
+            visited_fragments: Vec::new(),
             vars: None,
         };
         let defers = walk.defers(op.set);
-        walk.seen.clear();
+        walk.visited_fragments.clear();
         let mut root = RootFields::default();
-        walk.root(op.set, &mut root);
+        walk.collect_root_field_kinds(op.set, &mut root);
         (defers, root)
     }
 
@@ -450,13 +454,13 @@ mod tests {
     #[test]
     fn picks_the_operation() {
         let doc = crate::query_planner::planner::doc::parse("query A { a } query B { b }").unwrap();
-        assert_eq!(pick(&doc, Some("B")).unwrap().name, Some("B"));
+        assert_eq!(select_operation(&doc, Some("B")).unwrap().name, Some("B"));
         assert!(matches!(
-            pick(&doc, None),
+            select_operation(&doc, None),
             Err(NormalizationError::MultipleMatchingOperationsFound)
         ));
         assert!(matches!(
-            pick(&doc, Some("C")),
+            select_operation(&doc, Some("C")),
             Err(NormalizationError::SpecifiedOperationNotFound { .. })
         ));
     }

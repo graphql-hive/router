@@ -288,11 +288,11 @@ fn normalize(query: &str) -> GraphQLNormalizationPayload {
             client_document_hash: String::new(),
         },
         variable_definitions: VariableDefinition::of_doc(parsed.doc(), None).into(),
-        has_defer: false,
-        defers_surely: false,
+        may_defer: false,
+        has_unconditional_defer: false,
         has_introspection: false,
-        planned: None,
-        extracted: Default::default(),
+        rewritten_document: None,
+        extracted_arguments: Default::default(),
         parsed,
     }
 }

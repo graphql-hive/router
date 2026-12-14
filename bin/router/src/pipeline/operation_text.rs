@@ -14,9 +14,9 @@ use crate::query_planner::planner::lex::{Lex, Tk};
 /// The text without comments and spaces it doesn't need, the same as graphql-tools'
 /// `minify_query`: tokens as written, a space only between two that aren't punctuation
 pub fn minify(text: &str) -> String {
-    let mut out = Out {
+    let mut out = TokenWriter {
         text: String::with_capacity(text.len()),
-        word_last: false,
+        previous_was_word: false,
     };
     let mut lexer = Lex::new(text);
     while lexer.tk != Tk::Eof {
@@ -31,12 +31,12 @@ pub fn minify(text: &str) -> String {
 }
 
 pub fn hive_operation_hash(doc: &Doc<'_>) -> String {
-    format!("{:x}", md5::compute(normalized(doc)))
+    format!("{:x}", md5::compute(hive_hash_input(doc)))
 }
 
 /// The text the hash is taken of
-fn normalized(doc: &Doc<'_>) -> String {
-    let mut out = Out::default();
+fn hive_hash_input(doc: &Doc<'_>) -> String {
+    let mut out = TokenWriter::default();
     let mut defs: Vec<Slot<Def, DEF_PAD>> = doc.defs.iter().map(|&def| Slot::new(def)).collect();
     defs.sort_unstable_by(|a, b| match (&a.item, &b.item) {
         // operations keep their order
@@ -59,23 +59,23 @@ fn normalized(doc: &Doc<'_>) -> String {
 /// Writes tokens the way graphql-tools' minifier spaces them: a space only between two tokens
 /// that aren't punctuation
 #[derive(Default)]
-struct Out {
+struct TokenWriter {
     text: String,
-    word_last: bool,
+    previous_was_word: bool,
 }
 
-impl Out {
+impl TokenWriter {
     fn word(&mut self, word: &str) {
-        if self.word_last {
+        if self.previous_was_word {
             self.text.push(' ');
         }
         self.text.push_str(word);
-        self.word_last = true;
+        self.previous_was_word = true;
     }
 
     fn punct(&mut self, punct: &str) {
         self.text.push_str(punct);
-        self.word_last = false;
+        self.previous_was_word = false;
     }
 
     fn op(&mut self, doc: &Doc<'_>, i: usize) {
@@ -287,7 +287,7 @@ fn kind(sel: &Sel) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{minify, normalized};
+    use super::{hive_hash_input, minify};
     use crate::query_planner::planner::doc::parse;
     use hive_console_sdk::agent::utils::normalize_operation;
 
@@ -304,7 +304,7 @@ mod tests {
     }
 
     fn same(text: &str) {
-        assert_eq!(normalized(&parse(text).unwrap()), sdk_normalized(text));
+        assert_eq!(hive_hash_input(&parse(text).unwrap()), sdk_normalized(text));
     }
 
     #[test]

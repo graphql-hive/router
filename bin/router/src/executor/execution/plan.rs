@@ -1955,9 +1955,9 @@ pub(crate) struct DeferRun {
     /// Errors from before the run (authorization's), masked
     pub(crate) errors: Vec<GraphQLError>,
     /// The fields those errors are for, written as null whatever the run has
-    pub(crate) rejected: Vec<Vec<crate::pipeline::execution::RejectedSegment>>,
+    pub(crate) rejected: Vec<Vec<crate::pipeline::execution::RejectedPathSegment>>,
     pub(crate) response_header_sink: ResponseHeaderSink,
-    pub(crate) plugins: Option<crate::pipeline::execution::DeferPlugins>,
+    pub(crate) plugins: Option<crate::pipeline::execution::DeferredHookContext>,
     /// `graphql.operation`, kept open until the last part like `graphql.execute`
     pub(crate) operation_span: GraphQLOperationSpan,
     pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
@@ -2012,7 +2012,7 @@ pub(crate) async fn defer_query_plan(
         let masking = d.supergraph.runtime.error_masking.as_ref().as_ref();
         let sink = &d.response_header_sink;
         // the fields to write as null, borrowed by the plugins' views too
-        let segments = crate::pipeline::execution::segments(&d.rejected);
+        let segments = crate::pipeline::execution::borrow_rejected_paths(&d.rejected);
         let trie =
             (!segments.is_empty()).then(|| crate::pipeline::trie::Trie::from_paths(&segments));
         // plugins get a copy of the request, `on_execute` starts before the run
@@ -2087,14 +2087,14 @@ pub(crate) async fn defer_query_plan(
                                 actual: actual_cost(run, cost, dc, vars, rejected),
                             }
                         });
-                        let ended = crate::pipeline::execution::defer_end_hooks(
+                        let ended = crate::pipeline::execution::run_deferred_end_hooks(
                             state, callbacks, extensions, masking, run, rejected, errors, &members,
                             has_next, headers, sink, dc_cost,
                         );
                         match ended {
                             Ok(ended) => {
                                 status = ended.status;
-                                Some((ended.errors, ended.members, ended.patches))
+                                Some((ended.errors, ended.extension_members_json, ended.patches))
                             }
                             Err(output) => {
                                 early = Some(output);

@@ -56,7 +56,7 @@ pub struct PlannedRequest<'req> {
     /// For the plugins' `on_execute`
     pub client_operation: ClientOperation,
     /// What plugins took out of the operation: written as null, with their errors
-    pub rejected: Option<(Vec<Vec<RejectedSegment>>, Vec<GraphQLError>)>,
+    pub rejected: Option<(Vec<Vec<RejectedPathSegment>>, Vec<GraphQLError>)>,
     /// The estimate, the limits and how to count the actual cost, when demand control is on
     pub demand_control: Option<Arc<DemandControlExecutionContext>>,
     /// The operation has `@defer`: the format the parts go out in, and when the request times
@@ -64,16 +64,16 @@ pub struct PlannedRequest<'req> {
     /// `None` for a transport that can't carry the parts
     pub defer: Option<(Option<IncrementalFormat>, Option<std::time::Instant>)>,
     /// The root fields the router answers itself (introspection), see `introspection_body`
-    pub local: Option<bytes::Bytes>,
+    pub introspection_data: Option<bytes::Bytes>,
 }
 
 /// A segment of a rejected path, owned: a response key, or a fragment's type condition
-pub enum RejectedSegment {
+pub enum RejectedPathSegment {
     Field(String),
     Fragment(String),
 }
 
-impl From<&PathSegment<'_>> for RejectedSegment {
+impl From<&PathSegment<'_>> for RejectedPathSegment {
     fn from(segment: &PathSegment<'_>) -> Self {
         match segment {
             PathSegment::Field(key) => Self::Field(key.to_string()),
@@ -214,7 +214,7 @@ pub async fn execute_plan<'exec>(
                 let finish = move |mut executed: Executed<'_, '_>| {
                     let trie = rejected
                         .as_ref()
-                        .map(|(paths, _)| Trie::from_paths(&segments(paths)));
+                        .map(|(paths, _)| Trie::from_paths(&borrow_rejected_paths(paths)));
                     if let Some((_, errors)) = &rejected {
                         prepend_errors(&mut executed.run, errors, masking.as_ref().as_ref());
                     }
@@ -264,20 +264,21 @@ pub async fn execute_plan<'exec>(
             });
             if let Some((format, deadline)) = deferred {
                 let format = format.ok_or(ClientPipelineError::DeferTransportNotSupported)?;
-                let plugins = planned_request
-                    .plugin_req_state
-                    .as_ref()
-                    .map(|state| DeferPlugins {
-                        state: state.into(),
-                        operation: planned_request.client_operation.clone(),
-                        variables: planned_request.variable_payload.clone(),
-                        estimate: planned_request.demand_control.as_deref().map(|dc| {
-                            DemandControlEstimatedCost {
-                                estimated: dc.evaluation.estimated_cost,
-                                max: dc.operation.operation_max_cost,
-                            }
-                        }),
-                    });
+                let plugins =
+                    planned_request
+                        .plugin_req_state
+                        .as_ref()
+                        .map(|state| DeferredHookContext {
+                            state: state.into(),
+                            operation: planned_request.client_operation.clone(),
+                            variables: planned_request.variable_payload.clone(),
+                            estimate: planned_request.demand_control.as_deref().map(|dc| {
+                                DemandControlEstimatedCost {
+                                    estimated: dc.evaluation.estimated_cost,
+                                    max: dc.operation.operation_max_cost,
+                                }
+                            }),
+                        });
                 let (rejected_paths, rejected_errors) =
                     planned_request.rejected.take().unwrap_or_default();
                 let d = DeferRun {
@@ -297,7 +298,7 @@ pub async fn execute_plan<'exec>(
                     },
                     demand_control: planned_request.demand_control.clone(),
                     variable_payload: planned_request.variable_payload.clone(),
-                    local: planned_request.local.clone(),
+                    local: planned_request.introspection_data.clone(),
                     rejected: rejected_paths,
                     errors: rejected_errors
                         .into_iter()
@@ -347,7 +348,7 @@ pub async fn execute_plan<'exec>(
             let rejected = planned_request
                 .rejected
                 .as_ref()
-                .map(|(paths, _)| Trie::from_paths(&segments(paths)));
+                .map(|(paths, _)| Trie::from_paths(&borrow_rejected_paths(paths)));
             let executed = run_query_plan(
                 &planned_request.program,
                 fast,
@@ -370,7 +371,7 @@ pub async fn execute_plan<'exec>(
                     .map_or(!planned_request.program.mutation, |(start, _)| {
                         start.dedupe_subgraph_requests
                     }),
-                planned_request.local.clone(),
+                planned_request.introspection_data.clone(),
             )
             .await?;
             let mut executed = executed;
@@ -557,7 +558,7 @@ pub(crate) fn on_execute_output(
 }
 
 /// What the plugins of an operation with `@defer` need, owned by its stream
-pub(crate) struct DeferPlugins {
+pub(crate) struct DeferredHookContext {
     pub(crate) state: OwnedPluginRequestState,
     pub(crate) operation: ClientOperation,
     pub(crate) variables: Arc<CoerceVariablesPayload>,
@@ -569,7 +570,7 @@ pub(crate) struct DeferPlugins {
 /// hooks'. What they change in the data goes out in that part, later parts follow it.
 /// Gives back the errors and extensions to write and the status, or a plugin's response.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn defer_end_hooks<'exec>(
+pub(crate) fn run_deferred_end_hooks<'exec>(
     state: &'exec PluginRequestState<'exec>,
     callbacks: Vec<OnExecuteEndCallback<'exec>>,
     mut extensions: HashMap<String, sonic_rs::Value>,
@@ -582,7 +583,7 @@ pub(crate) fn defer_end_hooks<'exec>(
     headers: &mut ResponseHeaderAggregator,
     sink: &ResponseHeaderSink,
     demand_control_cost: Option<DemandControlCost>,
-) -> Result<DeferEnded, PlanExecutionOutput> {
+) -> Result<DeferredHookOutput, PlanExecutionOutput> {
     if !members.is_empty() {
         let written: HashMap<String, sonic_rs::Value> =
             sonic_rs::from_slice(members).unwrap_or_default();
@@ -631,33 +632,35 @@ pub(crate) fn defer_end_hooks<'exec>(
     } else {
         sonic_rs::to_vec(&extensions).unwrap_or_default()
     };
-    Ok(DeferEnded {
+    Ok(DeferredHookOutput {
         errors,
-        members,
+        extension_members_json: members,
         status,
         patches,
     })
 }
 
-/// What `defer_end_hooks` gives back for the primary part
-pub(crate) struct DeferEnded {
+/// What `run_deferred_end_hooks` gives back for the primary part
+pub(crate) struct DeferredHookOutput {
     pub(crate) errors: Vec<GraphQLError>,
     /// `extensions` members, as JSON
-    pub(crate) members: Vec<u8>,
+    pub(crate) extension_members_json: Vec<u8>,
     pub(crate) status: http::StatusCode,
     /// What plugins changed in the data
     pub(crate) patches: Option<Patch>,
 }
 
 /// Rejected paths as the trie takes them
-pub(crate) fn segments(paths: &[Vec<RejectedSegment>]) -> Vec<Vec<PathSegment<'_>>> {
+pub(crate) fn borrow_rejected_paths(
+    paths: &[Vec<RejectedPathSegment>],
+) -> Vec<Vec<PathSegment<'_>>> {
     paths
         .iter()
         .map(|path| {
             path.iter()
                 .map(|segment| match segment {
-                    RejectedSegment::Field(key) => PathSegment::Field(key),
-                    RejectedSegment::Fragment(name) => PathSegment::Fragment(name),
+                    RejectedPathSegment::Field(key) => PathSegment::Field(key),
+                    RejectedPathSegment::Fragment(name) => PathSegment::Fragment(name),
                 })
                 .collect()
         })
