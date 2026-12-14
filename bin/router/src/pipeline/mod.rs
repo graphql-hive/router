@@ -1,5 +1,4 @@
 use crate::config::authorization::UnauthorizedMode;
-use crate::executor::projection::defer::IncrementalFormat;
 use crate::http_utils::body::read_body_stream;
 use crate::pipeline::authorization::{
     collect_required_policies, filter_unauthorized, AuthorizationError, DeniedRules,
@@ -69,8 +68,8 @@ use crate::{
         csrf_prevention::perform_csrf_prevention,
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
         execution::{
-            execute_plan, expose_mode, ClientOperation, ExposeQueryPlanMode, ExposedPlan,
-            PlannedRequest, RejectedPathSegment,
+            execute_plan, expose_mode, ClientOperation, DeferDelivery, ExposeQueryPlanMode,
+            ExposedPlan, PlannedRequest, RejectedPathSegment,
         },
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
@@ -417,15 +416,18 @@ pub async fn execute_planned_request<'exec>(
     // decided before anything runs, so a client that can't take the parts costs no subgraph calls
     // the format goes with the plans it's for
     // a client that can't take parts is refused once the variables say something is deferred
-    let defer = normalize_payload.may_defer.then(|| {
-        let format = response_mode
+    let defer = if !normalize_payload.may_defer {
+        DeferDelivery::Disabled
+    } else {
+        match response_mode
             .stream_content_type()
-            .and_then(StreamContentType::defer_format);
-        (format, deadline)
-    });
-    if normalize_payload.has_unconditional_defer
-        && defer.is_some_and(|(format, _)| format.is_none())
-    {
+            .and_then(StreamContentType::defer_format)
+        {
+            Some(format) => DeferDelivery::Supported { format, deadline },
+            None => DeferDelivery::Unsupported,
+        }
+    };
+    if normalize_payload.has_unconditional_defer && matches!(defer, DeferDelivery::Unsupported) {
         return Err(ClientPipelineError::DeferTransportNotSupported.into());
     }
 
@@ -637,7 +639,7 @@ pub async fn execute_pipeline<'exec>(
     request_context: &SharedRequestContext,
     response_header_sink: ResponseHeaderSink,
     connection_fingerprint: Option<ConnectionFingerprint>,
-    defer: Option<(Option<IncrementalFormat>, Option<Instant>)>,
+    defer: DeferDelivery,
     client_operation: ClientOperation,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     if normalize_payload.introspects {
@@ -645,7 +647,7 @@ pub async fn execute_pipeline<'exec>(
     }
     // a client that can't take parts, and the variables turn a `@defer` on: refused before any
     // stage or plugin sees the operation
-    if defer.is_some_and(|(format, _)| format.is_none())
+    if matches!(defer, DeferDelivery::Unsupported)
         && normalize_payload.defer_enabled_for(&variable_payload)
     {
         return Err(ClientPipelineError::DeferTransportNotSupported.into());

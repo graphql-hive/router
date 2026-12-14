@@ -268,10 +268,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         for &(c, e, path, econds) in &skipped {
             if !dead[c.fetch as usize] && self.typed.contains(&self.paths.plain[path as usize]) {
                 let fp = self.fpath(path);
-                if self
-                    .replayed
-                    .insert((e.range.0, fp, c.fetch, econds, e.ty, e.outer))
-                {
+                if self.first_replay(&e, fp, c.fetch, econds) {
                     self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
                 }
             }
@@ -803,7 +800,17 @@ impl<'s, 'o> Plan<'s, 'o> {
         let typename = self.s.names.get("__typename").map(|t| t | 1 << 31);
         // groups (subgraph, block, type) where one fetch right below a root fetch
         // is ready before another: only their fetches can have a `conflict`
-        let mut cand: Vec<(SubgraphId, u32, TypeId, u32, bool, u32)> = Vec::new();
+        // ordered by group, then wave
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct ReuseFetch {
+            sg: SubgraphId,
+            defer: u32,
+            ty: TypeId,
+            wave: u32,
+            top: bool,
+            fetch: u32,
+        }
+        let mut cand: Vec<ReuseFetch> = Vec::new();
         for (i, x) in self.fetches.iter().enumerate() {
             if !x.is_entity() || x.reps.len() != 1 || !x.reps[0].objs.is_empty() {
                 continue;
@@ -812,15 +819,22 @@ impl<'s, 'o> Plan<'s, 'o> {
                 continue;
             }
             let top = !self.fetches[x.parent as usize].is_entity();
-            cand.push((x.sg, x.defer, x.reps[0].ty, x.wave, top, i as u32));
+            cand.push(ReuseFetch {
+                sg: x.sg,
+                defer: x.defer,
+                ty: x.reps[0].ty,
+                wave: x.wave,
+                top,
+                fetch: i as u32,
+            });
         }
         cand.sort_unstable();
         let mut keep = vec![false; self.fetches.len()];
-        for run in cand.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
-            let last = run[run.len() - 1].3;
-            if run.iter().any(|c| c.4 && c.3 < last) {
+        for run in cand.chunk_by(|a, b| (a.sg, a.defer, a.ty) == (b.sg, b.defer, b.ty)) {
+            let last = run[run.len() - 1].wave;
+            if run.iter().any(|c| c.top && c.wave < last) {
                 for c in run {
-                    keep[c.5 as usize] = true;
+                    keep[c.fetch as usize] = true;
                 }
             }
         }

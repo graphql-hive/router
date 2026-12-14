@@ -594,26 +594,43 @@ pub struct RepresentationField {
 
 // ---------------------------------------------------------------------------------------------
 
+/// What a program is built with
+#[derive(Clone, Copy, Default)]
+pub struct CompileOptions {
+    /// entity aliases copy entities the response already has (`traffic_shaping.entity_reuse`)
+    pub entity_reuse: bool,
+    /// `@defer` fragments make parts; without it (`@defer` turned off) they're plain fragments
+    pub defer: bool,
+    /// also return the reuse each alias got as response paths (`build_described`)
+    pub describe_reuse: bool,
+}
+
 pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> ExecutionProgram {
-    build_for(s, p, requests, false, true)
+    let opts = CompileOptions {
+        defer: true,
+        ..Default::default()
+    };
+    build_for(s, p, requests, opts)
 }
 
 /// `build`, with entity aliases copying entities the response already has
 /// (`traffic_shaping.entity_reuse`)
 pub fn build_with_reuse(s: &Schema, p: &Plan, requests: &[Printed]) -> ExecutionProgram {
-    build_for(s, p, requests, true, true)
+    let opts = CompileOptions {
+        entity_reuse: true,
+        defer: true,
+        ..Default::default()
+    };
+    build_for(s, p, requests, opts)
 }
 
-/// `build` or `build_with_reuse`. `defer`: `@defer` fragments make parts; without it (`@defer`
-/// turned off) they're plain fragments.
 pub fn build_for(
     s: &Schema,
     p: &Plan,
     requests: &[Printed],
-    reuse: bool,
-    defer: bool,
+    opts: CompileOptions,
 ) -> ExecutionProgram {
-    build_inner(s, p, requests, reuse, defer, false).0
+    build_inner(s, p, requests, opts).0
 }
 
 /// `build_with_reuse` without `@defer`, plus the reuse each alias got as response paths, for
@@ -623,7 +640,12 @@ pub fn build_described(
     p: &Plan,
     requests: &[Printed],
 ) -> (ExecutionProgram, Vec<DescribedReuse>) {
-    build_inner(s, p, requests, true, false, true)
+    let opts = CompileOptions {
+        entity_reuse: true,
+        defer: false,
+        describe_reuse: true,
+    };
+    build_inner(s, p, requests, opts)
 }
 
 /// A step of a reuse source: response key, type condition, how many lists deep the field is
@@ -641,36 +663,44 @@ pub struct DescribedReuse {
     pub copy: Vec<(Box<str>, Box<str>)>,
 }
 
+/// The request and alias a fetch went to
+#[derive(Clone, Copy, Default)]
+struct FetchAt {
+    request: u32,
+    alias: u32,
+}
+
 fn build_inner(
     s: &Schema,
     p: &Plan,
     requests: &[Printed],
-    reuse: bool,
-    defer: bool,
-    describe: bool,
+    opts: CompileOptions,
 ) -> (ExecutionProgram, Vec<DescribedReuse>) {
     let mut b = Builder::new(s, p);
-    b.has_defer &= defer;
-    b.describe = describe;
+    b.has_defer &= opts.defer;
+    b.describe = opts.describe_reuse;
     // never in mutations: a root field may change what an earlier one returned
-    b.reuse = reuse && !p.op.mutation;
+    b.reuse = opts.entity_reuse && !p.op.mutation;
     b.client_classes();
     let entity_classes = b.request_classes(requests);
     // each fetch's keys as its alias printed them, fetches in plan order
-    let mut printed = vec![(0u32, 0u32); p.fetches.len()];
+    let mut printed = vec![FetchAt::default(); p.fetches.len()];
     for (ri, r) in requests.iter().enumerate() {
         for (ai, a) in r.aliases.iter().enumerate() {
             for &f in &a.fetches {
-                printed[f as usize] = (ri as u32, ai as u32);
+                printed[f as usize] = FetchAt {
+                    request: ri as u32,
+                    alias: ai as u32,
+                };
             }
         }
     }
-    for (f, &(ri, ai)) in printed.iter().enumerate() {
-        let r = &requests[ri as usize];
-        b.fetch_keys(f as u32, &r.aliases[ai as usize].keys, &r.pieces);
+    for (f, at) in printed.iter().enumerate() {
+        let r = &requests[at.request as usize];
+        b.fetch_keys(f as u32, &r.aliases[at.alias as usize].keys, &r.pieces);
     }
     b.finish_classes();
-    let reqs = b.requests(requests, &entity_classes);
+    let reqs = b.requests(requests, &printed, &entity_classes);
     let root_type = p.root_ty();
     let root_class = b.final_class(0);
     let root_layout = b.layout(b.root_group, root_class, root_type);
@@ -1967,15 +1997,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     fn requests(
         &mut self,
         requests: &[Printed],
+        printed: &[FetchAt],
         entity_classes: &[Vec<u32>],
     ) -> Vec<RequestTemplate> {
         let p = self.p;
-        let mut owner = vec![0u32; p.fetches.len()];
-        for (i, r) in requests.iter().enumerate() {
-            for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
-                owner[f as usize] = i as u32;
-            }
-        }
+        let owner = |f: u32| printed[f as usize].request;
         let mut out = Vec::with_capacity(requests.len());
         // per request, the requests it waits for, directly or through others
         let mut closures: Vec<Vec<bool>> = Vec::with_capacity(requests.len());
@@ -1985,11 +2011,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             for &f in r.aliases.iter().flat_map(|a| &a.fetches) {
                 let x = &p.fetches[f as usize];
                 for &d in std::iter::once(&x.parent).chain(&x.extra_dependencies) {
-                    if d == NONE || owner[d as usize] == i as u32 {
+                    if d == NONE || owner(d) == i as u32 {
                         continue;
                     }
-                    if !deps.contains(&owner[d as usize]) {
-                        deps.push(owner[d as usize]);
+                    if !deps.contains(&owner(d)) {
+                        deps.push(owner(d));
                     }
                 }
             }
@@ -2040,7 +2066,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 // fetches of earlier-wave requests (below): copying from one of those makes the
                 // request wait for it too, which can't make it later than its wave
                 let sources: Vec<u32> = (0..p.fetches.len() as u32)
-                    .filter(|&f| self.reuse && closure[owner[f as usize] as usize])
+                    .filter(|&f| self.reuse && closure[owner(f) as usize])
                     .collect();
                 // as `reuse` takes them: a fetch, or `n + fetch` for an entity fetch's own path
                 let n = p.fetches.len() as u32;
@@ -2108,7 +2134,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     });
                 }
                 for f in used {
-                    let o = owner[f as usize];
+                    let o = owner(f);
                     if closure[o as usize] {
                         continue;
                     }

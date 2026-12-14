@@ -1,5 +1,6 @@
-//! Plans with the fast planner (`planner`) and turns its plan into a router plan. Anything it
-//! doesn't cover yet gives `None`, and the router's own planner plans that operation.
+//! Plans an operation with the planner (`planner`) and builds the program the executor runs
+//! (`program`); an operation it can't plan is a `ProgramError`. Also turns a plan into the
+//! query plan shown to clients and plugins (`plan_nodes`).
 
 use crate::executor::execution::operation_name::OperationNameForwardConfig;
 
@@ -193,7 +194,12 @@ impl<'s> PlannerSchemas<'s> {
             return Err(ProgramError::Unplannable(spot.kind.as_str()));
         }
         let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
-        let mut program = crate::fast_exec::build_for(s, &p, &requests, reuse, defer);
+        let opts = crate::fast_exec::program::CompileOptions {
+            entity_reuse: reuse,
+            defer,
+            describe_reuse: false,
+        };
+        let mut program = crate::fast_exec::build_for(s, &p, &requests, opts);
         let mut masked: Vec<u32> = (op.fields.iter().zip(&op.masked))
             .filter(|(_, &out)| out)
             .map(|(f, _)| f.name_span.0)
@@ -299,7 +305,7 @@ impl<'s> PlannerSchemas<'s> {
         );
         self.with_plan(supergraph, args, max_aliases, |s, p, requests, plan| {
             if !entity_reuse {
-                let mut program = crate::fast_exec::build_for(s, p, requests, false, false);
+                let mut program = crate::fast_exec::build_for(s, p, requests, Default::default());
                 cap_waves(&mut program, max_aliases);
                 return Ok((plan, program));
             }

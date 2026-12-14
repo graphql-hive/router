@@ -126,9 +126,16 @@ fn clear_after(mask: &mut [u64], b: usize) {
     }
 }
 
-/// (its place mask's first word, where the whole mask starts in `LayoutBufs::words`, field
-/// definition, types)
-type Part = (u64, u32, Option<(u32, u32)>, Vec<TypeId>);
+/// The types a key's places apply to the same way: one entry each
+struct Part {
+    /// the place mask's first word (all of it when the key has 64 places or fewer)
+    first_word: u64,
+    /// where the whole mask starts in `LayoutBufs::words`
+    at: u32,
+    /// the field definition, when places differ by it
+    def: Option<(u32, u32)>,
+    types: Vec<TypeId>,
+}
 
 /// `layout`'s buffers, one set per nesting depth (a layout builds its children's layouts
 /// in the middle of its own)
@@ -381,7 +388,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                             != 0
                     }));
             if !guarded && same_def {
-                parts.push((u64::MAX, 0, None, Vec::new()));
+                parts.push(Part {
+                    first_word: u64::MAX,
+                    at: 0,
+                    def: None,
+                    types: Vec::new(),
+                });
                 words.resize(w, u64::MAX);
             } else if w == 1 {
                 // places per type: every type gets the unguarded ones, the guarded ones only
@@ -436,9 +448,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         };
                         Some(d)
                     };
-                    match parts.iter_mut().find(|p| p.0 == mask && p.2 == dsig) {
-                        Some(p) => p.3.push(t),
-                        None => parts.push((mask, 0, dsig, vec![t])),
+                    match parts
+                        .iter_mut()
+                        .find(|p| p.first_word == mask && p.def == dsig)
+                    {
+                        Some(p) => p.types.push(t),
+                        None => parts.push(Part {
+                            first_word: mask,
+                            at: 0,
+                            def: dsig,
+                            types: vec![t],
+                        }),
                     }
                 }
                 self.masks = masks;
@@ -515,13 +535,18 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         };
                         Some(d)
                     };
-                    let found = parts
-                        .iter_mut()
-                        .find(|p| p.2 == dsig && words[p.1 as usize..p.1 as usize + w] == *mask);
+                    let found = parts.iter_mut().find(|p| {
+                        p.def == dsig && words[p.at as usize..p.at as usize + w] == *mask
+                    });
                     match found {
-                        Some(p) => p.3.push(t),
+                        Some(p) => p.types.push(t),
                         None => {
-                            parts.push((mask[0], words.len() as u32, dsig, vec![t]));
+                            parts.push(Part {
+                                first_word: mask[0],
+                                at: words.len() as u32,
+                                def: dsig,
+                                types: vec![t],
+                            });
                             words.extend_from_slice(mask);
                         }
                     }
@@ -530,7 +555,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 self.named = named;
             }
             let mut key_dup = NO_DUP;
-            for (first_word, at, _, types) in parts.iter() {
+            for Part {
+                first_word,
+                at,
+                types,
+                ..
+            } in parts.iter()
+            {
                 let mask = if w == 1 {
                     std::slice::from_ref(first_word)
                 } else {

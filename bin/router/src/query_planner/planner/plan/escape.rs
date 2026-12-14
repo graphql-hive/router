@@ -193,51 +193,12 @@ impl<'s, 'o> Plan<'s, 'o> {
         {
             return None;
         }
-        // resources: (entity?, subgraph); greedy, made root requests first
-        let mut pick: Vec<Option<Option<SubgraphId>>> = vec![None; cands.len()];
         let free: Vec<SubgraphId> = cands
             .iter()
             .flat_map(|c| c.roots.iter().copied())
             .filter(|g| self.root_memo.contains_key(g))
             .collect();
-        for (i, c) in cands.iter().enumerate() {
-            if let Some(&g) = c.roots.iter().find(|g| free.contains(g)) {
-                pick[i] = Some(Some(g));
-            }
-        }
-        loop {
-            let mut count: FxMap<(bool, SubgraphId), usize> = FxMap::default();
-            for (i, c) in cands.iter().enumerate() {
-                if pick[i].is_some() {
-                    continue;
-                }
-                for &g in &c.roots {
-                    *count.entry((false, g)).or_default() += 1;
-                }
-                for &g in &c.entity {
-                    *count.entry((true, g)).or_default() += 1;
-                }
-            }
-            // most covered; an entity request on a tie (no new root request)
-            let Some((&(ent, g), _)) = count
-                .iter()
-                .max_by_key(|&(&(ent, g), &n)| (n, ent, std::cmp::Reverse(g)))
-            else {
-                break;
-            };
-            for (i, c) in cands.iter().enumerate() {
-                if pick[i].is_none()
-                    && (if ent {
-                        c.entity.contains(&g)
-                    } else {
-                        c.roots.contains(&g)
-                    })
-                {
-                    pick[i] = Some(if ent { None } else { Some(g) });
-                }
-            }
-        }
-        Some(pick.into_iter().map(Option::flatten).collect())
+        Some(deep_cover(&cands, &free))
     }
 
     /// Right below a root field: escape `e` (several owners) would move to
@@ -1511,5 +1472,95 @@ impl<'s, 'o> Plan<'s, 'o> {
         let u = (root, (start, self.escapes.len() as u32));
         self.unit_memo.insert((full, sg, ty), u);
         u
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DeepPick {
+    Pending,
+    Entity,
+    Root(SubgraphId),
+}
+
+/// A greedy cover of the candidates by requests: a root request already made (`free`) first,
+/// then whichever root or entity request covers the most of what's left, an entity request on
+/// a tie. Per candidate, the root subgraph it moves to (None: it stays for an entity request).
+fn deep_cover(cands: &[DeepCand], free: &[SubgraphId]) -> Vec<Option<SubgraphId>> {
+    let mut pick: Vec<DeepPick> = cands
+        .iter()
+        .map(|c| match c.roots.iter().find(|g| free.contains(g)) {
+            Some(&g) => DeepPick::Root(g),
+            None => DeepPick::Pending,
+        })
+        .collect();
+    loop {
+        // (entity request?, subgraph) -> candidates it covers
+        let mut count: FxMap<(bool, SubgraphId), usize> = FxMap::default();
+        for (c, _) in cands
+            .iter()
+            .zip(&pick)
+            .filter(|(_, p)| **p == DeepPick::Pending)
+        {
+            for &g in &c.roots {
+                *count.entry((false, g)).or_default() += 1;
+            }
+            for &g in &c.entity {
+                *count.entry((true, g)).or_default() += 1;
+            }
+        }
+        let Some((&(entity, g), _)) = count
+            .iter()
+            .max_by_key(|&(&(entity, g), &n)| (n, entity, std::cmp::Reverse(g)))
+        else {
+            break;
+        };
+        for (c, p) in cands.iter().zip(&mut pick) {
+            if *p != DeepPick::Pending {
+                continue;
+            }
+            if entity && c.entity.contains(&g) {
+                *p = DeepPick::Entity;
+            } else if !entity && c.roots.contains(&g) {
+                *p = DeepPick::Root(g);
+            }
+        }
+    }
+    pick.into_iter()
+        .map(|p| match p {
+            DeepPick::Root(g) => Some(g),
+            DeepPick::Entity | DeepPick::Pending => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(roots: &[SubgraphId], entity: &[SubgraphId]) -> DeepCand {
+        DeepCand {
+            roots: roots.to_vec(),
+            entity: entity.to_vec(),
+        }
+    }
+
+    #[test]
+    fn deep_cover_picks() {
+        // a root request already made wins outright
+        assert_eq!(deep_cover(&[cand(&[1, 2], &[3])], &[2]), [Some(2)]);
+        // one entity request covers both, two root requests would be needed
+        assert_eq!(
+            deep_cover(&[cand(&[1], &[3]), cand(&[2], &[3])], &[]),
+            [None, None]
+        );
+        // a tie goes to the entity request
+        assert_eq!(deep_cover(&[cand(&[1], &[3])], &[]), [None]);
+        // a root request covering more beats an entity request
+        assert_eq!(
+            deep_cover(&[cand(&[1], &[3]), cand(&[1], &[4])], &[]),
+            [Some(1), Some(1)]
+        );
+        // must move: no entity option
+        assert_eq!(deep_cover(&[cand(&[5], &[])], &[]), [Some(5)]);
     }
 }

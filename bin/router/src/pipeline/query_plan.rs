@@ -141,20 +141,20 @@ pub async fn plan_operation_with_cache(
                 if !program.requests.is_empty() && cancellation_token.bail_if_cancelled().is_err() {
                     return Err(ProgramError::Unplannable("query planning timed out"));
                 }
-                let demand_control = supergraph
-                    .runtime
-                    .demand_control_runtime
-                    .as_ref()
-                    .map(|runtime| {
-                        Ok::<_, ProgramError>(Arc::new(runtime.compile_program(
-                            &program,
-                            parsed.doc(),
-                            operation_name,
-                            &normalized_operation.root_type_name,
-                            &supergraph.snapshot.schemas().supergraph_state,
-                        )))
-                    })
-                    .transpose()?;
+                let demand_control =
+                    supergraph
+                        .runtime
+                        .demand_control_runtime
+                        .as_ref()
+                        .map(|runtime| {
+                            Arc::new(runtime.compile_program(
+                                &program,
+                                parsed.doc(),
+                                operation_name,
+                                &normalized_operation.root_type_name,
+                                &supergraph.snapshot.schemas().supergraph_state,
+                            ))
+                        });
                 Ok::<_, ProgramError>(PlannedQuery {
                     program,
                     demand_control,

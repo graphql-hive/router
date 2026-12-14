@@ -57,12 +57,23 @@ pub struct PlannedRequest<'req> {
     pub rejected: Option<(Vec<Vec<RejectedPathSegment>>, Vec<GraphQLError>)>,
     /// The estimate, the limits and how to count the actual cost, when demand control is on
     pub demand_control: Option<Arc<DemandControlExecutionContext>>,
-    /// The operation has `@defer`: the format the parts go out in, and when the request times
-    /// out
-    /// `None` for a transport that can't carry the parts
-    pub defer: Option<(Option<IncrementalFormat>, Option<std::time::Instant>)>,
+    pub defer: DeferDelivery,
     /// The root fields the router answers itself (introspection), see `introspection_body`
     pub introspection_data: Option<bytes::Bytes>,
+}
+
+/// How the parts of an operation with `@defer` go out
+#[derive(Clone, Copy)]
+pub enum DeferDelivery {
+    /// no `@defer` in the operation (or turned off): a regular response
+    Disabled,
+    /// the transport can't carry parts: refused once something is really deferred
+    Unsupported,
+    Supported {
+        format: IncrementalFormat,
+        /// when the request times out, for the parts sent after the handler is done
+        deadline: Option<std::time::Instant>,
+    },
 }
 
 /// A segment of a rejected path, owned: a response key, or a fragment's type condition
@@ -249,8 +260,8 @@ pub async fn execute_plan<'exec>(
             };
             // a fragment is deferred unless its `if:` is false, and in the response when a place
             // it's written at is (`@skip`/`@include`)
-            let deferred = planned_request.defer.filter(|_| {
-                program.blocks.iter().any(|b| {
+            let deferred = !matches!(planned_request.defer, DeferDelivery::Disabled)
+                && program.blocks.iter().any(|b| {
                     b.var.is_none_or(|v| value(v) != Some(false))
                         && b.conds.iter().any(|&c| {
                             program.conds[c as usize].iter().all(|&(v, want)| {
@@ -258,10 +269,11 @@ pub async fn execute_plan<'exec>(
                                     || value(v).unwrap_or(false) == want
                             })
                         })
-                })
-            });
-            if let Some((format, deadline)) = deferred {
-                let format = format.ok_or(ClientPipelineError::DeferTransportNotSupported)?;
+                });
+            if deferred {
+                let DeferDelivery::Supported { format, deadline } = planned_request.defer else {
+                    return Err(ClientPipelineError::DeferTransportNotSupported.into());
+                };
                 let plugins =
                     planned_request
                         .plugin_req_state

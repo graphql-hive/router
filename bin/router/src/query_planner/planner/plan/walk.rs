@@ -452,6 +452,18 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
     }
 
+    /// Notes `e`'s list replayed here: false when it was already.
+    pub(super) fn first_replay(&mut self, e: &Escape, path: u32, fetch: u32, conds: u32) -> bool {
+        self.replayed.insert(ReplayKey {
+            list: e.range.0,
+            path,
+            fetch,
+            conds,
+            ty: e.ty,
+            outer: e.outer,
+        })
+    }
+
     #[inline(always)]
     pub(super) fn replay_at(
         &mut self,
@@ -506,9 +518,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             // for lists below the root, where the filter is fully in the key.
             if !at_root && {
                 let fp = self.fpath(path);
-                !self
-                    .replayed
-                    .insert((e.range.0, fp, c.fetch, econds, e.ty, e.outer))
+                !self.first_replay(&e, fp, c.fetch, econds)
             } {
                 if !self.stats.second_pass {
                     self.skipped.push((c, e, path, econds));

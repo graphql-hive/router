@@ -1765,32 +1765,8 @@ pub(crate) async fn run_query_plan<'p>(
             subgraph_name: || Some(sg.to_string()),
             affected_path: || affected.map(str::to_string),
         };
-        let response = match response.with_plan_context(context()) {
-            Ok(response) => response,
-            Err(err) => {
-                if let Some(headers) = err.subgraph_response_headers() {
-                    let applied = apply_subgraph_response_headers(
-                        headers_plan,
-                        sg,
-                        headers,
-                        client_request,
-                        &mut response_headers,
-                    )
-                    .with_plan_context(context());
-                    if let Err(err) = applied {
-                        log_failure(&err);
-                        run.error(&error_json(GraphQLError::from(&err), masking));
-                    }
-                }
-                log_failure(&err);
-                let error = GraphQLError::from(&err);
-                span.record_error_count(1);
-                span.record_errors(|| vec![(&error).into()]);
-                run.fail_with(request, &error_json(error, masking));
-                continue;
-            }
-        };
-        if let Some(headers) = &response.headers {
+        // the subgraph's response headers, by the header rules, failed or not
+        let mut apply_headers = |headers: &http::HeaderMap, run: &mut OperationRun| {
             let applied = apply_subgraph_response_headers(
                 headers_plan,
                 sg,
@@ -1803,6 +1779,23 @@ pub(crate) async fn run_query_plan<'p>(
                 log_failure(&err);
                 run.error(&error_json(GraphQLError::from(&err), masking));
             }
+        };
+        let response = match response.with_plan_context(context()) {
+            Ok(response) => response,
+            Err(err) => {
+                if let Some(headers) = err.subgraph_response_headers() {
+                    apply_headers(headers, &mut run);
+                }
+                log_failure(&err);
+                let error = GraphQLError::from(&err);
+                span.record_error_count(1);
+                span.record_errors(|| vec![(&error).into()]);
+                run.fail_with(request, &error_json(error, masking));
+                continue;
+            }
+        };
+        if let Some(headers) = &response.headers {
+            apply_headers(headers, &mut run);
         }
         // only a response with headers could have sent `cache-control`: a plugin's answer
         // without any doesn't take `public` away from the subgraphs that sent it

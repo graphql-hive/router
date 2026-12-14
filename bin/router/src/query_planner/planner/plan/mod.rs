@@ -487,6 +487,17 @@ fn has_type(possible: &[(TypeId, SubgraphId)], o: TypeId) -> bool {
         .is_some_and(|e| e.0 == o)
 }
 
+/// A nested escape list replayed into a fetch, at a path, under conditions
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ReplayKey {
+    list: u32,
+    path: u32,
+    fetch: u32,
+    conds: u32,
+    ty: TypeId,
+    outer: TypeId,
+}
+
 /// A deep escape `split_deep` could move to a root request: the owners
 /// that could take it there, and those that could take it by an entity
 /// fetch with nothing escaping further (empty: it must move).
@@ -769,7 +780,7 @@ pub struct Plan<'s, 'o> {
     extra_ids: FxMap<String, u32>,
     same_field: FxMap<(u32, u32), u32>,
     query_memo: FxMap<(SubgraphId, u32, u32), u32>,
-    replayed: FxSet<(u32, u32, u32, u32, TypeId, TypeId)>,
+    replayed: FxSet<ReplayKey>,
     unit_memo: FxMap<(u32, SubgraphId, TypeId), (u32, (u32, u32))>,
     /// (node, unit) of an escaped field on an abstract entity type: the object types it was
     /// asked for there, empty for all of them. Entities of other types don't need its

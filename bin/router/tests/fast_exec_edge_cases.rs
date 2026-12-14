@@ -61,6 +61,26 @@ fn a_type_condition_at_more_than_64_places_still_holds() {
 }
 
 #[test]
+fn a_key_at_63_64_65_and_128_places_is_written_by_its_type() {
+    // one word of places up to 64, more after: both ways at the edges
+    for n in [63, 64, 65, 128] {
+        let q = format!(
+            "{{ {}thing {{ ... on Right {{ v }} }} }}",
+            "thing { ... on Left { v } } ".repeat(n - 1)
+        );
+        for t in ["Left", "Right"] {
+            let body = format!(r#"{{"data":{{"thing":{{"__typename":"{t}","v":1}}}}}}"#);
+            let out = run(q.clone(), b"{}", &body);
+            assert_eq!(out, r#"{"data":{"thing":{"v":1}}}"#, "{n} places, {t}");
+        }
+        let q = format!("{{ {} }}", "thing { ... on Left { v } } ".repeat(n));
+        let body = r#"{"data":{"thing":{"__typename":"Right","v":1}}}"#;
+        let out = run(q, b"{}", body);
+        assert_eq!(out, r#"{"data":{"thing":{}}}"#, "{n} places, Right");
+    }
+}
+
+#[test]
 fn more_than_64_repeated_conditional_keys_are_all_written() {
     // every key twice, the first time maybe off: each one is a repeated conditional key
     let fields: String = (0..70)
