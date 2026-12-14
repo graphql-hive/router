@@ -131,7 +131,7 @@ impl ConnectorExecutor {
     }
 }
 
-pub(super) struct Operation<'a> {
+pub(in crate::executor::executors) struct Operation<'a> {
     document: &'a gql::Document,
     variables: HashMap<&'a str, Json<'a>>,
 }
@@ -151,6 +151,14 @@ impl<'doc> Operation<'doc> {
             let value = sonic_rs::from_slice(&json).map_err(|_| ConnectorFailure::Request)?;
             variables.insert(name, Json::Doc(keep(documents, value)));
         }
+        Ok(variables)
+    }
+
+    pub(in crate::executor::executors) fn new(
+        document: &'doc gql::Document,
+        inputs: Option<HashMap<&'doc str, &'doc sonic_rs::Value>>,
+        variables: HashMap<&'doc str, Value>,
+    ) -> Result<Self, ConnectorFailure> {
         let mut operation = Self {
             document,
             variables,
@@ -172,11 +180,11 @@ impl<'doc> Operation<'doc> {
         Ok(operation)
     }
 
-    pub(super) fn root(
+    pub(in crate::executor::executors) fn root(
         &self,
     ) -> Result<
         (
-            bool,
+            OperationKind,
             &'doc gql::SelectionSet,
             &'doc [gql::VariableDefinition],
         ),
@@ -192,16 +200,24 @@ impl<'doc> Operation<'doc> {
             })
             .ok_or(ConnectorFailure::Request)?;
         match operation {
-            gql::OperationDefinition::SelectionSet(selection) => Ok((false, selection, &[])),
-            gql::OperationDefinition::Query(query) => {
-                Ok((false, &query.selection_set, &query.variable_definitions))
+            gql::OperationDefinition::SelectionSet(selection) => {
+                Ok((OperationKind::Query, selection, &[]))
             }
+            gql::OperationDefinition::Query(query) => Ok((
+                OperationKind::Query,
+                &query.selection_set,
+                &query.variable_definitions,
+            )),
             gql::OperationDefinition::Mutation(mutation) => Ok((
-                true,
+                OperationKind::Mutation,
                 &mutation.selection_set,
                 &mutation.variable_definitions,
             )),
-            gql::OperationDefinition::Subscription(_) => Err(ConnectorFailure::Request),
+            gql::OperationDefinition::Subscription(sub) => Ok((
+                OperationKind::Subscription,
+                &sub.selection_set,
+                &sub.variable_definitions,
+            )),
         }
     }
 
@@ -308,7 +324,7 @@ impl<'doc> Operation<'doc> {
         fields
     }
 
-    pub(super) fn arguments(
+    pub(in crate::executor::executors) fn arguments(
         &self,
         field: &gql::Field,
         definitions: &[InputValue],
