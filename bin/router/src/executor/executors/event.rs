@@ -14,7 +14,7 @@ use crate::{
         request_context::SharedRequestContext, response::subgraph_response::SubgraphResponse,
     },
     query_planner::{
-        connectors::mapping::Variables,
+        connectors::mapping::{ChannelError, Variables},
         events::{EventField, EventFormat},
         state::supergraph_state::OperationKind,
     },
@@ -95,12 +95,14 @@ impl EventExecutor {
                 ("args".into(), operation.arguments(field, &event.arguments, &graph.input_objects)),
                 ("context".into(), context_variables(&context, &event.context_keys).map_err(Error::EventContextUnavailable)?),
             ]);
-            let mut channels = Vec::new();
+            let mut channels = BTreeSet::new();
             for template in &event.channels {
-                channels.extend(template.render_channels(&vars).map_err(|_| Error::EventMultipleLists)?);
+                template.render_channels(&vars, &mut channels).map_err(|err| match err {
+                    ChannelError::MultipleLists => Error::EventMultipleLists,
+                    ChannelError::TooMany => Error::EventTooManyChannels,
+                })?;
             }
-            channels.sort_unstable();
-            channels.dedup();
+            let channels = Vec::from_iter(channels);
             if channels.is_empty() {
                 Err(Error::EventNoChannels)?;
             }

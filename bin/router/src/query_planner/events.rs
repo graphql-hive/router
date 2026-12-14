@@ -508,9 +508,11 @@ mod tests {
             ("context".into(), json!({"userId": "u"})),
         ]);
         let render = |source| {
+            let mut channels = Default::default();
             StringTemplate::parse(source, GRAMMAR)
                 .unwrap()
-                .render_channels(&vars)
+                .render_channels(&vars, &mut channels)
+                .map(|_| Vec::from_iter(channels))
         };
         assert_eq!(
             render("{$context.userId}:{$args.ids}:x").unwrap(),
@@ -519,6 +521,23 @@ mod tests {
         assert!(render("x:{$args.empty}").unwrap().is_empty());
         assert!(render("x:{$context.missing}").unwrap().is_empty());
         assert!(render("{$args.ids}:{$args.ids}").is_err());
+    }
+
+    #[test]
+    fn limits_distinct_channels_across_templates_while_rendering() {
+        use crate::query_planner::connectors::mapping::ChannelError;
+        let mut channels = Default::default();
+        let template = StringTemplate::parse("{$args.ids}", GRAMMAR).unwrap();
+        let vars = Variables::from([("args".into(), json!({"ids": (0..100).collect::<Vec<_>>()}))]);
+        template.render_channels(&vars, &mut channels).unwrap();
+        template.render_channels(&vars, &mut channels).unwrap();
+        assert_eq!(channels.len(), 100);
+        let extra = StringTemplate::parse("extra:{$args.ids}", GRAMMAR).unwrap();
+        assert_eq!(
+            extra.render_channels(&vars, &mut channels),
+            Err(ChannelError::TooMany)
+        );
+        assert_eq!(channels.len(), 101);
     }
 
     #[test]

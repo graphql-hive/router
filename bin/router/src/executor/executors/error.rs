@@ -151,6 +151,9 @@ pub enum SubgraphExecutorError {
     #[error("No channels rendered for the event subscription")]
     #[strum(serialize = "EVENT_SUBSCRIPTION_NO_CHANNELS")]
     EventNoChannels,
+    #[error("Too many channels rendered for the event subscription")]
+    #[strum(serialize = "EVENT_SUBSCRIPTION_TOO_MANY_CHANNELS")]
+    EventTooManyChannels,
     #[error(transparent)]
     #[strum(serialize = "EVENT_PROVIDER_ERROR")]
     EventProvider(#[from] crate::executor::executors::event_provider::EventProviderError),
