@@ -1642,15 +1642,14 @@ pub(crate) async fn run_query_plan<'p>(
 ) -> Result<Executed<'p, 'p>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
     let headers_plan = &supergraph.runtime.headers_plan;
-    // a single response's errors are masked after the telemetry recorded them, and after the
-    // plugins' hooks saw them. A part or an event goes out as the run writes it
-    let streamed = progress.is_some() || event.is_some();
+    // a single response's or a part's errors are masked after the telemetry recorded them, and
+    // after the plugins' hooks saw them. An event goes out as the run writes it
     let masking = supergraph
         .runtime
         .error_masking
         .as_ref()
         .as_ref()
-        .filter(|_| plugin_req_state.is_none() && streamed);
+        .filter(|_| plugin_req_state.is_none() && event.is_some());
     let mut run = OperationRun::new(program, fast.schema(), variables);
     if let Some(local) = local {
         run.answer_root(local);
@@ -2074,11 +2073,18 @@ pub(crate) async fn defer_query_plan(
             .metrics
             .graphql
             .error_recorder(Some(d.supergraph.snapshot.name.clone()));
-        // the run's count when last read, and the errors recorded
-        let (mut seen, mut recorded) = (0, 0);
+        // the errors recorded so far
+        let recorded = AtomicUsize::new(0);
+        let record = |errors: &[GraphQLError]| {
+            let mut total = recorded.load(std::sync::atomic::Ordering::Relaxed);
+            record_found_errors(&d.operation_span, recorder.as_ref(), errors, &mut total);
+            recorded.store(total, std::sync::atomic::Ordering::Relaxed);
+        };
         let rejected = trie.as_ref();
         let mut incremental = Incremental::new(d.format, d.program.blocks.len(), errors);
         incremental.rejected = rejected;
+        incremental.masking = masking;
+        incremental.record = Some(&record);
         let extensions_plan = &*d.shared_state.extensions_plan;
         let query_plan = d.query_plan.as_deref();
         let merge = |bodies: &[(Bytes, u32, u32)], primary: bool| {
@@ -2110,7 +2116,7 @@ pub(crate) async fn defer_query_plan(
                             }
                         });
                         let ended = crate::pipeline::execution::run_deferred_end_hooks(
-                            state, callbacks, extensions, masking, run, rejected, errors, &members,
+                            state, callbacks, extensions, None, run, rejected, errors, &members,
                             has_next, headers, sink, dc_cost,
                         );
                         match ended {
@@ -2124,9 +2130,8 @@ pub(crate) async fn defer_query_plan(
                             }
                         }
                     });
-                    let mut later = |errors| {
-                        crate::pipeline::execution::plugin_errors(state, masking, errors).0
-                    };
+                    let mut later =
+                        |errors| crate::pipeline::execution::plugin_errors(state, None, errors).0;
                     let hooks = Hooks {
                         primary: &mut primary,
                         errors: &mut later,
@@ -2159,13 +2164,6 @@ pub(crate) async fn defer_query_plan(
                 incremental.error_count,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            // only read the parts back when they have errors
-            if incremental.error_count > seen {
-                seen = incremental.error_count;
-                for body in &payloads {
-                    record_part_errors(&d.operation_span, recorder.as_ref(), body, &mut recorded);
-                }
-            }
             for body in payloads.drain(..) {
                 let mut head = part(body);
                 head.status = status;
@@ -2209,17 +2207,18 @@ pub(crate) async fn defer_query_plan(
                         error.graphql_error_message(),
                         error.graphql_error_code(),
                     );
+                    if incremental.has_pending() {
+                        record(std::slice::from_ref(&error));
+                    }
                     if let Some(masking) = masking {
                         masking.apply(&mut error);
                     }
                     let error = sonic_rs::to_string(&error).unwrap_or_default();
-                    if let Some(body) = incremental.fail_pending(&d.program, masking, &error) {
+                    if let Some(body) = incremental.fail_pending(&d.program, &error) {
                         counted.store(
                             incremental.error_count,
                             std::sync::atomic::Ordering::Relaxed,
                         );
-                        let span = &d.operation_span;
-                        record_part_errors(span, recorder.as_ref(), &body, &mut recorded);
                         let _ = tx.unbounded_send(Ok(part(body)));
                     }
                     return;
@@ -2311,6 +2310,17 @@ fn record_part_errors(
         .chain(part.incremental.into_iter().flat_map(|i| i.errors))
         .chain(part.completed.into_iter().flat_map(|i| i.errors))
         .collect();
+    record_found_errors(span, recorder, &errors, total);
+}
+
+/// `errors` on the operation's span (`total`, the count so far, goes up by them) and in the
+/// error metrics
+fn record_found_errors(
+    span: &GraphQLOperationSpan,
+    recorder: Option<&crate::telemetry::metrics::graphql_metrics::GraphQLErrorMetricsRecorder>,
+    errors: &[GraphQLError],
+    total: &mut usize,
+) {
     if errors.is_empty() {
         return;
     }

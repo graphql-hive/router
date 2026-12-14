@@ -691,7 +691,14 @@ pub(crate) struct Incremental<'a> {
     steps: u64,
     /// Errors of the parts out so far
     pub(crate) error_count: usize,
+    /// Masking, applied as errors go out (after the plugins' hooks saw them)
+    pub(crate) masking: Option<&'a ErrorMaskingRuntime>,
+    /// Takes the errors as they go out, before masking (the span and the error metric)
+    pub(crate) record: Option<&'a Record<'a>>,
 }
+
+/// What `Incremental::record` calls with the errors going out
+pub(crate) type Record<'a> = dyn Fn(&[GraphQLError]) + Sync + 'a;
 
 /// Where part `p` (a block, `NONE` for the primary part) keeps things
 fn slot(p: u32) -> usize {
@@ -743,6 +750,23 @@ impl<'a> Incremental<'a> {
             ready_at: vec![u64::MAX; blocks + 1],
             steps: 0,
             error_count: 0,
+            masking: None,
+            record: None,
+        }
+    }
+
+    /// Are parts still to come?
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// `errors` as they go out: recorded as they are, then masked
+    fn going_out(&self, errors: &mut [GraphQLError]) {
+        if let Some(record) = self.record.filter(|_| !errors.is_empty()) {
+            record(errors);
+        }
+        if let Some(masking) = self.masking {
+            errors.iter_mut().for_each(|error| masking.apply(error));
         }
     }
 
@@ -982,7 +1006,7 @@ impl<'a> Incremental<'a> {
             errors.append(&mut self.orphans(run));
             let mut errors = self.route(run, errors);
             errors.extend(nulls);
-            return Some(self.finish_primary(run, body, &errors, &extensions));
+            return Some(self.finish_primary(run, body, errors, &extensions));
         };
         // the hooks run before the part is written, so what they change in the data is
         // written once. They get this part's errors: not those a later part's fields cover more
@@ -1030,7 +1054,7 @@ impl<'a> Incremental<'a> {
             extensions.extend_from_slice(b",\"extensions\":");
             extensions.extend_from_slice(&members);
         }
-        Some(self.finish_primary(run, body, &errors, &extensions))
+        Some(self.finish_primary(run, body, errors, &extensions))
     }
 
     /// The errors for the nulls a part found: each invalid enum value, and the nulls no error
@@ -1105,10 +1129,11 @@ impl<'a> Incremental<'a> {
         &mut self,
         run: &OperationRun,
         mut body: Vec<u8>,
-        errors: &[GraphQLError],
+        mut errors: Vec<GraphQLError>,
         extensions: &[u8],
     ) -> Vec<u8> {
-        write_errors(&mut body, errors);
+        self.going_out(&mut errors);
+        write_errors(&mut body, &errors);
         self.error_count += errors.len();
         body.extend_from_slice(extensions);
         if self.format == IncrementalFormat::Spec && !self.pending.is_empty() {
@@ -1205,6 +1230,16 @@ impl<'a> Incremental<'a> {
                 p.errors = (hooks.errors)(std::mem::take(&mut p.errors));
             }
         }
+        for (p, data) in delivered.iter_mut() {
+            self.going_out(&mut p.errors);
+            // a part that went null without an error of its own gets the generic one
+            if let Some(record) = self
+                .record
+                .filter(|_| data.is_none() && p.errors.is_empty())
+            {
+                record(&[GraphQLError::from(NULL_ERROR)]);
+            }
+        }
         let has_next = !self.pending.is_empty();
         let mut body = b"{".to_vec();
         match self.format {
@@ -1288,12 +1323,11 @@ impl<'a> Incremental<'a> {
     /// The payload that ends the response early (it timed out): every announced part fails
     /// with `error`, a JSON object, after the errors already in for it. The run is gone, so
     /// those can't be matched to the selection: each goes with the first part of its fragment
-    /// (the first part when its fragment has none), its path cut to that part's. They're masked
-    /// here: with plugins, the run leaves that to after their hooks, and those don't run now
+    /// (the first part when its fragment has none), its path cut to that part's. The plugins'
+    /// hooks don't run now
     pub(crate) fn fail_pending(
         &mut self,
         program: &ExecutionProgram,
-        masking: Option<&ErrorMaskingRuntime>,
         error: &str,
     ) -> Option<Vec<u8>> {
         if self.pending.is_empty() {
@@ -1310,10 +1344,8 @@ impl<'a> Incremental<'a> {
                 let path = error_path(e).unwrap_or_default();
                 let same = own.iter().zip(path).take_while(|(a, b)| a == b).count();
                 truncate_path(e, same);
-                if let Some(masking) = masking {
-                    masking.apply(e);
-                }
             }
+            self.going_out(&mut p.errors);
         }
         let mut body = b"{".to_vec();
         match self.format {

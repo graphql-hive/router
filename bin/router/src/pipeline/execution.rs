@@ -300,17 +300,8 @@ pub async fn execute_plan<'exec>(
                     variable_payload: planned_request.variable_payload.clone(),
                     local: planned_request.introspection_data.clone(),
                     rejected: rejected_paths,
-                    errors: rejected_errors
-                        .into_iter()
-                        .map(|mut error| {
-                            if let Some(masking) =
-                                supergraph.runtime.error_masking.as_ref().as_ref()
-                            {
-                                masking.apply(&mut error);
-                            }
-                            error
-                        })
-                        .collect(),
+                    // masked as they go out, after the telemetry and the plugins' hooks
+                    errors: rejected_errors,
                 };
                 let output = defer_query_plan(d, &planned_request.client_request_details).await?;
                 return Ok(QueryPlanExecutionResult::Parts(output));

@@ -705,3 +705,59 @@ async fn error_of_a_fragment_never_announced_goes_out() {
     reviews: {topReviews{id}}
     "#);
 }
+
+/// A deferred error's code is counted before masking takes it out
+#[ntex::test]
+async fn deferred_error_codes_are_counted_before_masking() {
+    let otlp_collector = crate::testkit::otel::OtlpCollector::start()
+        .await
+        .expect("otlp collector");
+    let endpoint = otlp_collector.http_metrics_endpoint();
+    let subgraphs = crate::testkit::TestSubgraphs::builder().with_on_request(|req| {
+        (req.path == "/inventory").then(|| {
+            crate::testkit::ResponseLike::new(
+                axum::http::StatusCode::OK,
+                Some(
+                    r#"{"data":{"_entities":[{"inStock":null}]},"errors":[{"message":"down","path":["_entities",0,"inStock"],"extensions":{"code":"INVENTORY_DOWN"}}]}"#
+                        .to_string(),
+                ),
+                crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+            )
+        })
+    });
+    let setup = crate::defer::start_on(
+        "supergraph.graphql",
+        subgraphs,
+        &format!(
+            "error_masking:\n  all:\n    extensions:\n      mode: deny\n      keys: [code]\ntelemetry:\n  metrics:\n    exporters:\n      - kind: otlp\n        endpoint: {endpoint}\n        protocol: http\n        interval: 30ms\n        max_export_timeout: 2s\n"
+        ),
+    )
+    .await;
+
+    let (_, body) = setup
+        .send_raw(
+            "{ topProducts(first: 1) { upc ... @defer { inStock } } }",
+            None,
+            "multipart/mixed",
+        )
+        .await;
+    assert!(
+        body.contains("down") || body.contains("Unexpected error"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("INVENTORY_DOWN"),
+        "masking keeps the code out: {body}"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let metrics = otlp_collector.metrics_view().await;
+    let count = metrics.latest_counter(
+        hive_router::telemetry::metrics::catalog::names::GRAPHQL_ERRORS_TOTAL,
+        &[(
+            hive_router::telemetry::metrics::catalog::labels::CODE,
+            "INVENTORY_DOWN",
+        )],
+    );
+    assert_eq!(count, 1.0, "the code is counted before masking");
+}
