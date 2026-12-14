@@ -56,6 +56,8 @@ fn recurse_into_properties_and_items(map: &mut Map<String, Value>) {
             augment_field_value(value);
         }
     }
+    // `items` is an array's element schema, `additionalProperties` is a map's value schema
+    // (schemars renders `HashMap<String, T>` that way), so `from_env` works inside both
     for key in ["items", "additionalProperties"] {
         if let Some(value) = map.get_mut(key) {
             augment_field_value(value);
