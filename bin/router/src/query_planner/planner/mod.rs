@@ -20,6 +20,7 @@ use crate::query_planner::{
     },
     connectors::{expand::expand, ConnectorDefinitions, ConnectorLoadError},
     consumer_schema::ConsumerSchema,
+    events::EventDefinitions,
     graph::{edge::PlannerOverrideContext, error::GraphError, Graph},
     planner::{best::find_best_combination, fetch::fetch_graph::FetchGraph},
     state::supergraph_state::SupergraphState,
@@ -103,6 +104,7 @@ pub struct Planner {
     options: QueryPlannerOptions,
     /// Precompiled connector metadata (Apollo `@connect` / `@join__directive`), if any.
     pub(crate) connectors: Option<Arc<ConnectorDefinitions>>,
+    pub(crate) events: EventDefinitions,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -135,6 +137,8 @@ impl Planner {
         let (state, connectors) = Self::prepare_supergraph_state(parsed_supergraph)?;
         let mut planner = Self::new_from_supergraph_state(state, parsed_supergraph, options)?;
         planner.connectors = connectors.map(Arc::new);
+        planner.events = EventDefinitions::load(parsed_supergraph, planner.supergraph())
+            .map_err(|reason| QueryPlanError::Internal(format!("invalid events declaration: {reason}")))?;
         Ok(planner)
     }
 
@@ -178,6 +182,7 @@ impl Planner {
             supergraph,
             options,
             connectors: None,
+            events: Default::default(),
         })
     }
 

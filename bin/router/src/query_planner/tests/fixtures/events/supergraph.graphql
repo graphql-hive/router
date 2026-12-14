@@ -1,0 +1,82 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.4", for: EXECUTION)
+  @link(url: "https://specs.graphql-hive.com/events/v0.1", import: ["@subscribe"])
+{
+  query: Query
+  subscription: Subscription
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+directive @subscribe(provider: String!, channels: [String!]!, format: EventFormat = JSON, selection: JSONSelection!) on FIELD_DEFINITION
+
+enum EventFormat
+  @join__type(graph: EVENTS)
+{
+  JSON @join__enumValue(graph: EVENTS)
+  MSGPACK @join__enumValue(graph: EVENTS)
+}
+
+scalar join__DirectiveArguments
+
+scalar join__FieldSet
+
+enum join__Graph {
+  EVENTS @join__graph(name: "events", url: "")
+  MAIN @join__graph(name: "main", url: "http://main")
+}
+
+scalar JSONSelection
+  @join__type(graph: EVENTS)
+
+scalar link__Import
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+type Query
+  @join__type(graph: EVENTS)
+  @join__type(graph: MAIN)
+{
+  quote(id: ID!): Quote @join__field(graph: MAIN)
+}
+
+type Quote
+  @join__type(graph: EVENTS, key: "id", resolvable: false)
+  @join__type(graph: MAIN, key: "id")
+{
+  id: ID!
+  price: String
+  name: String @join__field(graph: MAIN)
+}
+
+type Subscription
+  @join__type(graph: EVENTS)
+{
+  quote(instrumentId: ID!): Quote @subscribe(provider: "bus", channels: ["quote:{$args.instrumentId}", "user:{$context.userId}"], format: MSGPACK, selection: "$.payload { id price }")
+  updates(ids: [ID!]): Quote @subscribe(provider: "bus", channels: ["quote:{$args.ids}"], selection: "$")
+}

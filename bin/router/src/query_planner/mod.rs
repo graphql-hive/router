@@ -7,6 +7,7 @@ pub(crate) mod connectors;
 #[doc(hidden)]
 pub use connectors::mapping::bench as connector_mapping_bench;
 pub mod consumer_schema;
+pub(crate) mod events;
 pub mod federation_spec;
 pub mod graph;
 pub mod utils;
