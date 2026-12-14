@@ -6149,26 +6149,10 @@ impl<'s, 'o> Plan<'s, 'o> {
             deps.extend(more);
             self.below_parent(c, e, sel, &mut deps);
         }
-        // one representation per object: fields that need the same field
-        // with other arguments go to fetches of their own
         // all it needs comes from the parent fetch: it can go with the plain
         // fields here, not wait with requires fields that need later fetches
         let plain = !e.hop && deps.iter().all(|&d| d == c.fetch);
-        let mut v: u32 = 0;
-        let rf = loop {
-            let rf = self.entity_fetch_v(
-                e.sg,
-                e.rel,
-                c.fetch,
-                !plain || v > 0,
-                if plain { v.saturating_sub(1) } else { v },
-            );
-            // nor the fetch of one of its own providers (it'd wait on itself)
-            if !self.rep_clash(rf, e.ty, fd) && !deps.contains(&rf) {
-                break rf;
-            }
-            v += 1;
-        };
+        let rf = self.req_fetch(e.sg, e.rel, c.fetch, e.ty, fd, &deps, plain);
         self.add_deps(rf, deps);
         self.add_rep(rf, e.ty, e.key, fd, e.at);
         if !s.ctx_args.is_empty() && s.ctx_args.contains_key(&(fd, e.sg)) {
@@ -6732,6 +6716,39 @@ impl<'s, 'o> Plan<'s, 'o> {
             .any(|&q| q != fd && sels_clash(&self.s.requires[&(q, x.sg)], mine))
     }
 
+    /// The entity fetch in `g` at `rel` below `parent` for field `fd` of `ty` with
+    /// @requires, waiting on `deps`: with the plain fields when the parent has all
+    /// it needs (`plain`), else with the other requires fields there.
+    #[allow(clippy::too_many_arguments)]
+    fn req_fetch(
+        &mut self,
+        g: SubgraphId,
+        rel: u32,
+        parent: u32,
+        ty: TypeId,
+        fd: u32,
+        deps: &[u32],
+        plain: bool,
+    ) -> u32 {
+        let mut v: u32 = 0;
+        loop {
+            let rf = self.entity_fetch_v(
+                g,
+                rel,
+                parent,
+                !plain || v > 0,
+                if plain { v.saturating_sub(1) } else { v },
+            );
+            // one representation per object: fields that need the same field with
+            // other arguments go apart, and never the fetch of one of its own
+            // providers (it'd wait on itself)
+            if !self.rep_clash(rf, ty, fd) && !deps.contains(&rf) {
+                return rf;
+            }
+            v += 1;
+        }
+    }
+
     fn add_deps(&mut self, f: u32, deps: Vec<u32>) {
         for d in deps {
             if d != f && !self.fetches[f as usize].extra_dependencies.contains(&d) {
@@ -6873,7 +6890,20 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             // keyed by a hop key: its fields come from their providers first
             let hop = !self.key_selectable(ty, &s.ty(ty).keys[k as usize].sel, c.sg);
-            let hf = self.entity_fetch(h, rel, c.fetch, chained || hop);
+            // its own requirements first: they pick the fetch it goes in
+            let mut more = Vec::new();
+            if chained {
+                self.check_required(ty, nfd, h, c.sg);
+                seen.push((nfd, h));
+                more = self.providers(c, ty, rel, nfd, h, seen);
+                seen.pop();
+            }
+            let hf = if chained && !hop {
+                let plain = more.iter().all(|&d| d == c.fetch);
+                self.req_fetch(h, rel, c.fetch, ty, nfd, &more, plain)
+            } else {
+                self.entity_fetch(h, rel, c.fetch, chained || hop)
+            };
             if hop {
                 seen.push((NONE, h));
                 let ksel = &s.ty(ty).keys[k as usize].sel;
@@ -6887,10 +6917,6 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.add_deps(hf, more);
             }
             if chained {
-                self.check_required(ty, nfd, h, c.sg);
-                seen.push((nfd, h));
-                let more = self.providers(c, ty, rel, nfd, h, seen);
-                seen.pop();
                 self.add_deps(hf, more);
                 self.add_rep(hf, ty, k, nfd, obj);
             } else {
