@@ -1,5 +1,5 @@
 ---
-node-addon: minor
+node-addon: major
 ---
 
 # The response projection follows how the router writes responses
