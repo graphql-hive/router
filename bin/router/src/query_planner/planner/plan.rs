@@ -958,44 +958,33 @@ fn cond_twins(op: &Op) -> Vec<bool> {
 
 /// The `@include` / `@skip` directives in `d`, one span each.
 pub(crate) fn cond_dirs(op: &Op, d: Span) -> Vec<Span> {
-    let (text, base) = (op.text(d).as_bytes(), d.0 as usize);
+    let base = d.0;
+    cond_dir_ranges(op.text(d))
+        .into_iter()
+        .map(|(a, b)| (base + a as u32, base + b as u32))
+        .collect()
+}
+
+/// Byte ranges of the `@include` / `@skip` directives in `text`, read token by token: comments,
+/// commas and strings anywhere in them are fine, and `@includeIf` isn't one.
+pub(crate) fn cond_dir_ranges(text: &str) -> Vec<(usize, usize)> {
+    use graphql_tools::lex::{Lex, Tk};
+    let mut lx = Lex::new(text);
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        if text[i] != b'@' {
-            i += 1;
+    while lx.tk != Tk::Eof {
+        if lx.tk != Tk::P(b'@') {
+            lx.bump();
             continue;
         }
-        let start = i;
-        i += 1;
-        while i < text.len() && (text[i].is_ascii_alphanumeric() || text[i] == b'_') {
-            i += 1;
+        let start = lx.start;
+        lx.bump();
+        let cond = lx.is("include") || lx.is("skip");
+        lx.bump();
+        if lx.tk == Tk::P(b'(') {
+            lx.skip_group();
         }
-        let name = &text[start + 1..i];
-        while i < text.len() && text[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < text.len() && text[i] == b'(' {
-            let (mut depth, mut quoted) = (0, false);
-            while i < text.len() {
-                match text[i] {
-                    b'\\' if quoted => i += 1,
-                    b'"' => quoted = !quoted,
-                    b'(' if !quoted => depth += 1,
-                    b')' if !quoted => {
-                        depth -= 1;
-                        if depth == 0 {
-                            i += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-        }
-        if name == b"include" || name == b"skip" {
-            out.push(((base + start) as u32, (base + i) as u32));
+        if cond {
+            out.push((start, lx.prev_end()));
         }
     }
     out

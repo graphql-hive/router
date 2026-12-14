@@ -196,27 +196,48 @@ pub(crate) fn push_dirs<'o>(op: &Op<'o>, d: Span, not: bool, chain: &mut Chain<'
     true
 }
 
-enum Value<'o> {
+pub(crate) enum Value<'o> {
     Var(&'o str),
     Lit(bool),
 }
 
-/// `@include(if: $x)` -> (true, $x), `@skip(if: false)` -> (false, false).
-fn parse_dir(text: &str) -> Option<(bool, Value<'_>)> {
-    let include = text.starts_with("@include");
-    let at = text.find("if")?;
-    let rest = text[at + 2..].trim_start().strip_prefix(':')?.trim_start();
-    if let Some(var) = rest.strip_prefix('$') {
-        let end = var
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(var.len());
-        return Some((include, Value::Var(&var[..end])));
+/// `@include(if: $x)` -> (true, $x), `@skip(if: false)` -> (false, false). Read token by token,
+/// so a comment or comma anywhere is fine.
+pub(crate) fn parse_dir(text: &str) -> Option<(bool, Value<'_>)> {
+    use graphql_tools::lex::{Lex, Tk};
+    let mut lx = Lex::new(text);
+    if lx.tk != Tk::P(b'@') {
+        return None;
     }
-    if rest.starts_with("true") {
-        return Some((include, Value::Lit(true)));
+    lx.bump();
+    let include = lx.is("include");
+    if !include && !lx.is("skip") {
+        return None;
     }
-    if rest.starts_with("false") {
-        return Some((include, Value::Lit(false)));
+    lx.bump();
+    if lx.tk != Tk::P(b'(') {
+        return None;
+    }
+    lx.bump();
+    while lx.tk == Tk::Name {
+        let arg = lx.is("if");
+        lx.bump();
+        if lx.tk != Tk::P(b':') {
+            return None;
+        }
+        lx.bump();
+        if arg {
+            return match lx.tk {
+                Tk::P(b'$') => {
+                    lx.bump();
+                    (lx.tk == Tk::Name).then(|| (include, Value::Var(lx.text())))
+                }
+                Tk::Name if lx.is("true") => Some((include, Value::Lit(true))),
+                Tk::Name if lx.is("false") => Some((include, Value::Lit(false))),
+                _ => None,
+            };
+        }
+        lx.skip_group();
     }
     None
 }

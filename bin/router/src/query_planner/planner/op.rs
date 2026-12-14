@@ -351,18 +351,23 @@ impl<'a> Build<'_, '_, 'a> {
 
 /// Directives that leave the selection out whatever the variables.
 fn never(dirs: &str) -> bool {
-    let bare: String = dirs
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != ',')
-        .collect();
-    if bare.contains("@skip(if:true)") || bare.contains("@include(if:false)") {
-        return true;
+    use super::cond::{parse_dir, Value};
+    let mut vars: Vec<(bool, &str)> = Vec::new();
+    for (a, b) in super::plan::cond_dir_ranges(dirs) {
+        match parse_dir(&dirs[a..b]) {
+            // `@skip(if: true)` / `@include(if: false)`
+            Some((include, Value::Lit(v))) if v != include => return true,
+            // `@include(if: $x) @skip(if: $x)`: off either way
+            Some((include, Value::Var(v))) => {
+                if vars.contains(&(!include, v)) {
+                    return true;
+                }
+                vars.push((include, v));
+            }
+            _ => {}
+        }
     }
-    // `@include(if: $x) @skip(if: $x)`: off either way
-    bare.split("@include(if:$").skip(1).any(|r| {
-        let v = r.split(')').next().unwrap_or("");
-        bare.contains(&format!("@skip(if:${v})"))
-    })
+    false
 }
 
 /// The written fields of `op` a request may not see, for `Op::masked`. `denied(type, None)`

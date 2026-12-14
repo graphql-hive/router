@@ -418,6 +418,31 @@ mod conditional_directives_e2e_tests {
         }
     "#;
 
+    // comments and commas inside the directives change nothing
+    const FIELD_CONDITIONS_WITH_COMMENTS_QUERY: &str = r#"
+        query($skip: Boolean!, $include: Boolean!) {
+            me {
+                reviews {
+                    product {
+                        upc
+                        name @skip(if: # why
+                            $skip,) @include(, if: # why
+                            $include)
+                    }
+                }
+            }
+        }
+    "#;
+
+    #[ntex::test]
+    async fn field_conditions_with_comments_include() {
+        run_test(FIELD_CONDITIONS_WITH_COMMENTS_QUERY, false, true, true).await;
+    }
+    #[ntex::test]
+    async fn field_conditions_with_comments_skip() {
+        run_test(FIELD_CONDITIONS_WITH_COMMENTS_QUERY, true, true, false).await;
+    }
+
     // If skip: true, the selection should be skipped regardless of the include value
     #[ntex::test]
     async fn field_skip_true_and_include_true() {

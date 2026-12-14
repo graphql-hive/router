@@ -2506,33 +2506,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The condition of the `@include`/`@skip` in `dirs`.
     pub(crate) fn dirs(&mut self, dirs: Span) -> u32 {
+        use crate::query_planner::planner::cond::{parse_dir, Value};
         if dirs.0 == dirs.1 {
             return 0;
         }
-        let text = self.op.text(dirs);
-        if !text.contains("@include") && !text.contains("@skip") {
-            return 0;
-        }
         let mut atoms = Vec::new();
-        for part in text.split('@').skip(1) {
-            let include = part.starts_with("include");
-            if !include && !part.starts_with("skip") {
-                continue;
+        for span in crate::query_planner::planner::plan::cond_dirs(self.op, dirs) {
+            match parse_dir(self.op.text(span)) {
+                Some((include, Value::Var(var))) => atoms.push((self.var_id(var), include)),
+                Some((include, Value::Lit(v))) if v != include => return NEVER,
+                _ => {}
             }
-            let Some(at) = part.find("if") else { continue };
-            let Some(rest) = part[at + 2..].trim_start().strip_prefix(':') else {
-                continue;
-            };
-            let rest = rest.trim_start();
-            if let Some(var) = rest.strip_prefix('$') {
-                let end = var
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(var.len());
-                let id = self.var_id(&var[..end]);
-                atoms.push((id, include));
-            } else if rest.starts_with("true") != include {
-                return NEVER;
-            }
+        }
+        if atoms.is_empty() {
+            return 0;
         }
         self.intern_cond(&mut atoms)
     }
