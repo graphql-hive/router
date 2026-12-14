@@ -10,6 +10,7 @@ use crate::config::primitives::value_or_expression::ValueOrExpression;
 /// Selects the transport for a named subscription event provider.
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum EventProviderConfig {
     /// Broadcasts bytes within this router process for integration tests.
     Memory {},
