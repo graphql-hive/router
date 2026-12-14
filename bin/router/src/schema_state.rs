@@ -13,7 +13,7 @@ use crate::executor::{
     execution::error_masking::ErrorMaskingRuntime,
     executors::{
         error::SubgraphExecutorError,
-        map::{ConnectorBuildContext, HttpCallbackRuntimeConfig},
+        map::{HttpCallbackRuntimeConfig, LocalSubgraphBuildContext},
     },
     hooks::on_supergraph_load::{
         OnSupergraphLoadEndHookPayload, OnSupergraphLoadStartHookPayload, Supergraph,
@@ -424,7 +424,10 @@ impl RouterSupergraphRuntime {
             .supergraph()
             .subgraph_endpoint_map
             .iter()
-            .filter(|(name, _)| !connectors.is_some_and(|defs| defs.synthetic.contains_key(*name)));
+            .filter(|(name, _)| {
+                !connectors.is_some_and(|defs| defs.synthetic.contains_key(*name))
+                    && !snapshot.planner.events.graphs.contains_key(*name)
+            });
         let mut subgraph_executor_map = SubgraphExecutorMap::from_http_endpoint_map(
             endpoints,
             snapshot.options.traffic_shaping.clone(),
@@ -434,14 +437,16 @@ impl RouterSupergraphRuntime {
             context.telemetry.clone(),
             context.callback_subscriptions.clone(),
         )?;
-        if let Some(definitions) = connectors.filter(|defs| !defs.synthetic.is_empty()) {
+        if connectors.is_some_and(|defs| !defs.synthetic.is_empty())
+            || !snapshot.planner.events.graphs.is_empty()
+        {
             // connectors map @inaccessible fields too, so they need types from the unpruned supergraph
             let schema = Arc::new(
                 ConsumerSchema::from(snapshot.supergraph_schema.clone()).schema_metadata(),
             );
             subgraph_executor_map
-                .register_connectors(ConnectorBuildContext {
-                    definitions,
+                .register_local_subgraphs(LocalSubgraphBuildContext {
+                    planner: &snapshot.planner,
                     schema: &schema,
                     document: &snapshot.supergraph_schema,
                     options: &snapshot.options,

@@ -383,10 +383,11 @@ pub async fn execute_query_plan<'exec>(
 
         let mut response_stream = opts
             .executors
-            .subscribe(
+            .subscribe_with_events(
                 &fetch_node.service_name,
                 subgraph_request,
                 &opts.client_request,
+                &request_context,
             )
             .await
             .with_plan_context(LazyPlanContext {

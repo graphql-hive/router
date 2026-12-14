@@ -139,6 +139,21 @@ pub enum SubgraphExecutorError {
     #[error("Apollo Connectors do not support subscriptions")]
     #[strum(serialize = "CONNECTOR_SUBSCRIPTION_UNSUPPORTED")]
     ConnectorSubscriptionUnsupported,
+    #[error("Expected a single event subscription field")]
+    #[strum(serialize = "EVENT_INVALID_OPERATION")]
+    EventInvalidOperation,
+    #[error("Event subscription request context is unavailable: {0}")]
+    #[strum(serialize = "EVENT_CONTEXT_UNAVAILABLE")]
+    EventContextUnavailable(RequestContextError),
+    #[error("A channel template cannot contain multiple lists")]
+    #[strum(serialize = "EVENT_SUBSCRIPTION_MULTIPLE_LISTS")]
+    EventMultipleLists,
+    #[error("No channels rendered for the event subscription")]
+    #[strum(serialize = "EVENT_SUBSCRIPTION_NO_CHANNELS")]
+    EventNoChannels,
+    #[error(transparent)]
+    #[strum(serialize = "EVENT_PROVIDER_ERROR")]
+    EventProvider(#[from] crate::executor::executors::event_provider::EventProviderError),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -147,6 +162,8 @@ pub(crate) enum ConnectorBuildError {
     Executor(#[from] SubgraphExecutorError),
     #[error("Failed to build Apollo Connectors for '{0}': {1}")]
     Build(String, String),
+    #[error("Unknown event provider '{0}' for subgraph '{1}'")]
+    EventProviderUnknown(String, String),
 }
 
 impl SubgraphExecutorError {
