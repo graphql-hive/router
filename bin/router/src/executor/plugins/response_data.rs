@@ -27,7 +27,7 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::executor::execution::plan::Run;
+use crate::executor::execution::plan::OperationRun;
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{Entry, EntryKind};
 use crate::executor::projection::response::{
@@ -92,7 +92,7 @@ struct Edits {
 ///
 /// The root's `__schema` and `__type` are one value each, read and set like a custom scalar.
 pub struct ResponseData<'exec> {
-    run: Run<'exec, 'exec>,
+    run: OperationRun<'exec, 'exec>,
     edits: Edits,
     /// Fields the router nulls when it writes the response (authorization, plugin filters):
     /// the views show them as null too
@@ -100,7 +100,10 @@ pub struct ResponseData<'exec> {
 }
 
 impl<'exec> ResponseData<'exec> {
-    pub(crate) fn new(run: Run<'exec, 'exec>, rejected: Option<&'exec Trie<'exec>>) -> Self {
+    pub(crate) fn new(
+        run: OperationRun<'exec, 'exec>,
+        rejected: Option<&'exec Trie<'exec>>,
+    ) -> Self {
         Self {
             run,
             edits: Edits::default(),
@@ -109,7 +112,9 @@ impl<'exec> ResponseData<'exec> {
     }
 
     /// The run back, with the changes for the writer and the errors plugins attached
-    pub(crate) fn into_parts(self) -> (Run<'exec, 'exec>, Option<Patch>, Vec<GraphQLError>) {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (OperationRun<'exec, 'exec>, Option<Patch>, Vec<GraphQLError>) {
         let patches = tree(&self.edits.patches);
         (self.run, patches, self.edits.errors)
     }
@@ -186,7 +191,7 @@ impl<'exec> ResponseData<'exec> {
 }
 
 fn walk<'r>(
-    run: &'r Run<'r, 'r>,
+    run: &'r OperationRun<'r, 'r>,
     trie: Option<&'r Trie<'r>>,
     edits: &mut Edits,
     obj: Obj<'r>,
@@ -320,7 +325,7 @@ enum Resolved<'a> {
     ScalarList,
 }
 
-fn field<'a>(run: &Run<'a, 'a>, obj: &Obj<'a>, e: &'a Entry) -> Val<'a> {
+fn field<'a>(run: &OperationRun<'a, 'a>, obj: &Obj<'a>, e: &'a Entry) -> Val<'a> {
     let mut cell =
         if e.field == crate::fast_exec::program::NO_FIELD || e.kind == EntryKind::Typename {
             Cell::Missing
@@ -352,7 +357,11 @@ fn field<'a>(run: &Run<'a, 'a>, obj: &Obj<'a>, e: &'a Entry) -> Val<'a> {
 }
 
 /// Same checks as the writer, in the same order, so what plugins see is what gets written
-fn resolve<'a>(run: &'a Run<'a, 'a>, val: &Val<'a>, change: Option<&'a Change>) -> Resolved<'a> {
+fn resolve<'a>(
+    run: &'a OperationRun<'a, 'a>,
+    val: &Val<'a>,
+    change: Option<&'a Change>,
+) -> Resolved<'a> {
     match change {
         Some(Change::Null) => return Resolved::Null,
         Some(Change::Json(json)) => return Resolved::Json(json),
@@ -391,7 +400,7 @@ fn resolve<'a>(run: &'a Run<'a, 'a>, val: &Val<'a>, change: Option<&'a Change>) 
 /// An object of the response, to read
 #[derive(Clone)]
 pub struct ObjectRef<'a> {
-    run: &'a Run<'a, 'a>,
+    run: &'a OperationRun<'a, 'a>,
     patches: &'a Patches,
     obj: Obj<'a>,
 }
@@ -428,14 +437,18 @@ impl<'a> ObjectRef<'a> {
     }
 }
 
-fn is_a(run: &Run<'_, '_>, ty: TypeId, type_name: &str) -> bool {
+fn is_a(run: &OperationRun<'_, '_>, ty: TypeId, type_name: &str) -> bool {
     let schema = run.schema;
     schema
         .type_by_name(type_name)
         .is_some_and(|t| t == ty || schema.possible_all(t).contains(&ty))
 }
 
-fn value_ref<'a>(run: &'a Run<'a, 'a>, patches: &'a Patches, val: Val<'a>) -> ValueRef<'a> {
+fn value_ref<'a>(
+    run: &'a OperationRun<'a, 'a>,
+    patches: &'a Patches,
+    val: Val<'a>,
+) -> ValueRef<'a> {
     let change = change_at(patches, &val.path);
     ValueRef {
         run,
@@ -447,7 +460,7 @@ fn value_ref<'a>(run: &'a Run<'a, 'a>, patches: &'a Patches, val: Val<'a>) -> Va
 
 /// A list of the response, to read
 pub struct ListRef<'a> {
-    run: &'a Run<'a, 'a>,
+    run: &'a OperationRun<'a, 'a>,
     patches: &'a Patches,
     /// The list itself, its cell a `Cell::List`
     val: Val<'a>,
@@ -475,7 +488,7 @@ impl<'a> ListRef<'a> {
 }
 
 fn item<'a>(
-    run: &Run<'a, 'a>,
+    run: &OperationRun<'a, 'a>,
     list: &Val<'a>,
     start: u32,
     len: u32,
@@ -497,7 +510,7 @@ fn item<'a>(
 /// A value of the response, to read: a field's value or an item of a list
 #[derive(Clone)]
 pub struct ValueRef<'a> {
-    run: &'a Run<'a, 'a>,
+    run: &'a OperationRun<'a, 'a>,
     patches: &'a Patches,
     val: Val<'a>,
     change: Option<&'a Change>,
@@ -619,7 +632,7 @@ impl<'a> ValueRef<'a> {
 
 /// An object of the response, to read and change
 pub struct ObjectMut<'a> {
-    run: &'a Run<'a, 'a>,
+    run: &'a OperationRun<'a, 'a>,
     edits: &'a mut Edits,
     obj: Obj<'a>,
 }
@@ -691,7 +704,7 @@ impl<'a> ObjectMut<'a> {
 
 /// A list of the response, to read and change its items
 pub struct ListMut<'a> {
-    run: &'a Run<'a, 'a>,
+    run: &'a OperationRun<'a, 'a>,
     edits: &'a mut Edits,
     val: Val<'a>,
     start: u32,
@@ -724,7 +737,7 @@ impl<'a> ListMut<'a> {
 
 /// A value of the response, to read and change: a field's value or an item of a list
 pub struct ValueMut<'a> {
-    run: &'a Run<'a, 'a>,
+    run: &'a OperationRun<'a, 'a>,
     edits: &'a mut Edits,
     val: Val<'a>,
 }

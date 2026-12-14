@@ -1,17 +1,17 @@
 //! Entity reuse: an entity the response already has is copied, not fetched again
 //! (`traffic_shaping.entity_reuse`).
 
-use crate::executor::execution::plan::Run;
+use crate::executor::execution::plan::OperationRun;
 use crate::executor::projection::request::mix_cell;
 use crate::executor::response::storage::Cell;
 use crate::fast_exec::program::{Alias, Reuse};
 
-impl Run<'_, '_> {
+impl OperationRun<'_, '_> {
     /// Indexes the objects at the alias's reuse sources by the fingerprint its targets get. An
     /// object missing a copied field (a condition was off) isn't a source.
     pub(crate) fn index_sources(&mut self, alias: &Alias, reuse: &Reuse) {
-        self.s.sources.clear();
-        let mut found = std::mem::take(&mut self.s.reuse_found);
+        self.buffers.sources.clear();
+        let mut found = std::mem::take(&mut self.buffers.reuse_found);
         for (si, source) in reuse.sources.iter().enumerate() {
             found.clear();
             self.walk(&source.path, &mut found);
@@ -43,12 +43,12 @@ impl Run<'_, '_> {
                 else {
                     continue;
                 };
-                self.s
+                self.buffers
                     .sources
                     .entry(h)
                     .or_insert(((si as u64) << 32) | first as u64);
             }
         }
-        self.s.reuse_found = found;
+        self.buffers.reuse_found = found;
     }
 }

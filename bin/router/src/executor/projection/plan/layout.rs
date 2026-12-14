@@ -33,11 +33,11 @@ impl Layout {
 
 /// A `@defer` fragment in an object: each object it applies to is one deferred part
 pub struct Anchor {
-    /// Index into `Program::blocks`
+    /// Index into `ExecutionProgram::blocks`
     pub block: u32,
     /// The condition the fragment sits under, its own block left out
     pub cond: u32,
-    /// The object types it applies to (`Program::guards`), 0 every type
+    /// The object types it applies to (`ExecutionProgram::guards`), 0 every type
     pub types: u32,
 }
 
@@ -57,7 +57,7 @@ pub struct Entry {
     pub field: u16,
     /// Condition id, 0 always
     pub cond: u32,
-    /// The object types it's written for (`Program::guards`), 0 every type
+    /// The object types it's written for (`ExecutionProgram::guards`), 0 every type
     pub types: u32,
     /// A key written at its first place that holds: the slot that says it's written
     pub dup: u16,

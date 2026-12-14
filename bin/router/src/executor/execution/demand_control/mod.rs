@@ -521,7 +521,7 @@ fn doc_set_plan(
     parent: &str,
     root: bool,
     supergraph_state: &SupergraphState,
-    // name positions of fields taken out (`Program::masked`), sorted
+    // name positions of fields taken out (`ExecutionProgram::masked`), sorted
     masked: &[u32],
 ) -> CompiledSelectionSetActualCostPlan {
     let mut fields: DocFields = Vec::new();

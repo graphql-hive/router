@@ -1,11 +1,11 @@
 //! `@defer` parts. A deferred fragment's fields are layout entries under its block's condition
-//! atom (`Program::blocks`), so the primary part is the usual writer with those atoms off. This
+//! atom (`ExecutionProgram::blocks`), so the primary part is the usual writer with those atoms off. This
 //! writer writes one part: the entries whose innermost block goes out in that part. Objects on
 //! the way that an earlier part sent are walked for what this part adds below them. Each object
 //! a fragment applies to (`Layout::anchors`) is announced as a pending part.
 
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
-use crate::executor::execution::plan::{write_cell_raw, Run};
+use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, NO_DUP};
 use crate::executor::projection::response::{
@@ -13,7 +13,7 @@ use crate::executor::projection::response::{
 };
 use crate::executor::response::graphql_error::{GraphQLError, GraphQLErrorPathSegment as Seg};
 use crate::executor::response::storage::Cell;
-use crate::fast_exec::program::{json_string, Program, DEFER_ATOM, NO_FIELD};
+use crate::fast_exec::program::{json_string, ExecutionProgram, DEFER_ATOM, NO_FIELD};
 use crate::pipeline::trie::{PathIndex, Trie};
 use crate::query_planner::planner::schema::{TypeId, NONE};
 
@@ -64,7 +64,7 @@ pub(crate) struct Written<'p> {
 /// The primary part's `data`
 /// `patches`: what plugins changed in it
 pub(crate) fn primary<'p>(
-    run: &Run<'p, '_>,
+    run: &OperationRun<'p, '_>,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
@@ -109,7 +109,7 @@ fn patch_at<'a>(patches: &'a Patch, path: &[u8]) -> Option<&'a Patch> {
 /// `patches`: what plugins changed in the primary part, from the root. `path`: a buffer for the
 /// writer's path, kept between parts
 pub(crate) fn part<'p>(
-    run: &Run<'p, '_>,
+    run: &OperationRun<'p, '_>,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     at: &Instance,
@@ -181,7 +181,7 @@ enum Status {
 }
 
 struct PartWriter<'r, 'p, 's> {
-    run: &'r Run<'p, 's>,
+    run: &'r OperationRun<'p, 's>,
     /// Fields written as null whatever the run has: authorization's and plugin filters'
     rejected: Option<&'r Trie<'r>>,
     /// The part being written, `NONE` for the primary one
@@ -199,7 +199,12 @@ struct PartWriter<'r, 'p, 's> {
 }
 
 impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
-    fn new(run: &'r Run<'p, 's>, rejected: Option<&'r Trie<'r>>, ctx: u32, path: Vec<u8>) -> Self {
+    fn new(
+        run: &'r OperationRun<'p, 's>,
+        rejected: Option<&'r Trie<'r>>,
+        ctx: u32,
+        path: Vec<u8>,
+    ) -> Self {
         PartWriter {
             run,
             rejected,
@@ -293,12 +298,16 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         if cond == 0 {
             return Some(NONE);
         }
-        let s = &self.run.s;
+        let s = &self.run.buffers;
         if !s.cond_vars[cond as usize] {
             return None;
         }
         let b = self.run.program.cond_block[cond as usize];
-        Some(if b == NONE { NONE } else { s.eff[b as usize] })
+        Some(if b == NONE {
+            NONE
+        } else {
+            s.effective_blocks[b as usize]
+        })
     }
 
     fn status(&self, e: &Entry, ty: TypeId) -> Status {
@@ -316,7 +325,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
     /// The fragments in `l` that make parts nested right in this one
     fn announce(&mut self, l: &Layout, layout: u32, ty: TypeId, first: u32, at: Option<PathIndex>) {
         let program = self.run.program;
-        let s = &self.run.s;
+        let s = &self.run.buffers;
         for a in l.anchors.iter() {
             if a.types != 0 && program.guards[a.types as usize].binary_search(&ty).is_err() {
                 continue;
@@ -325,14 +334,14 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
                 continue;
             }
             let b = a.block;
-            if s.eff[b as usize] != b {
+            if s.effective_blocks[b as usize] != b {
                 continue;
             }
             let parent = program.blocks[b as usize].parent;
             let parent = if parent == NONE {
                 NONE
             } else {
-                s.eff[parent as usize]
+                s.effective_blocks[parent as usize]
             };
             // one per object, even when the fragment shows up twice
             let dup = self.found.iter().any(|i| {
@@ -367,7 +376,7 @@ impl<'r, 'p, 's> PartWriter<'r, 'p, 's> {
         depth: u16,
         out: &mut Vec<u8>,
     ) -> W {
-        let program: &'p crate::fast_exec::program::Program = self.run.program;
+        let program: &'p crate::fast_exec::program::ExecutionProgram = self.run.program;
         let l: &'p Layout = &program.layouts[layout as usize];
         let mark = out.len();
         let found_mark = self.found.len();
@@ -686,7 +695,7 @@ pub(crate) struct Hooks<'h, 'p> {
     /// `None` when a plugin answered instead: then nothing more goes out
     #[allow(clippy::type_complexity)]
     pub(crate) primary: &'h mut (dyn FnMut(
-        &mut Run<'p, 'p>,
+        &mut OperationRun<'p, 'p>,
         Vec<GraphQLError>,
         Vec<u8>,
         bool,
@@ -723,21 +732,21 @@ impl<'a> Incremental<'a> {
     }
 
     /// The part request `r`'s data goes out in
-    fn part_of_request(run: &Run, r: u32) -> u32 {
+    fn part_of_request(run: &OperationRun, r: u32) -> u32 {
         let program = run.program;
         match program.block_requests.iter().find(|p| p.0 == r) {
-            Some(&(_, b)) => run.s.eff[b as usize],
+            Some(&(_, b)) => run.buffers.effective_blocks[b as usize],
             None => NONE,
         }
     }
 
     /// Takes the errors the run collected since the last call, they came with request `last`
-    pub(crate) fn take_errors(&mut self, run: &mut Run, last: Option<u32>) {
-        if run.s.errors.is_empty() {
+    pub(crate) fn take_errors(&mut self, run: &mut OperationRun, last: Option<u32>) {
+        if run.buffers.errors.is_empty() {
             return;
         }
-        let bytes = std::mem::take(&mut run.s.errors);
-        run.s.error_count = 0;
+        let bytes = std::mem::take(&mut run.buffers.errors);
+        run.buffers.error_count = 0;
         let mut array = Vec::with_capacity(bytes.len() + 2);
         array.push(b'[');
         array.extend_from_slice(bytes.strip_prefix(b",").unwrap_or(&bytes));
@@ -751,7 +760,7 @@ impl<'a> Incremental<'a> {
     /// request `last`
     pub(crate) fn take_extensions(
         &mut self,
-        run: &Run,
+        run: &OperationRun,
         last: Option<u32>,
         bodies: &[(bytes::Bytes, u32, u32)],
     ) {
@@ -775,25 +784,25 @@ impl<'a> Incremental<'a> {
     }
 
     /// Per part, whether a request it waits for isn't done
-    fn busy(run: &Run) -> Vec<bool> {
+    fn busy(run: &OperationRun) -> Vec<bool> {
         let program = run.program;
         let mut busy = vec![false; program.blocks.len() + 1];
         let mut deferred = vec![false; program.requests.len()];
         for &(r, b) in program.block_requests.iter() {
             deferred[r as usize] = true;
-            if !run.finished(r) {
-                busy[slot(run.s.eff[b as usize])] = true;
+            if !run.is_request_finished(r) {
+                busy[slot(run.buffers.effective_blocks[b as usize])] = true;
             }
         }
-        busy[0] |=
-            (0..program.requests.len() as u32).any(|r| !deferred[r as usize] && !run.finished(r));
+        busy[0] |= (0..program.requests.len() as u32)
+            .any(|r| !deferred[r as usize] && !run.is_request_finished(r));
         busy
     }
 
     /// The payloads that can go out now, into `out`. True once the last one is out.
     pub(crate) fn step<'p>(
         &mut self,
-        run: &mut Run<'p, 'p>,
+        run: &mut OperationRun<'p, 'p>,
         mut hooks: Option<Hooks<'_, 'p>>,
         out: &mut Vec<Vec<u8>>,
     ) -> bool {
@@ -846,7 +855,7 @@ impl<'a> Incremental<'a> {
     /// The errors waiting for a fragment that can't go out anymore: neither it nor a fragment
     /// it's in has a pending part (its object went null, or wasn't there). They go with the
     /// payload that's being written
-    fn orphans(&mut self, run: &Run) -> Vec<GraphQLError> {
+    fn orphans(&mut self, run: &OperationRun) -> Vec<GraphQLError> {
         let blocks = &run.program.blocks;
         let mut out = Vec::new();
         for b in 0..blocks.len() as u32 {
@@ -879,7 +888,7 @@ impl<'a> Incremental<'a> {
 
     /// How much of `path` part `part`'s selection has, from the object of `layout`: its keys,
     /// list indexes on the way counted
-    fn matched_len(run: &Run, layout: u32, part: u32, path: &[Seg]) -> usize {
+    fn matched_len(run: &OperationRun, layout: u32, part: u32, path: &[Seg]) -> usize {
         let program = run.program;
         let w = PartWriter::new(run, None, part, Vec::new());
         let mut layout = Some(layout);
@@ -908,7 +917,7 @@ impl<'a> Incremental<'a> {
 
     /// How much of `error`'s path pending part `p` has, `None` when the path doesn't go
     /// through its object
-    fn matched(run: &Run, p: &Instance, error: &GraphQLError) -> Option<usize> {
+    fn matched(run: &OperationRun, p: &Instance, error: &GraphQLError) -> Option<usize> {
         let path = error_path(error)?;
         let own = p.path_values();
         let same = |a: &Seg, b: &Seg| match (a, b) {
@@ -925,7 +934,7 @@ impl<'a> Incremental<'a> {
     /// The pending part from `from` on with more of `error`'s path than `floor`
     fn owner(
         &self,
-        run: &Run,
+        run: &OperationRun,
         error: &GraphQLError,
         from: usize,
         floor: usize,
@@ -943,7 +952,7 @@ impl<'a> Incremental<'a> {
 
     fn primary<'p>(
         &mut self,
-        run: &mut Run<'p, 'p>,
+        run: &mut OperationRun<'p, 'p>,
         hooks: Option<&mut Hooks<'_, 'p>>,
     ) -> Option<Vec<u8>> {
         let mut body = b"{\"data\":".to_vec();
@@ -981,7 +990,12 @@ impl<'a> Incremental<'a> {
             .unwrap_or_default()
             .to_vec();
         // more parts come when a fragment is deferred, like the run plans it
-        let has_next = run.s.eff.iter().enumerate().any(|(b, &e)| e == b as u32);
+        let has_next = run
+            .buffers
+            .effective_blocks
+            .iter()
+            .enumerate()
+            .any(|(b, &e)| e == b as u32);
         let (mut errors, members, patches) = (hooks.primary)(run, own, members, has_next)?;
         self.patches = patches;
         let written = primary(run, self.rejected, self.patches.as_ref(), &mut body);
@@ -1008,7 +1022,7 @@ impl<'a> Incremental<'a> {
     /// explains (`own`, the errors still waiting for any part, or a failed request)
     fn null_errors(
         &self,
-        run: &Run,
+        run: &OperationRun,
         found: Vec<Found>,
         own: &[&[GraphQLError]],
     ) -> Vec<GraphQLError> {
@@ -1037,7 +1051,7 @@ impl<'a> Incremental<'a> {
 
     /// Gives errors on fields a pending part delivers to that part, gives back the others with
     /// their paths cut to what this part has
-    fn route(&mut self, run: &Run, errors: Vec<GraphQLError>) -> Vec<GraphQLError> {
+    fn route(&mut self, run: &OperationRun, errors: Vec<GraphQLError>) -> Vec<GraphQLError> {
         let mut own = Vec::new();
         for mut error in errors {
             let floor = error_path(&error).map_or(0, |path| {
@@ -1060,21 +1074,21 @@ impl<'a> Incremental<'a> {
     /// Whether a deferred fragment's fields have more of `error`'s path than the primary
     /// part's: the error goes with a later part. From the selection only, the data isn't
     /// written yet
-    fn later_part_has(run: &Run, error: &GraphQLError) -> bool {
+    fn later_part_has(run: &OperationRun, error: &GraphQLError) -> bool {
         let Some(path) = error_path(error) else {
             return false;
         };
         let root = run.program.root_layout;
         let floor = Self::matched_len(run, root, NONE, path);
-        (0..run.s.eff.len() as u32)
-            .filter(|&b| run.s.eff[b as usize] == b)
+        (0..run.buffers.effective_blocks.len() as u32)
+            .filter(|&b| run.buffers.effective_blocks[b as usize] == b)
             .any(|b| Self::matched_len(run, root, b, path) > floor)
     }
 
     /// The primary part's payload after its `data`
     fn finish_primary(
         &mut self,
-        run: &Run,
+        run: &OperationRun,
         mut body: Vec<u8>,
         errors: &[GraphQLError],
         extensions: &[u8],
@@ -1097,7 +1111,7 @@ impl<'a> Incremental<'a> {
     /// A payload with the parts in `ready`, and the parts they announce
     fn later(
         &mut self,
-        run: &Run,
+        run: &OperationRun,
         ready: Vec<Pending>,
         hooks: Option<&mut Hooks<'_, '_>>,
     ) -> Vec<u8> {
@@ -1263,7 +1277,7 @@ impl<'a> Incremental<'a> {
     /// here: with plugins, the run leaves that to after their hooks, and those don't run now
     pub(crate) fn fail_pending(
         &mut self,
-        program: &Program,
+        program: &ExecutionProgram,
         masking: Option<&ErrorMaskingRuntime>,
         error: &str,
     ) -> Option<Vec<u8>> {
@@ -1331,7 +1345,7 @@ impl Instance {
 
 /// An error's path cut back to what the operation selects, none when not even its first key
 /// is (a response without `@defer`: everything's in one part)
-pub(crate) fn cut_to_selection(run: &Run, error: &mut GraphQLError) {
+pub(crate) fn cut_to_selection(run: &OperationRun, error: &mut GraphQLError) {
     let Some(path) = error_path(error) else {
         return;
     };
@@ -1354,7 +1368,7 @@ fn truncate_path(error: &mut GraphQLError, matched: usize) {
     }
 }
 
-fn write_pending(run: &Run, pending: &[Pending], out: &mut Vec<u8>) {
+fn write_pending(run: &OperationRun, pending: &[Pending], out: &mut Vec<u8>) {
     out.extend_from_slice(b"\"pending\":[");
     for (n, p) in pending.iter().enumerate() {
         if n > 0 {
@@ -1407,7 +1421,7 @@ fn write_null_errors(i: &Instance, errors: &[GraphQLError], out: &mut Vec<u8>) {
     out.extend_from_slice(b"}]");
 }
 
-fn write_label(program: &Program, i: &Instance, out: &mut Vec<u8>) {
+fn write_label(program: &ExecutionProgram, i: &Instance, out: &mut Vec<u8>) {
     if let Some(label) = &program.blocks[i.block as usize].label {
         out.extend_from_slice(b",\"label\":");
         json_string(out, label);

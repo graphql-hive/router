@@ -3,7 +3,7 @@
 //! fetch that failed above it. No subgraph server: bodies are answered by hand.
 
 use bytes::Bytes;
-use hive_router::fast_exec::{Outgoing, Run};
+use hive_router::fast_exec::{OperationRun, PreparedRequest};
 use hive_router::query_planner::planner::{op, plan, print, schema};
 
 const SDL: &str = r#"
@@ -50,12 +50,16 @@ fn run_on(
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, b"{}");
+    let mut run = OperationRun::new(&program, &s, b"{}");
     let mut out = Vec::new();
     while !run.is_done() {
         out.clear();
-        run.ready(&mut out);
-        for Outgoing { request, body } in out.drain(..) {
+        run.prepare_ready_requests(&mut out);
+        for PreparedRequest {
+            request_id: request,
+            body,
+        } in out.drain(..)
+        {
             let sg = &*program.requests[run.request_of(request) as usize].sg_name;
             let entities = String::from_utf8_lossy(&body).contains("_entities");
             match answer(sg, entities) {

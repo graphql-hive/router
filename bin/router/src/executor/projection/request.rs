@@ -1,11 +1,11 @@
 //! Entity representations: what goes into an entity request's `representations`, read from
 //! the store cell by cell, each distinct entity once.
 
-use crate::executor::execution::plan::{write_cell_raw, Run};
+use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::response::storage::{Arena, Cell};
-use crate::fast_exec::program::{Alias, RepField, NO_FIELD};
+use crate::fast_exec::program::{Alias, RepresentationField, NO_FIELD};
 
-impl Run<'_, '_> {
+impl OperationRun<'_, '_> {
     /// Finds the entity targets of an alias and writes their representations into `body`,
     /// each distinct one once. Returns how many it wrote.
     /// `walked`: `found` already holds what this alias's paths lead to.
@@ -16,8 +16,8 @@ impl Run<'_, '_> {
         body: &mut Vec<u8>,
         targets: &mut Vec<(u32, u32)>,
     ) -> u32 {
-        self.s.seen.clear();
-        let mut found = std::mem::take(&mut self.s.found);
+        self.buffers.seen.clear();
+        let mut found = std::mem::take(&mut self.buffers.found);
         if !walked {
             found.clear();
             for path in alias.paths.iter() {
@@ -27,7 +27,7 @@ impl Run<'_, '_> {
         let mut count = 0u32;
         let typename = self.program.classes[alias.class as usize].typename;
         // never once something failed: what's in the response may be missing or partial
-        let reuse = alias.reuse.as_deref().filter(|_| !self.s.failed);
+        let reuse = alias.reuse.as_deref().filter(|_| !self.buffers.failed);
         if let Some(reuse) = reuse {
             self.index_sources(alias, reuse);
         }
@@ -48,7 +48,7 @@ impl Run<'_, '_> {
                 continue;
             };
             let rep = &alias.reps[r];
-            if !self.holds(&rep.when) {
+            if !self.conditions_met(&rep.when) {
                 continue; // everything its type is asked here is switched off
             }
             // a duplicate is found by a hash of its cells, before writing anything
@@ -61,7 +61,7 @@ impl Run<'_, '_> {
                 continue;
             };
             if let Some(reuse) = reuse {
-                if let Some(&at) = self.s.sources.get(&h) {
+                if let Some(&at) = self.buffers.sources.get(&h) {
                     let source = &reuse.sources[(at >> 32) as usize];
                     let from = at as u32;
                     for (&to, &cell) in reuse.copy.iter().zip(source.copy.iter()) {
@@ -71,7 +71,7 @@ impl Run<'_, '_> {
                     continue;
                 }
             }
-            if let Some(&idx) = self.s.seen.get(&h) {
+            if let Some(&idx) = self.buffers.seen.get(&h) {
                 targets.push((first, idx));
                 continue;
             }
@@ -98,26 +98,26 @@ impl Run<'_, '_> {
                 continue;
             }
             body.push(b'}');
-            self.s.seen.insert(h, count);
+            self.buffers.seen.insert(h, count);
             targets.push((first, count));
             count += 1;
         }
-        self.s.found = found;
+        self.buffers.found = found;
         count
     }
 
     /// The value of rep field `f` in the object at `first`: its own cell, else the first of
-    /// its aliased ones that's there (`RepField::alts`).
+    /// its aliased ones that's there (`RepresentationField::fallback_cells`).
     #[inline]
-    pub(crate) fn rep_cell(&self, f: &RepField, first: u32) -> Cell {
+    pub(crate) fn rep_cell(&self, f: &RepresentationField, first: u32) -> Cell {
         if f.field == NO_FIELD {
             return Cell::Missing;
         }
         let cell = self.arena.cells[(first + f.field as u32) as usize];
-        if cell != Cell::Missing || f.alts.is_empty() {
+        if cell != Cell::Missing || f.fallback_cells.is_empty() {
             return cell;
         }
-        f.alts
+        f.fallback_cells
             .iter()
             .map(|&a| self.arena.cells[(first + a as u32) as usize])
             .find(|c| *c != Cell::Missing)
@@ -128,7 +128,7 @@ impl Run<'_, '_> {
     /// goes as `null`, the subgraph decides what that finds.
     pub(crate) fn write_fields(
         &self,
-        fields: &[RepField],
+        fields: &[RepresentationField],
         first: u32,
         body: &mut Vec<u8>,
         comma: bool,
@@ -143,7 +143,7 @@ impl Run<'_, '_> {
                 body.push(b',');
             }
             comma = true;
-            body.extend_from_slice(&f.out);
+            body.extend_from_slice(&f.json_key);
             if !self.write_rep_value(f, cell, body) {
                 return false;
             }
@@ -151,7 +151,12 @@ impl Run<'_, '_> {
         true
     }
 
-    pub(crate) fn write_rep_value(&self, f: &RepField, cell: Cell, body: &mut Vec<u8>) -> bool {
+    pub(crate) fn write_rep_value(
+        &self,
+        f: &RepresentationField,
+        cell: Cell,
+        body: &mut Vec<u8>,
+    ) -> bool {
         match cell {
             Cell::Object { class, first } if !f.fields.is_empty() || f.typename => {
                 body.push(b'{');
@@ -208,7 +213,12 @@ impl Run<'_, '_> {
 
     /// A hash of what `write_fields` writes for these fields, without writing it, mixed into
     /// `h`. `None` where `write_fields` fails.
-    pub(crate) fn fingerprint(&self, fields: &[RepField], first: u32, mut h: u64) -> Option<u64> {
+    pub(crate) fn fingerprint(
+        &self,
+        fields: &[RepresentationField],
+        first: u32,
+        mut h: u64,
+    ) -> Option<u64> {
         for f in fields {
             let cell = self.rep_cell(f, first);
             if cell == Cell::Missing && !f.nullable {
@@ -220,7 +230,12 @@ impl Run<'_, '_> {
     }
 
     /// `fingerprint` of what `write_rep_value` writes
-    pub(crate) fn fingerprint_value(&self, f: &RepField, cell: Cell, h: u64) -> Option<u64> {
+    pub(crate) fn fingerprint_value(
+        &self,
+        f: &RepresentationField,
+        cell: Cell,
+        h: u64,
+    ) -> Option<u64> {
         match cell {
             Cell::Object { class, first } if !f.fields.is_empty() || f.typename => {
                 let tn_field = self.program.classes[class as usize].typename;

@@ -6,7 +6,7 @@ use tracing::Instrument;
 use crate::executor::execution::client_request_details::ClientRequestDetails;
 use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
-use crate::executor::execution::plan::Run;
+use crate::executor::execution::plan::OperationRun;
 use crate::executor::execution::plan::{
     defer_query_plan, run_query_plan, subscribe_query_plan, subscription_request,
     CoerceVariablesPayload, DeferRun, Executed, PlanExecutionOutput, QueryPlanExecutionResult,
@@ -46,7 +46,7 @@ use tracing::warn;
 pub static EXPOSE_QUERY_PLAN_HEADER: HeaderName = HeaderName::from_static("hive-expose-query-plan");
 
 pub struct PlannedRequest<'req> {
-    pub program: Arc<crate::fast_exec::Program>,
+    pub program: Arc<crate::fast_exec::ExecutionProgram>,
     pub variable_payload: Arc<CoerceVariablesPayload>,
     pub client_request_details: Arc<ClientRequestDetails<'req>>,
     pub connection_fingerprint: Option<ConnectionFingerprint>,
@@ -431,7 +431,7 @@ pub async fn execute_plan<'exec>(
                         .as_ref()
                         .map(|(_, errors)| errors.clone())
                         .unwrap_or_default();
-                    if !executed.run.s.errors.is_empty() || !errors.is_empty() {
+                    if !executed.run.buffers.errors.is_empty() || !errors.is_empty() {
                         errors.extend(run_errors(&executed.run));
                         record(&errors);
                         if let Some(masking) = masking {
@@ -574,7 +574,7 @@ pub(crate) fn defer_end_hooks<'exec>(
     callbacks: Vec<OnExecuteEndCallback<'exec>>,
     mut extensions: HashMap<String, sonic_rs::Value>,
     masking: Option<&ErrorMaskingRuntime>,
-    run: &mut Run<'exec, 'exec>,
+    run: &mut OperationRun<'exec, 'exec>,
     rejected: Option<&'exec Trie<'exec>>,
     errors: Vec<GraphQLError>,
     members: &[u8],
@@ -593,7 +593,7 @@ pub(crate) fn defer_end_hooks<'exec>(
     if !callbacks.is_empty() {
         let size = run.arena.bodies.iter().map(|b| b.len()).sum();
         // plugins get the run itself, an empty one stands in until they give it back
-        let taken = std::mem::replace(run, run.hollow());
+        let taken = std::mem::replace(run, run.empty_placeholder());
         let mut payload = OnExecuteEndHookPayload {
             data: ResponseData::new(taken, rejected),
             errors,
@@ -666,7 +666,7 @@ pub(crate) fn segments(paths: &[Vec<RejectedSegment>]) -> Vec<Vec<PathSegment<'_
 
 /// `errors` before the run's own, masked as configured
 fn prepend_errors(
-    run: &mut crate::executor::execution::plan::Run<'_, '_>,
+    run: &mut crate::executor::execution::plan::OperationRun<'_, '_>,
     errors: &[GraphQLError],
     masking: Option<&ErrorMaskingRuntime>,
 ) {
@@ -684,12 +684,12 @@ fn prepend_errors(
         }
         let _ = sonic_rs::to_writer(&mut out, &error);
     }
-    if !run.s.errors.is_empty() {
+    if !run.buffers.errors.is_empty() {
         out.push(b',');
-        out.extend_from_slice(&run.s.errors);
+        out.extend_from_slice(&run.buffers.errors);
     }
-    run.s.errors = out;
-    run.s.error_count += errors.len();
+    run.buffers.errors = out;
+    run.buffers.error_count += errors.len();
 }
 
 /// The run's errors and extensions go to the plugins with the start hooks' ones, the end hooks
@@ -769,20 +769,20 @@ fn finish_with_plugins<'exec>(
 }
 
 /// The errors the run collected (comma-separated JSON objects), parsed
-fn run_errors(run: &Run<'_, '_>) -> Vec<GraphQLError> {
-    if run.s.errors.is_empty() {
+fn run_errors(run: &OperationRun<'_, '_>) -> Vec<GraphQLError> {
+    if run.buffers.errors.is_empty() {
         return Vec::new();
     }
-    let mut list = Vec::with_capacity(run.s.errors.len() + 2);
+    let mut list = Vec::with_capacity(run.buffers.errors.len() + 2);
     list.push(b'[');
-    list.extend_from_slice(&run.s.errors);
+    list.extend_from_slice(&run.buffers.errors);
     list.push(b']');
     sonic_rs::from_slice(&list).unwrap_or_default()
 }
 
 /// The errors the writer writes
-fn set_run_errors(run: &mut Run<'_, '_>, errors: &[GraphQLError]) {
-    let s = &mut run.s;
+fn set_run_errors(run: &mut OperationRun<'_, '_>, errors: &[GraphQLError]) {
+    let s = &mut run.buffers;
     s.errors.clear();
     for (i, error) in errors.iter().enumerate() {
         if i > 0 {
@@ -829,7 +829,7 @@ pub(crate) fn plugin_errors(
 }
 
 /// The root's introspection fields, resolved from the consumer schema, as a body
-/// `Run::answer_root` takes: `{"data":{…}}` with only those keys
+/// `OperationRun::answer_root` takes: `{"data":{…}}` with only those keys
 pub(crate) fn introspection_body(
     payload: &GraphQLNormalizationPayload,
     supergraph: &SelectedSupergraph,

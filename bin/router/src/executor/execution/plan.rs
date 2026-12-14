@@ -1,6 +1,7 @@
 //! Running a program for one client request. Synchronous: the caller sends the requests
-//! `ready` gives it and hands each body back to `complete`, so the same code runs under the
-//! router's transport, in benches and in tests. `execute_query_plan` is that transport.
+//! `prepare_ready_requests` gives it and hands each body back to `complete`, so the same code
+//! runs under the router's transport, in benches and in tests. `execute_query_plan` is that
+//! transport.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
@@ -47,8 +48,8 @@ use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::executor::response::subgraph_response::{self as parse, parse_body};
 use crate::executor::response::value::Value;
 use crate::fast_exec::program::{
-    Alias, CtxVar, Path, Program, RequestKind, Step, TypeSplit, When, DEFER_ATOM, GROUP_WAVES,
-    NO_CLASS, NO_FIELD, NO_SET,
+    Alias, CtxVar, ExecutionProgram, Path, RequestKind, RunConditions, Step, TypeSplit, DEFER_ATOM,
+    GROUP_WAVES, NO_CLASS, NO_FIELD, NO_SET,
 };
 use crate::pipeline::error::PipelineError;
 use crate::query_planner::fast::PlannerSchemas;
@@ -170,13 +171,13 @@ struct Part {
 }
 
 /// A subgraph request to send
-pub struct Outgoing {
-    pub request: u32,
+pub struct PreparedRequest {
+    pub request_id: u32,
     pub body: Vec<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
+enum RequestState {
     Waiting,
     Sent,
     Done,
@@ -203,21 +204,21 @@ pub enum Completion {
     Invalid,
 }
 
-pub struct Run<'p, 's> {
-    pub(crate) program: &'p Program,
+pub struct OperationRun<'p, 's> {
+    pub(crate) program: &'p ExecutionProgram,
     pub(crate) schema: &'p Schema<'s>,
     pub(crate) arena: Arena,
     /// Client variables JSON
     variables: &'p [u8],
     pub(crate) root: Cell,
-    left: usize,
+    remaining_requests: usize,
     /// Everything else a run needs, kept with the pooled arena so a run allocates nothing
-    pub(crate) s: Scratch,
+    pub(crate) buffers: RunBuffers,
 }
 
 /// The per-run buffers, pooled with the arena.
 #[derive(Default)]
-pub struct Scratch {
+pub struct RunBuffers {
     /// Where each variable's value is in the client's variables
     var_spans: Vec<Option<(u32, u32)>>,
     values: Vec<bool>,
@@ -226,8 +227,8 @@ pub struct Scratch {
     pub(crate) cond_vars: Vec<bool>,
     /// `@defer` only: per block, the part its fields go out in (itself, or for a block not
     /// deferred its parent's, `NONE` for the primary part)
-    pub(crate) eff: Vec<u32>,
-    state: Vec<State>,
+    pub(crate) effective_blocks: Vec<u32>,
+    state: Vec<RequestState>,
     /// A mutation field made `data` null, nothing more is sent
     stopped: bool,
     /// unfinished dependencies per request
@@ -257,13 +258,13 @@ pub struct Scratch {
     next: Vec<Cell>,
 }
 
-impl Scratch {
+impl RunBuffers {
     pub fn clear(&mut self) {
         self.var_spans.clear();
         self.values.clear();
         self.cond_ok.clear();
         self.cond_vars.clear();
-        self.eff.clear();
+        self.effective_blocks.clear();
         self.state.clear();
         self.stopped = false;
         self.waiting_on.clear();
@@ -282,28 +283,28 @@ impl Scratch {
         self.next.clear();
     }
 
-    pub fn kept_bytes(&self) -> usize {
+    pub fn estimated_retained_bytes(&self) -> usize {
         self.errors.capacity()
             + (self.found.capacity() + self.frontier.capacity() + self.next.capacity()) * 16
     }
 }
 
-impl<'p, 's> Run<'p, 's> {
+impl<'p, 's> OperationRun<'p, 's> {
     /// An empty run to leave in this one's place while plugins have it. Allocates nothing.
-    pub(crate) fn hollow(&self) -> Self {
-        Run {
+    pub(crate) fn empty_placeholder(&self) -> Self {
+        OperationRun {
             program: self.program,
             schema: self.schema,
             arena: Arena::default(),
             variables: self.variables,
             root: Cell::Missing,
-            left: 0,
-            s: Scratch::default(),
+            remaining_requests: 0,
+            buffers: RunBuffers::default(),
         }
     }
 
     /// `variables`: the client's `variables` JSON object (or empty).
-    pub fn new(program: &'p Program, schema: &'p Schema<'s>, variables: &'p [u8]) -> Self {
+    pub fn new(program: &'p ExecutionProgram, schema: &'p Schema<'s>, variables: &'p [u8]) -> Self {
         let n = program.requests.len();
         let mut arena = Arena::take();
         let mut s = std::mem::take(&mut arena.run);
@@ -313,21 +314,21 @@ impl<'p, 's> Run<'p, 's> {
         );
         s.var_spans.resize(program.vars.len(), None);
         s.cond_ok.resize(program.conds.len(), true);
-        s.state.resize(n, State::Waiting);
+        s.state.resize(n, RequestState::Waiting);
         s.parts_left.resize(n, 1);
         s.waiting_on
             .extend(program.requests.iter().map(|r| r.deps.len() as u32));
         if s.targets.len() < n {
             s.targets.resize_with(n, Vec::new);
         }
-        let mut run = Run {
+        let mut run = OperationRun {
             program,
             schema,
             arena,
             variables,
             root: Cell::Missing,
-            left: n,
-            s,
+            remaining_requests: n,
+            buffers: s,
         };
         run.read_variables();
         run
@@ -337,20 +338,20 @@ impl<'p, 's> Run<'p, 's> {
     /// condition it works out. `None` when the client didn't send it.
     fn var_value(&self, v: u16) -> Option<&'p [u8]> {
         if self.program.vars[v as usize].none_of.is_some() {
-            return Some(if self.s.values[v as usize] {
+            return Some(if self.buffers.values[v as usize] {
                 b"true"
             } else {
                 b"false"
             });
         }
-        let (a, b) = self.s.var_spans[v as usize]?;
+        let (a, b) = self.buffers.var_spans[v as usize]?;
         Some(&self.variables[a as usize..b as usize])
     }
 
     fn read_variables(&mut self) {
         if !self.variables.is_empty() {
             let vars = &self.program.vars;
-            let spans = &mut self.s.var_spans;
+            let spans = &mut self.buffers.var_spans;
             parse::object_entries(self.variables, |key, start, end| {
                 if let Some(i) = vars.iter().position(|v| v.name.as_bytes() == key) {
                     spans[i] = Some((start, end));
@@ -358,7 +359,7 @@ impl<'p, 's> Run<'p, 's> {
             });
         }
         let variables = self.variables;
-        let s = &mut self.s;
+        let s = &mut self.buffers;
         s.values.extend(
             self.program
                 .vars
@@ -378,7 +379,7 @@ impl<'p, 's> Run<'p, 's> {
             }
         }
         if !self.program.blocks.is_empty() {
-            return self.read_blocks();
+            return self.resolve_defer_blocks();
         }
         for (i, atoms) in self.program.conds.iter().enumerate() {
             s.cond_ok[i] = atoms.iter().all(|&(v, want)| s.values[v as usize] == want);
@@ -388,8 +389,8 @@ impl<'p, 's> Run<'p, 's> {
     /// Conditions with `@defer` blocks: a block's atom holds where its fields go out in the
     /// primary part
     #[cold]
-    fn read_blocks(&mut self) {
-        let s = &mut self.s;
+    fn resolve_defer_blocks(&mut self) {
+        let s = &mut self.buffers;
         let variables = self.variables;
         for (i, b) in self.program.blocks.iter().enumerate() {
             // `if` is true unless the variable says false
@@ -397,14 +398,14 @@ impl<'p, 's> Run<'p, 's> {
                 Some((a, z)) => &variables[a as usize..z as usize] != b"false",
                 None => self.program.vars[v as usize].default_bool != Some(false),
             });
-            let eff = if deferred {
+            let effective_block = if deferred {
                 i as u32
             } else if b.parent == NONE {
                 NONE
             } else {
-                s.eff[b.parent as usize]
+                s.effective_blocks[b.parent as usize]
             };
-            s.eff.push(eff);
+            s.effective_blocks.push(effective_block);
         }
         s.cond_vars.resize(self.program.conds.len(), true);
         for (i, atoms) in self.program.conds.iter().enumerate() {
@@ -412,7 +413,7 @@ impl<'p, 's> Run<'p, 's> {
             let mut primary = true;
             for &(v, want) in atoms.iter() {
                 if v >= DEFER_ATOM {
-                    primary &= s.eff[(v - DEFER_ATOM) as usize] == NONE;
+                    primary &= s.effective_blocks[(v - DEFER_ATOM) as usize] == NONE;
                 } else {
                     vars &= s.values[v as usize] == want;
                 }
@@ -423,27 +424,30 @@ impl<'p, 's> Run<'p, 's> {
     }
 
     /// Request `i` is done: answered, failed or skipped
-    pub(crate) fn finished(&self, i: u32) -> bool {
-        matches!(self.s.state[i as usize], State::Done | State::Skipped)
+    pub(crate) fn is_request_finished(&self, i: u32) -> bool {
+        matches!(
+            self.buffers.state[i as usize],
+            RequestState::Done | RequestState::Skipped
+        )
     }
 
-    pub(crate) fn holds(&self, when: &When) -> bool {
+    pub(crate) fn conditions_met(&self, when: &RunConditions) -> bool {
         match when {
             None => true,
-            Some(ids) => ids.iter().any(|&c| self.s.cond_ok[c as usize]),
+            Some(ids) => ids.iter().any(|&c| self.buffers.cond_ok[c as usize]),
         }
     }
 
     pub fn is_done(&self) -> bool {
-        self.left == 0
+        self.remaining_requests == 0
     }
 
     /// The requests that can go now, with their bodies. Requests with nothing to send are
     /// finished on the spot (and may make more ready).
-    pub fn ready(&mut self, out: &mut Vec<Outgoing>) {
+    pub fn prepare_ready_requests(&mut self, out: &mut Vec<PreparedRequest>) {
         let mut i = 0;
-        while i < self.s.state.len() {
-            if self.s.state[i] != State::Waiting || self.s.waiting_on[i] != 0 {
+        while i < self.buffers.state.len() {
+            if self.buffers.state[i] != RequestState::Waiting || self.buffers.waiting_on[i] != 0 {
                 i += 1;
                 continue;
             }
@@ -451,19 +455,19 @@ impl<'p, 's> Run<'p, 's> {
             let next_field = self.program.mutation
                 && !self.program.requests[i].root_cells.is_empty()
                 && !self.program.requests[i].deps.is_empty();
-            if next_field && !self.s.stopped {
+            if next_field && !self.buffers.stopped {
                 // the fields so far are final once everything not after this one is in
                 if self.others_pending(i) {
                     i += 1;
                     continue;
                 }
                 if self.data_is_null() {
-                    self.s.stopped = true;
+                    self.buffers.stopped = true;
                 }
             }
-            if !self.s.stopped && self.in_parts(i) {
+            if !self.buffers.stopped && self.in_parts(i) {
                 if self.prepare_parts(i as u32, out) {
-                    self.s.state[i] = State::Sent;
+                    self.buffers.state[i] = RequestState::Sent;
                     i += 1;
                 } else {
                     self.finish_request(i as u32);
@@ -471,16 +475,16 @@ impl<'p, 's> Run<'p, 's> {
                 }
                 continue;
             }
-            let body = if self.s.stopped {
+            let body = if self.buffers.stopped {
                 None
             } else {
                 self.prepare(i as u32)
             };
             match body {
                 Some(body) => {
-                    self.s.state[i] = State::Sent;
-                    out.push(Outgoing {
-                        request: i as u32,
+                    self.buffers.state[i] = RequestState::Sent;
+                    out.push(PreparedRequest {
+                        request_id: i as u32,
                         body,
                     });
                     i += 1;
@@ -510,37 +514,40 @@ impl<'p, 's> Run<'p, 's> {
                 }
             }
         }
-        (0..requests.len())
-            .any(|j| !after[j] && matches!(self.s.state[j], State::Waiting | State::Sent))
+        (0..requests.len()).any(|j| {
+            !after[j]
+                && matches!(
+                    self.buffers.state[j],
+                    RequestState::Waiting | RequestState::Sent
+                )
+        })
     }
 
     /// Whether the mutation fields done so far make `data` null
     fn data_is_null(&self) -> bool {
         // a null with no error is a subgraph breaking its schema, not a failed field: the
         // fields after it still run
-        if !self.program.mutation || self.s.errors.is_empty() {
+        if !self.program.mutation || self.buffers.errors.is_empty() {
             return false;
         }
         let done = |cell: u16| {
-            self.program
-                .requests
-                .iter()
-                .enumerate()
-                .any(|(j, r)| self.s.state[j] == State::Done && r.root_cells.contains(&cell))
+            self.program.requests.iter().enumerate().any(|(j, r)| {
+                self.buffers.state[j] == RequestState::Done && r.root_cells.contains(&cell)
+            })
         };
         crate::executor::projection::response::root_is_null(self, done)
     }
 
     fn finish_request(&mut self, i: u32) {
-        let state = &mut self.s.state[i as usize];
-        *state = if *state == State::Sent {
-            State::Done
+        let state = &mut self.buffers.state[i as usize];
+        *state = if *state == RequestState::Sent {
+            RequestState::Done
         } else {
-            State::Skipped
+            RequestState::Skipped
         };
-        self.left -= 1;
+        self.remaining_requests -= 1;
         for &j in self.program.requests[i as usize].dependents.iter() {
-            self.s.waiting_on[j as usize] -= 1;
+            self.buffers.waiting_on[j as usize] -= 1;
         }
     }
 
@@ -548,23 +555,23 @@ impl<'p, 's> Run<'p, 's> {
     fn prepare(&mut self, i: u32) -> Option<Vec<u8>> {
         let program = self.program;
         let r = &program.requests[i as usize];
-        if !self.holds(&r.when) {
+        if !self.conditions_met(&r.when) {
             return None;
         }
         // a query merged in at a path goes only when there's something at that path
         if let RequestKind::Query(path) = &r.kind {
-            let mut found = std::mem::take(&mut self.s.found);
+            let mut found = std::mem::take(&mut self.buffers.found);
             found.clear();
             self.walk(path, &mut found);
             let none = found.is_empty();
-            self.s.found = found;
+            self.buffers.found = found;
             if none {
                 return None;
             }
         }
-        let hint = r.body_hint.load(std::sync::atomic::Ordering::Relaxed) as usize;
-        let mut body = Vec::with_capacity(hint.max(r.head.len()) + 64);
-        body.extend_from_slice(&r.head);
+        let hint = r.last_body_size.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let mut body = Vec::with_capacity(hint.max(r.body_prefix.len()) + 64);
+        body.extend_from_slice(&r.body_prefix);
         let mut comma = false;
         for &v in r.vars.iter() {
             let Some(value) = self.var_value(v) else {
@@ -578,7 +585,7 @@ impl<'p, 's> Run<'p, 's> {
             body.extend_from_slice(value);
         }
         if let RequestKind::Entities(aliases) = &r.kind {
-            let mut targets = std::mem::take(&mut self.s.targets[i as usize]);
+            let mut targets = std::mem::take(&mut self.buffers.targets[i as usize]);
             targets.resize_with(aliases.len(), Vec::new);
             let mut any = false;
             // the alias whose walk is in `found`: aliases of one request often walk the same
@@ -595,7 +602,7 @@ impl<'p, 's> Run<'p, 's> {
                 comma = true;
                 body.extend_from_slice(&alias.var_key);
                 body.push(b'[');
-                if self.holds(&alias.when) {
+                if self.conditions_met(&alias.when) {
                     let same = walked.is_some_and(|w| w.paths == alias.paths);
                     walked = Some(alias);
                     if self.collect(alias, same, &mut body, &mut t) > 0 {
@@ -605,7 +612,7 @@ impl<'p, 's> Run<'p, 's> {
                 body.push(b']');
                 targets[a] = t;
             }
-            self.s.targets[i as usize] = targets;
+            self.buffers.targets[i as usize] = targets;
             if !any {
                 return None;
             }
@@ -617,7 +624,7 @@ impl<'p, 's> Run<'p, 's> {
         } else {
             body.extend_from_slice(b"}}");
         }
-        r.body_hint
+        r.last_body_size
             .store(body.len() as u32, std::sync::atomic::Ordering::Relaxed);
         Some(body)
     }
@@ -654,7 +661,7 @@ impl<'p, 's> Run<'p, 's> {
         } else {
             wave * aliases.len() + a
         };
-        let targets = self.s.targets.get(request as usize)?.get(at)?;
+        let targets = self.buffers.targets.get(request as usize)?.get(at)?;
         let alias_paths = &aliases.get(a)?.paths;
         // an object can sit at several places too: merged duplicates share what's under them
         let mut objects: Vec<u32> = (targets.iter().filter(|t| t.1 == index))
@@ -743,8 +750,8 @@ impl<'p, 's> Run<'p, 's> {
 
     /// The objects at the end of `path`, lists flattened, into `out`.
     pub(crate) fn walk(&mut self, path: &Path, out: &mut Vec<Cell>) {
-        let mut frontier = std::mem::take(&mut self.s.frontier);
-        let mut next = std::mem::take(&mut self.s.next);
+        let mut frontier = std::mem::take(&mut self.buffers.frontier);
+        let mut next = std::mem::take(&mut self.buffers.next);
         frontier.clear();
         frontier.push(self.root);
         for step in path.iter() {
@@ -763,8 +770,8 @@ impl<'p, 's> Run<'p, 's> {
         for &cell in &frontier {
             flatten(&self.arena, cell, out);
         }
-        self.s.frontier = frontier;
-        self.s.next = next;
+        self.buffers.frontier = frontier;
+        self.buffers.next = next;
     }
 
     fn step(&self, cell: Cell, on: u32, field: u16, out: &mut Vec<Cell>) {
@@ -883,7 +890,7 @@ impl<'p, 's> Run<'p, 's> {
 
     /// The objects entity request `i` was sent for (where their cells start)
     pub(crate) fn target_objects(&self, i: u32) -> impl Iterator<Item = u32> + '_ {
-        self.s
+        self.buffers
             .targets
             .get(i as usize)
             .into_iter()
@@ -894,12 +901,12 @@ impl<'p, 's> Run<'p, 's> {
 
     /// Request `i` failed, or sent an error the router couldn't place
     pub(crate) fn request_failed(&mut self, i: u32) {
-        if !self.s.failed_requests.contains(&i) {
-            self.s.failed_requests.push(i);
+        if !self.buffers.failed_requests.contains(&i) {
+            self.buffers.failed_requests.push(i);
         }
     }
 
-    /// The request an `Outgoing::request` ticket is for. Requests sent in parts (one per
+    /// The request an `PreparedRequest::request_id` ticket is for. Requests sent in parts (one per
     /// group of @fromContext values) get one ticket per part.
     pub fn request_of(&self, ticket: u32) -> u32 {
         self.part_of(ticket).0
@@ -910,11 +917,11 @@ impl<'p, 's> Run<'p, 's> {
         if ticket < n {
             return (ticket, 0);
         }
-        self.s.parts[(ticket - n) as usize]
+        self.buffers.parts[(ticket - n) as usize]
     }
 
     fn finish_part(&mut self, i: u32) {
-        let left = &mut self.s.parts_left[i as usize];
+        let left = &mut self.buffers.parts_left[i as usize];
         *left -= 1;
         if *left == 0 {
             self.finish_request(i);
@@ -935,13 +942,13 @@ impl<'p, 's> Run<'p, 's> {
     /// nothing to send.
     #[cold]
     #[inline(never)]
-    fn prepare_parts(&mut self, i: u32, out: &mut Vec<Outgoing>) -> bool {
+    fn prepare_parts(&mut self, i: u32, out: &mut Vec<PreparedRequest>) -> bool {
         let program = self.program;
         let r = &program.requests[i as usize];
         let (RequestKind::Entities(aliases), Some(ctx)) = (&r.kind, &r.ctx) else {
             return false;
         };
-        if !self.holds(&r.when) {
+        if !self.conditions_met(&r.when) {
             return false;
         }
         let by_type = &ctx.by_type[..];
@@ -975,7 +982,7 @@ impl<'p, 's> Run<'p, 's> {
         while w0 < waves {
             let n = per_request.min(waves - w0);
             let mut vars = client.clone();
-            let mut head = &r.head[..];
+            let mut head = &r.body_prefix[..];
             for w in w0..w0 + n {
                 let suffix = (n > 1).then_some(w - w0);
                 for (a, alias) in aliases.iter().enumerate() {
@@ -1016,13 +1023,13 @@ impl<'p, 's> Run<'p, 's> {
                 targets[w * n_aliases + a] = part.targets;
             }
         }
-        self.s.targets[i as usize] = targets;
-        self.s.parts_left[i as usize] = sends.len() as u32;
+        self.buffers.targets[i as usize] = targets;
+        self.buffers.parts_left[i as usize] = sends.len() as u32;
         let n = program.requests.len() as u32;
         for (group, body) in sends {
-            self.s.parts.push((i, group));
-            out.push(Outgoing {
-                request: n + self.s.parts.len() as u32 - 1,
+            self.buffers.parts.push((i, group));
+            out.push(PreparedRequest {
+                request_id: n + self.buffers.parts.len() as u32 - 1,
                 body,
             });
         }
@@ -1032,7 +1039,7 @@ impl<'p, 's> Run<'p, 's> {
     /// The entities of `alias` grouped by their @fromContext values, in first-seen order;
     /// none when it doesn't run.
     fn ctx_groups(&mut self, alias: &Alias, by_type: &[TypeSplit]) -> Vec<Part> {
-        if !self.holds(&alias.when) {
+        if !self.conditions_met(&alias.when) {
             return Vec::new();
         }
         // the entities with their ancestors
@@ -1138,7 +1145,7 @@ impl<'p, 's> Run<'p, 's> {
             None => None,
         }?;
         let rep = &alias.reps[r];
-        if !self.holds(&rep.when) {
+        if !self.conditions_met(&rep.when) {
             return None;
         }
         let tn = match typename {
@@ -1272,12 +1279,12 @@ impl<'p, 's> Run<'p, 's> {
 
     /// Adds an error, a JSON object the caller wrote.
     pub fn error(&mut self, error: &[u8]) {
-        if !self.s.errors.is_empty() {
-            self.s.errors.push(b',');
+        if !self.buffers.errors.is_empty() {
+            self.buffers.errors.push(b',');
         }
-        self.s.errors.extend_from_slice(error);
-        self.s.error_count += 1;
-        self.s.failed = true;
+        self.buffers.errors.extend_from_slice(error);
+        self.buffers.error_count += 1;
+        self.buffers.failed = true;
     }
 
     fn merge(&mut self, i: u32, group: u32, data: Cell) {
@@ -1298,13 +1305,13 @@ impl<'p, 's> Run<'p, 's> {
                 }
             }
             RequestKind::Query(path) => {
-                let mut found = std::mem::take(&mut self.s.found);
+                let mut found = std::mem::take(&mut self.buffers.found);
                 found.clear();
                 self.walk(path, &mut found);
                 for &cell in &found {
                     let _ = self.arena.merge(&program.widths, cell, data);
                 }
-                self.s.found = found;
+                self.buffers.found = found;
             }
             RequestKind::Entities(aliases) => {
                 // with @fromContext values the targets are per wave and alias, see
@@ -1322,7 +1329,7 @@ impl<'p, 's> Run<'p, 's> {
                     } else {
                         a
                     };
-                    let Some(targets) = self.s.targets[i as usize].get(at) else {
+                    let Some(targets) = self.buffers.targets[i as usize].get(at) else {
                         continue;
                     };
                     let field = if copies > 1 {
@@ -1354,18 +1361,18 @@ impl<'p, 's> Run<'p, 's> {
 
     fn add_error(&mut self, i: u32, message: &str) {
         let sg = &self.program.requests[i as usize].sg_name;
-        if !self.s.errors.is_empty() {
-            self.s.errors.push(b',');
+        if !self.buffers.errors.is_empty() {
+            self.buffers.errors.push(b',');
         }
-        self.s.error_count += 1;
-        self.s.failed = true;
-        self.s.errors.extend_from_slice(b"{\"message\":");
-        crate::fast_exec::program::json_string(&mut self.s.errors, message);
-        self.s.errors.extend_from_slice(
+        self.buffers.error_count += 1;
+        self.buffers.failed = true;
+        self.buffers.errors.extend_from_slice(b"{\"message\":");
+        crate::fast_exec::program::json_string(&mut self.buffers.errors, message);
+        self.buffers.errors.extend_from_slice(
             b",\"extensions\":{\"code\":\"SUBGRAPH_REQUEST_FAILURE\",\"serviceName\":",
         );
-        crate::fast_exec::program::json_string(&mut self.s.errors, sg);
-        self.s.errors.extend_from_slice(b"}}");
+        crate::fast_exec::program::json_string(&mut self.buffers.errors, sg);
+        self.buffers.errors.extend_from_slice(b"}}");
     }
 
     /// Writes the client response and gives the arena back.
@@ -1411,7 +1418,7 @@ impl<'p, 's> Run<'p, 's> {
             .output_hint
             .store(out.len() as u32, std::sync::atomic::Ordering::Relaxed);
         let mut arena = std::mem::take(&mut self.arena);
-        arena.run = std::mem::take(&mut self.s);
+        arena.run = std::mem::take(&mut self.buffers);
         arena.give_back();
         (out, error_count)
     }
@@ -1519,7 +1526,7 @@ fn write_wave_vars(
 
 /// A run with every subgraph answered, the response not written yet
 pub(crate) struct Executed<'p, 's> {
-    pub(crate) run: Run<'p, 's>,
+    pub(crate) run: OperationRun<'p, 's>,
     /// The response's `extensions`, a JSON object (empty when there are none)
     pub(crate) extensions: Vec<u8>,
     pub(crate) response_headers: ResponseHeaderAggregator,
@@ -1587,7 +1594,7 @@ impl Executed<'_, '_> {
 /// Runs the plan: sends the subgraph requests and merges what they answer
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_query_plan<'p>(
-    program: &'p Program,
+    program: &'p ExecutionProgram,
     fast: &'p PlannerSchemas<'_>,
     variables: &'p [u8],
     supergraph: &SelectedSupergraph,
@@ -1608,7 +1615,7 @@ pub(crate) async fn run_query_plan<'p>(
     mut progress: Option<&mut Progress<'_, 'p>>,
     // merge identical in-flight subgraph requests (queries, unless a plugin said otherwise)
     dedupe: bool,
-    // the root fields the router answers itself, see `Run::answer_root`
+    // the root fields the router answers itself, see `OperationRun::answer_root`
     local: Option<Bytes>,
 ) -> Result<Executed<'p, 'p>, PipelineError> {
     let executors = &supergraph.runtime.subgraph_executor_map;
@@ -1622,7 +1629,7 @@ pub(crate) async fn run_query_plan<'p>(
         .as_ref()
         .as_ref()
         .filter(|_| plugin_req_state.is_none() && streamed);
-    let mut run = Run::new(program, fast.schema(), variables);
+    let mut run = OperationRun::new(program, fast.schema(), variables);
     if let Some(local) = local {
         run.answer_root(local);
     }
@@ -1637,8 +1644,12 @@ pub(crate) async fn run_query_plan<'p>(
     let mut answered = false;
     let mut last = None;
     loop {
-        run.ready(&mut outgoing);
-        for Outgoing { request, mut body } in outgoing.drain(..) {
+        run.prepare_ready_requests(&mut outgoing);
+        for PreparedRequest {
+            request_id: request,
+            mut body,
+        } in outgoing.drain(..)
+        {
             if is_subscription(program, run.request_of(request)) {
                 if let Some(event) = event.take() {
                     answer_with_event(&mut run, request, event, masking);
@@ -1857,7 +1868,7 @@ pub(crate) async fn run_query_plan<'p>(
 /// The actual cost: what the subgraphs' responses cost (`subgraph_cost`), or the shape of what
 /// the run writes
 fn actual_cost(
-    run: &Run<'_, '_>,
+    run: &OperationRun<'_, '_>,
     subgraph_cost: u64,
     demand_control: &DemandControlExecutionContext,
     variables: &Option<VariablesMap>,
@@ -1887,7 +1898,7 @@ fn actual_cost(
 fn one_run<'p, F>(f: F) -> F
 where
     F: FnMut(
-        &mut Run<'p, 'p>,
+        &mut OperationRun<'p, 'p>,
         Option<u32>,
         &[(Bytes, u32, u32)],
         &mut ResponseHeaderAggregator,
@@ -1902,7 +1913,7 @@ where
 fn one_run_hook<'p, F>(f: F) -> F
 where
     F: FnMut(
-        &mut Run<'p, 'p>,
+        &mut OperationRun<'p, 'p>,
         Vec<GraphQLError>,
         Vec<u8>,
         bool,
@@ -1919,7 +1930,7 @@ where
 /// (the run, the request that just finished, the bodies with `extensions` so far, the
 /// response headers so far, what the subgraphs' responses cost so far)
 pub(crate) type Progress<'a, 'p> = dyn FnMut(
-        &mut Run<'p, 'p>,
+        &mut OperationRun<'p, 'p>,
         Option<u32>,
         &[(Bytes, u32, u32)],
         &mut ResponseHeaderAggregator,
@@ -1930,7 +1941,7 @@ pub(crate) type Progress<'a, 'p> = dyn FnMut(
 
 /// What an incremental (`@defer`) response runs with, owned by its stream
 pub(crate) struct DeferRun {
-    pub(crate) program: Arc<Program>,
+    pub(crate) program: Arc<ExecutionProgram>,
     pub(crate) supergraph: SelectedSupergraph,
     pub(crate) shared_state: Arc<RouterSharedState>,
     /// The coerced variables, as JSON
@@ -1951,7 +1962,7 @@ pub(crate) struct DeferRun {
     pub(crate) operation_span: GraphQLOperationSpan,
     pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
     pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
-    /// The root fields the router answers itself, see `Run::answer_root`
+    /// The root fields the router answers itself, see `OperationRun::answer_root`
     pub(crate) local: Option<Bytes>,
 }
 
@@ -2204,7 +2215,7 @@ pub(crate) async fn defer_query_plan(
         };
         // the cost of every part, for the telemetry
         if let Some(dc) = d.demand_control.as_deref() {
-            executed.run.s.eff.fill(NONE);
+            executed.run.buffers.effective_blocks.fill(NONE);
             let actual = executed.actual_cost(dc, &d.variable_payload.variables_map, rejected);
             dc.report_telemetry(actual, name.as_deref(), &d.operation_span);
         }
@@ -2317,9 +2328,9 @@ fn log_failure(err: &crate::executor::execution::error::PlanExecutionError) {
     }
 }
 
-fn is_subscription(program: &Program, index: u32) -> bool {
+fn is_subscription(program: &ExecutionProgram, index: u32) -> bool {
     program.requests[index as usize]
-        .head
+        .body_prefix
         .starts_with(b"{\"query\":\"subscription")
 }
 
@@ -2334,7 +2345,7 @@ fn with_extensions(body: &mut Vec<u8>, members: &[u8]) {
 /// A subscription event as the answer of request `ticket`. Its errors go to the client as the
 /// subgraph sent them.
 fn answer_with_event(
-    run: &mut Run,
+    run: &mut OperationRun,
     ticket: u32,
     event: &SubgraphResponse<'_>,
     masking: Option<&ErrorMaskingRuntime>,
@@ -2351,7 +2362,7 @@ fn answer_with_event(
 
 /// What a subscription needs to run the plan for each event, owned by the event stream
 pub(crate) struct SubscriptionRun<F> {
-    pub(crate) program: Arc<Program>,
+    pub(crate) program: Arc<ExecutionProgram>,
     pub(crate) supergraph: SelectedSupergraph,
     pub(crate) shared_state: Arc<RouterSharedState>,
     /// The coerced variables, as JSON
@@ -2374,16 +2385,16 @@ pub(crate) struct SubscriptionRun<F> {
 /// The subscription's request body, as a run sends it. `None` when it doesn't run, like when
 /// its root field is skipped: then there's nothing to subscribe to.
 pub(crate) fn subscription_request(
-    program: &Program,
+    program: &ExecutionProgram,
     schema: &crate::query_planner::planner::schema::Schema,
     variables: &[u8],
 ) -> Option<Vec<u8>> {
-    let mut run = Run::new(program, schema, variables);
+    let mut run = OperationRun::new(program, schema, variables);
     let mut outgoing = Vec::new();
-    run.ready(&mut outgoing);
+    run.prepare_ready_requests(&mut outgoing);
     let index = outgoing
         .iter()
-        .position(|o| is_subscription(program, run.request_of(o.request)))?;
+        .position(|o| is_subscription(program, run.request_of(o.request_id)))?;
     Some(outgoing.swap_remove(index).body)
 }
 
@@ -2422,7 +2433,7 @@ where
         .program
         .requests
         .iter()
-        .find(|r| r.head.starts_with(b"{\"query\":\"subscription"))
+        .find(|r| r.body_prefix.starts_with(b"{\"query\":\"subscription"))
         .map(|r| r.sg_name.clone())
         .unwrap_or_default();
     let context = || LazyPlanContext {
@@ -2559,12 +2570,12 @@ where
                     // ponytail: the cost counts fields the filters took out, the trie is
                     // built in `finish`; share it if filtered subscriptions need exact costs
                     if let Some(dc) = sub.demand_control.as_deref() {
-                        executed.run.s.eff.fill(NONE);
+                        executed.run.buffers.effective_blocks.fill(NONE);
                         let vars = &sub.variable_payload.variables_map;
                         let actual = executed.actual_cost(dc, vars, None);
                         dc.report_telemetry(actual, name.as_deref(), &sub.operation_span);
                     }
-                    let had_errors = executed.run.s.error_count > 0;
+                    let had_errors = executed.run.buffers.error_count > 0;
                     let body = (sub.finish)(executed);
                     if had_errors || !sub.errors.is_empty() {
                         record_part_errors(&sub.operation_span, recorder.as_ref(), &body, &mut recorded);
@@ -2682,7 +2693,7 @@ fn readable_errors(mut parsed: ParsedBody, body: &[u8]) -> Option<ParsedBody> {
 /// request merged at added.
 #[allow(clippy::too_many_arguments)]
 fn subgraph_errors(
-    run: &mut crate::fast_exec::Run,
+    run: &mut crate::fast_exec::OperationRun,
     span: &GraphQLSubgraphOperationSpan,
     errors: &[u8],
     sg: &str,
@@ -2755,7 +2766,7 @@ fn subgraph_errors(
 }
 
 fn push_subgraph_error(
-    run: &mut crate::fast_exec::Run,
+    run: &mut crate::fast_exec::OperationRun,
     mut error: GraphQLError,
     sg: &str,
     affected: Option<&str>,
@@ -2815,7 +2826,7 @@ fn merged_extensions(plan: &ExtensionsPlan, bodies: &[(Bytes, u32, u32)]) -> Vec
 /// path of the alias the error's path starts at, when it has one. `None` with one alias: the
 /// request's own is it.
 fn alias_affected<'p>(
-    run: &crate::fast_exec::Run<'p, '_>,
+    run: &crate::fast_exec::OperationRun<'p, '_>,
     request: u32,
     path: Option<&GraphQLErrorPath>,
 ) -> Option<Option<&'p str>> {
@@ -2841,7 +2852,7 @@ fn batch_alias(name: &str) -> Option<usize> {
 }
 
 fn target_paths(
-    run: &crate::fast_exec::Run,
+    run: &crate::fast_exec::OperationRun,
     request: u32,
     path: &GraphQLErrorPath,
 ) -> Option<Vec<GraphQLErrorPath>> {

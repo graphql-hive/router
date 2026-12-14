@@ -159,7 +159,7 @@ impl<'s> PlannerSchemas<'s> {
         defer: bool,
         // the parse stage's parse of `query`, when this request made it
         parsed: Option<&super::planner::doc::Parsed>,
-    ) -> Result<std::sync::Arc<crate::fast_exec::Program>, ProgramError> {
+    ) -> Result<std::sync::Arc<crate::fast_exec::ExecutionProgram>, ProgramError> {
         let held;
         let s = if labels == 0 {
             &self.schema
@@ -286,7 +286,7 @@ impl<'s> PlannerSchemas<'s> {
         labels: u64,
         max_aliases: &dyn Fn(&str) -> usize,
         entity_reuse: bool,
-    ) -> Result<(QueryPlan<Planning>, crate::fast_exec::Program), String> {
+    ) -> Result<(QueryPlan<Planning>, crate::fast_exec::ExecutionProgram), String> {
         let args = (
             parsed.text(),
             name,
@@ -376,7 +376,7 @@ impl<'s> PlannerSchemas<'s> {
 /// that copies, and the requests it copies from in `depends_on`
 fn show_reuse(
     node: &mut PlanNode<Planning>,
-    program: &crate::fast_exec::Program,
+    program: &crate::fast_exec::ExecutionProgram,
     described: &[crate::fast_exec::program::DescribedReuse],
 ) -> Result<(), String> {
     let of = |id: FetchId| {
@@ -638,7 +638,10 @@ const REQUIRES: &str = "a fetch's requires can't be written as a selection";
 /// the parse
 /// How many @fromContext waves one request of each entity call carries: every wave repeats
 /// all of the request's aliases, so the subgraph's alias limit divided by them
-fn cap_waves(program: &mut crate::fast_exec::Program, max_aliases: &dyn Fn(&str) -> usize) {
+fn cap_waves(
+    program: &mut crate::fast_exec::ExecutionProgram,
+    max_aliases: &dyn Fn(&str) -> usize,
+) {
     for r in program.requests.iter_mut() {
         let n = match &r.kind {
             crate::fast_exec::program::RequestKind::Entities(aliases) => aliases.len().max(1),
@@ -1132,7 +1135,7 @@ mod tests {
     #[test]
     fn forwarded_name_goes_on_requests_with_copies() {
         use crate::executor::execution::operation_name::OperationNameForwardConfig;
-        use crate::fast_exec::{Outgoing, Run};
+        use crate::fast_exec::{OperationRun, PreparedRequest};
         const SDL: &str = r#"
 schema { query: Query }
 enum join__Graph {
@@ -1167,12 +1170,16 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
                 None,
             )
             .unwrap();
-        let mut run = Run::new(&program, fast.schema(), b"{}");
+        let mut run = OperationRun::new(&program, fast.schema(), b"{}");
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         while !run.is_done() {
             out.clear();
-            run.ready(&mut out);
-            for Outgoing { request, body } in out.drain(..) {
+            run.prepare_ready_requests(&mut out);
+            for PreparedRequest {
+                request_id: request,
+                body,
+            } in out.drain(..)
+            {
                 let body = String::from_utf8(body).unwrap();
                 let answer = if body.contains("_entities") {
                     r#"{"data":{}}"#
@@ -1409,7 +1416,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 /// Names each request the forwarding config picks `<name>__<fetch id>`, in its text and as
 /// `operationName`. Fetch ids start at 2, as the usual pipeline counts them.
 fn name_requests(
-    program: &mut crate::fast_exec::Program,
+    program: &mut crate::fast_exec::ExecutionProgram,
     name: &str,
     config: &OperationNameForwardConfig,
 ) {
@@ -1418,10 +1425,10 @@ fn name_requests(
             continue;
         }
         let full = format!("{name}__{}", i + 2);
-        let Some(head) = named_head(&r.head, &full) else {
+        let Some(head) = named_head(&r.body_prefix, &full) else {
             continue;
         };
-        r.head = head.into_boxed_slice();
+        r.body_prefix = head.into_boxed_slice();
         // the heads of a @fromContext request that goes out other ways are named too
         let Some(ctx) = r.ctx.as_mut() else {
             continue;

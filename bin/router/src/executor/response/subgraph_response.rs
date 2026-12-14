@@ -341,7 +341,7 @@ impl<'a> SubgraphResponse<'a> {
 // forwards something that isn't JSON.
 
 use crate::executor::response::storage::{Arena, Cell, Span, NO_GUESS};
-use crate::fast_exec::program::{Class, Key, NO_CLASS};
+use crate::fast_exec::program::{Key, StoreClass, NO_CLASS};
 
 /// A body deeper than this is rejected
 const MAX_DEPTH: u32 = 250;
@@ -374,7 +374,7 @@ pub struct ParsedBody {
 /// Reads `body` with `data` of class `class`. `None` when it isn't a valid response.
 pub fn parse_body(
     arena: &mut Arena,
-    classes: &[Class],
+    classes: &[StoreClass],
     widths: &[u16],
     class: u32,
     body: &Bytes,
@@ -430,7 +430,7 @@ struct Parser<'a, 'p> {
     input: &'a [u8],
     pos: usize,
     depth: u32,
-    classes: &'p [Class],
+    classes: &'p [StoreClass],
     /// Class widths, to merge two keys that share a cell
     widths: &'p [u16],
     arena: &'p mut Arena,

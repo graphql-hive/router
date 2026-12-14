@@ -1,7 +1,7 @@
 //! Odd shapes, answered by hand: no subgraph server.
 
 use bytes::Bytes;
-use hive_router::fast_exec::{Outgoing, Run};
+use hive_router::fast_exec::{OperationRun, PreparedRequest};
 use hive_router::query_planner::planner::{op, plan, print, schema};
 
 const SDL: &str = r#"
@@ -27,12 +27,16 @@ fn run_on(sdl: &'static str, query: String, variables: &[u8], body: &str) -> Str
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, variables);
+    let mut run = OperationRun::new(&program, &s, variables);
     let mut out = Vec::new();
     while !run.is_done() {
         out.clear();
-        run.ready(&mut out);
-        for Outgoing { request, .. } in out.drain(..) {
+        run.prepare_ready_requests(&mut out);
+        for PreparedRequest {
+            request_id: request,
+            ..
+        } in out.drain(..)
+        {
             run.complete(request, Bytes::from(body.to_string()));
         }
     }
@@ -143,12 +147,16 @@ fn run_sent_with(
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, vars);
+    let mut run = OperationRun::new(&program, &s, vars);
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
         out.clear();
-        run.ready(&mut out);
-        for Outgoing { request, body } in out.drain(..) {
+        run.prepare_ready_requests(&mut out);
+        for PreparedRequest {
+            request_id: request,
+            body,
+        } in out.drain(..)
+        {
             let body = String::from_utf8(body).unwrap();
             let answer = if body.contains("_entities") {
                 entities
@@ -260,12 +268,16 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     );
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, b"{}");
+    let mut run = OperationRun::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
         out.clear();
-        run.ready(&mut out);
-        for Outgoing { request, body } in out.drain(..) {
+        run.prepare_ready_requests(&mut out);
+        for PreparedRequest {
+            request_id: request,
+            body,
+        } in out.drain(..)
+        {
             let body = String::from_utf8(body).unwrap();
             let answer = match () {
                 _ if !body.contains("_entities") => {
@@ -323,12 +335,16 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
     assert!(p.spots.is_empty());
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, b"{}");
+    let mut run = OperationRun::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
         out.clear();
-        run.ready(&mut out);
-        for Outgoing { request, body } in out.drain(..) {
+        run.prepare_ready_requests(&mut out);
+        for PreparedRequest {
+            request_id: request,
+            body,
+        } in out.drain(..)
+        {
             let body = String::from_utf8(body).unwrap();
             let answer = if body.contains("_entities") {
                 r#"{"data":{"_entities":[{"nick":"n1"}]}}"#
@@ -376,12 +392,16 @@ type B implements I @join__implements(graph: A, interface: "I") @join__type(grap
     assert!(p.spots.is_empty());
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, b"{}");
+    let mut run = OperationRun::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
         out.clear();
-        run.ready(&mut out);
-        for Outgoing { request, body } in out.drain(..) {
+        run.prepare_ready_requests(&mut out);
+        for PreparedRequest {
+            request_id: request,
+            body,
+        } in out.drain(..)
+        {
             let body = String::from_utf8(body).unwrap();
             let answer = if body.contains("_entities") {
                 r#"{"data":{"_entities":[{"x":10},{"x":20}]}}"#
@@ -443,12 +463,16 @@ type Query @join__type(graph: PRICING) @join__type(graph: SHOP) {
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
     let sent = |variables: &[u8]| {
-        let mut run = Run::new(&program, &s, variables);
+        let mut run = OperationRun::new(&program, &s, variables);
         let (mut out, mut sent) = (Vec::new(), String::new());
         while !run.is_done() {
             out.clear();
-            run.ready(&mut out);
-            for Outgoing { request, body } in out.drain(..) {
+            run.prepare_ready_requests(&mut out);
+            for PreparedRequest {
+                request_id: request,
+                body,
+            } in out.drain(..)
+            {
                 let body = String::from_utf8(body).unwrap();
                 let answer = if body.contains("_entities") {
                     sent = body;
@@ -554,12 +578,16 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, b"{}");
+    let mut run = OperationRun::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
         out.clear();
-        run.ready(&mut out);
-        for Outgoing { request, body } in out.drain(..) {
+        run.prepare_ready_requests(&mut out);
+        for PreparedRequest {
+            request_id: request,
+            body,
+        } in out.drain(..)
+        {
             sent.push(String::from_utf8(body).unwrap());
             let answer = r#"{"data":{"nodes":[{"__typename":"Node","id":"1","nick":"n1"}]}}"#;
             run.complete(request, Bytes::from(answer));
@@ -597,12 +625,16 @@ type O @join__type(graph: A) { x: Int y: Int }
     assert!(!p.renames.is_empty(), "nothing renamed");
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, b"{}");
+    let mut run = OperationRun::new(&program, &s, b"{}");
     let (mut out, mut sent) = (Vec::new(), Vec::new());
     while !run.is_done() {
         out.clear();
-        run.ready(&mut out);
-        for Outgoing { request, body } in out.drain(..) {
+        run.prepare_ready_requests(&mut out);
+        for PreparedRequest {
+            request_id: request,
+            body,
+        } in out.drain(..)
+        {
             sent.push(String::from_utf8(body).unwrap());
             let answer = r#"{"data":{"t":[{"__typename":"A","v__A":1,"o__A":{"x":2}},{"__typename":"B","v":3,"o":{"x":4}}],"t2":[{"__typename":"A","o__A":{"y":5}}]}}"#;
             run.complete(request, Bytes::from(answer));

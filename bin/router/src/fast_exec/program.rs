@@ -25,13 +25,13 @@ pub const NO_CLASS: u32 = u32::MAX;
 /// A condition that never holds (`@include(if: false)`, or `$a` and `!$a`)
 pub const NEVER: u32 = u32::MAX;
 
-pub struct Program {
-    pub classes: Vec<Class>,
-    /// Slots of the parser's next-key guesses, see `Class::guesses`
+pub struct ExecutionProgram {
+    pub classes: Vec<StoreClass>,
+    /// Slots of the parser's next-key guesses, see `StoreClass::guesses`
     pub guesses: u32,
     pub widths: Vec<u16>,
     pub root_class: u32,
-    pub requests: Vec<Request>,
+    pub requests: Vec<RequestTemplate>,
     pub layouts: Vec<Layout>,
     /// For an object field: the layout per concrete type of its value
     pub children: Vec<Children>,
@@ -52,7 +52,7 @@ pub struct Program {
     /// Size of the last client response, to size the next one's buffer
     pub output_hint: std::sync::atomic::AtomicU32,
     /// The `@defer` fragments, parents before their children. Empty without `@defer`.
-    pub blocks: Vec<Block>,
+    pub blocks: Vec<DeferBlock>,
     /// Per condition, the innermost block among its atoms (`NONE` for none). Empty without
     /// `@defer`.
     pub cond_block: Vec<u32>,
@@ -73,7 +73,7 @@ pub const SPREAD: u32 = 1 << 29;
 
 /// A `@defer` fragment where it's written: the same fragment under another block is another
 /// block
-pub struct Block {
+pub struct DeferBlock {
     /// The block it's nested in, `NONE` for the primary part
     pub parent: u32,
     /// The inline fragment, or the spread with `SPREAD`
@@ -97,7 +97,7 @@ pub struct Var {
     pub none_of: Option<Box<[(u16, bool)]>>,
 }
 
-pub struct Class {
+pub struct StoreClass {
     /// The cell of each key, by position
     pub keys: Box<[Key]>,
     /// The cell of `__typename`, `NO_FIELD` when there's none
@@ -162,14 +162,14 @@ impl Key {
     }
 }
 
-/// Any of these conditions (ids into `Program::conds`); `None` always.
-pub type When = Option<Box<[u32]>>;
+/// Any of these conditions (ids into `ExecutionProgram::conds`); `None` always.
+pub type RunConditions = Option<Box<[u32]>>;
 
-pub struct Request {
+pub struct RequestTemplate {
     pub sg: u16,
     pub sg_name: Box<str>,
     /// `{"query":"<the text>","variables":{`
-    pub head: Box<[u8]>,
+    pub body_prefix: Box<[u8]>,
     /// The operation's variables the text uses
     pub vars: Box<[u16]>,
     /// Requests that have to be done first
@@ -177,8 +177,8 @@ pub struct Request {
     /// Requests waiting for this one
     pub dependents: Box<[u32]>,
     /// Size of the last body sent, to size the next one
-    pub body_hint: std::sync::atomic::AtomicU32,
-    pub when: When,
+    pub last_body_size: std::sync::atomic::AtomicU32,
+    pub when: RunConditions,
     /// The class `data` is read with
     pub class: u32,
     pub kind: RequestKind,
@@ -496,12 +496,12 @@ pub struct Alias {
     pub var_key: Box<[u8]>,
     /// Its cell in `data`'s class
     pub field: u16,
-    pub when: When,
+    pub when: RunConditions,
     pub paths: Box<[Path]>,
     /// The class of the entities (and of every entity target)
     pub class: u32,
     /// Per type an entity target can have: what its representation holds
-    pub reps: Box<[Rep]>,
+    pub reps: Box<[RepresentationTemplate]>,
     /// Entities already in the response the alias copies instead of asking for
     pub reuse: Option<Box<Reuse>>,
     /// @fromContext values, per path (empty when there are none): the entities are sent in
@@ -541,7 +541,7 @@ pub struct ReuseSource {
     /// `__typename`'s cell at the source
     pub typename: u16,
     /// `Alias::reps`, read at the source
-    pub reps: Box<[Box<[RepField]>]>,
+    pub reps: Box<[Box<[RepresentationField]>]>,
     /// The cells copied, in `Reuse::copy` order
     pub copy: Box<[u16]>,
 }
@@ -550,39 +550,39 @@ pub type Path = Box<[Step]>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Step {
-    /// Keep only objects whose type is in this set first (`Program::type_sets`), `NO_SET`: all
+    /// Keep only objects whose type is in this set first (`ExecutionProgram::type_sets`), `NO_SET`: all
     pub on: u32,
     /// The cell of the field
     pub field: u16,
 }
 
-pub struct Rep {
+pub struct RepresentationTemplate {
     /// The entity target types it's for (sorted)
     pub types: Box<[TypeId]>,
     /// Their names
     pub names: Box<[Box<[u8]>]>,
-    pub fields: Box<[RepField]>,
+    pub fields: Box<[RepresentationField]>,
     /// When its entities are asked anything (its types' parts can be switched off)
-    pub when: When,
+    pub when: RunConditions,
     /// `"Name"` written as `__typename` instead of the object's own: the subgraph has the
     /// type as an interface object and knows only the interface. Empty: the object's own
     pub send_as: Box<[u8]>,
 }
 
 /// `... on T` fields in a key: the types and their fields
-pub type OnType = (Box<[TypeId]>, Box<[RepField]>);
+pub type OnType = (Box<[TypeId]>, Box<[RepresentationField]>);
 
 #[derive(Clone)]
-pub struct RepField {
+pub struct RepresentationField {
     /// `"name":`, as written into the representation
-    pub out: Box<[u8]>,
+    pub json_key: Box<[u8]>,
     /// Its cell in the object read
     pub field: u16,
     /// More cells it may be in, read when `field` is missing: where the planner aliased it
     /// per type (`Plan::apart_tags`)
-    pub alts: Box<[u16]>,
+    pub fallback_cells: Box<[u16]>,
     /// Fields of an object value, empty for a leaf
-    pub fields: Box<[RepField]>,
+    pub fields: Box<[RepresentationField]>,
     /// Per type of an object value: more fields (`... on T` in a key)
     pub on: Box<[OnType]>,
     /// Write `__typename` of the object value first
@@ -594,19 +594,25 @@ pub struct RepField {
 
 // ---------------------------------------------------------------------------------------------
 
-pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> Program {
+pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> ExecutionProgram {
     build_for(s, p, requests, false, true)
 }
 
 /// `build`, with entity aliases copying entities the response already has
 /// (`traffic_shaping.entity_reuse`)
-pub fn build_with_reuse(s: &Schema, p: &Plan, requests: &[Printed]) -> Program {
+pub fn build_with_reuse(s: &Schema, p: &Plan, requests: &[Printed]) -> ExecutionProgram {
     build_for(s, p, requests, true, true)
 }
 
 /// `build` or `build_with_reuse`. `defer`: `@defer` fragments make parts; without it (`@defer`
 /// turned off) they're plain fragments.
-pub fn build_for(s: &Schema, p: &Plan, requests: &[Printed], reuse: bool, defer: bool) -> Program {
+pub fn build_for(
+    s: &Schema,
+    p: &Plan,
+    requests: &[Printed],
+    reuse: bool,
+    defer: bool,
+) -> ExecutionProgram {
     build_inner(s, p, requests, reuse, defer, false).0
 }
 
@@ -616,7 +622,7 @@ pub fn build_described(
     s: &Schema,
     p: &Plan,
     requests: &[Printed],
-) -> (Program, Vec<DescribedReuse>) {
+) -> (ExecutionProgram, Vec<DescribedReuse>) {
     build_inner(s, p, requests, true, false, true)
 }
 
@@ -642,7 +648,7 @@ fn build_inner(
     reuse: bool,
     defer: bool,
     describe: bool,
-) -> (Program, Vec<DescribedReuse>) {
+) -> (ExecutionProgram, Vec<DescribedReuse>) {
     let mut b = Builder::new(s, p);
     b.has_defer &= defer;
     b.describe = describe;
@@ -681,7 +687,7 @@ fn build_inner(
         c.guesses = guesses;
         guesses += c.keys.len() as u32 + 1;
     }
-    let program = Program {
+    let program = ExecutionProgram {
         masked: Box::default(),
         guesses,
         widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
@@ -710,8 +716,8 @@ fn build_inner(
 /// Which blocks each deferred request is for. The planner defers fewer fragments than are
 /// written (none at the root, say), so a planned block goes to every block of its fragment
 /// under a match of its parent.
-fn block_requests(p: &Plan, requests: &[Printed], blocks: &[Block]) -> Box<[(u32, u32)]> {
-    fn matches(p: &Plan, blocks: &[Block], b: u32, d: u32) -> bool {
+fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<[(u32, u32)]> {
+    fn matches(p: &Plan, blocks: &[DeferBlock], b: u32, d: u32) -> bool {
         let planned = &p.defers[d as usize];
         if blocks[b as usize].frag != planned.inline {
             return false;
@@ -859,7 +865,7 @@ macro_rules! scratch {
 }
 
 scratch! {
-    classes: Vec<ClassB>,
+    classes: Vec<StoreClassBuilder>,
     set_lists: FxMap<Vec<u32>, u32>,
     path_class: Vec<u32>,
     walked: FxMap<(u32, u32), ()>,
@@ -892,11 +898,11 @@ thread_local! {
     static SCRATCH: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
 }
 
-struct ClassB {
+struct StoreClassBuilder {
     /// union-find parent (itself for a root)
     parent: u32,
     /// (key, child class or NO_CLASS), in the order seen
-    kids: Vec<(u32, u32)>,
+    children_by_key: Vec<(u32, u32)>,
     /// (key, alias) of fields the planner aliased per type, see `SelectionKind::Typed`
     aliases: Vec<(u32, u32)>,
 }
@@ -908,14 +914,14 @@ pub(crate) struct Builder<'a, 's, 'o> {
     /// response key names, by key id
     key_names: Vec<std::borrow::Cow<'a, str>>,
     key_ids: FxMap<std::borrow::Cow<'a, str>, u32>,
-    classes: Vec<ClassB>,
+    classes: Vec<StoreClassBuilder>,
     set_lists: FxMap<Vec<u32>, u32>,
     /// class of each path node, NO_CLASS until asked
     path_class: Vec<u32>,
     walked: FxMap<(u32, u32), ()>,
     /// final class id of each root class
     final_ids: Vec<u32>,
-    pub(crate) classes_out: Vec<Class>,
+    pub(crate) classes_out: Vec<StoreClass>,
     vars: Vec<Var>,
     conds: Vec<Box<[(u16, bool)]>>,
     cond_ids: FxMap<Vec<(u16, bool)>, u32>,
@@ -974,7 +980,7 @@ pub(crate) struct Builder<'a, 's, 'o> {
     key_stack: Vec<u32>,
     /// The operation has `@defer` (then sets aren't shared by content, see `canon`)
     pub(crate) has_defer: bool,
-    pub(crate) blocks: Vec<Block>,
+    pub(crate) blocks: Vec<DeferBlock>,
     block_ids: FxMap<(u32, u32), u32>,
     /// The anchors `collect` found for the layout being built
     pub(crate) anchors: Vec<crate::executor::projection::plan::layout::Anchor>,
@@ -1103,20 +1109,20 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         // the op's keys first, so an op key id is its key id here too
         // borrowed: no copy of the names
         for &name in &op.keys.names {
-            b.new_key(std::borrow::Cow::Borrowed(name));
+            b.insert_key(std::borrow::Cow::Borrowed(name));
         }
         b.root_group = b.group(&[(op.root, 0)]);
         b
     }
 
-    fn key(&mut self, name: &str) -> u32 {
+    fn intern_key(&mut self, name: &str) -> u32 {
         if let Some(&k) = self.key_ids.get(name) {
             return k;
         }
-        self.new_key(std::borrow::Cow::Owned(name.to_string()))
+        self.insert_key(std::borrow::Cow::Owned(name.to_string()))
     }
 
-    fn new_key(&mut self, name: std::borrow::Cow<'a, str>) -> u32 {
+    fn insert_key(&mut self, name: std::borrow::Cow<'a, str>) -> u32 {
         let k = self.key_names.len() as u32;
         self.key_names.push(name.clone());
         self.key_ids.insert(name, k);
@@ -1127,9 +1133,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     fn new_class(&mut self) -> u32 {
         let id = self.classes.len() as u32;
-        self.classes.push(ClassB {
+        self.classes.push(StoreClassBuilder {
             parent: id,
-            kids: Vec::new(),
+            children_by_key: Vec::new(),
             aliases: Vec::new(),
         });
         id
@@ -1158,22 +1164,22 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     self.classes[a as usize].aliases.push(x);
                 }
             }
-            let kids = std::mem::take(&mut self.classes[b as usize].kids);
+            let kids = std::mem::take(&mut self.classes[b as usize].children_by_key);
             for (k, cb) in kids {
                 match self.classes[a as usize]
-                    .kids
+                    .children_by_key
                     .iter()
                     .position(|&(ka, _)| ka == k)
                 {
                     Some(i) => {
-                        let ca = self.classes[a as usize].kids[i].1;
+                        let ca = self.classes[a as usize].children_by_key[i].1;
                         match (ca == NO_CLASS, cb == NO_CLASS) {
                             (false, false) => work.push((ca, cb)),
-                            (true, false) => self.classes[a as usize].kids[i].1 = cb,
+                            (true, false) => self.classes[a as usize].children_by_key[i].1 = cb,
                             _ => {}
                         }
                     }
-                    None => self.classes[a as usize].kids.push((k, cb)),
+                    None => self.classes[a as usize].children_by_key.push((k, cb)),
                 }
             }
         }
@@ -1181,23 +1187,27 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The child class of `c` at key `k`, made when there's none. `object`: the value is an
     /// object (a leaf kid becomes one).
-    fn kid(&mut self, c: u32, k: u32, object: bool) -> u32 {
+    fn ensure_child_class(&mut self, c: u32, k: u32, is_object: bool) -> u32 {
         let c = self.find(c);
         if let Some(i) = self.classes[c as usize]
-            .kids
+            .children_by_key
             .iter()
             .position(|&(ka, _)| ka == k)
         {
-            let child = self.classes[c as usize].kids[i].1;
-            if child != NO_CLASS || !object {
+            let child = self.classes[c as usize].children_by_key[i].1;
+            if child != NO_CLASS || !is_object {
                 return child;
             }
             let n = self.new_class();
-            self.classes[c as usize].kids[i].1 = n;
+            self.classes[c as usize].children_by_key[i].1 = n;
             return n;
         }
-        let child = if object { self.new_class() } else { NO_CLASS };
-        self.classes[c as usize].kids.push((k, child));
+        let child = if is_object {
+            self.new_class()
+        } else {
+            NO_CLASS
+        };
+        self.classes[c as usize].children_by_key.push((k, child));
         child
     }
 
@@ -1205,7 +1215,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// class every sub-selection of the fields with that key, fragments included.
     fn client_classes(&mut self) {
         let mut intro = Vec::new();
-        self.intro_keys(self.op.root, &mut intro);
+        self.collect_introspection_keys(self.op.root, &mut intro);
         let root = self.new_class();
         self.set_lists.insert(vec![self.op.root], root);
         let mut work = vec![(root, vec![self.op.root])];
@@ -1236,7 +1246,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 // introspection is answered by the router as one value: kept whole, like a
                 // custom scalar
                 if child_sets.is_empty() || (c == root && intro.contains(&k)) {
-                    self.classes[c as usize].kids.push((k, NO_CLASS));
+                    self.classes[c as usize].children_by_key.push((k, NO_CLASS));
                     continue;
                 }
                 child_sets.sort_unstable();
@@ -1249,7 +1259,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         id
                     }
                 };
-                self.classes[c as usize].kids.push((k, child));
+                self.classes[c as usize].children_by_key.push((k, child));
             }
         }
     }
@@ -1259,7 +1269,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// The keys of the root's `__schema` and `__type` fields, fragments opened
-    fn intro_keys(&self, set: u32, out: &mut Vec<u32>) {
+    fn collect_introspection_keys(&self, set: u32, out: &mut Vec<u32>) {
         let op = self.op;
         for &sel in op.set(set) {
             match sel {
@@ -1269,10 +1279,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         out.push(f.key);
                     }
                 }
-                Sel::Inline(i) => self.intro_keys(op.inlines[i as usize].set, out),
+                Sel::Inline(i) => self.collect_introspection_keys(op.inlines[i as usize].set, out),
                 Sel::Spread(sp) => {
                     let frag = op.spreads[sp as usize].frag;
-                    self.intro_keys(op.frags[frag as usize].set, out)
+                    self.collect_introspection_keys(op.frags[frag as usize].set, out)
                 }
             }
         }
@@ -1315,11 +1325,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let pc = self.path_class(parent);
         // past the op's keys: one the plan added
         let k = if key as usize >= self.op.keys.names.len() {
-            self.key(self.p.key_name(key))
+            self.intern_key(self.p.key_name(key))
         } else {
             key
         };
-        let c = self.kid(pc, k, true);
+        let c = self.ensure_child_class(pc, k, true);
         self.path_class[path as usize] = c;
         c
     }
@@ -1370,14 +1380,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 KeyStep::Enter(n) => {
                     let k = self.node_key(n);
                     self.note_alias(cur, n, k);
-                    let kid = self.kid(cur, k, true);
+                    let kid = self.ensure_child_class(cur, k, true);
                     stack.push(cur);
                     cur = self.find(kid);
                 }
                 KeyStep::Leaf(n) => {
                     let k = self.node_key(n);
                     self.note_alias(cur, n, k);
-                    self.kid(cur, k, false);
+                    self.ensure_child_class(cur, k, false);
                 }
                 KeyStep::Exit => cur = stack.pop().unwrap_or(cur),
                 KeyStep::Piece(root) => {
@@ -1403,7 +1413,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let SelectionKind::Typed(_, t) = self.p.nodes[n as usize].kind else {
             return;
         };
-        let alias = self.key(&typed_alias(
+        let alias = self.intern_key(&typed_alias(
             &self.key_names[k as usize].clone(),
             self.s.type_name(t),
         ));
@@ -1418,10 +1428,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let (p, op, s) = (self.p, self.op, self.s);
         match p.nodes[n as usize].kind {
             SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => op.fields[fid as usize].key,
-            SelectionKind::Added(nm) => self.key(s.names.name(nm)),
+            SelectionKind::Added(nm) => self.intern_key(s.names.name(nm)),
             SelectionKind::Req(i) => {
                 let (nm, args, tag) = &p.reqf[i as usize];
-                self.key(&req_alias(s.names.name(*nm), args, *tag))
+                self.intern_key(&req_alias(s.names.name(*nm), args, *tag))
             }
             _ => unreachable!("a key step on a node that isn't a field"),
         }
@@ -1438,12 +1448,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 next += 1;
             }
         }
-        let typename = self.key("__typename");
+        let typename = self.intern_key("__typename");
         for c in 0..n as u32 {
             if self.find(c) != c {
                 continue;
             }
-            let kids = std::mem::take(&mut self.classes[c as usize].kids);
+            let kids = std::mem::take(&mut self.classes[c as usize].children_by_key);
             let mut keys = Vec::with_capacity(kids.len());
             let mut tn = NO_FIELD;
             for &(k, child) in &kids {
@@ -1472,8 +1482,8 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 .collect();
             by_key.sort_unstable();
             self.class_kids.push(by_key.into());
-            self.classes[c as usize].kids = kids;
-            self.classes_out.push(Class {
+            self.classes[c as usize].children_by_key = kids;
+            self.classes_out.push(StoreClass {
                 keys: keys.into(),
                 typename: tn,
                 guesses: 0,
@@ -1522,7 +1532,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         &mut self,
         fetches: &[u32],
         class: u32,
-        reps: &[Rep],
+        reps: &[RepresentationTemplate],
         from: &[u32],
         earlier: &[u32],
         used: &mut Vec<u32>,
@@ -1668,7 +1678,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             if src_fields
                 .iter()
-                .any(|f| f.field == NO_FIELD || !f.alts.is_empty())
+                .any(|f| f.field == NO_FIELD || !f.fallback_cells.is_empty())
             {
                 continue;
             }
@@ -1950,7 +1960,11 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     // ---- requests ---------------------------------------------------------------------------
 
-    fn requests(&mut self, requests: &[Printed], entity_classes: &[Vec<u32>]) -> Vec<Request> {
+    fn requests(
+        &mut self,
+        requests: &[Printed],
+        entity_classes: &[Vec<u32>],
+    ) -> Vec<RequestTemplate> {
         let p = self.p;
         let mut owner = vec![0u32; p.fetches.len()];
         for (i, r) in requests.iter().enumerate() {
@@ -2103,7 +2117,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 ctx = self.ctx_req(&r.text, &aliases, &data_keys);
                 // `data` of an entity request: one key per alias
                 let class = self.classes_out.len() as u32;
-                self.classes_out.push(Class {
+                self.classes_out.push(StoreClass {
                     keys: data_keys.into(),
                     typename: NO_FIELD,
                     guesses: 0,
@@ -2111,14 +2125,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 (None, class, RequestKind::Entities(aliases.into()))
             };
             let affected_path = (!at_root).then(|| self.affected_path(first.path));
-            out.push(Request {
+            out.push(RequestTemplate {
                 affected_path,
                 root_cells,
                 dependents: Box::new([]),
-                body_hint: Default::default(),
+                last_body_size: Default::default(),
                 sg: r.sg,
                 sg_name: self.s.sg_names[r.sg as usize].into(),
-                head: head.into(),
+                body_prefix: head.into(),
                 vars,
                 deps: deps.into(),
                 when,
@@ -2167,7 +2181,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
         }
         let class = self.classes_out.len() as u32;
-        self.classes_out.push(Class {
+        self.classes_out.push(StoreClass {
             keys: keys.into(),
             typename: NO_FIELD,
             guesses: 0,
@@ -2315,17 +2329,17 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// When the fetches run, as condition ids.
-    fn when(&mut self, fetches: &[u32]) -> When {
+    fn when(&mut self, fetches: &[u32]) -> RunConditions {
         let mut roots = Vec::new();
         for &f in fetches {
-            self.run_roots(f, &mut roots);
+            self.collect_activation_roots(f, &mut roots);
         }
         self.when_of(roots)
     }
 
     /// The selections that make fetch `f` run: its own, or for a fetch of keys only
     /// (`cond::keys_only`) those of the fetches that need it
-    fn run_roots(&self, f: u32, out: &mut Vec<u32>) {
+    fn collect_activation_roots(&self, f: u32, out: &mut Vec<u32>) {
         let p = self.p;
         let root = p.fetches[f as usize].root;
         if !cond::keys_only(p, root) {
@@ -2334,7 +2348,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let start = out.len();
         for (g, x) in p.fetches.iter().enumerate() {
             if x.parent == f || x.extra_dependencies.contains(&f) {
-                self.run_roots(g as u32, out);
+                self.collect_activation_roots(g as u32, out);
             }
         }
         if out.len() == start {
@@ -2344,14 +2358,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// When entities of `types` are asked anything: the `... on T` parts of the fetches
     /// that match them.
-    fn rep_when(&mut self, fetches: &[u32], types: &[TypeId]) -> When {
+    fn rep_when(&mut self, fetches: &[u32], types: &[TypeId]) -> RunConditions {
         let parts = self.rep_parts(fetches, types)?;
         self.when_of(parts)
     }
 
     /// `rep_when` for entities of one object type: escaped fields asked for only on other
     /// object types don't count.
-    fn obj_when(&mut self, fetches: &[u32], obj: TypeId) -> When {
+    fn obj_when(&mut self, fetches: &[u32], obj: TypeId) -> RunConditions {
         let parts = self.rep_parts(fetches, &[obj])?;
         let w = cond::any_of_for(self.p, parts, &[obj]);
         self.when_from(w)
@@ -2376,12 +2390,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         Some(parts)
     }
 
-    fn when_of(&mut self, nodes: impl IntoIterator<Item = u32>) -> When {
+    fn when_of(&mut self, nodes: impl IntoIterator<Item = u32>) -> RunConditions {
         let w = cond::any_of(self.p, nodes);
         self.when_from(w)
     }
 
-    fn when_from(&mut self, w: cond::RunsWhen) -> When {
+    fn when_from(&mut self, w: cond::RunsWhen) -> RunConditions {
         let w = w?;
         let mut ids: Vec<u32> = Vec::with_capacity(w.len());
         for chain in w {
@@ -2466,7 +2480,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             None => {
                 let var = var.map(|v| self.var_id(v));
                 let b = self.blocks.len() as u32;
-                self.blocks.push(Block {
+                self.blocks.push(DeferBlock {
                     parent,
                     frag,
                     label,
@@ -2632,9 +2646,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     }
 
     /// The representations of an alias's fetches, per type.
-    fn reps(&mut self, fetches: &[u32], class: u32) -> Vec<Rep> {
+    fn reps(&mut self, fetches: &[u32], class: u32) -> Vec<RepresentationTemplate> {
         let (p, s) = (self.p, self.s);
-        let mut out: Vec<Rep> = Vec::new();
+        let mut out: Vec<RepresentationTemplate> = Vec::new();
         let mut built: Vec<Vec<TypeId>> = Vec::new();
         for &f in fetches {
             let x = &p.fetches[f as usize];
@@ -2674,7 +2688,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     Box::default()
                 };
                 let Some(groups) = self.split_by_when(fetches, &types, &when) else {
-                    out.push(Rep {
+                    out.push(RepresentationTemplate {
                         names: types.iter().map(|&t| quoted(s.type_name(t))).collect(),
                         types: types.into(),
                         fields: fields.into(),
@@ -2683,9 +2697,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     });
                     continue;
                 };
-                let fields: Box<[RepField]> = fields.into();
+                let fields: Box<[RepresentationField]> = fields.into();
                 for (types, when) in groups {
-                    out.push(Rep {
+                    out.push(RepresentationTemplate {
                         names: types.iter().map(|&t| quoted(s.type_name(t))).collect(),
                         types: types.into(),
                         fields: fields.clone(),
@@ -2705,13 +2719,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         &mut self,
         fetches: &[u32],
         types: &[TypeId],
-        when: &When,
-    ) -> Option<Vec<(Vec<TypeId>, When)>> {
+        when: &RunConditions,
+    ) -> Option<Vec<(Vec<TypeId>, RunConditions)>> {
         if !self.objs_narrowed || when.is_none() {
             return None;
         }
         let s = self.s;
-        let mut groups: Vec<(Vec<TypeId>, When)> = Vec::new();
+        let mut groups: Vec<(Vec<TypeId>, RunConditions)> = Vec::new();
         let mut rest = Vec::new();
         for &t in types {
             if !s.is_object(t) {
@@ -2733,7 +2747,13 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         Some(groups)
     }
 
-    fn rep_fields(&mut self, sel: &KeySel, class: u32, nullable: bool, out: &mut Vec<RepField>) {
+    fn rep_fields(
+        &mut self,
+        sel: &KeySel,
+        class: u32,
+        nullable: bool,
+        out: &mut Vec<RepresentationField>,
+    ) {
         let (p, s) = (self.p, self.s);
         let fc = class;
         for (i, (n, sub)) in sel.fields.iter().enumerate() {
@@ -2772,7 +2792,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             // below it, `f { a }` + `f { b }` sends `f { a b }`
             if let Some(i) = out
                 .iter()
-                .position(|f| f.out.as_ref() == out_key.as_slice())
+                .position(|f| f.json_key.as_ref() == out_key.as_slice())
             {
                 if child != NO_CLASS {
                     let mut fields = std::mem::take(&mut out[i].fields).into_vec();
@@ -2793,10 +2813,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 self.rep_fields(sub, child, nullable, &mut fields);
                 self.rep_on(sub, None, child, nullable, &mut on);
             }
-            out.push(RepField {
-                out: out_key.into(),
+            out.push(RepresentationField {
+                json_key: out_key.into(),
                 field,
-                alts: alts.into(),
+                fallback_cells: alts.into(),
                 fields: fields.into(),
                 on: on.into(),
                 typename: !sub.on.is_empty(),

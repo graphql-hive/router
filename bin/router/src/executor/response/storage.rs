@@ -53,7 +53,7 @@ pub struct Arena {
     /// (slot 0 the first key). `NO_GUESS`: the next key in the class.
     pub guesses: Vec<u16>,
     /// The run's own buffers, pooled along
-    pub run: crate::executor::execution::plan::Scratch,
+    pub run: crate::executor::execution::plan::RunBuffers,
 }
 
 pub const NO_GUESS: u16 = u16::MAX;
@@ -88,7 +88,7 @@ impl Arena {
         (self.cells.capacity() + self.items.capacity() + self.scratch.capacity())
             * size_of::<Cell>()
             + self.guesses.capacity() * 2
-            + self.run.kept_bytes()
+            + self.run.estimated_retained_bytes()
     }
 
     pub fn clear(&mut self) {

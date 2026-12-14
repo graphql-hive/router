@@ -3,5 +3,5 @@
 
 pub mod program;
 
-pub use crate::executor::execution::plan::{Completion, Outgoing, PathSeg, Run};
-pub use program::{build, build_described, build_for, build_with_reuse, Program};
+pub use crate::executor::execution::plan::{Completion, OperationRun, PathSeg, PreparedRequest};
+pub use program::{build, build_described, build_for, build_with_reuse, ExecutionProgram};

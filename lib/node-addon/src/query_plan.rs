@@ -7,7 +7,7 @@ use hive_router::{
     executor::projection::plan::layout::EntryKind,
     fast_exec::{
         program::{Key, NO_CLASS, NO_FIELD},
-        Program,
+        ExecutionProgram,
     },
     pipeline::progressive_override::RequestOverrideContext,
     query_planner::{
@@ -200,7 +200,7 @@ pub struct JsComputedVariable {
     not_all: BTreeMap<String, bool>,
 }
 
-fn computed_variables(program: &Program) -> BTreeMap<String, JsComputedVariable> {
+fn computed_variables(program: &ExecutionProgram) -> BTreeMap<String, JsComputedVariable> {
     program
         .vars
         .iter()
@@ -213,7 +213,7 @@ fn computed_variables(program: &Program) -> BTreeMap<String, JsComputedVariable>
 }
 
 /// (variable name, wanted value) of each atom
-fn condition(program: &Program, atoms: &[(u16, bool)]) -> BTreeMap<String, bool> {
+fn condition(program: &ExecutionProgram, atoms: &[(u16, bool)]) -> BTreeMap<String, bool> {
     atoms
         .iter()
         .map(|&(var, want)| (program.vars[var as usize].name.to_string(), want))
@@ -260,7 +260,7 @@ struct JsSelection {
 }
 
 /// The fields of `layout`, an object stored in `class` (`NO_CLASS`: nothing brings it)
-fn fields(program: &Program, schema: &Schema, layout: u32, class: u32) -> Vec<JsField> {
+fn fields(program: &ExecutionProgram, schema: &Schema, layout: u32, class: u32) -> Vec<JsField> {
     let keys: &[Key] = match class {
         NO_CLASS => &[],
         class => &program.classes[class as usize].keys,
@@ -326,7 +326,12 @@ fn fields(program: &Program, schema: &Schema, layout: u32, class: u32) -> Vec<Js
 
 /// What an object field's value is written from, `None` when it's always `null`. Its type is
 /// worked out like the router's writer does (`object_type`).
-fn selection(program: &Program, schema: &Schema, child: u32, class: u32) -> Option<JsSelection> {
+fn selection(
+    program: &ExecutionProgram,
+    schema: &Schema,
+    child: u32,
+    class: u32,
+) -> Option<JsSelection> {
     let children = &program.children[child as usize];
     if children.ty == NONE {
         return None;

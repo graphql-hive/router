@@ -14,8 +14,8 @@ use crate::executor::execution::demand_control::{
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::executors::common::body_query;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
-use crate::fast_exec::program::{Request, RequestKind, When};
-use crate::fast_exec::Program;
+use crate::fast_exec::program::{RequestKind, RequestTemplate, RunConditions};
+use crate::fast_exec::ExecutionProgram;
 use crate::query_planner::planner::doc::{self, Doc, OpKind};
 use crate::query_planner::planner::plan_nodes::ConditionGroup;
 use crate::query_planner::state::supergraph_state::{OperationKind, SupergraphState};
@@ -235,7 +235,7 @@ impl DemandControlRuntime {
     /// how the actual cost is counted. Made once per plan, cached with it.
     pub(crate) fn compile_program(
         &self,
-        program: &Program,
+        program: &ExecutionProgram,
         doc: &Doc,
         operation_name: Option<&str>,
         root_type_name: &str,
@@ -246,7 +246,7 @@ impl DemandControlRuntime {
         let mut nodes = Vec::with_capacity(program.requests.len());
         for (i, request) in program.requests.iter().enumerate() {
             // the request's operation, read back from its `{"query":"…","variables":{` head
-            let Some((_, text)) = body_query(&request.head) else {
+            let Some((_, text)) = body_query(&request.body_prefix) else {
                 continue;
             };
             let Ok(document) = doc::parse(&text) else {
@@ -307,8 +307,8 @@ impl DemandControlRuntime {
     /// What one request costs, nothing when its conditions keep it from going out
     fn request_cost(
         &self,
-        program: &Program,
-        request: &Request,
+        program: &ExecutionProgram,
+        request: &RequestTemplate,
         document: &Doc,
         kind: &OperationKind,
         supergraph_state: &SupergraphState,
@@ -346,7 +346,7 @@ impl DemandControlRuntime {
 /// their paths, each with the @skip/@include of the fields and fragments on the way. `None`:
 /// always (a path with no conditions, or one we can't follow).
 fn entity_groups(
-    program: &Program,
+    program: &ExecutionProgram,
     doc: &Doc,
     operation_name: Option<&str>,
     aliases: &[crate::fast_exec::program::Alias],
@@ -455,7 +455,7 @@ fn push_conds(doc: &Doc, dirs: &[doc::Dir], on: &mut (Vec<String>, Vec<String>))
 
 /// A request's text reads the router's own variables in `@include`/`@skip` too, the client
 /// never sends them: each `Cond` on one becomes the client's conditions for either side
-fn router_vars(program: &Program, expr: CostExpr) -> CostExpr {
+fn router_vars(program: &ExecutionProgram, expr: CostExpr) -> CostExpr {
     if !program.vars.iter().any(|v| v.none_of.is_some()) {
         return expr;
     }
@@ -463,7 +463,7 @@ fn router_vars(program: &Program, expr: CostExpr) -> CostExpr {
     walk(program, &mut expr);
     return expr;
 
-    fn walk(program: &Program, expr: &mut CostExpr) {
+    fn walk(program: &ExecutionProgram, expr: &mut CostExpr) {
         match expr {
             CostExpr::Add(items) => items.iter_mut().for_each(|e| walk(program, e)),
             CostExpr::Mul(a, b) => {
@@ -497,7 +497,7 @@ fn router_vars(program: &Program, expr: CostExpr) -> CostExpr {
 }
 
 /// `expr` only when one of the program's conditions in `when` holds
-fn when_cost(program: &Program, when: &When, expr: CostExpr) -> CostExpr {
+fn when_cost(program: &ExecutionProgram, when: &RunConditions, expr: CostExpr) -> CostExpr {
     let Some(ids) = when else {
         return expr;
     };
@@ -522,7 +522,7 @@ fn when_cost(program: &Program, when: &When, expr: CostExpr) -> CostExpr {
 /// When variable `var` is `wanted`, as groups of the client's variables (any of them). The
 /// router's own variables aren't in the request: one is `true` when not all of its `none_of`
 /// hold.
-fn atom_groups(program: &Program, var: u16, wanted: bool) -> Vec<ConditionGroup> {
+fn atom_groups(program: &ExecutionProgram, var: u16, wanted: bool) -> Vec<ConditionGroup> {
     let v = &program.vars[var as usize];
     let Some(atoms) = &v.none_of else {
         let name = v.name.to_string();

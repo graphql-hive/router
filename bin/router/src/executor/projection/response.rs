@@ -8,7 +8,7 @@
 //! and list index it passes on the way back up is added to it. A response without such nulls
 //! pays a length check per field.
 
-use crate::executor::execution::plan::{write_cell_raw, Run};
+use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::operation_filter::PathSegment;
 use crate::executor::projection::plan::layout::{Entry, EntryKind, Layout, KEY_WINDOW, NO_DUP};
 use crate::executor::response::graphql_error::{
@@ -23,7 +23,7 @@ use crate::query_planner::planner::schema::{TypeId, NONE};
 /// (what plugins took out of the operation) are written as null, `patches` (what plugins
 /// changed in the data) as they say.
 pub(crate) fn response(
-    run: &Run,
+    run: &OperationRun,
     extensions: &[u8],
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
@@ -31,7 +31,7 @@ pub(crate) fn response(
 ) -> usize {
     out.extend_from_slice(b"{\"data\":");
     let (nulls, null_count) = data(run, rejected, patches, out);
-    let errors = &run.s.errors;
+    let errors = &run.buffers.errors;
     if !errors.is_empty() || null_count > 0 {
         out.extend_from_slice(b",\"errors\":[");
         out.extend_from_slice(errors);
@@ -46,13 +46,13 @@ pub(crate) fn response(
         out.extend_from_slice(extensions);
     }
     out.push(b'}');
-    run.s.error_count + null_count
+    run.buffers.error_count + null_count
 }
 
 /// Only what goes under `data`. Gives back the errors of the nulls it wrote (JSON objects,
 /// commas between them) and how many.
 pub(crate) fn data(
-    run: &Run,
+    run: &OperationRun,
     rejected: Option<&Trie>,
     patches: Option<&Patch>,
     out: &mut Vec<u8>,
@@ -79,7 +79,7 @@ pub(crate) struct Found<'p> {
 }
 
 impl Found<'_> {
-    pub(crate) fn error(&self, run: &Run) -> GraphQLError {
+    pub(crate) fn error(&self, run: &OperationRun) -> GraphQLError {
         let mut error = match self.field {
             None => GraphQLError::from("Value is not a valid enum value"),
             Some((ty, name)) => {
@@ -118,7 +118,7 @@ enum Step<'p> {
 
 /// The errors for what the writer found: every enum value, and the nulls nothing explains
 #[cold]
-fn null_errors(run: &Run, open: &[Open]) -> (Vec<u8>, usize) {
+fn null_errors(run: &OperationRun, open: &[Open]) -> (Vec<u8>, usize) {
     let errors = run_error_paths(run);
     let failed = failed_places(run);
     let mut out = Vec::new();
@@ -169,13 +169,13 @@ fn null_errors(run: &Run, open: &[Open]) -> (Vec<u8>, usize) {
 }
 
 /// The paths of the errors the run has so far
-fn run_error_paths(run: &Run) -> Vec<Vec<Seg>> {
-    if run.s.errors.is_empty() {
+fn run_error_paths(run: &OperationRun) -> Vec<Vec<Seg>> {
+    if run.buffers.errors.is_empty() {
         return Vec::new();
     }
-    let mut array = Vec::with_capacity(run.s.errors.len() + 2);
+    let mut array = Vec::with_capacity(run.buffers.errors.len() + 2);
     array.push(b'[');
-    array.extend_from_slice(&run.s.errors);
+    array.extend_from_slice(&run.buffers.errors);
     array.push(b']');
     let errors: Vec<GraphQLError> = sonic_rs::from_slice(&array).unwrap_or_default();
     errors
@@ -192,11 +192,11 @@ pub(crate) struct FailedPlaces {
     regions: Vec<Vec<Option<String>>>,
 }
 
-pub(crate) fn failed_places(run: &Run) -> FailedPlaces {
+pub(crate) fn failed_places(run: &OperationRun) -> FailedPlaces {
     let program = run.program;
     let mut objects = Vec::new();
     let mut regions = Vec::new();
-    for &i in run.s.failed_requests.iter() {
+    for &i in run.buffers.failed_requests.iter() {
         let r = &program.requests[i as usize];
         if matches!(r.kind, crate::fast_exec::program::RequestKind::Entities(_)) {
             objects.extend(run.target_objects(i));
@@ -341,14 +341,18 @@ impl Patch {
 }
 
 /// The entries the writer writes for an object of type `ty` with `layout`, in order
-pub(crate) fn visible_entries<'p>(run: &Run<'p, '_>, layout: u32, ty: TypeId) -> Vec<&'p Entry> {
+pub(crate) fn visible_entries<'p>(
+    run: &OperationRun<'p, '_>,
+    layout: u32,
+    ty: TypeId,
+) -> Vec<&'p Entry> {
     let program = run.program;
     let l: &Layout = &program.layouts[layout as usize];
     let mut seen = vec![false; l.dups as usize];
     l.entries
         .iter()
         .filter(|e| {
-            if e.cond != 0 && !run.s.cond_ok[e.cond as usize] {
+            if e.cond != 0 && !run.buffers.cond_ok[e.cond as usize] {
                 return false;
             }
             if e.types != 0 && program.guards[e.types as usize].binary_search(&ty).is_err() {
@@ -364,7 +368,12 @@ pub(crate) fn visible_entries<'p>(run: &Run<'p, '_>, layout: u32, ty: TypeId) ->
 
 /// The layout and concrete type of the object `e` holds, `None` when it's written as null
 #[inline(always)]
-pub(crate) fn object_type(run: &Run, e: &Entry, class: u32, first: u32) -> Option<(u32, TypeId)> {
+pub(crate) fn object_type(
+    run: &OperationRun,
+    e: &Entry,
+    class: u32,
+    first: u32,
+) -> Option<(u32, TypeId)> {
     let program = run.program;
     let children = &program.children[e.child as usize];
     if children.ty == NONE {
@@ -403,7 +412,7 @@ pub(crate) fn object_type(run: &Run, e: &Entry, class: u32, first: u32) -> Optio
 
 /// Whether the enum value in `cell` is one `e`'s enum has; others are written as null
 #[inline(always)]
-pub(crate) fn valid_enum(run: &Run, e: &Entry, cell: Cell) -> bool {
+pub(crate) fn valid_enum(run: &OperationRun, e: &Entry, cell: Cell) -> bool {
     let values = &run.program.enums[e.child as usize];
     run.arena
         .raw(cell)
@@ -412,7 +421,7 @@ pub(crate) fn valid_enum(run: &Run, e: &Entry, cell: Cell) -> bool {
 
 /// Whether the root's fields `done` picks make `data` null. Only for mutations, between their
 /// fields, so writing them out once more is fine.
-pub fn root_is_null(run: &Run, done: impl Fn(u16) -> bool) -> bool {
+pub fn root_is_null(run: &OperationRun, done: impl Fn(u16) -> bool) -> bool {
     let mut w = Writer::new(run, None);
     let l = &run.program.layouts[run.program.root_layout as usize];
     let mut scratch = Vec::new();
@@ -420,7 +429,7 @@ pub fn root_is_null(run: &Run, done: impl Fn(u16) -> bool) -> bool {
         if e.kind == EntryKind::Typename || e.field == NO_FIELD || !done(e.field) {
             continue;
         }
-        if e.cond != 0 && !run.s.cond_ok[e.cond as usize] {
+        if e.cond != 0 && !run.buffers.cond_ok[e.cond as usize] {
             continue;
         }
         // nothing merged yet: every field done so far came back null
@@ -437,7 +446,7 @@ pub fn root_is_null(run: &Run, done: impl Fn(u16) -> bool) -> bool {
 }
 
 struct Writer<'r, 'p, 's> {
-    run: &'r Run<'p, 's>,
+    run: &'r OperationRun<'p, 's>,
     rejected: Option<&'r Trie<'r>>,
     /// The nulls in non-null places and invalid enum values so far, see the module docs
     open: Vec<Open<'p>>,
@@ -455,7 +464,7 @@ pub(crate) enum W {
 }
 
 impl<'r, 'p, 's> Writer<'r, 'p, 's> {
-    fn new(run: &'r Run<'p, 's>, rejected: Option<&'r Trie<'r>>) -> Self {
+    fn new(run: &'r OperationRun<'p, 's>, rejected: Option<&'r Trie<'r>>) -> Self {
         Writer {
             run,
             rejected,
@@ -539,7 +548,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
         depth: u16,
         out: &mut Vec<u8>,
     ) -> W {
-        let program: &'p crate::fast_exec::program::Program = self.run.program;
+        let program: &'p crate::fast_exec::program::ExecutionProgram = self.run.program;
         // a fragment segment names the object's own type
         let typed = match (self.rejected, at) {
             (Some(trie), Some(at)) => trie
@@ -558,7 +567,7 @@ impl<'r, 'p, 's> Writer<'r, 'p, 's> {
             Vec::new()
         };
         for (n, e) in l.entries.iter().enumerate() {
-            if e.cond != 0 && !self.run.s.cond_ok[e.cond as usize] {
+            if e.cond != 0 && !self.run.buffers.cond_ok[e.cond as usize] {
                 continue;
             }
             if e.types != 0 && program.guards[e.types as usize].binary_search(&ty).is_err() {

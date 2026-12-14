@@ -26,7 +26,7 @@ use tracing::Instrument;
 /// `crate::fast_exec::Program`.
 #[derive(Clone)]
 pub struct PlannedQuery {
-    pub program: Arc<crate::fast_exec::Program>,
+    pub program: Arc<crate::fast_exec::ExecutionProgram>,
     /// The cost formula of its requests, when demand control is on
     pub demand_control: Option<Arc<DemandControlFormulaPlan>>,
 }

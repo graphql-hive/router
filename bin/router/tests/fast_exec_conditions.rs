@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use hive_router::fast_exec::{Outgoing, Run};
+use hive_router::fast_exec::{OperationRun, PreparedRequest};
 use hive_router::query_planner::planner::{op, plan, print, schema};
 
 struct Env {
@@ -50,14 +50,18 @@ fn run(query: &str, variables: &[u8]) -> (String, Vec<String>) {
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
     let program = hive_router::fast_exec::build(&s, &p, &reqs);
-    let mut run = Run::new(&program, &s, variables);
+    let mut run = OperationRun::new(&program, &s, variables);
     let client = reqwest::Client::new();
     let mut out = Vec::new();
     let mut asked = Vec::new();
     while !run.is_done() {
         out.clear();
-        run.ready(&mut out);
-        for Outgoing { request, body } in out.drain(..) {
+        run.prepare_ready_requests(&mut out);
+        for PreparedRequest {
+            request_id: request,
+            body,
+        } in out.drain(..)
+        {
             let sg = program.requests[request as usize].sg_name.to_string();
             let url = format!("http://127.0.0.1:{}/{sg}", env.port);
             let got = env.runtime.block_on(async {

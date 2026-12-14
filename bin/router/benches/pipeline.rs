@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use hive_router::fast_exec::{Outgoing, Run};
+use hive_router::fast_exec::{OperationRun, PreparedRequest};
 use hive_router::query_planner::planner::{op, plan, print, schema};
 
 struct Counting;
@@ -201,12 +201,16 @@ fn main() {
         // record the bodies, keyed by request body
         let mut bodies: Vec<Option<(Vec<u8>, Bytes)>> = vec![None; program.requests.len()];
         let output = {
-            let mut run = Run::new(&program, &s, w.variables);
+            let mut run = OperationRun::new(&program, &s, w.variables);
             let mut out = Vec::new();
             while !run.is_done() {
                 out.clear();
-                run.ready(&mut out);
-                for Outgoing { request, body } in out.drain(..) {
+                run.prepare_ready_requests(&mut out);
+                for PreparedRequest {
+                    request_id: request,
+                    body,
+                } in out.drain(..)
+                {
                     let r = &program.requests[request as usize];
                     let url = format!("http://127.0.0.1:{port}/{}", r.sg_name);
                     let got = runtime.block_on(async {
@@ -377,19 +381,23 @@ fn print_traces() {
 }
 
 fn replay(
-    program: &hive_router::fast_exec::Program,
+    program: &hive_router::fast_exec::ExecutionProgram,
     s: &schema::Schema,
     variables: &[u8],
     bodies: &[Option<(Vec<u8>, Bytes)>],
 ) -> Vec<u8> {
-    let mut run = Run::new(program, s, variables);
+    let mut run = OperationRun::new(program, s, variables);
     let mut out = Vec::new();
     while !run.is_done() {
         out.clear();
         let t = Instant::now();
-        run.ready(&mut out);
+        run.prepare_ready_requests(&mut out);
         READY_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
-        for Outgoing { request, body } in out.drain(..) {
+        for PreparedRequest {
+            request_id: request,
+            body,
+        } in out.drain(..)
+        {
             let (sent, got) = bodies[request as usize].as_ref().expect("a recorded body");
             debug_assert_eq!(sent, &body);
             let got = got.clone();
@@ -409,7 +417,7 @@ fn build(
     s: &hive_router::query_planner::planner::schema::Schema,
     p: &hive_router::query_planner::planner::plan::Plan,
     reqs: &[hive_router::query_planner::planner::print::Request],
-) -> hive_router::fast_exec::Program {
+) -> hive_router::fast_exec::ExecutionProgram {
     if std::env::var("REUSE").is_ok_and(|v| v == "1") {
         hive_router::fast_exec::build_with_reuse(s, p, reqs)
     } else {
