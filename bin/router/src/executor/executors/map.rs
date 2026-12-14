@@ -170,9 +170,9 @@ impl SubgraphCircuitBreaker {
     pub(super) async fn call<T, E>(
         &self,
         future: impl Future<Output = Result<T, E>>,
-        is_slot_timeout: impl Fn(&E) -> bool,
+        exclude: impl Fn(&E) -> bool,
     ) -> Result<Result<T, recloser::Error<E>>, E> {
-        call_unless_slot_timeout(&self.recloser, future, is_slot_timeout).await
+        call_unless_excluded(&self.recloser, future, exclude).await
     }
 
     pub(super) fn is_failure_status(&self, status: StatusCode) -> bool {
@@ -191,20 +191,20 @@ pub(super) fn http_origin(endpoint: &Uri) -> String {
 }
 type CircuitBreakersBySubgraph = DashMap<SubgraphName, SubgraphCircuitBreaker>;
 
-/// Runs `fut` through the circuit breaker, leaving out slot timeouts: they never reached the
-/// subgraph. recloser records a skipped error as a success but a dropped future as nothing, so
-/// on a slot timeout we park the inner future, drop the breaker's, and return the outer `Err`.
-/// `is_slot_timeout` tells which errors are slot timeouts.
-async fn call_unless_slot_timeout<T, E>(
+/// Runs `fut` through the circuit breaker, excluding errors such as slot timeouts that never
+/// reached the subgraph. Recloser records a skipped error as a success but a dropped future as
+/// nothing, so for excluded errors we park the inner future, drop the breaker's, and return the
+/// outer `Err`.
+async fn call_unless_excluded<T, E>(
     recloser: &AsyncRecloser,
     fut: impl std::future::Future<Output = Result<T, E>>,
-    is_slot_timeout: impl Fn(&E) -> bool,
+    exclude: impl Fn(&E) -> bool,
 ) -> Result<Result<T, recloser::Error<E>>, E> {
-    let (slot_timeout_tx, slot_timeout_rx) = tokio::sync::oneshot::channel();
+    let (excluded_tx, excluded_rx) = tokio::sync::oneshot::channel();
     let fut = async move {
         match fut.await {
-            Err(err) if is_slot_timeout(&err) => {
-                let _ = slot_timeout_tx.send(err);
+            Err(err) if exclude(&err) => {
+                let _ = excluded_tx.send(err);
                 std::future::pending().await
             }
             other => other,
@@ -213,7 +213,7 @@ async fn call_unless_slot_timeout<T, E>(
     tokio::select! {
         biased;
         res = recloser.call(fut) => Ok(res),
-        Ok(slot_timeout) = slot_timeout_rx => Err(slot_timeout),
+        Ok(err) = excluded_rx => Err(err),
     }
 }
 
@@ -415,14 +415,16 @@ impl SubgraphExecutorMap {
                 let config = context.options.event_providers.get(key).ok_or_else(|| {
                     ConnectorBuildError::EventProviderUnknown(key.clone(), name.clone())
                 })?;
-                let provider = providers.entry(key.clone()).or_insert_with(|| match config {
-                    EventProviderConfig::Memory {} => {
-                        let bus = MemoryProvider::default();
-                        #[cfg(feature = "testing")]
-                        self.memory_providers.insert(key.clone(), bus.clone());
-                        Arc::new(bus)
-                    }
-                });
+                let provider = providers
+                    .entry(key.clone())
+                    .or_insert_with(|| match config {
+                        EventProviderConfig::Memory {} => {
+                            let bus = MemoryProvider::default();
+                            #[cfg(feature = "testing")]
+                            self.memory_providers.insert(key.clone(), bus.clone());
+                            Arc::new(bus)
+                        }
+                    });
                 fields.insert(field.clone(), (definition.clone(), provider.clone()));
             }
             self.register_subgraph_timeout(name)?;
@@ -439,7 +441,12 @@ impl SubgraphExecutorMap {
                 }),
             );
         }
-        let Some(definitions) = context.planner.connectors.as_deref().filter(|defs| !defs.synthetic.is_empty()) else {
+        let Some(definitions) = context
+            .planner
+            .connectors
+            .as_deref()
+            .filter(|defs| !defs.synthetic.is_empty())
+        else {
             return Ok(());
         };
         let traffic = &self.config.traffic_shaping;
@@ -804,7 +811,7 @@ impl SubgraphExecutorMap {
                         });
                         let circuit_breaker_metrics =
                             &self.telemetry_context.metrics.circuit_breaker;
-                        match call_unless_slot_timeout(&recloser, exec_fut, |err| {
+                        match call_unless_excluded(&recloser, exec_fut, |err| {
                             matches!(err, SubgraphExecutorError::RequestSlotTimeout)
                         })
                         .await
@@ -898,12 +905,37 @@ impl SubgraphExecutorMap {
         execution_request: SubgraphExecutionRequest<'exec>,
         client_request: &ClientRequestDetails<'exec>,
         context: &SharedRequestContext,
-    ) -> Result<BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>, SubgraphExecutorError> {
+    ) -> Result<
+        BoxStream<'static, Result<SubgraphResponse<'static>, SubgraphExecutorError>>,
+        SubgraphExecutorError,
+    > {
         let Some(graph) = self.events.get(subgraph_name) else {
-            return self.subscribe(subgraph_name, execution_request, client_request).await;
+            return self
+                .subscribe(subgraph_name, execution_request, client_request)
+                .await;
         };
-        let executor = EventExecutor { graph: graph.clone(), context: context.clone() };
-        self.establish_subscription(subgraph_name, execution_request, client_request, "events", |request, timeout| executor.subscribe(request, timeout)).await
+        let executor = EventExecutor {
+            graph: graph.clone(),
+            context: context.clone(),
+        };
+        self.establish_subscription(
+            subgraph_name,
+            execution_request,
+            client_request,
+            "events",
+            |request, timeout| executor.subscribe(request, timeout),
+            |err| {
+                matches!(
+                    err,
+                    SubgraphExecutorError::EventNoChannels
+                        | SubgraphExecutorError::EventTooManyChannels
+                        | SubgraphExecutorError::EventMultipleLists
+                        | SubgraphExecutorError::EventInvalidOperation
+                        | SubgraphExecutorError::EventContextUnavailable(_)
+                )
+            },
+        )
+        .await
     }
 
     pub async fn subscribe<'exec>(
@@ -917,7 +949,15 @@ impl SubgraphExecutorMap {
     > {
         let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
         let executor = self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
-        self.establish_subscription(subgraph_name, execution_request, client_request, executor.executor_name(), |request, timeout| executor.subscribe(request, timeout)).await
+        self.establish_subscription(
+            subgraph_name,
+            execution_request,
+            client_request,
+            executor.executor_name(),
+            |request, timeout| executor.subscribe(request, timeout),
+            |_| false,
+        )
+        .await
     }
 
     async fn establish_subscription<'exec, T, E, F>(
@@ -927,6 +967,7 @@ impl SubgraphExecutorMap {
         client_request: &ClientRequestDetails<'exec>,
         executor: &str,
         subscribe: impl FnOnce(SubgraphExecutionRequest<'exec>, Option<Duration>) -> F,
+        exclude: impl Fn(&E) -> bool,
     ) -> Result<T, E>
     where
         E: From<SubgraphExecutorError>,
@@ -951,25 +992,23 @@ impl SubgraphExecutorMap {
             .map(|r| r.value().clone());
 
         let result = match circuit_breaker {
-            Some(SubgraphCircuitBreaker { recloser, .. }) => {
-                let circuit_breaker_metrics = &self.telemetry_context.metrics.circuit_breaker;
-                recloser
-                    .call(subscribe_fut)
-                    .map(|res| match res {
-                        Ok(stream) => {
-                            circuit_breaker_metrics.record_success(subgraph_name);
-                            Ok(stream)
-                        }
-                        Err(recloser::Error::Inner(e)) => {
-                            circuit_breaker_metrics.record_failure(subgraph_name);
-                            Err(e)
-                        }
-                        Err(recloser::Error::Rejected) => {
-                            circuit_breaker_metrics.record_short_circuit(subgraph_name);
-                            Err(SubgraphExecutorError::CircuitBreakerRejected.into())
-                        }
-                    })
-                    .await
+            Some(breaker) => {
+                let metrics = &self.telemetry_context.metrics.circuit_breaker;
+                match breaker.call(subscribe_fut, exclude).await {
+                    Err(err) => Err(err),
+                    Ok(Ok(stream)) => {
+                        metrics.record_success(subgraph_name);
+                        Ok(stream)
+                    }
+                    Ok(Err(recloser::Error::Inner(err))) => {
+                        metrics.record_failure(subgraph_name);
+                        Err(err)
+                    }
+                    Ok(Err(recloser::Error::Rejected)) => {
+                        metrics.record_short_circuit(subgraph_name);
+                        Err(SubgraphExecutorError::CircuitBreakerRejected.into())
+                    }
+                }
             }
             None => subscribe_fut.await,
         };
@@ -1541,7 +1580,7 @@ mod tests {
     use hive_console_sdk::circuit_breaker::CircuitBreakerBuilder;
     use recloser::AsyncRecloser;
 
-    use super::call_unless_slot_timeout;
+    use super::call_unless_excluded;
     use crate::executor::executors::error::SubgraphExecutorError;
 
     #[derive(Debug, PartialEq)]
@@ -1563,7 +1602,7 @@ mod tests {
     }
 
     async fn call(breaker: &AsyncRecloser, result: Result<(), SubgraphExecutorError>) -> Outcome {
-        match call_unless_slot_timeout(breaker, async { result }, |err| {
+        match call_unless_excluded(breaker, async { result }, |err| {
             matches!(err, SubgraphExecutorError::RequestSlotTimeout)
         })
         .await
