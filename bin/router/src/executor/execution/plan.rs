@@ -426,10 +426,13 @@ impl<'p, 's> OperationRun<'p, 's> {
         let s = &mut self.buffers;
         let variables = self.variables;
         for (i, b) in self.program.blocks.iter().enumerate() {
-            // `if` is true unless the variable says false
-            let deferred = b.var.is_none_or(|v| match s.var_spans[v as usize] {
-                Some((a, z)) => &variables[a as usize..z as usize] != b"false",
-                None => self.program.vars[v as usize].default_bool != Some(false),
+            let deferred = b.deferred(|v| match s.var_spans[v as usize] {
+                Some((a, z)) => match &variables[a as usize..z as usize] {
+                    b"true" => Some(true),
+                    b"false" => Some(false),
+                    _ => None,
+                },
+                None => self.program.vars[v as usize].default_bool,
             });
             let effective_block = if deferred {
                 i as u32

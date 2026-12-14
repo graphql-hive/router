@@ -262,7 +262,7 @@ pub async fn execute_plan<'exec>(
             // it's written at is (`@skip`/`@include`)
             let deferred = !matches!(planned_request.defer, DeferDelivery::Disabled)
                 && program.blocks.iter().any(|b| {
-                    b.var.is_none_or(|v| value(v) != Some(false))
+                    b.deferred(value)
                         && b.conds.iter().any(|&c| {
                             program.conds[c as usize].iter().all(|&(v, want)| {
                                 v >= crate::fast_exec::program::DEFER_ATOM
@@ -575,60 +575,120 @@ pub(crate) fn run_deferred_end_hooks<'exec>(
     sink: &ResponseHeaderSink,
     demand_control_cost: Option<DemandControlCost>,
 ) -> Result<DeferredHookOutput, PlanExecutionOutput> {
-    if !members.is_empty() {
-        let written: HashMap<String, sonic_rs::Value> =
-            sonic_rs::from_slice(members).unwrap_or_default();
-        extensions.extend(written);
-    }
+    merge_members(&mut extensions, members);
     let mut errors = errors;
     let mut patches = None;
     if !callbacks.is_empty() {
-        let size = run.arena.bodies.iter().map(|b| b.len()).sum();
         // plugins get the run itself, an empty one stands in until they give it back
         let taken = std::mem::replace(run, run.empty_placeholder());
-        let mut payload = OnExecuteEndHookPayload {
-            data: ResponseData::new(taken, rejected),
+        let (taken, done) = run_end_hooks(
+            callbacks,
+            state,
+            taken,
+            rejected,
             errors,
             extensions,
-            request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
-            response_size_estimate: size,
             demand_control_cost,
-            response_headers: std::mem::take(headers),
+            std::mem::take(headers),
             has_next,
-        };
-        let mut early = None;
-        for callback in callbacks {
-            let result = callback(payload);
-            payload = result.payload;
-            if let EndControlFlow::EndWithResponse(response) = result.control_flow {
-                early = Some(response);
-                break;
-            }
-        }
-        let (taken, changes, data_errors) = payload.data.into_parts();
+            sink,
+        );
         *run = taken;
-        if let Some(response) = early {
-            sink.store(payload.response_headers);
-            return Err(on_execute_output(response, sink));
-        }
-        *headers = payload.response_headers;
-        errors = payload.errors;
-        errors.extend(data_errors);
-        extensions = payload.extensions;
-        patches = changes;
+        let done = done?;
+        *headers = done.headers;
+        errors = done.errors;
+        extensions = done.extensions;
+        patches = done.patches;
     }
     let (errors, status) = plugin_errors(state, masking, errors);
-    let members = if extensions.is_empty() {
-        Vec::new()
-    } else {
-        sonic_rs::to_vec(&extensions).unwrap_or_default()
-    };
     Ok(DeferredHookOutput {
         errors,
-        extension_members_json: members,
+        extension_members_json: members_json(&extensions),
         status,
         patches,
     })
+}
+
+/// What the end hooks left: the errors (theirs and the data's), extensions, headers, and what
+/// they changed in the data
+struct EndHooksDone {
+    errors: Vec<GraphQLError>,
+    extensions: HashMap<String, sonic_rs::Value>,
+    headers: ResponseHeaderAggregator,
+    patches: Option<Patch>,
+}
+
+/// Runs the end hooks over the run's data. The run comes back either way, with what they left,
+/// or with the response one of them ended the operation with (its headers in `sink`).
+#[allow(clippy::too_many_arguments)]
+fn run_end_hooks<'exec>(
+    callbacks: Vec<OnExecuteEndCallback<'exec>>,
+    state: &'exec PluginRequestState<'exec>,
+    run: OperationRun<'exec, 'exec>,
+    rejected: Option<&'exec Trie<'exec>>,
+    errors: Vec<GraphQLError>,
+    extensions: HashMap<String, sonic_rs::Value>,
+    cost: Option<DemandControlCost>,
+    headers: ResponseHeaderAggregator,
+    has_next: bool,
+    sink: &ResponseHeaderSink,
+) -> (
+    OperationRun<'exec, 'exec>,
+    Result<EndHooksDone, PlanExecutionOutput>,
+) {
+    let size = run.arena.bodies.iter().map(|b| b.len()).sum();
+    let mut payload = OnExecuteEndHookPayload {
+        data: ResponseData::new(run, rejected),
+        errors,
+        extensions,
+        request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
+        response_size_estimate: size,
+        demand_control_cost: cost,
+        response_headers: headers,
+        has_next,
+    };
+    let mut early = None;
+    for callback in callbacks {
+        let result = callback(payload);
+        payload = result.payload;
+        if let EndControlFlow::EndWithResponse(response) = result.control_flow {
+            early = Some(response);
+            break;
+        }
+    }
+    let (run, patches, data_errors) = payload.data.into_parts();
+    if let Some(response) = early {
+        // an early response's own headers replace these when it has any
+        sink.store(payload.response_headers);
+        return (run, Err(on_execute_output(response, sink)));
+    }
+    let mut errors = payload.errors;
+    errors.extend(data_errors);
+    let done = EndHooksDone {
+        errors,
+        extensions: payload.extensions,
+        headers: payload.response_headers,
+        patches,
+    };
+    (run, Ok(done))
+}
+
+/// Adds `extensions` members written as JSON (`"a":1,"b":2` inside braces) to `to`
+fn merge_members(to: &mut HashMap<String, sonic_rs::Value>, members: &[u8]) {
+    if members.is_empty() {
+        return;
+    }
+    let written: HashMap<String, sonic_rs::Value> =
+        sonic_rs::from_slice(members).unwrap_or_default();
+    to.extend(written);
+}
+
+/// `extensions` as the writer writes them, nothing when empty
+fn members_json(extensions: &HashMap<String, sonic_rs::Value>) -> Vec<u8> {
+    if extensions.is_empty() {
+        return Vec::new();
+    }
+    sonic_rs::to_vec(extensions).unwrap_or_default()
 }
 
 /// What `run_deferred_end_hooks` gives back for the primary part
@@ -704,44 +764,34 @@ fn finish_with_plugins<'exec>(
 ) -> PlanExecutionOutput {
     errors.extend(run_errors(&executed.run));
     record(&errors);
-    if !executed.extensions.is_empty() {
-        let written: HashMap<String, sonic_rs::Value> =
-            sonic_rs::from_slice(&executed.extensions).unwrap_or_default();
-        extensions.extend(written);
-    }
+    merge_members(&mut extensions, &executed.extensions);
     let mutation = executed.run.program.mutation;
     executed.finalize_headers(!errors.is_empty());
     let mut response_headers = std::mem::take(&mut executed.response_headers);
     let mut patches = None;
 
     if !callbacks.is_empty() {
-        let size = executed.run.arena.bodies.iter().map(|b| b.len()).sum();
-        let mut payload = OnExecuteEndHookPayload {
-            data: ResponseData::new(executed.run, rejected),
+        let (run, done) = run_end_hooks(
+            callbacks,
+            state,
+            executed.run,
+            rejected,
             errors,
             extensions,
-            request_context: state.request_context.for_plugin::<hooks::OnExecute>(),
-            response_size_estimate: size,
-            demand_control_cost: cost,
+            cost,
             response_headers,
-            has_next: false,
+            false,
+            response_header_sink,
+        );
+        let done = match done {
+            Ok(done) => done,
+            Err(early) => return early,
         };
-        for callback in callbacks {
-            let result = callback(payload);
-            payload = result.payload;
-            if let EndControlFlow::EndWithResponse(response) = result.control_flow {
-                // an early response's own headers replace these when it has any
-                response_header_sink.store(payload.response_headers);
-                return on_execute_output(response, response_header_sink);
-            }
-        }
-        let (run, changes, data_errors) = payload.data.into_parts();
         executed.run = run;
-        patches = changes;
-        errors = payload.errors;
-        errors.extend(data_errors);
-        extensions = payload.extensions;
-        response_headers = payload.response_headers;
+        patches = done.patches;
+        errors = done.errors;
+        extensions = done.extensions;
+        response_headers = done.headers;
         // plugins can make the policy stricter, never cacheable for mutations or errors
         if mutation || !errors.is_empty() {
             cache_control::finalize(&mut response_headers, true, 0);
@@ -752,11 +802,7 @@ fn finish_with_plugins<'exec>(
     let (errors, status_code) = plugin_errors(state, masking, errors);
     // the errors and extensions as the writer writes them
     set_run_errors(&mut executed.run, &errors);
-    executed.extensions = if extensions.is_empty() {
-        Vec::new()
-    } else {
-        sonic_rs::to_vec(&extensions).unwrap_or_default()
-    };
+    executed.extensions = members_json(&extensions);
     let mut output = executed.finish(rejected, patches.as_ref(), response_header_sink);
     output.status_code = status_code;
     output

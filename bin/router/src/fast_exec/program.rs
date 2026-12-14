@@ -86,6 +86,20 @@ pub struct DeferBlock {
     pub conds: Vec<u32>,
 }
 
+impl DeferBlock {
+    /// Whether its `if:` defers it, `value` reading a variable (`None`: null, or missing with
+    /// no default)
+    pub fn deferred(&self, value: impl Fn(u16) -> Option<bool>) -> bool {
+        self.var.is_none_or(|v| defers_when(value(v)))
+    }
+}
+
+/// What `@defer(if:)` means: deferred unless it's false. True, null, a variable missing with
+/// no default, and no `if:` at all defer.
+pub fn defers_when(value: Option<bool>) -> bool {
+    value != Some(false)
+}
+
 pub struct Var {
     pub name: Box<str>,
     /// `$name` with quotes, as a JSON key: `"name":`

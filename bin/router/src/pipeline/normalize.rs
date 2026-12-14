@@ -1,3 +1,4 @@
+use crate::fast_exec::program::defers_when;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -332,7 +333,7 @@ impl<'d> SelectionWalker<'d> {
                     .doc
                     .sel_dirs(sel)
                     .iter()
-                    .any(|dir| dir.name == "defer" && self.if_value(dir) != Some(false));
+                    .any(|dir| dir.name == "defer" && defers_when(self.if_value(dir)));
             let inner = match sel {
                 Sel::Field(i) => Some(self.doc.fields[i as usize].set),
                 _ => self.fragment_selection_set(sel),
