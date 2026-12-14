@@ -69,7 +69,7 @@ event_providers:
 ```
 
 - Providers are named at the top level. A reference to an unknown provider prevents the new supergraph from activating.
-- `memory` is the only provider in this release. It is for in-process tests, not a production message broker. The `testing` feature exposes `SubgraphExecutorMap::publish_event` to publish bytes without a network endpoint. Messages are not replayed.
+- `memory` is the only provider in this release. It is for in-process tests, not a production message broker. The `testing` feature exposes `SubgraphExecutorMap::publish_event` to publish bytes without a network endpoint. Messages are not replayed. If a subscriber falls behind the memory provider's 128-message channel buffer, the provider ends that subscription with `EVENT_PROVIDER_ERROR`.
 - Clients use the existing subscription transports. Do not link the Apollo Connect spec in an event subgraph. `@connect` still does not support subscriptions.
 
 ## Behavior
