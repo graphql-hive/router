@@ -8,7 +8,7 @@ use hive_router::executor::response::subgraph_response::SubgraphResponse;
 use serde_json::{json, Value};
 use tokio::time::timeout;
 
-use crate::testkit::{coprocessor::TestCoprocessor, Started, TestRouter};
+use crate::testkit::{coprocessor::TestCoprocessor, Gate, Started, TestRouter};
 
 const CONFIG: &str = r#"
 supergraph:
@@ -232,6 +232,89 @@ coprocessor:
     for patch in patches {
         patch.assert_async().await;
     }
+}
+
+#[ntex::test]
+async fn should_end_with_one_provider_error_when_a_memory_subscriber_lags() {
+    let mut main = mockito::Server::new_async().await;
+    let gate = Gate::default();
+    let wait = gate.waiter();
+    let entities = main
+        .mock("POST", "/")
+        .with_header("content-type", "application/json")
+        .with_chunked_body(move |writer| {
+            wait("main");
+            writer.write_all(br#"{"data":{"_entities":[{"name":"Example"}]}}"#)
+        })
+        .expect(1)
+        .create_async()
+        .await;
+    let router = TestRouter::builder()
+        .capture_logs()
+        .inline_config(CONFIG)
+        .with_subgraphs_url(main.url())
+        .with_subgraph_origins(&["http://main"])
+        .build()
+        .start()
+        .await;
+    let runtime = router.schema_state().configured_runtime().unwrap();
+    let mut client = WsClient::new(router.ws().await).init(None).await.unwrap();
+    let mut stream = client
+        .subscribe(
+            SubscribePayload {
+                query: "subscription { updates(ids: [7]) { id name } }".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    wait_for_subscriptions(&router, 1).await;
+    timeout(Duration::from_secs(5), async {
+        let publish = || {
+            assert!(runtime.subgraph_executor_map.publish_event(
+                "bus",
+                "quote:7",
+                r#"{"id":7}"#.into()
+            ))
+        };
+        publish();
+        assert_eq!(gate.arrivals(1).await, ["main"]);
+        // keep the first entity fetch in flight while overflowing the 128-message channel
+        for _ in 0..129 {
+            publish();
+        }
+        gate.release();
+        let first = payload(stream.next().await.unwrap().unwrap());
+        let error = payload(stream.next().await.unwrap().unwrap());
+        insta::assert_json_snapshot!([first, error], @r#"
+        [
+          {
+            "data": {
+              "updates": {
+                "id": "7",
+                "name": "Example"
+              }
+            }
+          },
+          {
+            "errors": [
+              {
+                "message": "Event provider failed",
+                "extensions": {
+                  "code": "EVENT_PROVIDER_ERROR",
+                  "service": "events"
+                }
+              }
+            ]
+          }
+        ]
+        "#);
+        assert!(stream.next().await.is_none());
+    })
+    .await
+    .unwrap();
+    entities.assert_async().await;
 }
 
 #[ntex::test]
