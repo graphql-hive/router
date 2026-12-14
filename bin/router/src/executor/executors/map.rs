@@ -8,7 +8,7 @@ use std::{
 use crate::config::{
     demand_control::DemandControlMode,
     override_subgraph_urls::{OverrideSubgraphUrlsConfig, UrlOrExpression},
-    subscriptions::{SubscriptionProtocol, SupergraphSubscriptionsConfig},
+    subscriptions::{EventProviderConfig, SubscriptionProtocol, SupergraphSubscriptionsConfig},
     traffic_shaping::{
         DurationOrExpression, StatusCodeMatcher, SupergraphTrafficShapingConfig,
         TrafficShapingSubgraphCompressionConfig, WebSocketExecuteMode,
@@ -43,6 +43,8 @@ use crate::executor::{
             ConnectorExecutor,
         },
         error::{ConnectorBuildError, SubgraphExecutorError},
+        event::{EventExecutor, EventGraph},
+        event_provider::{EventProvider, MemoryProvider},
         http::{
             endpoint_host_port, HTTPSubgraphExecutor, HttpClientProvider, SubgraphHttpResponse,
         },
@@ -76,8 +78,8 @@ type ExpressionEndpointsBySubgraphMap = HashMap<SubgraphName, VrlProgram>;
 type TimeoutsBySubgraph = DashMap<SubgraphName, DurationOrProgram>;
 
 #[derive(Clone, Copy)]
-pub(crate) struct ConnectorBuildContext<'a> {
-    pub definitions: &'a crate::query_planner::connectors::ConnectorDefinitions,
+pub(crate) struct LocalSubgraphBuildContext<'a> {
+    pub planner: &'a crate::query_planner::planner::Planner,
     pub schema: &'a Arc<SchemaMetadata>,
     pub document: &'a graphql_tools::static_graphql::schema::Document,
     pub options: &'a SupergraphOptions,
@@ -382,6 +384,9 @@ fn run_end_hooks<'exec>(
 
 pub struct SubgraphExecutorMap {
     connectors: HashMap<String, ConnectorExecutor>,
+    events: HashMap<String, Arc<EventGraph>>,
+    #[cfg(feature = "testing")]
+    memory_providers: HashMap<String, MemoryProvider>,
     http_executors_by_subgraph: ExecutorsBySubgraphMap,
     subscription_executors_by_subgraph: ExecutorsBySubgraphMap,
     /// Targets of the WebSocket subscription executors, so queries in `reuse_existing` mode
@@ -433,6 +438,9 @@ impl SubgraphExecutorMap {
 
         Ok(SubgraphExecutorMap {
             connectors: Default::default(),
+            events: Default::default(),
+            #[cfg(feature = "testing")]
+            memory_providers: Default::default(),
             http_executors_by_subgraph: Default::default(),
             subscription_executors_by_subgraph: Default::default(),
             websocket_targets_by_subgraph: Default::default(),
@@ -515,10 +523,43 @@ impl SubgraphExecutorMap {
         Ok(subgraph_executor_map)
     }
 
-    pub(crate) fn register_connectors(
+    pub(crate) fn register_local_subgraphs(
         &mut self,
-        context: ConnectorBuildContext<'_>,
+        context: LocalSubgraphBuildContext<'_>,
     ) -> Result<(), ConnectorBuildError> {
+        let input_objects = Arc::new(connector_input_objects(context.document));
+        let mut providers: HashMap<String, Arc<dyn EventProvider>> = HashMap::new();
+        for (name, definitions) in &context.planner.events.graphs {
+            let mut fields = HashMap::new();
+            for (field, definition) in definitions {
+                let key = &definition.provider;
+                let config = context.options.event_providers.get(key).ok_or_else(|| {
+                    ConnectorBuildError::EventProviderUnknown(key.clone(), name.clone())
+                })?;
+                let provider = providers.entry(key.clone()).or_insert_with(|| match config {
+                    EventProviderConfig::Memory {} => {
+                        let bus = MemoryProvider::default();
+                        #[cfg(feature = "testing")]
+                        self.memory_providers.insert(key.clone(), bus.clone());
+                        Arc::new(bus)
+                    }
+                });
+                fields.insert(field.clone(), (definition.clone(), provider.clone()));
+            }
+            self.events.insert(
+                name.clone(),
+                Arc::new(EventGraph {
+                    name: name.clone(),
+                    fields,
+                    schema: context.schema.clone(),
+                    input_objects: input_objects.clone(),
+                    metrics: self.telemetry_context.metrics.clone(),
+                }),
+            );
+        }
+        let Some(definitions) = context.planner.connectors.as_deref().filter(|defs| !defs.synthetic.is_empty()) else {
+            return Ok(());
+        };
         let traffic = &self.config.traffic_shaping;
         let client = Arc::new(HttpClientProvider::new(
             traffic,
@@ -526,11 +567,9 @@ impl SubgraphExecutorMap {
             traffic.all.pool_idle_timeout,
             false,
         )?);
-        let input_objects = Arc::new(connector_input_objects(context.document));
         let mut cache = ConnectorBuildCache::default();
-        for (name, synthetic) in &context.definitions.synthetic {
-            let graph = context
-                .definitions
+        for (name, synthetic) in &definitions.synthetic {
+            let graph = definitions
                 .graphs
                 .get(&synthetic.origin_graph)
                 .ok_or_else(|| {
@@ -554,6 +593,14 @@ impl SubgraphExecutorMap {
             self.connectors.insert(name.clone(), connector);
         }
         Ok(())
+    }
+
+    /// Publishes a message to a memory provider. Returns false if nobody is listening.
+    #[cfg(feature = "testing")]
+    pub fn publish_event(&self, provider: &str, channel: &str, message: bytes::Bytes) -> bool {
+        self.memory_providers
+            .get(provider)
+            .is_some_and(|bus| bus.publish(channel, message))
     }
 
     pub(in crate::executor) fn is_connector(&self, service: &str) -> bool {
@@ -681,6 +728,9 @@ impl SubgraphExecutorMap {
             }
         }
 
+        if self.events.contains_key(subgraph_name) {
+            return Err(SubgraphExecutorError::EventInvalidOperation);
+        }
         if let Some(executor) = self.connectors.get(subgraph_name) {
             executor.copy_request_headers(&client_request.headers, &mut execution_request.headers);
             let timeout = executor.resolve_request_timeout(&self.global_timeout, client_request)?;
@@ -923,11 +973,20 @@ impl SubgraphExecutorMap {
         subgraph_name: &'exec str,
         mut execution_request: SubgraphExecutionRequest<'exec>,
         client_request: &ClientRequestDetails<'exec>,
+        request_context: &SharedRequestContext,
         plugin_req_state: Option<&'exec PluginRequestState<'exec>>,
     ) -> Result<SubgraphSubscription<'exec>, SubgraphExecutorError> {
-        let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
-        let mut executor =
-            self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
+        // event channels can read the operation's context even when no hooks run
+        let mut executor = if let Some(graph) = self.events.get(subgraph_name) {
+            EventExecutor {
+                graph: graph.clone(),
+                context: request_context.clone(),
+            }
+            .to_boxed_arc()
+        } else {
+            let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
+            self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?
+        };
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
         if let Some(state) = plugin_req_state {
             let (start_payload, callbacks, response) =
@@ -1808,8 +1867,14 @@ mod subscribe_hook_tests {
             is_query: false,
         };
 
-        map.subscribe(SUBGRAPH, execution_request, &client_request, Some(state))
-            .await
+        map.subscribe(
+            SUBGRAPH,
+            execution_request,
+            &client_request,
+            &state.request_context,
+            Some(state),
+        )
+        .await
     }
 
     #[tokio::test]
