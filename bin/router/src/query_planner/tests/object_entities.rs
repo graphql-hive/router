@@ -39,7 +39,7 @@ fn testing() -> Result<(), Box<dyn Error>> {
       in
         ... on Product { __typename id }
       out
-        ... on Product { uuid isAvailable }
+        ... on Product { isAvailable uuid }
 
     [2] cost   after [0], [1]
       merge
@@ -321,5 +321,31 @@ fn a_field_another_owner_has_stays_put_when_that_owner_cant_be_keyed() -> Result
       out
         ... on Product { category { tag } }
     ");
+    Ok(())
+}
+
+/// `c` needs `email`, which `b` and `d` both have. `d` is fetched anyway, so
+/// `email` comes with it, whichever field is written first.
+#[test]
+fn key_field_comes_from_a_fetch_already_there() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    for query in ["{ user { c d } }", "{ user { d c } }"] {
+        let query_plan = build_query_plan_with_defaults(
+            "fixture/tests/key-from-a-fetch-already-there.supergraph.graphql",
+            parse_operation(query),
+        )?;
+        // the fetch list only: field order inside a fetch follows the query
+        let text = format!("{}", query_plan);
+        let fetches = text.split("\n\n").next().unwrap();
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(fetches, @r"
+            fetches
+              fetch               after
+              [0] a               -
+              [1] d               [0]
+              [2] c               [0], [1]
+            ");
+        }
+    }
     Ok(())
 }

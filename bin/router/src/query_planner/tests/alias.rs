@@ -390,7 +390,7 @@ fn aliasing_both_parent_and_leaf() -> Result<(), Box<dyn Error>> {
       in
         ... on Product { __typename id }
       out
-        ... on Product { uuid available: isAvailable }
+        ... on Product { available: isAvailable uuid }
 
     [2] cost   after [0], [1]
       merge

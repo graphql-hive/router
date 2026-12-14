@@ -3114,11 +3114,13 @@ impl<'s, 'o> Plan<'s, 'o> {
         from: usize,
         on: TypeId,
     ) {
-        // fields with @requires go last: their providers can then ride along
-        // with fetches the plain fields made (`provider_here`)
+        // fields with @requires, and keys whose fields come from other
+        // subgraphs, go last: their providers can then ride along with
+        // fetches the plain fields made (`provider_here`)
+        let late = |e: &Escape| (e.req || e.hop) && e.field != NONE;
         let mut reqs = false;
         for i in a..b {
-            if self.escapes[i as usize].req && self.escapes[i as usize].field != NONE {
+            if late(&self.escapes[i as usize]) {
                 reqs = true;
                 continue;
             }
@@ -3128,7 +3130,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             return;
         }
         for i in a..b {
-            if self.escapes[i as usize].req && self.escapes[i as usize].field != NONE {
+            if late(&self.escapes[i as usize]) {
                 self.replay_at(c, i, base, conds, from, on);
             }
         }

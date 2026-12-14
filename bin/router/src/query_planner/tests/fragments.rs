@@ -375,7 +375,7 @@ fn simple_inline_fragment() -> Result<(), Box<dyn Error>> {
       in
         ... on Product { __typename id }
       out
-        ... on Product { uuid isAvailable }
+        ... on Product { isAvailable uuid }
 
     [2] cost   after [0], [1]
       merge
@@ -428,7 +428,7 @@ fn fragment_spread() -> Result<(), Box<dyn Error>> {
       in
         ... on Product { __typename id }
       out
-        ... on Product { uuid isAvailable }
+        ... on Product { isAvailable uuid }
 
     [2] cost   after [0], [1]
       merge
