@@ -33,7 +33,7 @@ fn run_on(sdl: &'static str, query: String, variables: &[u8], body: &str) -> Str
         out.clear();
         run.prepare_ready_requests(&mut out);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             ..
         } in out.drain(..)
         {
@@ -173,7 +173,7 @@ fn run_sent_with(
         out.clear();
         run.prepare_ready_requests(&mut out);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             body,
         } in out.drain(..)
         {
@@ -294,7 +294,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         out.clear();
         run.prepare_ready_requests(&mut out);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             body,
         } in out.drain(..)
         {
@@ -361,7 +361,7 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
         out.clear();
         run.prepare_ready_requests(&mut out);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             body,
         } in out.drain(..)
         {
@@ -418,7 +418,7 @@ type B implements I @join__implements(graph: A, interface: "I") @join__type(grap
         out.clear();
         run.prepare_ready_requests(&mut out);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             body,
         } in out.drain(..)
         {
@@ -489,7 +489,7 @@ type Query @join__type(graph: PRICING) @join__type(graph: SHOP) {
             out.clear();
             run.prepare_ready_requests(&mut out);
             for PreparedRequest {
-                request_id: request,
+                ticket: request,
                 body,
             } in out.drain(..)
             {
@@ -604,7 +604,7 @@ type User implements Node @join__implements(graph: A, interface: "Node") @join__
         out.clear();
         run.prepare_ready_requests(&mut out);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             body,
         } in out.drain(..)
         {
@@ -651,7 +651,7 @@ type O @join__type(graph: A) { x: Int y: Int }
         out.clear();
         run.prepare_ready_requests(&mut out);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             body,
         } in out.drain(..)
         {

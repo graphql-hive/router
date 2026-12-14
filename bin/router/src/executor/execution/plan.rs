@@ -150,8 +150,38 @@ impl FailedExecutionResult {
 
 // ---- running a program ----------------------------------------------------------------------
 
-/// A part's group value: copies for several waves, starting at the wave below the bit
-const COPIES: u32 = 1 << 31;
+/// Which waves a request part's aliases are for: one, or copies for several starting at it
+#[derive(Clone, Copy, Default)]
+struct Group(u32);
+
+impl Group {
+    const COPIES: u32 = 1 << 31;
+
+    fn single(wave: usize) -> Self {
+        Group(wave as u32)
+    }
+    fn copies(first_wave: usize) -> Self {
+        Group(first_wave as u32 | Self::COPIES)
+    }
+    fn has_copies(self) -> bool {
+        self.0 & Self::COPIES != 0
+    }
+    fn first_wave(self) -> usize {
+        (self.0 & !Self::COPIES) as usize
+    }
+}
+
+/// What a sent request answers to: a request, or one part of a request sent in parts (one per
+/// group of @fromContext values), see `OperationRun::request_of`
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ticket(u32);
+
+impl Ticket {
+    /// Tickets of a run count up from 0: a table can be keyed by them
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// One group of @fromContext values of a request sent in parts
 #[derive(Default)]
@@ -172,7 +202,7 @@ struct Part {
 
 /// A subgraph request to send
 pub struct PreparedRequest {
-    pub request_id: u32,
+    pub ticket: Ticket,
     pub body: Vec<u8>,
 }
 
@@ -250,7 +280,7 @@ pub struct RunBuffers {
     pub(crate) reuse_found: Vec<Cell>,
     /// Requests sent in parts (one per group of @fromContext values): (request, group) of
     /// each ticket past the requests, see `request_of`
-    parts: Vec<(u32, u32)>,
+    parts: Vec<(u32, Group)>,
     /// parts not back yet, per request
     parts_left: Vec<u32>,
     pub(crate) found: Vec<Cell>,
@@ -491,7 +521,7 @@ impl<'p, 's> OperationRun<'p, 's> {
                 Some(body) => {
                     self.buffers.state[i] = RequestState::Sent;
                     out.push(PreparedRequest {
-                        request_id: i as u32,
+                        ticket: Ticket(i as u32),
                         body,
                     });
                     i += 1;
@@ -642,7 +672,7 @@ impl<'p, 's> OperationRun<'p, 's> {
     /// alias's paths again.
     pub fn entity_target_paths(
         &self,
-        ticket: u32,
+        ticket: Ticket,
         alias: &str,
         index: u32,
     ) -> Option<Vec<Vec<PathSeg<'p>>>> {
@@ -651,12 +681,11 @@ impl<'p, 's> OperationRun<'p, 's> {
             return None;
         };
         // copies of the aliases end in `_<k>`, the wave after the part's first
-        let (alias, wave) = match group & COPIES {
-            0 => (alias, group as usize),
-            _ => {
-                let (name, k) = alias.rsplit_once('_')?;
-                (name, (group & !COPIES) as usize + k.parse::<usize>().ok()?)
-            }
+        let (alias, wave) = if group.has_copies() {
+            let (name, k) = alias.rsplit_once('_')?;
+            (name, group.first_wave() + k.parse::<usize>().ok()?)
+        } else {
+            (alias, group.first_wave())
         };
         let a = match alias.strip_prefix("_e") {
             Some(n) if aliases.len() > 1 => n.parse::<usize>().ok()?,
@@ -810,12 +839,12 @@ impl<'p, 's> OperationRun<'p, 's> {
     /// Hands back the body of request `i`.
     /// Hands back the body of request `i`. Its errors are the caller's to add (it knows how
     /// the client wants them), see `Completion`.
-    pub fn complete(&mut self, ticket: u32, body: Bytes) -> Completion {
+    pub fn complete(&mut self, ticket: Ticket, body: Bytes) -> Completion {
         let program = self.program;
         let (i, group) = self.part_of(ticket);
         let r = &program.requests[i as usize];
         let class = match &r.ctx {
-            Some(ctx) if group & COPIES != 0 => ctx.class,
+            Some(ctx) if group.has_copies() => ctx.class,
             _ => r.class,
         };
         let done = match parse_body(
@@ -881,7 +910,7 @@ impl<'p, 's> OperationRun<'p, 's> {
     }
 
     /// Request `ticket` failed without a body.
-    pub fn fail(&mut self, ticket: u32, message: &str) {
+    pub fn fail(&mut self, ticket: Ticket, message: &str) {
         let (i, _) = self.part_of(ticket);
         self.add_error(i, message);
         self.request_failed(i);
@@ -889,7 +918,7 @@ impl<'p, 's> OperationRun<'p, 's> {
     }
 
     /// Request `ticket` failed with this error, a JSON object the caller wrote.
-    pub fn fail_with(&mut self, ticket: u32, error: &[u8]) {
+    pub fn fail_with(&mut self, ticket: Ticket, error: &[u8]) {
         let (i, _) = self.part_of(ticket);
         self.error(error);
         self.request_failed(i);
@@ -916,14 +945,14 @@ impl<'p, 's> OperationRun<'p, 's> {
 
     /// The request an `PreparedRequest::request_id` ticket is for. Requests sent in parts (one per
     /// group of @fromContext values) get one ticket per part.
-    pub fn request_of(&self, ticket: u32) -> u32 {
+    pub fn request_of(&self, ticket: Ticket) -> u32 {
         self.part_of(ticket).0
     }
 
-    fn part_of(&self, ticket: u32) -> (u32, u32) {
+    fn part_of(&self, Ticket(ticket): Ticket) -> (u32, Group) {
         let n = self.program.requests.len() as u32;
         if ticket < n {
-            return (ticket, 0);
+            return (ticket, Group::default());
         }
         self.buffers.parts[(ticket - n) as usize]
     }
@@ -980,7 +1009,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         }
         let n_aliases = aliases.len();
         let mut targets = vec![Vec::new(); waves * n_aliases];
-        let mut sends: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut sends: Vec<(Group, Vec<u8>)> = Vec::new();
         let per_request = if ctx.one_per_wave {
             1
         } else {
@@ -1023,7 +1052,12 @@ impl<'p, 's> OperationRun<'p, 's> {
             };
             body.extend_from_slice(vars.get(1..).unwrap_or_default());
             body.extend_from_slice(b"}}");
-            sends.push((if n > 1 { w0 as u32 | COPIES } else { w0 as u32 }, body));
+            let group = if n > 1 {
+                Group::copies(w0)
+            } else {
+                Group::single(w0)
+            };
+            sends.push((group, body));
             w0 += n;
         }
         for (a, groups) in per.into_iter().enumerate() {
@@ -1037,7 +1071,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         for (group, body) in sends {
             self.buffers.parts.push((i, group));
             out.push(PreparedRequest {
-                request_id: n + self.buffers.parts.len() as u32 - 1,
+                ticket: Ticket(n + self.buffers.parts.len() as u32 - 1),
                 body,
             });
         }
@@ -1295,7 +1329,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         self.buffers.failed = true;
     }
 
-    fn merge(&mut self, i: u32, group: u32, data: Cell) {
+    fn merge(&mut self, i: u32, group: Group, data: Cell) {
         let program = self.program;
         let r = &program.requests[i as usize];
         let Cell::Object {
@@ -1326,8 +1360,8 @@ impl<'p, 's> OperationRun<'p, 's> {
                 // `prepare_parts`
                 let n = aliases.len();
                 let (w0, copies) = match r.ctx {
-                    Some(_) if group & COPIES != 0 => ((group & !COPIES) as usize, GROUP_WAVES),
-                    Some(_) => (group as usize, 1),
+                    Some(_) if group.has_copies() => (group.first_wave(), GROUP_WAVES),
+                    Some(_) => (group.first_wave(), 1),
                     None => (0, 1),
                 };
                 for k in 0..copies * n {
@@ -1671,7 +1705,7 @@ pub(crate) async fn run_query_plan<'p>(
     loop {
         run.prepare_ready_requests(&mut outgoing);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             mut body,
         } in outgoing.drain(..)
         {
@@ -2373,7 +2407,7 @@ fn with_extensions(body: &mut Vec<u8>, members: &[u8]) {
 /// subgraph sent them.
 fn answer_with_event(
     run: &mut OperationRun,
-    ticket: u32,
+    ticket: Ticket,
     event: &SubgraphResponse<'_>,
     masking: Option<&ErrorMaskingRuntime>,
 ) {
@@ -2421,7 +2455,7 @@ pub(crate) fn subscription_request(
     run.prepare_ready_requests(&mut outgoing);
     let index = outgoing
         .iter()
-        .position(|o| is_subscription(program, run.request_of(o.request_id)))?;
+        .position(|o| is_subscription(program, run.request_of(o.ticket)))?;
     Some(outgoing.swap_remove(index).body)
 }
 
@@ -2727,7 +2761,7 @@ fn subgraph_errors(
     // the request they came with
     index: u32,
     affected: Option<&str>,
-    entity: Option<u32>,
+    entity: Option<Ticket>,
     masking: Option<&ErrorMaskingRuntime>,
     // a path from the root (root or entity request) in a response without `@defer`: cut back
     // to what the operation selects. The `@defer` writer cuts per part.
@@ -2854,7 +2888,7 @@ fn merged_extensions(plan: &ExtensionsPlan, bodies: &[(Bytes, u32, u32)]) -> Vec
 /// request's own is it.
 fn alias_affected<'p>(
     run: &crate::fast_exec::OperationRun<'p, '_>,
-    request: u32,
+    request: Ticket,
     path: Option<&GraphQLErrorPath>,
 ) -> Option<Option<&'p str>> {
     let program = run.program;
@@ -2880,7 +2914,7 @@ fn batch_alias(name: &str) -> Option<usize> {
 
 fn target_paths(
     run: &crate::fast_exec::OperationRun,
-    request: u32,
+    request: Ticket,
     path: &GraphQLErrorPath,
 ) -> Option<Vec<GraphQLErrorPath>> {
     let [GraphQLErrorPathSegment::String(alias), GraphQLErrorPathSegment::Index(i), rest @ ..] =

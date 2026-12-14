@@ -207,11 +207,11 @@ fn main() {
                 out.clear();
                 run.prepare_ready_requests(&mut out);
                 for PreparedRequest {
-                    request_id: request,
+                    ticket: request,
                     body,
                 } in out.drain(..)
                 {
-                    let r = &program.requests[request as usize];
+                    let r = &program.requests[run.request_of(request) as usize];
                     let url = format!("http://127.0.0.1:{port}/{}", r.sg_name);
                     let got = runtime.block_on(async {
                         client
@@ -233,7 +233,11 @@ fn main() {
                             String::from_utf8_lossy(&got[..got.len().min(400)])
                         );
                     }
-                    bodies[request as usize] = Some((body, got.clone()));
+                    // a request sent in parts has a ticket per part, past the requests
+                    if bodies.len() <= request.index() {
+                        bodies.resize(request.index() + 1, None);
+                    }
+                    bodies[request.index()] = Some((body, got.clone()));
                     run.complete(request, got);
                 }
             }
@@ -394,11 +398,11 @@ fn replay(
         run.prepare_ready_requests(&mut out);
         READY_NS.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             body,
         } in out.drain(..)
         {
-            let (sent, got) = bodies[request as usize].as_ref().expect("a recorded body");
+            let (sent, got) = bodies[request.index()].as_ref().expect("a recorded body");
             debug_assert_eq!(sent, &body);
             let got = got.clone();
             let t = Instant::now();

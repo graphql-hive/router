@@ -58,11 +58,13 @@ fn run(query: &str, variables: &[u8]) -> (String, Vec<String>) {
         out.clear();
         run.prepare_ready_requests(&mut out);
         for PreparedRequest {
-            request_id: request,
+            ticket: request,
             body,
         } in out.drain(..)
         {
-            let sg = program.requests[request as usize].sg_name.to_string();
+            let sg = program.requests[run.request_of(request) as usize]
+                .sg_name
+                .to_string();
             let url = format!("http://127.0.0.1:{}/{sg}", env.port);
             let got = env.runtime.block_on(async {
                 client

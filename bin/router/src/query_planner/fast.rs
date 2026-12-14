@@ -1182,7 +1182,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             out.clear();
             run.prepare_ready_requests(&mut out);
             for PreparedRequest {
-                request_id: request,
+                ticket: request,
                 body,
             } in out.drain(..)
             {
