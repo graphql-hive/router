@@ -465,6 +465,10 @@ impl<'p, 's> OperationRun<'p, 's> {
                     continue;
                 }
                 if self.data_is_null() {
+                    tracing::debug!(
+                        target: targets::GRAPHQL_EXECUTION,
+                        "a mutation field made `data` null, the fields after it don't run",
+                    );
                     self.buffers.stopped = true;
                 }
             }
