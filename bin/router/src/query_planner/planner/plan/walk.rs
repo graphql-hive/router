@@ -1,0 +1,1072 @@
+//! Walking the operation: fields, inline fragments and spreads, deciding what each subgraph resolves where it is.
+
+use super::*;
+
+impl<'s, 'o> Plan<'s, 'o> {
+    pub(super) fn walk_set(&mut self, c: SelectionContext, set: u32) {
+        let mark = self.pending.len();
+        let outer_set = std::mem::replace(&mut self.cur_set, set);
+        for &sel in self.op.set(set) {
+            match sel {
+                Sel::Field(fid) => self.walk_field(c, fid),
+                Sel::Inline(iid) => self.walk_inline(c, iid),
+                Sel::Spread(sid) => self.walk_spread(c, sid),
+            }
+        }
+        self.cur_set = outer_set;
+        self.finish_pending(mark);
+        let n = &self.nodes[c.node as usize];
+        if n.first_child == NONE && !matches!(n.kind, SelectionKind::Root) {
+            self.append_node(c.node, SelectionKind::Added(self.s.typename));
+        }
+    }
+
+    /// Can object type `o` show up at a `cur` position in `sg`?
+    pub(super) fn can_be(&mut self, cur: TypeId, sg: SubgraphId, o: TypeId) -> bool {
+        if self.s.is_object(cur) {
+            return cur == o;
+        }
+        let (a, b) = self.possible_in(cur, sg);
+        self.possible_pool[a as usize..b as usize].contains(&o)
+    }
+
+    /// How a fragment with type condition `cond` applies at a `cur` position in `sg`.
+    pub(super) fn applies(&mut self, c: SelectionContext, cond: TypeId) -> Apply {
+        let (s, cur, outer, sg) = (self.s, c.ty, c.outer, c.sg);
+        if cond == cur {
+            return Apply::Plain(cond);
+        }
+        if s.is_object(cond) {
+            if s.is_object(cur) {
+                return if cur == cond {
+                    Apply::Plain(cond)
+                } else {
+                    Apply::Skip
+                };
+            }
+            let ok = s.ty(cur).possible.binary_search(&(cond, sg)).is_ok()
+                && (outer == cur || self.can_be(outer, sg, cond))
+                && self.in_scope(c, cond);
+            return if ok { Apply::Plain(cond) } else { Apply::Skip };
+        }
+        let in_sg = s.in_sg(cond, sg);
+        if s.is_object(cur) {
+            if !has_type(&s.ty(cond).possible, cur) {
+                return Apply::Skip;
+            }
+            // The subgraph must also know `cur` implements `cond`, or we can't
+            // write the condition there and just select the fields directly.
+            let known = in_sg && s.ty(cond).possible.binary_search(&(cur, sg)).is_ok();
+            return if known {
+                Apply::Plain(cur)
+            } else {
+                Apply::Direct(cur)
+            };
+        }
+        let (a, b) = self.possible_in(cur, sg);
+        let mut objs = Vec::new();
+        let mut known = in_sg;
+        for i in a..b {
+            let o = self.possible_pool[i as usize];
+            if !has_type(&s.ty(cond).possible, o) || (outer != cur && !self.can_be(outer, sg, o)) {
+                continue;
+            }
+            if !self.in_scope(c, o) {
+                known = false;
+                continue;
+            }
+            known &= s.ty(cond).possible.binary_search(&(o, sg)).is_ok();
+            objs.push(o);
+        }
+        if objs.is_empty() {
+            return Apply::Skip;
+        }
+        if known {
+            return Apply::Plain(cond);
+        }
+        Apply::Split(objs)
+    }
+
+    pub(super) fn walk_inline(&mut self, c: SelectionContext, iid: u32) {
+        let inl = &self.op.inlines[iid as usize];
+        let deferred =
+            inl.dirs.0 != inl.dirs.1 && self.defer_off != iid && self.deferrable(c, inl.dirs);
+        let c = if deferred {
+            let c = self.defer_if(c, iid, inl.dirs, |p, c| p.walk_inline(c, iid));
+            SelectionContext { defer: iid, ..c }
+        } else {
+            c
+        };
+        let conds = if inl.dirs.0 == inl.dirs.1 || deferred && self.bare_defer(inl.dirs) {
+            c.conds
+        } else {
+            self.push_cond(inl.dirs, c.conds)
+        };
+        let Some(cs) = inl.cond else {
+            if deferred {
+                return self.walk_set(SelectionContext { conds, ..c }, inl.set);
+            }
+            let node = self.inline_node(c.node, iid);
+            return self.walk_set(SelectionContext { node, conds, ..c }, inl.set);
+        };
+        let Some(t) = self.s.type_by_name(self.op.text(cs)) else {
+            return self.record_issue(IssueKind::UnknownType, c.ty, NONE);
+        };
+        if t != c.ty && self.s.is_iobj(c.ty, c.sg) {
+            return self.fetch_real(c, Item::inline(iid));
+        }
+        match self.applies(c, t) {
+            Apply::Skip => {}
+            Apply::Plain(ty) => {
+                let node = self.inline_node(c.node, iid);
+                let root_obj = self.root_of(c, ty);
+                let on = self.branch_on(c, t);
+                self.walk_set(
+                    SelectionContext {
+                        node,
+                        ty,
+                        conds,
+                        root_obj,
+                        on,
+                        ..c
+                    },
+                    inl.set,
+                );
+            }
+            Apply::Direct(ty) => {
+                let node = self.wrap(c.node, inl.dirs);
+                let root_obj = self.root_of(c, ty);
+                self.walk_set(
+                    SelectionContext {
+                        node,
+                        ty,
+                        outer: ty,
+                        conds,
+                        root_obj,
+                        ..c
+                    },
+                    inl.set,
+                );
+            }
+            Apply::Split(objs) => {
+                self.stats.splits += 1;
+                let on = self.branch_on(c, t);
+                for o in objs {
+                    let at = self.get_or_append_child(c.node, SelectionKind::On(o));
+                    let node = self.wrap(at, inl.dirs);
+                    let root_obj = self.root_of(c, o);
+                    self.walk_set(
+                        SelectionContext {
+                            node,
+                            ty: o,
+                            outer: o,
+                            conds,
+                            root_obj,
+                            on,
+                            ..c
+                        },
+                        inl.set,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The type condition paths below a written `... on t` carry: `t` when
+    /// it picks a branch at an abstract position, else what's already there.
+    /// Planner-made splits per object don't count: they share one content.
+    pub(super) fn branch_on(&self, c: SelectionContext, t: TypeId) -> TypeId {
+        if t != c.ty && !self.s.is_object(c.ty) {
+            t
+        } else {
+            c.on
+        }
+    }
+
+    pub(super) fn root_of(&self, c: SelectionContext, t: TypeId) -> TypeId {
+        if c.path == 0 && self.s.is_object(t) {
+            t
+        } else {
+            c.root_obj
+        }
+    }
+
+    /// Can object type `o` show up where every filter allows?
+    pub(super) fn passes(&mut self, from: usize, sg: SubgraphId, o: TypeId) -> bool {
+        for i in from..self.filters.len() {
+            let (t, outer) = self.filters[i];
+            if !self.can_be(t, sg, o) || !self.can_be(outer, sg, o) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `replay` with one fresh filter.
+    pub(super) fn replay_one(
+        &mut self,
+        c: SelectionContext,
+        range: (u32, u32),
+        base: u32,
+        conds: u32,
+        filter: (TypeId, TypeId),
+        on: TypeId,
+    ) {
+        let mark = self.filters.len();
+        self.filters.push(filter);
+        self.replay(c, range, base, conds, mark, on);
+        self.filters.truncate(mark);
+    }
+
+    pub(super) fn inline_node(&mut self, parent: u32, iid: u32) -> u32 {
+        let key = (parent, iid | 1 << 31);
+        if let Some(&n) = self.same_field.get(&key) {
+            return n;
+        }
+        let n = self.append_node(parent, SelectionKind::Inline(iid));
+        self.same_field.insert(key, n);
+        n
+    }
+
+    /// `... @include(..) { }` wrapper when there are directives to keep.
+    pub(super) fn wrap(&mut self, node: u32, dirs: Span) -> u32 {
+        if dirs.0 == dirs.1 {
+            return node;
+        }
+        self.append_node(node, SelectionKind::Cond(dirs))
+    }
+
+    pub(super) fn walk_spread(&mut self, c: SelectionContext, sid: u32) {
+        let (s, op) = (self.s, self.op);
+        let sp = &op.spreads[sid as usize];
+        let fr = &op.frags[sp.frag as usize];
+        let Some(t) = s.type_by_name(op.text(fr.cond)) else {
+            self.record_issue(IssueKind::UnknownType, c.ty, NONE);
+            return;
+        };
+        if t != c.ty && s.is_iobj(c.ty, c.sg) {
+            return self.fetch_real(c, Item::spread(sid));
+        }
+        let deferred =
+            sp.dirs.0 != sp.dirs.1 && self.defer_off != sid | SPREAD && self.deferrable(c, sp.dirs);
+        let c = if deferred {
+            let c = self.defer_if(c, sid | SPREAD, sp.dirs, |p, c| p.walk_spread(c, sid));
+            SelectionContext {
+                defer: sid | SPREAD,
+                ..c
+            }
+        } else {
+            c
+        };
+        let conds = if sp.dirs.0 == sp.dirs.1 {
+            c.conds
+        } else {
+            self.push_cond(sp.dirs, c.conds)
+        };
+        if c.defer != NONE {
+            // its @skip / @include go along into the block
+            let dc = if deferred && self.bare_defer(sp.dirs) {
+                c
+            } else {
+                SelectionContext { conds, ..c }
+            };
+            if self.defer_spread(dc, sid, t) {
+                return;
+            }
+        }
+        match self.applies(c, t) {
+            Apply::Skip => {}
+            Apply::Plain(_) => {
+                // a spread right at its own type keeps what the site was narrowed to
+                let outer = if self.branches(sp.frag) {
+                    self.narrowest(c, t)
+                } else if t == c.ty {
+                    c.outer
+                } else {
+                    t
+                };
+                self.spread_variant(c, sid, t, outer, conds)
+            }
+            // The subgraph can't take the fragment's condition here, so we use
+            // a copy of the fragment on the object type(s) instead.
+            Apply::Direct(o) => self.spread_variant(c, sid, o, o, conds),
+            Apply::Split(objs) => {
+                for o in objs {
+                    self.spread_variant(c, sid, o, o, conds);
+                }
+            }
+        }
+    }
+
+    /// Does the fragment pick between object types at its top level (an
+    /// inline fragment or spread with another condition, here or nested, or
+    /// a field some object returns a narrower type for)? Only then can a
+    /// spread site's type cut something out of it.
+    // ponytail: fields that split per object at the top level still keep keys
+    // for objects the site rules out; narrow on those too if that shows up
+    pub(super) fn branches(&mut self, frag: u32) -> bool {
+        if let Some(&b) = self.branch_memo.get(&frag) {
+            return b;
+        }
+        let op = self.op;
+        let own = op.text(op.frags[frag as usize].cond);
+        let b = self.set_branches(op.frags[frag as usize].set, own);
+        self.branch_memo.insert(frag, b);
+        b
+    }
+
+    pub(super) fn set_branches(&mut self, set: u32, own: &str) -> bool {
+        let (op, s) = (self.op, self.s);
+        op.set(set).iter().any(|&sel| match sel {
+            Sel::Field(fid) => {
+                let f = &op.fields[fid as usize];
+                let Some(t) = s.type_by_name(own) else {
+                    return false;
+                };
+                let Some(fd) = s.field(t, f.name) else {
+                    return false;
+                };
+                f.set != NONE && !s.is_object(t) && {
+                    let r = s.fields[fd as usize].ret;
+                    s.possible_all(t).iter().any(|&o| {
+                        s.field(o, f.name)
+                            .is_some_and(|g| s.fields[g as usize].ret != r)
+                    })
+                }
+            }
+            Sel::Inline(i) => {
+                let inl = &op.inlines[i as usize];
+                inl.cond.is_some_and(|c| op.text(c) != own) || self.set_branches(inl.set, own)
+            }
+            Sel::Spread(sid) => {
+                let f = op.spreads[sid as usize].frag;
+                op.text(op.frags[f as usize].cond) != own || self.branches(f)
+            }
+        })
+    }
+
+    /// Which of the site's types (its own, the field's) rules out the most of
+    /// `t`'s objects in this subgraph; `t` itself when neither rules any out.
+    pub(super) fn narrowest(&mut self, c: SelectionContext, t: TypeId) -> TypeId {
+        if self.s.is_object(t) {
+            return t;
+        }
+        let key = (t, c.sg, c.ty, c.outer);
+        if let Some(&n) = self.narrow_memo.get(&key) {
+            return n;
+        }
+        let (a, b) = self.possible_in(t, c.sg);
+        let (mut best, mut best_n) = (t, b - a);
+        for site in [c.ty, c.outer] {
+            let mut n = 0;
+            for i in a..b {
+                let o = self.possible_pool[i as usize];
+                n += self.can_be(site, c.sg, o) as u32;
+            }
+            if n < best_n {
+                (best, best_n) = (site, n);
+            }
+        }
+        self.narrow_memo.insert(key, best);
+        best
+    }
+
+    pub(super) fn spread_variant(
+        &mut self,
+        c: SelectionContext,
+        sid: u32,
+        ty: TypeId,
+        outer: TypeId,
+        conds: u32,
+    ) {
+        let s = self.s;
+        let frag = self.op.spreads[sid as usize].frag;
+        let v = self.variant(frag, c.sg, ty, outer, c.prov, c.scope);
+        // the spread's type condition (or the one the site is already under)
+        // goes onto the paths of what the fragment plans below its root
+        let written = s
+            .type_by_name(self.op.text(self.op.frags[frag as usize].cond))
+            .unwrap();
+        let on = self.branch_on(c, written);
+        // Same fragment spread twice into one selection: once is enough, its
+        // escapes were replayed for this exact path already.
+        if !self.same_spread.insert((c.node, v, conds)) {
+            return;
+        }
+        let range = self.variants[v as usize].esc;
+        if !self.variants[v as usize].empty || range.0 != range.1 {
+            self.append_node(c.node, SelectionKind::Spread(v, sid));
+        }
+        if range.0 == range.1 {
+            return;
+        }
+        if c.fetch == NONE {
+            // inside another fragment: keep a reference, don't copy the list
+            self.stats.recorded += 1;
+            self.rec.push(Escape {
+                rel: c.path,
+                conds,
+                outer: c.outer,
+                range,
+                root_obj: c.root_obj,
+                on,
+                ..Escape::new(c.ty, c.sg, Item::LIST)
+            });
+            return;
+        }
+        self.replay_one(c, range, c.path, conds, (c.ty, c.outer), on);
+        let _ = s;
+    }
+
+    /// Plans the escapes of a fragment / unit at `base`. Escapes right at the
+    /// root are dropped when their type can't show up there (`filters[from..]`).
+    /// `on`: type condition for the first segment of paths in the list.
+    pub(super) fn replay(
+        &mut self,
+        c: SelectionContext,
+        (a, b): (u32, u32),
+        base: u32,
+        conds: u32,
+        from: usize,
+        on: TypeId,
+    ) {
+        // fields with @requires, and keys whose fields come from other
+        // subgraphs, go last: their providers can then ride along with
+        // fetches the plain fields made (`provider_here`)
+        let late = |e: &Escape| (e.req || e.hop) && e.field != Item::LIST;
+        let mut reqs = false;
+        for i in a..b {
+            if late(&self.escapes[i as usize]) {
+                reqs = true;
+                continue;
+            }
+            self.replay_at(c, i, base, conds, from, on);
+        }
+        if !reqs {
+            return;
+        }
+        for i in a..b {
+            if late(&self.escapes[i as usize]) {
+                self.replay_at(c, i, base, conds, from, on);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn replay_at(
+        &mut self,
+        c: SelectionContext,
+        i: u32,
+        base: u32,
+        conds: u32,
+        from: usize,
+        on: TypeId,
+    ) {
+        {
+            let e = self.escapes[i as usize];
+            let at_root = e.rel == 0;
+            let path = self.paths.concat_on(base, e.rel, on);
+            let econds = self.chain_onto(e.conds, conds);
+            // drop escapes for types that can't show up here: at the root by
+            // their own type, deeper by the branch's root object type
+            let probe = if at_root { e.at } else { e.root_obj };
+            if probe != NONE && !self.passes(from, c.sg, probe) {
+                return;
+            }
+            if e.field != Item::LIST {
+                if e.key == NONE {
+                    return; // fetched through its parent, see `lift`
+                }
+                if e.pend != NONE && !e.multi {
+                    let p = self.pends[e.pend as usize];
+                    self.add_keys(p);
+                }
+                let defer = if e.defer != NONE { e.defer } else { c.defer };
+                self.escape_at(
+                    c,
+                    Escape {
+                        rel: path,
+                        conds: econds,
+                        defer,
+                        ..e
+                    },
+                );
+                return;
+            }
+            // below a `... @defer` fragment: its escapes are deferred too
+            let c = if e.defer != NONE {
+                SelectionContext {
+                    defer: e.defer,
+                    ..c
+                }
+            } else {
+                c
+            };
+            // The same nested list at the same place was planned already. Only
+            // for lists below the root, where the filter is fully in the key.
+            if !at_root && {
+                let fp = self.fpath(path);
+                !self
+                    .replayed
+                    .insert((e.range.0, fp, c.fetch, econds, e.ty, e.outer))
+            } {
+                if !self.stats.second_pass {
+                    self.skipped.push((c, e, path, econds));
+                }
+                return;
+            }
+            if at_root {
+                let mark = self.filters.len();
+                self.filters.push((e.ty, e.outer));
+                self.replay(
+                    c,
+                    e.range,
+                    path,
+                    econds,
+                    from,
+                    if e.on != NONE { e.on } else { on },
+                );
+                self.filters.truncate(mark);
+            } else {
+                self.replay_one(c, e.range, path, econds, (e.ty, e.outer), e.on);
+            }
+        }
+    }
+
+    /// Plans a fragment body once per (subgraph, type it's planned on). The
+    /// type is the fragment's own condition, unless the subgraph can't use it
+    /// at a spread; then it's an object type and the copy prints as `F_Type`.
+    pub(super) fn variant(
+        &mut self,
+        frag: u32,
+        sg: SubgraphId,
+        ty: TypeId,
+        outer: TypeId,
+        prov: u32,
+        scope: u32,
+    ) -> u32 {
+        let on = NONE;
+        if let Some(&v) = self.variant_memo.get(&(frag, sg, ty, outer, prov, scope)) {
+            self.stats.frag_reused += 1;
+            return v;
+        }
+        self.stats.frag_computed += 1;
+        if self.s.type_name(ty) != self.op.text(self.op.frags[frag as usize].cond) {
+            self.stats.object_variants += 1;
+        }
+        let root = self.append_node(NONE, SelectionKind::Root);
+        let mark = self.rec.len();
+        let c = SelectionContext {
+            outer,
+            prov,
+            on,
+            scope,
+            ..SelectionContext::new(sg, NONE, root, ty, 0)
+        };
+        self.walk_set(c, self.op.frags[frag as usize].set);
+        let start = self.escapes.len() as u32;
+        self.escapes.extend(self.rec.drain(mark..));
+        let empty = self.nodes[root as usize].first_child == NONE;
+        self.variants.push(FragmentVariant {
+            frag,
+            sg,
+            ty,
+            outer,
+            root,
+            esc: (start, self.escapes.len() as u32),
+            empty,
+        });
+        let v = self.variants.len() as u32 - 1;
+        self.variant_memo
+            .insert((frag, sg, ty, outer, prov, scope), v);
+        v
+    }
+
+    pub(super) fn walk_field(&mut self, c: SelectionContext, fid: u32) {
+        self.stats.visited += 1;
+        if self.op.masked(fid) {
+            return;
+        }
+        let s = self.s;
+        let name = self.op.fields[fid as usize].name;
+        if name == s.typename {
+            // an interface object doesn't know the real type: ask a subgraph that does
+            if s.is_iobj(c.ty, c.sg) {
+                return self.fetch_real(c, Item::field(fid));
+            }
+            let sig = self.op.fields[fid as usize].field_signature;
+            if !self.same_field.contains_key(&(c.node, sig)) {
+                let n = self.append_node(c.node, SelectionKind::Field(fid));
+                self.same_field.insert((c.node, sig), n);
+            }
+            return;
+        }
+        let Some(fd) = s.field(c.ty, name) else {
+            self.record_issue(IssueKind::UnknownField, c.ty, name);
+            return;
+        };
+        if s.is_object(c.ty) {
+            // @requires needs an entity fetch (even back into this subgraph)
+            if (c.defer == NONE || !self.forced(c, fid, fd)) && self.resolves(c, c.ty, fd) {
+                let alias = c.outer != c.ty && self.typed_here(c.sg, fid, fd);
+                self.local(c, fid, fd, alias);
+            } else if c.prov != NONE && self.has_req(fd, c.sg) && self.req_provided(c, fd) {
+                self.local_provided(c, fid, fd);
+            } else {
+                self.escape(c, fid, c.ty, fd);
+            }
+            return;
+        }
+        // an entity interface in a `... @defer` fragment: fetched again as the interface
+        if c.defer != NONE && self.forced(c, fid, fd) {
+            return self.escape(c, fid, c.ty, fd);
+        }
+        // Abstract position: stay abstract unless the object types disagree.
+        let (a, b) = self.possible_in(c.ty, c.sg);
+        let mut objs = std::mem::take(&mut self.tmp);
+        objs.clear();
+        for i in a..b {
+            let o = self.possible_pool[i as usize];
+            if c.outer == c.ty || self.can_be(c.outer, c.sg, o) {
+                objs.push(o);
+            }
+        }
+        let all_local = self.resolves(c, c.ty, fd)
+            && objs
+                .iter()
+                .all(|&o| s.field(o, name).is_some_and(|f| self.resolves(c, o, f)));
+        // an interface object on either side: fetch the field as the interface
+        // (its objects have no keys there, or no objects here at all)
+        if !all_local
+            && !self.resolves(c, c.ty, fd)
+            && (s.is_iobj(c.ty, c.sg) || s.owners(fd).iter().any(|&g| s.is_iobj(c.ty, g)))
+        {
+            self.tmp = objs;
+            return self.escape(c, fid, c.ty, fd);
+        }
+        if all_local {
+            // the objects that can be here may all return a narrower type than
+            // the interface field does: plan the sub-selection on that one
+            let narrow = objs.first().and_then(|&o| s.field(o, name)).filter(|&f| {
+                let r = s.fields[f as usize].ret;
+                r != s.fields[fd as usize].ret
+                    && objs.iter().all(|&o| {
+                        s.field(o, name)
+                            .is_some_and(|g| s.fields[g as usize].ret == r)
+                    })
+            });
+            self.tmp = objs;
+            self.local(c, fid, narrow.unwrap_or(fd), false);
+            return;
+        }
+        self.stats.splits += 1;
+        let objs_owned = objs.clone();
+        self.tmp = objs;
+        for o in objs_owned {
+            let Some(fo) = s.field(o, name) else { continue };
+            if self.resolves(c, o, fo) {
+                let alias = self.typed_here(c.sg, fid, fo);
+                let on = self.get_or_append_child(c.node, SelectionKind::On(o));
+                let mark = self.pending.len();
+                self.local(
+                    SelectionContext {
+                        node: on,
+                        ty: o,
+                        outer: o,
+                        ..c
+                    },
+                    fid,
+                    fo,
+                    alias,
+                );
+                self.finish_pending(mark);
+            } else if c.prov != NONE
+                && self.has_req(fo, c.sg)
+                && self.req_provided(SelectionContext { ty: o, ..c }, fo)
+            {
+                // what it requires is provided right here
+                let on = self.get_or_append_child(c.node, SelectionKind::On(o));
+                let mark = self.pending.len();
+                self.local_provided(
+                    SelectionContext {
+                        node: on,
+                        ty: o,
+                        outer: o,
+                        ..c
+                    },
+                    fid,
+                    fo,
+                );
+                self.finish_pending(mark);
+            } else {
+                self.escape(c, fid, o, fo);
+            }
+        }
+    }
+
+    /// A field this subgraph resolves. Its sub-selection is a shared piece:
+    /// planned once per (written content, subgraph, type), referenced here, and
+    /// its escapes replayed for this path.
+    /// `alias`: the subgraph types it unlike a sibling type does (`typed_here`)
+    pub(super) fn local(&mut self, c: SelectionContext, fid: u32, fd: u32, alias: bool) {
+        let Some(node) = self.field_node(c, fid, alias) else {
+            return;
+        };
+        let (path, ty) = self.child_pos(c, fid, fd);
+        let prov = self.child_prov(c, fd);
+        let scope = self.child_scope(c, fd);
+        let set = self.op.fields[fid as usize].set;
+        let (root, range) = self.set_piece(set, c.sg, ty, prov, scope);
+        // planned on the subgraph's narrower type, but the response's is abstract: it needs
+        // the object types
+        let sup = self.s.fields[fd as usize].ret;
+        if ty != sup && !self.s.is_object(sup) {
+            self.ensure(root, self.s.typename, &KeySel::default());
+        }
+        if self
+            .same_field
+            .insert((node, root | 1 << 29), root)
+            .is_some()
+        {
+            return; // same piece at the same node: escapes already planned
+        }
+        // fetches below go under the field's own @include/@skip too when the same path can be
+        // there without them (another `t { u }`): they mustn't run then. Otherwise nothing's
+        // there to fetch for anyway
+        let c = if !self.cond_twins.is_empty() && self.cond_twins[fid as usize] {
+            self.under_dirs(c, self.op.fields[fid as usize].dirs)
+        } else {
+            c
+        };
+        if !self.stashed.is_empty() {
+            if let Some(sp) = self.stashed.remove(&root) {
+                self.spots.extend(sp);
+            }
+        }
+        self.append_node(node, SelectionKind::Shared(root, ty));
+        if range.0 == range.1 {
+            return;
+        }
+        let range = self.split_off(c, fid, fd, range);
+        if self.keyless > 0 {
+            self.lift(c, fid, fd, range);
+        }
+        if c.fetch == NONE {
+            self.stats.recorded += 1;
+            // `key`: the field the list is below (see `split_list`)
+            self.rec.push(Escape {
+                rel: path,
+                conds: c.conds,
+                key: fid,
+                range,
+                root_obj: c.root_obj,
+                defer: c.defer,
+                ..Escape::new(ty, c.sg, Item::LIST)
+            });
+            return;
+        }
+        // in a `... @defer` fragment at a position nobody can key: what's below
+        // escapes from here is still deferred
+        let pc = SelectionContext {
+            node,
+            ty,
+            path,
+            outer: ty,
+            prov,
+            on: NONE,
+            ..c
+        };
+        self.replay_one(pc, range, path, c.conds, (ty, ty), NONE);
+    }
+
+    /// A field the subgraph types differently (say nullable) selected under a
+    /// type condition: next to the same response key on a sibling type the
+    /// subgraph may reject the operation unless one of them is aliased.
+    /// So it's aliased (`typed_alias`), and the response renamed back. Same for a field
+    /// typed unlike its sibling type's one in the supergraph already (`JSON` vs `String`),
+    /// when another written field has its response key.
+    pub(super) fn typed_here(&mut self, sg: SubgraphId, fid: u32, fd: u32) -> bool {
+        self.s.sg_typed.contains_key(&(fd, sg)) || self.s.field_apart(fd) && self.key_shared(fid)
+    }
+
+    /// Does another written field of `fid`'s selection set (through fragments) have its
+    /// response key?
+    #[cold]
+    pub(super) fn key_shared(&mut self, fid: u32) -> bool {
+        let op = self.op;
+        let links = self.set_links.get_or_insert_with(|| SetLinks::new(op));
+        let key = op.fields[fid as usize].key;
+        let (mut frags, mut sets) = (Vec::new(), Vec::new());
+        links.up(links.field_in[fid as usize], &mut frags, &mut sets);
+        sets.iter()
+            .any(|&set| key_count(op, set, key, &mut frags) > 1)
+    }
+
+    /// Can this subgraph resolve `fd` on `o` here: it owns it (and there's no
+    /// @requires to satisfy), or a parent field's @provides says so.
+    pub(super) fn resolves(&self, c: SelectionContext, o: TypeId, fd: u32) -> bool {
+        (self.s.owns(fd, c.sg) && !self.has_req(fd, c.sg))
+            || self
+                .provided(c.prov, o, self.s.fields[fd as usize].name)
+                .is_some()
+    }
+
+    /// Does a parent field's @provides give every field `fd` requires here?
+    /// Then it's resolved right here, its required fields selected next to it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn req_provided(&self, c: SelectionContext, fd: u32) -> bool {
+        let r = &self.s.requires[&(fd, c.sg)];
+        r.on.is_empty()
+            && !r.args
+            && !r.fields.is_empty()
+            && r.fields.iter().all(|(n, sub)| {
+                self.provided(c.prov, c.ty, *n)
+                    .is_some_and(|k| covers(k, sub) || self.prov_covers(k, sub, c.ty, *n, c.sg))
+            })
+    }
+
+    /// `covers`, and below a provided field what `sg` resolves itself on
+    /// the type it returns counts too.
+    pub(super) fn prov_covers(
+        &self,
+        have: &KeySel,
+        want: &KeySel,
+        o: TypeId,
+        n: u32,
+        sg: SubgraphId,
+    ) -> bool {
+        let s = self.s;
+        let Some(f) = s.field(o, n) else { return false };
+        let t = s.fields[f as usize].ret;
+        want.on.is_empty()
+            && want
+                .fields
+                .iter()
+                .all(|(m, w)| match have.fields.iter().find(|(x, _)| x == m) {
+                    Some((_, h)) => self.prov_covers(h, w, t, *m, sg),
+                    None => {
+                        s.field(t, *m)
+                            .is_some_and(|mf| s.owns(mf, sg) && !self.has_req(mf, sg))
+                            && (w.fields.is_empty() && w.on.is_empty()
+                                || self.key_selectable(
+                                    s.fields[s.field(t, *m).unwrap() as usize].ret,
+                                    w,
+                                    sg,
+                                ))
+                    }
+                })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn local_provided(&mut self, c: SelectionContext, fid: u32, fd: u32) {
+        self.ensure_sub(c.node, &self.s.requires[&(fd, c.sg)]);
+        self.local(c, fid, fd, false);
+    }
+
+    /// The provided sub-selection for field `name` on `o`, if it's provided.
+    pub(super) fn provided(&self, prov: u32, o: TypeId, name: u32) -> Option<&'s KeySel> {
+        if prov == NONE {
+            return None;
+        }
+        let k = self.provs[prov as usize];
+        let tname = self.s.ty(o).name;
+        let under =
+            k.on.iter()
+                .filter(|(t, _)| *t == tname)
+                .flat_map(|(_, sub)| &sub.fields);
+        k.fields
+            .iter()
+            .chain(under)
+            .find(|(n, _)| *n == name)
+            .map(|(_, sub)| sub)
+    }
+
+    /// Under field `fd` resolved here: which other subgraphs could fetch the same object (they
+    /// own `fd` and get to its parent too: a key, the query type, or the same way down), and
+    /// for a union they all return the members they all have. `@shareable` is the same data
+    /// whoever answers, so a member one of them can't return isn't there.
+    #[inline]
+    pub(super) fn child_scope(&mut self, c: SelectionContext, fd: u32) -> u32 {
+        if self.s.partial_unions.is_empty() {
+            return NONE;
+        }
+        self.scope_of(c, fd)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn scope_of(&mut self, c: SelectionContext, fd: u32) -> u32 {
+        let s = self.s;
+        let from_parent =
+            |h: SubgraphId| c.scope != NONE && self.scopes[c.scope as usize].0.contains(&h);
+        let keyed = !s.ty(c.ty).keys.is_empty();
+        let others: Vec<SubgraphId> = s
+            .owners(fd)
+            .iter()
+            .copied()
+            .filter(|&h| {
+                h != c.sg
+                    && (c.ty == s.query
+                        || from_parent(h)
+                        || keyed && self.key_for(c.ty, h, c.sg).is_some())
+            })
+            .collect();
+        if others.is_empty() {
+            return NONE;
+        }
+        let ret = s.fields[fd as usize].ret;
+        let members = if s.partial_unions.binary_search(&ret).is_ok() {
+            let (a, b) = self.possible_in(ret, c.sg);
+            let possible = &s.ty(ret).possible;
+            Some(
+                self.possible_pool[a as usize..b as usize]
+                    .iter()
+                    .copied()
+                    .filter(|&o| {
+                        others
+                            .iter()
+                            .all(|&h| possible.binary_search(&(o, h)).is_ok())
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let scope = (others, members);
+        if let Some(i) = self.scopes.iter().position(|x| *x == scope) {
+            return i as u32;
+        }
+        self.scopes.push(scope);
+        self.scopes.len() as u32 - 1
+    }
+
+    /// The object types a union position can be after `child_scope`: false for one the other
+    /// subgraphs that could answer don't have.
+    pub(super) fn in_scope(&self, c: SelectionContext, o: TypeId) -> bool {
+        if c.scope == NONE || c.path != 0 {
+            return true;
+        }
+        match &self.scopes[c.scope as usize].1 {
+            Some(members) => members.contains(&o),
+            None => true,
+        }
+    }
+
+    /// What's provided under field `fd` resolved here: its own @provides,
+    /// else what the parent's @provides lists below it.
+    pub(super) fn child_prov(&mut self, c: SelectionContext, fd: u32) -> u32 {
+        let s = self.s;
+        let own = s.provides.get(&(fd, c.sg));
+        let k = own
+            .or_else(|| self.provided(c.prov, c.ty, s.fields[fd as usize].name))
+            .filter(|k| !k.fields.is_empty() || !k.on.is_empty());
+        let Some(k) = k else { return NONE };
+        let addr = k as *const KeySel as usize;
+        if let Some(&id) = self.prov_ids.get(&addr) {
+            return id;
+        }
+        self.provs.push(k);
+        let id = self.provs.len() as u32 - 1;
+        self.prov_ids.insert(addr, id);
+        id
+    }
+
+    pub(super) fn set_piece(
+        &mut self,
+        set: u32,
+        sg: SubgraphId,
+        ty: TypeId,
+        prov: u32,
+        scope: u32,
+    ) -> (u32, (u32, u32)) {
+        let on = NONE;
+        let ctx = !self.ctx_sets.is_empty() && self.ctx_sets[set as usize];
+        // the same written content can be a context position in one place and not another
+        let key = (
+            self.op.set_sig[set as usize] | (ctx as u32) << 31,
+            sg,
+            ty,
+            prov,
+            scope,
+        );
+        if let Some(&p) = self.piece_memo.get(&key) {
+            self.stats.pieces_reused += 1;
+            return p;
+        }
+        self.stats.pieces += 1;
+        let root = self.append_node(NONE, SelectionKind::Root);
+        let mark = self.rec.len();
+        let c = SelectionContext {
+            prov,
+            on,
+            scope,
+            ..SelectionContext::new(sg, NONE, root, ty, 0)
+        };
+        self.walk_set(c, set);
+        if ctx {
+            self.ctx_select(root, ty, sg);
+        }
+        // whoever reads the response needs the object type at an abstract position
+        if self.nodes[root as usize].first_child == NONE || !self.s.is_object(ty) {
+            self.ensure(root, self.s.typename, &KeySel::default());
+        }
+        let start = self.escapes.len() as u32;
+        self.escapes.extend(self.rec.drain(mark..));
+        let p = (root, (start, self.escapes.len() as u32));
+        self.piece_memo.insert(key, p);
+        p
+    }
+
+    /// The (deduplicated) node for a written field; None when it has no sub-selection.
+    /// `alias`: under its typed alias (`typed_here`)
+    pub(super) fn field_node(&mut self, c: SelectionContext, fid: u32, alias: bool) -> Option<u32> {
+        // The same written field can reach one selection several times (many
+        // fragments on one object, or escapes replayed into one entity fetch).
+        // Select it once and merge the sub-selections.
+        let f = &self.op.fields[fid as usize];
+        let node = match self.same_field.get(&(c.node, f.field_signature)) {
+            Some(&n) => n,
+            None => {
+                let kind = if alias {
+                    self.renamed(fid, c.ty)
+                } else {
+                    SelectionKind::Field(fid)
+                };
+                let n = self.append_node(c.node, kind);
+                self.same_field.insert((c.node, f.field_signature), n);
+                n
+            }
+        };
+        (f.set != NONE).then_some(node)
+    }
+
+    pub(super) fn renamed(&mut self, fid: u32, ty: TypeId) -> SelectionKind {
+        let key = self.op.keys.name(self.op.fields[fid as usize].key);
+        let pair = (typed_alias(key, self.s.type_name(ty)), key.to_string());
+        if !self.renames.contains(&pair) {
+            self.renames.push(pair);
+        }
+        SelectionKind::Typed(fid, ty)
+    }
+
+    pub(super) fn child_pos(&mut self, c: SelectionContext, fid: u32, fd: u32) -> (u32, TypeId) {
+        let fdef = &self.s.fields[fd as usize];
+        let path = self.paths.child(
+            c.path,
+            self.op.fields[fid as usize].key,
+            fdef.flags >> LIST_SHIFT,
+            c.on,
+        );
+        // a subgraph that returns its own type (`[Book]` where the supergraph has `[Media]`):
+        // what's under the field is planned on that one there
+        let narrowed = if self.s.sg_ret.is_empty() {
+            None
+        } else {
+            self.s.sg_ret.get(&(fd, c.sg))
+        };
+        let ret = narrowed.copied().unwrap_or(fdef.ret);
+        (path, ret)
+    }
+}

@@ -1,0 +1,1352 @@
+// The planner: one walk over the query as written.
+//
+// A fetch's selection is a small tree of PNodes. Most nodes just point at a
+// written field / inline fragment; the planner only adds keys, __typename and
+// `... on T` wrappers. Fragments are planned once per (fragment, subgraph): the
+// local part becomes a fragment "variant" printed as a named fragment, and the
+// parts that need another subgraph ("escapes") get replayed at each spread.
+
+use super::cond;
+use super::lex::{Fx, FxMap};
+use super::op::{Op, Sel, Span};
+use super::schema::{KeySel, Schema, SubgraphId, TypeId, F_LIST, F_REQUIRES, LIST_SHIFT, NONE};
+use crate::fast_exec::program::SPREAD;
+
+mod context;
+mod defer;
+mod escape;
+mod fetches;
+mod requires;
+mod root;
+mod select;
+mod walk;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SelectionKind {
+    Root,
+    Field(u32),
+    Inline(u32),
+    On(TypeId),
+    Spread(u32, u32),    // (variant, written spread)
+    Added(u32),          // planner-added field, schema name id
+    Cond(Span),          // `... @include(..)` wrapper carried into another subgraph
+    Shared(u32, TypeId), // sub-selection planned once, shared by several object types
+    Unit(u32, TypeId),   // an escaped field planned once (root, entity type)
+    Req(u32),            // planner-added field with arguments (index into `reqf`), aliased
+    Typed(u32, TypeId), // written field aliased `key__Type` (the subgraph types it differently), renamed back
+    Not(Span),          // `... @skip(..)` for a written `@include(..)` and back: one directive
+    NoneOf(u32),        // `... @include(if: $__none_k)`: on unless every atom of `nones[k]` holds
+}
+
+/// Alias of a written field a subgraph types differently, under `... on ty`.
+/// Where each written field and selection set sits, for `key_shared`
+pub(crate) struct SetLinks {
+    /// field -> the set it's written in
+    field_in: Vec<u32>,
+    /// set -> the set an inline fragment with it is written in (NONE when not an inline's)
+    inline_in: Vec<u32>,
+    /// set -> the fragment it's the selection of (NONE when not a fragment's)
+    frag_of: Vec<u32>,
+    /// set -> a field's sub-selection (or the root)
+    field_level: Vec<bool>,
+    /// (fragment, set a spread of it is written in), sorted
+    spread_in: Vec<(u32, u32)>,
+}
+
+impl SetLinks {
+    fn new(op: &Op) -> Self {
+        let n = op.sets.len();
+        let mut l = SetLinks {
+            field_in: vec![NONE; op.fields.len()],
+            inline_in: vec![NONE; n],
+            frag_of: vec![NONE; n],
+            field_level: vec![false; n],
+            spread_in: Vec::new(),
+        };
+        for set in 0..n as u32 {
+            for sel in op.set(set) {
+                match *sel {
+                    Sel::Field(f) => l.field_in[f as usize] = set,
+                    Sel::Inline(i) => l.inline_in[op.inlines[i as usize].set as usize] = set,
+                    Sel::Spread(sp) => l.spread_in.push((op.spreads[sp as usize].frag, set)),
+                }
+            }
+        }
+        l.spread_in.sort_unstable();
+        for (i, f) in op.frags.iter().enumerate() {
+            if f.set != NONE {
+                l.frag_of[f.set as usize] = i as u32;
+            }
+        }
+        for f in &op.fields {
+            if f.set != NONE {
+                l.field_level[f.set as usize] = true;
+            }
+        }
+        if op.root != NONE {
+            l.field_level[op.root as usize] = true;
+        }
+        l
+    }
+
+    /// The field-level sets `set` ends up in, through inline fragments and spreads
+    fn up(&self, set: u32, frags: &mut Vec<u32>, out: &mut Vec<u32>) {
+        if set == NONE {
+            return;
+        }
+        if self.field_level[set as usize] {
+            out.push(set);
+        }
+        let inline_in = self.inline_in[set as usize];
+        if inline_in != NONE {
+            return self.up(inline_in, frags, out);
+        }
+        let frag = self.frag_of[set as usize];
+        // a cycle is invalid anyway, just don't loop on one
+        if frag == NONE || frags.contains(&frag) {
+            return;
+        }
+        frags.push(frag);
+        let at = self.spread_in.partition_point(|&(f, _)| f < frag);
+        for &(f, s) in &self.spread_in[at..] {
+            if f != frag {
+                break;
+            }
+            self.up(s, frags, out);
+        }
+        frags.pop();
+    }
+}
+
+/// How many written fields of `set` (inline fragments and spreads flattened) have `key`
+fn key_count(op: &Op, set: u32, key: u32, frags: &mut Vec<u32>) -> usize {
+    let mut n = 0;
+    for sel in op.set(set) {
+        n += match *sel {
+            Sel::Field(f) => (op.fields[f as usize].key == key) as usize,
+            Sel::Inline(i) => key_count(op, op.inlines[i as usize].set, key, frags),
+            Sel::Spread(sp) => {
+                let frag = op.spreads[sp as usize].frag;
+                if frags.contains(&frag) {
+                    continue;
+                }
+                frags.push(frag);
+                let n = key_count(op, op.frags[frag as usize].set, key, frags);
+                frags.pop();
+                n
+            }
+        };
+    }
+    n
+}
+
+pub fn typed_alias(key: &str, ty: &str) -> String {
+    format!("{key}__{ty}")
+}
+
+/// Response key of a planner-added field with arguments: its name and a hash
+/// of the arguments, so two of them (or a written one) never clash.
+pub fn req_alias(name: &str, args: &str, tag: u32) -> String {
+    let mut out = String::new();
+    push_req_alias(&mut out, name, args, tag);
+    out
+}
+
+/// `req_alias` written onto `out`. `tag`: which type a field typed differently by sibling
+/// types is aliased for (see `check_apart`), 0 for none
+pub fn push_req_alias(out: &mut String, name: &str, args: &str, tag: u32) {
+    use std::fmt::Write;
+    let mut h: u32 = 0x811c9dc5;
+    let mut buf = [0u8; 4];
+    // the bytes of `bare_args(args)`, without building it
+    for c in args.chars().filter(|c| !c.is_whitespace() && *c != ',') {
+        for &b in c.encode_utf8(&mut buf).as_bytes() {
+            h = (h ^ b as u32).wrapping_mul(0x01000193);
+        }
+    }
+    let _ = write!(out, "{name}_{h:08x}");
+    if tag != 0 {
+        let _ = write!(out, "_{tag}");
+    }
+}
+
+/// Arguments without whitespace and commas (outside of what we compare, they don't matter).
+pub fn bare_args(args: &str) -> String {
+    args.chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+pub struct SelectionNode {
+    pub kind: SelectionKind,
+    pub first_child: u32,
+    pub last_child: u32,
+    pub next_sibling: u32,
+}
+
+pub struct Fetch {
+    pub sg: SubgraphId,
+    pub root: u32,
+    pub parent: u32,
+    pub path: u32,
+    pub wave: u32,
+    /// representation shape per type
+    pub reps: Vec<RepresentationPlan>,
+    /// fetches other than the parent this one waits for (they provide @requires fields)
+    pub extra_dependencies: Vec<u32>,
+    /// holds fields with @requires: kept apart from the plain fetch at the same path
+    pub has_requires: bool,
+    /// a root query merged in at `path` (a field returning the query type
+    /// there): has a parent, sends no representations
+    pub is_nested_query: bool,
+    /// @fromContext arguments of fields resolved here: (field, argument
+    /// index, path of the ancestor the value is read from)
+    pub ctx: Vec<(u32, u32, u32)>,
+    /// deferred block it belongs to (index into `defers`), NONE: primary
+    pub defer: u32,
+}
+
+/// A `... @defer` fragment placed at a path.
+pub struct Defer {
+    pub inline: u32,
+    pub path: u32,
+    /// the block it's nested in (NONE: primary)
+    pub parent: u32,
+}
+
+#[derive(Clone)]
+pub struct RepresentationPlan {
+    pub ty: TypeId,
+    /// key index in the schema
+    pub key: u32,
+    /// fields resolved here whose @requires fields ride along in the representation
+    pub requiring_fields: Vec<u32>,
+    /// the objects it's sent for, when `ty` is abstract and only some of its
+    /// objects need it here (empty: all of them)
+    pub objs: Vec<TypeId>,
+}
+
+impl RepresentationPlan {
+    /// The types the representation is written for: `ty`, or each of `objs`.
+    pub fn types(&self) -> &[TypeId] {
+        if self.objs.is_empty() {
+            std::slice::from_ref(&self.ty)
+        } else {
+            &self.objs
+        }
+    }
+}
+
+impl Fetch {
+    pub fn is_entity(&self) -> bool {
+        self.parent != NONE && !self.is_nested_query
+    }
+}
+
+pub struct FragmentVariant {
+    pub frag: u32,
+    pub sg: SubgraphId,
+    pub ty: TypeId,
+    /// the spread site's type when it rules out some of `ty`'s objects; the
+    /// body is planned under it so branches that can't match there drop out
+    pub outer: TypeId,
+    pub root: u32,
+    pub esc: (u32, u32),
+    pub empty: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Escape {
+    rel: u32,
+    ty: TypeId,
+    sg: SubgraphId,
+    field: Item,
+    conds: u32,
+    key: u32,
+    outer: TypeId,
+    range: (u32, u32),
+    req: bool,
+    /// the key's fields come from other subgraphs first (`hop_key`)
+    hop: bool,
+    /// a field of the root query type below the root: a root query of its
+    /// own owner, merged in at the path (`query_fetch`)
+    query: bool,
+    /// keys to add at the escape's position (index into `pends`), added only
+    /// when the escape is actually planned somewhere
+    pend: u32,
+    /// object type the escape sits on, to drop it at spreads where that type
+    /// can't show up (NONE: an abstract position, never dropped that way)
+    at: TypeId,
+    root_obj: TypeId,
+    /// several owners, none is the subgraph it escapes from: the owner is
+    /// picked when it's planned in a fetch (see `pick_owners`)
+    multi: bool,
+    /// for a reference to a fragment's list: the type condition its spread
+    /// adds to the first segment of the paths in it (NONE if none)
+    on: TypeId,
+    /// the `... @defer` fragment (inline fragment index) it's fetched for, NONE if none
+    defer: u32,
+}
+
+impl Escape {
+    /// `field` on `ty`, fetched from `sg`: no key, conditions or flags yet
+    fn new(ty: TypeId, sg: SubgraphId, field: Item) -> Self {
+        Escape {
+            rel: 0,
+            ty,
+            sg,
+            field,
+            conds: NONE,
+            key: NONE,
+            outer: ty,
+            range: (0, 0),
+            req: false,
+            hop: false,
+            query: false,
+            pend: NONE,
+            at: NONE,
+            root_obj: NONE,
+            multi: false,
+            on: NONE,
+            defer: NONE,
+        }
+    }
+}
+
+/// Response paths as a trie of (parent, type condition, response key). The
+/// type condition is the one the field was selected under (NONE if none), so
+/// `... on A { x }` and `... on B { x }` are different paths: what's fetched
+/// below them can't mix, even when both hold the same type.
+#[derive(Default)]
+pub struct Paths {
+    /// (parent, response key, lists deep, type condition)
+    pub nodes: Vec<(u32, u32, u8, TypeId)>,
+    map: FxMap<(u32, u32, TypeId), u32>,
+    /// the same path with every type condition left out
+    pub plain: Vec<u32>,
+}
+
+impl Paths {
+    fn new(n: usize) -> Self {
+        let mut p = Paths {
+            nodes: Vec::with_capacity(n),
+            map: map_for(n),
+            plain: Vec::with_capacity(n),
+        };
+        p.nodes.push((NONE, NONE, 0, NONE));
+        p.plain.push(0);
+        p
+    }
+    pub fn child(&mut self, parent: u32, key: u32, list: u8, on: TypeId) -> u32 {
+        if let Some(&id) = self.map.get(&(parent, key, on)) {
+            return id;
+        }
+        let pp = self.plain[parent as usize];
+        let plain = if on == NONE && pp == parent {
+            NONE
+        } else {
+            self.child(pp, key, list, NONE)
+        };
+        let id = self.nodes.len() as u32;
+        self.nodes.push((parent, key, list, on));
+        self.plain.push(if plain == NONE { id } else { plain });
+        self.map.insert((parent, key, on), id);
+        id
+    }
+    pub fn concat(&mut self, base: u32, rel: u32) -> u32 {
+        if rel == 0 {
+            return base;
+        }
+        let (p, k, l, on) = self.nodes[rel as usize];
+        let b = self.concat(base, p);
+        self.child(b, k, l, on)
+    }
+    /// (response key, list, type condition) from the root down
+    /// `concat`, with type condition `on` on the first segment of `rel`
+    /// unless it has one of its own.
+    pub fn concat_on(&mut self, base: u32, rel: u32, on: TypeId) -> u32 {
+        if rel == 0 || on == NONE {
+            return self.concat(base, rel);
+        }
+        let (p, k, l, o) = self.nodes[rel as usize];
+        if p == 0 {
+            return self.child(base, k, l, if o == NONE { on } else { o });
+        }
+        let b = self.concat_on(base, p, on);
+        self.child(b, k, l, o)
+    }
+    pub fn segments(&self, mut p: u32) -> Vec<(u32, u8, TypeId)> {
+        let mut v = Vec::new();
+        while p != 0 {
+            let (parent, k, l, on) = self.nodes[p as usize];
+            v.push((k, l, on));
+            p = parent;
+        }
+        v.reverse();
+        v
+    }
+}
+
+/// What an escape fetches: a written field, inline fragment or fragment spread, a field fetched
+/// through its parent, or `LIST`, a reference to another escape list. The kind goes in the top
+/// bits, so it stays a `u32` and keys memos as one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Item(u32);
+
+#[derive(Clone, Copy)]
+enum ItemKind {
+    List,
+    Field(u32),
+    Inline(u32),
+    Spread(u32),
+    /// index into `chains`: the parent's position has a key the owner can use, the field's
+    /// own doesn't
+    Chain(u32),
+}
+
+impl Item {
+    const LIST: Item = Item(NONE);
+    const INLINE: u32 = 1 << 30;
+    const SPREAD: u32 = 1 << 29;
+    const CHAIN: u32 = 1 << 28;
+    const TAGS: u32 = Self::INLINE | Self::SPREAD | Self::CHAIN;
+
+    fn field(f: u32) -> Self {
+        Item(f)
+    }
+    fn inline(i: u32) -> Self {
+        Item(i | Self::INLINE)
+    }
+    fn spread(sp: u32) -> Self {
+        Item(sp | Self::SPREAD)
+    }
+    fn chain(ci: u32) -> Self {
+        Item(ci | Self::CHAIN)
+    }
+
+    fn kind(self) -> ItemKind {
+        match self.0 {
+            NONE => ItemKind::List,
+            x if x & Self::INLINE != 0 => ItemKind::Inline(x & !Self::INLINE),
+            x if x & Self::SPREAD != 0 => ItemKind::Spread(x & !Self::SPREAD),
+            x if x & Self::CHAIN != 0 => ItemKind::Chain(x & !Self::CHAIN),
+            x => ItemKind::Field(x),
+        }
+    }
+
+    /// The written field, `None` for every other kind
+    fn written(self) -> Option<u32> {
+        (self.0 & Self::TAGS == 0).then_some(self.0)
+    }
+
+    /// The written field, for an item known to be one
+    fn field_id(self) -> u32 {
+        debug_assert!(self.written().is_some());
+        self.0
+    }
+
+    fn chain_index(self) -> Option<u32> {
+        match self.kind() {
+            ItemKind::Chain(ci) => Some(ci),
+            _ => None,
+        }
+    }
+}
+/// Response key ids past the operation's own (see `key_id`).
+const EXTRA_KEY: u32 = 1 << 30;
+/// subgraph of a lifted escape nobody can fetch
+const NOBODY: SubgraphId = SubgraphId::MAX;
+
+enum Apply {
+    Skip,
+    Plain(TypeId),
+    Direct(TypeId),
+    Split(Vec<TypeId>),
+}
+
+/// Same field name with other arguments, at any depth.
+fn sels_clash(a: &KeySel, b: &KeySel) -> bool {
+    a.fields.iter().enumerate().any(|(i, (n, sa))| {
+        b.fields.iter().enumerate().any(|(j, (m, sb))| {
+            n == m && (bare_args(&a.fargs[i]) != bare_args(&b.fargs[j]) || sels_clash(sa, sb))
+        })
+    })
+}
+
+/// Every field of `want` (nested) is in `have`.
+fn covers(have: &KeySel, want: &KeySel) -> bool {
+    want.fields
+        .iter()
+        .all(|(n, w)| have.fields.iter().any(|(m, h)| m == n && covers(h, w)))
+}
+
+fn has_type(possible: &[(TypeId, SubgraphId)], o: TypeId) -> bool {
+    possible
+        .get(possible.partition_point(|e| e.0 < o))
+        .is_some_and(|e| e.0 == o)
+}
+
+/// A deep escape `split_deep` could move to a root request: the owners
+/// that could take it there, and those that could take it by an entity
+/// fetch with nothing escaping further (empty: it must move).
+struct DeepCand {
+    roots: Vec<SubgraphId>,
+    entity: Vec<SubgraphId>,
+}
+
+/// How `split_list` treats the deep escapes it meets (see `split_deep`)
+#[derive(Default)]
+enum DeepPass {
+    /// moves each one that can move, to the owner that has a root request already
+    #[default]
+    Greedy,
+    /// moves nothing, records each one that could move. `entity_below`: something stays
+    /// below the root field as an entity fetch anyway
+    Dry {
+        cands: Vec<DeepCand>,
+        entity_below: bool,
+    },
+    /// moves the ones `deep_choose` picked, in the order the dry pass met them
+    Picked(std::vec::IntoIter<Option<SubgraphId>>),
+}
+
+/// What waits on each fetch (`delay_to_batch`), flat.
+struct FetchDependents {
+    start: Vec<u32>,
+    list: Vec<u32>,
+}
+
+impl FetchDependents {
+    fn of(&self, f: u32) -> &[u32] {
+        &self.list[self.start[f as usize] as usize..self.start[f as usize + 1] as usize]
+    }
+}
+
+/// What an entity fetch asks for, as entity reuse compares it (`delay_to_batch`
+/// with reuse on).
+struct ReuseCandidate {
+    /// the first wave it can run in
+    wave: u32,
+    sg: SubgraphId,
+    defer: u32,
+    ty: TypeId,
+    /// a bit per field, for quick misses
+    mask: u64,
+    /// the fields, sorted
+    ids: Vec<u32>,
+    /// the first wave of a fetch it could copy from (`u32::MAX`: none)
+    first: u32,
+    /// right below a root fetch: only those count as sources
+    top: bool,
+}
+
+/// `ReuseCandidate` per fetch, `None` for one without a `conflict` (or more types, object
+/// fields), then the entity fetches per (subgraph, block) of those that have one.
+struct ReuseIndex(
+    Vec<Option<ReuseCandidate>>,
+    FxMap<(SubgraphId, u32), Vec<u32>>,
+);
+
+impl ReuseIndex {
+    /// Does `src` ask for everything `copier` does, on the same type?
+    fn covers(src: &ReuseCandidate, copier: &ReuseCandidate) -> bool {
+        src.sg == copier.sg
+            && src.defer == copier.defer
+            && src.ty == copier.ty
+            && copier.mask & !src.mask == 0
+            && copier.ids.iter().all(|f| src.ids.binary_search(f).is_ok())
+    }
+
+    /// Is the one of `a` and `b` ready first the first fetch the other could
+    /// copy from, right below a root fetch? Then they never share a request.
+    /// Fetches ready in the same wave can't copy from each other: neither is
+    /// in the response before the other goes.
+    fn conflict(&self, a: u32, b: u32) -> bool {
+        let (Some(x), Some(y)) = (&self.0[a as usize], &self.0[b as usize]) else {
+            return false;
+        };
+        let (src, copier) = if x.wave < y.wave { (x, y) } else { (y, x) };
+        src.top && src.wave < copier.wave && src.wave <= copier.first && Self::covers(src, copier)
+    }
+}
+
+/// A mutation root response key: it runs once, where it's first included
+struct MutationKey {
+    key: u32,
+    /// the `@include`/`@skip` of each occurrence
+    occurrences: Vec<Vec<Span>>,
+    /// where it may run: (fetch, node, the field's own directives)
+    places: Vec<(u32, u32, Span)>,
+}
+
+/// A root-level `... @defer` fragment, planned after the rest of the root
+#[derive(Clone)]
+struct DeferredRoot {
+    id: u32,
+    set: u32,
+    /// the directives wrapping it
+    wraps: Vec<Span>,
+    conds: u32,
+    /// the block it's written in
+    parent: u32,
+}
+
+/// A unit placed into an entity fetch by a plain escape (`split_branches`)
+#[derive(Clone, Copy)]
+struct UnitAt {
+    fetch: u32,
+    /// typed path, relative to the fetch
+    path: u32,
+    /// the response key it's selected under
+    key: u32,
+    unit: u32,
+    ty: TypeId,
+    conds: u32,
+}
+
+/// Keys (and @requires fields) to select under `node` once its selection is walked.
+#[derive(Clone, Copy)]
+struct PendingKeySelection {
+    node: u32,
+    node_ty: TypeId,
+    o: TypeId,
+    /// type the key belongs to: `o`, or an interface `o` is fetched as
+    key_type: TypeId,
+    key: u32,
+    /// field with @requires in `target` (NONE if none)
+    req: u32,
+    target: SubgraphId,
+    from: SubgraphId,
+    /// what a parent field's @provides gives at `node` (see `Ctx::prov`)
+    prov: u32,
+    /// the key's fields come from other subgraphs first (with `req` a field
+    /// of the target: required fields too)
+    hop: bool,
+    /// the field's own directives: its `@include`/`@skip` go over required fields
+    dirs: Span,
+}
+
+/// Why part of an operation can't be planned
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IssueKind {
+    UnresolvableInterfaceObject,
+    UnmergeableFields,
+    NoContextAncestor,
+    AddedKeyClashesWithAlias,
+    RootFragment,
+    UnknownField,
+    NoOwner,
+    RequiresCycle,
+    UnknownType,
+    NoUsableKey,
+    UnprovidableRequires,
+    RequiresLoop,
+}
+
+impl IssueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IssueKind::UnresolvableInterfaceObject => {
+                "interface object no subgraph can resolve the object type of"
+            }
+            IssueKind::UnmergeableFields => "fields that can't merge in one entity selection",
+            IssueKind::NoContextAncestor => "@fromContext with no ancestor that sets the context",
+            IssueKind::AddedKeyClashesWithAlias => "planner-added key clashes with a written alias",
+            IssueKind::RootFragment => "fragment at the root",
+            IssueKind::UnknownField => "unknown field",
+            IssueKind::NoOwner => "no owner",
+            IssueKind::RequiresCycle => "@requires cycle",
+            IssueKind::UnknownType => "unknown type",
+            IssueKind::NoUsableKey => "no usable key",
+            IssueKind::UnprovidableRequires => "@requires field nobody can provide",
+            IssueKind::RequiresLoop => "@requires that loops back on itself",
+        }
+    }
+}
+
+pub struct PlanningIssue {
+    pub kind: IssueKind,
+    pub ty: TypeId,
+    pub field: u32,
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct Stats {
+    pub visited: usize,
+    pub frag_computed: usize,
+    pub frag_reused: usize,
+    pub splits: usize,
+    pub object_variants: usize,
+    pub replays: usize,
+    pub recorded: usize,
+    pub pieces: usize,
+    pub pieces_reused: usize,
+    /// planned twice: some entity paths needed their type conditions
+    pub second_pass: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SelectionContext {
+    sg: SubgraphId,
+    fetch: u32, // NONE while recording a fragment variant
+    node: u32,
+    ty: TypeId,
+    path: u32,
+    conds: u32,
+    /// type of the field this selection set belongs to; an inline fragment on
+    /// another abstract type narrows `ty` but objects must still fit `outer`
+    outer: TypeId,
+    /// object type picked by a type condition right at the fragment's root,
+    /// so deeper escapes can be dropped at spreads where it can't show up
+    root_obj: TypeId,
+    /// what a parent field's @provides says this subgraph can resolve here
+    /// (index into `provs`), NONE when nothing is provided
+    prov: u32,
+    /// written type condition this selection is under, relative to its
+    /// field (NONE if none); goes into the paths of fields selected here
+    on: TypeId,
+    /// right inside a `... @defer` fragment (its index): every field goes
+    /// to an entity fetch of its own, in a deferred block
+    defer: u32,
+    /// which other subgraphs could fetch the object here too, and below a union field the
+    /// members they all have (index into `scopes`, NONE for none), see `child_scope`
+    scope: u32,
+}
+
+impl SelectionContext {
+    /// Selecting on `ty` at `path` into `node` of `fetch`, with no conditions, type
+    /// condition, @provides or @defer around it
+    fn new(sg: SubgraphId, fetch: u32, node: u32, ty: TypeId, path: u32) -> Self {
+        SelectionContext {
+            sg,
+            fetch,
+            node,
+            ty,
+            path,
+            conds: NONE,
+            outer: ty,
+            root_obj: NONE,
+            prov: NONE,
+            on: NONE,
+            defer: NONE,
+            scope: NONE,
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)] // memo keys
+pub struct Plan<'s, 'o> {
+    pub s: &'s Schema<'s>,
+    pub op: &'o Op<'o>,
+    pub nodes: Vec<SelectionNode>,
+    pub fetches: Vec<Fetch>,
+    pub variants: Vec<FragmentVariant>,
+    pub escapes: Vec<Escape>,
+    pub paths: Paths,
+    pub spots: Vec<PlanningIssue>,
+    pub stats: Stats,
+    pub conds: Vec<(Span, u32)>,
+    /// What `SelectionKind::NoneOf(k)` waits on: on unless all of `nones[k]` hold. The router works
+    /// each one out per request and sends it as the `Boolean!` variable `cond::none_name(k)`
+    pub nones: Vec<Vec<cond::Atom<'o>>>,
+    /// planner-added fields with arguments: (name, arguments as written)
+    /// (name, arguments, tag) of each `SelectionKind::Req`, see `req_alias`
+    pub reqf: Vec<(u32, String, u32)>,
+    /// (name, tag) of planner-added fields aliased per type in a selection set where sibling
+    /// types type them differently (`check_apart`). The executor reads their values there too
+    pub apart_tags: Vec<(u32, u32)>,
+    /// (name, type signature) per tag - 1, see `alias_apart`
+    apart_sigs: Vec<(u32, (TypeId, u16, u8))>,
+    req_ids: FxMap<(u32, String, u32), u32>,
+    pub extra_keys: Vec<String>,
+    /// (alias, response key) to rename back in responses (see `SelectionKind::Typed`)
+    pub renames: Vec<(String, String)>,
+    /// built on first use, see `key_shared`
+    set_links: Option<SetLinks>,
+    /// the field an escape unit is being planned for (see `split_off`)
+    unit_root: u32,
+    extra_ids: FxMap<String, u32>,
+    same_field: FxMap<(u32, u32), u32>,
+    query_memo: FxMap<(SubgraphId, u32, u32), u32>,
+    replayed: FxSet<(u32, u32, u32, u32, TypeId, TypeId)>,
+    unit_memo: FxMap<(u32, SubgraphId, TypeId), (u32, (u32, u32))>,
+    /// (node, unit) of an escaped field on an abstract entity type: the object types it was
+    /// asked for there, empty for all of them. Entities of other types don't need its
+    /// conditions to hold (see `cond::any_of_for`).
+    pub unit_objs: FxMap<(u32, u32), Vec<TypeId>>,
+    /// (written parent field, keyless escape it lifts)
+    chains: Vec<(u32, u32)>,
+    chain_memo: FxMap<(u32, u32, SubgraphId), u32>,
+    /// spots of units planned only to compare owners (see `unkeyed`)
+    stashed: FxMap<u32, Vec<PlanningIssue>>,
+    /// parent's node at a requires fetch's position (`requires_fetch`):
+    /// required leaves already selected there need no provider
+    req_at: u32,
+    /// and what the parent's @provides gives there: provided required
+    /// fields are selected in the parent instead (`select_sel`)
+    req_prov: u32,
+    /// `@include`/`@skip` over the field a requires fetch is for: what's fetched only for
+    /// it (its providers) goes under them too, so nothing's fetched when it's off
+    req_conds: u32,
+    /// the directives of that field itself
+    req_dirs: Span,
+    /// escapes recorded with no key: lifted onto their parent field (`lift`)
+    keyless: usize,
+    deep: DeepPass,
+    piece_memo: FxMap<(u32, SubgraphId, TypeId, u32, u32), (u32, (u32, u32))>,
+    same_spread: FxSet<(u32, u32, u32)>,
+    variant_memo: FxMap<(u32, SubgraphId, TypeId, TypeId, u32, u32), u32>,
+    /// (other subgraphs that could fetch the object, members left at a union field), see
+    /// `child_scope`
+    scopes: Vec<(Vec<SubgraphId>, Option<Vec<TypeId>>)>,
+    narrow_memo: FxMap<(TypeId, SubgraphId, TypeId, TypeId), TypeId>,
+    branch_memo: FxMap<u32, bool>,
+    provs: Vec<&'s KeySel>,
+    prov_ids: FxMap<usize, u32>,
+    fetch_memo: FxMap<(SubgraphId, u32, u32), u32>,
+    root_memo: FxMap<SubgraphId, u32>,
+    /// Subgraphs a root field can only come from: a root field with a choice goes to one
+    root_need: Vec<SubgraphId>,
+    /// The first root fetch of a root-level `... @defer` block, per subgraph
+    defer_roots: FxMap<(SubgraphId, u32), u32>,
+    root_later: Vec<DeferredRoot>,
+    possible: FxMap<(TypeId, SubgraphId), (u32, u32)>,
+    possible_pool: Vec<TypeId>,
+    pending: Vec<PendingKeySelection>,
+    multi_q: Vec<(SelectionContext, Escape)>,
+    pends: Vec<PendingKeySelection>,
+    rec: Vec<Escape>,
+    tmp: Vec<TypeId>,
+    pub max_wave: u32,
+    mut_keys: Vec<MutationKey>,
+    /// plain paths whose entity fetches keep their type conditions (second
+    /// pass), and all their prefixes
+    typed: FxSet<u32>,
+    /// path -> the path entity fetches and replays are keyed by (see `fpath`)
+    canon: Vec<u32>,
+    /// plain paths where two fields that can't merge met in one entity
+    /// selection, and all their prefixes
+    pub clashed: FxSet<u32>,
+    /// (selection node, response key) -> unit planned there
+    unit_keys: FxMap<(u32, u32), u32>,
+    /// plain paths that clashed (no prefixes): entity
+    /// fetches there are keyed by their full typed path
+    typed_exact: FxSet<u32>,
+    clashed_exact: FxSet<u32>,
+    /// path -> entity fetch key path, once `typed_exact` is set
+    fetch_canon: Vec<u32>,
+    /// first pass: every escape placed into an entity fetch, and every
+    /// nested replay skipped as already done, so `again` can redo the part
+    /// under clashed paths without walking everything again
+    placed: Vec<(u32, SelectionContext, Escape)>,
+    /// plain escapes into entity fetches: what `split_branches` rebuilds a fetch from
+    unit_at: Vec<UnitAt>,
+    /// entity fetches with more than units in them: never split
+    unsplit: FxSet<u32>,
+    /// unit whose escapes are being replayed, and (fetch, parent fetch, unit) for each
+    /// fetch placed from one: a split moves the fetch under the branch holding the unit
+    cur_unit: u32,
+    from_unit: Vec<(u32, u32, u32)>,
+    skipped: Vec<(SelectionContext, Escape, u32, u32)>,
+    /// replay filters, as a stack (see `replay`)
+    filters: Vec<(TypeId, TypeId)>,
+    clash_memo: FxMap<(u32, u32), bool>,
+    /// (context, selection) of the @fromContext arguments the operation may
+    /// use: selected wherever a type sets that context
+    ctx_sels: Vec<(u32, &'s KeySel)>,
+    /// by op selection set: a @fromContext reader below reads its context here (the nearest
+    /// position that sets it), so `ctx_select` goes in. Empty without `ctx_sels`
+    ctx_sets: Vec<bool>,
+    /// names the operation uses as a response key for something else:
+    /// planner-added fields of that name go under an alias (`added_key`)
+    alias_bits: Vec<u64>,
+    /// by field: it has @include/@skip and its response key is written elsewhere too
+    cond_twins: Vec<bool>,
+    /// where planner-added fields went whose names some sibling types type differently: see
+    /// `check_apart`
+    apart_at: Vec<u32>,
+    /// the selection set the fields being added go in, through `... on` (NONE: where they go)
+    apart_owner: u32,
+    /// the selection set `walk_set` is in (`fetch_real` looks at the fields next to it)
+    cur_set: u32,
+    /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
+    defer_off: u32,
+    defer_ifs: bool,
+    pub defers: Vec<Defer>,
+    /// (inline fragment, plain path) -> block; (block, subgraph, path) -> fetch
+    defer_ids: FxMap<(u32, u32), u32>,
+    defer_memo: FxMap<(u32, SubgraphId, u32, u32), u32>,
+    /// block the entity fetches made right now go to (see `defer_fetch`)
+    cur_defer: u32,
+    /// selecting only, keys for hops below included (a context selection:
+    /// no `below_parent` comes after it, see `ctx_select`)
+    sel_keys: bool,
+}
+
+/// Entity fetches are merged by response path alone, type conditions left
+/// out: that's what keeps their number small. When that puts two fields that
+/// can't merge (same response key, different field or arguments) into one
+/// selection, the operation is planned again with type conditions kept in
+/// those paths only. Costs a second pass, only for operations that need it.
+pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
+    plan_with(s, op, false)
+}
+
+/// `plan`, for a router with entity reuse on (`traffic_shaping.entity_reuse`):
+/// an entity fetch right below a root fetch isn't moved into a later request
+/// with fetches that could copy from it, so they can (`ReuseIndex::conflict`).
+pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) -> Plan<'s, 'o> {
+    let mut p = Plan {
+        typed: FxSet::default(),
+        canon: Vec::new(),
+        clashed: FxSet::default(),
+        unit_keys: map_for(op.fields.len() * 6),
+        filters: Vec::new(),
+        clash_memo: FxMap::default(),
+        defers: Vec::new(),
+        defer_ids: FxMap::default(),
+        defer_memo: FxMap::default(),
+        cur_defer: NONE,
+        sel_keys: false,
+        ctx_sels: if s.ctx_args.is_empty() {
+            Vec::new()
+        } else {
+            ctx_sels(s, op)
+        },
+        ctx_sets: Vec::new(),
+        typed_exact: FxSet::default(),
+        clashed_exact: FxSet::default(),
+        fetch_canon: Vec::new(),
+        placed: Vec::new(),
+        unit_at: Vec::new(),
+        unsplit: FxSet::default(),
+        cur_unit: NONE,
+        from_unit: Vec::new(),
+        skipped: Vec::new(),
+        s,
+        op,
+        nodes: Vec::with_capacity(op.fields.len() * 16),
+        fetches: Vec::new(),
+        variants: Vec::new(),
+        escapes: Vec::new(),
+        paths: Paths::new(op.fields.len() * 2),
+        spots: Vec::new(),
+        stats: Stats::default(),
+        conds: Vec::new(),
+        reqf: Vec::new(),
+        apart_tags: Vec::new(),
+        apart_sigs: Vec::new(),
+        req_ids: FxMap::default(),
+        extra_keys: Vec::new(),
+        renames: Vec::new(),
+        set_links: None,
+        unit_root: NONE,
+        extra_ids: FxMap::default(),
+        variant_memo: FxMap::default(),
+        scopes: Vec::new(),
+        narrow_memo: FxMap::default(),
+        branch_memo: FxMap::default(),
+        provs: Vec::new(),
+        prov_ids: FxMap::default(),
+        // sized from the operation: these grow with every replay
+        same_field: map_for(op.fields.len() * 12),
+        replayed: FxSet::with_capacity_and_hasher(op.fields.len() * 4, Default::default()),
+        unit_memo: FxMap::default(),
+        unit_objs: FxMap::default(),
+        chains: Vec::new(),
+        chain_memo: FxMap::default(),
+        stashed: FxMap::default(),
+        req_at: NONE,
+        req_prov: NONE,
+        req_conds: NONE,
+        req_dirs: (0, 0),
+        keyless: 0,
+        deep: DeepPass::Greedy,
+        piece_memo: FxMap::default(),
+        same_spread: FxSet::default(),
+        fetch_memo: FxMap::default(),
+        query_memo: FxMap::default(),
+        root_memo: FxMap::default(),
+        root_need: Vec::new(),
+        defer_roots: FxMap::default(),
+        root_later: Vec::new(),
+        possible: FxMap::default(),
+        possible_pool: Vec::new(),
+        pending: Vec::new(),
+        multi_q: Vec::new(),
+        pends: Vec::new(),
+        rec: Vec::new(),
+        tmp: Vec::new(),
+        max_wave: 0,
+        mut_keys: Vec::new(),
+        nones: Vec::new(),
+        alias_bits: alias_bits(s, op),
+        cond_twins: cond_twins(op),
+        apart_at: Vec::new(),
+        apart_owner: NONE,
+        cur_set: NONE,
+        defer_off: NONE,
+        defer_ifs: false,
+    };
+    if !p.ctx_sels.is_empty() {
+        p.mark_ctx_sets();
+    }
+    p.plan_root();
+    if !p.clashed.is_empty() {
+        p.again();
+    }
+    p.split_branches();
+    if !p.apart_at.is_empty() {
+        p.check_apart();
+    }
+    p.compute_waves();
+    p.join_same_place();
+    p.delay_to_batch(entity_reuse);
+    p.join_same_place();
+    p
+}
+
+/// Selections of the @fromContext arguments of fields the operation names.
+#[cold]
+fn ctx_sels<'s>(s: &'s Schema<'s>, op: &Op) -> Vec<(u32, &'s KeySel)> {
+    let mut out: Vec<(u32, &'s KeySel)> = Vec::new();
+    let mut keys: Vec<&(u32, SubgraphId)> = s.ctx_args.keys().collect();
+    keys.sort_unstable();
+    // the fields a @requires of a written field selects read contexts too
+    let mut required: Vec<u32> = Vec::new();
+    for (&(fd, _), sel) in &s.requires {
+        if op
+            .fields
+            .iter()
+            .any(|f| f.name == s.fields[fd as usize].name)
+        {
+            key_sel_names(sel, &mut required);
+        }
+    }
+    for k in keys {
+        let name = s.fields[k.0 as usize].name;
+        if !op.fields.iter().any(|f| f.name == name) && !required.contains(&name) {
+            continue;
+        }
+        for a in &s.ctx_args[k] {
+            if !out
+                .iter()
+                .any(|(c, sel)| *c == a.ctx && std::ptr::eq(*sel, &a.sel))
+            {
+                out.push((a.ctx, &a.sel));
+            }
+        }
+    }
+    out
+}
+
+/// Every field name in `sel`, at any depth
+fn key_sel_names(sel: &KeySel, out: &mut Vec<u32>) {
+    for (n, sub) in sel.fields.iter().chain(&sel.on) {
+        out.push(*n);
+        key_sel_names(sub, out);
+    }
+}
+
+/// Names written as an alias of another field (or with arguments) where the planner may add
+/// a field of that name too (`Schema::may_add`), as bits by name id.
+fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut parents: Option<Vec<TypeId>> = None;
+    for (i, f) in op.fields.iter().enumerate() {
+        // `x(a: 1)` takes key `x` too: an added `x` without them can't merge with it
+        let key = op.text(f.alias.unwrap_or(f.name_span));
+        if key == op.text(f.name_span) && f.args.0 == f.args.1 {
+            continue;
+        }
+        let Some(n) = s.names.get(key) else { continue };
+        if !s.may_add_somewhere(n) {
+            continue; // most names: no key or @requires has them, no walk needed
+        }
+        let parent = parents.get_or_insert_with(|| parent_types(s, op))[i];
+        if !s.may_add(n, parent) {
+            continue;
+        }
+        let w = n as usize / 64;
+        if out.len() <= w {
+            out.resize(w + 1, 0);
+        }
+        out[w] |= 1 << (n % 64);
+    }
+    out
+}
+
+/// Per written field: the type of the selection set it's in (NONE when we can't tell).
+fn parent_types(s: &Schema, op: &Op) -> Vec<TypeId> {
+    let mut out = vec![NONE; op.fields.len()];
+    let root = if op.mutation {
+        s.mutation
+    } else if op.subscription {
+        s.subscription
+    } else {
+        s.query
+    };
+    let mut todo = vec![(op.root, root)];
+    for fr in &op.frags {
+        todo.push((fr.set, s.type_by_name(op.text(fr.cond)).unwrap_or(NONE)));
+    }
+    while let Some((set, ty)) = todo.pop() {
+        let (a, b) = op.sets[set as usize];
+        for item in &op.items[a as usize..b as usize] {
+            match *item {
+                Sel::Field(f) => {
+                    out[f as usize] = ty;
+                    let fl = &op.fields[f as usize];
+                    if fl.set != NONE {
+                        let ret = s
+                            .field(ty, fl.name)
+                            .filter(|_| ty != NONE)
+                            .map_or(NONE, |fd| s.fields[fd as usize].ret);
+                        todo.push((fl.set, ret));
+                    }
+                }
+                Sel::Inline(i) => {
+                    let inl = &op.inlines[i as usize];
+                    let t = inl
+                        .cond
+                        .map_or(ty, |c| s.type_by_name(op.text(c)).unwrap_or(NONE));
+                    todo.push((inl.set, t));
+                }
+                Sel::Spread(_) => {} // the fragment's own set, from its type condition
+            }
+        }
+    }
+    out
+}
+
+/// Fields with @include/@skip whose response key another written field takes too.
+fn cond_twins(op: &Op) -> Vec<bool> {
+    if op.fields.iter().all(|f| f.dirs.0 == f.dirs.1) {
+        return Vec::new();
+    }
+    // key -> its first sig, and whether another sig takes it too
+    let mut by_key: FxMap<u32, (u32, bool)> = FxMap::default();
+    for f in &op.fields {
+        let e = by_key.entry(f.key).or_insert((f.field_signature, false));
+        e.1 |= e.0 != f.field_signature;
+    }
+    op.fields
+        .iter()
+        .map(|f| f.dirs.0 != f.dirs.1 && by_key[&f.key].1)
+        .collect()
+}
+
+/// The `@include` / `@skip` directives in `d`, one span each.
+pub(crate) fn cond_dirs(op: &Op, d: Span) -> Vec<Span> {
+    let base = d.0;
+    cond_dir_ranges(op.text(d))
+        .into_iter()
+        .map(|(a, b)| (base + a as u32, base + b as u32))
+        .collect()
+}
+
+/// Byte ranges of the `@include` / `@skip` directives in `text`, read token by token: comments,
+/// commas and strings anywhere in them are fine, and `@includeIf` isn't one.
+pub(crate) fn cond_dir_ranges(text: &str) -> Vec<(usize, usize)> {
+    use graphql_tools::lex::{Lex, Tk};
+    let mut lx = Lex::new(text);
+    let mut out = Vec::new();
+    while lx.tk != Tk::Eof {
+        if lx.tk != Tk::P(b'@') {
+            lx.bump();
+            continue;
+        }
+        let start = lx.start;
+        lx.bump();
+        let cond = lx.is("include") || lx.is("skip");
+        lx.bump();
+        if lx.tk == Tk::P(b'(') {
+            lx.skip_group();
+        }
+        if cond {
+            out.push((start, lx.prev_end()));
+        }
+    }
+    out
+}
+
+type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Fx>>;
+
+fn map_for<K, V>(n: usize) -> FxMap<K, V> {
+    FxMap::with_capacity_and_hasher(n, Default::default())
+}
+
+impl<'s, 'o> Plan<'s, 'o> {
+    pub fn children(&self, n: u32) -> Children<'_> {
+        Children {
+            nodes: &self.nodes,
+            cur: self.nodes[n as usize].first_child,
+        }
+    }
+
+    fn append_node(&mut self, parent: u32, kind: SelectionKind) -> u32 {
+        let id = self.nodes.len() as u32;
+        self.nodes.push(SelectionNode {
+            kind,
+            first_child: NONE,
+            last_child: NONE,
+            next_sibling: NONE,
+        });
+        if parent == NONE {
+            return id;
+        }
+        let last = self.nodes[parent as usize].last_child;
+        if last == NONE {
+            self.nodes[parent as usize].first_child = id;
+        } else {
+            self.nodes[last as usize].next_sibling = id;
+        }
+        self.nodes[parent as usize].last_child = id;
+        id
+    }
+
+    fn get_or_append_child(&mut self, parent: u32, kind: SelectionKind) -> u32 {
+        let mut child_id = self.nodes[parent as usize].first_child;
+        while child_id != NONE {
+            if self.nodes[child_id as usize].kind == kind {
+                return child_id;
+            }
+            child_id = self.nodes[child_id as usize].next_sibling;
+        }
+        self.append_node(parent, kind)
+    }
+
+    fn record_issue(&mut self, kind: IssueKind, ty: TypeId, field: u32) {
+        // the second pass can meet the same spot again
+        if self.stats.second_pass
+            && self
+                .spots
+                .iter()
+                .any(|x| x.kind == kind && x.ty == ty && x.field == field)
+        {
+            return;
+        }
+        self.spots.push(PlanningIssue { kind, ty, field });
+    }
+
+    /// Name of the variable carrying @fromContext value `k` of fetch `f`: `__context_<n>`.
+    /// One number per (field, argument, ancestor), counted over the fetches in order and
+    /// skipping names the operation already declares.
+    #[cold]
+    pub fn ctx_name(&self, f: u32, k: usize) -> String {
+        let mut keys: Vec<(u32, u32, u32)> = Vec::new();
+        for x in &self.fetches {
+            for key in &x.ctx {
+                if !keys.contains(key) {
+                    keys.push(*key);
+                }
+            }
+        }
+        let Some(at) = keys
+            .iter()
+            .position(|key| *key == self.fetches[f as usize].ctx[k])
+        else {
+            return String::new();
+        };
+        let mut c = 0usize;
+        let mut name = String::new();
+        for _ in 0..=at {
+            loop {
+                name = format!("__context_{c}");
+                c += 1;
+                if !self.op.vars.iter().any(|(v, _)| self.op.text(*v) == name) {
+                    break;
+                }
+            }
+        }
+        name
+    }
+
+    /// Whether the operation declares a `__batch_reps_*` variable of its own, so the batch
+    /// names have to go around it (see `batch_reps_name`)
+    pub fn batch_reps_taken(&self) -> bool {
+        self.op
+            .vars
+            .iter()
+            .any(|v| self.op.text(v.0).starts_with("__batch_reps_"))
+    }
+
+    /// Name of the representations variable of alias `i` in a batched entity request:
+    /// `__batch_reps_<n>`, the `i`-th such name the operation doesn't declare itself.
+    pub fn batch_reps_name(&self, i: usize) -> String {
+        if !self.batch_reps_taken() {
+            return format!("__batch_reps_{i}");
+        }
+        let mut left = i;
+        for c in 0.. {
+            let name = format!("__batch_reps_{c}");
+            if self.op.vars.iter().any(|(v, _)| self.op.text(*v) == name) {
+                continue;
+            }
+            if left == 0 {
+                return name;
+            }
+            left -= 1;
+        }
+        unreachable!()
+    }
+
+    /// The operation's root type.
+    pub fn root_ty(&self) -> TypeId {
+        let s = self.s;
+        if self.op.mutation {
+            s.mutation
+        } else if self.op.subscription {
+            s.subscription
+        } else {
+            s.query
+        }
+    }
+
+    /// Was a `... @defer(if: $v)` walked both ways (`defer_if`)?
+    pub fn has_defer_if(&self) -> bool {
+        self.defer_ifs
+    }
+
+    /// Type at a response path, from the operation's fields.
+    pub fn path_type(&self, p: u32) -> TypeId {
+        if p == 0 {
+            return self.root_ty();
+        }
+        let (parent, key, _, on) = self.paths.nodes[p as usize];
+        let pt = if on != NONE {
+            on
+        } else {
+            self.path_type(parent)
+        };
+        if pt == NONE || key >= EXTRA_KEY {
+            return NONE;
+        }
+        let s = self.s;
+        let fd = self
+            .op
+            .fields
+            .iter()
+            .filter(|f| f.key == key)
+            .find_map(|f| s.field(pt, f.name));
+        fd.map_or(NONE, |f| s.fields[f as usize].ret)
+    }
+}
+
+pub struct Children<'a> {
+    nodes: &'a [SelectionNode],
+    cur: u32,
+}
+
+impl Iterator for Children<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.cur == NONE {
+            return None;
+        }
+        let c = self.cur;
+        self.cur = self.nodes[c as usize].next_sibling;
+        Some(c)
+    }
+}

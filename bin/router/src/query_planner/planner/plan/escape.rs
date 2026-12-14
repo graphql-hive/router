@@ -1,0 +1,1515 @@
+//! Escapes: parts a subgraph can't answer, planned once as units and placed in entity fetches elsewhere.
+
+use super::*;
+
+impl<'s, 'o> Plan<'s, 'o> {
+    /// Children of `fid` that would be fetched by a key from inside it: when
+    /// their subgraph owns `fid` too, fetch `fid` from there as well, next to
+    /// this fetch rather than after it (one wave less). Only where that's
+    /// next to: a query root field, or the root of an escaped field's unit
+    /// (carried to the escape site keyless, see `unlifted`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn split_off(
+        &mut self,
+        c: SelectionContext,
+        fid: u32,
+        fd: u32,
+        range: (u32, u32),
+    ) -> (u32, u32) {
+        let s = self.s;
+        let root = c.fetch != NONE && c.ty == s.query && !self.op.mutation;
+        let unit_root = self.unit_root == fid && c.path == 0 && c.fetch == NONE;
+        if !root && !unit_root {
+            return range;
+        }
+        let range = if root {
+            self.split_deep(c.sg, fid, fd, range)
+        } else {
+            range
+        };
+        let op = self.op;
+        let req_free = |g: SubgraphId| {
+            !(s.fields[fd as usize].flags & F_REQUIRES != 0 && s.requires.contains_key(&(fd, g)))
+        };
+        // where the child goes instead: a subgraph that owns it and `fid`
+        let target = |e: &Escape| -> Option<SubgraphId> {
+            // a chain (a deeper child lifted to here) too, at a root field
+            let chained = root && e.field.chain_index().is_some();
+            if e.rel != 0
+                || e.field == Item::LIST
+                || (e.field.written().is_none() && !chained)
+                || e.key == NONE
+                || e.req
+                || e.hop
+                || e.query
+                || e.defer != NONE
+            {
+                return None;
+            }
+            if root && e.ty != s.fields[fd as usize].ret {
+                return None; // not to tell the root field's types apart, see `lift`
+            }
+            let fits = |g: SubgraphId| g != c.sg && s.owns(fd, g) && req_free(g);
+            if !e.multi || chained {
+                return fits(e.sg).then_some(e.sg);
+            }
+            let x = s.field(e.ty, op.fields[e.field.field_id() as usize].name)?;
+            s.owners(x).iter().copied().find(|&g| fits(g))
+        };
+        // at a unit's root the chain is keyed to its subgraph from the unit's
+        // own one when the escape site can't (`keyed_after`): no key, no chain
+        let keyed = |g: SubgraphId| !unit_root || self.key_for(c.ty, g, c.sg).is_some();
+        let list = &self.escapes[range.0 as usize..range.1 as usize];
+        if !list.iter().any(|e| target(e).is_some_and(keyed)) {
+            return range;
+        }
+        // at a unit's root, something left below needs the later wave anyway:
+        // the split would only add a request
+        if unit_root && list.iter().any(|e| !target(e).is_some_and(keyed)) {
+            return range;
+        }
+        let start = self.escapes.len() as u32;
+        let at = if s.is_object(c.ty) { c.ty } else { NONE };
+        for i in range.0..range.1 {
+            let e = self.escapes[i as usize];
+            let Some(g) = target(&e).filter(|&g| !root || !self.joins_stay(range, &e, g, fd))
+            else {
+                self.escapes.push(e);
+                continue;
+            };
+            self.keyless += 1;
+            if root {
+                // keyless here: `lift` takes it to the root field from its owner
+                self.escapes.push(Escape {
+                    key: NONE,
+                    pend: NONE,
+                    multi: false,
+                    ..e
+                });
+                continue;
+            }
+            let ci = self.chain(fid, i, g);
+            self.rec.push(Escape {
+                conds: c.conds,
+                at,
+                root_obj: c.root_obj,
+                ..Escape::new(c.ty, g, Item::chain(ci))
+            });
+        }
+        (start, self.escapes.len() as u32)
+    }
+
+    /// Deeper down a query root field: an escape keyed from inside the field
+    /// whose subgraph owns every field on the way up to the root field too
+    /// is fetched with the root field from there instead (chains, one per
+    /// level, see `chain_unit`), next to this fetch. The lists on the way
+    /// are copied without it (they're shared).
+    pub(super) fn split_deep(
+        &mut self,
+        sg: SubgraphId,
+        fid: u32,
+        fd: u32,
+        range: (u32, u32),
+    ) -> (u32, u32) {
+        let s = self.s;
+        if !self.others_own(sg, fd) {
+            return range;
+        }
+        let mut tops = Vec::new();
+        self.deep = self
+            .deep_choose(sg, fid, fd, range)
+            .map_or(DeepPass::Greedy, |pick| DeepPass::Picked(pick.into_iter()));
+        let list = self.split_list(
+            sg,
+            s.fields[fd as usize].ret,
+            range,
+            &mut vec![(fid, s.query)],
+            &mut tops,
+        );
+        self.deep = DeepPass::Greedy;
+        if tops.is_empty() {
+            return range;
+        }
+        let (a, b) = list.unwrap_or(range);
+        let start = self.escapes.len() as u32;
+        for i in a..b {
+            let e = self.escapes[i as usize];
+            self.escapes.push(e);
+        }
+        // keyless here: `lift` takes each to the root field from its owner
+        self.keyless += tops.len();
+        for (_, k, g) in tops {
+            let e = self.escapes[k as usize];
+            self.escapes.push(Escape {
+                sg: g,
+                key: NONE,
+                pend: NONE,
+                multi: false,
+                ..e
+            });
+        }
+        (start, self.escapes.len() as u32)
+    }
+
+    /// Which deep escapes move to root requests, when something below the
+    /// root field needs an entity fetch anyway: a greedy cover of the
+    /// escapes by root requests (free where one is made already) and entity
+    /// requests, so ones local in an owner can share an entity request
+    /// instead of each opening a root request. None: move what can move.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn deep_choose(
+        &mut self,
+        sg: SubgraphId,
+        fid: u32,
+        fd: u32,
+        range: (u32, u32),
+    ) -> Option<Vec<Option<SubgraphId>>> {
+        let s = self.s;
+        self.deep = DeepPass::Dry {
+            cands: Vec::new(),
+            entity_below: false,
+        };
+        self.split_list(
+            sg,
+            s.fields[fd as usize].ret,
+            range,
+            &mut vec![(fid, s.query)],
+            &mut Vec::new(),
+        );
+        let DeepPass::Dry {
+            cands,
+            entity_below,
+        } = std::mem::take(&mut self.deep)
+        else {
+            return None; // split_list keeps the pass it's given, units never get here
+        };
+        let stays = entity_below || cands.iter().any(|c| c.roots.is_empty());
+        if !stays
+            || !cands
+                .iter()
+                .any(|c| !c.roots.is_empty() && !c.entity.is_empty())
+        {
+            return None;
+        }
+        // resources: (entity?, subgraph); greedy, made root requests first
+        let mut pick: Vec<Option<Option<SubgraphId>>> = vec![None; cands.len()];
+        let free: Vec<SubgraphId> = cands
+            .iter()
+            .flat_map(|c| c.roots.iter().copied())
+            .filter(|g| self.root_memo.contains_key(g))
+            .collect();
+        for (i, c) in cands.iter().enumerate() {
+            if let Some(&g) = c.roots.iter().find(|g| free.contains(g)) {
+                pick[i] = Some(Some(g));
+            }
+        }
+        loop {
+            let mut count: FxMap<(bool, SubgraphId), usize> = FxMap::default();
+            for (i, c) in cands.iter().enumerate() {
+                if pick[i].is_some() {
+                    continue;
+                }
+                for &g in &c.roots {
+                    *count.entry((false, g)).or_default() += 1;
+                }
+                for &g in &c.entity {
+                    *count.entry((true, g)).or_default() += 1;
+                }
+            }
+            // most covered; an entity request on a tie (no new root request)
+            let Some((&(ent, g), _)) = count
+                .iter()
+                .max_by_key(|&(&(ent, g), &n)| (n, ent, std::cmp::Reverse(g)))
+            else {
+                break;
+            };
+            for (i, c) in cands.iter().enumerate() {
+                if pick[i].is_none()
+                    && (if ent {
+                        c.entity.contains(&g)
+                    } else {
+                        c.roots.contains(&g)
+                    })
+                {
+                    pick[i] = Some(if ent { None } else { Some(g) });
+                }
+            }
+        }
+        Some(pick.into_iter().map(Option::flatten).collect())
+    }
+
+    /// Right below a root field: escape `e` (several owners) would move to
+    /// a new root request from `g`, but a sibling that stays goes to one of
+    /// its owners anyway. It joins that fetch instead, a request less.
+    pub(super) fn joins_stay(
+        &self,
+        (a, b): (u32, u32),
+        e: &Escape,
+        g: SubgraphId,
+        rf: u32,
+    ) -> bool {
+        let s = self.s;
+        if !e.multi || e.field.written().is_none() || self.root_memo.contains_key(&g) {
+            return false;
+        }
+        let Some(f) = s.field(e.ty, self.op.fields[e.field.field_id() as usize].name) else {
+            return false;
+        };
+        let owners = s.owners(f);
+        self.escapes[a as usize..b as usize].iter().any(|x| {
+            x.rel == 0
+                && x.field != Item::LIST
+                && x.field.written().is_some()
+                && x.key != NONE
+                && !x.multi
+                && !x.req
+                && x.ty == e.ty
+                && owners.contains(&x.sg)
+                && !s.owns(rf, x.sg)
+        })
+    }
+
+    /// Does a subgraph other than `sg` own root field `fd` (no @requires)?
+    pub(super) fn others_own(&self, sg: SubgraphId, fd: u32) -> bool {
+        let s = self.s;
+        s.owners(fd).iter().any(|&g| {
+            g != sg
+                && !(s.fields[fd as usize].flags & F_REQUIRES != 0
+                    && s.requires.contains_key(&(fd, g)))
+        })
+    }
+
+    /// `split_deep` for one list on `ty` planned in `sg`, `up`: the fields
+    /// above it (field, type it's on), from the root field down. New range
+    /// when something moved; what moved in `tops`: (root field, escape right
+    /// below it, subgraph).
+    pub(super) fn split_list(
+        &mut self,
+        sg: SubgraphId,
+        ty: TypeId,
+        (a, b): (u32, u32),
+        up: &mut Vec<(u32, TypeId)>,
+        tops: &mut Vec<(u32, u32, SubgraphId)>,
+    ) -> Option<(u32, u32)> {
+        let s = self.s;
+        let mut out: Vec<Escape> = Vec::with_capacity((b - a) as usize);
+        let mut changed = false;
+        for i in a..b {
+            let e = self.escapes[i as usize];
+            // a list below a written field of this type, not narrowed
+            // a fragment spread right here: its escapes are at this level too
+            if e.field == Item::LIST
+                && e.key == NONE
+                && e.rel == 0
+                && e.conds == NONE
+                && e.on == NONE
+                && e.ty == ty
+                && !up.is_empty()
+            {
+                if let Some(r) = self.split_list(sg, ty, e.range, up, tops) {
+                    changed = true;
+                    out.push(Escape { range: r, ..e });
+                    continue;
+                }
+                out.push(e);
+                continue;
+            }
+            if e.field == Item::LIST {
+                let f = e.key;
+                let below = f != NONE
+                    && e.conds == NONE
+                    && e.on == NONE
+                    && s.field(ty, self.op.fields[f as usize].name)
+                        .is_some_and(|x| s.fields[x as usize].ret == e.ty);
+                if below {
+                    up.push((f, ty));
+                    let r = self.split_list(sg, e.ty, e.range, up, tops);
+                    up.pop();
+                    if let Some(r) = r {
+                        changed = true;
+                        out.push(Escape { range: r, ..e });
+                        continue;
+                    }
+                }
+                out.push(e);
+                continue;
+            }
+            if up.is_empty()
+                || e.rel != 0
+                || e.field.written().is_none()
+                || e.key == NONE
+                || e.req
+                || e.hop
+                || e.query
+                || e.defer != NONE
+                || e.ty != ty
+            {
+                // an entity fetch below the root fetch all the same
+                if let DeepPass::Dry { entity_below, .. } = &mut self.deep {
+                    *entity_below |= e.key != NONE && !e.query && e.defer == NONE;
+                }
+                out.push(e);
+                continue;
+            }
+            let Some(lf) = s.field(ty, self.op.fields[e.field.field_id() as usize].name) else {
+                out.push(e);
+                continue;
+            };
+            let free = |g: SubgraphId, f: u32| {
+                s.owns(f, g)
+                    && !(s.fields[f as usize].flags & F_REQUIRES != 0
+                        && s.requires.contains_key(&(f, g)))
+            };
+            let path_owned = |g: SubgraphId| {
+                g != sg
+                    && up.iter().all(|&(f, t)| {
+                        s.field(t, self.op.fields[f as usize].name)
+                            .is_some_and(|x| free(g, x))
+                    })
+            };
+            // an owner with a root request already (or one moved to here) first
+            let used =
+                |g: SubgraphId| self.root_memo.contains_key(&g) || tops.iter().any(|t| t.2 == g);
+            if matches!(self.deep, DeepPass::Dry { .. }) {
+                let roots: Vec<SubgraphId> = if e.multi {
+                    s.owners(lf)
+                        .iter()
+                        .copied()
+                        .filter(|&g| path_owned(g))
+                        .collect()
+                } else {
+                    Some(e.sg).filter(|&g| path_owned(g)).into_iter().collect()
+                };
+                let owners: Vec<SubgraphId> = if e.multi {
+                    s.owners(lf).to_vec()
+                } else {
+                    vec![e.sg]
+                };
+                let entity: Vec<SubgraphId> = owners
+                    .into_iter()
+                    .filter(|&h| {
+                        h != sg
+                            && (self.op.fields[e.field.field_id() as usize].set == NONE || {
+                                let (r, n) = self.quiet_unit(e.field, h, e.ty);
+                                n == 0 && r.0 == r.1
+                            })
+                    })
+                    .collect();
+                if let DeepPass::Dry { cands, .. } = &mut self.deep {
+                    cands.push(DeepCand { roots, entity });
+                }
+                out.push(e);
+                continue;
+            }
+            let g = if let DeepPass::Picked(pick) = &mut self.deep {
+                pick.next().flatten()
+            } else if e.multi {
+                s.owners(lf)
+                    .iter()
+                    .copied()
+                    .filter(|&g| path_owned(g))
+                    .max_by_key(|&g| (used(g), std::cmp::Reverse(g)))
+            } else {
+                Some(e.sg).filter(|&g| path_owned(g))
+            };
+            let Some(g) = g.filter(|&g| {
+                up.len() > 1
+                    || !s
+                        .field(s.query, self.op.fields[up[0].0 as usize].name)
+                        .is_some_and(|rf| self.joins_stay((a, b), &e, g, rf))
+            }) else {
+                out.push(e);
+                continue;
+            };
+            // chains from the deepest level up: each is its field with only
+            // the one below it
+            let mut k = i;
+            for &(f, t) in up[1..].iter().rev() {
+                let ci = self.chain(f, k, g);
+                self.escapes.push(Escape {
+                    at: if s.is_object(t) { t } else { NONE },
+                    ..Escape::new(t, g, Item::chain(ci))
+                });
+                k = self.escapes.len() as u32 - 1;
+            }
+            tops.push((up[0].0, k, g));
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+        let start = self.escapes.len() as u32;
+        self.escapes.extend(out);
+        Some((start, self.escapes.len() as u32))
+    }
+
+    /// Field `fd` on object type `o` lives in another subgraph.
+    pub(super) fn escape(&mut self, c: SelectionContext, fid: u32, o: TypeId, fd: u32) {
+        let s = self.s;
+        let name = s.fields[fd as usize].name;
+        // resolved only by an interface object: fetched as that interface
+        let (et, fd) = if s.owners(fd).is_empty() {
+            self.via_iobj(o, name).unwrap_or((o, fd))
+        } else {
+            (o, fd)
+        };
+        // through an interface object: only its subgraphs, a subgraph with
+        // the real interface would split it back onto `o` and come back here
+        let iobj_owners: Vec<SubgraphId>;
+        let owners = if et == o {
+            s.owners(fd)
+        } else {
+            iobj_owners = s
+                .owners(fd)
+                .iter()
+                .copied()
+                .filter(|&g| s.is_iobj(et, g))
+                .collect();
+            &iobj_owners[..]
+        };
+        if owners.is_empty() {
+            self.record_issue(IssueKind::NoOwner, o, name);
+            return;
+        }
+        // owned here but has @requires: back into this subgraph through _entities
+        // (or another owner when this subgraph can't key itself)
+        let back = if owners.contains(&c.sg) {
+            self.key_here(c, et, c.sg).map(|k| (c.sg, k))
+        } else {
+            None
+        };
+        // a leaf another owner has with nothing required: one call instead of two
+        let back = match back {
+            Some((g, _)) if self.op.fields[fid as usize].set == NONE && self.has_req(fd, g) => {
+                owners
+                    .iter()
+                    .filter(|&&h| h != g && !self.has_req(fd, h))
+                    .find_map(|&h| self.key_here(c, et, h).map(|k| (h, k)))
+                    .or(back)
+            }
+            _ => back,
+        };
+        let picked = back.or_else(|| {
+            owners
+                .iter()
+                .filter(|&&g| g != c.sg)
+                .find_map(|&g| self.key_here(c, et, g).map(|k| (g, k)))
+        });
+        // no key with fields here: one whose fields other subgraphs can give
+        let hop = if picked.is_none() {
+            self.hop_key(et, if s.is_object(o) { o } else { et }, owners, c.sg)
+        } else {
+            None
+        };
+        if let Some((g, key)) = hop {
+            // with @requires there: the required fields come first too
+            let req = self.has_req(fd, g);
+            if req {
+                self.check_required(o, fd, g, c.sg);
+            }
+            let pend = PendingKeySelection {
+                node: c.node,
+                node_ty: c.ty,
+                o,
+                key_type: et,
+                key,
+                req: if req { fd } else { NONE },
+                target: g,
+                from: c.sg,
+                prov: c.prov,
+                hop: true,
+                dirs: self.op.fields[fid as usize].dirs,
+            };
+            let at = if s.is_object(o) { o } else { NONE };
+            let mut e = Escape {
+                rel: c.path,
+                conds: c.conds,
+                key,
+                req,
+                hop: true,
+                at,
+                root_obj: if c.path == 0 { NONE } else { c.root_obj },
+                defer: c.defer,
+                ..Escape::new(et, g, Item::field(fid))
+            };
+            if c.fetch == NONE {
+                self.pends.push(pend);
+                e.pend = self.pends.len() as u32 - 1;
+            } else {
+                self.pending.push(pend);
+            }
+            return self.escape_at(c, e);
+        }
+        let Some((g, key)) = picked else {
+            // a field of the query type below the root: the owner's own root. Under root
+            // fields only (no fetch yet), it goes with the parent field from its owner instead,
+            // next to the others and not a wave later
+            // (never under a mutation: that would run it again elsewhere)
+            let by_parent = c.fetch == NONE
+                && !self.op.mutation
+                && !self.op.subscription
+                && !self.has_req(fd, owners[0]);
+            if o == s.query && !by_parent {
+                let e = Escape {
+                    rel: c.path,
+                    conds: c.conds,
+                    key: 0,
+                    query: true,
+                    at: o,
+                    root_obj: c.root_obj,
+                    defer: c.defer,
+                    ..Escape::new(o, owners[0], Item::field(fid))
+                };
+                return self.escape_at(c, e);
+            }
+            // no key to get there from here: maybe through the parent field
+            if c.fetch == NONE && !self.has_req(fd, owners[0]) {
+                let at = if s.is_object(o) { o } else { NONE };
+                self.keyless += 1;
+                self.rec.push(Escape {
+                    rel: c.path,
+                    conds: c.conds,
+                    at,
+                    root_obj: c.root_obj,
+                    ..Escape::new(et, owners[0], Item::field(fid))
+                });
+            } else {
+                self.record_issue(IssueKind::NoUsableKey, o, name);
+            }
+            return;
+        };
+        let req = self.has_req(fd, g);
+        if req {
+            self.check_required(o, fd, g, c.sg);
+        }
+        let req_fd = if req { fd } else { NONE };
+        let pend = PendingKeySelection {
+            node: c.node,
+            node_ty: c.ty,
+            o,
+            key_type: et,
+            key,
+            req: req_fd,
+            target: g,
+            from: c.sg,
+            prov: c.prov,
+            hop: false,
+            dirs: self.op.fields[fid as usize].dirs,
+        };
+        // in a `... @defer` fragment it's leaving this fetch anyway: no owner is preferred
+        let multi = !req
+            && owners.len() > 1
+            && (c.defer != NONE || !owners.contains(&c.sg))
+            && owners.iter().all(|&h| !self.has_req(fd, h));
+        let at = if s.is_object(o) { o } else { NONE };
+        let mut e = Escape {
+            rel: c.path,
+            conds: c.conds,
+            key,
+            req,
+            at,
+            root_obj: if c.path == 0 { NONE } else { c.root_obj },
+            multi,
+            defer: c.defer,
+            ..Escape::new(et, g, Item::field(fid))
+        };
+        if c.fetch == NONE || multi {
+            // inside a fragment: keys go in when some spread really needs them
+            self.pends.push(pend);
+            e.pend = self.pends.len() as u32 - 1;
+        } else {
+            // here and now: added after the selection is walked, so written key fields win
+            self.pending.push(pend);
+        }
+        self.escape_at(c, e);
+    }
+
+    /// A resolvable key of `o` in one of `owners` whose fields `from` has or
+    /// can get from a subgraph it can key.
+    /// `kt`: the type whose keys are used (an interface object's interface),
+    /// `o`: the type their fields are fetched on (the object at the position).
+    pub(super) fn hop_key(
+        &self,
+        kt: TypeId,
+        o: TypeId,
+        owners: &[SubgraphId],
+        from: SubgraphId,
+    ) -> Option<(SubgraphId, u32)> {
+        let mut seen = owners.to_vec();
+        self.hop_key_in(kt, o, owners, from, NONE, &mut seen)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hop_key_in(
+        &self,
+        kt: TypeId,
+        o: TypeId,
+        owners: &[SubgraphId],
+        from: SubgraphId,
+        not: u32,
+        seen: &mut Vec<SubgraphId>,
+    ) -> Option<(SubgraphId, u32)> {
+        let s = self.s;
+        owners.iter().find_map(|&g| {
+            let keys = &s.ty(kt).keys;
+            let i = keys.iter().position(|k| {
+                k.sg == g
+                    && k.resolvable
+                    && k.sel.plain()
+                    && k.sel.fields.iter().all(|(n, _)| *n != not)
+                    && k.sel.fields.iter().all(|(n, sub)| {
+                        let Some(f) = s.field(o, *n) else {
+                            return false;
+                        };
+                        let h = match self.provider_in(o, *n, sub, from, seen) {
+                            Ok(None) => from,
+                            Ok(Some((h, _))) if !self.has_req(f, h) => h,
+                            _ => return false,
+                        };
+                        sub.fields.is_empty() || self.reachable(s.fields[f as usize].ret, sub, h)
+                    })
+            })?;
+            Some((g, i as u32))
+        })
+    }
+
+    /// An interface object `o` implements whose field `name` some subgraph
+    /// resolves, with that field.
+    pub(super) fn via_iobj(&self, o: TypeId, name: u32) -> Option<(TypeId, u32)> {
+        let s = self.s;
+        s.iobjs.iter().find_map(|&i| {
+            let f = s
+                .field(i, name)
+                .filter(|_| has_type(&s.ty(i).possible, o))?;
+            (!s.owners(f).is_empty()).then_some((i, f))
+        })
+    }
+
+    /// Something at an interface object position that needs the real object
+    /// type (`__typename`, a condition on another type): fetched as an entity
+    /// of the interface from a subgraph that knows its objects.
+    pub(super) fn fetch_real(&mut self, c: SelectionContext, unit: Item) {
+        let s = self.s;
+        let i = c.ty;
+        // the one most of the fields next to it go to anyway, so it's no fetch of its own
+        let siblings = |g: SubgraphId| {
+            if self.cur_set == NONE {
+                return 0;
+            }
+            let op = self.op;
+            op.set(self.cur_set)
+                .iter()
+                .filter(|sel| match **sel {
+                    Sel::Field(f) => s
+                        .field(i, op.fields[f as usize].name)
+                        .is_some_and(|fd| s.owns(fd, g)),
+                    _ => false,
+                })
+                .count()
+        };
+        // the fragment's own fields first: the one that has them answers it in one go
+        let op = self.op;
+        let fragment = match unit.kind() {
+            ItemKind::Inline(iid) => {
+                let inl = &op.inlines[iid as usize];
+                inl.cond
+                    .and_then(|t| s.type_by_name(op.text(t)))
+                    .map(|t| (t, inl.set))
+            }
+            ItemKind::Spread(sid) => {
+                let fr = &op.frags[op.spreads[sid as usize].frag as usize];
+                s.type_by_name(op.text(fr.cond)).map(|t| (t, fr.set))
+            }
+            _ => None,
+        };
+        let own = |g: SubgraphId| {
+            let Some((t, set)) = fragment else {
+                return 0;
+            };
+            op.set(set)
+                .iter()
+                .filter(|sel| match **sel {
+                    Sel::Field(f) => s
+                        .field(t, op.fields[f as usize].name)
+                        .is_some_and(|fd| s.owns(fd, g)),
+                    _ => false,
+                })
+                .count()
+        };
+        let mut real: Option<(SubgraphId, u32)> = None;
+        let mut best = 0;
+        for &g in s.ty(i).sgs.iter().filter(|&&g| !s.is_iobj(i, g)) {
+            let Some(k) = self.key_for(i, g, c.sg) else {
+                continue;
+            };
+            let n = own(g) * 1024 + siblings(g);
+            if real.is_none() || n > best {
+                real = Some((g, k));
+                best = n;
+            }
+        }
+        let Some((g, key)) = real else {
+            self.record_issue(IssueKind::UnresolvableInterfaceObject, i, NONE);
+            return;
+        };
+        let pend = PendingKeySelection {
+            node: c.node,
+            node_ty: i,
+            o: i,
+            key_type: i,
+            key,
+            req: NONE,
+            target: g,
+            from: c.sg,
+            prov: NONE,
+            hop: false,
+            dirs: (0, 0),
+        };
+        let root_obj = if c.path == 0 { NONE } else { c.root_obj };
+        let mut e = Escape {
+            rel: c.path,
+            conds: c.conds,
+            key,
+            root_obj,
+            ..Escape::new(i, g, unit)
+        };
+        if c.fetch == NONE {
+            self.pends.push(pend);
+            e.pend = self.pends.len() as u32 - 1;
+        } else {
+            self.pending.push(pend);
+        }
+        self.escape_at(c, e);
+    }
+
+    /// Widens what object types the unit at `node` is asked for by an escape sitting on
+    /// `at` (NONE: an abstract position, all of them). Only narrowed units get an entry: one
+    /// placed here before without an entry was asked for on all types.
+    #[inline]
+    pub(super) fn note_unit_objs(&mut self, node: u32, unit: u32, at: TypeId) {
+        if let Some(objs) = self.unit_objs.get_mut(&(node, unit)) {
+            if at == NONE {
+                objs.clear();
+            } else if !objs.is_empty() && !objs.contains(&at) {
+                objs.push(at);
+            }
+            return;
+        }
+        if at == NONE {
+            return;
+        }
+        let before = self.same_field.contains_key(&(node, unit | 1 << 30));
+        self.unit_objs
+            .insert((node, unit), if before { Vec::new() } else { vec![at] });
+    }
+
+    /// Records the escape (inside a fragment) or plans it now (in a fetch).
+    pub(super) fn escape_at(&mut self, c: SelectionContext, e: Escape) {
+        if c.fetch == NONE {
+            self.stats.recorded += 1;
+            self.rec.push(e);
+            return;
+        }
+        if e.multi {
+            self.multi_q.push((c, e));
+            return;
+        }
+        self.stats.replays += 1;
+        let at = if e.req && !self.s.ctx_args.is_empty() {
+            self.ctx_here(c, &e)
+        } else {
+            NONE
+        };
+        let here = at != NONE;
+        // a deferred field the part it's in fetches already, at the same place
+        if !here && e.defer != NONE && !e.query && self.fetched_apart(c, &e) {
+            return;
+        }
+        let ef = if here {
+            c.fetch
+        } else if e.defer != NONE && !e.query {
+            self.defer_fetch(c, &e)
+        } else if e.query {
+            self.query_fetch(e.sg, e.rel, c.fetch)
+        } else if e.req {
+            self.requires_fetch(c, &e)
+        } else if e.hop {
+            self.hop_fetch(c, &e)
+        } else {
+            self.entity_fetch(e.sg, e.rel, c.fetch, false)
+        };
+        if !self.stats.second_pass {
+            self.placed.push((ef, c, e));
+        }
+        if self.cur_unit != NONE && ef != c.fetch {
+            self.from_unit.push((ef, c.fetch, self.cur_unit));
+        }
+        if !e.req && !e.hop && !e.query {
+            self.add_rep(ef, e.ty, e.key, NONE, e.at);
+        }
+        let root = self.fetches[ef as usize].root;
+        let mut node = match () {
+            _ if here && self.path_ty_is(e.rel, c, e.ty) => at,
+            _ if here => self.get_or_append_child(at, SelectionKind::On(e.ty)),
+            _ if e.query => root,
+            _ => self.get_or_append_child(root, SelectionKind::On(e.ty)),
+        };
+        for span in if here {
+            Vec::new()
+        } else {
+            self.cond_list(e.conds)
+        } {
+            node = self.find_cond(node, span);
+        }
+        // The escaped field is planned once per (field, subgraph, type) like a
+        // fragment; here we only point at it and replay its own escapes.
+        let (unit, (a, b)) = self.escape_unit(e.field, e.sg, e.ty);
+        if (e.at != NONE || !self.unit_objs.is_empty()) && self.s.is_abstract(e.ty) {
+            self.note_unit_objs(node, unit, e.at);
+        }
+        if here || e.req || e.hop || e.query || e.defer != NONE {
+            self.unsplit.insert(ef);
+        } else {
+            let key = match e.field.written() {
+                Some(f) => self.op.fields[f as usize].key,
+                // any other item stands for itself
+                None => e.field.0,
+            };
+            self.unit_at.push(UnitAt {
+                fetch: ef,
+                path: e.rel,
+                key,
+                unit,
+                ty: e.ty,
+                conds: e.conds,
+            });
+        }
+        if !self.stashed.is_empty() {
+            if let Some(sp) = self.stashed.remove(&unit) {
+                self.spots.extend(sp);
+            }
+        }
+        if self.keyless > 0 {
+            self.unlifted(c, &e, a, b, ef, node);
+        }
+        if self
+            .same_field
+            .insert((node, unit | 1 << 30), unit)
+            .is_some()
+        {
+            return; // already here, escapes already replayed for this path
+        }
+        let key = match e.field.kind() {
+            ItemKind::Field(f) => self.op.fields[f as usize].key,
+            ItemKind::Chain(ci) => self.op.fields[self.chains[ci as usize].0 as usize].key,
+            _ => NONE,
+        };
+        match if key == NONE {
+            None
+        } else {
+            self.unit_keys.get(&(node, key)).copied()
+        } {
+            Some(other) if other != unit && self.units_clash(other, unit) => {
+                let plain = self.paths.plain[self.fetches[ef as usize].path as usize];
+                if self.typed_exact.contains(&plain) {
+                    // same type conditions, still can't merge: would need aliases
+                    self.record_issue(
+                        IssueKind::UnmergeableFields,
+                        e.ty,
+                        self.op.fields[e.field.field_id() as usize].name,
+                    );
+                }
+                self.clashed_exact.insert(plain);
+                // the path and every prefix
+                let mut p = plain;
+                while p != 0 && self.clashed.insert(p) {
+                    p = self.paths.nodes[p as usize].0;
+                }
+            }
+            Some(_) => {}
+            None if key != NONE => {
+                self.unit_keys.insert((node, key), unit);
+            }
+            None => {}
+        }
+        self.append_node(node, SelectionKind::Unit(unit, e.ty));
+        let ec = SelectionContext::new(e.sg, ef, node, e.ty, e.rel);
+        let prev = std::mem::replace(&mut self.cur_unit, unit);
+        // escapes below keep the conditions this one is under
+        self.replay_one(ec, (a, b), e.rel, e.conds, (e.ty, e.ty), NONE);
+        self.cur_unit = prev;
+    }
+
+    /// Escapes right under field `fid` with no key from here: fetched with
+    /// the field from a subgraph that can key the parent (`c`), or with the
+    /// whole root field from its owner. Else lifted again, one level up.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn lift(&mut self, c: SelectionContext, fid: u32, fd: u32, range: (u32, u32)) {
+        let s = self.s;
+        let mut found = Vec::new();
+        self.keyless_in(range, &mut found);
+        for k in found {
+            let child = self.escapes[k as usize];
+            let cands: Vec<SubgraphId> = if child.field.chain_index().is_some() {
+                vec![child.sg]
+            } else {
+                let cf = s
+                    .field(
+                        child.ty,
+                        self.op.fields[child.field.field_id() as usize].name,
+                    )
+                    .unwrap();
+                s.owners(cf).to_vec()
+            };
+            let owned: Vec<SubgraphId> = cands.iter().copied().filter(|&g| s.owns(fd, g)).collect();
+            let root = c.ty == s.query || c.ty == s.mutation || c.ty == s.subscription;
+            if root && c.fetch != NONE && !self.op.mutation && !self.op.subscription {
+                // the same root field from another subgraph, but only for
+                // another field of the object: not to tell its types apart
+                let split = child.ty != s.fields[fd as usize].ret;
+                match owned.first().filter(|_| !split) {
+                    Some(&g) => self.root_chain(c, fid, k, g),
+                    None if self.reenter(c, fid, fd, child) => {}
+                    None => self.record_issue(IssueKind::NoUsableKey, child.ty, NONE),
+                }
+                continue;
+            }
+            // at the root of an escaped field's unit: carried to the escape
+            // site, keyed from there next to this fetch (see `unlifted`)
+            let unit_root =
+                self.unit_root == fid && c.path == 0 && c.fetch == NONE && !owned.is_empty();
+            let picked = if unit_root {
+                None
+            } else {
+                owned
+                    .iter()
+                    .find_map(|&g| self.key_for(c.ty, g, c.sg).map(|key| (g, key)))
+            };
+            // nobody owns both: a field of the query type goes back to the root right there
+            if owned.is_empty() && self.reenter(c, fid, fd, child) {
+                continue;
+            }
+            // nobody owns both: carried up all the same, reported at the top
+            let g0 = owned.first().copied().unwrap_or(NOBODY);
+            // abstract with no key: each object by its own key
+            if picked.is_none()
+                && !unit_root
+                && !s.is_object(c.ty)
+                && c.fetch == NONE
+                && self.lift_split(c, fid, k, &cands)
+            {
+                continue;
+            }
+            let ci = self.chain(fid, k, picked.map_or(g0, |p| p.0));
+            let at = if s.is_object(c.ty) { c.ty } else { NONE };
+            let mut e = Escape {
+                rel: c.path,
+                conds: c.conds,
+                at,
+                root_obj: if c.path == 0 { NONE } else { c.root_obj },
+                ..Escape::new(c.ty, g0, Item::chain(ci))
+            };
+            let Some((g, key)) = picked else {
+                if c.fetch == NONE {
+                    self.keyless += 1;
+                    self.rec.push(e);
+                } else {
+                    self.record_issue(IssueKind::NoUsableKey, child.ty, NONE);
+                }
+                continue;
+            };
+            e.sg = g;
+            e.key = key;
+            let pend = PendingKeySelection {
+                node: c.node,
+                node_ty: c.ty,
+                o: c.ty,
+                key_type: c.ty,
+                key,
+                req: NONE,
+                target: g,
+                from: c.sg,
+                prov: NONE,
+                hop: false,
+                dirs: (0, 0),
+            };
+            if c.fetch == NONE {
+                self.pends.push(pend);
+                e.pend = self.pends.len() as u32 - 1;
+            } else {
+                self.pending.push(pend);
+            }
+            self.escape_at(c, e);
+        }
+    }
+
+    /// A field of the query type that couldn't go with its parent field (`escape`): a root
+    /// query of its owner merged in where it is, below field `fid`. False for any other
+    /// escape.
+    #[cold]
+    pub(super) fn reenter(
+        &mut self,
+        c: SelectionContext,
+        fid: u32,
+        fd: u32,
+        child: Escape,
+    ) -> bool {
+        let q = self.s.query;
+        if child.ty != q || child.field.chain_index().is_some() || child.query || child.rel != 0 {
+            return false;
+        }
+        let (rel, _) = self.child_pos(c, fid, fd);
+        let e = Escape {
+            rel,
+            conds: child.conds,
+            key: 0,
+            query: true,
+            at: q,
+            root_obj: c.root_obj,
+            defer: child.defer,
+            ..Escape::new(q, child.sg, child.field)
+        };
+        self.escape_at(c, e);
+        true
+    }
+
+    /// `lift` at an abstract position: the parent field from an owner of
+    /// both, per object that can show up here. False when some object
+    /// can't (nothing recorded then).
+    pub(super) fn lift_split(
+        &mut self,
+        c: SelectionContext,
+        fid: u32,
+        k: u32,
+        cands: &[SubgraphId],
+    ) -> bool {
+        let s = self.s;
+        let name = self.op.fields[fid as usize].name;
+        let (a, b) = self.possible_in(c.ty, c.sg);
+        let mut picks = Vec::new();
+        for &o in &self.possible_pool[a as usize..b as usize] {
+            let Some(of) = s.field(o, name) else {
+                return false;
+            };
+            let Some((g, key)) = cands
+                .iter()
+                .filter(|&&g| s.owns(of, g))
+                .find_map(|&g| self.key_for(o, g, c.sg).map(|key| (g, key)))
+            else {
+                return false;
+            };
+            picks.push((o, g, key));
+        }
+        if picks.is_empty() {
+            return false;
+        }
+        for (o, g, key) in picks {
+            let ci = self.chain(fid, k, g);
+            let e = Escape {
+                rel: c.path,
+                conds: c.conds,
+                key,
+                at: o,
+                root_obj: if c.path == 0 { NONE } else { c.root_obj },
+                ..Escape::new(o, g, Item::chain(ci))
+            };
+            let pend = PendingKeySelection {
+                node: c.node,
+                node_ty: c.ty,
+                o,
+                key_type: o,
+                key,
+                req: NONE,
+                target: g,
+                from: c.sg,
+                prov: NONE,
+                hop: false,
+                dirs: (0, 0),
+            };
+            self.pends.push(pend);
+            self.rec.push(Escape {
+                pend: self.pends.len() as u32 - 1,
+                ..e
+            });
+        }
+        true
+    }
+
+    pub(super) fn chain(&mut self, fid: u32, k: u32, g: SubgraphId) -> u32 {
+        if let Some(&ci) = self.chain_memo.get(&(fid, k, g)) {
+            return ci;
+        }
+        self.chains.push((fid, k));
+        let ci = self.chains.len() as u32 - 1;
+        self.chain_memo.insert((fid, k, g), ci);
+        ci
+    }
+
+    /// Keyless escapes right at the root of an escape list.
+    pub(super) fn keyless_in(&self, (a, b): (u32, u32), out: &mut Vec<u32>) {
+        for i in a..b {
+            let e = &self.escapes[i as usize];
+            if e.rel != 0 {
+                continue;
+            }
+            if e.field == Item::LIST {
+                self.keyless_in(e.range, out);
+            } else if e.key == NONE {
+                out.push(i);
+            }
+        }
+    }
+
+    /// Keyless escapes at the root of escaped field `e`'s unit: fetched
+    /// with `e`'s field from the position it escaped from (in `c.fetch`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unlifted(
+        &mut self,
+        c: SelectionContext,
+        e: &Escape,
+        a: u32,
+        b: u32,
+        ef: u32,
+        node: u32,
+    ) {
+        let s = self.s;
+        let mut found = Vec::new();
+        self.keyless_in((a, b), &mut found);
+        for k in found {
+            let child = self.escapes[k as usize];
+            let pfd = e
+                .field
+                .written()
+                .filter(|_| e.pend != NONE)
+                .and_then(|f| s.field(e.ty, self.op.fields[f as usize].name));
+            let cands: Vec<SubgraphId> = if child.field.chain_index().is_some() {
+                vec![child.sg]
+            } else {
+                s.owners(
+                    s.field(
+                        child.ty,
+                        self.op.fields[child.field.field_id() as usize].name,
+                    )
+                    .unwrap(),
+                )
+                .to_vec()
+            };
+            let picked = pfd.and_then(|pfd| {
+                cands
+                    .iter()
+                    .filter(|&&g| s.owns(pfd, g))
+                    .find_map(|&g| self.key_for(e.ty, g, c.sg).map(|key| (g, key)))
+            });
+            let Some((g, key)) = picked else {
+                self.keyed_after(e, k, child, ef, node);
+                continue;
+            };
+            let p = self.pends[e.pend as usize];
+            self.add_keys(PendingKeySelection {
+                key_type: e.ty,
+                key,
+                target: g,
+                req: NONE,
+                hop: false,
+                ..p
+            });
+            // lifted inside the unit already: that chain is `e`'s field with it
+            let ci = match child.field.chain_index() {
+                Some(ci) => ci,
+                None => self.chain(e.field.field_id(), k, g),
+            };
+            self.escape_at(
+                c,
+                Escape {
+                    sg: g,
+                    field: Item::chain(ci),
+                    key,
+                    req: false,
+                    hop: false,
+                    query: false,
+                    pend: NONE,
+                    multi: false,
+                    ..*e
+                },
+            );
+        }
+    }
+
+    /// A chain at the root of `e`'s unit the escape site can't key: keyed
+    /// from `e`'s own fetch instead, one wave later.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn keyed_after(&mut self, e: &Escape, k: u32, child: Escape, ef: u32, node: u32) {
+        let s = self.s;
+        let pfd = e
+            .field
+            .written()
+            .and_then(|f| s.field(e.ty, self.op.fields[f as usize].name));
+        let cands: Vec<SubgraphId> = if child.field.chain_index().is_some() {
+            vec![child.sg]
+        } else {
+            s.owners(
+                s.field(
+                    child.ty,
+                    self.op.fields[child.field.field_id() as usize].name,
+                )
+                .unwrap(),
+            )
+            .to_vec()
+        };
+        let picked = pfd.and_then(|pfd| {
+            cands
+                .iter()
+                .filter(|&&g| g != e.sg && s.owns(pfd, g))
+                .find_map(|&g| self.key_for(e.ty, g, e.sg).map(|key| (g, key)))
+        });
+        let Some((g, key)) = picked else {
+            self.record_issue(IssueKind::NoUsableKey, child.ty, NONE);
+            return;
+        };
+        let ec = SelectionContext::new(e.sg, ef, node, e.ty, e.rel);
+        self.add_keys(PendingKeySelection {
+            node,
+            node_ty: e.ty,
+            o: e.ty,
+            key_type: e.ty,
+            key,
+            req: NONE,
+            target: g,
+            from: e.sg,
+            prov: NONE,
+            hop: false,
+            dirs: (0, 0),
+        });
+        let ci = match child.field.chain_index() {
+            Some(ci) => ci,
+            None => self.chain(e.field.field_id(), k, g),
+        };
+        self.escape_at(
+            ec,
+            Escape {
+                sg: g,
+                field: Item::chain(ci),
+                key,
+                req: false,
+                hop: false,
+                query: false,
+                pend: NONE,
+                multi: false,
+                conds: NONE,
+                ..*e
+            },
+        );
+    }
+
+    /// The parent field `fid` with only the lifted escape under it, planned
+    /// in the escape's subgraph at the parent's type.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn chain_unit(&mut self, c: SelectionContext, ci: u32) {
+        let s = self.s;
+        let (pfid, k) = self.chains[ci as usize];
+        let child = self.escapes[k as usize];
+        let Some(pfd) = s.field(c.ty, self.op.fields[pfid as usize].name) else {
+            return;
+        };
+        let fnode = self.append_node(c.node, SelectionKind::Field(pfid));
+        let (path, rty) = self.child_pos(c, pfid, pfd);
+        let mut n = fnode;
+        if child.ty != rty {
+            self.ensure(fnode, s.typename, &KeySel::default());
+            n = self.append_node(fnode, SelectionKind::On(child.ty));
+        }
+        for span in self.cond_list(child.conds) {
+            n = self.find_cond(n, span);
+        }
+        let (u, range) = self.unit(child.field, c.sg, child.ty, false);
+        self.append_node(n, SelectionKind::Unit(u, child.ty));
+        if range.0 != range.1 {
+            self.rec.push(Escape {
+                rel: path,
+                key: pfid,
+                range,
+                ..Escape::new(child.ty, c.sg, Item::LIST)
+            });
+        }
+    }
+
+    /// A lifted escape that reached a root field: the root field again, from
+    /// a subgraph that owns both.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn root_chain(&mut self, c: SelectionContext, fid: u32, k: u32, g: SubgraphId) {
+        let ci = self.chain(fid, k, g);
+        self.root_unit(c, ci, g);
+    }
+
+    pub(super) fn root_unit(&mut self, c: SelectionContext, ci: u32, g: SubgraphId) {
+        let f = match self.root_memo.get(&g) {
+            Some(&f) => f,
+            None => {
+                let f = self.new_fetch(g, NONE, 0, false);
+                self.root_memo.insert(g, f);
+                f
+            }
+        };
+        let (u, range) = self.escape_unit(Item::chain(ci), g, c.ty);
+        let root = self.fetches[f as usize].root;
+        if self.same_field.insert((root, u | 1 << 30), u).is_some() {
+            return;
+        }
+        self.append_node(root, SelectionKind::Unit(u, c.ty));
+        let rc = SelectionContext::new(g, f, root, c.ty, 0);
+        // deeper down, what another owner of the whole path has: from its root
+        let mut tops = Vec::new();
+        let split = self.split_list(g, c.ty, range, &mut Vec::new(), &mut tops);
+        self.replay_one(rc, split.unwrap_or(range), 0, NONE, (c.ty, c.ty), NONE);
+        for (rf, k, g2) in tops {
+            self.root_chain(c, rf, k, g2);
+        }
+        if self.keyless == 0 {
+            return;
+        }
+        // split again below: the same root field from yet another owner
+        let fid = self.chains[ci as usize].0;
+        let mut found = Vec::new();
+        self.keyless_in(range, &mut found);
+        for k in found {
+            let child = self.escapes[k as usize];
+            match child.field.chain_index() {
+                Some(ci) if child.sg != NOBODY && self.chains[ci as usize].0 == fid => {
+                    self.root_unit(c, ci, child.sg)
+                }
+                _ => self.record_issue(IssueKind::NoUsableKey, child.ty, NONE),
+            }
+        }
+    }
+
+    pub(super) fn units_clash(&mut self, a: u32, b: u32) -> bool {
+        let k = (a.min(b), a.max(b));
+        if let Some(&r) = self.clash_memo.get(&k) {
+            return r;
+        }
+        let r = self.clashes(a, b);
+        self.clash_memo.insert(k, r);
+        r
+    }
+
+    /// Can't the two planned selections share one selection set: some
+    /// response key is used by different fields (name, arguments, directives),
+    /// here or below fields both select?
+    pub(super) fn clashes(&self, a: u32, b: u32) -> bool {
+        let (mut fa, mut fb) = (Vec::new(), Vec::new());
+        self.fields_of(a, &mut fa);
+        self.fields_of(b, &mut fb);
+        for &(ka, na) in &fa {
+            for &(kb, nb) in &fb {
+                if ka != kb {
+                    continue;
+                }
+                if !self.same_field(na, nb) || self.clashes(na, nb) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// (response key, node) for the fields selected right under `n`, through
+    /// shared pieces, fragments and type conditions.
+    pub(super) fn fields_of(&self, n: u32, out: &mut Vec<(u32, u32)>) {
+        for c in self.children(n) {
+            match self.nodes[c as usize].kind {
+                SelectionKind::Field(fid) => out.push((self.op.fields[fid as usize].key, c)),
+                SelectionKind::Typed(..) => {} // its own response key
+                SelectionKind::Added(_) | SelectionKind::Req(_) => {}
+                SelectionKind::Shared(r, _) | SelectionKind::Unit(r, _) => self.fields_of(r, out),
+                SelectionKind::Spread(v, _) => self.fields_of(self.variants[v as usize].root, out),
+                _ => self.fields_of(c, out),
+            }
+        }
+    }
+
+    /// Same field and arguments (directives may differ: they still merge).
+    pub(super) fn same_field(&self, a: u32, b: u32) -> bool {
+        let (SelectionKind::Field(x), SelectionKind::Field(y)) =
+            (self.nodes[a as usize].kind, self.nodes[b as usize].kind)
+        else {
+            return true;
+        };
+        let (op, fx, fy) = (
+            self.op,
+            &self.op.fields[x as usize],
+            &self.op.fields[y as usize],
+        );
+        if fx.field_signature == fy.field_signature {
+            return true;
+        }
+        let bare = |t: &'o str| t.chars().filter(|c| !c.is_whitespace() && *c != ',');
+        fx.name == fy.name && bare(op.text(fx.args)).eq(bare(op.text(fy.args)))
+    }
+
+    /// Keyed by the field's whole written content, so the same field escaping
+    /// from many spread sites is one unit.
+    pub(super) fn escape_unit(
+        &mut self,
+        item: Item,
+        sg: SubgraphId,
+        ty: TypeId,
+    ) -> (u32, (u32, u32)) {
+        self.unit(item, sg, ty, true)
+    }
+
+    /// `split`: children another owner of the field has can come from there
+    /// (`split_off`), only for units placed by `escape_at` (see `unlifted`).
+    pub(super) fn unit(
+        &mut self,
+        item: Item,
+        sg: SubgraphId,
+        ty: TypeId,
+        split: bool,
+    ) -> (u32, (u32, u32)) {
+        let kind = item.kind();
+        let full = match kind {
+            ItemKind::Field(fid) => self.op.fields[fid as usize].subtree_signature,
+            _ => item.0,
+        } | if split { 0 } else { 1 << 31 };
+        if let Some(&u) = self.unit_memo.get(&(full, sg, ty)) {
+            return u;
+        }
+        let root = self.append_node(NONE, SelectionKind::Root);
+        let mark = self.rec.len();
+        let pmark = self.pending.len();
+        let c = SelectionContext::new(sg, NONE, root, ty, 0);
+        match kind {
+            ItemKind::Chain(ci) => self.chain_unit(c, ci),
+            ItemKind::Inline(iid) => self.walk_inline(c, iid),
+            ItemKind::Spread(sid) => self.walk_spread(c, sid),
+            ItemKind::Field(fid) => {
+                // a field with @requires is resolved right here, at the entity root
+                let fd = self.s.field(ty, self.op.fields[fid as usize].name);
+                let prev = std::mem::replace(&mut self.unit_root, if split { fid } else { NONE });
+                match fd {
+                    Some(fd) if self.has_req(fd, sg) => self.local(c, fid, fd, false),
+                    _ => self.walk_field(c, fid),
+                }
+                self.unit_root = prev;
+            }
+            ItemKind::List => unreachable!("a unit is planned for what an escape fetches"),
+        }
+        // escaped for its type condition: the real type comes along
+        if matches!(kind, ItemKind::Inline(_) | ItemKind::Spread(_)) {
+            self.ensure(root, self.s.typename, &KeySel::default());
+        }
+        self.finish_pending(pmark);
+        let start = self.escapes.len() as u32;
+        self.escapes.extend(self.rec.drain(mark..));
+        let u = (root, (start, self.escapes.len() as u32));
+        self.unit_memo.insert((full, sg, ty), u);
+        u
+    }
+}
