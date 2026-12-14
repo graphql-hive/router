@@ -5,6 +5,7 @@ use std::{
 };
 
 use futures::{stream::BoxStream, StreamExt};
+use graphql_tools::static_graphql::query::Field;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -58,6 +59,21 @@ impl EventFormat {
     }
 }
 
+impl Operation<'_> {
+    fn subscription_field(
+        &self,
+        schema: &SchemaMetadata,
+        root: &str,
+    ) -> Result<(&str, Vec<&Field>), Error> {
+        let (kind, selections, _) = self.root().map_err(|_| Error::EventInvalidOperation)?;
+        let mut fields = self.fields([selections], schema, root);
+        if kind != OperationKind::Subscription || fields.len() != 1 {
+            return Err(Error::EventInvalidOperation);
+        }
+        Ok(fields.remove(0))
+    }
+}
+
 #[async_trait::async_trait]
 impl SubgraphExecutor for EventExecutor {
     fn executor_name(&self) -> &str {
@@ -81,53 +97,78 @@ impl SubgraphExecutor for EventExecutor {
     async fn subscribe<'a>(
         &self,
         mut request: SubgraphExecutionRequest<'a>,
-        _: Option<Duration>,
+        timeout: Option<Duration>,
     ) -> Result<BoxStream<'static, Result<SubgraphResponse<'static>, Error>>, Error> {
         let document = parse_operation(request.query).ok_or(Error::EventInvalidOperation)?;
+        let variables =
+            Operation::request_variables(&mut request).map_err(|_| Error::EventInvalidOperation)?;
+        let paths = request.custom_scalar_paths.cloned();
+        let graph = self.graph.clone();
+        let operation = Operation::new(&document, request.variables.take(), variables)
+            .map_err(|_| Error::EventInvalidOperation)?;
+        let root = graph
+            .schema
+            .subscription_type_name
+            .clone()
+            .ok_or(Error::EventInvalidOperation)?;
+        let (_, group) = operation.subscription_field(&graph.schema, &root)?;
+        let field = group[0];
+        let (event, provider) = graph
+            .fields
+            .get(&field.name)
+            .ok_or(Error::EventInvalidOperation)?;
+        let event = event.clone();
+        let vars = Variables::from([
+            (
+                "args".into(),
+                operation.arguments(field, &event.arguments, &graph.input_objects),
+            ),
+            (
+                "context".into(),
+                context_variables(&self.context, &event.context_keys)
+                    .map_err(Error::EventContextUnavailable)?,
+            ),
+        ]);
+        let mut channels = BTreeSet::new();
+        for template in &event.channels {
+            template
+                .render_channels(&vars, &mut channels)
+                .map_err(|err| match err {
+                    ChannelError::MultipleLists => Error::EventMultipleLists,
+                    ChannelError::TooMany => Error::EventTooManyChannels,
+                })?;
+        }
+        let channels = Vec::from_iter(channels);
+        if channels.is_empty() {
+            return Err(Error::EventNoChannels);
+        }
+        let subscribe = provider.subscribe(&channels);
+        let mut messages = match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, subscribe).await.map_err(super::error::SubgraphExecutorError::from)??,
+            None => subscribe.await?,
+        };
+        tracing::debug!(target: targets::EXECUTOR, subgraph = %graph.name, field = %field.name, "subscribed to event channels");
         let mut variables = Vec::new();
-        for (name, value) in request.variables.take().into_iter().flatten() {
+        for (name, value) in operation.inputs.into_iter().flatten() {
             variables.push((
                 name.to_owned(),
                 sonic_rs::from_value(value).map_err(|_| Error::EventInvalidOperation)?,
             ));
         }
-        let raw =
-            Operation::request_variables(&mut request).map_err(|_| Error::EventInvalidOperation)?;
-        variables.extend(raw.into_iter().map(|(name, value)| (name.to_owned(), value)));
-        let paths = request.custom_scalar_paths.cloned();
-        let graph = self.graph.clone();
-        let context = self.context.clone();
+        variables.extend(
+            operation
+                .variables
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value)),
+        );
         Ok(Box::pin(async_stream::try_stream! {
+            // reborrow the owned document inside the stream rather than cloning the selection tree
             let variables = variables.iter_mut().map(|(name, value)| (name.as_str(), value.take())).collect();
-            let operation = Operation::new(&document, None, variables).map_err(|_| Error::EventInvalidOperation)?;
-            let (kind, selections, _) = operation.root().map_err(|_| Error::EventInvalidOperation)?;
+            let operation = Operation { document: &document, inputs: None, variables };
             let schema = &graph.schema;
-            let root = schema.subscription_type_name.as_deref().ok_or(Error::EventInvalidOperation)?;
-            let fields = operation.fields([selections], schema, root);
-            let (key, group) = match (kind, fields.as_slice()) {
-                (OperationKind::Subscription, [(key, group)]) => (*key, group),
-                _ => Err(Error::EventInvalidOperation)?,
-            };
+            let (key, group) = operation.subscription_field(schema, &root)?;
             let field = group[0];
-            let (event, provider) = graph.fields.get(&field.name).ok_or(Error::EventInvalidOperation)?;
-            let field_type = schema.get_type_fields(root).and_then(|fields| fields.get(&field.name));
-            let vars = Variables::from([
-                ("args".into(), operation.arguments(field, &event.arguments, &graph.input_objects)),
-                ("context".into(), context_variables(&context, &event.context_keys).map_err(Error::EventContextUnavailable)?),
-            ]);
-            let mut channels = BTreeSet::new();
-            for template in &event.channels {
-                template.render_channels(&vars, &mut channels).map_err(|err| match err {
-                    ChannelError::MultipleLists => Error::EventMultipleLists,
-                    ChannelError::TooMany => Error::EventTooManyChannels,
-                })?;
-            }
-            let channels = Vec::from_iter(channels);
-            if channels.is_empty() {
-                Err(Error::EventNoChannels)?;
-            }
-            let mut messages = provider.subscribe(&channels).await?;
-            tracing::debug!(target: targets::EXECUTOR, subgraph = %graph.name, field = %field.name, "subscribed to event channels");
+            let field_type = schema.get_type_fields(&root).and_then(|fields| fields.get(&field.name));
             let _active = graph.metrics.subscriptions.active_subgraph_operation(&graph.name);
             let interface_objects = BTreeSet::new();
             while let Some(message) = messages.next().await {
@@ -135,7 +176,7 @@ impl SubgraphExecutor for EventExecutor {
                 let response = event.format.decode(&bytes).and_then(|input| {
                     let mapped = event.selection.apply_event(&input, &vars)?;
                     let mut untyped = Untyped::new(&interface_objects);
-                    let value = operation.project(&mapped, group, schema, field_type, &mut untyped);
+                    let value = operation.project(&mapped, &group, schema, field_type, &mut untyped);
                     if !untyped.found.is_empty() || (value.is_null() && !mapped.is_null()) {
                         return None;
                     }
@@ -172,10 +213,14 @@ mod tests {
             utils::parsing::parse_schema,
         },
     };
+    use async_trait::async_trait;
     use bytes::Bytes;
     use serde_json::json;
 
-    struct TestProvider;
+    enum TestProvider {
+        Online,
+        Offline,
+    }
 
     #[async_trait]
     impl EventProvider for TestProvider {
@@ -184,6 +229,9 @@ mod tests {
             _: &[String],
         ) -> Result<BoxStream<'static, Result<Bytes, EventProviderError>>, EventProviderError>
         {
+            if matches!(self, Self::Offline) {
+                return Err(EventProviderError("unavailable".into()));
+            }
             Ok(futures::stream::iter([Ok(r#"{"__typename":"Stock","id":7}"#.into())]).boxed())
         }
     }
@@ -230,8 +278,16 @@ mod tests {
     }
 
     #[ntex::test]
+    async fn reports_provider_setup_failure_before_returning_a_stream() {
+        let (executor, request) = subscription(TestProvider::Offline);
+        let error = executor.subscribe(request, None).await.err().unwrap();
+        assert_eq!(<&str>::from(&error), "EVENT_PROVIDER_ERROR");
+        insta::assert_snapshot!(error, @"Event provider failed: unavailable");
+    }
+
+    #[ntex::test]
     async fn projects_abstract_events_using_the_passthrough_typename() {
-        let (executor, request) = subscription(TestProvider);
+        let (executor, request) = subscription(TestProvider::Online);
         let mut stream = executor.subscribe(request, None).await.unwrap();
         let response = stream.next().await.unwrap().unwrap();
         let payload: Value = serde_json::from_slice(response.bytes.as_deref().unwrap()).unwrap();

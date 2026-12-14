@@ -358,18 +358,15 @@ async fn should_report_no_channels_and_complete_the_subscription() {
         .unwrap();
     timeout(Duration::from_secs(5), async {
         let response = stream.next().await.unwrap().unwrap();
-        insta::assert_json_snapshot!(payload(response), @r#"
-        {
-          "errors": [
-            {
-              "message": "No channels rendered for the event subscription",
-              "extensions": {
-                "code": "EVENT_SUBSCRIPTION_NO_CHANNELS",
-                "service": "events"
-              }
+        insta::assert_json_snapshot!(response.errors.unwrap(), @r#"
+        [
+          {
+            "message": "Internal server error",
+            "extensions": {
+              "code": "EVENT_SUBSCRIPTION_NO_CHANNELS"
             }
-          ]
-        }
+          }
+        ]
         "#);
         assert!(stream.next().await.is_none());
     })

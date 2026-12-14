@@ -546,6 +546,8 @@ impl SubgraphExecutorMap {
                 });
                 fields.insert(field.clone(), (definition.clone(), provider.clone()));
             }
+            self.register_subgraph_timeout(name)?;
+            self.register_circuit_breaker(name)?;
             self.events.insert(
                 name.clone(),
                 Arc::new(EventGraph {

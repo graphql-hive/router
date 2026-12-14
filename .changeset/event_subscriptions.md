@@ -83,7 +83,7 @@ event_providers:
 
 ## Errors
 
-Subscription errors include the event subgraph name in `extensions.service`.
+Subscription setup failures use the router's standard error response. Errors from an established stream include the event subgraph name in `extensions.service`.
 
 | `extensions.code` | When |
 | --- | --- |
