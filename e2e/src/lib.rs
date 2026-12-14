@@ -90,6 +90,7 @@ mod override_subgraph_urls;
 mod persisted_documents;
 #[cfg(test)]
 mod plugin_operation_filter;
+mod plugin_subgraph_hooks;
 #[cfg(test)]
 mod probes;
 #[cfg(test)]

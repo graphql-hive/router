@@ -926,6 +926,11 @@ impl HTTPSubgraphExecutor {
         let mut response = None;
 
         if let Some(plugin_req_state) = plugin_req_state.as_ref() {
+            // the request's `query()`, `variables()` and the rest read the body: a copy stays
+            // in it while the hooks run
+            if !plugin_req_state.plugins.is_empty() {
+                execution_request.body = Some(body.clone());
+            }
             let mut start_payload = OnSubgraphHttpRequestHookPayload {
                 subgraph_name: &self.subgraph_name,
                 endpoint: &self.endpoint,
@@ -956,6 +961,7 @@ impl HTTPSubgraphExecutor {
             // Give the ownership back to variables
             method = start_payload.method;
             execution_request = start_payload.execution_request;
+            execution_request.body = None;
             body = start_payload.body;
             deduplicate_request = start_payload.deduplicate_request;
         }

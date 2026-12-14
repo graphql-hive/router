@@ -626,7 +626,8 @@ impl SubgraphExecutorMap {
           "subgraph execution completed"
         );
 
-        if unparsed && write_back {
+        // an executor's own answer may have no body either (a custom one built from `data`)
+        if unparsed && (write_back || execution_result.bytes.is_none()) {
             // read without the custom scalars' paths (big numbers as floats): a body the hooks
             // left as read goes on as it came
             // ponytail: a hook that changes anything gets the whole body written back, rounded
