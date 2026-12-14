@@ -821,30 +821,21 @@ fn shareable_mutation_field_picks_subgraph_by_whole_plan() -> Result<(), Box<dyn
     insta::assert_snapshot!(format!("{}", query_plan), @r"
     fetches
       fetch               after
-      [0] b               -
-      [1] e               [0]
-      [2] d               [0], [1]
+      [0] a               -
+      [1] c               [0]
 
-    [0] b
+    [0] a
       out
-        { createOrder { l1 l2 l3 __typename id } }
+        { createOrder { x __typename id } }
       mutation
 
-    [1] e   after [0]
+    [1] c   after [0]
       merge
         createOrder
       in
         ... on Order { __typename id }
       out
-        ... on Order { code }
-
-    [2] d   after [0], [1]
-      merge
-        createOrder
-      in
-        ... on Order { __typename code }
-      out
-        ... on Order { x }
+        ... on Order { l1 l2 l3 }
     ");
 
     Ok(())
@@ -896,7 +887,7 @@ fn shareable_mutation_fields_stay_in_one_fetch() -> Result<(), Box<dyn Error>> {
       mutation
     ");
 
-    // same the other way around
+    // same the other way around: `cancelOrder` goes where the field after it has to
     let query_plan = build_query_plan_from_sdl(
         supergraph,
         parse_operation(
@@ -908,17 +899,11 @@ fn shareable_mutation_fields_stay_in_one_fetch() -> Result<(), Box<dyn Error>> {
     insta::assert_snapshot!(format!("{}", query_plan), @r"
     fetches
       fetch               after
-      [0] a               -
-      [1] b               -
+      [0] b               -
 
-    [0] a
+    [0] b
       out
-        { cancelOrder(id: 1) }
-      mutation
-
-    [1] b
-      out
-        { createOrder { id total customer { name } } }
+        { cancelOrder(id: 1) createOrder { id total customer { name } } }
       mutation
     ");
 

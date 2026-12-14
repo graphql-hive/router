@@ -1291,7 +1291,11 @@ impl<'s, 'o> Plan<'s, 'o> {
                     .all(|x| x.defer != NONE))
             .then(|| self.fetches[*last_root as usize].sg)
             .filter(|g| owners.contains(g));
-            let g = self.root_owner(fid, fd, last.unwrap_or(owners[0]));
+            let pref = match last {
+                Some(g) => g,
+                None => self.next_root_pick(fid, owners).unwrap_or(owners[0]),
+            };
+            let g = self.root_owner(fid, fd, pref);
             if last != Some(g) {
                 *last_root = self.new_fetch(g, NONE, 0, false);
             }
@@ -1469,6 +1473,55 @@ impl<'s, 'o> Plan<'s, 'o> {
         true
     }
 
+    /// Of a mutation field's `owners`, one the next fields at the root go to as cheaply as
+    /// anywhere: those then join its request. `None` when nothing after it decides.
+    #[cold]
+    #[inline(never)]
+    fn next_root_pick(&mut self, fid: u32, owners: &[SubgraphId]) -> Option<SubgraphId> {
+        if owners.len() < 2 {
+            return None;
+        }
+        let (s, op) = (self.s, self.op);
+        let set = op.set(op.root);
+        let at = set
+            .iter()
+            .position(|&x| matches!(x, Sel::Field(f) if f == fid))?;
+        let root_ty = self.root_ty();
+        let mut cand = owners.to_vec();
+        for &sel in &set[at + 1..] {
+            let Sel::Field(next) = sel else { break };
+            let Some(fd) = s.field(root_ty, op.fields[next as usize].name) else {
+                break;
+            };
+            let theirs = s.owners(fd);
+            let shared: Vec<SubgraphId> = cand
+                .iter()
+                .copied()
+                .filter(|g| theirs.contains(g))
+                .collect();
+            if shared.is_empty() {
+                break;
+            }
+            if op.fields[next as usize].set == NONE {
+                cand = shared;
+                continue;
+            }
+            // the cheapest of all its owners, when one we share is that cheap
+            let cost: Vec<usize> = theirs
+                .iter()
+                .map(|&g| self.root_cost(next, fd, g))
+                .collect();
+            let best = *cost.iter().min()?;
+            return theirs
+                .iter()
+                .zip(&cost)
+                .find(|(g, &c)| c == best && shared.contains(g))
+                .map(|(&g, _)| g)
+                .or(Some(cand[0]));
+        }
+        (cand.len() < owners.len()).then(|| cand[0])
+    }
+
     /// The owner a root field is fetched from: `pref` (already fetched from,
     /// or first), unless what's below it would miss keys there and another
     /// owner does better.
@@ -1526,7 +1579,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let idle = if self.has_local(root) { 0 } else { 1000 };
         // then how many subgraphs the whole tree goes to, each a request
         let mut used = vec![g];
-        self.tree_sgs(range, &mut used);
+        self.tree_sgs(range, g, &mut used);
         let n = (self.keyless_cost(range) + (self.spots.len() - before) * 1000) * 1_000_000
             + used.len() * 10_000
             + idle
@@ -1557,12 +1610,24 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Subgraphs the escapes in a list (and what they escape in turn) go
     /// to, added to `used`: of several owners, one already in it.
-    fn tree_sgs(&mut self, (a, b): (u32, u32), used: &mut Vec<SubgraphId>) {
+    fn tree_sgs(&mut self, (a, b): (u32, u32), from: SubgraphId, used: &mut Vec<SubgraphId>) {
         for i in a..b {
             let e = self.escapes[i as usize];
             if e.field == NONE {
-                self.tree_sgs(e.range, used);
+                self.tree_sgs(e.range, from, used);
                 continue;
+            }
+            if e.hop {
+                // the key's fields come from other subgraphs first: requests too
+                let sel = &self.s.ty(e.ty).keys[e.key as usize].sel;
+                let o = if e.at != NONE { e.at } else { e.ty };
+                for (n, sub) in &sel.fields {
+                    if let Ok(Some((h, _))) = self.provider_in(o, *n, sub, from, &mut Vec::new()) {
+                        if !used.contains(&h) {
+                            used.push(h);
+                        }
+                    }
+                }
             }
             let g = if e.multi && e.field & TAGS == 0 {
                 let owners = self
@@ -1586,7 +1651,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             if e.field & TAGS == 0 && e.key != NONE && self.op.fields[e.field as usize].set != NONE
             {
                 let (r, _) = self.quiet_unit(e.field, g, e.ty);
-                self.tree_sgs(r, used);
+                self.tree_sgs(r, g, used);
             }
         }
     }
@@ -6149,10 +6214,26 @@ impl<'s, 'o> Plan<'s, 'o> {
             deps.extend(more);
             self.below_parent(c, e, sel, &mut deps);
         }
+        // one representation per object: fields that need the same field
+        // with other arguments go to fetches of their own
         // all it needs comes from the parent fetch: it can go with the plain
         // fields here, not wait with requires fields that need later fetches
         let plain = !e.hop && deps.iter().all(|&d| d == c.fetch);
-        let rf = self.req_fetch(e.sg, e.rel, c.fetch, e.ty, fd, &deps, plain);
+        let mut v: u32 = 0;
+        let rf = loop {
+            let rf = self.entity_fetch_v(
+                e.sg,
+                e.rel,
+                c.fetch,
+                !plain || v > 0,
+                if plain { v.saturating_sub(1) } else { v },
+            );
+            // nor the fetch of one of its own providers (it'd wait on itself)
+            if !self.rep_clash(rf, e.ty, fd) && !deps.contains(&rf) {
+                break rf;
+            }
+            v += 1;
+        };
         self.add_deps(rf, deps);
         self.add_rep(rf, e.ty, e.key, fd, e.at);
         if !s.ctx_args.is_empty() && s.ctx_args.contains_key(&(fd, e.sg)) {
@@ -6716,39 +6797,6 @@ impl<'s, 'o> Plan<'s, 'o> {
             .any(|&q| q != fd && sels_clash(&self.s.requires[&(q, x.sg)], mine))
     }
 
-    /// The entity fetch in `g` at `rel` below `parent` for field `fd` of `ty` with
-    /// @requires, waiting on `deps`: with the plain fields when the parent has all
-    /// it needs (`plain`), else with the other requires fields there.
-    #[allow(clippy::too_many_arguments)]
-    fn req_fetch(
-        &mut self,
-        g: SubgraphId,
-        rel: u32,
-        parent: u32,
-        ty: TypeId,
-        fd: u32,
-        deps: &[u32],
-        plain: bool,
-    ) -> u32 {
-        let mut v: u32 = 0;
-        loop {
-            let rf = self.entity_fetch_v(
-                g,
-                rel,
-                parent,
-                !plain || v > 0,
-                if plain { v.saturating_sub(1) } else { v },
-            );
-            // one representation per object: fields that need the same field with
-            // other arguments go apart, and never the fetch of one of its own
-            // providers (it'd wait on itself)
-            if !self.rep_clash(rf, ty, fd) && !deps.contains(&rf) {
-                return rf;
-            }
-            v += 1;
-        }
-    }
-
     fn add_deps(&mut self, f: u32, deps: Vec<u32>) {
         for d in deps {
             if d != f && !self.fetches[f as usize].extra_dependencies.contains(&d) {
@@ -6890,20 +6938,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             // keyed by a hop key: its fields come from their providers first
             let hop = !self.key_selectable(ty, &s.ty(ty).keys[k as usize].sel, c.sg);
-            // its own requirements first: they pick the fetch it goes in
-            let mut more = Vec::new();
-            if chained {
-                self.check_required(ty, nfd, h, c.sg);
-                seen.push((nfd, h));
-                more = self.providers(c, ty, rel, nfd, h, seen);
-                seen.pop();
-            }
-            let hf = if chained && !hop {
-                let plain = more.iter().all(|&d| d == c.fetch);
-                self.req_fetch(h, rel, c.fetch, ty, nfd, &more, plain)
-            } else {
-                self.entity_fetch(h, rel, c.fetch, chained || hop)
-            };
+            let hf = self.entity_fetch(h, rel, c.fetch, chained || hop);
             if hop {
                 seen.push((NONE, h));
                 let ksel = &s.ty(ty).keys[k as usize].sel;
@@ -6917,6 +6952,10 @@ impl<'s, 'o> Plan<'s, 'o> {
                 self.add_deps(hf, more);
             }
             if chained {
+                self.check_required(ty, nfd, h, c.sg);
+                seen.push((nfd, h));
+                let more = self.providers(c, ty, rel, nfd, h, seen);
+                seen.pop();
                 self.add_deps(hf, more);
                 self.add_rep(hf, ty, k, nfd, obj);
             } else {
