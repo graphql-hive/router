@@ -3,7 +3,12 @@ use std::{
     sync::Arc,
 };
 
-use graphql_tools::static_graphql::schema::{Definition, InputValue, Value};
+use graphql_tools::{
+    ast::TypeDefinitionFields,
+    static_graphql::schema::{
+        Definition, Directive, InputValue, TypeDefinition, TypeExtension, Value,
+    },
+};
 
 use super::{
     connectors::{
@@ -56,7 +61,9 @@ impl EventDefinitions {
             Some(Value::String(namespace)) => format!("{namespace}__subscribe"),
             _ => "events__subscribe".into(),
         });
-        let Some(root) = document.subscription_type() else {
+        let root = document.subscription_type();
+        validate_locations(document, &name, root.map(|ty| ty.name.as_str()))?;
+        let Some(root) = root else {
             return Ok(events);
         };
         let state = original.get_or_insert_with(|| SupergraphState::new(document));
@@ -172,8 +179,84 @@ impl EventDefinitions {
                 }),
             );
         }
+        for root in std::iter::once(&state.query_type).chain(state.mutation_type.iter()) {
+            let Some(output) = state.definitions.get(root) else {
+                continue;
+            };
+            for field in output.fields().values() {
+                if let [owner] = field.resolvable_in.as_ref() {
+                    let graph = &state.subgraph_names[*owner as usize];
+                    if events.graphs.contains_key(graph) {
+                        return Err(format!(
+                            "{root}.{}: event subgraph '{graph}' cannot be the only owner",
+                            field.name
+                        ));
+                    }
+                }
+            }
+        }
         Ok(events)
     }
+}
+
+fn validate_locations(
+    document: &SchemaDocument,
+    name: &str,
+    root: Option<&str>,
+) -> Result<(), String> {
+    let applied = |directives: &[Directive]| directives.iter().any(|dir| dir.name == name);
+    let invalid = |coordinate: &str| {
+        format!("{coordinate}: @{name} is only allowed on subscription root fields")
+    };
+    for def in &document.definitions {
+        let ty = def.name().unwrap_or("schema");
+        let directives = match def {
+            Definition::TypeDefinition(TypeDefinition::Scalar(scalar)) => &scalar.directives,
+            _ => def.directives().unwrap_or_default(),
+        };
+        if applied(directives) {
+            return Err(invalid(ty));
+        }
+        let fields = match def {
+            Definition::TypeExtension(TypeExtension::InputObject(input)) => {
+                Some(TypeDefinitionFields::InputValues(&input.fields))
+            }
+            Definition::TypeExtension(TypeExtension::Enum(enumeration)) => {
+                Some(TypeDefinitionFields::EnumValues(&enumeration.values))
+            }
+            Definition::DirectiveDefinition(dir) => {
+                if let Some(arg) = dir.arguments.iter().find(|arg| applied(&arg.directives)) {
+                    return Err(invalid(&format!("@{ty}({}:)", arg.name)));
+                }
+                continue;
+            }
+            _ => def.fields(),
+        };
+        match fields {
+            Some(TypeDefinitionFields::Fields(fields)) => {
+                for field in fields {
+                    if Some(ty) != root && applied(&field.directives) {
+                        return Err(invalid(&format!("{ty}.{}", field.name)));
+                    }
+                    if let Some(arg) = field.arguments.iter().find(|arg| applied(&arg.directives)) {
+                        return Err(invalid(&format!("{ty}.{}({}:)", field.name, arg.name)));
+                    }
+                }
+            }
+            Some(TypeDefinitionFields::InputValues(fields)) => {
+                if let Some(field) = fields.iter().find(|field| applied(&field.directives)) {
+                    return Err(invalid(&format!("{ty}.{}", field.name)));
+                }
+            }
+            Some(TypeDefinitionFields::EnumValues(values)) => {
+                if let Some(value) = values.iter().find(|value| applied(&value.directives)) {
+                    return Err(invalid(&format!("{ty}.{}", value.name)));
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -219,6 +302,40 @@ mod tests {
             .err()
             .unwrap();
         insta::assert_snapshot!(error, @"failed to build plan: Internal Error: invalid events declaration: Subscription.quote: event subgraph 'events' cannot link the connect spec");
+    }
+
+    #[test]
+    fn rejects_subscribe_outside_the_subscription_root() {
+        let sdl = read_supergraph(EVENTS)
+            .replace("@subscribe", "@x")
+            .replace(r#"["@x"]"#, r#"[{name: "@subscribe", as: "@x"}]"#);
+        for (target, coordinate) in [
+            ("price: String", "Quote.price"),
+            ("quote(id: ID!): Quote", "Query.quote"),
+        ] {
+            let sdl = sdl.replace(target, &format!("{target} @x"));
+            let error = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), format!("failed to build plan: Internal Error: invalid events declaration: {coordinate}: @x is only allowed on subscription root fields"));
+        }
+    }
+
+    #[test]
+    fn rejects_query_or_mutation_fields_owned_only_by_an_event_subgraph() {
+        let sdl = read_supergraph(EVENTS);
+        let query = sdl.replace(
+            "quote(id: ID!): Quote @join__field(graph: MAIN)",
+            "quote(id: ID!): Quote @join__field(graph: EVENTS)",
+        );
+        let mutation = sdl.replace("query: Query", "query: Query mutation: Mutation")
+            + "\ntype Mutation @join__type(graph: EVENTS) { publish: Boolean }";
+        for (sdl, coordinate) in [(query, "Query.quote"), (mutation, "Mutation.publish")] {
+            let error = Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), format!("invalid events declaration: {coordinate}: event subgraph 'events' cannot be the only owner"));
+        }
     }
 
     #[test]
