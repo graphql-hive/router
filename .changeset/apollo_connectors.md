@@ -74,6 +74,7 @@ Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forw
 
 ## Behavior
 
+- Embedded routers run connectors through `Router::execute`, including mappings that read `$context` from the `graphql.request` coprocessor stage.
 - An `ID` field always returns a string, as the GraphQL spec requires: `1` from the REST API becomes `"1"`. Integer `ID` arguments reach `$args` as strings too. Apollo Router passes the numbers through.
 - A value that does not fit its declared type (`String`, `Int`, `Float`, `Boolean`, an unknown enum value, a non-list where a list is declared) becomes `null`. Custom scalars pass through unchanged.
 - An empty response body maps to `null`. So does a body whose content type is neither JSON nor text.

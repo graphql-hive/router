@@ -556,6 +556,59 @@ mod embedded_router_e2e_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn executes_connectors_with_request_context() {
+        let mut upstream = mockito::Server::new_async().await;
+        let plain = upstream
+            .mock("GET", "/plain/42")
+            .with_body(r#""rest""#)
+            .create_async()
+            .await;
+        let mut coprocessor = crate::testkit::coprocessor::TestCoprocessor::new().await;
+        let stage = coprocessor
+            .mock_stage("graphql.request")
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"version":1,"control":"continue","context":{"tenant.info":{"id":"eu"}}}"#,
+            )
+            .create_async()
+            .await;
+        let supergraph = supergraph_temp_file_with_subgraphs(
+            "../bin/router/src/query_planner/tests/fixtures/connectors/runtime/supergraph.graphql",
+            &upstream.url(),
+        );
+        let config = parse_yaml_config(format!(
+            r#"supergraph:
+  source: file
+  path: {}
+coprocessor:
+  url: http://{}/coprocessor
+  protocol: http1
+  stages:
+    graphql:
+      request:
+        include: {{ headers: true }}
+{}"#,
+            supergraph.display(),
+            coprocessor.host_with_port(),
+            websocket_execution(&[]),
+        ))
+        .expect("valid config");
+        let router = router_builder(config).build().await.expect("router starts");
+        wait_until_ready(&router).await;
+
+        let response = router
+            .execute(ExecutionRequest::new(r#"{ plain(id: "42") contextInput }"#))
+            .await
+            .expect("executes");
+
+        assert_eq!(response.status, StatusCode::OK);
+        insta::assert_snapshot!(body(&response), @r#"{"data":{"plain":"rest","contextInput":"{\"tenant\":{\"id\":\"eu\"}}"}}"#);
+        plain.assert_async().await;
+        stage.assert_async().await;
+        router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runs_concurrently_on_tokio_tasks() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
         let (router, _supergraph) = router_with_subgraphs(&subgraphs, "").await;
