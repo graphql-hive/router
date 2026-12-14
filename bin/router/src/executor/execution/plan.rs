@@ -49,6 +49,7 @@ use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::entity_reuse::{self, Copies};
 use crate::executor::execution::error_masking::ErrorMaskingRuntime;
 use crate::executor::execution::operation_name::OperationNameFactory;
+use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::cache_control;
 use crate::executor::{
     execution::{
@@ -98,9 +99,6 @@ use crate::executor::{
     },
     utils::traverse::traverse_and_callback_mut,
 };
-use crate::executor::{
-    executors::common::ConnectionFingerprint, request_context::SharedRequestContext,
-};
 use crate::query_planner::state::entity_keys::KeysByType;
 
 pub type VariablesMap = HashMap<String, sonic_rs::Value>;
@@ -144,27 +142,6 @@ impl CoerceVariablesPayload {
     }
 }
 
-pub enum ExecutionRequestState<'req> {
-    WithPlugins(PluginRequestState<'req>),
-    WithoutPlugins(SharedRequestContext),
-}
-
-impl<'req> ExecutionRequestState<'req> {
-    fn plugins(&self) -> Option<&PluginRequestState<'req>> {
-        match self {
-            Self::WithPlugins(state) => Some(state),
-            Self::WithoutPlugins(_) => None,
-        }
-    }
-
-    fn request_context(&self) -> &SharedRequestContext {
-        match self {
-            Self::WithPlugins(state) => &state.request_context,
-            Self::WithoutPlugins(context) => context,
-        }
-    }
-}
-
 pub struct QueryPlanExecutionOpts<'exec> {
     pub query_plan: &'exec QueryPlan,
     pub operation_for_plan: Arc<OperationDefinition>,
@@ -183,7 +160,7 @@ pub struct QueryPlanExecutionOpts<'exec> {
     pub demand_control_context: Option<Arc<DemandControlExecutionContext>>,
     pub initial_errors: Vec<GraphQLError>,
     pub span: GraphQLOperationSpan,
-    pub request_state: ExecutionRequestState<'exec>,
+    pub plugin_req_state: Option<PluginRequestState<'exec>>,
     pub operation_name_factory: OperationNameFactory,
     pub response_header_sink: ResponseHeaderSink,
     pub error_masking_runtime: Arc<Option<ErrorMaskingRuntime>>,
@@ -425,11 +402,11 @@ pub async fn execute_query_plan<'exec>(
         let client_operation_kind = opts.client_request.operation.kind;
         let client_jwt = opts.client_request.jwt.clone();
         let client_path_params = opts.client_request.path_params.into_owned();
+        let request_context = opts.client_request.request_context.clone();
         let response_header_sink = opts.response_header_sink.clone();
         let error_masking_runtime = opts.error_masking_runtime.clone();
 
         let operation_name_factory = opts.operation_name_factory.clone();
-        let request_context = opts.request_state.request_context().clone();
         let operation_span = opts.span.span.clone();
         let execute_span = tracing::Span::current();
 
@@ -481,6 +458,7 @@ pub async fn execute_query_plan<'exec>(
                         },
                         jwt: client_jwt.clone(),
                         path_params: client_path_params.clone(),
+                        request_context: request_context.clone(),
                     }.into(),
                     introspection_context: opts.introspection_context.clone(),
                     operation_type_name: opts.operation_type_name.clone(),
@@ -490,7 +468,7 @@ pub async fn execute_query_plan<'exec>(
                     initial_errors,
                     span: GraphQLOperationSpan { span: opts.span.clone() },
                     // TODO: plugins for subscriptions are not yet supported
-                    request_state: ExecutionRequestState::WithoutPlugins(request_context.clone()),
+                    plugin_req_state: None,
                     graphql_error_recorder: None,
                     operation_name_factory: operation_name_factory.clone(),
                     demand_control_context: opts.demand_control_context.clone(),
@@ -758,7 +736,7 @@ fn execute_deferred(
         demand_control_context,
         initial_errors,
         span,
-        request_state,
+        plugin_req_state,
         operation_name_factory,
         response_header_sink,
         error_masking_runtime,
@@ -773,12 +751,12 @@ fn execute_deferred(
     let operation_kind_str = client_request.operation.kind;
     let jwt = client_request.jwt.clone();
     let path_params = client_request.path_params.clone().into_owned();
+    let request_context = client_request.request_context.clone();
     let expose_query_plan = extensions.query_plan.is_some();
     let mut extensions_map = extensions.extensions;
     let variables = variable_values.variables_map.clone();
     // the plugin state borrows the request, the stream gets its own copy of what it needs
-    let owned_plugin_state = request_state.plugins().map(OwnedPluginRequestState::from);
-    let request_context = request_state.request_context().clone();
+    let owned_plugin_state = plugin_req_state.as_ref().map(OwnedPluginRequestState::from);
     let error_count = Arc::new(AtomicUsize::new(0));
     let error_count_out = error_count.clone();
 
@@ -795,6 +773,7 @@ fn execute_deferred(
             },
             jwt,
             path_params,
+            request_context,
         };
         let plugin_state = owned_plugin_state.as_ref().map(OwnedPluginRequestState::borrow);
         // when a plugin answers for us, its answer is the only part
@@ -818,7 +797,7 @@ fn execute_deferred(
             dedupe_subgraph_requests: operation_kind.is_query(),
             demand_control_context: demand_control_context.clone(),
             plugin_req_state: plugin_state.as_ref(),
-            connector_state: executors.connector_operation_state(&request_context, &defer.query_plan),
+            connector_state: executors.connector_operation_state(&defer.query_plan),
             operation_name_factory: &operation_name_factory,
             connection_fingerprint,
             aliased_requests: &aliased_requests,
@@ -1175,12 +1154,10 @@ async fn execute_query_plan_with_data<'exec>(
 
     let dedupe_subgraph_requests = opts.operation_kind.is_query();
 
-    let plugin_req_state = opts.request_state.plugins();
-    let request_context = opts.request_state.request_context();
     let mut on_end_callbacks = vec![];
 
     // TODO: coprocessor.on_execution_request
-    if let Some(plugin_req_state) = plugin_req_state {
+    if let Some(plugin_req_state) = opts.plugin_req_state.as_ref() {
         let start_payload = OnExecuteStartHookPayload {
             router_http_request: &plugin_req_state.router_http_request,
             context: &plugin_req_state.context,
@@ -1229,10 +1206,8 @@ async fn execute_query_plan_with_data<'exec>(
         jwt_forwarding_plan: opts.jwt_auth_forwarding,
         dedupe_subgraph_requests,
         demand_control_context: opts.demand_control_context.clone(),
-        plugin_req_state,
-        connector_state: opts
-            .executors
-            .connector_operation_state(request_context, opts.query_plan),
+        plugin_req_state: opts.plugin_req_state.as_ref(),
+        connector_state: opts.executors.connector_operation_state(opts.query_plan),
         operation_name_factory: &opts.operation_name_factory,
         connection_fingerprint: opts.connection_fingerprint,
         aliased_requests: &aliased_requests,
@@ -1310,7 +1285,10 @@ async fn execute_query_plan_with_data<'exec>(
             errors,
             extensions: opts.extensions.extensions,
             response_size_estimate,
-            request_context: request_context.for_plugin::<hooks::OnExecute>(),
+            request_context: opts
+                .client_request
+                .request_context
+                .for_plugin::<hooks::OnExecute>(),
             demand_control_cost,
             response_headers,
             has_next: false,
@@ -1344,7 +1322,7 @@ async fn execute_query_plan_with_data<'exec>(
     opts.response_header_sink.store(response_headers);
 
     let (errors, status_code) = errors_for_client(
-        plugin_req_state,
+        opts.plugin_req_state.as_ref(),
         opts.error_masking_runtime.as_ref().as_ref(),
         errors,
     );
@@ -3127,6 +3105,7 @@ mod tests {
                 },
                 jwt: JwtRequestDetails::Unauthenticated.into(),
                 path_params: Default::default(),
+                request_context: Default::default(),
             },
             headers_plan: &HeaderRulesPlan::default(),
             extensions_plan: &ExtensionsPlan::default(),
@@ -3323,6 +3302,7 @@ mod tests {
                 },
                 jwt: JwtRequestDetails::Unauthenticated.into(),
                 path_params: Default::default(),
+                request_context: Default::default(),
             },
             headers_plan: &HeaderRulesPlan::default(),
             extensions_plan: &ExtensionsPlan::default(),
