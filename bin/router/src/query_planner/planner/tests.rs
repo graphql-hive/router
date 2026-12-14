@@ -942,6 +942,48 @@ fn run_denied(sdl: &str, query: &'static str, denied: &[(&str, Option<&str>)]) -
     }
 }
 
+const ACCOUNTS: &str = r#"
+type Query @join__type(graph: A) {
+  me: User @join__field(graph: A)
+  feed: [Item] @join__field(graph: A)
+}
+type Mutation @join__type(graph: A) { a: Int }
+type User @join__type(graph: A) { accounts: [Account] }
+interface Account @join__type(graph: A) { handle: String }
+type Tw implements Account @join__type(graph: A) @join__implements(graph: A, interface: "Account") { handle: String }
+type Gh implements Account @join__type(graph: A) @join__implements(graph: A, interface: "Account") { handle: String }
+union Item @join__type(graph: A) @join__unionMember(graph: A, member: "Tw") @join__unionMember(graph: A, member: "Gh") = Tw | Gh
+"#;
+
+#[test]
+fn an_interface_fragment_has_the_rules_of_the_object_it_turns_out_to_be() {
+    // the interface field takes the rules of every implementation, so it's denied; `Tw.handle`
+    // isn't
+    let denied = [("Account", Some("handle")), ("Gh", Some("handle"))];
+    // `... on Account` inside a `Tw`: Tw's rules
+    let out = run_denied(
+        ACCOUNTS,
+        "{ me { accounts { ... on Tw { ...H } } } } fragment H on Account { handle }",
+        &denied,
+    );
+    assert!(out.ops[0].2.contains("handle"), "{:?}", out.ops);
+    // `... on Account` inside a union: once per object type, `Tw` keeps it
+    let out = run_denied(ACCOUNTS, "{ feed { ... on Account { handle } } }", &denied);
+    assert!(out.ops[0].2.contains("handle"), "{:?}", out.ops);
+    // denied on every object type: out
+    let denied = [
+        ("Account", Some("handle")),
+        ("Tw", Some("handle")),
+        ("Gh", Some("handle")),
+    ];
+    let out = run_denied(
+        ACCOUNTS,
+        "{ feed { __typename ... on Account { handle } } }",
+        &denied,
+    );
+    assert!(!out.ops[0].2.contains("handle"), "{:?}", out.ops);
+}
+
 #[test]
 fn denied_fields_stay_out_of_the_requests() {
     // a denied field: no entity fetch for it

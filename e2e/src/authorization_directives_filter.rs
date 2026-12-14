@@ -1834,4 +1834,125 @@ mod authorization_directives_in_filter_mode_e2e_tests {
           }
         "#);
     }
+
+    fn abstract_router_config() -> String {
+        format!(
+            r#"
+            supergraph:
+                source: file
+                path: "{e2e}/supergraph-authz-abstract.graphql"
+            jwt:
+                enabled: true
+                require_authentication: false
+                jwks_providers:
+                    - source: file
+                      path: "{e2e}/jwks.rsa512.json"
+            "#,
+            e2e = env!("CARGO_MANIFEST_DIR"),
+        )
+    }
+
+    /// `...H` on the interface inside `... on TwitterAccount`: `handle` has TwitterAccount's
+    /// rule, not the stricter interface one, also when another field is denied
+    #[ntex::test]
+    async fn interface_spread_inside_an_object_fragment_has_the_object_rules() {
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .file_config("configs/jwt_auth.directives.router.yaml")
+            .build()
+            .start()
+            .await;
+        let res = router
+            .send_graphql_request(
+                "{ me { id birthday socialAccounts { ... on TwitterAccount { ...H } } } } \
+                 fragment H on SocialAccount { handle }",
+                None,
+                Some(authorization_header_with_scopes("read:twitter_handle")),
+            )
+            .await;
+        let body = res.json_body().await;
+        assert_eq!(
+            body["data"]["me"]["socialAccounts"][0]["handle"].as_str(),
+            Some("@urigo"),
+            "{body}"
+        );
+        let errors = body["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 1, "{body}");
+        assert_eq!(
+            errors[0]["extensions"]["affectedPath"].as_str(),
+            Some("me.birthday")
+        );
+    }
+
+    /// `... on Account` inside a union: each member's own rule decides
+    #[ntex::test]
+    async fn interface_fragment_in_a_union_is_fetched_for_the_members_that_allow_it() {
+        use crate::testkit::mock_subgraphs::mock_subgraphs;
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(mock_subgraphs(serde_json::json!({
+                "main": { "query": { "feed": [
+                    { "__typename": "Tw", "handle": "@tw" },
+                    { "__typename": "Gh", "handle": "gh" }
+                ] } }
+            })))
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(abstract_router_config())
+            .build()
+            .start()
+            .await;
+        let res = router
+            .send_graphql_request(
+                "{ feed { __typename ... on Account { handle } } }",
+                None,
+                Some(authorization_header_with_scopes("tw")),
+            )
+            .await;
+        let body = res.json_body().await;
+        assert_eq!(
+            body["data"]["feed"][0]["handle"].as_str(),
+            Some("@tw"),
+            "{body}"
+        );
+        assert!(body["data"]["feed"][1]["handle"].is_null(), "{body}");
+        assert_eq!(
+            body["errors"].as_array().map(|e| e.len()),
+            Some(1),
+            "{body}"
+        );
+    }
+
+    /// `... on Node` inside a `Viewer`: the interface's own type rule doesn't apply
+    #[ntex::test]
+    async fn interface_type_rule_skips_a_fragment_inside_an_object() {
+        use crate::testkit::mock_subgraphs::mock_subgraphs;
+        use sonic_rs::JsonValueTrait;
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(mock_subgraphs(serde_json::json!({
+                "main": { "query": {
+                    "viewer": { "__typename": "Viewer", "id": "v1", "name": "Ann" }
+                } }
+            })))
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(abstract_router_config())
+            .build()
+            .start()
+            .await;
+        let res = router
+            .send_graphql_request("{ viewer { name ... on Node { id } } }", None, None)
+            .await;
+        let body = res.json_body().await;
+        assert_eq!(body["data"]["viewer"]["id"].as_str(), Some("v1"), "{body}");
+        assert!(body.get("errors").is_none(), "{body}");
+    }
 }

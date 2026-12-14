@@ -257,12 +257,10 @@ impl<'exec> DocContext<'exec> {
             let w = self.set(sels, parent, visitor)?;
             return Ok(self.stop_at_defer(w, deferred));
         };
-        let decision = visitor(&Selection::Fragment(TypeConditionInfo {
-            type_condition: cond,
-            parent_type_name: parent,
-        }));
         let sm = self.schema_metadata;
-        if matches!(decision, FilterDecision::Keep) && !sm.is_object_type(cond) {
+        // a fragment on an interface or union holds the fields of the object it turns out to be,
+        // with that object's rules, never the abstract type's own
+        if !sm.is_object_type(cond) {
             // `... on Node` inside a `Doc`: the fields are Doc's, with Doc's rules
             if sm.is_object_type(parent) {
                 let w = self.set(sels, parent, visitor)?;
@@ -292,6 +290,10 @@ impl<'exec> DocContext<'exec> {
                 return Ok(out);
             }
         }
+        let decision = visitor(&Selection::Fragment(TypeConditionInfo {
+            type_condition: cond,
+            parent_type_name: parent,
+        }));
         // one fragment segment between fields, the most specific type of the two
         let segment = match narrowed {
             Some(t) if !self.schema_metadata.is_object_type(cond) => t,

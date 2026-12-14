@@ -377,6 +377,8 @@ pub fn mask_fields(schema: &Schema, op: &Op, denied: Denied) -> Vec<bool> {
         denied,
         out: vec![false; op.fields.len()],
         kept: vec![false; op.fields.len()],
+        first: vec![(NONE, NONE, 0); op.sets.len()],
+        seen: FxMap::default(),
     };
     let root = if op.mutation {
         schema.mutation
@@ -385,7 +387,7 @@ pub fn mask_fields(schema: &Schema, op: &Op, denied: Denied) -> Vec<bool> {
     } else {
         schema.query
     };
-    m.set(op.root, root, false);
+    m.set(op.root, root, None, false);
     m.out.iter().zip(&m.kept).map(|(&o, &k)| o && !k).collect()
 }
 
@@ -415,18 +417,35 @@ struct Mask<'a, 'o> {
     denied: Denied<'a>,
     out: Vec<bool>,
     kept: Vec<bool>,
+    /// What `set` said for (set, type, within, all out): a set is walked once per place it can
+    /// be, however many spreads lead there. `first` holds each set's first place (type, within,
+    /// all out + 2 * left, 4 when set), `seen` any other.
+    first: Vec<(TypeId, TypeId, u8)>,
+    seen: FxMap<(u32, TypeId, TypeId, bool), bool>,
 }
 
 impl Mask<'_, '_> {
     /// Whether anything of `set` (on type `ty`) is left; `all_out` when a fragment above was
-    /// denied
-    fn set(&mut self, set: u32, ty: TypeId, all_out: bool) -> bool {
+    /// denied. On an abstract `ty`, `within` is the abstract type around it: the objects it can
+    /// be are those of both.
+    fn set(&mut self, set: u32, ty: TypeId, within: Option<TypeId>, all_out: bool) -> bool {
+        let within_id = within.unwrap_or(NONE);
+        let (fty, fwithin, fbits) = self.first[set as usize];
+        let first = fbits == 0;
+        if !first {
+            if fty == ty && fwithin == within_id && (fbits & 1 == 1) == all_out {
+                return fbits & 2 != 0;
+            }
+            if let Some(&left) = self.seen.get(&(set, ty, within_id, all_out)) {
+                return left;
+            }
+        }
         let (s, op) = (self.schema, self.op);
         let mut left = false;
         for &sel in op.set(set) {
             let (cond, inner) = match sel {
                 Sel::Field(fid) => {
-                    left |= self.field(fid, ty, all_out);
+                    left |= self.field(fid, ty, within, all_out);
                     continue;
                 }
                 Sel::Inline(i) => {
@@ -439,24 +458,58 @@ impl Mask<'_, '_> {
                 }
             };
             let on = cond.and_then(|c| s.type_by_name(op.text(c))).unwrap_or(ty);
-            let out = all_out || (self.denied)(s.type_name(on), None);
-            left |= self.set(inner, on, out);
+            left |= self.fragment(inner, on, ty, within, all_out);
+        }
+        if first {
+            self.first[set as usize] = (ty, within_id, 4 | 2 * left as u8 | all_out as u8);
+        } else {
+            self.seen.insert((set, ty, within_id, all_out), left);
         }
         left
     }
 
+    /// A fragment on `on` inside `ty`. One on an interface or union holds the fields of the
+    /// object it turns out to be, with that object's rules: inside an object it's that object,
+    /// inside another abstract type it's any object of both.
+    #[inline(always)]
+    fn fragment(
+        &mut self,
+        set: u32,
+        on: TypeId,
+        ty: TypeId,
+        within: Option<TypeId>,
+        all_out: bool,
+    ) -> bool {
+        let s = self.schema;
+        if !s.is_abstract(on) {
+            let out = all_out || (self.denied)(s.type_name(on), None);
+            return self.set(set, on, None, out);
+        }
+        if s.is_object(ty) {
+            return self.set(set, ty, None, all_out);
+        }
+        if on == ty {
+            return self.set(set, ty, within, all_out);
+        }
+        let out = all_out
+            || ((self.denied)(s.type_name(on), None) && self.type_denied_on_every_object(on, ty));
+        self.set(set, on, Some(ty), out)
+    }
+
     /// Whether field `fid` on `ty` is left
-    fn field(&mut self, fid: u32, ty: TypeId, all_out: bool) -> bool {
+    fn field(&mut self, fid: u32, ty: TypeId, within: Option<TypeId>, all_out: bool) -> bool {
         let (s, op) = (self.schema, self.op);
         let f = &op.fields[fid as usize];
-        let parent = s.type_name(ty);
+        let name = op.text(f.name_span);
         let ret = s.field(ty, f.name).map(|fd| s.fields[fd as usize].ret);
-        let mut out = all_out
-            || (self.denied)(parent, None)
-            || (self.denied)(parent, Some(op.text(f.name_span)))
-            || ret.is_some_and(|r| (self.denied)(s.type_name(r), None));
+        let mut out = all_out || self.field_denied(ty, name, ret);
+        // composition gives an interface field the rules of every implementation, so it's only
+        // when the interface denies it that one of the objects may still allow it
+        if out && !all_out && s.is_abstract(ty) {
+            out = self.denied_on_every_object(ty, within, f.name, name);
+        }
         if let (false, Some(r)) = (out, ret) {
-            out = f.set != NONE && !self.set(f.set, r, false);
+            out = f.set != NONE && !self.set(f.set, r, None, false);
         }
         if out {
             self.out[fid as usize] = true;
@@ -464,5 +517,55 @@ impl Mask<'_, '_> {
             self.kept[fid as usize] = true;
         }
         !out
+    }
+
+    /// Whether field `name` on `ty` (returning `ret`) is denied: the type, the field or the type
+    /// it returns
+    #[inline(always)]
+    fn field_denied(&self, ty: TypeId, name: &str, ret: Option<TypeId>) -> bool {
+        let s = self.schema;
+        let parent = s.type_name(ty);
+        (self.denied)(parent, None)
+            || (self.denied)(parent, Some(name))
+            || ret.is_some_and(|r| (self.denied)(s.type_name(r), None))
+    }
+
+    /// Whether every object type `on` can be inside `within` is denied
+    #[cold]
+    #[inline(never)]
+    fn type_denied_on_every_object(&self, on: TypeId, within: TypeId) -> bool {
+        let s = self.schema;
+        self.all_objects(on, Some(within), |t| (self.denied)(s.type_name(t), None))
+    }
+
+    /// Whether field `name` is denied on every object type `ty` can be inside `within`
+    #[cold]
+    #[inline(never)]
+    fn denied_on_every_object(
+        &self,
+        ty: TypeId,
+        within: Option<TypeId>,
+        id: u32,
+        name: &str,
+    ) -> bool {
+        let s = self.schema;
+        self.all_objects(ty, within, |t| {
+            let r = s.field(t, id).map(|fd| s.fields[fd as usize].ret);
+            self.field_denied(t, name, r)
+        })
+    }
+
+    /// Whether `pred` holds for every object type `ty` can be inside `within` (true for none)
+    fn all_objects(
+        &self,
+        ty: TypeId,
+        within: Option<TypeId>,
+        pred: impl Fn(TypeId) -> bool,
+    ) -> bool {
+        let s = self.schema;
+        s.possible_all(ty)
+            .iter()
+            .filter(|t| within.is_none_or(|w| s.possible_all(w).contains(t)))
+            .all(|&t| pred(t))
     }
 }
