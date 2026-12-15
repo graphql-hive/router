@@ -168,6 +168,13 @@ impl Selection {
         group(&self.0)
     }
 
+    pub(crate) fn has_group(&self) -> bool {
+        matches!(
+            self.0,
+            Expr::Fields(_) | Expr::Object(_) | Expr::Path(_, _, Some(_))
+        )
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         matches!(&self.0, Expr::Fields(fields) if fields.is_empty())
     }

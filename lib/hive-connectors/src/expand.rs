@@ -181,9 +181,6 @@ impl Service<'_> {
     fn build(&mut self, connector: &Connector) -> Result<(), String> {
         let source = self.source;
         let parent = connector.position.type_name.as_str();
-        let is_root = [&source.query, &source.mutation, &source.subscription]
-            .into_iter()
-            .any(|root| root.as_deref() == Some(parent));
         let output = if let Some(field_name) = &connector.position.field_name {
             let field = source.lookup_field(parent, field_name).map_err(|_| {
                 format!(
@@ -219,29 +216,20 @@ impl Service<'_> {
                 self.add_provides(parent, field, coverage);
             }
         }
-        let entry = if connector.entity {
-            Some(output)
-        } else if !is_root {
-            Some(parent)
-        } else {
-            None
-        };
-        if let Some(entry) = entry {
-            let paths = input_paths(source, connector);
-            if connector.position.field_name.is_none() {
-                self.metadata.batch_key = paths
-                    .iter()
-                    .filter(|path| path.variable == "batch")
-                    .map(|path| path.path.clone())
-                    .collect();
+        let defaults = connector
+            .source
+            .as_ref()
+            .and_then(|name| source.sources.get(name))
+            .map(|s| &s.http);
+        let paths = connector
+            .request_selections(defaults, true)
+            .flat_map(Selection::variable_paths);
+        if let Some((entry, variable, required)) = connector.entity_entry(source, paths) {
+            if variable == "batch" {
+                self.metadata.batch_key = required.iter().map(|path| path.path.clone()).collect();
             }
-            let required = paths.iter().filter(|path| match path.variable.as_str() {
-                "args" => connector.entity,
-                "this" | "batch" => !connector.entity,
-                _ => false,
-            });
-            let mut fields = FieldSet::from_paths(required)?;
-            if !connector.entity {
+            let mut fields = FieldSet::from_paths(required.iter())?;
+            if variable != "args" {
                 if let Some(field) = &connector.position.field_name {
                     if let Some(requires) = &source.lookup_field(parent, field)?.requires {
                         fields.extend_selection(&mut requires.as_str(), 0)?;
@@ -249,7 +237,7 @@ impl Service<'_> {
                 }
             }
             if fields.0.is_empty() {
-                if source.version != ConnectVersion::V0_4 || connector.entity {
+                if source.version != ConnectVersion::V0_4 || variable == "args" {
                     return Err("entity connector has no statically known key fields".into());
                 }
                 fields.insert(&["__typename".into()]);
@@ -488,16 +476,40 @@ impl Service<'_> {
     }
 }
 
-fn input_paths(graph: &SubgraphSchema, connector: &Connector) -> BTreeSet<VariablePath> {
-    let source = connector
-        .source
-        .as_ref()
-        .and_then(|name| graph.sources.get(name))
-        .map(|source| &source.http);
-    connector
-        .request_selections(source, true)
-        .flat_map(Selection::variable_paths)
-        .collect()
+impl Connector {
+    pub(crate) fn entity_entry<'a>(
+        &'a self,
+        schema: &'a SubgraphSchema,
+        paths: impl Iterator<Item = VariablePath>,
+    ) -> Option<(&'a str, &'static str, BTreeSet<VariablePath>)> {
+        let parent = self.position.type_name.as_str();
+        let (entry, mut variable) = match &self.position.field_name {
+            Some(name) if self.entity => {
+                let field = schema.lookup_field(parent, name).ok()?;
+                (split_type_ref(&field.ty).0, "args")
+            }
+            Some(_)
+                if [&schema.query, &schema.mutation, &schema.subscription]
+                    .into_iter()
+                    .any(|root| root.as_deref() == Some(parent)) =>
+            {
+                return None
+            }
+            _ => (parent, "this"),
+        };
+        let mut required = BTreeSet::new();
+        for path in paths {
+            if self.position.field_name.is_none() && path.variable == "batch" && variable != "batch"
+            {
+                variable = "batch";
+                required.clear();
+            }
+            if path.variable == variable {
+                required.insert(path);
+            }
+        }
+        Some((entry, variable, required))
+    }
 }
 
 pub(crate) fn output_items<'a>(shape: &'a OutputShape, items: &mut Vec<&'a OutputShape>) {
@@ -514,7 +526,25 @@ pub(crate) fn output_items<'a>(shape: &'a OutputShape, items: &mut Vec<&'a Outpu
 }
 
 impl SubgraphSchema {
-    fn lookup_field(&self, ty: &str, field: &str) -> Result<&Field, String> {
+    pub(crate) fn kind(&self, name: &str) -> Option<TypeKind> {
+        match name {
+            "String" | "Boolean" | "Int" | "Float" | "ID" => Some(TypeKind::Scalar),
+            _ => self.types.get(name).map(|ty| ty.kind),
+        }
+    }
+
+    pub(crate) fn concrete_types<'a>(&'a self, name: &'a str) -> Vec<&'a str> {
+        match self.types.get(name) {
+            Some(ty) if ty.kind == TypeKind::Union => {
+                ty.members.iter().map(String::as_str).collect()
+            }
+            Some(ty) if ty.kind == TypeKind::Interface => self.implementers(name).collect(),
+            Some(ty) if ty.kind == TypeKind::Object => vec![name],
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn lookup_field(&self, ty: &str, field: &str) -> Result<&Field, String> {
         self.types
             .get(ty)
             .filter(|def| matches!(def.kind, TypeKind::Object | TypeKind::Interface))
@@ -522,7 +552,7 @@ impl SubgraphSchema {
             .ok_or_else(|| format!("unknown field {ty}.{field}"))
     }
 
-    pub(crate) fn implementers<'a>(&'a self, interface: &'a str) -> impl Iterator<Item = &'a str> {
+    fn implementers<'a>(&'a self, interface: &'a str) -> impl Iterator<Item = &'a str> {
         let is_interface = self
             .types
             .get(interface)
@@ -549,7 +579,7 @@ impl Field {
 }
 
 impl TypeDefinition {
-    fn is_composite(&self) -> bool {
+    pub(crate) fn is_composite(&self) -> bool {
         matches!(
             self.kind,
             TypeKind::Object | TypeKind::Interface | TypeKind::Union
