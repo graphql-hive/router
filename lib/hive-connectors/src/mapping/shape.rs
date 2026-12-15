@@ -58,12 +58,7 @@ impl VariablePath {
 impl Selection {
     /// Analyzes selected output fields, list methods, and distinct `->match` branches.
     pub fn output_shape(&self) -> OutputShape {
-        shape(
-            &self.0,
-            &OutputShape::Unknown,
-            &OutputShape::Unknown,
-            &mut Vec::new(),
-        )
+        self.shape_with_variables(Vec::new(), false)
     }
 
     /// Collects the paths that this selection may read from its external variables.
@@ -91,7 +86,7 @@ impl Selection {
 
     pub(crate) fn shape_with_variables(
         &self,
-        mut variables: Vec<(String, OutputShape)>,
+        variables: Vec<(String, OutputShape)>,
         early: bool,
     ) -> OutputShape {
         // v0.1 and v0.2 do not infer method results
@@ -100,7 +95,16 @@ impl Selection {
         {
             return Unknown;
         }
-        shape(&self.0, &Unknown, &Unknown, &mut variables)
+        let mut state = Shapes {
+            bindings: variables,
+            remaining: 10_000,
+        };
+        let result = shape(&self.0, &Unknown, &Unknown, &mut state);
+        if state.remaining == 0 {
+            Unknown
+        } else {
+            result
+        }
     }
 
     pub(crate) fn maps_from_variable(&self, path: &[String]) -> bool {
@@ -155,13 +159,14 @@ impl Selection {
                 return Unknown;
             };
             let mut result = Object(IndexMap::new());
+            let mut remaining = 10_000;
             for member in members {
                 let child = group(&member.value);
                 let fragment = match &member.name {
                     Some(name) => Object(IndexMap::from([(name.clone(), child)])),
                     None => child,
                 };
-                result = merge_shape(result, fragment);
+                result = merge_shape(result, fragment, &mut remaining);
             }
             result
         }
@@ -213,7 +218,29 @@ const EXTERNAL_VARIABLES: &[&str] = &[
     "args", "batch", "config", "context", "env", "request", "response", "status", "this",
 ];
 
+struct Shapes {
+    bindings: Vec<(String, OutputShape)>,
+    remaining: usize,
+}
+
 impl OutputShape {
+    // count the expanded tree, not just the syntax that produced it
+    pub(crate) fn charge(&self, remaining: &mut usize, depth: usize) -> bool {
+        if depth > super::MAX_DEPTH || *remaining == 0 {
+            *remaining = 0;
+            return false;
+        }
+        *remaining -= 1;
+        match self {
+            Object(fields) => fields
+                .values()
+                .all(|item| item.charge(remaining, depth + 1)),
+            Array(item) => item.charge(remaining, depth + 1),
+            OneOf(items) => items.iter().all(|item| item.charge(remaining, depth + 1)),
+            _ => true,
+        }
+    }
+
     fn alternatives(shapes: impl IntoIterator<Item = Self>) -> Self {
         let mut alternatives = Vec::new();
         for shape in shapes {
@@ -255,13 +282,11 @@ impl OutputShape {
     }
 }
 
-fn shape(
-    expr: &Expr,
-    at: &OutputShape,
-    dollar: &OutputShape,
-    locals: &mut Vec<(String, OutputShape)>,
-) -> OutputShape {
-    match expr {
+fn shape(expr: &Expr, at: &OutputShape, dollar: &OutputShape, locals: &mut Shapes) -> OutputShape {
+    if locals.remaining == 0 {
+        return Unknown;
+    }
+    let output = match expr {
         Expr::Literal(value) => match value {
             Value::Null => Null,
             Value::Bool(_) => Boolean,
@@ -295,12 +320,13 @@ fn shape(
             OutputShape::alternatives(result)
         }
         Expr::Path(head, steps, fields) => {
-            let start = locals.len();
+            let start = locals.bindings.len();
             let mut result = match head {
                 Head::At => at.clone(),
                 Head::Dollar => dollar.clone(),
                 Head::Key(key) => dollar.key(key),
                 Head::Variable(name) => locals
+                    .bindings
                     .iter()
                     .rev()
                     .find(|(var, _)| var == name)
@@ -323,7 +349,7 @@ fn shape(
                                         || result.clone(),
                                         |expr| shape(expr, &result, dollar, locals),
                                     );
-                                locals.push((name.clone(), assigned));
+                                locals.bindings.push((name.clone(), assigned));
                             }
                         }
                         result
@@ -337,21 +363,28 @@ fn shape(
                     ),
                     Step::UnknownMethod(_, _) => Unknown,
                 };
+                if !result.charge(&mut locals.remaining, 0) {
+                    break;
+                }
             }
             if let Some(fields) = fields {
                 result = selection_shape(fields, &result, locals);
             }
-            locals.truncate(start);
+            locals.bindings.truncate(start);
             result
         }
+    };
+    if output.charge(&mut locals.remaining, 0) {
+        output
+    } else {
+        Unknown
     }
 }
 
-fn selection_shape(
-    fields: &[Member],
-    at: &OutputShape,
-    locals: &mut Vec<(String, OutputShape)>,
-) -> OutputShape {
+fn selection_shape(fields: &[Member], at: &OutputShape, locals: &mut Shapes) -> OutputShape {
+    if locals.remaining == 0 {
+        return Unknown;
+    }
     match at {
         Array(item) => Array(Box::new(selection_shape(fields, item, locals))),
         OneOf(shapes) => {
@@ -366,7 +399,7 @@ fn object_shape(
     fields: &[Member],
     at: &OutputShape,
     dollar: &OutputShape,
-    locals: &mut Vec<(String, OutputShape)>,
+    locals: &mut Shapes,
 ) -> OutputShape {
     let mut result = Object(IndexMap::new());
     for member in fields {
@@ -376,12 +409,15 @@ fn object_shape(
             Some(_) => continue,
             None => value,
         };
-        result = merge_shape(result, fragment);
+        result = merge_shape(result, fragment, &mut locals.remaining);
+        if locals.remaining == 0 {
+            return Unknown;
+        }
     }
     result
 }
 
-fn merge_shape(left: OutputShape, right: OutputShape) -> OutputShape {
+fn merge_shape(left: OutputShape, right: OutputShape, remaining: &mut usize) -> OutputShape {
     match (left, right) {
         (Null, _) | (_, Null) => Null,
         (left, Missing) | (Missing, left) | (left, Unknown) | (Unknown, left) => left,
@@ -389,24 +425,28 @@ fn merge_shape(left: OutputShape, right: OutputShape) -> OutputShape {
             // shortcut: drop coverage above 64 combinations, preserve common fields if real mappings hit the cap.
             Unknown
         }
-        (OneOf(items), right) => OutputShape::alternatives(
-            items
-                .into_iter()
-                .map(|item| merge_shape(item, right.clone())),
-        ),
-        (left, OneOf(items)) => OutputShape::alternatives(
-            items
-                .into_iter()
-                .map(|item| merge_shape(left.clone(), item)),
-        ),
+        (OneOf(items), right) => OutputShape::alternatives(items.into_iter().map(|item| {
+            if right.charge(remaining, 0) {
+                merge_shape(item, right.clone(), remaining)
+            } else {
+                Unknown
+            }
+        })),
+        (left, OneOf(items)) => OutputShape::alternatives(items.into_iter().map(|item| {
+            if left.charge(remaining, 0) {
+                merge_shape(left.clone(), item, remaining)
+            } else {
+                Unknown
+            }
+        })),
         (Object(mut a), Object(b)) => {
             for (key, value) in b {
                 let slot = a.entry(key).or_insert(Missing);
-                *slot = merge_shape(std::mem::replace(slot, Missing), value);
+                *slot = merge_shape(std::mem::replace(slot, Missing), value, remaining);
             }
             Object(a)
         }
-        (Array(a), Array(b)) => Array(Box::new(merge_shape(*a, *b))),
+        (Array(a), Array(b)) => Array(Box::new(merge_shape(*a, *b, remaining))),
         (_, right) => right,
     }
 }
@@ -416,7 +456,7 @@ fn method_shape(
     args: &[Expr],
     at: OutputShape,
     dollar: &OutputShape,
-    locals: &mut Vec<(String, OutputShape)>,
+    locals: &mut Shapes,
 ) -> OutputShape {
     use Method::*;
     match method {

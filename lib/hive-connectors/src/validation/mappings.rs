@@ -214,6 +214,7 @@ impl Context<'_> {
         });
         let mut current = shape;
         let mut ty = parent.unwrap_or_default();
+        let mut depth = 0;
         for (index, key) in path.path.iter().enumerate() {
             while let Array(_) | OneOf(_) = current {
                 current = match current {
@@ -272,7 +273,16 @@ impl Context<'_> {
                         }
                         &def.fields.get(key).ok_or_else(invalid)?.ty
                     };
-                    ty = split_type_ref(reference).0;
+                    let (target, wrappers) = split_type_ref(reference);
+                    depth += 1 + wrappers.count();
+                    if depth > crate::mapping::MAX_DEPTH {
+                        return Err(Diagnostic::new(
+                            code,
+                            argument,
+                            "input path exceeds the depth limit",
+                        ));
+                    }
+                    ty = target;
                     self.type_shape(reference)
                 }
                 _ => return Err(invalid()),
