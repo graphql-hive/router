@@ -101,15 +101,19 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     /// class every sub-selection of the fields with that key, fragments included.
     pub(super) fn client_classes(&mut self) {
         let mut intro = Vec::new();
-        self.collect_introspection_keys(self.op.root, &mut intro);
+        // a fragment is walked once per pass: its keys are in already the next time
+        let mut seen = vec![0u32; self.op.frags.len()];
+        self.collect_introspection_keys(self.op.root, &mut intro, &mut seen);
+        let mut pass = 1;
         let root = self.new_class();
         self.set_lists.insert(vec![self.op.root], root);
         let mut work = vec![(root, vec![self.op.root])];
         let mut flat: Vec<(u32, u32)> = Vec::new();
         while let Some((c, sets)) = work.pop() {
             flat.clear();
+            pass += 1;
             for &set in &sets {
-                self.flatten(set, &mut flat);
+                self.flatten(set, &mut flat, &mut seen, pass);
             }
             // key -> its child sets, in the order seen
             let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
@@ -154,8 +158,14 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         self.p.root_ty()
     }
 
-    /// The keys of the root's `__schema` and `__type` fields, fragments opened
-    pub(super) fn collect_introspection_keys(&self, set: u32, out: &mut Vec<u32>) {
+    /// The keys of the root's `__schema` and `__type` fields, fragments opened (each once:
+    /// `seen` 1 when walked)
+    pub(super) fn collect_introspection_keys(
+        &self,
+        set: u32,
+        out: &mut Vec<u32>,
+        seen: &mut [u32],
+    ) {
         let op = self.op;
         for &sel in op.set(set) {
             match sel {
@@ -165,17 +175,29 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         out.push(f.key);
                     }
                 }
-                Sel::Inline(i) => self.collect_introspection_keys(op.inlines[i as usize].set, out),
+                Sel::Inline(i) => {
+                    self.collect_introspection_keys(op.inlines[i as usize].set, out, seen)
+                }
                 Sel::Spread(sp) => {
                     let frag = op.spreads[sp as usize].frag;
-                    self.collect_introspection_keys(op.frags[frag as usize].set, out)
+                    if std::mem::replace(&mut seen[frag as usize], 1) == 0 {
+                        self.collect_introspection_keys(op.frags[frag as usize].set, out, seen)
+                    }
                 }
             }
         }
     }
 
     /// Every (key, sub-selection set) of `set`, fragments opened, type conditions ignored.
-    pub(super) fn flatten(&mut self, set: u32, out: &mut Vec<(u32, u32)>) {
+    /// A fragment is opened once per `pass` (`seen` has the pass it was last opened in): a
+    /// second time adds pairs `out` has already.
+    pub(super) fn flatten(
+        &mut self,
+        set: u32,
+        out: &mut Vec<(u32, u32)>,
+        seen: &mut [u32],
+        pass: u32,
+    ) {
         let op = self.op;
         for &sel in op.set(set) {
             match sel {
@@ -190,10 +212,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     };
                     out.push((k, child));
                 }
-                Sel::Inline(i) => self.flatten(op.inlines[i as usize].set, out),
+                Sel::Inline(i) => self.flatten(op.inlines[i as usize].set, out, seen, pass),
                 Sel::Spread(sp) => {
                     let frag = op.spreads[sp as usize].frag;
-                    self.flatten(op.frags[frag as usize].set, out)
+                    if std::mem::replace(&mut seen[frag as usize], pass) != pass {
+                        self.flatten(op.frags[frag as usize].set, out, seen, pass)
+                    }
                 }
             }
         }

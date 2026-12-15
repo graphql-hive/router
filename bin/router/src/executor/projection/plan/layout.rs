@@ -143,6 +143,8 @@ struct Part {
 pub(crate) struct LayoutBufs {
     /// (field, condition, type set) per place
     occ: Vec<(u32, u32, u32)>,
+    /// (fragment, condition, type set) of the spreads walked so far
+    spreads: graphql_tools::lex::FxMap<(u32, u32, u32), ()>,
     /// entries, and (place, entry) to put them in place order
     ents: Vec<Option<FieldLayout>>,
     placed: Vec<(u32, u32)>,
@@ -239,8 +241,18 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         id
     }
 
-    /// The fields of `group`, in document order: (field, condition, type set).
-    fn collect(&mut self, set: u32, cond: u32, tset: u32, out: &mut Vec<(u32, u32, u32)>) {
+    /// The fields of `group`, in document order: (field, condition, type set). A fragment
+    /// spread again under the same condition and types adds nothing new (its fields are all
+    /// in place already, first), so it's walked once: `spreads` has the ones walked. Without
+    /// that, fragments that spread the next one twice grow the walk 2^depth.
+    fn collect(
+        &mut self,
+        set: u32,
+        cond: u32,
+        tset: u32,
+        out: &mut Vec<(u32, u32, u32)>,
+        spreads: &mut graphql_tools::lex::FxMap<(u32, u32, u32), ()>,
+    ) {
         let op = self.op;
         for &sel in op.set(set) {
             match sel {
@@ -268,7 +280,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                     if self.has_defer {
                         c = self.defer_block(i, inl.dirs, c, ts);
                     }
-                    self.collect(inl.set, c, ts, out);
+                    self.collect(inl.set, c, ts, out, spreads);
                 }
                 Sel::Spread(sp) => {
                     let spread = &op.spreads[sp as usize];
@@ -283,9 +295,12 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         continue;
                     }
                     if self.has_defer {
+                        // each `@defer` spread is a block of its own: walk them all
                         c = self.defer_block(sp | SPREAD, dirs, c, ts);
+                    } else if spreads.insert((spread.frag, c, ts), ()).is_some() {
+                        continue;
                     }
-                    self.collect(frag.set, c, ts, out);
+                    self.collect(frag.set, c, ts, out, spreads);
                 }
             }
         }
@@ -314,6 +329,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         let mut lb = self.layout_bufs.pop().unwrap_or_default();
         let LayoutBufs {
             occ,
+            spreads,
             ents,
             placed,
             places,
@@ -323,9 +339,10 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             words,
         } = &mut *lb;
         occ.clear();
+        spreads.clear();
         for i in 0..self.group_list[group as usize].len() {
             let (set, cond) = self.group_list[group as usize][i];
-            self.collect(set, cond, 0, occ);
+            self.collect(set, cond, 0, occ, spreads);
         }
         let anchors = std::mem::take(&mut self.anchors).into_boxed_slice();
         let id = self.layouts.len() as u32;

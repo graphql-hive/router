@@ -1120,3 +1120,36 @@ fn has_defer_reads_tokens() {
     assert!(!print::has_defer("@tag(name: \"@defer\")"));
     assert_eq!(print::no_defer("@ tag @ defer @x"), " @ tag @x");
 }
+
+#[test]
+fn fragments_spread_twice_per_level_compile_in_linear_time() {
+    // each fragment spreads the next twice: 2^24 places if the program walked every spread
+    // (the test-only checker does, so it's left out here)
+    let mut q = String::from("{me{...F0}}");
+    for i in 0..24 {
+        q.push_str(&format!(
+            " fragment F{i} on User{{...F{n} ...F{n}}}",
+            n = i + 1
+        ));
+    }
+    q.push_str(" fragment F24 on User{name}");
+    let q: &'static str = Box::leak(q.into_boxed_str());
+    let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let o = op::parse(q, &s).unwrap();
+    let p = plan::plan_with(&s, &o, false);
+    let reqs = print::requests(&p);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].text, "{me{name}}");
+    let start = std::time::Instant::now();
+    let program = crate::fast_exec::program::build(&s, &p, &reqs);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        program.layouts.iter().map(|l| l.entries.len()).max(),
+        Some(1)
+    );
+}
