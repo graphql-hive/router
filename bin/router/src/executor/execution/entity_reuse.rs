@@ -2,7 +2,7 @@
 //! (`traffic_shaping.entity_reuse`).
 
 use crate::executor::execution::plan::OperationRun;
-use crate::executor::projection::request::mix_cell;
+use crate::executor::projection::request::{named_seed, rep_by_name};
 use crate::executor::response::storage::Cell;
 use crate::fast_exec::program::{Alias, Reuse};
 
@@ -26,21 +26,14 @@ impl OperationRun<'_, '_> {
                 if !complete {
                     continue;
                 }
-                let name = self.typename(first, source.typename);
-                let r = match name {
-                    Some(n) => alias
-                        .reps
-                        .iter()
-                        .position(|r| r.names.iter().any(|t| &**t == n)),
-                    None => None,
-                };
-                let Some(r) = r else {
+                // the same start `collect` gives a target with this name
+                let Some((r, k)) = self
+                    .typename(first, source.typename)
+                    .and_then(|n| rep_by_name(&alias.reps, n))
+                else {
                     continue;
                 };
-                let tn = self.arena.cells[(first + source.typename as u32) as usize];
-                let Some(h) =
-                    self.fingerprint(&source.reps[r], first, mix_cell(&self.arena, r as u64, tn))
-                else {
+                let Some(h) = self.fingerprint(&source.reps[r], first, named_seed(r, k)) else {
                     continue;
                 };
                 self.buffers

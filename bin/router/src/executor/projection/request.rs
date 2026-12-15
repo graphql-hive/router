@@ -3,7 +3,7 @@
 
 use crate::executor::execution::plan::{write_cell_raw, OperationRun};
 use crate::executor::response::storage::{Arena, Cell};
-use crate::fast_exec::program::{Alias, RepresentationField, NO_FIELD};
+use crate::fast_exec::program::{Alias, RepresentationField, RepresentationTemplate, NO_FIELD};
 
 impl OperationRun<'_, '_> {
     /// Finds the entity targets of an alias and writes their representations into `body`,
@@ -36,28 +36,26 @@ impl OperationRun<'_, '_> {
                 continue;
             };
             let name = self.typename(first, typename);
-            let r = match name {
-                Some(n) => alias
-                    .reps
-                    .iter()
-                    .position(|r| r.names.iter().any(|t| &**t == n)),
-                None if alias.reps.len() == 1 => Some(0),
-                None => None,
-            };
-            let Some(r) = r else {
-                continue;
+            let (r, named) = match name.map(|n| rep_by_name(&alias.reps, n)) {
+                Some(Some((r, k))) => (r, Some(k)),
+                None if alias.reps.len() == 1 => (0, None),
+                _ => continue,
             };
             let rep = &alias.reps[r];
             if !self.conditions_met(&rep.when) {
                 continue; // everything its type is asked here is switched off
             }
             // a duplicate is found by a hash of its cells, before writing anything
-            let tn = match typename {
-                NO_FIELD => Cell::Missing,
-                t => self.arena.cells[(first + t as u32) as usize],
+            let seed = match (named, typename) {
+                (Some(k), _) => named_seed(r, k),
+                (None, NO_FIELD) => mix_cell(&self.arena, r as u64, Cell::Missing),
+                (None, t) => mix_cell(
+                    &self.arena,
+                    r as u64,
+                    self.arena.cells[(first + t as u32) as usize],
+                ),
             };
-            let Some(h) = self.fingerprint(&rep.fields, first, mix_cell(&self.arena, r as u64, tn))
-            else {
+            let Some(h) = self.fingerprint(&rep.fields, first, seed) else {
                 continue;
             };
             if let Some(reuse) = reuse {
@@ -269,6 +267,23 @@ impl OperationRun<'_, '_> {
             cell => Some(mix_cell(&self.arena, h, cell)),
         }
     }
+}
+
+/// The rep for the type whose name is `n` (its raw JSON, quotes and all), and which of the
+/// rep's names that is
+#[inline]
+pub(crate) fn rep_by_name(reps: &[RepresentationTemplate], n: &[u8]) -> Option<(usize, usize)> {
+    reps.iter()
+        .enumerate()
+        .find_map(|(r, rep)| Some((r, rep.names.iter().position(|t| &**t == n)?)))
+}
+
+/// Where the fingerprint of an entity starts when its `__typename` is name `k` of rep `r`: those
+/// bytes are known, so they aren't hashed for every entity. `1 << 63` keeps it apart from what
+/// `mix_cell` mixes in for a cell (small tags, or keyed hashes nobody can aim at it)
+#[inline]
+pub(crate) fn named_seed(r: usize, k: usize) -> u64 {
+    mix(r as u64, 1 << 63 | k as u64)
 }
 
 #[inline]
