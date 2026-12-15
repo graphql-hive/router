@@ -7,30 +7,44 @@ use super::{Coalesce, Expr, Head, Member, Method, Selection, Step};
 /// The statically known part of the JSON result. `Unknown` never implies additional
 /// object fields. An unknown input collection is typed against the schema during expansion.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum OutputShape {
+pub enum OutputShape {
+    /// The result depends on an input of unknown shape.
     Unknown,
+    /// The selection produces no value.
     Missing,
+    /// The result is JSON null.
     Null,
+    /// The result is a boolean.
     Boolean,
+    /// The result is an integer.
     Integer,
+    /// The result is a number that need not be integral.
     Number,
+    /// The result is a string whose value is unknown.
     Text,
+    /// The result is a known string.
     StringLiteral(String),
+    /// An array with the given item shape.
     Array(Box<Self>),
+    /// An object with the given field shapes.
     Object(BTreeMap<String, Self>),
+    /// The possible shapes of alternative results.
     OneOf(Vec<Self>),
 }
 
 /// The properties read from a named Connector variable, without its `$` prefix.
 /// An empty path reads the whole variable; dynamic reads stop at the known prefix.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct VariablePath {
-    pub(crate) variable: String,
-    pub(crate) path: Vec<String>,
+pub struct VariablePath {
+    /// The variable name without the leading `$`.
+    pub variable: String,
+    /// The statically known property names, starting at the variable.
+    pub path: Vec<String>,
 }
 
 impl VariablePath {
-    pub(crate) fn unnamed_header_namespace(&self) -> Option<&'static str> {
+    /// Identifies reads of all request or response headers without a specific header name.
+    pub fn unnamed_header_namespace(&self) -> Option<&'static str> {
         match (self.variable.as_str(), self.path.as_slice()) {
             ("request", [key]) if key == "headers" => Some("request"),
             ("response", [key]) if key == "headers" => Some("response"),
@@ -41,7 +55,7 @@ impl VariablePath {
 
 impl Selection {
     /// Analyzes selected output fields, list methods, and distinct `->match` branches.
-    pub(crate) fn output_shape(&self) -> OutputShape {
+    pub fn output_shape(&self) -> OutputShape {
         shape(
             &self.0,
             &OutputShape::Unknown,
@@ -51,7 +65,7 @@ impl Selection {
     }
 
     /// Collects the paths that this selection may read from its external variables.
-    pub(crate) fn variable_paths(&self) -> BTreeSet<VariablePath> {
+    pub fn variable_paths(&self) -> BTreeSet<VariablePath> {
         let mut reads = Reads::default();
         let result = reads.expr(&self.0, &None, &None);
         reads.record(result);
