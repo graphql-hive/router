@@ -69,10 +69,6 @@ pub struct ClientRequestDetails<'exec> {
     /// Path parameters captured from the GraphQL endpoint pattern (e.g. `/{tenant}/graphql`)
     /// during URL routing. Exposed to VRL expressions as `.request.path_params`.
     pub path_params: PathParams<'exec>,
-    /// Plugins receive these details in hooks such as `on_graphql_analysis`. They must
-    /// access the context through `SharedRequestContext::for_plugin::<Hook>()` so each
-    /// hook's read and write limits apply. Exposing `update` and `read_lock` would bypass them.
-    pub(crate) request_context: SharedRequestContext,
 }
 
 // Trait for accessing read-only client request details.
@@ -143,7 +139,7 @@ impl ClientRequestDetailsView for ClientRequestDetails<'_> {
 }
 
 impl<'exec> MutableClientRequestDetails<'exec> {
-    pub fn freeze(self, request_context: SharedRequestContext) -> ClientRequestDetails<'exec> {
+    pub fn freeze(self) -> ClientRequestDetails<'exec> {
         ClientRequestDetails {
             method: self.method,
             url: self.url,
@@ -151,7 +147,6 @@ impl<'exec> MutableClientRequestDetails<'exec> {
             operation: self.operation,
             jwt: self.jwt,
             path_params: self.path_params,
-            request_context,
         }
     }
 }
