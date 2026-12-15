@@ -1,0 +1,135 @@
+use crate::{
+    mapping::OutputShape,
+    schema::{split_type_ref, TypeKind},
+    ConnectVersion, Connector, Diagnostic, SubgraphSchema,
+};
+
+impl SubgraphSchema {
+    pub(super) fn selection(
+        &self,
+        connector: &Connector,
+        seen: &mut Vec<(String, String)>,
+    ) -> Result<(), Diagnostic> {
+        let parent = connector.position.type_name.as_str();
+        let mut path = vec![parent];
+        let field = connector.position.field_name.as_deref();
+        let output = if let Some(name) = field {
+            let definition = self
+                .types
+                .get(parent)
+                .and_then(|ty| ty.fields.get(name))
+                .ok_or_else(|| Diagnostic::new("GRAPHQL_ERROR", "", "unknown connector field"))?;
+            seen.push((parent.into(), name.into()));
+            split_type_ref(&definition.ty).0
+        } else {
+            if self.kind(parent) != Some(TypeKind::Object) {
+                return Err(Diagnostic::new(
+                    "GRAPHQL_ERROR",
+                    "",
+                    "type connectors require an object type",
+                ));
+            }
+            parent
+        };
+        let shape = if self.version == ConnectVersion::V0_4 {
+            connector.selection.output_shape()
+        } else {
+            connector.selection.legacy_shape()
+        };
+        for member in self.concrete_types(output) {
+            if self.version != ConnectVersion::V0_4 && output != member {
+                continue;
+            }
+            self.walk_selection(member, &shape, &mut path, seen)?;
+        }
+        if field.is_some() && parent == output {
+            return Err(Diagnostic::new(
+                "CIRCULAR_REFERENCE",
+                "selection",
+                format!("connector returns its own parent type {parent}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn walk_selection<'a>(
+        &'a self,
+        parent: &'a str,
+        shape: &OutputShape,
+        path: &mut Vec<&'a str>,
+        seen: &mut Vec<(String, String)>,
+    ) -> Result<(), Diagnostic> {
+        use OutputShape::*;
+        if let OneOf(choices) = shape {
+            let mut matched = false;
+            for choice in choices {
+                let start = seen.len();
+                let depth = path.len();
+                if self.walk_selection(parent, choice, path, seen).is_ok() {
+                    matched = true;
+                } else {
+                    seen.truncate(start);
+                    path.truncate(depth);
+                }
+            }
+            return if matched {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    "GRAPHQL_ERROR",
+                    "selection",
+                    format!("no selection alternative matches {parent}"),
+                ))
+            };
+        }
+        let Object(fields) = shape else { return Ok(()) };
+        let legacy = self.version != ConnectVersion::V0_4;
+        path.push(parent);
+        for (name, child) in fields {
+            if name == "__typename" {
+                continue;
+            }
+            let problem = |code, message: &str| {
+                Diagnostic::new(code, "selection", format!("{parent}.{name} {message}"))
+            };
+            let field = self
+                .types
+                .get(parent)
+                .and_then(|ty| ty.fields.get(name))
+                .ok_or_else(|| problem("SELECTED_FIELD_NOT_FOUND", "is not declared"))?;
+            let target = split_type_ref(&field.ty).0;
+            let group = matches!(child, Object(_) | Array(_));
+            let object = self.kind(target) == Some(TypeKind::Object);
+            if (!legacy || group) && path.contains(&target) {
+                return Err(problem(
+                    "CIRCULAR_REFERENCE",
+                    "returns a type already selected on this path",
+                ));
+            }
+            if !field.arguments.is_empty() {
+                return Err(problem(
+                    "CONNECTORS_FIELD_WITH_ARGUMENTS",
+                    "has arguments and must have its own connector",
+                ));
+            }
+            seen.push((parent.into(), name.clone()));
+            if group && !object {
+                return Err(problem(
+                    "GROUP_SELECTION_IS_NOT_OBJECT",
+                    "is not an object and cannot have a group selection",
+                ));
+            }
+            if object && !group && legacy {
+                return Err(problem(
+                    "GROUP_SELECTION_REQUIRED_FOR_OBJECT",
+                    "is an object and requires a group selection",
+                ));
+            }
+            if group {
+                self.walk_selection(target, child, path, seen)?;
+            }
+        }
+        path.pop();
+        Ok(())
+    }
+}

@@ -20,7 +20,11 @@ impl Context<'_> {
         self.response(&source.errors, &source.is_success, errors);
     }
 
-    pub fn connect(&self, connector: &Connector, errors: &mut Vec<Diagnostic>) {
+    pub fn connect(
+        &self,
+        connector: &Connector,
+        errors: &mut Vec<Diagnostic>,
+    ) -> Result<(), Diagnostic> {
         let (paths, _) = connector.selection.validation_inputs();
         let mut variables = BTreeSet::new();
         for path in paths.iter() {
@@ -73,16 +77,14 @@ impl Context<'_> {
         }
         self.response(&connector.errors, &connector.is_success, errors);
         for path in paths {
-            if let Err(error) = self.variable(
+            self.variable(
                 &path,
                 "selection",
                 "INVALID_SELECTION",
                 &mut BTreeMap::new(),
-            ) {
-                errors.push(error);
-                break;
-            }
+            )?;
         }
+        Ok(())
     }
 
     fn template(&self, argument: &str, template: &StringTemplate, errors: &mut Vec<Diagnostic>) {

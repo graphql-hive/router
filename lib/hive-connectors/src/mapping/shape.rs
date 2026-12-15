@@ -81,6 +81,26 @@ impl Selection {
         shape(&self.0, &Unknown, &Unknown, &mut variables)
     }
 
+    pub(crate) fn legacy_shape(&self) -> OutputShape {
+        // legacy selection groups come from syntax, not the result of a method or literal
+        fn group(expr: &Expr) -> OutputShape {
+            let (Expr::Fields(members) | Expr::Path(_, _, Some(members))) = expr else {
+                return Unknown;
+            };
+            let mut result = Object(BTreeMap::new());
+            for member in members {
+                let child = group(&member.value);
+                let fragment = match &member.name {
+                    Some(name) => Object(BTreeMap::from([(name.clone(), child)])),
+                    None => child,
+                };
+                result = merge_shape(result, fragment);
+            }
+            result
+        }
+        group(&self.0)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         matches!(&self.0, Expr::Fields(fields) if fields.is_empty())
     }

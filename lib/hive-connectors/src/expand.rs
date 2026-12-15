@@ -533,7 +533,7 @@ impl SubgraphSchema {
             .ok_or_else(|| format!("unknown field {ty}.{field}"))
     }
 
-    fn implementers<'a>(&'a self, interface: &'a str) -> impl Iterator<Item = &'a str> {
+    pub(crate) fn implementers<'a>(&'a self, interface: &'a str) -> impl Iterator<Item = &'a str> {
         let is_interface = self
             .types
             .get(interface)
