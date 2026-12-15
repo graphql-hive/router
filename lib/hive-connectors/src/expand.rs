@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{
     mapping::{OutputShape, Selection, VariablePath},
-    ConnectVersion, Connector, Field, Key, SubgraphSchema, TypeDefinition, TypeKind,
+    schema::{split_type_ref, Field, Key, TypeDefinition, TypeKind},
+    ConnectVersion, Connector, SubgraphSchema,
 };
 
 #[cfg(test)]
@@ -39,7 +40,10 @@ pub struct ExpansionError {
 }
 
 /// Allocates unique graph identifiers and names across one supergraph expansion.
-#[derive(Default)]
+///
+/// `CONNECTOR_n` identifiers depend on processing order and are local to each consumer.
+/// Never correlate them across consumers. Use synthetic names or coordinates instead:
+/// their occurrence indices depend only on declaration order at the same position.
 pub struct Expansion {
     graph_ids: HashSet<String>,
     names: HashSet<String>,
@@ -181,9 +185,9 @@ impl Service<'_> {
             let field = source.lookup_field(parent, field_name)?;
             self.add_type(parent);
             for arg in field.arguments.values() {
-                self.add_type(inner_type_name(&arg.ty));
+                self.add_type(split_type_ref(&arg.ty).0);
             }
-            inner_type_name(&field.ty)
+            split_type_ref(&field.ty).0
         } else {
             parent
         };
@@ -285,7 +289,6 @@ impl Service<'_> {
             for field in ty.fields.values_mut().filter(|field| field.external) {
                 field.override_from = None;
                 field.override_label = None;
-                field.used_overridden = false;
                 field.provides = None;
             }
         }
@@ -332,7 +335,7 @@ impl Service<'_> {
         self.schema.types.insert(name.into(), ty);
         if def.kind == TypeKind::InputObject {
             for field in def.fields.values() {
-                self.add_type(inner_type_name(&field.ty));
+                self.add_type(split_type_ref(&field.ty).0);
             }
         }
     }
@@ -434,9 +437,9 @@ impl Service<'_> {
         }
         for (field, shapes) in fields {
             for arg in def.fields[&field].arguments.values() {
-                self.add_type(inner_type_name(&arg.ty));
+                self.add_type(split_type_ref(&arg.ty).0);
             }
-            let target = inner_type_name(&def.fields[&field].ty);
+            let target = split_type_ref(&def.fields[&field].ty).0;
             let children = self.add_output(target, &OutputShape::OneOf(shapes))?;
             coverage.fields.insert(field, children);
         }
@@ -467,7 +470,7 @@ impl Service<'_> {
                 continue;
             }
             let field = self.source.lookup_field(ty, name)?;
-            let target = inner_type_name(&field.ty);
+            let target = split_type_ref(&field.ty).0;
             let composite = self
                 .source
                 .types
@@ -556,10 +559,6 @@ impl TypeDefinition {
             TypeKind::Object | TypeKind::Interface | TypeKind::Union
         )
     }
-}
-
-fn inner_type_name(ty: &str) -> &str {
-    ty.trim_matches(|ch: char| matches!(ch, '[' | ']' | '!') || ch.is_ascii_whitespace())
 }
 
 #[derive(Default)]
