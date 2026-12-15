@@ -50,8 +50,12 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         }
         "#,
     );
-    let nested_compiled_plan =
-        compile_actual_subgraph_cost_plan(&nested_operation, &nested_supergraph_state);
+    let nested_compiled_plan = compile_actual_subgraph_cost_plan(
+        &nested_operation,
+        &nested_supergraph_state,
+        &Default::default(),
+        Default::default(),
+    );
     let nested_response: Value<'static> = sonic_rs::from_str(
         r#"{
             "products": [
@@ -99,8 +103,12 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         }
         "#,
     );
-    let entities_compiled_plan =
-        compile_actual_subgraph_cost_plan(&entities_operation, &entities_supergraph_state);
+    let entities_compiled_plan = compile_actual_subgraph_cost_plan(
+        &entities_operation,
+        &entities_supergraph_state,
+        &Default::default(),
+        Default::default(),
+    );
     let entities_response: Value<'static> = sonic_rs::from_str(
         r#"{
             "_entities": [
@@ -158,8 +166,12 @@ fn demand_control_benchmarks(c: &mut Criterion) {
         operation: normalized.operation,
         fragments: vec![],
     };
-    let batch_compiled_plan =
-        compile_actual_subgraph_cost_plan(&batch_operation, &batch_supergraph_state);
+    let batch_compiled_plan = compile_actual_subgraph_cost_plan(
+        &batch_operation,
+        &batch_supergraph_state,
+        &Default::default(),
+        Default::default(),
+    );
     let batch_response: Value<'static> = sonic_rs::from_str(
         r#"{
             "_e0": [
@@ -185,5 +197,109 @@ fn demand_control_benchmarks(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, demand_control_benchmarks);
+/// Compiling and evaluating the estimated cost of a planned operation
+fn estimated_cost_benchmarks(c: &mut Criterion) {
+    use hive_router::config::demand_control::DemandControlConfig;
+    use hive_router::executor::execution::plan::CoerceVariablesPayload;
+    use hive_router::pipeline::demand_control::formula::evaluate_formula_plan;
+    use hive_router::pipeline::demand_control::runtime::DemandControlRuntime;
+    use hive_router::query_planner::graph::PlannerOverrideContext;
+    use hive_router::query_planner::planner::Planner;
+    use hive_router::query_planner::utils::cancellation::CancellationToken;
+    use hive_router::telemetry::metrics::Metrics;
+    use std::sync::Arc;
+
+    let runtimes = ["sum", "max"].map(|abstract_types| {
+        let config: DemandControlConfig = serde_json::from_str(&format!(
+            r#"{{
+                "enabled": true,
+                "operation_cost": {{ "max": 1000000, "mode": "measure" }},
+                "subgraphs_budget": {{ "mode": "measure" }},
+                "default_list_size": {{ "all": 10 }},
+                "abstract_types": "{abstract_types}"
+            }}"#
+        ))
+        .unwrap();
+        let runtime =
+            DemandControlRuntime::from_config(Some(&config), Arc::new(Metrics::new(None))).unwrap();
+        (abstract_types, runtime)
+    });
+
+    let cases = [
+        (
+            "bench_operation",
+            "../../bench/supergraph.graphql",
+            "../../bench/operation.graphql",
+        ),
+        (
+            "abstract_fragments",
+            "../../e2e/fixtures/demand_control/basic_supergraph_schema.graphql",
+            "../../e2e/fixtures/demand_control/basic_fragments_query.graphql",
+        ),
+        (
+            "custom_costs",
+            "../../e2e/fixtures/demand_control/custom_cost_schema.graphql",
+            "../../e2e/fixtures/demand_control/custom_cost_query.graphql",
+        ),
+    ];
+
+    for (name, supergraph_path, operation_path) in cases {
+        let sdl = std::fs::read_to_string(supergraph_path).unwrap();
+        let planner =
+            Planner::new_from_supergraph(&parse_schema(&sdl), Default::default()).unwrap();
+        let supergraph_state = planner.supergraph();
+        let operation_text = std::fs::read_to_string(operation_path).unwrap();
+        let operation =
+            normalize_operation(supergraph_state, &parse_operation(&operation_text), None)
+                .unwrap()
+                .operation;
+        let query_plan = planner
+            .plan_from_normalized_operation(
+                &operation,
+                PlannerOverrideContext::default(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let variables = CoerceVariablesPayload {
+            variables_map: None,
+        };
+
+        for (abstract_types, runtime) in &runtimes {
+            c.bench_function(
+                &format!("demand_control/estimated/{abstract_types}/{name}/compile"),
+                |b| {
+                    b.iter(|| {
+                        black_box(runtime.compile_plan(
+                            black_box(&query_plan),
+                            black_box(&operation),
+                            "Query",
+                            black_box(supergraph_state),
+                        ))
+                    });
+                },
+            );
+
+            let formula_plan =
+                runtime.compile_plan(&query_plan, &operation, "Query", supergraph_state);
+            c.bench_function(
+                &format!("demand_control/estimated/{abstract_types}/{name}/evaluate"),
+                |b| {
+                    b.iter(|| {
+                        black_box(evaluate_formula_plan(
+                            black_box(&formula_plan),
+                            black_box(supergraph_state),
+                            black_box(&variables),
+                        ))
+                    });
+                },
+            );
+        }
+    }
+}
+
+criterion_group!(
+    benches,
+    demand_control_benchmarks,
+    estimated_cost_benchmarks
+);
 criterion_main!(benches);

@@ -1,0 +1,240 @@
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)
+  @link(url: "https://specs.apollo.dev/cost/v0.1", import: ["@cost", "@listSize"]) {
+  query: Query
+  mutation: Mutation
+}
+
+directive @cost(
+  weight: Int!
+) on ARGUMENT_DEFINITION | ENUM | FIELD_DEFINITION | INPUT_FIELD_DEFINITION | OBJECT | SCALAR
+
+directive @join__directive(
+  graphs: [join__Graph!]
+  name: String!
+  args: join__DirectiveArguments
+) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(
+  graph: join__Graph
+  requires: join__FieldSet
+  provides: join__FieldSet
+  type: String
+  external: Boolean
+  override: String
+  usedOverridden: Boolean
+  overrideLabel: String
+  contextArguments: [join__ContextArgument!]
+) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(
+  graph: join__Graph!
+  interface: String!
+) repeatable on OBJECT | INTERFACE
+
+directive @join__type(
+  graph: join__Graph!
+  key: join__FieldSet
+  extension: Boolean! = false
+  resolvable: Boolean! = true
+  isInterfaceObject: Boolean! = false
+) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(
+  graph: join__Graph!
+  member: String!
+) repeatable on UNION
+
+directive @link(
+  url: String
+  as: String
+  for: link__Purpose
+  import: [link__Import]
+) repeatable on SCHEMA
+
+directive @listSize(
+  assumedSize: Int
+  slicingArguments: [String!]
+  sizedFields: [String!]
+  requireOneSlicingArgument: Boolean = true
+) on FIELD_DEFINITION
+
+scalar join__DirectiveArguments
+
+scalar join__FieldSet
+
+scalar join__FieldValue
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+enum join__Graph {
+  MAIN @join__graph(name: "main", url: "http://localhost:4200/main")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  SECURITY
+  EXECUTION
+}
+
+type Query @join__type(graph: MAIN) {
+  messages: [Message!]! @listSize(assumedSize: 20)
+  channels: [Channel!]! @listSize(assumedSize: 20)
+  items(first: Int, last: Int): [Item!]!
+    @listSize(
+      slicingArguments: ["first", "last"]
+      assumedSize: 7
+      requireOneSlicingArgument: false
+    )
+  pagedItems(first: Int = 10): [Item!]!
+    @listSize(slicingArguments: ["first"], assumedSize: 7)
+  optionalPagedItems(first: Int = 10): [Item!]!
+    @listSize(
+      slicingArguments: ["first"]
+      assumedSize: 7
+      requireOneSlicingArgument: false
+    )
+  status: Status
+  name: String
+  find(filter: ItemFilter): Item
+  names(first: Int, last: Int): [String!]!
+    @listSize(slicingArguments: ["first", "last"], assumedSize: 20)
+  itemsByPage(page: Page): [Item!]!
+    @listSize(
+      slicingArguments: ["page.first"]
+      assumedSize: 7
+      requireOneSlicingArgument: false
+    )
+  itemsByIds(ids: [ID!]): [Item!]!
+    @listSize(
+      slicingArguments: ["ids"]
+      assumedSize: 50
+      requireOneSlicingArgument: false
+    )
+  node: Node
+  shape: Shape
+}
+
+type Mutation @join__type(graph: MAIN) {
+  createItem(name: String): Item
+}
+
+input ItemFilter @join__type(graph: MAIN) {
+  name: String
+}
+
+input Page @join__type(graph: MAIN) {
+  first: Int = 100
+}
+
+enum Status @join__type(graph: MAIN) {
+  ACTIVE @join__enumValue(graph: MAIN)
+  INACTIVE @join__enumValue(graph: MAIN)
+}
+
+type Item @join__type(graph: MAIN) {
+  id: ID!
+  name: String
+}
+
+type Message @join__type(graph: MAIN) {
+  id: ID!
+  payload: Payload
+}
+
+union Payload
+  @join__type(graph: MAIN)
+  @join__unionMember(graph: MAIN, member: "StoreCreated")
+  @join__unionMember(graph: MAIN, member: "StoreNameSet")
+  @join__unionMember(graph: MAIN, member: "StoreDeleted")
+= StoreCreated | StoreNameSet | StoreDeleted
+
+type StoreCreated @join__type(graph: MAIN) {
+  nameAllLocales: [LocalizedString!]! @listSize(assumedSize: 1)
+}
+
+type StoreNameSet @join__type(graph: MAIN) {
+  nameAllLocales: [LocalizedString!]! @listSize(assumedSize: 1)
+}
+
+type StoreDeleted @join__type(graph: MAIN) {
+  id: ID!
+}
+
+type LocalizedString @join__type(graph: MAIN) {
+  locale: String
+  value: String
+}
+
+type Channel @join__type(graph: MAIN) {
+  id: ID!
+  key: String
+  geoLocation: GeoJson
+}
+
+interface GeoJson @join__type(graph: MAIN) {
+  type: String!
+  bbox: String
+}
+
+type Point implements GeoJson
+  @join__implements(graph: MAIN, interface: "GeoJson")
+  @join__type(graph: MAIN) {
+  type: String!
+  coordinates: String
+  bbox: String @cost(weight: 5)
+}
+
+type Polygon implements GeoJson
+  @join__implements(graph: MAIN, interface: "GeoJson")
+  @join__type(graph: MAIN) {
+  type: String!
+  rings: String
+  bbox: String
+}
+
+interface Node @join__type(graph: MAIN) {
+  id: ID!
+  next: Node
+}
+
+type NodeA implements Node
+  @join__implements(graph: MAIN, interface: "Node")
+  @join__type(graph: MAIN) {
+  id: ID!
+  next: Node
+}
+
+type NodeB implements Node
+  @join__implements(graph: MAIN, interface: "Node")
+  @join__type(graph: MAIN) {
+  id: ID!
+  next: Node
+}
+
+interface Shape @join__type(graph: MAIN) {
+  area: String @cost(weight: 10)
+}
+
+type Square implements Shape
+  @join__implements(graph: MAIN, interface: "Shape")
+  @join__type(graph: MAIN) {
+  area: String @cost(weight: 1)
+}
+
+type Circle implements Shape
+  @join__implements(graph: MAIN, interface: "Shape")
+  @join__type(graph: MAIN) {
+  area: String @cost(weight: 10)
+}

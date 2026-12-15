@@ -12,7 +12,7 @@ use tracing::instrument;
 
 use crate::query_planner::{
     federation_spec::{
-        demand_control::{CostDirective, ListSizeDirective},
+        demand_control::{CostDirective, ListSizeDirective, SlicingPath},
         directives::{
             AuthenticatedDirective, ContextDirective, FederationDirective, InaccessibleDirective,
             JoinEnumValueDirective, JoinFieldDirective, JoinGraphDirective,
@@ -700,6 +700,16 @@ impl SupergraphState {
         let query_type = schema.query_type().name.as_str();
         let mutation_type = schema.mutation_type().map(|t| t.name.as_str());
         let subscription_type = schema.subscription_type().map(|t| t.name.as_str());
+        let input_objects: InputObjects = schema
+            .definitions
+            .iter()
+            .filter_map(|definition| match definition {
+                input::Definition::TypeDefinition(input::TypeDefinition::InputObject(
+                    input_object_type,
+                )) => Some((input_object_type.name.as_str(), input_object_type)),
+                _ => None,
+            })
+            .collect();
         let root_type_of = |name: &str| {
             if name == query_type {
                 Some(OperationKind::Query)
@@ -723,6 +733,7 @@ impl SupergraphState {
                             object_type,
                             root_type_of(&object_type.name),
                             &linked_specs,
+                            &input_objects,
                         )),
                     ))
                 }
@@ -733,6 +744,7 @@ impl SupergraphState {
                     SupergraphDefinition::Interface(Self::build_interface_type(
                         interface_type,
                         &linked_specs,
+                        &input_objects,
                     )),
                 )),
                 input::Definition::TypeDefinition(input::TypeDefinition::Enum(enum_type)) => {
@@ -853,6 +865,7 @@ impl SupergraphState {
     fn build_fields(
         fields: &[input::Field<'static, String>],
         linked_specs: &LinkedSpecifications,
+        input_objects: &InputObjects,
     ) -> HashMap<String, SupergraphField> {
         fields
             .iter()
@@ -875,7 +888,17 @@ impl SupergraphState {
                         )
                         .is_empty(),
                         cost: linked_specs.extract_cost_directive(&field.directives),
-                        list_size: linked_specs.extract_list_size_directive(&field.directives),
+                        list_size: linked_specs
+                            .extract_list_size_directive(&field.directives)
+                            .map(|mut list_size| {
+                                list_size.slicing_paths = list_size
+                                    .slicing_arguments
+                                    .iter()
+                                    .flatten()
+                                    .map(|path| slicing_path(field, path, input_objects))
+                                    .collect();
+                                list_size
+                            }),
                         resolvable_in: Box::default(),
                         is_shared: false,
                         cost_by_arguments: field
@@ -939,8 +962,9 @@ impl SupergraphState {
     fn build_interface_type(
         interface_type: &input::InterfaceType<'static, String>,
         linked_specs: &LinkedSpecifications,
+        input_objects: &InputObjects,
     ) -> SupergraphInterfaceType {
-        let fields = Self::build_fields(&interface_type.fields, linked_specs);
+        let fields = Self::build_fields(&interface_type.fields, linked_specs, input_objects);
         let used_in_subgraphs = Self::build_subgraph_usage_from_fields(&fields);
 
         SupergraphInterfaceType {
@@ -964,8 +988,9 @@ impl SupergraphState {
         object_type: &input::ObjectType<'static, String>,
         root_type: Option<OperationKind>,
         linked_specs: &LinkedSpecifications,
+        input_objects: &InputObjects,
     ) -> SupergraphObjectType {
-        let fields = Self::build_fields(&object_type.fields, linked_specs);
+        let fields = Self::build_fields(&object_type.fields, linked_specs, input_objects);
         let used_in_subgraphs = Self::build_subgraph_usage_from_fields(&fields);
 
         SupergraphObjectType {
@@ -1501,6 +1526,33 @@ fn index_in(subgraph_names: &[String], subgraph_name: &str) -> Option<u16> {
         .binary_search_by(|name| name.as_str().cmp(subgraph_name))
         .ok()
         .map(|index| index as u16)
+}
+
+/// The schema's input object types, by name
+type InputObjects<'s> = HashMap<&'s str, &'s input::InputObjectType<'static, String>>;
+
+/// What the schema says about `path`, a slicing argument of `field`
+fn slicing_path(
+    field: &input::Field<'static, String>,
+    path: &[String],
+    input_objects: &InputObjects,
+) -> SlicingPath {
+    let mut slicing_path = SlicingPath::default();
+    let mut values = Some(field.arguments.as_slice());
+    for step in path {
+        let value = values.and_then(|values| values.iter().find(|value| value.name == *step));
+        slicing_path.defaults.push(
+            value
+                .and_then(|value| value.default_value.as_ref())
+                .map(Into::into),
+        );
+        let value_type: Option<TypeNode> = value.map(|value| (&value.value_type).into());
+        slicing_path.is_list = value_type.as_ref().is_some_and(TypeNode::is_list);
+        values = value_type
+            .and_then(|value_type| input_objects.get(value_type.inner_type()).copied())
+            .map(|input_object| input_object.fields.as_slice());
+    }
+    slicing_path
 }
 
 #[cfg(test)]
