@@ -58,6 +58,7 @@ impl VariablePath {
 
 impl Selection {
     /// Analyzes selected output fields, list methods, and distinct `->match` branches.
+    /// Returns [`OutputShape::Unknown`] if the analysis exceeds its node or depth budget.
     pub fn output_shape(&self) -> OutputShape {
         self.shape_with_variables(Vec::new(), false)
     }
@@ -356,6 +357,11 @@ fn shape(expr: &Expr, at: &OutputShape, dollar: &OutputShape, locals: &mut Shape
                             }
                         }
                         result
+                    }
+                    Step::Method(method @ (Method::JsonParse | Method::JsonStringify), args)
+                        if !method.accepts(args.as_deref()) =>
+                    {
+                        Missing
                     }
                     Step::Method(method, args) => method_shape(
                         *method,
