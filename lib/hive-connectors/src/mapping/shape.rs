@@ -9,6 +9,7 @@ use super::{Coalesce, Expr, Head, Member, Method, Selection, Step};
 /// The statically known part of the JSON result. `Unknown` never implies additional
 /// object fields. An unknown input collection is typed against the schema during expansion.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OutputShape {
     /// The result depends on an input of unknown shape.
     Unknown,

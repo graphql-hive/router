@@ -3,6 +3,7 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_AL
 use serde_json::Value;
 
 use super::{methods::scalar_string, ConnectVersion, ParseError, Selection, Variables};
+use crate::Diagnostic;
 
 /// The characters to percent-encode in an interpolated URL component.
 pub const URL_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -40,6 +41,7 @@ pub struct StringTemplate {
 
 /// The directive context that determines which URL forms are valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UrlKind {
     /// A source base URL, which may obtain its origin from configuration.
     Source,
@@ -195,7 +197,7 @@ impl StringTemplate {
 
     /// Checks the URL structure and variable restrictions before rendering.
     /// Returns the diagnostic code and reason if the template is invalid.
-    pub fn validate_url(&self, kind: UrlKind) -> Result<(), (&'static str, &'static str)> {
+    pub fn validate_url(&self, kind: UrlKind) -> Result<(), Diagnostic> {
         if matches!(kind, UrlKind::Source)
             && self.expressions().any(|expr| {
                 expr.variable_paths()
@@ -203,14 +205,21 @@ impl StringTemplate {
                     .any(|path| !matches!(path.variable.as_str(), "config" | "env"))
             })
         {
-            return Err((
+            return Err(Diagnostic::new(
                 "INVALID_URL",
+                "http.baseURL",
                 "source baseURL expressions may only read $config and $env",
             ));
         }
-        let path = self.url_sample(kind)?;
+        let path = self
+            .url_sample(kind)
+            .map_err(|(code, reason)| Diagnostic::new(code, "", reason))?;
         if has_dot_segments(path.path()) {
-            return Err(("INVALID_URL", "URL path cannot contain dot segments"));
+            return Err(Diagnostic::new(
+                "INVALID_URL",
+                "",
+                "URL path cannot contain dot segments",
+            ));
         }
         Ok(())
     }
