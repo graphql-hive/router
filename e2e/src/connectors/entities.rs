@@ -729,6 +729,41 @@ async fn should_reject_abstract_results_without_a_mapped_typename() {
 }
 
 #[ntex::test]
+async fn type_level_entity_true_binds_the_representation_to_this() {
+    let mut server = mockito::Server::new_async().await;
+    let supergraph = tempfile::NamedTempFile::with_suffix(".graphql").unwrap();
+    std::fs::write(
+        supergraph.path(),
+        include_str!("../../../bin/router/src/query_planner/tests/fixtures/connectors/library/supergraph.graphql")
+            .replace(r#"selection: "id inStock: available""#, r#"entity: true, selection: "id inStock: available""#),
+    ).unwrap();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            "supergraph: {{ source: file, path: {} }}",
+            supergraph.path().display()
+        ))
+        .with_subgraphs_url_for_origins(server.url(), super::LIBRARY_ORIGINS)
+        .build()
+        .start()
+        .await;
+    let sample = server
+        .mock("GET", "/circulation/sample")
+        .with_body(r#"{"id":"sample","available":true}"#)
+        .create_async()
+        .await;
+    let body = router
+        .send_graphql_request("{ publicationSample { inStock } }", None, None)
+        .await
+        .string_body()
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"data":{"publicationSample":{"inStock":true}}})
+    );
+    sample.assert_async().await;
+}
+
+#[ntex::test]
 async fn should_resolve_interface_objects_without_losing_concrete_types() {
     let mut server = mockito::Server::new_async().await;
     let router = TestRouter::builder()

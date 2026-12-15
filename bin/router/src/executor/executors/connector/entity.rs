@@ -42,12 +42,13 @@ impl ConnectorExecutor {
         let parent = &connector.position.type_name;
         let field_name = connector.position.field_name.as_deref();
         let field_type = field_name.and_then(|name| self.schema.get_type_fields(parent)?.get(name));
-        let entity_type = if connector.entity {
+        let uses_args = connector.entity && field_name.is_some();
+        let entity_type = if uses_args {
             field_type.map_or("", |field| field.output_type_name.as_str())
         } else {
             parent
         };
-        let entity_field = field_name.filter(|_| !connector.entity);
+        let entity_field = field_name.filter(|_| !uses_args);
         let mut calls = IndexSet::new();
         let mut field_args = IndexSet::new();
         let mut field_calls = Vec::new();
@@ -129,7 +130,7 @@ impl ConnectorExecutor {
         let results: Vec<_> = if self.batch_key.is_empty() {
             entity_responses = join_all(calls.into_iter().map(|(representation, args)| {
                 let mut vars = base_vars.clone();
-                if connector.entity {
+                if uses_args {
                     vars.insert("args".into(), representation.into_owned());
                 } else {
                     vars.insert("this".into(), representation.into_owned());
