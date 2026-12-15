@@ -1289,17 +1289,19 @@ pub fn compile_duration_or_expression(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant, SystemTime};
 
+    use aws_credential_types::provider::error::CredentialsError;
     use aws_credential_types::Credentials;
     use bytes::Bytes;
     use hive_console_sdk::circuit_breaker::CircuitBreakerBuilder;
     use http::{header::CONTENT_TYPE, HeaderValue, StatusCode};
-    use http_body_util::Full;
+    use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
     use recloser::AsyncRecloser;
     use serde_json::json;
+    use tokio::sync::{mpsc, Notify};
     use tracing::instrument::WithSubscriber;
 
     use std::{collections::HashMap, sync::Arc};
@@ -1318,7 +1320,7 @@ mod tests {
         hanging_provider, mock_provider, running, LogBuffer,
     };
     use crate::executor::executors::aws_sigv4::{
-        AwsCredentials, AwsCredentialsTask, AwsSigV4Error,
+        verifier::verify, AwsCredentials, AwsCredentialsTask, AwsSigV4Error,
     };
     use crate::executor::executors::common::SubgraphExecutionRequest;
     use crate::executor::executors::error::SubgraphExecutorError;
@@ -1467,7 +1469,7 @@ mod tests {
     /// with a GraphQL response, or with the status and body `on_request` returns.
     async fn start_subgraph_with(
         delay: Duration,
-        on_request: impl Fn(&hyper::Request<hyper::body::Incoming>) -> Option<(StatusCode, &'static str)>
+        on_request: impl Fn(hyper::Request<Bytes>) -> Option<(StatusCode, &'static str)>
             + Clone
             + Send
             + Sync
@@ -1481,9 +1483,13 @@ mod tests {
                 let on_request = on_request.clone();
                 let service = hyper::service::service_fn(
                     move |request: hyper::Request<hyper::body::Incoming>| {
-                        let (status, body) = on_request(&request)
-                            .unwrap_or((StatusCode::OK, r#"{"data":{"__typename":"Query"}}"#));
+                        let on_request = on_request.clone();
                         async move {
+                            let (parts, body) = request.into_parts();
+                            let request =
+                                hyper::Request::from_parts(parts, body.collect().await?.to_bytes());
+                            let (status, body) = on_request(request)
+                                .unwrap_or((StatusCode::OK, r#"{"data":{"__typename":"Query"}}"#));
                             tokio::time::sleep(delay).await;
                             let mut response = hyper::Response::new(Full::new(Bytes::from(body)));
                             *response.status_mut() = status;
@@ -1501,6 +1507,16 @@ mod tests {
             }
         });
         url
+    }
+
+    async fn recording_subgraph() -> (String, mpsc::UnboundedReceiver<http::Request<Bytes>>) {
+        let (sender, requests) = mpsc::unbounded_channel();
+        let url = start_subgraph_with(Duration::ZERO, move |request| {
+            sender.send(request).unwrap();
+            None
+        })
+        .await;
+        (url, requests)
     }
 
     fn executor_map(
@@ -1568,7 +1584,33 @@ mod tests {
     /// Credentials with this access key ID, valid for `ttl` from now if set.
     fn test_credentials(access_key_id: &'static str, ttl: Option<Duration>) -> Credentials {
         let expiry = ttl.map(|ttl| SystemTime::now() + ttl);
-        Credentials::new(access_key_id, "secret", None, expiry, "test")
+        Credentials::new(
+            access_key_id,
+            format!("secret-{access_key_id}"),
+            Some(format!("token-{access_key_id}")),
+            expiry,
+            "test",
+        )
+    }
+
+    fn assert_signed_with(request: &http::Request<Bytes>, credentials: &Credentials) {
+        let authorization = request.headers()["authorization"].to_str().unwrap();
+        assert!(authorization.contains(&format!("Credential={}/", credentials.access_key_id())));
+        assert!(authorization.contains("x-amz-security-token"));
+        let mut tokens = request.headers().get_all("x-amz-security-token").iter();
+        assert_eq!(tokens.next().unwrap(), credentials.session_token().unwrap());
+        assert!(tokens.next().is_none());
+        verify(request, credentials.secret_access_key()).unwrap();
+    }
+
+    // Let Tokio advance to the provider's response without advancing the wall clock
+    // used to check expiry. Run the HTTP requests with time resumed.
+    async fn wait_for_refresh(refreshed: &Notify) {
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(3600), refreshed.notified())
+            .await
+            .unwrap();
+        tokio::time::resume();
     }
 
     const SIGNED: &str = r#"{ "region": "eu-west-1", "service": "execute-api", "payload": "signed", "allow_http": true }"#;
@@ -1769,22 +1811,22 @@ mod tests {
 
     #[tokio::test]
     async fn executor_maps_share_the_refreshed_aws_credentials() {
-        let access_key_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let url = start_subgraph_with(Duration::ZERO, {
-            let access_key_ids = access_key_ids.clone();
-            move |request| {
-                let authorization = request.headers()["authorization"].to_str().unwrap();
-                let credential = authorization.split_once("Credential=").unwrap().1;
-                let access_key_id = credential.split_once('/').unwrap().0.to_owned();
-                access_key_ids.lock().unwrap().push(access_key_id);
-                None
+        let (url, mut requests) = recording_subgraph().await;
+        let a = test_credentials("A", Some(Duration::from_secs(3600)));
+        let b = test_credentials("B", None);
+        assert_ne!(a.session_token(), b.session_token());
+        let refreshed = Arc::new(Notify::new());
+        let (provider, calls) = mock_provider(Duration::ZERO, {
+            let a = a.clone();
+            let b = b.clone();
+            let refreshed = refreshed.clone();
+            move |call| match call {
+                0 => Ok(a.clone()),
+                _ => {
+                    refreshed.notify_one();
+                    Ok(b.clone())
+                }
             }
-        })
-        .await;
-        // refreshed after 1s, the shortest wait
-        let (provider, calls) = mock_provider(Duration::ZERO, |call| match call {
-            0 => Ok(test_credentials("A", Some(Duration::from_millis(1500)))),
-            _ => Ok(test_credentials("B", None)),
         });
         let (credentials, _token, _task) = running(provider);
         let map = || {
@@ -1802,20 +1844,86 @@ mod tests {
             .execute("accounts", query(false), &client_request, None, None)
             .await
             .unwrap();
+        assert_signed_with(&requests.try_recv().unwrap(), &a);
         let second = map();
         second
             .execute("accounts", query(false), &client_request, None, None)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_signed_with(&requests.try_recv().unwrap(), &a);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        wait_for_refresh(&refreshed).await;
         for map in [&first, &second] {
             map.execute("accounts", query(false), &client_request, None, None)
                 .await
                 .unwrap();
+            let request = requests.try_recv().unwrap();
+            assert_signed_with(&request, &b);
+            assert!(verify(&request, a.secret_access_key()).is_err());
         }
 
-        assert_eq!(*access_key_ids.lock().unwrap(), ["A", "A", "B", "B"]);
+        assert!(requests.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn rejects_requests_after_aws_credentials_expire_until_refresh_succeeds() {
+        let (url, mut requests) = recording_subgraph().await;
+        let a = test_credentials("A", Some(Duration::from_secs(2)));
+        let b = test_credentials("B", None);
+        let available = Arc::new(AtomicBool::new(false));
+        let refreshed = Arc::new(Notify::new());
+        let (provider, _) = mock_provider(Duration::ZERO, {
+            let a = a.clone();
+            let b = b.clone();
+            let available = available.clone();
+            let refreshed = refreshed.clone();
+            move |call| match call {
+                0 => Ok(a.clone()),
+                _ if available.load(Ordering::SeqCst) => {
+                    refreshed.notify_one();
+                    Ok(b.clone())
+                }
+                _ => {
+                    if call == 1 {
+                        refreshed.notify_one();
+                    }
+                    Err(CredentialsError::provider_error(
+                        "credentials endpoint unavailable",
+                    ))
+                }
+            }
+        });
+        let (credentials, _token, _task) = running(provider);
+        let map = executor_map(signing(json!({})), &[("accounts", &url)], Some(credentials));
+        let router_url = "http://router.example.com/graphql".parse().unwrap();
+        let client_request = client_request!(&router_url);
+        let execute = || map.execute("accounts", query(false), &client_request, None, None);
+
+        execute().await.unwrap();
+        assert_signed_with(&requests.try_recv().unwrap(), &a);
+
+        wait_for_refresh(&refreshed).await;
+        execute().await.unwrap();
+        assert_signed_with(&requests.try_recv().unwrap(), &a);
+
+        let expiry = a.expiry().unwrap();
+        tokio::time::sleep(expiry.duration_since(SystemTime::now()).unwrap_or_default()).await;
+        assert!(SystemTime::now() >= expiry);
+        assert!(matches!(
+            execute().await,
+            Err(SubgraphExecutorError::AwsSigV4(
+                AwsSigV4Error::CredentialsLoadFailed
+            ))
+        ));
+        assert!(requests.is_empty());
+
+        available.store(true, Ordering::SeqCst);
+        wait_for_refresh(&refreshed).await;
+        execute().await.unwrap();
+        assert_signed_with(&requests.try_recv().unwrap(), &b);
+        assert!(requests.is_empty());
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 ---
 hive-router: patch
+node-addon: patch
 ---
 
 # Subgraph requests are deduplicated per subgraph
