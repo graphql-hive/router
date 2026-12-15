@@ -140,6 +140,17 @@ fn entity_connector_derives_key_from_arguments() {
 }
 
 #[test]
+fn explicit_entity_on_type_uses_the_parent_key() {
+    let source = schema(
+        "Item",
+        None,
+        json!({"entity":true,"http":{"GET":"https://example.com/{$this.id}"},"selection":"id name"}),
+    );
+    let (metadata, _) = expand_one(&source);
+    assert_eq!(metadata.key.as_deref(), Some("id"));
+}
+
+#[test]
 fn batch_connector_preserves_nested_match_paths() {
     let mut source = schema(
         "Item",

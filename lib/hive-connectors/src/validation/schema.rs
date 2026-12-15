@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::Location;
 use crate::{
@@ -11,6 +11,7 @@ use crate::{
 pub(super) fn check(
     schema: &SubgraphSchema,
     imports: &[String],
+    key_names: &HashMap<String, Vec<String>>,
     connectors: &[Connector],
     seen: Vec<(String, String)>,
 ) -> Vec<Diagnostic> {
@@ -62,12 +63,23 @@ pub(super) fn check(
             continue;
         }
         for (index, key) in ty.keys.iter().enumerate().filter(|(_, k)| k.resolvable) {
+            if key_names
+                .get(name)
+                .and_then(|names| names.get(index))
+                .is_some_and(|spelling| !matches!(spelling.as_str(), "key" | "@key"))
+            {
+                continue;
+            }
             let mut fields = FieldSet::default();
             // federation validates the syntax of the declared key
-            if fields.extend_selection(&mut key.fields.as_str(), 0).is_ok() {
-                fields.mark_seen(schema, name, &mut seen);
-                keys.push((name, index, fields));
-            }
+            let text = key.fields.trim();
+            let mut input = text
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .unwrap_or(text);
+            let parsed = fields.extend_selection(&mut input, 0).is_ok();
+            fields.mark_seen(schema, name, &mut seen);
+            keys.push((name, index, parsed.then_some(fields)));
         }
     }
     for (name, ty) in &schema.types {
@@ -90,40 +102,20 @@ pub(super) fn check(
 
     let before_keys = errors.len();
     for (index, connector) in connectors.iter().enumerate() {
-        let parent = &connector.position.type_name;
-        let field = connector.position.field_name.as_ref();
-        let explicit = field.is_some() && connector.entity;
-        if !explicit && [schema.query.as_ref(), schema.mutation.as_ref()].contains(&Some(parent)) {
-            continue;
-        }
-        let entry = match field {
-            Some(name) if explicit => split_type_ref(&schema.types[parent].fields[name].ty).0,
-            _ => parent,
-        };
-        let paths: BTreeSet<_> = connector
+        let paths = connector
             .request_selections(None, false)
-            .flat_map(Selection::variable_paths)
-            .collect();
-        let batch = field.is_none() && paths.iter().any(|p| p.variable == "batch");
-        let variable = if explicit {
-            "args"
-        } else if batch {
-            "batch"
-        } else {
-            "this"
+            .flat_map(Selection::selection_inputs);
+        let Some((entry, variable, required)) = connector.entity_entry(schema, paths) else {
+            continue;
         };
-        let mut required = paths
-            .iter()
-            .filter(|path| path.variable == variable)
-            .peekable();
-        if required.peek().is_none() {
+        if required.is_empty() {
             continue;
         }
         let location = Location::Connector(index, connector.position.clone());
         let shape = connector.selection.output_shape();
-        if batch {
+        if variable == "batch" {
             let mut missing = BTreeSet::new();
-            'paths: for path in required.clone() {
+            'paths: for path in &required {
                 let mut output = &shape;
                 for name in &path.path {
                     let OutputShape::Object(fields) = output else {
@@ -169,7 +161,7 @@ pub(super) fn check(
                 );
             }
         }
-        let Some(derived) = FieldSet::from_paths(required)
+        let Some(derived) = FieldSet::from_paths(required.iter())
             .ok()
             .filter(|fields| fields.valid_key(schema, entry))
         else {
@@ -188,12 +180,21 @@ pub(super) fn check(
         let mut names = HashSet::from([entry]);
         for item in items {
             if let OutputShape::Object(fields) = item {
-                if let Some(OutputShape::StringLiteral(name)) = fields.get("__typename") {
-                    names.insert(name);
+                if let Some(typename) = fields.get("__typename") {
+                    let mut alternatives = Vec::new();
+                    output_items(typename, &mut alternatives);
+                    for alternative in alternatives {
+                        if let OutputShape::StringLiteral(name) = alternative {
+                            names.insert(name);
+                        }
+                    }
                 }
             }
         }
-        keys.retain(|(name, _, fields)| !names.contains(name.as_str()) || !derived.covers(fields));
+        keys.retain(|(name, _, fields)| {
+            !names.contains(name.as_str())
+                || !fields.as_ref().is_some_and(|key| derived.covers(key))
+        });
     }
     if errors.len() == before_keys {
         for (name, index, _) in keys {
@@ -219,7 +220,7 @@ impl FieldSet {
         seen: &mut HashSet<(String, String)>,
     ) {
         for (name, children) in &self.0 {
-            if let Some(field) = schema.types.get(parent).and_then(|ty| ty.fields.get(name)) {
+            if let Ok(field) = schema.lookup_field(parent, name) {
                 seen.insert((parent.into(), name.clone()));
                 children.mark_seen(schema, split_type_ref(&field.ty).0, seen);
             }
@@ -231,14 +232,18 @@ impl FieldSet {
             if name == "__typename" {
                 return children.0.is_empty();
             }
-            let Some(field) = schema.types.get(parent).and_then(|ty| ty.fields.get(name)) else {
+            let Ok(field) = schema.lookup_field(parent, name) else {
                 return false;
             };
+            if field
+                .arguments
+                .values()
+                .any(|arg| arg.ty.trim_end().ends_with('!') && arg.default_value.is_none())
+            {
+                return false;
+            }
             let ty = split_type_ref(&field.ty).0;
-            let composite = matches!(
-                schema.kind(ty),
-                Some(TypeKind::Object | TypeKind::Interface | TypeKind::Union)
-            );
+            let composite = schema.types.get(ty).is_some_and(|ty| ty.is_composite());
             composite != children.0.is_empty() && children.valid_key(schema, ty)
         })
     }

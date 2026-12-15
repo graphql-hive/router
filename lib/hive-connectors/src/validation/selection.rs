@@ -15,13 +15,14 @@ impl SubgraphSchema {
         let field = connector.position.field_name.as_deref();
         let output = if let Some(name) = field {
             let definition = self
-                .types
-                .get(parent)
-                .and_then(|ty| ty.fields.get(name))
-                .ok_or_else(|| Diagnostic::new("GRAPHQL_ERROR", "", "unknown connector field"))?;
+                .lookup_field(parent, name)
+                .map_err(|reason| Diagnostic::new("GRAPHQL_ERROR", "", reason))?;
             seen.push((parent.into(), name.into()));
             split_type_ref(&definition.ty).0
         } else {
+            if !connector.selection.has_group() {
+                return Ok(());
+            }
             if self.kind(parent) != Some(TypeKind::Object) {
                 return Err(Diagnostic::new(
                     "GRAPHQL_ERROR",
@@ -95,10 +96,8 @@ impl SubgraphSchema {
                 Diagnostic::new(code, "selection", format!("{parent}.{name} {message}"))
             };
             let field = self
-                .types
-                .get(parent)
-                .and_then(|ty| ty.fields.get(name))
-                .ok_or_else(|| problem("SELECTED_FIELD_NOT_FOUND", "is not declared"))?;
+                .lookup_field(parent, name)
+                .map_err(|_| problem("SELECTED_FIELD_NOT_FOUND", "is not declared"))?;
             let target = split_type_ref(&field.ty).0;
             let group = matches!(child, Object(_) | Array(_));
             let object = self.kind(target) == Some(TypeKind::Object);

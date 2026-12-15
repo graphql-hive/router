@@ -494,6 +494,113 @@ fn resolvable_keys_require_a_covering_connector() {
 }
 
 #[test]
+fn key_spelling_and_field_set_syntax() {
+    let mut schema = items();
+    let all = || directives(json!({"http":{"GET":"https://a"},"selection":"id name"}));
+    schema
+        .types
+        .get_mut("Item")
+        .unwrap()
+        .keys
+        .push(crate::schema::Key {
+            fields: "id".into(),
+            resolvable: true,
+        });
+    let mut wrapped = all();
+    wrapped.connectors.push(connect(
+        "Item",
+        None,
+        json!({"http":{"GET":"https://a/{$this.id}"},"selection":"$({id: $.id, nope: 1})"}),
+    ));
+    assert!(codes(&schema, wrapped).is_empty());
+    for spelling in ["@k", "federation__key"] {
+        let mut input = all();
+        input.key_names.insert("Item".into(), vec![spelling.into()]);
+        assert!(codes(&schema, input).is_empty());
+    }
+    for fields in ["{ id }", "... on Item { id }"] {
+        schema.types.get_mut("Item").unwrap().keys[0].fields = fields.into();
+        assert_eq!(codes(&schema, all()), ["MISSING_ENTITY_CONNECTOR"]);
+        let mut input = all();
+        input.connectors.push(connect(
+            "Item",
+            None,
+            json!({"entity":true,"http":{"GET":"https://a/{$this.id}"},"selection":"id name"}),
+        ));
+        let expected = if fields.starts_with('{') {
+            vec![]
+        } else {
+            vec!["MISSING_ENTITY_CONNECTOR"]
+        };
+        assert_eq!(codes(&schema, input), expected);
+    }
+}
+
+#[test]
+fn derived_keys_require_fields_without_required_arguments() {
+    let mut schema = items();
+    let input = |url| {
+        let mut input = directives(json!({"http":{"GET":"https://a"},"selection":"name"}));
+        input.connectors.push(connect(
+            "Item",
+            Some("id"),
+            json!({"http":{"GET":"https://a"},"selection":"$"}),
+        ));
+        input.connectors.push(connect(
+            "Item",
+            None,
+            json!({"http":{"GET":url},"selection":"name"}),
+        ));
+        input
+    };
+    for version in [V0_2, V0_4] {
+        schema.version = version;
+        assert_eq!(
+            codes(&schema, input("https://a/{$this.id->first}")),
+            ["CONNECTORS_CANNOT_RESOLVE_KEY"]
+        );
+    }
+    schema
+        .types
+        .get_mut("Item")
+        .unwrap()
+        .fields
+        .get_mut("id")
+        .unwrap()
+        .arguments
+        .insert(
+            "a".into(),
+            Argument {
+                ty: "Int!".into(),
+                default_value: None,
+            },
+        );
+    assert_eq!(
+        codes(&schema, input("https://a/{$this.id}")),
+        ["CONNECTORS_CANNOT_RESOLVE_KEY"]
+    );
+}
+
+#[test]
+fn typename_alternatives_cover_concrete_keys() {
+    let mut schema = items();
+    schema.types.get_mut("Item").unwrap().kind = TypeKind::Interface;
+    for member in ["Book", "Film"] {
+        let mut ty = object(&[("id", "ID"), ("name", "String")]);
+        ty.implements.push("Item".into());
+        ty.keys.push(crate::schema::Key {
+            fields: "id".into(),
+            resolvable: true,
+        });
+        schema.types.insert(member.into(), ty);
+    }
+    let input = directives(
+        json!({"http":{"GET":"https://a/{$args.id}"}, "entity":true, "selection":"__typename: $.kind->match(['book', 'Book'], [@, 'Film']) id name"}),
+    );
+    assert!(codes(&schema, input).is_empty());
+}
+
+#[test]
 fn batch_keys_are_read_from_each_response() {
     let mut schema = items();
     schema

@@ -6,24 +6,6 @@ use crate::{
 };
 
 impl SubgraphSchema {
-    pub(super) fn kind(&self, name: &str) -> Option<TypeKind> {
-        match name {
-            "String" | "Boolean" | "Int" | "Float" | "ID" => Some(TypeKind::Scalar),
-            _ => self.types.get(name).map(|ty| ty.kind),
-        }
-    }
-
-    pub(super) fn concrete_types<'a>(&'a self, name: &'a str) -> Vec<&'a str> {
-        match self.types.get(name) {
-            Some(ty) if ty.kind == TypeKind::Union => {
-                ty.members.iter().map(String::as_str).collect()
-            }
-            Some(ty) if ty.kind == TypeKind::Interface => self.implementers(name).collect(),
-            Some(ty) if ty.kind == TypeKind::Object => vec![name],
-            _ => Vec::new(),
-        }
-    }
-
     pub(super) fn entity(
         &self,
         connector: &Connector,
@@ -52,16 +34,10 @@ impl SubgraphSchema {
             ));
         }
         let field = self
-            .types
-            .get(&position.type_name)
-            .and_then(|parent| parent.fields.get(name))
-            .ok_or_else(|| Diagnostic::new("GRAPHQL_ERROR", "entity", "unknown query field"))?;
+            .lookup_field(&position.type_name, name)
+            .map_err(|reason| Diagnostic::new("GRAPHQL_ERROR", "entity", reason))?;
         let (output, mut wrappers) = split_type_ref(&field.ty);
-        if wrappers.next().is_some()
-            || !matches!(
-                self.kind(output),
-                Some(TypeKind::Object | TypeKind::Union | TypeKind::Interface)
-            )
+        if wrappers.next().is_some() || !self.types.get(output).is_some_and(|ty| ty.is_composite())
         {
             return Err(Diagnostic::new(
                 "ENTITY_TYPE_INVALID",
@@ -92,7 +68,7 @@ impl SubgraphSchema {
             })?;
             let mut found = false;
             for member in self.concrete_types(parent) {
-                let Some(target) = self.types.get(member).and_then(|ty| ty.fields.get(key)) else {
+                let Ok(target) = self.lookup_field(member, key) else {
                     continue;
                 };
                 found = true;
