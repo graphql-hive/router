@@ -14,14 +14,6 @@ pub enum HeaderRuleCompileError {
     InvalidRename,
     #[error("The 'default' option is only allowed when propagating a single header specified with 'named'. You cannot use 'default' when propagating multiple headers or when using 'matching'.")]
     InvalidDefault,
-    #[error("connector propagation destination is reserved")]
-    ConnectorPropagationDestinationReserved,
-    #[error("connector insertion destination is reserved")]
-    ConnectorInsertionDestinationReserved,
-    #[error("connector propagation default needs a single named header or a rename")]
-    ConnectorInvalidDefault,
-    #[error("invalid connector header insertion")]
-    ConnectorInvalidInsertion,
     #[error("Failed to build regex for header matching. Please check your regex patterns for syntax errors. Reason: {reason}", reason = .0.source().unwrap_or(.0.as_ref()))]
     RegexBuild(#[from] Box<BuildError>),
     #[error(
