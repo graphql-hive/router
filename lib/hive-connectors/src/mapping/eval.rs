@@ -48,6 +48,7 @@ impl Selection {
             variables,
             locals: Vec::new(),
             remaining: 64 * 1024 * 1024,
+            array_depth: 0,
             problems: 0,
         };
         let value = eval.expr(&self.0, Scope::root(input));
@@ -83,6 +84,7 @@ pub(super) struct Eval<'a> {
     variables: &'a Variables<'a>,
     locals: Vec<(String, Rc<Value>)>,
     remaining: usize,
+    array_depth: usize,
     pub(super) problems: usize,
 }
 
@@ -256,13 +258,18 @@ impl Eval<'_> {
     }
 
     fn selection(&mut self, fields: &[Member], scope: Scope<'_>) -> Value {
+        if self.remaining == 0 || self.array_depth >= 128 {
+            self.remaining = 0;
+            return Value::Null;
+        }
         if let Value::Array(values) = scope.at {
-            return Value::Array(
-                values
-                    .iter()
-                    .map(|value| self.selection(fields, scope.at(value)))
-                    .collect(),
-            );
+            self.array_depth += 1;
+            let output = values
+                .iter()
+                .map(|value| self.selection(fields, scope.at(value)))
+                .collect();
+            self.array_depth -= 1;
+            return Value::Array(output);
         }
         let output = self.object(
             fields,
