@@ -3,8 +3,9 @@ use crate::executor::execution::demand_control::DemandControlExecutionContext;
 use crate::executor::execution::jwt_forward::JwtAuthForwardingPlan;
 use crate::executor::execution::operation_name::OperationNameFactory;
 use crate::executor::execution::plan::{
-    execute_query_plan, CoerceVariablesPayload, DeferExecution, ExecutionResultExtensions,
-    PlanExecutionOutput, QueryPlanExecutionOpts, QueryPlanExecutionResult,
+    execute_query_plan_with_context, CoerceVariablesPayload, DeferExecution,
+    ExecutionResultExtensions, PlanExecutionOutput, QueryPlanExecutionOpts,
+    QueryPlanExecutionResult,
 };
 use crate::executor::executors::common::ConnectionFingerprint;
 use crate::executor::headers::response::ResponseHeaderSink;
@@ -16,6 +17,7 @@ use crate::telemetry::traces::spans::graphql::{GraphQLExecuteSpan, GraphQLOperat
 
 use crate::executor::introspection::resolve::IntrospectionContext;
 use crate::executor::plugin_context::PluginRequestState;
+use crate::executor::request_context::SharedRequestContext;
 use crate::executor::response::graphql_error::GraphQLError;
 use crate::query_planner::planner::plan_nodes::QueryPlan;
 use http::HeaderName;
@@ -52,6 +54,30 @@ pub async fn execute_plan<'exec>(
     planned_request: PlannedRequest<'exec>,
     span: GraphQLOperationSpan,
     response_header_sink: ResponseHeaderSink,
+) -> Result<QueryPlanExecutionResult, PipelineError> {
+    let context = planned_request
+        .plugin_req_state
+        .as_ref()
+        .map(|state| state.request_context.clone())
+        .unwrap_or_default();
+    execute_plan_with_context(
+        supergraph,
+        app_state,
+        planned_request,
+        span,
+        response_header_sink,
+        context,
+    )
+    .await
+}
+
+pub(super) async fn execute_plan_with_context<'exec>(
+    supergraph: &SelectedSupergraph,
+    app_state: &RouterSharedState,
+    planned_request: PlannedRequest<'exec>,
+    span: GraphQLOperationSpan,
+    response_header_sink: ResponseHeaderSink,
+    request_context: SharedRequestContext,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
     let execute_span = GraphQLExecuteSpan::new();
 
@@ -161,8 +187,7 @@ pub async fn execute_plan<'exec>(
         };
 
         let operation_name = planned_request.client_request_details.operation.name;
-        // boxed, so the handler future doesn't carry the run's state while it waits for a permit
-        let result = Box::pin(execute_query_plan(QueryPlanExecutionOpts {
+        let opts = QueryPlanExecutionOpts {
             query_plan: planned_request.query_plan_payload,
             operation_for_plan: planned_request
                 .normalized_payload
@@ -198,8 +223,9 @@ pub async fn execute_plan<'exec>(
             error_masking_runtime: supergraph.runtime.error_masking.clone(),
             connection_fingerprint: planned_request.connection_fingerprint,
             defer: planned_request.defer,
-        }))
-        .await;
+        };
+        // boxed, so the handler future doesn't carry the run's state while it waits for a permit
+        let result = Box::pin(execute_query_plan_with_context(request_context, opts)).await;
         // the run finished, so it's timed; a run cut short drops the permit untimed
         if let Some(permit) = permit {
             permit.finish();
