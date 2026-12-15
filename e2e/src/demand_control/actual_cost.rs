@@ -1242,14 +1242,15 @@ mod actual_cost_tests {
             .start()
             .await;
 
-        let res = router
-            .send_graphql_request(
-                "{ someUnion { ... on FirstObjectType { innerList { field1 } } } }",
-                None,
-                None,
-            )
-            .await;
-        let actual = res.cost_header("x-cost-actual");
-        assert_eq!(actual, Some(3));
+        // the cost walk reads each object's own `__typename`, written ahead of the client's
+        // fields: one the client asks for too doesn't change it
+        for query in [
+            "{ someUnion { ... on FirstObjectType { innerList { field1 } } } }",
+            "{ someUnion { __typename ... on FirstObjectType { innerList { field1 } } } }",
+        ] {
+            let res = router.send_graphql_request(query, None, None).await;
+            let actual = res.cost_header("x-cost-actual");
+            assert_eq!(actual, Some(3), "{query}");
+        }
     }
 }
