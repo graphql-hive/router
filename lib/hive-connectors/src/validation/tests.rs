@@ -478,13 +478,123 @@ fn independent_argument_errors_do_not_mask_each_other() {
     );
     assert_eq!(
         codes(&schema(), directives(json!({"http":null,"selection":"$"}))),
-        ["GRAPH_QL_ERROR"]
+        ["GRAPHQL_ERROR"]
     );
     let mut input = directives(json!({"selection":"1"}));
     input
         .sources
         .push(json!({"name":"api", "http":{"baseURL":"api/v1"}}));
     assert_eq!(codes(&schema(), input), ["INVALID_URL_SCHEME"]);
+}
+
+#[test]
+fn composition_urls_are_not_runtime_urls() {
+    for url in ["https://e.com/a/../b", "https://e.com/a/%2e%2e/b"] {
+        assert!(codes(
+            &schema(),
+            directives(json!({"http":{"GET":url},"selection":"$"}))
+        )
+        .is_empty());
+        assert!(crate::mapping::StringTemplate::parse(url, V0_4)
+            .unwrap()
+            .validate_url(crate::mapping::UrlKind::SourcelessConnect)
+            .is_err());
+    }
+    for (base, relative) in [
+        ("https://e.com/..", "/a/./b"),
+        ("{$config.scheme}://e.com", "users:batch"),
+        ("api/{$config.version}", "HTTP://e.com"),
+        ("http{$config.s}://", "ftp://e.com/x"),
+    ] {
+        let mut input = directives(json!({"source":"s", "http":{"GET":relative}, "selection":"$"}));
+        input
+            .sources
+            .push(json!({"name":"s", "http":{"baseURL":base}}));
+        assert!(codes(&schema(), input).is_empty(), "{base} {relative}");
+    }
+}
+
+#[test]
+fn explicit_null_is_not_omission() {
+    for (key, code) in [
+        ("body", "GRAPHQL_ERROR"),
+        ("queryParams", "GRAPHQL_ERROR"),
+        ("path", "GRAPHQL_ERROR"),
+        ("headers", "INVALID_HEADER"),
+        ("POST", "MULTIPLE_HTTP_METHODS"),
+    ] {
+        let mut args = json!({"http":{"GET":"https://e.com"},"selection":"$"});
+        args["http"][key] = Value::Null;
+        assert_eq!(codes(&schema(), directives(args)), [code]);
+    }
+    for header in [
+        json!({"name":"x", "from":null, "value":"a"}),
+        json!({"name":"x", "from":"x", "value":null}),
+    ] {
+        assert_eq!(
+            codes(
+                &schema(),
+                directives(
+                    json!({"http":{"GET":"https://e.com","headers":header}, "selection":"$"})
+                )
+            ),
+            ["INVALID_HEADER"]
+        );
+    }
+    for key in ["errors", "isSuccess"] {
+        let mut input = directives(json!({"selection":"1"}));
+        let mut source = json!({"name":"s", "http":{"baseURL":"https://e.com"}});
+        source[key] = Value::Null;
+        input.sources.push(source);
+        assert_eq!(codes(&schema(), input), ["GRAPHQL_ERROR"]);
+    }
+    assert_eq!(
+        codes(
+            &schema(),
+            directives(json!({"selection":"1", "errors":{"message":null}}))
+        ),
+        ["GRAPHQL_ERROR"]
+    );
+    assert!(codes(
+        &schema(),
+        directives(json!({"source":null,"http":{"GET":"https://e.com"},"selection":"$"}))
+    )
+    .is_empty());
+}
+
+#[test]
+fn independent_http_and_source_diagnostics() {
+    let input = directives(
+        json!({"selection":"", "http":{"body":"{", "headers":{"name":"host","from":"host"}}}),
+    );
+    assert_eq!(
+        codes(&schema(), input),
+        [
+            "INVALID_SELECTION",
+            "INVALID_BODY",
+            "INVALID_HEADER",
+            "MISSING_HTTP_METHOD"
+        ]
+    );
+    for (http, code) in [
+        (json!({"baseURL":"ftp://e.com"}), "INVALID_URL_SCHEME"),
+        (
+            json!({"baseURL":"https://e.com", "headers":[{"name":"x","value":"a"},{"name":"x","value":"b"}]}),
+            "HTTP_HEADER_NAME_COLLISION",
+        ),
+    ] {
+        let mut input = directives(json!({"selection":"1"}));
+        input
+            .sources
+            .push(json!({"name":"s", "http":http, "isSuccess":"$status"}));
+        assert_eq!(codes(&schema(), input), [code, "INVALID_IS_SUCCESS"]);
+    }
+    let mut input = directives(json!({"selection":"1"}));
+    input
+        .sources
+        .push(json!({"name":"s", "http":{"baseURL":"{"}}));
+    let error = validate(&schema(), input).pop().unwrap();
+    assert_eq!(error.message.matches("http.baseURL").count(), 1);
 }
 
 #[test]
