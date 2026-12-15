@@ -580,6 +580,20 @@ impl FieldSet {
             }
         }
 
+        fn take_name(input: &str) -> Result<(&str, &str), String> {
+            if !matches!(
+                input.as_bytes().first(),
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
+            ) {
+                return Err("invalid requires: expected field name".into());
+            }
+            let len = input
+                .bytes()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == b'_')
+                .count();
+            Ok(input.split_at(len))
+        }
+
         if depth >= 50 {
             return Err("invalid requires: recursion limit exceeded".into());
         }
@@ -602,20 +616,14 @@ impl FieldSet {
             if input.starts_with("...") {
                 return Err("connector requirements must select fields".into());
             }
-            if !matches!(
-                input.as_bytes().first(),
-                Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
-            ) {
-                return Err("invalid requires: expected field name".into());
-            }
-            let len = input
-                .bytes()
-                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == b'_')
-                .count();
-            let (name, rest) = input.split_at(len);
+            let (name, rest) = take_name(input)?;
             *input = skip_ignored(rest);
             if input.starts_with([':', '(', '@']) {
-                return Err(format!("unsupported connector requirement on {name}"));
+                let field = match input.strip_prefix(':') {
+                    Some(rest) => take_name(skip_ignored(rest))?.0,
+                    None => name,
+                };
+                return Err(format!("unsupported connector requirement on {field}"));
             }
             selected = true;
             let children = self.0.entry(name.into()).or_default();
