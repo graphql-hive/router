@@ -1,5 +1,7 @@
 //! Apollo Connectors declarations and JSONSelection mappings for GraphQL federation.
 
+#![warn(missing_docs)]
+
 pub mod mapping;
 mod models;
 
