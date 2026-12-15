@@ -458,6 +458,36 @@ fn batch_keys_are_read_from_each_response() {
 }
 
 #[test]
+fn independent_argument_errors_do_not_mask_each_other() {
+    let input =
+        directives(json!({"selection":"{", "http":{}, "errors":{"message":"{"}, "isSuccess":"{"}));
+    assert_eq!(
+        codes(&schema(), input),
+        [
+            "INVALID_SELECTION",
+            "MISSING_HTTP_METHOD",
+            "INVALID_ERRORS_MESSAGE",
+            "INVALID_IS_SUCCESS"
+        ]
+    );
+    let mut input = directives(json!({"selection":"{", "http":{}, "source":"api"}));
+    input.source_imported = true;
+    assert_eq!(
+        codes(&schema(), input),
+        ["INVALID_SELECTION", "NO_SOURCES_DEFINED"]
+    );
+    assert_eq!(
+        codes(&schema(), directives(json!({"http":null,"selection":"$"}))),
+        ["GRAPH_QL_ERROR"]
+    );
+    let mut input = directives(json!({"selection":"1"}));
+    input
+        .sources
+        .push(json!({"name":"api", "http":{"baseURL":"api/v1"}}));
+    assert_eq!(codes(&schema(), input), ["INVALID_URL_SCHEME"]);
+}
+
+#[test]
 fn transport_structure() {
     for (http, code) in [
         (json!({}), "MISSING_HTTP_METHOD"),
