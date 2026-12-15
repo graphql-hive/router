@@ -274,8 +274,53 @@ fn preserves_graphql_join_metadata() {
 }
 
 #[test]
+fn requirements_can_appear_on_later_field_declarations() {
+    let sdl = read_supergraph(INVENTORY).replace(
+        "available: Boolean @join__field(graph: REST)",
+        r#"available: Boolean @join__field(graph: REST) @join__field(graph: REST, requires: "id")"#,
+    );
+    let original = parse_schema(&sdl);
+    let definitions = ConnectorDefinitions::from_supergraph(&original)
+        .unwrap()
+        .unwrap();
+    let (_, metadata) = expand(&original, &definitions).unwrap();
+    assert_eq!(
+        metadata["rest_Stock_available_0"].key.as_deref(),
+        Some("id")
+    );
+}
+
+#[test]
+fn mappings_cannot_place_fields_from_other_subgraphs() {
+    let sdl = read_supergraph(INVENTORY).replace(
+        r#"selection: "id color""#,
+        r#"selection: "id color visible""#,
+    );
+    assert!(sdl.contains("id color visible"));
+    let original = parse_schema(&sdl);
+    let definitions = ConnectorDefinitions::from_supergraph(&original)
+        .unwrap()
+        .unwrap();
+    let (expanded, _) = expand(&original, &definitions).unwrap();
+    let expanded = expanded.to_string();
+    let visible = expanded
+        .lines()
+        .find(|line| line.trim_start().starts_with("visible:"))
+        .unwrap();
+    assert!(visible.contains("graph: INVENTORY"));
+    assert!(!visible.contains("CONNECTOR_"));
+}
+
+#[test]
 fn rejects_invalid_connector_expansion() {
     for (fixture, from, to, coordinate, reason) in [
+        (
+            INVENTORY,
+            "available: Boolean @join__field(graph: REST)",
+            "available: Boolean @join__field(graph: INVENTORY)",
+            "Stock.available @connect (rest)",
+            "connector subgraph rest does not declare field Stock.available",
+        ),
         (
             CATALOG,
             "{$this.reference}",

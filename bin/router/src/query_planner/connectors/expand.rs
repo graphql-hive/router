@@ -343,20 +343,25 @@ fn subgraph_schema(
 }
 
 fn subgraph_field(origin: &str, dirs: &[Dir], ty: &Type<'static, String>) -> Option<Field> {
-    let declaration = join_directives(dirs, "join__field", origin).next();
-    if declaration.is_none() && dirs.iter().any(|dir| dir.name == "join__field") {
+    let declarations = || join_directives(dirs, "join__field", origin);
+    if declarations().next().is_none() && dirs.iter().any(|dir| dir.name == "join__field") {
         return None;
     }
     let text = |key| {
-        declaration
-            .and_then(|dir| string_arg(dir, key))
+        declarations()
+            .find_map(|dir| string_arg(dir, key))
             .map(str::to_owned)
     };
     Some(Field {
         ty: text("type").unwrap_or_else(|| ty.to_string()),
         requires: text("requires"),
         provides: text("provides"),
-        external: declaration.is_some_and(|dir| bool_arg(dir, "external")),
+        external: declarations()
+            .find_map(|dir| match argument(&dir.arguments, "external") {
+                Some(Value::Boolean(value)) => Some(*value),
+                _ => None,
+            })
+            .unwrap_or(false),
         override_from: text("override"),
         override_label: text("overrideLabel"),
         overridden: dirs.iter().any(|dir| {
