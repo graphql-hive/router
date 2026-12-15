@@ -179,27 +179,33 @@ fn abstract_output_carries_interface_keys_to_implementers() {
 }
 
 #[test]
-fn requirements_merge_nested_fields_and_reject_non_fields() {
+fn requirements_merge_nested_fields() {
     let mut fields = FieldSet::default();
     fields
         .extend_selection(&mut "id, depot { region } # more\n depot { code }", 0)
         .unwrap();
     assert_eq!(fields.render(), "depot { code region } id");
-    for mut invalid in [
-        "",
-        "name: id",
-        "id @skip",
-        "id(arg: 1)",
-        "...Other",
-        "depot {}",
-        "depot { region",
-        "id } { name",
+}
+
+#[test]
+fn requirement_errors_identify_the_field_not_its_alias() {
+    let unsupported = "unsupported connector requirement on id";
+    for (mut input, expected) in [
+        ("name: id", unsupported),
+        ("depot { key: # comment\n id }", unsupported),
+        ("id @skip", unsupported),
+        ("id(arg: 1)", unsupported),
+        ("...Other", "connector requirements must select fields"),
+        ("", "invalid requires: expected field name"),
+        ("depot {}", "invalid requires: empty selection"),
+        ("depot { region", "invalid requires: expected field name"),
+        ("id } { name", "invalid connector requirements"),
     ] {
-        assert!(
+        assert_eq!(
             FieldSet::default()
-                .extend_selection(&mut invalid, 0)
-                .is_err(),
-            "{invalid}"
+                .extend_selection(&mut input, 0)
+                .unwrap_err(),
+            expected
         );
     }
 }
