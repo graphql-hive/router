@@ -581,7 +581,10 @@ pub(crate) fn run_deferred_end_hooks<'exec>(
     if !callbacks.is_empty() {
         // plugins get the run itself, an empty one stands in until they give it back
         let taken = std::mem::replace(run, run.empty_placeholder());
-        let (taken, done) = run_end_hooks(
+        let EndHooksRun {
+            run: taken,
+            outcome,
+        } = run_end_hooks(
             callbacks,
             state,
             taken,
@@ -594,7 +597,7 @@ pub(crate) fn run_deferred_end_hooks<'exec>(
             sink,
         );
         *run = taken;
-        let done = done?;
+        let done = outcome?;
         *headers = done.headers;
         errors = done.errors;
         extensions = done.extensions;
@@ -607,6 +610,12 @@ pub(crate) fn run_deferred_end_hooks<'exec>(
         status,
         patches,
     })
+}
+
+/// The end hooks' run: the run always comes back, whatever they did with the operation
+struct EndHooksRun<'exec> {
+    run: OperationRun<'exec, 'exec>,
+    outcome: Result<EndHooksDone, PlanExecutionOutput>,
 }
 
 /// What the end hooks left: the errors (theirs and the data's), extensions, headers, and what
@@ -632,10 +641,7 @@ fn run_end_hooks<'exec>(
     headers: ResponseHeaderAggregator,
     has_next: bool,
     sink: &ResponseHeaderSink,
-) -> (
-    OperationRun<'exec, 'exec>,
-    Result<EndHooksDone, PlanExecutionOutput>,
-) {
+) -> EndHooksRun<'exec> {
     let size = run.arena.bodies.iter().map(|b| b.len()).sum();
     let mut payload = OnExecuteEndHookPayload {
         data: ResponseData::new(run, rejected),
@@ -660,7 +666,8 @@ fn run_end_hooks<'exec>(
     if let Some(response) = early {
         // an early response's own headers replace these when it has any
         sink.store(payload.response_headers);
-        return (run, Err(on_execute_output(response, sink)));
+        let outcome = Err(on_execute_output(response, sink));
+        return EndHooksRun { run, outcome };
     }
     let mut errors = payload.errors;
     errors.extend(data_errors);
@@ -670,7 +677,10 @@ fn run_end_hooks<'exec>(
         headers: payload.response_headers,
         patches,
     };
-    (run, Ok(done))
+    EndHooksRun {
+        run,
+        outcome: Ok(done),
+    }
 }
 
 /// Adds `extensions` members written as JSON (`"a":1,"b":2` inside braces) to `to`
@@ -771,7 +781,7 @@ fn finish_with_plugins<'exec>(
     let mut patches = None;
 
     if !callbacks.is_empty() {
-        let (run, done) = run_end_hooks(
+        let EndHooksRun { run, outcome } = run_end_hooks(
             callbacks,
             state,
             executed.run,
@@ -783,7 +793,7 @@ fn finish_with_plugins<'exec>(
             false,
             response_header_sink,
         );
-        let done = match done {
+        let done = match outcome {
             Ok(done) => done,
             Err(early) => return early,
         };

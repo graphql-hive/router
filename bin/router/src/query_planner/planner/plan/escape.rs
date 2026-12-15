@@ -127,6 +127,9 @@ impl<'s, 'o> Plan<'s, 'o> {
             &mut vec![(fid, s.query)],
             &mut tops,
         );
+        if let DeepPass::Picked(left) = &self.deep {
+            debug_assert_eq!(left.len(), 0, "fewer deep candidates than the dry pass met");
+        }
         self.deep = DeepPass::Greedy;
         if tops.is_empty() {
             return range;
@@ -365,7 +368,9 @@ impl<'s, 'o> Plan<'s, 'o> {
                 continue;
             }
             let g = if let DeepPass::Picked(pick) = &mut self.deep {
-                pick.next().flatten()
+                let decision = pick.next();
+                debug_assert!(decision.is_some(), "more deep candidates than the dry pass met");
+                decision.flatten()
             } else if e.multi {
                 s.owners(lf)
                     .iter()
@@ -836,7 +841,7 @@ impl<'s, 'o> Plan<'s, 'o> {
             let key = match e.field.written() {
                 Some(f) => self.op.fields[f as usize].key,
                 // any other item stands for itself
-                None => e.field.0,
+                None => e.field.encoded(),
             };
             self.unit_at.push(UnitAt {
                 fetch: ef,
@@ -1437,7 +1442,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         let kind = item.kind();
         let full = match kind {
             ItemKind::Field(fid) => self.op.fields[fid as usize].subtree_signature,
-            _ => item.0,
+            _ => item.encoded(),
         } | if split { 0 } else { 1 << 31 };
         if let Some(&u) = self.unit_memo.get(&(full, sg, ty)) {
             return u;

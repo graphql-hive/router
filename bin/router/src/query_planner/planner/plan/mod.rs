@@ -446,6 +446,12 @@ impl Item {
         self.0
     }
 
+    /// The item as one number, different for every item of every kind: for memo keys and
+    /// for items that stand for themselves
+    fn encoded(self) -> u32 {
+        self.0
+    }
+
     fn chain_index(self) -> Option<u32> {
         match self.kind() {
             ItemKind::Chain(ci) => Some(ci),
@@ -453,6 +459,37 @@ impl Item {
         }
     }
 }
+#[cfg(test)]
+mod item_tests {
+    use super::{Item, ItemKind};
+
+    #[test]
+    fn every_kind_reads_back() {
+        assert!(matches!(Item::LIST.kind(), ItemKind::List));
+        assert!(matches!(Item::field(7).kind(), ItemKind::Field(7)));
+        assert!(matches!(Item::inline(7).kind(), ItemKind::Inline(7)));
+        assert!(matches!(Item::spread(7).kind(), ItemKind::Spread(7)));
+        assert!(matches!(Item::chain(7).kind(), ItemKind::Chain(7)));
+        assert_eq!(Item::field(7).written(), Some(7));
+        assert_eq!(Item::LIST.written(), None);
+        assert_eq!(Item::inline(7).written(), None);
+        assert_eq!(Item::chain(7).chain_index(), Some(7));
+        assert_eq!(Item::spread(7).chain_index(), None);
+        let all = [
+            Item::field(7),
+            Item::inline(7),
+            Item::spread(7),
+            Item::chain(7),
+            Item::LIST,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.encoded(), b.encoded());
+            }
+        }
+    }
+}
+
 /// Response key ids past the operation's own (see `key_id`).
 const EXTRA_KEY: u32 = 1 << 30;
 /// subgraph of a lifted escape nobody can fetch

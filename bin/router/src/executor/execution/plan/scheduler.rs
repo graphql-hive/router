@@ -153,7 +153,7 @@ impl<'p, 's> OperationRun<'p, 's> {
         }
     }
 
-    /// The request an `PreparedRequest::request_id` ticket is for. Requests sent in parts (one per
+    /// The request a `PreparedRequest::ticket` is for. Requests sent in parts (one per
     /// group of @fromContext values) get one ticket per part.
     pub fn request_of(&self, ticket: Ticket) -> u32 {
         self.part_of(ticket).0
