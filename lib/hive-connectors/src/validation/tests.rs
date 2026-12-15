@@ -195,6 +195,138 @@ fn requestless_and_selection_variables() {
     );
 }
 
+fn items() -> SubgraphSchema {
+    let mut schema = schema();
+    schema
+        .types
+        .get_mut("Query")
+        .unwrap()
+        .fields
+        .get_mut("item")
+        .unwrap()
+        .ty = "Item".into();
+    schema
+        .types
+        .insert("Item".into(), object(&[("id", "ID"), ("name", "String")]));
+    schema
+}
+
+#[test]
+fn selection_against_declared_fields() {
+    let mut schema = items();
+    let mut item = object(&[
+        ("id", "ID"),
+        ("sub", "Sub"),
+        ("parent", "Item"),
+        ("search", "String"),
+        ("result", "Result"),
+    ]);
+    item.fields.get_mut("search").unwrap().arguments =
+        schema.types["Query"].fields["item"].arguments.clone();
+    schema.types.insert("Item".into(), item);
+    schema.types.insert("Sub".into(), object(&[("id", "ID")]));
+    schema
+        .types
+        .insert("Result".into(), TypeDefinition::new(TypeKind::Union));
+    let input = |selection| directives(json!({"http":{"GET":"https://a"},"selection":selection}));
+    for (selection, code) in [
+        ("sub { unknown }", "SELECTED_FIELD_NOT_FOUND"),
+        ("id { id }", "GROUP_SELECTION_IS_NOT_OBJECT"),
+        ("search", "CONNECTORS_FIELD_WITH_ARGUMENTS"),
+        ("parent { id }", "CIRCULAR_REFERENCE"),
+    ] {
+        assert_eq!(codes(&schema, input(selection)), [code]);
+    }
+    let mut field = Directives::default();
+    field.connectors.push(connect(
+        "Item",
+        Some("search"),
+        json!({"selection":"$this.result.id"}),
+    ));
+    assert_eq!(codes(&schema, field), ["UNSUPPORTED_VARIABLE_TYPE"]);
+    for version in [V0_1, V0_2, V0_3] {
+        schema.version = version;
+        for selection in ["sub", "sub: $({id: $.id})"] {
+            assert_eq!(
+                codes(&schema, input(selection)),
+                ["GROUP_SELECTION_REQUIRED_FOR_OBJECT"]
+            );
+        }
+    }
+}
+
+#[test]
+fn entity_resolver_positions_and_argument_types() {
+    let mut schema = items();
+    let resolver = || directives(json!({"entity":true,"selection":"id: $args.id name: 'name'"}));
+    assert!(codes(&schema, resolver()).is_empty());
+    for (parent, field, entity, expected) in [
+        ("Query", None, true, "CONNECT_ON_ROOT"),
+        ("Item", None, false, "CONNECT_ON_TYPE_MUST_BE_ENTITY"),
+        ("Item", Some("id"), true, "ENTITY_NOT_ON_ROOT_QUERY"),
+    ] {
+        let input = Directives {
+            connectors: vec![connect(
+                parent,
+                field,
+                json!({"selection":"1","entity":entity}),
+            )],
+            ..Directives::default()
+        };
+        assert_eq!(codes(&schema, input), [expected]);
+    }
+    for ty in ["ID", "Item!", "[Item]"] {
+        schema
+            .types
+            .get_mut("Query")
+            .unwrap()
+            .fields
+            .get_mut("item")
+            .unwrap()
+            .ty = ty.into();
+        assert_eq!(codes(&schema, resolver()), ["ENTITY_TYPE_INVALID"]);
+    }
+    let mut schema = items();
+    schema
+        .types
+        .get_mut("Item")
+        .unwrap()
+        .fields
+        .get_mut("id")
+        .unwrap()
+        .ty = "String".into();
+    assert_eq!(
+        codes(&schema, resolver()),
+        ["ENTITY_RESOLVER_ARGUMENT_MISMATCH"]
+    );
+    let mut input = object(&[("nested", "Missing")]);
+    input.kind = TypeKind::InputObject;
+    schema.types.insert("Input".into(), input);
+    schema
+        .types
+        .insert("Nested".into(), object(&[("nested", "ID")]));
+    schema
+        .types
+        .get_mut("Item")
+        .unwrap()
+        .fields
+        .get_mut("id")
+        .unwrap()
+        .ty = "Nested".into();
+    schema
+        .types
+        .get_mut("Query")
+        .unwrap()
+        .fields
+        .get_mut("item")
+        .unwrap()
+        .arguments
+        .get_mut("id")
+        .unwrap()
+        .ty = "Input!".into();
+    assert_eq!(codes(&schema, resolver()), ["MISSING_SCHEMA_TYPE"]);
+}
+
 #[test]
 fn transport_structure() {
     for (http, code) in [
