@@ -2783,6 +2783,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-connectors"
+version = "0.1.0"
+dependencies = [
+ "heck 0.5.0",
+ "http",
+ "percent-encoding",
+ "serde_json",
+ "strum 0.28.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hive-console-sdk"
 version = "0.3.24"
 dependencies = [
@@ -2854,7 +2866,7 @@ dependencies = [
  "graphql-differential",
  "graphql-tools",
  "headers-accept",
- "heck 0.5.0",
+ "hive-connectors",
  "hive-console-sdk",
  "http",
  "http-body-util",

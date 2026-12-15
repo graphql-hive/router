@@ -86,6 +86,7 @@ harness = false
 [dependencies]
 hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.24" }
 graphql-tools =  { path = "../../lib/graphql-tools", version = "0.5.15" }
+hive-connectors = { path = "../../lib/hive-connectors", version = "0.1.0" }
 
 tokio = { workspace = true }
 futures = { workspace = true }
@@ -131,7 +132,6 @@ reqwest-middleware = { workspace = true }
 vrl = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 encoding_rs = "0.8.35"
-heck = "0.5"
 regex-automata = { workspace = true }
 ahash = { workspace = true }
 rustls = { workspace = true }
