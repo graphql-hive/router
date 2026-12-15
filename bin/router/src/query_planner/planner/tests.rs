@@ -965,12 +965,17 @@ type N @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
     assert!(b.contains("@skip(if:$v){q}"), "{b}");
 }
 
-/// `run`, with the types and fields `denied` names left out (see `op::mask_fields`)
-fn run_denied(sdl: &str, query: &'static str, denied: &[(&str, Option<&str>)]) -> Out {
+/// `run`, with the written fields named `masked` left out, as authorization's filter hands
+/// them over (see `op::mask_written`)
+fn run_masked(sdl: &str, query: &'static str, masked: &[&str]) -> Out {
     let src: &'static str = Box::leak(format!("{HEAD}{sdl}").into_boxed_str());
     let s = schema::load(src).unwrap();
     let mut o = op::parse(query, &s).unwrap();
-    o.masked = op::mask_fields(&s, &o, &|ty, field| denied.contains(&(ty, field)));
+    o.masked = o
+        .fields
+        .iter()
+        .map(|f| masked.contains(&o.text(f.name_span)))
+        .collect();
     let p = plan::plan(&s, &o);
     let reqs = print::requests(&p);
     Out {
@@ -991,80 +996,24 @@ fn run_denied(sdl: &str, query: &'static str, denied: &[(&str, Option<&str>)]) -
     }
 }
 
-const ACCOUNTS: &str = r#"
-type Query @join__type(graph: A) {
-  me: User @join__field(graph: A)
-  feed: [Item] @join__field(graph: A)
-}
-type Mutation @join__type(graph: A) { a: Int }
-type User @join__type(graph: A) { accounts: [Account] }
-interface Account @join__type(graph: A) { handle: String }
-type Tw implements Account @join__type(graph: A) @join__implements(graph: A, interface: "Account") { handle: String }
-type Gh implements Account @join__type(graph: A) @join__implements(graph: A, interface: "Account") { handle: String }
-union Item @join__type(graph: A) @join__unionMember(graph: A, member: "Tw") @join__unionMember(graph: A, member: "Gh") = Tw | Gh
-"#;
-
 #[test]
-fn an_interface_fragment_has_the_rules_of_the_object_it_turns_out_to_be() {
-    // the interface field takes the rules of every implementation, so it's denied; `Tw.handle`
-    // isn't
-    let denied = [("Account", Some("handle")), ("Gh", Some("handle"))];
-    // `... on Account` inside a `Tw`: Tw's rules
-    let out = run_denied(
-        ACCOUNTS,
-        "{ me { accounts { ... on Tw { ...H } } } } fragment H on Account { handle }",
-        &denied,
-    );
-    assert!(out.ops[0].2.contains("handle"), "{:?}", out.ops);
-    // `... on Account` inside a union: once per object type, `Tw` keeps it
-    let out = run_denied(ACCOUNTS, "{ feed { ... on Account { handle } } }", &denied);
-    assert!(out.ops[0].2.contains("handle"), "{:?}", out.ops);
-    // denied on every object type: out
-    let denied = [
-        ("Account", Some("handle")),
-        ("Tw", Some("handle")),
-        ("Gh", Some("handle")),
-    ];
-    let out = run_denied(
-        ACCOUNTS,
-        "{ feed { __typename ... on Account { handle } } }",
-        &denied,
-    );
-    assert!(!out.ops[0].2.contains("handle"), "{:?}", out.ops);
-}
-
-#[test]
-fn denied_fields_stay_out_of_the_requests() {
-    // a denied field: no entity fetch for it
-    let out = run_denied(
+fn masked_fields_stay_out_of_the_requests() {
+    // a masked field: no entity fetch for it
+    let out = run_masked(
         USERS,
         "{ users { name reviews { body } } }",
-        &[("User", Some("reviews"))],
+        &["reviews", "body"],
     );
     assert_eq!(out.ops.len(), 1, "{:?}", out.ops);
     assert_eq!(out.ops[0].2, "{users{name}}");
-    // a denied type: the fields of that type are out too
-    let out = run_denied(
-        USERS,
-        "{ users { name reviews { body } } }",
-        &[("Review", None)],
-    );
-    assert_eq!(out.ops[0].2, "{users{name}}");
     // nothing left under `me`: no request at all
-    let out = run_denied(USERS, "{ me { name } }", &[("User", Some("name"))]);
+    let out = run_masked(USERS, "{ me { name } }", &["me", "name"]);
     assert!(out.ops.is_empty(), "{:?}", out.ops);
     // in a fragment spread twice: out at both
     let q = "{ me { ...U } team { lead { ...U } } } fragment U on User { id name }";
-    let out = run_denied(USERS, q, &[("User", Some("name"))]);
+    let out = run_masked(USERS, q, &["name"]);
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert!(!out.ops[0].2.contains("name"), "{:?}", out.ops);
-    // a denied inline fragment's fields are out, the rest stays
-    let out = run_denied(
-        USERS,
-        "{ me { id ... on User { name } } }",
-        &[("User", None)],
-    );
-    assert!(out.ops.is_empty(), "{:?}", out.ops);
 }
 
 #[test]

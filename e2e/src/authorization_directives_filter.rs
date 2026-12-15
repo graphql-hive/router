@@ -1835,6 +1835,39 @@ mod authorization_directives_in_filter_mode_e2e_tests {
         "#);
     }
 
+    /// The plan is keyed on what this query lost: users who lose the same fields here share one
+    /// plan, whatever else they're denied; a user who loses other fields here gets another
+    #[ntex::test]
+    async fn users_who_lose_the_same_fields_share_a_plan() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .file_config("configs/jwt_auth.directives.router.yaml")
+            .build()
+            .start()
+            .await;
+        let runtime = router
+            .schema_state()
+            .configured_runtime()
+            .expect("configured runtime to exist");
+        let query = "{ topProducts(first: 1) { upc price notes } }";
+        // both lose `price` and `notes`; one may see `shippingEstimate`, the other `birthday`,
+        // and the query asks for neither
+        for (scopes, plans) in [
+            ("read:shipping", 1),
+            ("read:birthday", 1),
+            // loses only `notes`
+            ("read:price", 2),
+        ] {
+            let res = router
+                .send_graphql_request(query, None, Some(authorization_header_with_scopes(scopes)))
+                .await;
+            assert!(res.status().is_success(), "Expected 200 OK");
+            runtime.plan_cache.run_pending_tasks().await;
+            assert_eq!(runtime.plan_cache.entry_count(), plans, "{scopes}");
+        }
+    }
+
     fn abstract_router_config() -> String {
         format!(
             r#"

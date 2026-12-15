@@ -154,10 +154,8 @@ impl<'s> PlannerSchemas<'s> {
         labels: u64,
         // the most `_entities` aliases one request to the subgraph carries
         max_aliases: impl Fn(&str) -> usize,
-        // the types and fields the request may not see, see `op::mask_fields`
-        denied: Option<op::Denied>,
-        // written fields the plugins' filters took out, as indexes into the parse's field
-        // table (`OperationFilterOutput::rejected_fields`)
+        // written fields authorization or the plugins' filters took out, as indexes into the
+        // parse's field table (`OperationFilterOutput::rejected_fields`)
         rejected: &[u32],
         // `@defer` makes parts (it's on)
         defer: bool,
@@ -185,9 +183,6 @@ impl<'s> PlannerSchemas<'s> {
             }
         };
         let mut op = op::from_doc(doc, s, operation_name).map_err(ProgramError::Invalid)?;
-        if let Some(denied) = denied {
-            op.masked = op::mask_fields(s, &op, denied);
-        }
         if !rejected.is_empty() {
             op::mask_written(&mut op, doc, rejected);
         }
@@ -235,14 +230,14 @@ impl<'s> PlannerSchemas<'s> {
         labels: u64,
         flat_defer: bool,
     ) -> Option<QueryPlan<Planning>> {
-        let args = (query, None, labels, flat_defer, None, &[][..], None, false);
+        let args = (query, None, labels, flat_defer, &[][..], None, false);
         self.with_plan(supergraph, args, &|_| usize::MAX, |_, _, _, plan| plan)
             .ok()
     }
 
-    /// `plan_with` for a request: the operation called `name`, without what authorization
-    /// `denied` it or what the plugins' filters took out (`rejected`, see `program`), so it shows
-    /// what the request runs
+    /// `plan_with` for a request: the operation called `name`, without what authorization or
+    /// the plugins' filters took out (`rejected`, see `program`), so it shows what the request
+    /// runs
     #[allow(clippy::too_many_arguments)]
     pub fn exposed_plan(
         &self,
@@ -250,16 +245,13 @@ impl<'s> PlannerSchemas<'s> {
         name: Option<&str>,
         labels: u64,
         flat_defer: bool,
-        denied: Option<op::Denied<'_>>,
         rejected: &[u32],
         parsed: Option<&super::planner::doc::Parsed>,
         // like `program`'s, so it shows the requests that run
         reuse: bool,
         max_aliases: &dyn Fn(&str) -> usize,
     ) -> Result<display::FetchPlan, String> {
-        let args = (
-            query, name, labels, flat_defer, denied, rejected, parsed, reuse,
-        );
+        let args = (query, name, labels, flat_defer, rejected, parsed, reuse);
         self.with_requests(args, max_aliases, |_, p, reqs| {
             if flat_defer {
                 return Ok(display::fetch_plan(p, reqs, None));
@@ -301,7 +293,6 @@ impl<'s> PlannerSchemas<'s> {
             name,
             labels,
             true,
-            None,
             &[][..],
             Some(parsed),
             entity_reuse,
@@ -341,7 +332,7 @@ impl<'s> PlannerSchemas<'s> {
     /// The planner's plan and requests for `exposed_plan`'s arguments, handed to `then`
     fn with_requests<R>(
         &self,
-        (query, name, labels, _, denied, rejected, parsed, reuse): PlanArgs<'_>,
+        (query, name, labels, _, rejected, parsed, reuse): PlanArgs<'_>,
         max_aliases: &dyn Fn(&str) -> usize,
         then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request]) -> Result<R, String>,
     ) -> Result<R, String> {
@@ -364,9 +355,6 @@ impl<'s> PlannerSchemas<'s> {
             }
         };
         let mut op = op::from_doc(doc, s, name)?;
-        if let Some(denied) = denied {
-            op.masked = op::mask_fields(s, &op, denied);
-        }
         if !rejected.is_empty() {
             op::mask_written(&mut op, doc, rejected);
         }
@@ -409,7 +397,6 @@ type PlanArgs<'a> = (
     Option<&'a str>,
     u64,
     bool,
-    Option<op::Denied<'a>>,
     &'a [u32],
     Option<&'a super::planner::doc::Parsed>,
     // planned for entity reuse
@@ -444,7 +431,10 @@ mod tests {
         let sdl = std::fs::read_to_string(path).unwrap();
         let fast = PlannerSchemas::new(&sdl).unwrap();
         let query = "{ products { id dimensions { size } } }";
-        let deny = |ty: &str, field: Option<&str>| ty == "ProductDimension" && field.is_none();
+        let doc = super::super::planner::doc::parse(query).unwrap();
+        let rejected: Vec<u32> = (0..doc.fields.len() as u32)
+            .filter(|&i| doc.fields[i as usize].name == "dimensions")
+            .collect();
         let program = fast
             .program(
                 query,
@@ -453,8 +443,7 @@ mod tests {
                 false,
                 0,
                 |_| usize::MAX,
-                Some(&deny),
-                &[],
+                &rejected,
                 false,
                 None,
             )
@@ -498,7 +487,6 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
                 false,
                 0,
                 |_| usize::MAX,
-                None,
                 &[],
                 false,
                 None,
@@ -652,9 +640,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         let fast = PlannerSchemas::new(&sdl).unwrap();
         let show = |query| {
             let plan = fast
-                .exposed_plan(query, None, 0, false, None, &[], None, false, &|_| {
-                    usize::MAX
-                })
+                .exposed_plan(query, None, 0, false, &[], None, false, &|_| usize::MAX)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };
@@ -699,9 +685,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
             let sdl = std::fs::read_to_string(path).unwrap();
             let fast = PlannerSchemas::new(&sdl).unwrap();
             let plan = fast
-                .exposed_plan(query, None, 0, false, None, &[], None, false, &|_| {
-                    usize::MAX
-                })
+                .exposed_plan(query, None, 0, false, &[], None, false, &|_| usize::MAX)
                 .unwrap();
             sonic_rs::to_string_pretty(&plan).unwrap()
         };

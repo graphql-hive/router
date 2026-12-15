@@ -1,4 +1,3 @@
-use crate::pipeline::authorization::DeniedRules;
 use crate::pipeline::demand_control::formula::DemandControlFormulaPlan;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -47,9 +46,7 @@ pub async fn plan_operation_with_cache(
     request_override_context: &mut RequestOverrideContext,
     cancellation_token: &CancellationToken,
     plugin_req_state: &Option<PluginRequestState<'_>>,
-    // what authorization denies this request: left out of the plan
-    denied: Option<&DeniedRules>,
-    // written fields the plugins' filters took out: left out of the plan too
+    // written fields authorization or the plugins' filters took out: left out of the plan
     rejected_fields: &[u32],
     // the parse stage's parse of the client's text: plans keep argument values, so they're
     // made and cached by the text
@@ -102,7 +99,6 @@ pub async fn plan_operation_with_cache(
             operation_name,
             options.entity_reuse,
             labels,
-            denied.map_or(0, DeniedRules::key),
             rejected_fields,
         );
 
@@ -120,7 +116,6 @@ pub async fn plan_operation_with_cache(
             .plan_cache
             .entry(plan_cache_key)
             .or_try_insert_with(async {
-                let deny = denied.map(|d| move |ty: &str, field: Option<&str>| d.denies(ty, field));
                 let program = fast.program(
                     query,
                     operation_name,
@@ -128,8 +123,6 @@ pub async fn plan_operation_with_cache(
                     options.entity_reuse,
                     labels,
                     |sg| options.max_aliases_per_request(sg),
-                    deny.as_ref()
-                        .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
                     rejected_fields,
                     normalized_operation.may_defer,
                     Some(parsed),
@@ -220,9 +213,8 @@ pub fn calculate_cache_key(
     operation_name: Option<&str>,
     entity_reuse: bool,
     labels: u64,
-    // `DeniedRules::key`, 0 when nothing's denied
-    denied: u64,
-    // `OperationFilterOutput::rejected_fields`, empty when no plugin filter took anything out
+    // `OperationFilterOutput::rejected_fields`: exactly what the planner masks, empty when
+    // neither authorization nor a plugin filter took anything out
     rejected_fields: &[u32],
 ) -> u128 {
     let mut hasher = Blake3Hasher::default();
@@ -230,7 +222,6 @@ pub fn calculate_cache_key(
     operation_name.hash(&mut hasher);
     entity_reuse.hash(&mut hasher);
     labels.hash(&mut hasher);
-    denied.hash(&mut hasher);
     // an empty list hashes to nothing: the key stays what it was without plugins
     if !rejected_fields.is_empty() {
         rejected_fields.hash(&mut hasher);

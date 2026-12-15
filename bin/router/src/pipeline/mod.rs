@@ -1,7 +1,7 @@
 use crate::config::authorization::UnauthorizedMode;
 use crate::http_utils::body::read_body_stream;
 use crate::pipeline::authorization::{
-    collect_required_policies, filter_unauthorized, AuthorizationError, DeniedRules,
+    collect_required_policies, filter_unauthorized, AuthorizationError,
 };
 use crate::pipeline::request_decompression::negotiate_request_encoding;
 use crate::query_planner::{
@@ -776,15 +776,12 @@ pub async fn execute_pipeline<'exec>(
         &client_request_details.jwt,
         request_context,
     )?;
-    let (unauthorized, denied) = match unauthorized {
-        Some((paths, errors, denied, fields)) => {
-            rejected_fields.extend(fields);
-            rejected_fields.sort_unstable();
-            rejected_fields.dedup();
-            (Some((paths, errors)), Some(denied))
-        }
-        None => (None, None),
-    };
+    let unauthorized = unauthorized.map(|(paths, errors, fields)| {
+        rejected_fields.extend(fields);
+        rejected_fields.sort_unstable();
+        rejected_fields.dedup();
+        (paths, errors)
+    });
     // authorization's errors first, then the plugins'
     let rejected = match (unauthorized, plugin_filtered) {
         (None, None) => None,
@@ -806,7 +803,6 @@ pub async fn execute_pipeline<'exec>(
         &mut progressive_override_ctx,
         &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
-        denied.as_ref(),
         &normalize_payload.remap_rejected_fields(&rejected_fields),
         normalize_payload.planner_document(),
         plugin_req_state.is_some().then(|| {
@@ -843,9 +839,6 @@ pub async fn execute_pipeline<'exec>(
             let fast = &supergraph.snapshot.schemas().fast_planner;
             let labels = fast.active_label_mask(&progressive_override_ctx);
             let flat = !supergraph.snapshot.options.query_planner.defer;
-            let deny = denied
-                .as_ref()
-                .map(|d| move |ty: &str, field: Option<&str>| d.denies(ty, field));
             // planned like the request's program, from the same text
             let planned = normalize_payload.planner_document();
             let options = &supergraph.snapshot.options.query_planner;
@@ -858,8 +851,6 @@ pub async fn execute_pipeline<'exec>(
                     graphql_params.operation_name.as_deref(),
                     labels,
                     flat,
-                    deny.as_ref()
-                        .map(|f| f as &dyn Fn(&str, Option<&str>) -> bool),
                     &normalize_payload.remap_rejected_fields(&rejected_fields),
                     Some(planned),
                     options.entity_reuse,
@@ -972,17 +963,12 @@ pub fn hash_graphql_extensions(extensions: &HashMap<String, Value>) -> u64 {
     hash_graphql_variables(extensions)
 }
 
-/// The paths this request may not see, with their errors and the rules it fails (for the
-/// planner), or the request turned down in reject mode. `None` when authorization lets all of
-/// it through.
+/// The paths this request may not see, with their errors, or the request turned down in reject
+/// mode. `None` when authorization lets all of it through.
 /// The written fields it goes without everywhere (`OperationFilterOutput::rejected_fields`) go
-/// to the planner too, so a denied non-null field takes its nulled parent out of the requests.
-type AuthorizeOutput = (
-    Vec<Vec<RejectedPathSegment>>,
-    Vec<GraphQLError>,
-    DeniedRules,
-    Vec<u32>,
-);
+/// to the planner and the plan cache key: they're all the planner leaves out, so a denied
+/// non-null field takes its nulled parent out of the requests too.
+type AuthorizeOutput = (Vec<Vec<RejectedPathSegment>>, Vec<GraphQLError>, Vec<u32>);
 
 fn authorize(
     router_config: &crate::config::HiveRouterConfig,
@@ -1033,8 +1019,7 @@ fn authorize(
         .iter()
         .map(|path| path.iter().map(RejectedPathSegment::from).collect())
         .collect();
-    let denied = DeniedRules::of(auth_metadata, jwt, &granted, router_config.jwt.enabled);
-    Ok(Some((paths, output.errors, denied, output.rejected_fields)))
+    Ok(Some((paths, output.errors, output.rejected_fields)))
 }
 
 #[cfg(test)]
