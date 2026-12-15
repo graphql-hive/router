@@ -11,7 +11,7 @@ pub mod validation;
 pub use expand::{Expansion, ExpansionError, SyntheticSubgraph};
 pub use models::*;
 pub use schema::SubgraphSchema;
-pub use validation::validate;
+pub use validation::{validate, ValidationResult};
 
 /// The Connect specification version linked by a subgraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
