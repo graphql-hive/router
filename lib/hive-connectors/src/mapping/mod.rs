@@ -11,16 +11,18 @@ mod tests;
 use serde_json::Value;
 
 use super::ConnectVersion;
-pub(crate) use eval::Variables;
-pub(crate) use methods::scalar_string;
-pub(crate) use parser::ParseError;
-pub(crate) use shape::{OutputShape, VariablePath};
-pub(crate) use template::{has_dot_segments, validate_http_origin, UrlKind, URL_COMPONENT};
-pub(crate) use template::{StringTemplate, TemplateMode};
+pub use eval::Variables;
+pub use methods::scalar_string;
+pub use parser::ParseError;
+pub use shape::{OutputShape, VariablePath};
+pub use template::{
+    has_dot_segments, validate_http_origin, RenderError, StringTemplate, TemplateMode, UrlKind,
+    URL_COMPONENT,
+};
 
 /// A connector mapping parsed for its declared Connect specification version.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Selection(Expr);
+pub struct Selection(Expr);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Expr {

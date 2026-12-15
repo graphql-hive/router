@@ -17,20 +17,12 @@ use super::{
 };
 
 pub(crate) mod expand;
-pub(crate) mod mapping;
+pub(crate) use hive_connectors::{mapping, ConnectVersion};
 use mapping::{Selection, StringTemplate, UrlKind};
 
 const CONNECT_SPEC: &str = "https://specs.apollo.dev/connect/";
 
 type Literal<'a> = Value<'a, String>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConnectVersion {
-    V0_1,
-    V0_2,
-    V0_3,
-    V0_4,
-}
 
 #[derive(Debug)]
 pub struct ConnectorDefinitions {

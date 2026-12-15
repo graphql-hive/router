@@ -451,7 +451,8 @@ fn equal(left: &Value, right: &Value) -> bool {
     }
 }
 
-pub(crate) fn scalar_string(input: &Value) -> Result<String, &'static str> {
+/// Converts a JSON scalar to template text, treating null as an empty string.
+pub fn scalar_string(input: &Value) -> Result<String, &'static str> {
     match input {
         Value::Null => Ok(String::new()),
         Value::String(text) => Ok(text.clone()),

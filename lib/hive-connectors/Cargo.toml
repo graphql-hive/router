@@ -1,0 +1,19 @@
+[package]
+name = "hive-connectors"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "Apollo Connectors declarations and JSONSelection mappings for GraphQL federation"
+license = "MIT"
+publish = true
+repository = "https://github.com/graphql-hive/router"
+homepage = "https://github.com/graphql-hive/router"
+authors = ["The Guild"]
+
+[dependencies]
+heck = "0.5"
+http = { workspace = true }
+percent-encoding = "2.3.2"
+serde_json = { workspace = true, features = ["preserve_order"] }
+strum = { workspace = true }
+thiserror = { workspace = true }

@@ -4,7 +4,8 @@ use serde_json::Value;
 
 use super::{methods::scalar_string, ConnectVersion, ParseError, Selection, Variables};
 
-pub(crate) const URL_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+/// The characters to percent-encode in an interpolated URL component.
+pub const URL_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
     .remove(b'_')
@@ -32,14 +33,18 @@ const CONSTANT: &AsciiSet = &URL_COMPONENT
 
 /// A parsed URL or header value with JSONSelection expressions in braces.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StringTemplate {
+pub struct StringTemplate {
     parts: Vec<Part>,
     static_url_origin: bool,
 }
 
-pub(crate) enum UrlKind {
+/// The directive context that determines which URL forms are valid.
+pub enum UrlKind {
+    /// A source base URL, which may obtain its origin from configuration.
     Source,
+    /// A relative URL resolved against a source.
     SourcedConnect,
+    /// An absolute URL with a fixed HTTP or HTTPS origin.
     SourcelessConnect,
 }
 
@@ -51,24 +56,28 @@ enum Part {
 
 /// Determines how template values are encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TemplateMode {
+pub enum TemplateMode {
+    /// Percent-encodes each expression as a URL component.
     Url,
     /// Leaves the leading expression unencoded so it can supply the source URL origin.
     SourceUrl,
+    /// Interpolates header values without percent-encoding.
     Header,
 }
 
 /// A template expression evaluated to a value that cannot be rendered as a string.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{reason} in template expression at byte {offset}")]
-pub(crate) struct RenderError {
-    pub(crate) offset: usize,
-    pub(crate) reason: &'static str,
+pub struct RenderError {
+    /// The zero-based byte offset of the expression in the template.
+    pub offset: usize,
+    /// The reason the value cannot be rendered.
+    pub reason: &'static str,
 }
 
 impl StringTemplate {
     /// Parses the template and each embedded selection for the specified Connect version.
-    pub(crate) fn parse(source: &str, version: ConnectVersion) -> Result<Self, ParseError> {
+    pub fn parse(source: &str, version: ConnectVersion) -> Result<Self, ParseError> {
         let mut offset = 0;
         let mut parts = Vec::new();
         while let Some(open) = source[offset..].find('{') {
@@ -119,25 +128,28 @@ impl StringTemplate {
     }
 
     /// Iterates over the embedded selections in order of appearance.
-    pub(crate) fn expressions(&self) -> impl Iterator<Item = &Selection> {
+    pub fn expressions(&self) -> impl Iterator<Item = &Selection> {
         self.parts.iter().filter_map(|part| match part {
             Part::Expression { selection, .. } => Some(selection),
             Part::Text(_) => None,
         })
     }
 
-    pub(crate) fn has_static_url_origin(&self) -> bool {
+    /// Returns whether the scheme and authority are independent of template variables.
+    pub fn has_static_url_origin(&self) -> bool {
         self.static_url_origin
     }
 
-    pub(crate) fn has_static_https_origin(&self) -> bool {
+    /// Returns whether the template has a fixed HTTPS origin.
+    pub fn has_static_https_origin(&self) -> bool {
         self.has_static_url_origin()
             && matches!(self.parts.first(), Some(Part::Text(prefix)) if prefix
                 .split_once("://")
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")))
     }
 
-    pub(crate) fn telemetry_path_template(&self, absolute: bool) -> String {
+    /// Replaces expressions with `{}` and omits the origin, query and fragment for telemetry.
+    pub fn telemetry_path_template(&self, absolute: bool) -> String {
         let mut path = String::new();
         let mut in_scheme = absolute;
         let mut in_authority = absolute;
@@ -170,11 +182,13 @@ impl StringTemplate {
         path
     }
 
-    pub(crate) fn has_expressions(&self) -> bool {
+    /// Returns whether this template contains any embedded selections.
+    pub fn has_expressions(&self) -> bool {
         !matches!(self.parts.as_slice(), [] | [Part::Text(_)])
     }
 
-    pub(crate) fn validate_url(&self, kind: UrlKind) -> Result<(), &'static str> {
+    /// Checks the URL structure and variable restrictions before rendering.
+    pub fn validate_url(&self, kind: UrlKind) -> Result<(), &'static str> {
         if matches!(kind, UrlKind::Source)
             && self.expressions().any(|expr| {
                 expr.variable_paths()
@@ -233,7 +247,7 @@ impl StringTemplate {
     /// Renders the template using only the supplied variables. Null and missing values become
     /// empty strings. The caller must validate the assembled URL or header before using it.
     /// Adds the number of mapping problems hit along the way to `problems`.
-    pub(crate) fn render(
+    pub fn render(
         &self,
         variables: &Variables<'_>,
         mode: TemplateMode,
@@ -269,14 +283,16 @@ impl StringTemplate {
     }
 }
 
-pub(crate) fn validate_http_origin(uri: &Uri) -> Result<(), &'static str> {
+/// Requires an HTTP or HTTPS scheme and a nonempty host.
+pub fn validate_http_origin(uri: &Uri) -> Result<(), &'static str> {
     if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none_or(str::is_empty) {
         return Err("URL requires an HTTP(S) scheme and host");
     }
     Ok(())
 }
 
-pub(crate) fn has_dot_segments(path: &str) -> bool {
+/// Returns whether the path contains a `.` or `..` segment, including encoded forms.
+pub fn has_dot_segments(path: &str) -> bool {
     path.split('/').any(|segment| {
         // encoding dot segments doesn't stop every server from treating them as navigation.
         let mut bytes = percent_decode_str(segment);
