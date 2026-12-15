@@ -81,6 +81,7 @@ impl Context<'_> {
                 &path,
                 "selection",
                 "INVALID_SELECTION",
+                false,
                 &mut BTreeMap::new(),
             )?;
         }
@@ -149,13 +150,12 @@ impl Context<'_> {
             self.schema.version,
             ConnectVersion::V0_1 | ConnectVersion::V0_2
         );
-        let (paths, invalid_method) = selection.expression_inputs(early);
+        let paths = selection
+            .expression_inputs(early)
+            .map_err(|reason| Diagnostic::new(code, argument, reason))?;
         let mut inputs = BTreeMap::new();
-        for path in paths {
-            self.variable(&path, argument, code, &mut inputs)?;
-        }
-        if let Some(reason) = invalid_method {
-            return Err(Diagnostic::new(code, argument, reason));
+        for (path, indexed) in paths {
+            self.variable(&path, argument, code, indexed, &mut inputs)?;
         }
         if selection.is_empty()
             || !compatible(
@@ -177,6 +177,7 @@ impl Context<'_> {
         path: &VariablePath,
         argument: &str,
         code: &'static str,
+        indexed: bool,
         inputs: &mut BTreeMap<String, OutputShape>,
     ) -> Result<(), Diagnostic> {
         let name = path.variable.as_str();
@@ -211,8 +212,8 @@ impl Context<'_> {
         }
         let shape = inputs.entry(name.to_owned()).or_insert_with(|| match name {
             "status" => Integer,
-            "args" | "this" | "request" | "response" | "env" => Object(BTreeMap::new()),
-            "batch" => Array(Box::new(Object(BTreeMap::new()))),
+            "args" | "this" | "request" | "response" | "env" => Object(Default::default()),
+            "batch" => Array(Box::new(Object(Default::default()))),
             _ => Unknown,
         });
         let mut current = shape;
@@ -239,7 +240,9 @@ impl Context<'_> {
                 return Err(invalid());
             };
             let next = match name {
-                "request" | "response" if index == 0 && key == "headers" => Object(BTreeMap::new()),
+                "request" | "response" if index == 0 && key == "headers" => {
+                    Object(Default::default())
+                }
                 "request" | "response" if index == 1 => Array(Box::new(Text)),
                 "env" if index == 0 => OneOf(vec![Text, Missing]),
                 "args" | "this" | "batch" => {
@@ -261,7 +264,10 @@ impl Context<'_> {
                             })?
                             .ty
                     } else {
-                        if selection && def.kind == TypeKind::Union {
+                        if def.kind == TypeKind::Union {
+                            if !selection {
+                                return Ok(());
+                            }
                             return Err(Diagnostic::new(
                                 "UNSUPPORTED_VARIABLE_TYPE",
                                 argument,
@@ -277,6 +283,19 @@ impl Context<'_> {
             };
             current = fields.entry(key.clone()).or_insert(next);
         }
+        if indexed {
+            let target = match current {
+                OneOf(items) => &items[0],
+                other => &*other,
+            };
+            if !matches!(target, Array(_) | Text | Unknown) {
+                return Err(Diagnostic::new(
+                    code,
+                    argument,
+                    "->first expects an array or a string",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -290,7 +309,7 @@ impl Context<'_> {
             _ => match self.schema.types.get(name).map(|t| t.kind) {
                 Some(TypeKind::Scalar) | None => Unknown,
                 Some(TypeKind::Enum) => Text,
-                _ => Object(BTreeMap::new()),
+                _ => Object(Default::default()),
             },
         };
         let mut nullable = true;

@@ -183,7 +183,7 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
     for (index, (position, args)) in directives.connectors.into_iter().enumerate() {
         let location = Location::Connector(index, position.clone());
         if position.field_name.is_none()
-            && [&schema.query, &schema.mutation, &schema.subscription]
+            && [&schema.query, &schema.mutation]
                 .into_iter()
                 .any(|root| root.as_ref() == Some(&position.type_name))
         {
@@ -191,7 +191,7 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> Vec<Diagnost
                 Diagnostic::new(
                     "CONNECT_ON_ROOT",
                     "",
-                    "apply the connector to a field, not an operation root",
+                    "apply the connector to a field, not the query or mutation root",
                 )
                 .at(location),
             );
