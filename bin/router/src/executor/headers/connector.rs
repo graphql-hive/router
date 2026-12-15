@@ -150,7 +150,7 @@ impl ConnectorHeaderRule {
 }
 
 /// Router header rules cannot insert, remove or propagate headers managed by the HTTP client.
-/// Only a connector declaration may override `Host` with a static value.
+/// Only a connector declaration may override `Host` with a `value` template.
 fn is_transport_header(name: &HeaderName) -> bool {
     hive_connectors::is_transport_header(name) || *name == http::header::HOST
 }
