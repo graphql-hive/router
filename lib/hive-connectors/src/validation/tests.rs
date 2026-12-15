@@ -706,8 +706,15 @@ fn arrays_and_nested_alternatives_cover_object_fields() {
         },
     );
     schema.types.insert("Child".into(), object(&[("id", "ID")]));
+    schema.types.get_mut("Item").unwrap().fields.insert(
+        "ids".into(),
+        Field {
+            ty: "[ID]".into(),
+            ..Field::default()
+        },
+    );
     let input = directives(
-        json!({"selection":"[{id: 1, name: 'a', children: $config.x->match([1, [{id: 2}]], [@, null])}]"}),
+        json!({"selection":"[{id: 1, name: 'a', ids: [1, 2], children: $config.x->match([1, [{id: 2}]], [@, null])}]"}),
     );
     assert!(codes(&schema, input).is_empty());
 }
