@@ -62,17 +62,19 @@ impl SubgraphSchema {
         use OutputShape::*;
         if let OneOf(choices) = shape {
             let mut matched = false;
+            let mut failed = false;
             for choice in choices {
                 let start = seen.len();
                 let depth = path.len();
                 if self.walk_selection(parent, choice, path, seen).is_ok() {
-                    matched = true;
+                    matched |= seen.len() > start;
                 } else {
+                    failed = true;
                     seen.truncate(start);
                     path.truncate(depth);
                 }
             }
-            return if matched {
+            return if matched || !failed {
                 Ok(())
             } else {
                 Err(Diagnostic::new(
@@ -100,7 +102,7 @@ impl SubgraphSchema {
             let target = split_type_ref(&field.ty).0;
             let group = matches!(child, Object(_) | Array(_));
             let object = self.kind(target) == Some(TypeKind::Object);
-            if (!legacy || group) && path.contains(&target) {
+            if (!legacy || (group && field.arguments.is_empty())) && path.contains(&target) {
                 return Err(problem(
                     "CIRCULAR_REFERENCE",
                     "returns a type already selected on this path",

@@ -236,6 +236,63 @@ fn items() -> SubgraphSchema {
 }
 
 #[test]
+fn method_inputs_and_selection_references() {
+    let mut schema = schema();
+    let args = &mut schema
+        .types
+        .get_mut("Query")
+        .unwrap()
+        .fields
+        .get_mut("item")
+        .unwrap()
+        .arguments;
+    for (name, ty) in [("ids", "[String]"), ("count", "Int!")] {
+        args.insert(
+            name.into(),
+            Argument {
+                ty: ty.into(),
+                default_value: None,
+            },
+        );
+    }
+    let input =
+        |body| directives(json!({"http":{"POST":"https://a", "body":body},"selection":"$"}));
+    for version in [V0_3, V0_4] {
+        schema.version = version;
+        let nullable = directives(
+            json!({"http":{"GET":"https://a/{$args.ids->first}"},"selection":"$args.id->get('x')"}),
+        );
+        assert!(codes(&schema, nullable).is_empty());
+        for body in ["$args.id->jsonStringify()", "$args.id->jsonParse()"] {
+            assert!(codes(&schema, input(body)).is_empty());
+        }
+        for body in ["$args.count->first", "$args.id->split(1)"] {
+            assert_eq!(codes(&schema, input(body)), ["INVALID_BODY"]);
+        }
+        let first = directives(json!({"http":{"GET":"https://a"}, "selection":"$args.ids->first"}));
+        assert_eq!(codes(&schema, first), ["UNDEFINED_FIELD"]);
+    }
+    schema.version = V0_2;
+    assert!(codes(&schema, input("$args.id->as($v)->echo($v)")).is_empty());
+}
+
+#[test]
+fn subscription_type_connector_is_a_schema_error() {
+    let mut schema = schema();
+    schema.subscription = Some("Events".into());
+    schema
+        .types
+        .insert("Events".into(), object(&[("event", "ID")]));
+    let mut input = directives(json!({"selection":"1"}));
+    input.connectors.push(connect(
+        "Events",
+        None,
+        json!({"http":{"GET":"https://a"},"selection":"event"}),
+    ));
+    assert_eq!(codes(&schema, input), ["SUBSCRIPTION_IN_CONNECTORS"]);
+}
+
+#[test]
 fn selection_against_declared_fields() {
     let mut schema = items();
     let mut item = object(&[
@@ -258,6 +315,11 @@ fn selection_against_declared_fields() {
         ("id { id }", "GROUP_SELECTION_IS_NOT_OBJECT"),
         ("search", "CONNECTORS_FIELD_WITH_ARGUMENTS"),
         ("parent { id }", "CIRCULAR_REFERENCE"),
+        ("search parent { id }", "CONNECTORS_FIELD_WITH_ARGUMENTS"),
+        (
+            "$->match([1, {id: 1, nope: 1}], [@, null])",
+            "GRAPHQL_ERROR",
+        ),
     ] {
         assert_eq!(codes(&schema, input(selection)), [code]);
     }
@@ -268,9 +330,15 @@ fn selection_against_declared_fields() {
         json!({"selection":"$this.result.id"}),
     ));
     assert_eq!(codes(&schema, field), ["UNSUPPORTED_VARIABLE_TYPE"]);
+    let item = schema.types.get_mut("Item").unwrap();
+    item.fields.get_mut("search").unwrap().ty = "Item".into();
     for version in [V0_1, V0_2, V0_3] {
         schema.version = version;
-        for selection in ["sub", "sub: $({id: $.id})"] {
+        assert_eq!(
+            codes(&schema, input("search { id }")),
+            ["CONNECTORS_FIELD_WITH_ARGUMENTS"]
+        );
+        for selection in ["sub", "sub: $({id: $.id})", "id sub parent { id } search"] {
             assert_eq!(
                 codes(&schema, input(selection)),
                 ["GROUP_SELECTION_REQUIRED_FOR_OBJECT"]
@@ -450,11 +518,18 @@ fn batch_keys_are_read_from_each_response() {
         codes(&schema, batch("name")),
         ["CONNECTORS_BATCH_KEY_NOT_IN_SELECTION"]
     );
-    assert_eq!(
-        codes(&schema, batch("name id: $context.id")),
-        ["CONNECTORS_NON_ROOT_BATCH_KEY"]
-    );
+    for mapping in [
+        "name id: $context.id",
+        "name id: $context.id->first",
+        "name id: $context.id->as($v)->echo($v)",
+    ] {
+        assert_eq!(
+            codes(&schema, batch(mapping)),
+            ["CONNECTORS_NON_ROOT_BATCH_KEY"]
+        );
+    }
     assert!(codes(&schema, batch("name id: $.key")).is_empty());
+    assert!(codes(&schema, batch("name id: $.key->as($v)->echo($v)")).is_empty());
 }
 
 #[test]
