@@ -39,6 +39,7 @@ pub struct StringTemplate {
 }
 
 /// The directive context that determines which URL forms are valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlKind {
     /// A source base URL, which may obtain its origin from configuration.
     Source,
@@ -188,7 +189,8 @@ impl StringTemplate {
     }
 
     /// Checks the URL structure and variable restrictions before rendering.
-    pub fn validate_url(&self, kind: UrlKind) -> Result<(), &'static str> {
+    /// Returns the diagnostic code and reason if the template is invalid.
+    pub fn validate_url(&self, kind: UrlKind) -> Result<(), (&'static str, &'static str)> {
         if matches!(kind, UrlKind::Source)
             && self.expressions().any(|expr| {
                 expr.variable_paths()
@@ -196,7 +198,10 @@ impl StringTemplate {
                     .any(|path| !matches!(path.variable.as_str(), "config" | "env"))
             })
         {
-            return Err("source baseURL expressions may only read $config and $env");
+            return Err((
+                "INVALID_URL",
+                "source baseURL expressions may only read $config and $env",
+            ));
         }
         let mut sample = String::new();
         for part in &self.parts {
@@ -210,14 +215,17 @@ impl StringTemplate {
             UrlKind::SourcedConnect => {
                 let path = sample.split('?').next().unwrap_or_default();
                 if path.split('/').next().is_some_and(|p| p.contains(':')) {
-                    return Err("connect URL must be relative when a source is set");
+                    return Err((
+                        "ABSOLUTE_CONNECT_URL_WITH_SOURCE",
+                        "connect URL must be relative when a source is set",
+                    ));
                 }
                 PathAndQuery::try_from(if sample.starts_with('/') {
                     sample.to_owned()
                 } else {
                     format!("/{sample}")
                 })
-                .map_err(|_| "invalid connect URL path or query")?
+                .map_err(|_| ("INVALID_URL", "invalid connect URL path or query"))?
             }
             UrlKind::Source
                 if matches!(self.parts.first(), Some(Part::Expression { .. }))
@@ -225,21 +233,35 @@ impl StringTemplate {
             {
                 // an expression may provide the entire origin; check it after rendering.
                 PathAndQuery::try_from(format!("/{sample}"))
-                    .map_err(|_| "invalid source baseURL path or query")?
+                    .map_err(|_| ("INVALID_URL", "invalid source baseURL path or query"))?
             }
             _ => {
                 if matches!(kind, UrlKind::SourcelessConnect) && !self.has_static_url_origin() {
-                    return Err("connect URL requires a static HTTP(S) origin");
+                    let code = if sample.contains("://") {
+                        "INVALID_URL"
+                    } else {
+                        "RELATIVE_CONNECT_URL_WITHOUT_SOURCE"
+                    };
+                    return Err((code, "connect URL requires a static HTTP(S) origin"));
                 }
-                let uri = sample.parse::<Uri>().map_err(|_| "invalid HTTP(S) URL")?;
-                validate_http_origin(&uri)?;
+                let uri = sample
+                    .parse::<Uri>()
+                    .map_err(|_| ("INVALID_URL", "invalid HTTP(S) URL"))?;
+                validate_http_origin(&uri).map_err(|reason| {
+                    let code = if matches!(uri.scheme_str(), Some("http" | "https")) {
+                        "INVALID_URL"
+                    } else {
+                        "INVALID_URL_SCHEME"
+                    };
+                    (code, reason)
+                })?;
                 uri.into_parts()
                     .path_and_query
                     .unwrap_or_else(|| PathAndQuery::from_static("/"))
             }
         };
         if has_dot_segments(path_and_query.path()) {
-            return Err("URL path cannot contain dot segments");
+            return Err(("INVALID_URL", "URL path cannot contain dot segments"));
         }
         Ok(())
     }
