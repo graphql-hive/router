@@ -76,15 +76,21 @@ fn repeated_outputs_only_provide_extra_fields_on_their_own_path() {
     let mut source = schema(
         "Query",
         Some("item"),
-        json!({"selection": "id name related { id }"}),
+        json!({"selection": "id name price related { id }"}),
     );
-    source.types.insert(
-        "Item".into(),
-        object(&[("id", "ID!"), ("name", "String"), ("related", "Item")]),
+    let item = source.types.get_mut("Item").unwrap();
+    item.fields.get_mut("price").unwrap().overridden = true;
+    item.fields.insert(
+        "related".into(),
+        Field {
+            ty: "Item".into(),
+            ..Field::default()
+        },
     );
     let (_, schema) = expand_one(&source);
     let item = &schema.types["Item"];
     assert!(!item.fields["id"].external);
+    assert!(item.fields["price"].external);
     assert!(item.fields["name"].external);
     assert!(item.fields["related"].external);
     assert_eq!(
@@ -176,6 +182,77 @@ fn abstract_output_carries_interface_keys_to_implementers() {
     assert_eq!(book.keys, schema.types["Item"].keys);
     assert!(!book.fields["name"].external);
     assert!(!book.fields.contains_key("author"));
+}
+
+#[test]
+fn interface_object_outputs_keep_non_resolvable_keys() {
+    let mut source = schema("Query", Some("item"), json!({"selection": "id name"}));
+    let item = source.types.get_mut("Item").unwrap();
+    item.interface_object = true;
+    item.keys.push(Key {
+        fields: "id".into(),
+        resolvable: true,
+    });
+    let (metadata, schema) = expand_one(&source);
+    assert!(metadata.interface_objects.contains("Item"));
+    let item = &schema.types["Item"];
+    assert_eq!(item.kind, TypeKind::Object);
+    assert!(item.interface_object);
+    assert_eq!(
+        item.keys,
+        [Key {
+            fields: "id".into(),
+            resolvable: false
+        }]
+    );
+}
+
+#[test]
+fn union_outputs_select_local_members_and_report_the_failing_connector() {
+    let mut source = schema(
+        "Query",
+        Some("item"),
+        json!({"selection": "__typename: \"Book\" title"}),
+    );
+    let mut union = TypeDefinition::new(TypeKind::Union);
+    union.members.extend(["Book".into(), "Film".into()]);
+    source.types.insert("Item".into(), union);
+    source
+        .types
+        .insert("Book".into(), object(&[("title", "String")]));
+    source
+        .types
+        .insert("Film".into(), object(&[("title", "String")]));
+    let (_, result) = expand_one(&source);
+    assert_eq!(
+        result.types["Item"].members,
+        BTreeSet::from(["Book".into()])
+    );
+    assert!(result.types["Book"].fields.contains_key("title"));
+    assert!(!result.types.contains_key("Film"));
+
+    source.connectors.extend(
+        schema(
+            "Query",
+            Some("item"),
+            json!({"selection": "__typename: \"Game\" title"}),
+        )
+        .connectors,
+    );
+    let error = Expansion::new(HashSet::new(), HashSet::new())
+        .expand(&source)
+        .unwrap_err();
+    assert_eq!(error.connector_index, 1);
+    assert!(error.reason.contains("Game is not a member of Item"));
+}
+
+#[test]
+fn v04_field_without_input_paths_uses_typename_as_key() {
+    let source = schema("Item", Some("price"), json!({"selection": "$(42)"}));
+    let (metadata, schema) = expand_one(&source);
+    assert_eq!(metadata.key.as_deref(), Some("__typename"));
+    assert_eq!(schema.types["Item"].keys[0].fields, "__typename");
+    assert!(!schema.types["Item"].fields.contains_key("__typename"));
 }
 
 #[test]
