@@ -2788,6 +2788,7 @@ version = "0.1.0"
 dependencies = [
  "heck 0.5.0",
  "http",
+ "indexmap 2.14.2",
  "percent-encoding",
  "serde",
  "serde_json",

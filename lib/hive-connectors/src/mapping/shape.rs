@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+use indexmap::IndexMap;
 
 use serde_json::Value;
 
@@ -27,7 +29,7 @@ pub enum OutputShape {
     /// An array with the given item shape.
     Array(Box<Self>),
     /// An object with the given field shapes.
-    Object(BTreeMap<String, Self>),
+    Object(IndexMap<String, Self>),
     /// The possible shapes of alternative results.
     OneOf(Vec<Self>),
 }
@@ -76,9 +78,15 @@ impl Selection {
     pub(crate) fn expression_inputs(
         &self,
         early: bool,
-    ) -> (BTreeSet<VariablePath>, Option<String>) {
+    ) -> Result<impl Iterator<Item = (VariablePath, bool)>, String> {
         let reads = self.reads(ReadMode::Expression { early });
-        (reads.paths, reads.invalid_method)
+        if let Some(reason) = reads.invalid_method {
+            return Err(reason);
+        }
+        Ok(reads.paths.into_iter().map(move |path| {
+            let indexed = reads.indexed.contains(&path);
+            (path, indexed)
+        }))
     }
 
     pub(crate) fn shape_with_variables(
@@ -102,15 +110,26 @@ impl Selection {
                     (fields, inherited)
                 }
                 Expr::Path(head, steps, children) => {
-                    let source = match head {
-                        Head::Variable(_) => true,
+                    let mut source = match head {
+                        Head::Variable(name) => {
+                            EXTERNAL_VARIABLES.contains(&name.as_str()) || inherited
+                        }
                         Head::Expression(inner) | Head::Literal(inner) => {
                             external(inner, &[], inherited)
                         }
                         _ => inherited,
-                    } && steps
-                        .iter()
-                        .all(|step| matches!(step, Step::Key(_) | Step::Optional));
+                    };
+                    for step in steps {
+                        match step {
+                            Step::Key(_)
+                            | Step::Optional
+                            | Step::Method(Method::First | Method::As, _) => {}
+                            Step::Method(Method::Echo, Some(args)) => {
+                                source = args.first().is_some_and(|arg| external(arg, &[], source));
+                            }
+                            _ => source = false,
+                        }
+                    }
                     let Some(fields) = children else {
                         return source;
                     };
@@ -135,11 +154,11 @@ impl Selection {
             let (Expr::Fields(members) | Expr::Path(_, _, Some(members))) = expr else {
                 return Unknown;
             };
-            let mut result = Object(BTreeMap::new());
+            let mut result = Object(IndexMap::new());
             for member in members {
                 let child = group(&member.value);
                 let fragment = match &member.name {
-                    Some(name) => Object(BTreeMap::from([(name.clone(), child)])),
+                    Some(name) => Object(IndexMap::from([(name.clone(), child)])),
                     None => child,
                 };
                 result = merge_shape(result, fragment);
@@ -342,11 +361,11 @@ fn object_shape(
     dollar: &OutputShape,
     locals: &mut Vec<(String, OutputShape)>,
 ) -> OutputShape {
-    let mut result = Object(BTreeMap::new());
+    let mut result = Object(IndexMap::new());
     for member in fields {
         let value = shape(&member.value, at, dollar, locals);
         let fragment = match &member.name {
-            Some(key) if value != Missing => Object(BTreeMap::from([(key.clone(), value)])),
+            Some(key) if value != Missing => Object(IndexMap::from([(key.clone(), value)])),
             Some(_) => continue,
             None => value,
         };
@@ -375,11 +394,8 @@ fn merge_shape(left: OutputShape, right: OutputShape) -> OutputShape {
         ),
         (Object(mut a), Object(b)) => {
             for (key, value) in b {
-                let value = match a.remove(&key) {
-                    Some(existing) => merge_shape(existing, value),
-                    None => value,
-                };
-                a.insert(key, value);
+                let slot = a.entry(key).or_insert(Missing);
+                *slot = merge_shape(std::mem::replace(slot, Missing), value);
             }
             Object(a)
         }
@@ -414,6 +430,11 @@ fn method_shape(
         }),
         Filter => Array(Box::new(at.item().clone())),
         Find | First | Last => match at {
+            OneOf(items) => OutputShape::alternatives(
+                items
+                    .into_iter()
+                    .map(|item| method_shape(method, args, item, dollar, locals)),
+            ),
             Array(inner) => *inner,
             StringLiteral(value) if method != Find => {
                 let ch = if method == First {
@@ -437,7 +458,7 @@ fn method_shape(
         Slice | WithError | WithWarning => at,
         As => unreachable!("handled by the path evaluator"),
         Size | ParseInt => Integer,
-        Entries => Array(Box::new(Object(BTreeMap::from([
+        Entries => Array(Box::new(Object(IndexMap::from([
             ("key".into(), Text),
             ("value".into(), Unknown),
         ])))),
@@ -462,7 +483,7 @@ fn camel_shape(shape: OutputShape, deep: bool) -> OutputShape {
     use heck::ToLowerCamelCase;
     match shape {
         Object(fields) => {
-            let mut normalized = BTreeMap::new();
+            let mut normalized = IndexMap::new();
             for (key, value) in fields {
                 normalized
                     .entry(key.to_lower_camel_case())
@@ -490,16 +511,19 @@ impl Method {
         use Method::*;
         let n = args.map_or(0, <[Expr]>::len);
         match self {
-            First | Last | Size | Entries | Not | JsonParse | JsonStringify | KeysToCamelCase
-            | KeysToCamelCaseDeep | Trim | TrimStart | TrimEnd => args.is_none(),
+            First | Last | Size | Entries | Not | KeysToCamelCase | KeysToCamelCaseDeep | Trim
+            | TrimStart | TrimEnd => args.is_none(),
             As => {
                 matches!(args.and_then(|a| a.first()), Some(Expr::Path(Head::Variable(_), steps, None)) if steps.is_empty())
                     && n <= 2
             }
             ParseInt => n <= 1,
-            ToString => n == 0,
+            ToString | JsonParse | JsonStringify => n == 0,
             Slice => n <= 2,
-            Split => (1..=2).contains(&n),
+            Split => {
+                (1..=2).contains(&n)
+                    && !matches!(args.and_then(|a| a.first()), Some(Expr::Literal(value)) if !value.is_string())
+            }
             Match | Add | Sub | Mul | Div | Mod | And | Or => args.is_some(),
             _ => n == 1,
         }
@@ -520,6 +544,7 @@ enum ReadMode {
 struct Reads {
     mode: ReadMode,
     invalid_method: Option<String>,
+    indexed: BTreeSet<VariablePath>,
     paths: BTreeSet<VariablePath>,
     observed: BTreeSet<VariablePath>,
     locals: Vec<(String, Option<VariablePath>)>,
@@ -645,7 +670,10 @@ impl Reads {
         use Method::*;
         if let ReadMode::Expression { early } = self.mode {
             // fixed method results retain namespace restrictions but not the receiver shape
-            if early
+            if !early && method == Some(First) {
+                self.indexed.extend(path.clone());
+            }
+            if (early && method != Some(As))
                 || !matches!(
                     method,
                     Some(
@@ -690,10 +718,19 @@ impl Reads {
                 self.locals.push((name.clone(), assignment));
                 path
             }
-            (Some(Get), [Expr::Literal(Value::String(key)), ..]) => path.map(|mut path| {
-                path.path.push(key.clone());
+            (Some(First), _) if self.mode == ReadMode::Selection => path.map(|mut path| {
+                // the selection validator treats the first item as a field named 0
+                path.path.push("0".into());
                 path
             }),
+            (Some(Get), [Expr::Literal(Value::String(key)), ..])
+                if self.mode != ReadMode::Selection =>
+            {
+                path.map(|mut path| {
+                    path.path.push(key.clone());
+                    path
+                })
+            }
             (Some(Echo | Map), [arg, ..]) => {
                 self.observed.extend(path.clone());
                 self.expr(arg, &path, dollar)
