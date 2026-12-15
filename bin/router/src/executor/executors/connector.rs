@@ -32,7 +32,7 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::{
     config::{headers::RequestHeaderRule, traffic_shaping::AcceptEncodingConfig},
     executor::{
-        execution::client_request_details::ClientRequestDetails,
+        execution::{client_request_details::ClientRequestDetails, error::ExecutionFailure},
         headers::{connector::ConnectorHeaderRule, request::RequestExpressionContext},
         hooks::on_supergraph_load::SupergraphOptions,
         introspection::schema::SchemaMetadata,
@@ -217,7 +217,7 @@ impl ConnectorExecutor {
         timeout: Option<Duration>,
         state: &ConnectorOperationState<'_>,
         client_request: &ClientRequestDetails<'_>,
-    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+    ) -> Result<SubgraphResponse<'static>, ExecutionFailure> {
         let parsed;
         let document = match state.parsed_fetch(request.query) {
             Some(document) => Some(document),
@@ -226,16 +226,14 @@ impl ConnectorExecutor {
                 parsed.as_ref()
             }
         }
-        .ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
+        .ok_or(ExecutionFailure::ConnectorInvalidOperation(
             "the fetch document could not be parsed",
         ))?;
         let operation = operation::Operation::new(document, &request).map_err(|_| {
-            SubgraphExecutorError::ConnectorInvalidOperation(
-                "the fetch operation could not be read",
-            )
+            ExecutionFailure::ConnectorInvalidOperation("the fetch operation could not be read")
         })?;
         let (mutation, selections, _) = operation.root().map_err(|_| {
-            SubgraphExecutorError::ConnectorInvalidOperation("the fetch has no query or mutation")
+            ExecutionFailure::ConnectorInvalidOperation("the fetch has no query or mutation")
         })?;
         let root_type = (if mutation {
             &self.schema.mutation_type_name
@@ -243,17 +241,14 @@ impl ConnectorExecutor {
             &self.schema.query_type_name
         })
         .as_deref()
-        .ok_or(SubgraphExecutorError::ConnectorInvalidOperation(
+        .ok_or(ExecutionFailure::ConnectorInvalidOperation(
             "the schema has no root type for the fetch",
         ))?;
         let fields = operation.fields([selections], &self.schema, root_type);
         let context = if self.header_variables.context.is_empty() {
             Map::new()
         } else {
-            let context = state
-                .request_context
-                .read_lock()
-                .map_err(SubgraphExecutorError::ConnectorRequestContextUnavailable)?;
+            let context = state.request_context.read_lock()?;
             self.header_variables
                 .context
                 .iter()
