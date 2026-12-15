@@ -105,13 +105,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// is fetched with the root field from there instead (chains, one per
     /// level, see `chain_unit`), next to this fetch. The lists on the way
     /// are copied without it (they're shared).
-    pub(super) fn split_deep(
-        &mut self,
-        sg: SubgraphId,
-        fid: u32,
-        fd: u32,
-        range: (u32, u32),
-    ) -> (u32, u32) {
+    fn split_deep(&mut self, sg: SubgraphId, fid: u32, fd: u32, range: (u32, u32)) -> (u32, u32) {
         let s = self.s;
         if !self.others_own(sg, fd) {
             return range;
@@ -162,7 +156,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// instead of each opening a root request. None: move what can move.
     #[cold]
     #[inline(never)]
-    pub(super) fn deep_choose(
+    fn deep_choose(
         &mut self,
         sg: SubgraphId,
         fid: u32,
@@ -207,13 +201,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Right below a root field: escape `e` (several owners) would move to
     /// a new root request from `g`, but a sibling that stays goes to one of
     /// its owners anyway. It joins that fetch instead, a request less.
-    pub(super) fn joins_stay(
-        &self,
-        (a, b): (u32, u32),
-        e: &Escape,
-        g: SubgraphId,
-        rf: u32,
-    ) -> bool {
+    fn joins_stay(&self, (a, b): (u32, u32), e: &Escape, g: SubgraphId, rf: u32) -> bool {
         let s = self.s;
         if !e.multi || e.field.written().is_none() || self.root_memo.contains_key(&g) {
             return false;
@@ -236,7 +224,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Does a subgraph other than `sg` own root field `fd` (no @requires)?
-    pub(super) fn others_own(&self, sg: SubgraphId, fd: u32) -> bool {
+    fn others_own(&self, sg: SubgraphId, fd: u32) -> bool {
         let s = self.s;
         s.owners(fd).iter().any(|&g| {
             g != sg
@@ -249,7 +237,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// above it (field, type it's on), from the root field down. New range
     /// when something moved; what moved in `tops`: (root field, escape right
     /// below it, subgraph).
-    pub(super) fn split_list(
+    fn split_list(
         &mut self,
         sg: SubgraphId,
         ty: TypeId,
@@ -369,7 +357,10 @@ impl<'s, 'o> Plan<'s, 'o> {
             }
             let g = if let DeepPass::Picked(pick) = &mut self.deep {
                 let decision = pick.next();
-                debug_assert!(decision.is_some(), "more deep candidates than the dry pass met");
+                debug_assert!(
+                    decision.is_some(),
+                    "more deep candidates than the dry pass met"
+                );
                 decision.flatten()
             } else if e.multi {
                 s.owners(lf)
@@ -596,7 +587,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// can get from a subgraph it can key.
     /// `kt`: the type whose keys are used (an interface object's interface),
     /// `o`: the type their fields are fetched on (the object at the position).
-    pub(super) fn hop_key(
+    fn hop_key(
         &self,
         kt: TypeId,
         o: TypeId,
@@ -754,7 +745,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// `at` (NONE: an abstract position, all of them). Only narrowed units get an entry: one
     /// placed here before without an entry was asked for on all types.
     #[inline]
-    pub(super) fn note_unit_objs(&mut self, node: u32, unit: u32, at: TypeId) {
+    fn note_unit_objs(&mut self, node: u32, unit: u32, at: TypeId) {
         if let Some(objs) = self.unit_objs.get_mut(&(node, unit)) {
             if at == NONE {
                 objs.clear();
@@ -1016,13 +1007,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// query of its owner merged in where it is, below field `fid`. False for any other
     /// escape.
     #[cold]
-    pub(super) fn reenter(
-        &mut self,
-        c: SelectionContext,
-        fid: u32,
-        fd: u32,
-        child: Escape,
-    ) -> bool {
+    fn reenter(&mut self, c: SelectionContext, fid: u32, fd: u32, child: Escape) -> bool {
         let q = self.s.query;
         if child.ty != q || child.field.chain_index().is_some() || child.query || child.rel != 0 {
             return false;
@@ -1045,13 +1030,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// `lift` at an abstract position: the parent field from an owner of
     /// both, per object that can show up here. False when some object
     /// can't (nothing recorded then).
-    pub(super) fn lift_split(
-        &mut self,
-        c: SelectionContext,
-        fid: u32,
-        k: u32,
-        cands: &[SubgraphId],
-    ) -> bool {
+    fn lift_split(&mut self, c: SelectionContext, fid: u32, k: u32, cands: &[SubgraphId]) -> bool {
         let s = self.s;
         let name = self.op.fields[fid as usize].name;
         let (a, b) = self.possible_in(c.ty, c.sg);
@@ -1104,7 +1083,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         true
     }
 
-    pub(super) fn chain(&mut self, fid: u32, k: u32, g: SubgraphId) -> u32 {
+    fn chain(&mut self, fid: u32, k: u32, g: SubgraphId) -> u32 {
         if let Some(&ci) = self.chain_memo.get(&(fid, k, g)) {
             return ci;
         }
@@ -1133,15 +1112,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// with `e`'s field from the position it escaped from (in `c.fetch`).
     #[cold]
     #[inline(never)]
-    pub(super) fn unlifted(
-        &mut self,
-        c: SelectionContext,
-        e: &Escape,
-        a: u32,
-        b: u32,
-        ef: u32,
-        node: u32,
-    ) {
+    fn unlifted(&mut self, c: SelectionContext, e: &Escape, a: u32, b: u32, ef: u32, node: u32) {
         let s = self.s;
         let mut found = Vec::new();
         self.keyless_in((a, b), &mut found);
@@ -1209,7 +1180,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// from `e`'s own fetch instead, one wave later.
     #[cold]
     #[inline(never)]
-    pub(super) fn keyed_after(&mut self, e: &Escape, k: u32, child: Escape, ef: u32, node: u32) {
+    fn keyed_after(&mut self, e: &Escape, k: u32, child: Escape, ef: u32, node: u32) {
         let s = self.s;
         let pfd = e
             .field
@@ -1276,7 +1247,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// in the escape's subgraph at the parent's type.
     #[cold]
     #[inline(never)]
-    pub(super) fn chain_unit(&mut self, c: SelectionContext, ci: u32) {
+    fn chain_unit(&mut self, c: SelectionContext, ci: u32) {
         let s = self.s;
         let (pfid, k) = self.chains[ci as usize];
         let child = self.escapes[k as usize];
@@ -1309,12 +1280,12 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// a subgraph that owns both.
     #[cold]
     #[inline(never)]
-    pub(super) fn root_chain(&mut self, c: SelectionContext, fid: u32, k: u32, g: SubgraphId) {
+    fn root_chain(&mut self, c: SelectionContext, fid: u32, k: u32, g: SubgraphId) {
         let ci = self.chain(fid, k, g);
         self.root_unit(c, ci, g);
     }
 
-    pub(super) fn root_unit(&mut self, c: SelectionContext, ci: u32, g: SubgraphId) {
+    fn root_unit(&mut self, c: SelectionContext, ci: u32, g: SubgraphId) {
         let f = match self.root_memo.get(&g) {
             Some(&f) => f,
             None => {
@@ -1355,7 +1326,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
     }
 
-    pub(super) fn units_clash(&mut self, a: u32, b: u32) -> bool {
+    fn units_clash(&mut self, a: u32, b: u32) -> bool {
         let k = (a.min(b), a.max(b));
         if let Some(&r) = self.clash_memo.get(&k) {
             return r;
@@ -1368,7 +1339,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Can't the two planned selections share one selection set: some
     /// response key is used by different fields (name, arguments, directives),
     /// here or below fields both select?
-    pub(super) fn clashes(&self, a: u32, b: u32) -> bool {
+    fn clashes(&self, a: u32, b: u32) -> bool {
         let (mut fa, mut fb) = (Vec::new(), Vec::new());
         self.fields_of(a, &mut fa);
         self.fields_of(b, &mut fb);
@@ -1401,7 +1372,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Same field and arguments (directives may differ: they still merge).
-    pub(super) fn same_field(&self, a: u32, b: u32) -> bool {
+    fn same_field(&self, a: u32, b: u32) -> bool {
         let (SelectionKind::Field(x), SelectionKind::Field(y)) =
             (self.nodes[a as usize].kind, self.nodes[b as usize].kind)
         else {
@@ -1432,13 +1403,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// `split`: children another owner of the field has can come from there
     /// (`split_off`), only for units placed by `escape_at` (see `unlifted`).
-    pub(super) fn unit(
-        &mut self,
-        item: Item,
-        sg: SubgraphId,
-        ty: TypeId,
-        split: bool,
-    ) -> (u32, (u32, u32)) {
+    fn unit(&mut self, item: Item, sg: SubgraphId, ty: TypeId, split: bool) -> (u32, (u32, u32)) {
         let kind = item.kind();
         let full = match kind {
             ItemKind::Field(fid) => self.op.fields[fid as usize].subtree_signature,

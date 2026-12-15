@@ -110,7 +110,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Another owner as good as `p` with a fetch here already: the provider
     /// rides along with it instead of a request of its own.
-    pub(super) fn provider_here(
+    fn provider_here(
         &mut self,
         c: SelectionContext,
         o: TypeId,
@@ -148,7 +148,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// The type a provider of field `n` of `o` is keyed and fetched as: the
     /// interface when only an interface object resolves it (`provider_in`).
-    pub(super) fn prov_ty(&self, o: TypeId, n: u32) -> (TypeId, u32) {
+    fn prov_ty(&self, o: TypeId, n: u32) -> (TypeId, u32) {
         let f = self.s.field(o, n).unwrap();
         if !self.s.owners(f).is_empty() {
             return (o, f);
@@ -158,7 +158,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Do all of abstract `o`'s objects in `sg` resolve field `n` there too
     /// (none has it external)? Always for an object type.
-    pub(super) fn objects_have(&self, o: TypeId, n: u32, sg: SubgraphId) -> bool {
+    fn objects_have(&self, o: TypeId, n: u32, sg: SubgraphId) -> bool {
         let s = self.s;
         if s.is_object(o) {
             return true;
@@ -175,7 +175,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Abstract `o`: every object in `sg` has `n` there, or can be keyed to
     /// an owner of it.
-    pub(super) fn split_ok(&self, o: TypeId, n: u32, sg: SubgraphId) -> bool {
+    fn split_ok(&self, o: TypeId, n: u32, sg: SubgraphId) -> bool {
         let s = self.s;
         !s.is_object(o)
             && s.ty(o)
@@ -194,7 +194,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// A key of object `t` in one of `owners` whose fields `sg` has, or gets
     /// from an owner it can key directly: one hop.
-    pub(super) fn find_key_within_one_hop(
+    fn find_key_within_one_hop(
         &self,
         t: TypeId,
         owners: &[SubgraphId],
@@ -234,7 +234,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// `reachable` for one field `n { sub }` on `t`.
-    pub(super) fn field_reachable(&self, t: TypeId, n: u32, sub: &KeySel, sg: SubgraphId) -> bool {
+    fn field_reachable(&self, t: TypeId, n: u32, sub: &KeySel, sg: SubgraphId) -> bool {
         let s = self.s;
         if n == s.typename {
             return true;
@@ -321,7 +321,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Would `fd`'s required fields need another value under the same name
     /// than what `f`'s representation of `ty` already carries?
-    pub(super) fn rep_clash(&self, f: u32, ty: TypeId, fd: u32) -> bool {
+    fn rep_clash(&self, f: u32, ty: TypeId, fd: u32) -> bool {
         let x = &self.fetches[f as usize];
         let Some(r) = x.reps.iter().find(|r| r.ty == ty) else {
             return false;
@@ -336,7 +336,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// @requires, waiting on `deps`: with the plain fields when the parent has all
     /// it needs (`plain`), else with the other requires fields there.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn req_fetch(
+    fn req_fetch(
         &mut self,
         g: SubgraphId,
         rel: u32,
@@ -387,7 +387,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Fetches that provide the fields `fd` in `g` requires and the parent
     /// doesn't have. A provided field can have @requires of its own: then its
     /// fetch is a requires fetch too, waiting for its own providers.
-    pub(super) fn providers(
+    fn providers(
         &mut self,
         c: SelectionContext,
         ty: TypeId,
@@ -401,13 +401,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Fields of `sel` the parent fetch has, whose own fields it doesn't
     /// all have: those come from hops below the parent's selection.
-    pub(super) fn below_parent(
-        &mut self,
-        c: SelectionContext,
-        e: &Escape,
-        sel: &KeySel,
-        deps: &mut Vec<u32>,
-    ) {
+    fn below_parent(&mut self, c: SelectionContext, e: &Escape, sel: &KeySel, deps: &mut Vec<u32>) {
         let target = (e.pend != NONE).then(|| {
             let p = self.pends[e.pend as usize];
             if p.node_ty == p.o {
@@ -422,7 +416,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// `below_parent` for fields of `sel` on `ty` (`at`: an object at the
     /// position) selected under `target` in the parent.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn below_parent_at(
+    fn below_parent_at(
         &mut self,
         c: SelectionContext,
         ty: TypeId,
@@ -661,7 +655,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn req_hop(
+    fn req_hop(
         &mut self,
         f: u32,
         sg: SubgraphId,
@@ -699,7 +693,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// don't resolve there (external on the object): selected per object,
     /// the others hop by their own keys (`req_field`). False: not needed.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn req_split(
+    fn req_split(
         &mut self,
         f: u32,
         sg: SubgraphId,
@@ -735,7 +729,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Required field `n` selected in `sg` (it resolves it there), and
     /// what's below it.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn req_here(
+    fn req_here(
         &mut self,
         f: u32,
         sg: SubgraphId,
@@ -764,7 +758,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn req_sel(
+    fn req_sel(
         &mut self,
         f: u32,
         sg: SubgraphId,
@@ -871,7 +865,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.apart_owner = outer;
     }
 
-    pub(super) fn add_keys_in(&mut self, p: PendingKeySelection) {
+    fn add_keys_in(&mut self, p: PendingKeySelection) {
         let s = self.s;
         let mut target = if p.node_ty == p.o {
             p.node
@@ -904,7 +898,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Required fields: select them here, or the key of whoever provides them
     /// (and, when that one has @requires too, what it needs in turn).
-    pub(super) fn select_required(
+    fn select_required(
         &mut self,
         target: u32,
         o: TypeId,
@@ -988,7 +982,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Is leaf `name` selected under `node` as written, unaliased, with no
     /// arguments or directives?
-    pub(super) fn selected_plain(&self, node: u32, name: u32) -> bool {
+    fn selected_plain(&self, node: u32, name: u32) -> bool {
         let op = self.op;
         let mut c = self.nodes[node as usize].first_child;
         while c != NONE {

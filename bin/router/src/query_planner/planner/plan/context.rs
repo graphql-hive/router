@@ -27,7 +27,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// `set` is (part of) position `pos` of type `pos_ty`, read as `ty`; `above` has, per
     /// context, the nearest position strictly above `pos` that sets it.
-    pub(super) fn mark_ctx_in(
+    fn mark_ctx_in(
         &mut self,
         set: u32,
         pos: u32,
@@ -101,14 +101,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// (`above`), from `ty`'s own position on for one deeper (`here`)
     #[cold]
     #[inline(never)]
-    pub(super) fn mark_req_ctx(
-        &mut self,
-        ty: TypeId,
-        sel: &KeySel,
-        cxs: &[u32],
-        at: &[u32],
-        below: &[u32],
-    ) {
+    fn mark_req_ctx(&mut self, ty: TypeId, sel: &KeySel, cxs: &[u32], at: &[u32], below: &[u32]) {
         let s = self.s;
         for (n, sub) in &sel.fields {
             let Some(fd) = s.field(ty, *n) else { continue };
@@ -156,7 +149,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
     }
 
-    pub(super) fn ctx_select_at(&mut self, root: u32, ty: TypeId, sg: SubgraphId) {
+    fn ctx_select_at(&mut self, root: u32, ty: TypeId, sg: SubgraphId) {
         let s = self.s;
         let Some(cs) = s.ctx_of.get(&ty) else { return };
         for i in 0..self.ctx_sels.len() {
@@ -242,13 +235,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Is some top-level field of `sel` on `t` (or its `on` parts) not
     /// resolved by `parent` but by `sg`?
-    pub(super) fn ctx_from_self(
-        &self,
-        t: TypeId,
-        sel: &KeySel,
-        parent: SubgraphId,
-        sg: SubgraphId,
-    ) -> bool {
+    fn ctx_from_self(&self, t: TypeId, sel: &KeySel, parent: SubgraphId, sg: SubgraphId) -> bool {
         let s = self.s;
         let any = |t: TypeId, sel: &KeySel| {
             sel.fields.iter().any(|&(n, _)| {
@@ -266,7 +253,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// The node at `rel` below the replay's base. `c.node` may hold a shared
     /// piece, so the fields on the way are selected again next to it (the
     /// subgraph merges them) and the piece stays as it is.
-    pub(super) fn ctx_node(&mut self, c: SelectionContext, rel: u32) -> u32 {
+    fn ctx_node(&mut self, c: SelectionContext, rel: u32) -> u32 {
         if rel == c.path {
             return c.node;
         }
@@ -299,7 +286,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// The types that set context `cx` at a `t` position: `t` itself, or
     /// the objects of abstract `t` that do.
-    pub(super) fn ctx_objs(&self, t: TypeId, cx: u32) -> Vec<TypeId> {
+    fn ctx_objs(&self, t: TypeId, cx: u32) -> Vec<TypeId> {
         let s = self.s;
         let sets = |t: &TypeId| s.ctx_of.get(t).is_some_and(|v| v.contains(&cx));
         if sets(&t) {
@@ -312,7 +299,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Nearest ancestor above `rel` whose type sets context `cx`, and its type.
-    pub(super) fn ctx_anc(&self, rel: u32, cx: u32) -> (u32, TypeId) {
+    fn ctx_anc(&self, rel: u32, cx: u32) -> (u32, TypeId) {
         let mut p = rel;
         while p != 0 {
             p = self.paths.nodes[p as usize].0;
@@ -385,7 +372,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// (the one at the top of `f`'s chain when it can), before `rf`.
     #[cold]
     #[inline(never)]
-    pub(super) fn ctx_root(&mut self, mut f: u32, t: TypeId, sel: &'s KeySel, rf: u32) {
+    fn ctx_root(&mut self, mut f: u32, t: TypeId, sel: &'s KeySel, rf: u32) {
         let s = self.s;
         while self.fetches[f as usize].parent != NONE {
             f = self.fetches[f as usize].parent;
@@ -418,14 +405,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Fetches the context selection `sel` at `anc` (type `t`, selected in
     /// fetch `f`) waits for: providers of what `f` can't resolve there, and
     /// hops below fields it can (like `below_parent`).
-    pub(super) fn ctx_deps(
-        &mut self,
-        f: u32,
-        t: TypeId,
-        anc: u32,
-        sel: &'s KeySel,
-        deps: &mut Vec<u32>,
-    ) {
+    fn ctx_deps(&mut self, f: u32, t: TypeId, anc: u32, sel: &'s KeySel, deps: &mut Vec<u32>) {
         let s = self.s;
         let x = &self.fetches[f as usize];
         let sg = x.sg;

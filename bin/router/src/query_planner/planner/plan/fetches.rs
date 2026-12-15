@@ -90,7 +90,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Do the branches in `group` (sorted by typed path) want different fields, and is
     /// `ef` nothing but their units?
-    pub(super) fn splits(&self, ef: u32, group: &[UnitAt]) -> bool {
+    fn splits(&self, ef: u32, group: &[UnitAt]) -> bool {
         // sorted by typed path, then response key
         let first = group[0].path;
         if group[group.len() - 1].path == first {
@@ -152,7 +152,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         units == want
     }
 
-    pub(super) fn only_units(&self, n: u32, units: &mut Vec<u32>) -> bool {
+    fn only_units(&self, n: u32, units: &mut Vec<u32>) -> bool {
         self.children(n).all(|c| match self.nodes[c as usize].kind {
             SelectionKind::Unit(u, _) => {
                 units.push(u);
@@ -165,12 +165,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn split(
-        &mut self,
-        ef: u32,
-        group: &[UnitAt],
-        held: &mut FxMap<(u32, u32), u32>,
-    ) -> Vec<u32> {
+    fn split(&mut self, ef: u32, group: &[UnitAt], held: &mut FxMap<(u32, u32), u32>) -> Vec<u32> {
         let (sg, parent) = (
             self.fetches[ef as usize].sg,
             self.fetches[ef as usize].parent,
@@ -278,7 +273,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Removes the marked fetches, renumbering the rest.
-    pub(super) fn drop_fetches(&mut self, dead: &[bool]) {
+    fn drop_fetches(&mut self, dead: &[bool]) {
         let mut id = vec![NONE; self.fetches.len()];
         let mut next = 0;
         for (f, d) in id.iter_mut().enumerate() {
@@ -569,7 +564,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// objects, and @requires fields that don't need one field two ways. One that
     /// waits on other fetches may read fields those got only under @skip/@include:
     /// an entity missing one isn't sent at all, so that's only safe without them.
-    pub(super) fn can_join(&self, a: u32, b: u32) -> bool {
+    fn can_join(&self, a: u32, b: u32) -> bool {
         let (x, y) = (&self.fetches[a as usize], &self.fetches[b as usize]);
         let same_deps = x.extra_dependencies.len() == y.extra_dependencies.len()
             && x.extra_dependencies
@@ -597,7 +592,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Any directive written in the operation (@skip/@include, mostly).
-    pub(super) fn op_has_dirs(&self) -> bool {
+    fn op_has_dirs(&self) -> bool {
         let op = self.op;
         op.fields.iter().any(|f| f.dirs.0 != f.dirs.1)
             || op.inlines.iter().any(|f| f.dirs.0 != f.dirs.1)
@@ -606,7 +601,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Fetch `b` into `a`: its representations, waits, selection and
     /// everything that pointed at it.
-    pub(super) fn join(&mut self, a: u32, b: u32) {
+    fn join(&mut self, a: u32, b: u32) {
         for r in std::mem::take(&mut self.fetches[b as usize].reps) {
             let reps = &mut self.fetches[a as usize].reps;
             match reps.iter_mut().find(|x| x.ty == r.ty) {
@@ -640,7 +635,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// The children of `src` into `dst`, the same selection merged.
-    pub(super) fn graft(&mut self, dst: u32, src: u32) {
+    fn graft(&mut self, dst: u32, src: u32) {
         let mut c = self.nodes[src as usize].first_child;
         while c != NONE {
             let next = self.nodes[c as usize].next_sibling;
@@ -748,7 +743,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// run apart, the later one copies what the earlier one got.
     #[cold]
     #[inline(never)]
-    pub(super) fn reuse_target(
+    fn reuse_target(
         &self,
         c: &ReuseIndex,
         f: u32,
@@ -783,7 +778,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// would share a request with a fetch it conflicts with (`ReuseIndex::conflict`).
     #[cold]
     #[inline(never)]
-    pub(super) fn clash_at(&self, c: &ReuseIndex, f: u32, to: u32, w: &[u32]) -> bool {
+    fn clash_at(&self, c: &ReuseIndex, f: u32, to: u32, w: &[u32]) -> bool {
         if c.0[f as usize].is_none() {
             return false;
         }
@@ -796,7 +791,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// `ReuseIndex` of every fetch.
     #[cold]
     #[inline(never)]
-    pub(super) fn copies(&self) -> ReuseIndex {
+    fn copies(&self) -> ReuseIndex {
         let typename = self.s.names.get("__typename").map(|t| t | 1 << 31);
         // groups (subgraph, block, type) where one fetch right below a root fetch
         // is ready before another: only their fetches can have a `conflict`
@@ -936,7 +931,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// The leaf fields from `n` on, through type conditions and selections
     /// planned once: a plain field by its name (top bit set), anything else by
     /// its signature. `false` when there's an object field or a condition.
-    pub(super) fn leaves(&self, mut n: u32, out: &mut Vec<u32>) -> bool {
+    fn leaves(&self, mut n: u32, out: &mut Vec<u32>) -> bool {
         while n != NONE {
             let node = &self.nodes[n as usize];
             let ok = match node.kind {
@@ -979,7 +974,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// wave).
     #[cold]
     #[inline(never)]
-    pub(super) fn merge_groups(&mut self, waiting: &FetchDependents, copies: Option<&ReuseIndex>) {
+    fn merge_groups(&mut self, waiting: &FetchDependents, copies: Option<&ReuseIndex>) {
         let n = self.fetches.len();
         let mut groups: FxMap<(SubgraphId, u32, u32), u32> = FxMap::default();
         for x in self.fetches.iter().filter(|x| x.is_entity()) {
@@ -1036,7 +1031,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Fetch `f` to wave `to`, what waits on it pushed later as needed.
-    pub(super) fn push_to(
+    fn push_to(
         &self,
         f: u32,
         to: u32,

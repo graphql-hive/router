@@ -22,7 +22,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Can object type `o` show up at a `cur` position in `sg`?
-    pub(super) fn can_be(&mut self, cur: TypeId, sg: SubgraphId, o: TypeId) -> bool {
+    fn can_be(&mut self, cur: TypeId, sg: SubgraphId, o: TypeId) -> bool {
         if self.s.is_object(cur) {
             return cur == o;
         }
@@ -175,7 +175,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// The type condition paths below a written `... on t` carry: `t` when
     /// it picks a branch at an abstract position, else what's already there.
     /// Planner-made splits per object don't count: they share one content.
-    pub(super) fn branch_on(&self, c: SelectionContext, t: TypeId) -> TypeId {
+    fn branch_on(&self, c: SelectionContext, t: TypeId) -> TypeId {
         if t != c.ty && !self.s.is_object(c.ty) {
             t
         } else {
@@ -183,7 +183,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
     }
 
-    pub(super) fn root_of(&self, c: SelectionContext, t: TypeId) -> TypeId {
+    fn root_of(&self, c: SelectionContext, t: TypeId) -> TypeId {
         if c.path == 0 && self.s.is_object(t) {
             t
         } else {
@@ -192,7 +192,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Can object type `o` show up where every filter allows?
-    pub(super) fn passes(&mut self, from: usize, sg: SubgraphId, o: TypeId) -> bool {
+    fn passes(&mut self, from: usize, sg: SubgraphId, o: TypeId) -> bool {
         for i in from..self.filters.len() {
             let (t, outer) = self.filters[i];
             if !self.can_be(t, sg, o) || !self.can_be(outer, sg, o) {
@@ -218,7 +218,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         self.filters.truncate(mark);
     }
 
-    pub(super) fn inline_node(&mut self, parent: u32, iid: u32) -> u32 {
+    fn inline_node(&mut self, parent: u32, iid: u32) -> u32 {
         let key = (parent, iid | 1 << 31);
         if let Some(&n) = self.same_field.get(&key) {
             return n;
@@ -229,7 +229,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// `... @include(..) { }` wrapper when there are directives to keep.
-    pub(super) fn wrap(&mut self, node: u32, dirs: Span) -> u32 {
+    fn wrap(&mut self, node: u32, dirs: Span) -> u32 {
         if dirs.0 == dirs.1 {
             return node;
         }
@@ -304,7 +304,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// spread site's type cut something out of it.
     // ponytail: fields that split per object at the top level still keep keys
     // for objects the site rules out; narrow on those too if that shows up
-    pub(super) fn branches(&mut self, frag: u32) -> bool {
+    fn branches(&mut self, frag: u32) -> bool {
         if let Some(&b) = self.branch_memo.get(&frag) {
             return b;
         }
@@ -315,7 +315,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         b
     }
 
-    pub(super) fn set_branches(&mut self, set: u32, own: &str) -> bool {
+    fn set_branches(&mut self, set: u32, own: &str) -> bool {
         let (op, s) = (self.op, self.s);
         op.set(set).iter().any(|&sel| match sel {
             Sel::Field(fid) => {
@@ -347,7 +347,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Which of the site's types (its own, the field's) rules out the most of
     /// `t`'s objects in this subgraph; `t` itself when neither rules any out.
-    pub(super) fn narrowest(&mut self, c: SelectionContext, t: TypeId) -> TypeId {
+    fn narrowest(&mut self, c: SelectionContext, t: TypeId) -> TypeId {
         if self.s.is_object(t) {
             return t;
         }
@@ -371,7 +371,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         best
     }
 
-    pub(super) fn spread_variant(
+    fn spread_variant(
         &mut self,
         c: SelectionContext,
         sid: u32,
@@ -421,7 +421,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Plans the escapes of a fragment / unit at `base`. Escapes right at the
     /// root are dropped when their type can't show up there (`filters[from..]`).
     /// `on`: type condition for the first segment of paths in the list.
-    pub(super) fn replay(
+    fn replay(
         &mut self,
         c: SelectionContext,
         (a, b): (u32, u32),
@@ -465,7 +465,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     #[inline(always)]
-    pub(super) fn replay_at(
+    fn replay_at(
         &mut self,
         c: SelectionContext,
         i: u32,
@@ -546,7 +546,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Plans a fragment body once per (subgraph, type it's planned on). The
     /// type is the fragment's own condition, unless the subgraph can't use it
     /// at a spread; then it's an object type and the copy prints as `F_Type`.
-    pub(super) fn variant(
+    fn variant(
         &mut self,
         frag: u32,
         sg: SubgraphId,
@@ -795,14 +795,14 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// So it's aliased (`typed_alias`), and the response renamed back. Same for a field
     /// typed unlike its sibling type's one in the supergraph already (`JSON` vs `String`),
     /// when another written field has its response key.
-    pub(super) fn typed_here(&mut self, sg: SubgraphId, fid: u32, fd: u32) -> bool {
+    fn typed_here(&mut self, sg: SubgraphId, fid: u32, fd: u32) -> bool {
         self.s.sg_typed.contains_key(&(fd, sg)) || self.s.field_apart(fd) && self.key_shared(fid)
     }
 
     /// Does another written field of `fid`'s selection set (through fragments) have its
     /// response key?
     #[cold]
-    pub(super) fn key_shared(&mut self, fid: u32) -> bool {
+    fn key_shared(&mut self, fid: u32) -> bool {
         let op = self.op;
         let links = self.set_links.get_or_insert_with(|| SetLinks::new(op));
         let key = op.fields[fid as usize].key;
@@ -814,7 +814,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Can this subgraph resolve `fd` on `o` here: it owns it (and there's no
     /// @requires to satisfy), or a parent field's @provides says so.
-    pub(super) fn resolves(&self, c: SelectionContext, o: TypeId, fd: u32) -> bool {
+    fn resolves(&self, c: SelectionContext, o: TypeId, fd: u32) -> bool {
         (self.s.owns(fd, c.sg) && !self.has_req(fd, c.sg))
             || self
                 .provided(c.prov, o, self.s.fields[fd as usize].name)
@@ -825,7 +825,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Then it's resolved right here, its required fields selected next to it.
     #[cold]
     #[inline(never)]
-    pub(super) fn req_provided(&self, c: SelectionContext, fd: u32) -> bool {
+    fn req_provided(&self, c: SelectionContext, fd: u32) -> bool {
         let r = &self.s.requires[&(fd, c.sg)];
         r.on.is_empty()
             && !r.args
@@ -838,14 +838,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// `covers`, and below a provided field what `sg` resolves itself on
     /// the type it returns counts too.
-    pub(super) fn prov_covers(
-        &self,
-        have: &KeySel,
-        want: &KeySel,
-        o: TypeId,
-        n: u32,
-        sg: SubgraphId,
-    ) -> bool {
+    fn prov_covers(&self, have: &KeySel, want: &KeySel, o: TypeId, n: u32, sg: SubgraphId) -> bool {
         let s = self.s;
         let Some(f) = s.field(o, n) else { return false };
         let t = s.fields[f as usize].ret;
@@ -870,7 +863,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn local_provided(&mut self, c: SelectionContext, fid: u32, fd: u32) {
+    fn local_provided(&mut self, c: SelectionContext, fid: u32, fd: u32) {
         self.ensure_sub(c.node, &self.s.requires[&(fd, c.sg)]);
         self.local(c, fid, fd, false);
     }
@@ -907,7 +900,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn scope_of(&mut self, c: SelectionContext, fd: u32) -> u32 {
+    fn scope_of(&mut self, c: SelectionContext, fd: u32) -> u32 {
         let s = self.s;
         let from_parent =
             |h: SubgraphId| c.scope != NONE && self.scopes[c.scope as usize].0.contains(&h);
@@ -954,7 +947,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// The object types a union position can be after `child_scope`: false for one the other
     /// subgraphs that could answer don't have.
-    pub(super) fn in_scope(&self, c: SelectionContext, o: TypeId) -> bool {
+    fn in_scope(&self, c: SelectionContext, o: TypeId) -> bool {
         if c.scope == NONE || c.path != 0 {
             return true;
         }
@@ -1052,7 +1045,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         (f.set != NONE).then_some(node)
     }
 
-    pub(super) fn renamed(&mut self, fid: u32, ty: TypeId) -> SelectionKind {
+    fn renamed(&mut self, fid: u32, ty: TypeId) -> SelectionKind {
         let key = self.op.keys.name(self.op.fields[fid as usize].key);
         let pair = (typed_alias(key, self.s.type_name(ty)), key.to_string());
         if !self.renames.contains(&pair) {

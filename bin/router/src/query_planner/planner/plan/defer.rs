@@ -133,7 +133,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// The primary part's root fetch with root field `fid` (same alias, name, arguments and
     /// directives) right at its root
-    pub(super) fn primary_with(&self, fid: u32) -> Option<u32> {
+    fn primary_with(&self, fid: u32) -> Option<u32> {
         let sig = self.op.fields[fid as usize].field_signature;
         self.root_memo.values().copied().find(|&f| {
             self.children(self.fetches[f as usize].root).any(|n| {
@@ -158,7 +158,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// Does `node` hold field `fid` already, its whole selection the same (written outside a
     /// `... @defer` before it)? Then the deferred copy is in the first part anyway.
     // ponytail: only one written before the fragment; one after it is fetched twice
-    pub(super) fn has_here(&self, node: u32, fid: u32) -> bool {
+    fn has_here(&self, node: u32, fid: u32) -> bool {
         let full = self.op.fields[fid as usize].subtree_signature;
         self.children(node).any(|n| {
             matches!(self.nodes[n as usize].kind,
@@ -216,7 +216,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// (fetching it again wouldn't resolve it): selected right here.
     #[cold]
     #[inline(never)]
-    pub(super) fn stays(&self, c: SelectionContext, fid: u32, fd: u32) -> bool {
+    fn stays(&self, c: SelectionContext, fid: u32, fd: u32) -> bool {
         let s = self.s;
         if !s.owns(fd, c.sg) {
             return true;
@@ -239,7 +239,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Is nothing in `set` on object `t` for `sg` but its key? Then the field
     /// stays for the keys and what's below is fetched in the block anyway.
-    pub(super) fn all_elsewhere(&self, sg: SubgraphId, t: TypeId, set: u32) -> bool {
+    fn all_elsewhere(&self, sg: SubgraphId, t: TypeId, set: u32) -> bool {
         let s = self.s;
         if !s.is_object(t) {
             return false;

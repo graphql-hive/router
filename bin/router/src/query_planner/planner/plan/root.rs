@@ -34,7 +34,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// `root_need`: the subgraphs of root fields with one owner, through fragments
-    pub(super) fn root_needs(&mut self, set: u32, root_ty: TypeId) {
+    fn root_needs(&mut self, set: u32, root_ty: TypeId) {
         let (s, op) = (self.s, self.op);
         for &sel in op.set(set) {
             let inner = match sel {
@@ -56,7 +56,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Root selections; fragments at the root just wrap the fields below
     /// them in their directives, in whichever fetch each field lands.
-    pub(super) fn root_set(
+    fn root_set(
         &mut self,
         set: u32,
         root_ty: TypeId,
@@ -122,7 +122,7 @@ impl<'s, 'o> Plan<'s, 'o> {
         }
     }
 
-    pub(super) fn root_field(
+    fn root_field(
         &mut self,
         fid: u32,
         root_ty: TypeId,
@@ -290,19 +290,12 @@ impl<'s, 'o> Plan<'s, 'o> {
         (self.nones.len() - 1) as u32
     }
 
-    pub(super) fn root_walk(
-        &mut self,
-        fetch: u32,
-        node: u32,
-        root_ty: TypeId,
-        conds: u32,
-        fid: u32,
-    ) {
+    fn root_walk(&mut self, fetch: u32, node: u32, root_ty: TypeId, conds: u32, fid: u32) {
         self.root_walk_in(fetch, node, root_ty, conds, fid, NONE)
     }
 
     /// `root_walk`, in `... @defer` fragment `defer`
-    pub(super) fn root_walk_in(
+    fn root_walk_in(
         &mut self,
         fetch: u32,
         node: u32,
@@ -349,7 +342,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Fields below root field `fid` planned in `g` that can't be keyed
     /// from there (and spots, worth a lot more).
-    pub(super) fn root_cost(&mut self, fid: u32, fd: u32, g: SubgraphId) -> usize {
+    fn root_cost(&mut self, fid: u32, fd: u32, g: SubgraphId) -> usize {
         let s = self.s;
         let root_ty = self.root_ty();
         let c = SelectionContext::new(g, NONE, NONE, root_ty, 0);
@@ -382,7 +375,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Does the planned selection resolve anything itself (not just
     /// `__typename`, which any subgraph answers)?
-    pub(super) fn has_local(&self, node: u32) -> bool {
+    fn has_local(&self, node: u32) -> bool {
         let mut c = self.nodes[node as usize].first_child;
         while c != NONE {
             let n = &self.nodes[c as usize];
@@ -399,12 +392,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Subgraphs the escapes in a list (and what they escape in turn) go
     /// to, added to `used`: of several owners, one already in it.
-    pub(super) fn tree_sgs(
-        &mut self,
-        (a, b): (u32, u32),
-        from: SubgraphId,
-        used: &mut Vec<SubgraphId>,
-    ) {
+    fn tree_sgs(&mut self, (a, b): (u32, u32), from: SubgraphId, used: &mut Vec<SubgraphId>) {
         for i in a..b {
             let e = self.escapes[i as usize];
             if e.field == Item::LIST {
@@ -453,7 +441,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Escaped fields in a list, and in turn what each of them escapes.
-    pub(super) fn deep_escapes(&mut self, (a, b): (u32, u32)) -> usize {
+    fn deep_escapes(&mut self, (a, b): (u32, u32)) -> usize {
         let mut n = 0;
         for i in a..b {
             let e = self.escapes[i as usize];
@@ -476,7 +464,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// About how many fetches the escapes of a list make: per relative path,
     /// the fewest subgraphs that cover what escapes there (greedy).
-    pub(super) fn escape_fetches(&self, range: (u32, u32), g: SubgraphId) -> usize {
+    fn escape_fetches(&self, range: (u32, u32), g: SubgraphId) -> usize {
         let mut at: Vec<(u32, Vec<SubgraphId>)> = Vec::new();
         let mut providers = 0;
         self.escape_owners(range, g, &mut at, &mut providers);
@@ -507,7 +495,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// Owners per escape, and how many required fields need something `g`
     /// can't resolve fetched first (a provider fetch each).
-    pub(super) fn escape_owners(
+    fn escape_owners(
         &self,
         (a, b): (u32, u32),
         g: SubgraphId,
@@ -547,7 +535,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Keyless escapes at the root of a list, those nobody can fetch worth more.
-    pub(super) fn keyless_cost(&self, range: (u32, u32)) -> usize {
+    fn keyless_cost(&self, range: (u32, u32)) -> usize {
         if self.keyless == 0 {
             return 0;
         }
@@ -619,7 +607,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// How many of the fields still queued at item `i`'s position each
     /// owner could take, leaving out those that join a fetch already there:
     /// the owner that takes the most makes one fetch instead of several.
-    pub(super) fn count_takes(&mut self, i: usize, takes: &mut FxMap<(u32, u32, SubgraphId), u32>) {
+    fn count_takes(&mut self, i: usize, takes: &mut FxMap<(u32, u32, SubgraphId), u32>) {
         takes.clear();
         let (c, e) = self.multi_q[i];
         let path = self.fetch_path(e.rel);
@@ -648,7 +636,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn cheapest_owner(
+    fn cheapest_owner(
         &mut self,
         c: SelectionContext,
         o: TypeId,
@@ -733,7 +721,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// How badly escaped field `fid` planned in `g` on `o` misses keys: the
     /// fields below it that can't be keyed (spots count a lot more).
-    pub(super) fn unkeyed(&mut self, item: Item, g: SubgraphId, o: TypeId) -> usize {
+    fn unkeyed(&mut self, item: Item, g: SubgraphId, o: TypeId) -> usize {
         let (r, spots) = self.quiet_unit(item, g, o);
         self.keyless_cost(r) + spots * 1000
     }
@@ -760,7 +748,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// anywhere: those then join its request. `None` when nothing after it decides.
     #[cold]
     #[inline(never)]
-    pub(super) fn next_root_pick(&mut self, fid: u32, owners: &[SubgraphId]) -> Option<SubgraphId> {
+    fn next_root_pick(&mut self, fid: u32, owners: &[SubgraphId]) -> Option<SubgraphId> {
         if owners.len() < 2 {
             return None;
         }

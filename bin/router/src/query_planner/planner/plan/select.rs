@@ -6,7 +6,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// A planner-added field object types side by side type differently: may need an
     /// alias next to its sibling, which it doesn't get, so the plan isn't run
     #[inline]
-    pub(super) fn typed_apart(&mut self, name: u32, node: u32) {
+    fn typed_apart(&mut self, name: u32, node: u32) {
         if self.s.typed_apart(name) {
             let owner = if self.apart_owner != NONE {
                 self.apart_owner
@@ -57,7 +57,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     }
 
     /// Planner-added `name` at `node` gets an alias for its type's signature `sig`.
-    pub(super) fn alias_apart(&mut self, node: u32, name: u32, sig: (TypeId, u16, u8)) {
+    fn alias_apart(&mut self, node: u32, name: u32, sig: (TypeId, u16, u8)) {
         if !matches!(self.nodes[node as usize].kind, SelectionKind::Added(_)) {
             return; // aliased already (a piece reached from two places)
         }
@@ -78,7 +78,7 @@ impl<'s, 'o> Plan<'s, 'o> {
     /// `n`'s parent: made before it, with `n` among its children (which are in id order).
     /// ponytail: a scan back, short since a parent is usually made just before; keep parents
     /// if this shows up
-    pub(super) fn parent_of(&self, n: u32) -> Option<u32> {
+    fn parent_of(&self, n: u32) -> Option<u32> {
         (0..n).rev().find(|&m| {
             let x = &self.nodes[m as usize];
             if x.first_child == NONE || x.first_child > n || x.last_child < n {
@@ -94,7 +94,7 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// The fields at `n`'s level, through `... on`, conditions and pieces: (name, type, the node
     /// when planner-added). Names an added field clashes on go to `clashed`.
-    pub(super) fn apart_level(
+    fn apart_level(
         &mut self,
         n: u32,
         ty: TypeId,
@@ -291,27 +291,21 @@ impl<'s, 'o> Plan<'s, 'o> {
 
     /// `ensure` for a field with arguments (as written, "" for none): it's
     /// added aliased (see `req_alias`).
-    pub(super) fn ensure_field_with_args(
-        &mut self,
-        node: u32,
-        name: u32,
-        args: &str,
-        sub: &KeySel,
-    ) {
+    fn ensure_field_with_args(&mut self, node: u32, name: u32, args: &str, sub: &KeySel) {
         if args.is_empty() {
             return self.ensure(node, name, sub);
         }
         self.ensure_aliased(node, name, args, sub);
     }
 
-    pub(super) fn ensure_aliased(&mut self, node: u32, name: u32, args: &str, sub: &KeySel) {
+    fn ensure_aliased(&mut self, node: u32, name: u32, args: &str, sub: &KeySel) {
         self.typed_apart(name, node);
         let id = self.req_id(name, args, 0);
         let c = self.get_or_append_child(node, SelectionKind::Req(id));
         self.ensure_sub(c, sub);
     }
 
-    pub(super) fn req_id(&mut self, name: u32, args: &str, tag: u32) -> u32 {
+    fn req_id(&mut self, name: u32, args: &str, tag: u32) -> u32 {
         let key = (name, bare_args(args), tag);
         if let Some(&id) = self.req_ids.get(&key) {
             return id;
