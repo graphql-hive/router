@@ -6,8 +6,8 @@ use crate::query_planner::{
     graph::PlannerOverrideContext,
     planner::Planner,
     tests::testkit::{
-        build_defer_display_plan, build_query_plan, build_query_plan_with_defaults, init_logger,
-        read_supergraph,
+        build_defer_display_plan, build_query_plan, build_query_plan_from_sdl,
+        build_query_plan_with_defaults, init_logger, read_supergraph,
     },
     utils::parsing::{parse_operation, parse_schema},
 };
@@ -209,6 +209,28 @@ fn plans_connector_requirements_with_override_inactive() -> Result<(), Box<dyn E
       },
     },
     "#);
+    Ok(())
+}
+
+#[test]
+fn plans_connector_returning_its_parent_type() -> Result<(), Box<dyn Error>> {
+    init_logger();
+    let sdl = read_supergraph(INVENTORY)
+        .replace("available: Boolean", "related: Stock")
+        .replace(
+            r#"selection: "$(true)""#,
+            r#"http: {GET: "https://stock.example.com/{$this.id}/related"}, selection: "id color""#,
+        );
+    let plan = build_query_plan_from_sdl(
+        &sdl,
+        parse_operation("{ stock { related { id color } } }"),
+        Default::default(),
+        Default::default(),
+    )?
+    .to_string();
+    assert!(plan.contains(r#"Fetch(service: "rest_Query_stock_0")"#));
+    assert!(plan.contains(r#"Fetch(service: "rest_Stock_related_0")"#));
+    assert_eq!(plan.matches("Fetch(").count(), 2);
     Ok(())
 }
 
