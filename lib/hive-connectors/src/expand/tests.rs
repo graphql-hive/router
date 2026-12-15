@@ -44,6 +44,14 @@ fn schema(parent: &str, field: Option<&str>, args: serde_json::Value) -> Subgrap
     schema
 }
 
+fn expand_one(source: &SubgraphSchema) -> (SyntheticSubgraph, SubgraphSchema) {
+    let mut expansion = Expansion::new(
+        HashSet::from([source.graph.clone()]),
+        HashSet::from([source.name.clone()]),
+    );
+    expansion.expand(source).unwrap().pop().unwrap()
+}
+
 #[test]
 fn field_connectors_only_contribute_selected_fields() {
     let mut source = schema("Query", Some("items"), json!({"selection": "id name"}));
@@ -74,7 +82,7 @@ fn repeated_outputs_only_provide_extra_fields_on_their_own_path() {
         "Item".into(),
         object(&[("id", "ID!"), ("name", "String"), ("related", "Item")]),
     );
-    let (_, schema) = Expansion::default().expand(&source).unwrap().pop().unwrap();
+    let (_, schema) = expand_one(&source);
     let item = &schema.types["Item"];
     assert!(!item.fields["id"].external);
     assert!(item.fields["name"].external);
@@ -94,7 +102,7 @@ fn entity_connector_derives_key_from_arguments() {
             "http": {"GET": "https://example.com/{$args.id}"}, "selection": "name", "entity": true
         }),
     );
-    let (metadata, schema) = Expansion::default().expand(&source).unwrap().pop().unwrap();
+    let (metadata, schema) = expand_one(&source);
     assert_eq!(metadata.key.as_deref(), Some("id"));
     let item = &schema.types["Item"];
     assert_eq!(
@@ -125,7 +133,7 @@ fn batch_connector_preserves_nested_match_paths() {
     source
         .types
         .insert("Depot".into(), object(&[("region", "String!")]));
-    let (metadata, schema) = Expansion::default().expand(&source).unwrap().pop().unwrap();
+    let (metadata, schema) = expand_one(&source);
     assert_eq!(metadata.batch_key, [vec!["depot", "region"], vec!["id"]]);
     assert_eq!(metadata.key.as_deref(), Some("depot { region } id"));
     assert!(!schema.types["Item"].fields["id"].external);
@@ -145,7 +153,7 @@ fn abstract_output_carries_interface_keys_to_implementers() {
     let mut book = object(&[("id", "ID!"), ("name", "String"), ("author", "String")]);
     book.implements.push("Item".into());
     source.types.insert("Book".into(), book);
-    let (_, schema) = Expansion::default().expand(&source).unwrap().pop().unwrap();
+    let (_, schema) = expand_one(&source);
     let book = &schema.types["Book"];
     assert_eq!(book.implements, ["Item"]);
     assert_eq!(book.keys, schema.types["Item"].keys);

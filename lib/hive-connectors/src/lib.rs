@@ -5,11 +5,11 @@
 mod expand;
 pub mod mapping;
 mod models;
-mod schema;
+pub mod schema;
 
 pub use expand::{Expansion, ExpansionError, SyntheticSubgraph};
 pub use models::*;
-pub use schema::*;
+pub use schema::SubgraphSchema;
 
 /// The Connect specification version linked by a subgraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,3 +1,5 @@
+//! GraphQL schema and federation facts visible to connectors in a single subgraph.
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -6,7 +8,11 @@ use std::{
 use crate::{ConnectVersion, Connector, Source};
 
 /// The schema visible to connectors in one subgraph, before or after expansion.
-/// Type references and default values use GraphQL SDL, not JSON. Field sets omit the outer braces.
+/// Type references use GraphQL type syntax, such as `[Book!]!`. Default values are GraphQL
+/// literals, not JSON. Field sets omit the outer braces.
+///
+/// Supergraphs do not preserve `@shareable`, so their adapters leave `shareable` false.
+/// Synthetic subgraphs may legitimately share non-root fields without `@shareable`.
 #[derive(Debug)]
 pub struct SubgraphSchema {
     /// The graph identifier, such as a `join__Graph` enum value.
@@ -46,6 +52,28 @@ impl SubgraphSchema {
     }
 }
 
+/// A wrapper around a GraphQL type reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeWrapper {
+    /// A list of the wrapped type.
+    List,
+    /// A non-null instance of the wrapped type.
+    NonNull,
+}
+
+/// Splits a valid GraphQL type reference into its name and wrappers, outermost first.
+/// For example, `[Book!]!` yields `Book` and the sequence `NonNull`, `List`, `NonNull`.
+pub fn split_type_ref(ty: &str) -> (&str, impl Iterator<Item = TypeWrapper> + '_) {
+    let ty = ty.trim_start_matches(|ch: char| ch == '[' || ch.is_ascii_whitespace());
+    let (name, suffix) = ty.split_at(ty.find(['!', ']']).unwrap_or(ty.len()));
+    let wrappers = suffix.bytes().rev().filter_map(|ch| match ch {
+        b']' => Some(TypeWrapper::List),
+        b'!' => Some(TypeWrapper::NonNull),
+        _ => None,
+    });
+    (name.trim_end(), wrappers)
+}
+
 /// The kind of a GraphQL type definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeKind {
@@ -82,9 +110,7 @@ pub struct TypeDefinition {
     pub interface_object: bool,
     /// Whether the subgraph extends this type.
     pub extension: bool,
-    /// Whether the type has `@external`.
-    pub external: bool,
-    /// Whether the type has `@shareable`.
+    /// Whether the type has `@shareable` in the original subgraph SDL.
     pub shareable: bool,
 }
 
@@ -100,7 +126,6 @@ impl TypeDefinition {
             keys: Vec::new(),
             interface_object: false,
             extension: false,
-            external: false,
             shareable: false,
         }
     }
@@ -133,9 +158,9 @@ pub struct Field {
     pub arguments: BTreeMap<String, Argument>,
     /// The default value of an input object field as a GraphQL literal, if declared.
     pub default_value: Option<String>,
-    /// Whether the field is declared but not resolved here.
+    /// Whether the field is external, including fields of a type marked `@external`.
     pub external: bool,
-    /// Whether the field has `@shareable`.
+    /// Whether the field has `@shareable` in the original subgraph SDL.
     pub shareable: bool,
     /// The field set required to resolve this field.
     pub requires: Option<String>,
@@ -145,8 +170,21 @@ pub struct Field {
     pub override_from: Option<String>,
     /// The progressive override label, if present.
     pub override_label: Option<String>,
-    /// Whether the overridden field is still used in this subgraph.
-    pub used_overridden: bool,
-    /// Whether another subgraph declares an override for this field.
+    /// Set when another subgraph declares `@override` on this coordinate.
     pub overridden: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{split_type_ref, TypeWrapper::*};
+
+    #[test]
+    fn type_wrappers_are_outermost_first() {
+        let (name, wrappers) = split_type_ref("[ [Book!] ]");
+        assert_eq!(name, "Book");
+        assert_eq!(wrappers.collect::<Vec<_>>(), [List, List, NonNull]);
+        let (name, wrappers) = split_type_ref("ID");
+        assert_eq!(name, "ID");
+        assert_eq!(wrappers.count(), 0);
+    }
 }
