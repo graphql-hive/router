@@ -26,7 +26,7 @@ type Query {
 
 ## Requirements
 
-- A supergraph composed with Apollo composition (Rover or GraphOS). Hive composition does not emit connectors.
+- A supergraph composed with Hive composition or Apollo composition (Rover or GraphOS).
 - Connect spec `v0.1` to `v0.4`. A supergraph that links a newer version fails to load.
 - No router configuration is needed. Connectors are on as soon as the supergraph declares them.
 
@@ -81,6 +81,7 @@ Settings for GraphQL subgraphs never apply to connectors: header rules, JWT forw
 - A value that does not fit its declared type (`String`, `Int`, `Float`, `Boolean`, an unknown enum value, a non-list where a list is declared) becomes `null`. Custom scalars pass through unchanged.
 - An empty response body maps to `null`. So does a body whose content type is neither JSON nor text.
 - A connector that returns an interface or union must map `__typename` in its `selection` when the operation needs the concrete type. Otherwise the object is `null` and the error names the connector and the possible types.
+- Connector URLs with `.` or `..` path segments and `$batch` settings with `maxSize: 0` fail the supergraph load, even though composition accepts them.
 - A source `baseURL` may come entirely from configuration, for example `baseURL: "{$env.CATALOG_URL}"`. The value must be an absolute `http` or `https` URL.
 - `$this` fields read only by `isSuccess` or `errors` mappings are not fetched for the connector. Select them in the operation or read them in `selection`.
 - Circuit breakers are configured by `traffic_shaping.all.circuit_breaker`. Each `@source` has one circuit breaker shared by all its connectors, and a connector without a source has its own. It counts network failures, timeouts, configured status codes and undecodable response bodies.
