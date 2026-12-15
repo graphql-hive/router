@@ -1,22 +1,7 @@
-use std::sync::Arc;
+use std::borrow::Cow;
 
-use ahash::AHashMap;
-use directives::JoinFieldDirective;
-use graphql_tools::parser::{
-    parse_query,
-    query::{
-        Definition, OperationDefinition, Selection, SelectionSet,
-        SelectionSet as QuerySelectionSet, TypeCondition,
-    },
-};
-
-use crate::query_planner::{
-    ast::{
-        normalization::{context::RootTypes, normalize_operation_mut},
-        type_aware_selection::TypeAwareSelection,
-    },
-    state::supergraph_state::{SupergraphDefinition, SupergraphState},
-};
+use crate::query_planner::planner::doc::{self, Sel};
+use crate::sdl::{unquote, Value};
 
 pub(crate) mod definitions;
 pub(crate) mod directives;
@@ -28,289 +13,100 @@ pub(crate) mod directive_trait;
 pub(crate) mod inacessible;
 pub(crate) mod join_directive;
 pub(crate) mod join_enum_value;
-pub(crate) mod join_field;
+pub mod join_field;
 pub(crate) mod join_graph;
 pub(crate) mod join_implements;
 pub(crate) mod join_owner;
 pub(crate) mod join_type;
 pub(crate) mod join_union;
 
-fn normalize_fields_argument_value_mut(
-    supergraph: &SupergraphState,
-    graph_id: &str,
-    type_name: &str,
-    fields_str: &str,
-) -> SelectionSet<'static, String> {
-    let selection_set_str = format!("{{{fields_str}}}");
-    // TODO: Far from ideal, but we can use the graphql_parser here to get it parsed for us
-    let mut parsed_doc = parse_query(&selection_set_str).unwrap().into_static();
-
-    normalize_operation_mut(
-        supergraph,
-        &mut parsed_doc,
-        None,
-        Some(RootTypes {
-            query: Some(type_name),
-            mutation: supergraph.mutation_type.as_deref(),
-            subscription: supergraph.subscription_type.as_deref(),
-        }),
-        Some(graph_id),
-    )
-    .unwrap_or_else(|err| panic!("Normalization error: {err}"));
-
-    match parsed_doc
-        .definitions
-        .first()
-        .expect("failed to parse selection set")
-    {
-        Definition::Operation(OperationDefinition::SelectionSet(selection_set)) => {
-            selection_set.to_owned()
-        }
-        _ => {
-            unreachable!(
-                "Internal error: 'fields' string '{{...}}' did not result in a SelectionSet"
-            )
-        }
+/// A name passed as an enum (`graph: A`) or a string (`interface: "Node"`). A string with
+/// escapes in it isn't a name, so it's `None`.
+pub(crate) fn name_arg<'s>(value: &Value<'s>) -> Option<&'s str> {
+    match value {
+        Value::Enum(name) => Some(name),
+        Value::Str(raw) => match unquote(raw) {
+            Cow::Borrowed(name) => Some(name),
+            Cow::Owned(_) => None,
+        },
+        _ => None,
     }
 }
 
-/// Walks a `sizedFields` selection set top-down, enforcing exactly one field per
-/// level and rejecting fragments, appending each field name to `path`.
-fn collect_sized_field_path(
-    selection_set: &SelectionSet<'_, String>,
-    original: &str,
-    path: &mut Vec<String>,
-) -> Result<(), String> {
-    if selection_set.items.is_empty() {
-        return Ok(());
-    }
-
-    if selection_set.items.len() != 1 {
-        return Err(format!(
-            "'sizedFields' entry '{original}' must select exactly one field per level, found {}",
-            selection_set.items.len()
-        ));
-    }
-
-    match &selection_set.items[0] {
-        Selection::Field(field) => {
-            path.push(field.name.clone());
-            collect_sized_field_path(&field.selection_set, original, path)
-        }
-        Selection::FragmentSpread(_) | Selection::InlineFragment(_) => Err(format!(
-            "'sizedFields' entry '{original}' must only contain fields, not fragments"
-        )),
+/// A string argument's text: quotes off, escapes worked out
+pub(crate) fn string_arg<'s>(value: &Value<'s>) -> Option<Cow<'s, str>> {
+    match value {
+        Value::Str(raw) => Some(unquote(raw)),
+        _ => None,
     }
 }
 
 pub struct FederationRules;
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-struct SelectionCacheKey<'a> {
-    graph_id: &'a str,
-    type_name: &'a str,
-    selection: &'a str,
-}
-
-/// Caches normalized federation field sets while a planner graph is being built.
-/// The cache keys borrow the immutable supergraph; cached selections are shared by graph edges.
-#[derive(Debug, Default)]
-pub(crate) struct CachedFederationRules<'a> {
-    selections: AHashMap<SelectionCacheKey<'a>, Arc<QuerySelectionSet<'static, String>>>,
-    type_aware_selections: AHashMap<SelectionCacheKey<'a>, Arc<TypeAwareSelection<'a>>>,
-}
-
-impl<'a> CachedFederationRules<'a> {
-    fn parse_selection(
-        &mut self,
-        supergraph: &'a SupergraphState,
-        graph_id: &'a str,
-        type_name: &'a str,
-        selection: &'a str,
-    ) -> Arc<QuerySelectionSet<'static, String>> {
-        let key = SelectionCacheKey {
-            graph_id,
-            type_name,
-            selection,
-        };
-        if let Some(selection_set) = self.selections.get(&key) {
-            return Arc::clone(selection_set);
-        }
-
-        let selection_set = Arc::new(normalize_fields_argument_value_mut(
-            supergraph, graph_id, type_name, selection,
-        ));
-        self.selections.insert(key, Arc::clone(&selection_set));
-        selection_set
-    }
-
-    fn parse_type_aware_selection(
-        &mut self,
-        supergraph: &'a SupergraphState,
-        graph_id: &'a str,
-        type_name: &'a str,
-        selection: &'a str,
-    ) -> Arc<TypeAwareSelection<'a>> {
-        let key = SelectionCacheKey {
-            graph_id,
-            type_name,
-            selection,
-        };
-        if let Some(selection) = self.type_aware_selections.get(&key) {
-            return Arc::clone(selection);
-        }
-
-        let selection_set = self.parse_selection(supergraph, graph_id, type_name, selection);
-        let selection = Arc::new(TypeAwareSelection {
-            type_name,
-            selection_set: selection_set.as_ref().clone().into(),
-        });
-        self.type_aware_selections
-            .insert(key, Arc::clone(&selection));
-        selection
-    }
-
-    pub(crate) fn parse_key(
-        &mut self,
-        supergraph: &'a SupergraphState,
-        graph_id: &'a str,
-        type_name: &'a str,
-        key: &'a str,
-    ) -> Arc<TypeAwareSelection<'a>> {
-        self.parse_type_aware_selection(supergraph, graph_id, type_name, key)
-    }
-
-    pub(crate) fn parse_requires(
-        &mut self,
-        supergraph: &'a SupergraphState,
-        graph_id: &'a str,
-        type_name: &'a str,
-        requires: &'a str,
-    ) -> Arc<TypeAwareSelection<'a>> {
-        self.parse_type_aware_selection(supergraph, graph_id, type_name, requires)
-    }
-
-    pub(crate) fn parse_provides(
-        &mut self,
-        supergraph: &'a SupergraphState,
-        join_field: &'a JoinFieldDirective,
-        graph_id: &'a str,
-        type_name: &'a str,
-    ) -> Option<Arc<QuerySelectionSet<'static, String>>> {
-        let provides = join_field.provides.as_deref()?;
-        Some(self.parse_selection(supergraph, graph_id, type_name, provides))
-    }
-}
-
 impl FederationRules {
-    /// A field set like `"id"` or `"... on Book { title }"`, as written. `None` when it doesn't
-    /// parse.
-    pub fn parse_field_set(fields: &str) -> Option<SelectionSet<'static, String>> {
-        let document = parse_query::<String>(&format!("{{{fields}}}"))
-            .ok()?
-            .into_static();
-        match document.definitions.into_iter().next()? {
-            Definition::Operation(OperationDefinition::SelectionSet(selection_set)) => {
-                Some(selection_set)
-            }
-            _ => None,
-        }
-    }
-
-    pub fn parse_key<'a>(
-        supergraph: &SupergraphState,
-        graph_id: &'a str,
-        type_name: &'a str,
-        key: &str,
-    ) -> TypeAwareSelection<'a> {
-        let selection_set =
-            normalize_fields_argument_value_mut(supergraph, graph_id, type_name, key);
-        TypeAwareSelection {
-            type_name,
-            selection_set: selection_set.into(),
-        }
-    }
-
-    pub fn parse_context_selection<'a>(
-        supergraph: &SupergraphState,
-        graph_id: &str,
-        type_name: &'a str,
-        selection: &str,
-    ) -> TypeAwareSelection<'a> {
-        let selection = selection.trim();
-        let fields = if let Some(inner) = selection.strip_prefix('{') {
-            inner
-                .strip_suffix('}')
-                .expect("context selection must end with '}'")
-        } else {
-            selection
-        };
-        let mut selection_set =
-            normalize_fields_argument_value_mut(supergraph, graph_id, type_name, fields);
-        selection_set.items.retain(|selection| {
-            let Selection::InlineFragment(fragment) = selection else {
-                return true;
+    /// The top-level field names of a field set like `"id org { id }"`, as written, without
+    /// `__typename` and without repeats. `None` when it doesn't parse or has anything but
+    /// fields at the top.
+    pub fn field_set_names(fields: &str) -> Option<Vec<String>> {
+        let text = format!("{{{fields}}}");
+        let document = doc::parse(&text).ok()?;
+        let op = document.ops.first()?;
+        let mut names: Vec<String> = Vec::new();
+        for sel in document.set(op.set) {
+            let Sel::Field(i) = sel else {
+                continue;
             };
-            let Some(TypeCondition::On(condition)) = &fragment.type_condition else {
-                return true;
-            };
-            if condition == type_name {
-                return true;
+            let name = document.fields[*i as usize].name;
+            if name != "__typename" && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
             }
-            match &supergraph.definitions[type_name] {
-                SupergraphDefinition::Object(_) => false,
-                SupergraphDefinition::Interface(_) => supergraph
-                    .interface_members(type_name)
-                    .is_some_and(|members| members.contains(condition)),
-                SupergraphDefinition::Union(union) => union.types.contains(condition),
-                _ => false,
-            }
-        });
-        TypeAwareSelection {
-            type_name,
-            selection_set: selection_set.into(),
         }
+        Some(names)
     }
 
-    /// Parses a single `@listSize(sizedFields: [...])` entry, written in
-    /// selection-set form, into the flat field path it points at:
-    ///
-    /// - `"field"` → `["field"]`
-    /// - `"field { nested }"` → `["field", "nested"]`
+    /// A `sizedFields` entry like `"edges { node }"`: one field per level, top-down
     pub fn parse_list_size_sized_fields(
         sized_fields_selection: &str,
     ) -> Result<Vec<String>, String> {
-        let selection_set_str = format!("{{{sized_fields_selection}}}");
-        let parsed = parse_query::<String>(&selection_set_str).map_err(|err| {
-            format!("invalid 'sizedFields' entry '{sized_fields_selection}': {err}")
+        let text = format!("{{{sized_fields_selection}}}");
+        let document = doc::parse(&text).map_err(|err| {
+            format!("invalid 'sizedFields' entry '{sized_fields_selection}': {err:?}")
         })?;
-
-        let Some(Definition::Operation(OperationDefinition::SelectionSet(selection_set))) =
-            parsed.definitions.into_iter().next()
-        else {
+        let Some(op) = document.ops.first() else {
             return Err(format!(
                 "'sizedFields' entry '{sized_fields_selection}' is not a valid field selection"
             ));
         };
-
         let mut path = Vec::new();
-        collect_sized_field_path(&selection_set, sized_fields_selection, &mut path)?;
+        let mut set = document.set(op.set);
+        while !set.is_empty() {
+            if set.len() != 1 {
+                return Err(format!(
+                    "'sizedFields' entry '{sized_fields_selection}' must select exactly one field per level, found {}",
+                    set.len()
+                ));
+            }
+            let Sel::Field(i) = set[0] else {
+                return Err(format!(
+                    "'sizedFields' entry '{sized_fields_selection}' must only contain fields, not fragments"
+                ));
+            };
+            let field = &document.fields[i as usize];
+            path.push(field.name.to_string());
+            set = document.set(field.set);
+        }
         Ok(path)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::query_planner::{
-        ast::selection_item::SelectionItem, state::supergraph_state::SupergraphState,
-        utils::parsing::parse_schema,
-    };
+    use crate::query_planner::state::supergraph_state::SupergraphState;
 
-    use super::FederationRules;
-
-    fn context_supergraph() -> SupergraphState {
-        SupergraphState::new(&parse_schema(
-            r#"
+    fn context_supergraph() -> SupergraphState<'static> {
+        SupergraphState::new(
+            &crate::sdl::parse(
+                r#"
             type Query @join__type(graph: SUBGRAPH) {
                 a: A
             }
@@ -344,7 +140,9 @@ mod tests {
                 @join__unionMember(graph: SUBGRAPH, member: "B")
                 @context(name: "subgraph__shared") = A | B
             "#,
-        ))
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -356,145 +154,5 @@ mod tests {
         );
         assert_eq!(supergraph.contexts["subgraph__a"], ["A"]);
         assert_eq!(supergraph.contexts.len(), 2);
-    }
-
-    #[test]
-    fn parses_context_selection_with_outer_braces() {
-        let supergraph = context_supergraph();
-        let subgraph = "SUBGRAPH".to_string();
-        let parsed = FederationRules::parse_context_selection(
-            &supergraph,
-            &subgraph,
-            "A",
-            " \n { child { code } } \n ",
-        );
-        assert_eq!(
-            parsed,
-            FederationRules::parse_key(&supergraph, &subgraph, "A", &"child { code }".to_string())
-        );
-    }
-
-    #[test]
-    fn drops_context_branches_for_other_object_types() {
-        let supergraph = context_supergraph();
-        let subgraph = "SUBGRAPH".to_string();
-        let parsed = FederationRules::parse_context_selection(
-            &supergraph,
-            &subgraph,
-            "A",
-            " ... on A { child { code } } ... on B { other }",
-        );
-        assert_eq!(
-            parsed,
-            FederationRules::parse_key(&supergraph, &subgraph, "A", &"child { code }".to_string())
-        );
-        assert!(FederationRules::parse_context_selection(
-            &supergraph,
-            &subgraph,
-            "A",
-            " ... on B { other }",
-        )
-        .selection_set
-        .is_empty());
-    }
-
-    #[test]
-    fn drops_context_branches_outside_interface_and_union_members() {
-        let supergraph = context_supergraph();
-        let subgraph = "SUBGRAPH".to_string();
-        for type_name in ["Node", "Pair"] {
-            let parsed = FederationRules::parse_context_selection(
-                &supergraph,
-                &subgraph,
-                type_name,
-                " ... on A { child { code } } ... on B { other } ... on C { third }",
-            );
-            let conditions: Vec<&str> = parsed
-                .selection_set
-                .items
-                .iter()
-                .map(|item| match item {
-                    SelectionItem::InlineFragment(fragment) => fragment.type_condition.as_str(),
-                    _ => panic!("expected a type-conditioned selection"),
-                })
-                .collect();
-            assert_eq!(conditions, ["A", "B"]);
-        }
-    }
-
-    #[test]
-    fn normalizes_abstract_context_type_conditions() {
-        let supergraph = context_supergraph();
-        let subgraph = "SUBGRAPH".to_string();
-        let parsed = FederationRules::parse_context_selection(
-            &supergraph,
-            &subgraph,
-            "A",
-            " ... on Node { id }",
-        );
-        assert_eq!(parsed.type_name, "A");
-        assert_eq!(parsed.selection_set.items.len(), 1);
-        match &parsed.selection_set.items[0] {
-            SelectionItem::InlineFragment(fragment) => {
-                assert_eq!(fragment.type_condition, "A");
-                assert_eq!(
-                    fragment.selections,
-                    FederationRules::parse_key(&supergraph, &subgraph, "A", &"id".to_string())
-                        .selection_set
-                );
-            }
-            _ => panic!("expected a type-conditioned selection"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod cached_rules_tests {
-    use super::CachedFederationRules;
-    use crate::query_planner::{
-        state::supergraph_state::SupergraphState, utils::parsing::parse_schema,
-    };
-    use std::sync::Arc;
-
-    #[test]
-    fn shares_normalized_key_and_requires_selections() {
-        let schema = parse_schema(
-            r#"
-            enum join__Graph {
-              A @join__graph(name: "a", url: "")
-            }
-
-            type Query @join__type(graph: A) {
-              item: Item @join__field(graph: A)
-            }
-
-            type Item @join__type(graph: A, key: "id") {
-              id: ID @join__field(graph: A)
-              name: String @join__field(graph: A, requires: "id")
-            }
-            "#,
-        );
-        let supergraph = SupergraphState::new(&schema);
-        let (type_name, definition) = supergraph.definitions.get_key_value("Item").unwrap();
-        let join_type = definition.join_types().first().unwrap();
-        let key = join_type.key.as_ref().unwrap();
-        let requires = definition
-            .fields()
-            .get("name")
-            .unwrap()
-            .join_field
-            .first()
-            .unwrap()
-            .requires
-            .as_ref()
-            .unwrap();
-
-        let mut cached_rules = CachedFederationRules::default();
-        let key_selection =
-            cached_rules.parse_key(&supergraph, &join_type.graph_id, type_name, key);
-        let requires_selection =
-            cached_rules.parse_requires(&supergraph, &join_type.graph_id, type_name, requires);
-
-        assert!(Arc::ptr_eq(&key_selection, &requires_selection));
     }
 }

@@ -385,4 +385,53 @@ mod subgraph_budgets_tests {
             "both aliases are on: {json}"
         );
     }
+
+    // `me`'s reviews come from `reviews` by `me`'s id: with `me` left out by `@include`, that
+    // request has nothing to ask for, and costs nothing
+    #[ntex::test]
+    async fn entities_under_a_field_that_is_off_cost_nothing() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+        supergraph:
+            source: file
+            path: supergraph.graphql
+        demand_control:
+            enabled: true
+            operation_cost:
+              max: 1000
+              mode: measure
+              expose_headers:
+                estimated: true
+            default_list_size:
+              all: 1
+            subgraphs_budget:
+              mode: measure
+        "#,
+            )
+            .build()
+            .start()
+            .await;
+        let query = r#"
+            query($b: Boolean!) {
+              topProducts { upc }
+              me @include(if: $b) { name reviews { body } }
+            }
+        "#;
+        let cost = |res: &ntex::client::ClientResponse| res.cost_header("x-cost-estimated");
+
+        let without = router
+            .send_graphql_request("{ topProducts { upc } }", None, None)
+            .await;
+        let off = router
+            .send_graphql_request(query, Some(json!({ "b": false })), None)
+            .await;
+        let on = router
+            .send_graphql_request(query, Some(json!({ "b": true })), None)
+            .await;
+        assert_eq!(cost(&off), cost(&without), "`me` is off");
+        assert!(cost(&on) > cost(&off), "`me` is on");
+    }
 }

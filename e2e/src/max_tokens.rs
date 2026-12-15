@@ -82,4 +82,40 @@ mod max_tokens_e2e_tests {
         }
         "#);
     }
+
+    /// The location after a tab counts it as 8 columns, like the validation errors do
+    #[ntex::test]
+    async fn token_limit_location_counts_a_tab_as_8_columns() {
+        use sonic_rs::JsonValueTrait;
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                limits:
+                    max_tokens:
+                        n: 1
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{\tme { id } }", None, None)
+            .await;
+        let body = res.json_body().await;
+        assert_eq!(
+            body["errors"][0]["extensions"]["code"].as_str(),
+            Some("TOKEN_LIMIT_EXCEEDED")
+        );
+        assert_eq!(body["errors"][0]["locations"][0]["line"].as_u64(), Some(1));
+        assert_eq!(
+            body["errors"][0]["locations"][0]["column"].as_u64(),
+            Some(10)
+        );
+    }
 }

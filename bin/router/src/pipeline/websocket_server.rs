@@ -946,7 +946,7 @@ mod tests {
             "x-custom-header": "custom-value",
             "x-number": 42,
             "x-bool": true,
-            "x-float": 3.14
+            "x-float": 2.5
         });
 
         let headers_obj = headers_json.as_object().expect("Failed to get object");
@@ -963,7 +963,7 @@ mod tests {
         );
         assert_eq!(headers.get("x-number").unwrap().to_str().unwrap(), "42");
         assert_eq!(headers.get("x-bool").unwrap().to_str().unwrap(), "true");
-        assert_eq!(headers.get("x-float").unwrap().to_str().unwrap(), "3.14");
+        assert_eq!(headers.get("x-float").unwrap().to_str().unwrap(), "2.5");
     }
 
     // TODO: hella tests

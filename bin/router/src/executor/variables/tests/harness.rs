@@ -4,37 +4,35 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
-use graphql_tools::validation::rules::default_rules_validation_plan;
-use graphql_tools::validation::rules::ValidationOptions;
-use graphql_tools::validation::validate::validate;
 use sonic_rs::Value;
 
-use crate::executor::introspection::partition::partition_operation;
 use crate::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
-use crate::executor::variables::{collect_variables_with_options, VariableCoercionError};
-use crate::query_planner::ast::normalization::normalize_operation;
+use crate::executor::variables::{
+    collect_variables_with_options, ValidationOptions, VariableCoercionError, VariableDefinition,
+};
+use crate::pipeline::validation::fast;
 use crate::query_planner::consumer_schema::ConsumerSchema;
-use crate::query_planner::state::supergraph_state::SupergraphState;
-use crate::query_planner::utils::parsing::{parse_schema, safe_parse_operation};
 
 struct TestSchema {
-    supergraph_state: SupergraphState,
-    consumer_schema: ConsumerSchema,
-    metadata: SchemaMetadata,
+    metadata: SchemaMetadata<'static>,
+    /// the consumer schema as the router's validator reads it
+    validation_schema: fast::Schema<'static>,
 }
 
 static SCHEMA: LazyLock<TestSchema> = LazyLock::new(|| {
-    let supergraph = parse_schema(include_str!(concat!(
+    let text = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/fixture/variables_coercion/supergraph.graphql"
-    )));
-    let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+    ));
+    let consumer_schema = ConsumerSchema::new(text, false).unwrap();
     let metadata = consumer_schema.schema_metadata();
+    // leaked once for the whole test run, the schema borrows its names from the text
+    let sdl: &'static str = consumer_schema.sdl().to_string().leak();
+    let validation_schema = fast::Schema::new(&crate::sdl::parse(sdl).unwrap());
 
     TestSchema {
-        supergraph_state: SupergraphState::new(&supergraph),
-        consumer_schema,
         metadata,
+        validation_schema,
     }
 });
 
@@ -57,21 +55,14 @@ pub(super) fn coerce_with_options(
     variables: &str,
     options: ValidationOptions,
 ) -> Outcome {
-    let document = safe_parse_operation(operation)
-        .unwrap_or_else(|err| panic!("failed to parse operation: {err}\n{operation}"));
-    let normalized = normalize_operation(&SCHEMA.supergraph_state, &document, None)
-        .unwrap_or_else(|err| panic!("failed to normalize operation: {err}\n{operation}"));
-    let operation_for_plan = partition_operation(normalized.operation).downstream_operation;
+    let doc = fast::parse(operation)
+        .unwrap_or_else(|err| panic!("failed to parse operation: {err:?}\n{operation}"));
+    let definitions = VariableDefinition::of_doc(&doc, None);
 
     let mut variables: HashMap<String, Value> = sonic_rs::from_str(variables)
         .unwrap_or_else(|err| panic!("variables must be a JSON object: {err}\n{variables}"));
 
-    match collect_variables_with_options(
-        &operation_for_plan,
-        &mut variables,
-        &SCHEMA.metadata,
-        options,
-    ) {
+    match collect_variables_with_options(&definitions, &mut variables, &SCHEMA.metadata, options) {
         Ok(coerced) => Outcome::Coerced(coerced.unwrap_or_default().into_iter().collect()),
         Err(err) => Outcome::Rejected(messages(&err)),
     }
@@ -156,18 +147,14 @@ pub(super) fn assert_rejected(operation: &str, variables: &str, expected: &str) 
 }
 
 /// Asserts that the router's validation rejects `operation` with an error from `rule`
-/// (a graphql-tools error code, e.g. `ValuesOfCorrectType`).
+/// (an error code, e.g. `ValuesOfCorrectType`).
 #[track_caller]
 pub(super) fn assert_rejected_by_validation(operation: &str, rule: &str) {
-    let document = safe_parse_operation(operation)
-        .unwrap_or_else(|err| panic!("failed to parse operation: {err}\n{operation}"));
-    let errors = validate(
-        &SCHEMA.consumer_schema.document,
-        &document,
-        &default_rules_validation_plan(),
-    );
+    let doc = fast::parse(operation)
+        .unwrap_or_else(|err| panic!("failed to parse operation: {err:?}\n{operation}"));
+    let errors = fast::validate(&SCHEMA.validation_schema, &doc, &fast::Options::default());
     assert!(
-        errors.iter().any(|error| error.error_code == rule),
+        errors.iter().any(|error| error.code == rule),
         "expected a {rule} validation error\noperation: {operation}\nerrors: {errors:#?}"
     );
 }

@@ -1,7 +1,7 @@
 use super::attributes;
 use super::graphql::{
-    GraphQLAuthorizeSpan, GraphQLExecuteSpan, GraphQLNormalizeSpan, GraphQLOperationSpan,
-    GraphQLParseSpan, GraphQLPlanSpan, GraphQLSpanOperationIdentity, GraphQLSubgraphOperationSpan,
+    GraphQLAuthorizeSpan, GraphQLExecuteSpan, GraphQLOperationSpan, GraphQLParseSpan,
+    GraphQLPlanSpan, GraphQLSpanOperationIdentity, GraphQLSubgraphOperationSpan,
     GraphQLValidateSpan, GraphQLVariableCoercionSpan,
 };
 use super::http_request::{HttpClientRequestSpan, HttpInflightRequestSpan, HttpServerRequestSpan};
@@ -755,27 +755,6 @@ fn test_graphql_validate_span() {
 fn test_graphql_variable_coercion_span() {
     let span = GraphQLVariableCoercionSpan::new();
     assert_fields(&span, &[attributes::HIVE_KIND, attributes::OTEL_KIND]);
-}
-
-#[test]
-fn test_graphql_normalize_span() {
-    let layer = RecordingLayer::default();
-    let subscriber = Registry::default().with(layer.clone());
-
-    with_default(subscriber, || {
-        let span = GraphQLNormalizeSpan::new();
-        assert_fields(
-            &span,
-            &[
-                attributes::HIVE_KIND,
-                attributes::OTEL_KIND,
-                attributes::CACHE_HIT,
-            ],
-        );
-
-        span.record_cache_hit(true);
-        layer.assert_recorded_value(&span, attributes::CACHE_HIT, "true");
-    });
 }
 
 #[test]

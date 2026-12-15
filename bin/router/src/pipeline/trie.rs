@@ -36,8 +36,7 @@ struct PathNode<'p> {
 
 /// An index-based (flattened) trie for marking field paths efficiently and
 /// querying them during a selection-set walk. This structure carries no
-/// opinion about what a "mark" means - see its consumers (e.g.
-/// `nullify::rebuilder`) for that.
+/// opinion about what a "mark" means - see its consumers for that.
 ///
 /// Path segments are looked up by content (not by string identity), since
 /// callers query this trie with strings from independently-allocated trees
@@ -127,10 +126,5 @@ impl<'p> Trie<'p> {
         let child_path_position = parent_node.children.get(&segment).copied()?;
         let child_node = &self.nodes[child_path_position.get()];
         Some((child_path_position, child_node.marked))
-    }
-
-    #[inline]
-    pub(crate) fn has_children(&self, path_position: PathIndex) -> bool {
-        !self.nodes[path_position.get()].children.is_empty()
     }
 }

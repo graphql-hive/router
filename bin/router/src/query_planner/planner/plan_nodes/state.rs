@@ -1,9 +1,5 @@
 use crate::query_planner::{
-    ast::{
-        operation::{PlanningFetchOperation, SubgraphFetchOperation},
-        selection_set::SelectionSet,
-    },
-    utils::pretty_display::PrettyDisplay,
+    ast::operation::SubgraphFetchOperation, utils::pretty_display::PrettyDisplay,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use smallvec::SmallVec;
@@ -37,8 +33,8 @@ pub struct Planning;
 pub struct Executable;
 
 impl PlanState for Planning {
-    type Operation = PlanningFetchOperation;
-    type Requires = Option<Box<SelectionSet>>;
+    type Operation = SubgraphFetchOperation;
+    type Requires = ();
     type FetchIds = FetchIdList;
 }
 

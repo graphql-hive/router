@@ -1,53 +1,134 @@
+use crate::fast_exec::program::defers_when;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::hooks::on_graphql_params::GraphQLParams;
 use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
-use crate::executor::introspection::partition::partition_operation;
-use crate::executor::projection::defer::DeferPlans;
-use crate::executor::projection::plan::ProjectionPlan;
-use crate::query_planner::ast::defer::ignore_defers;
-use crate::query_planner::ast::normalization::arguments_to_variables::{
-    arguments_to_variables, ExtractedVariable,
-};
-use crate::query_planner::ast::normalization::error::NormalizationError;
-use crate::query_planner::ast::normalization::normalize_operation;
-use crate::query_planner::ast::operation::OperationDefinition;
-use crate::query_planner::ast::shrink::ShrinkMemory;
+use crate::executor::variables::VariableDefinition;
+use crate::query_planner::planner::doc::{Dir, Doc, Op, OpKind, Parsed, Range, Sel, Value};
+use crate::query_planner::planner::extract::{extract, ExtractedArgument};
 use crate::query_planner::state::supergraph_state::OperationKind;
-use crate::telemetry::logging::targets;
-use crate::telemetry::traces::spans::graphql::{
-    GraphQLNormalizeSpan, GraphQLSpanOperationIdentity,
-};
+use crate::telemetry::traces::spans::graphql::GraphQLSpanOperationIdentity;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};
-use crate::executor::operation_filter::OperationFilterOutput;
-use crate::executor::response::graphql_error::GraphQLError;
 use crate::pipeline::error::PipelineError;
-use crate::pipeline::nullify::rebuilder::rebuild_nulled_operation;
 use crate::pipeline::parser::GraphQLParserPayload;
-use crate::pipeline::trie::Trie;
 use crate::schema_state::{RouterSupergraphRuntime, SchemaState};
-use tracing::{debug, Instrument};
 
+/// Why the request's operation can't be picked out of its document
+#[derive(Debug, thiserror::Error)]
+pub enum NormalizationError {
+    #[error("Multiple operations found matching the criteria.")]
+    MultipleMatchingOperationsFound,
+
+    #[error("Specified operation '{operation_name}' not found.")]
+    SpecifiedOperationNotFound { operation_name: String },
+
+    #[error("An operation was expected, but none were present.")]
+    OperationNotFound,
+
+    // validation lets `mutation { __typename }` through on a schema with no mutations
+    #[error("Type for operation kind '{kind}' not found.")]
+    TypeForOperationNotFound { kind: &'static str },
+}
+
+/// What the later stages need to know about the operation a request runs, worked out once per
+/// operation off the client's parse
 #[derive(Debug, Clone)]
 pub struct GraphQLNormalizationPayload {
-    /// The operation to execute, without introspection fields.
-    pub operation_for_plan: Arc<OperationDefinition>,
-    pub operation_for_plan_hash: u128,
-    pub operation_for_introspection: Option<Arc<OperationDefinition>>,
-    pub operation_for_introspection_hash: Option<u128>,
-    pub normalized_operation_hash: u64,
-    pub root_type_name: String,
+    /// The client's text parsed: the planner, authorization, demand control and plugins read
+    /// the operation from it
+    pub parsed: Arc<Parsed>,
+    /// Picks the operation in a document with more than one
+    pub operation_name: Option<String>,
     pub operation_kind: OperationKind,
-    pub projection_plan: Arc<ProjectionPlan>,
-    /// The `@defer` groups, `None` when the operation has no `@defer`.
-    pub defer_plans: Option<Arc<DeferPlans>>,
+    pub root_type_name: String,
+    /// The text and the operation picked from it, for request dedupe
+    pub normalized_operation_hash: u64,
     pub operation_identity: OperationIdentity,
-    /// Values of the variables that hard-coded arguments were turned into.
-    /// See `query_planner.arguments_to_variables` in the config.
-    pub extracted_variables: Arc<Vec<ExtractedVariable>>,
+    /// What coercion checks the request's variables against
+    pub variable_definitions: Arc<[VariableDefinition]>,
+    /// A `@defer` the variables can turn on, with `@defer` support on
+    pub may_defer: bool,
+    /// A `@defer` that's on whatever the variables say: a client that can't take parts is
+    /// refused before anything runs
+    pub has_unconditional_defer: bool,
+    /// `__schema` or `__type` at the root
+    pub has_introspection: bool,
+    /// `__schema` or `__type` anywhere (a field returning the query type has them too): the
+    /// introspection policy applies
+    pub introspects: bool,
+    /// The text the planner plans when hard-coded arguments became variables
+    /// (`query_planner.arguments_to_variables`), else `None`: it plans the client's
+    pub rewritten_document: Option<Arc<Parsed>>,
+    /// The values of those variables, put into the request's variables before coercion
+    pub extracted_arguments: Arc<[ExtractedArgument]>,
+}
+
+impl GraphQLNormalizationPayload {
+    /// Whether a `@defer` is on with these variables: its `if:` isn't false, under no
+    /// `@skip`/`@include` that leaves it out
+    pub fn defer_enabled_for(&self, variables: &CoerceVariablesPayload) -> bool {
+        let doc = self.doc();
+        let Ok(op) = select_operation(doc, self.operation_name.as_deref()) else {
+            return false;
+        };
+        SelectionWalker {
+            doc,
+            visited_fragments: Vec::new(),
+            vars: Some(variables),
+        }
+        .defers(op.set)
+    }
+
+    pub fn doc(&self) -> &Doc<'_> {
+        self.parsed.doc()
+    }
+
+    /// What the planner plans: the client's text, or it with hard-coded arguments as variables
+    pub fn planner_document(&self) -> &Arc<Parsed> {
+        self.rewritten_document.as_ref().unwrap_or(&self.parsed)
+    }
+
+    /// The client's fields at `rejected` (indexes into its parse) as indexes into
+    /// `planner_document()`. That text drops the other operations, so a field after one moves
+    /// up; the rest keep their order.
+    pub fn remap_rejected_fields<'r>(&self, rejected: &'r [u32]) -> std::borrow::Cow<'r, [u32]> {
+        let doc = self.doc();
+        if self.rewritten_document.is_none() || rejected.is_empty() || doc.ops.len() < 2 {
+            return rejected.into();
+        }
+        let op = self.op();
+        let mut starts: Vec<u32> = (doc.ops.iter().map(|o| o.pos))
+            .chain(doc.frags.iter().map(|f| f.pos))
+            .collect();
+        starts.sort_unstable();
+        // byte ranges of the operations that were dropped
+        let dropped: Vec<(u32, u32)> = (doc.ops.iter().filter(|o| !std::ptr::eq(*o, op)))
+            .map(|o| {
+                let end = starts.iter().find(|&&s| s > o.pos).copied();
+                (o.pos, end.unwrap_or(u32::MAX))
+            })
+            .collect();
+        let is_dropped = |i: u32| {
+            let at = doc.fields[i as usize].pos;
+            dropped.iter().any(|&(a, b)| a <= at && at < b)
+        };
+        rejected
+            .iter()
+            .filter(|&&i| !is_dropped(i))
+            .map(|&i| i - (0..i).filter(|&j| is_dropped(j)).count() as u32)
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// The operation the request runs; there's always one, picking it is checked up front
+    pub fn op(&self) -> &Op<'_> {
+        select_operation(self.doc(), self.operation_name.as_deref())
+            .expect("the operation was picked once")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -68,97 +149,6 @@ impl<'a> From<&'a OperationIdentity> for GraphQLSpanOperationIdentity<'a> {
     }
 }
 
-impl GraphQLNormalizationPayload {
-    pub(crate) fn with_operation(
-        &self,
-        new_operation: OperationDefinition,
-        new_projection_plan: Arc<ProjectionPlan>,
-        new_defer_plans: Option<Arc<DeferPlans>>,
-    ) -> Arc<GraphQLNormalizationPayload> {
-        let hashes = hash_normalized_operation(
-            &new_operation,
-            self.operation_for_introspection.as_deref(),
-            &self.extracted_variables,
-        );
-
-        Arc::new(GraphQLNormalizationPayload {
-            operation_for_plan: Arc::new(new_operation),
-            operation_for_plan_hash: hashes.operation_for_plan_hash,
-            // These are cheap Arc clones
-            operation_for_introspection: self.operation_for_introspection.clone(),
-            operation_for_introspection_hash: hashes.operation_for_introspection_hash,
-            normalized_operation_hash: hashes.combined_operation_hash,
-            root_type_name: self.root_type_name.clone(),
-            operation_kind: self.operation_kind.clone(),
-            projection_plan: new_projection_plan,
-            defer_plans: new_defer_plans,
-            operation_identity: self.operation_identity.clone(),
-            extracted_variables: self.extracted_variables.clone(),
-        })
-    }
-}
-
-/// OperationFilterOutput is defined in the executor crate,
-/// so we extend it, to have a nice API to produce a new GraphQLNormalizationPayload,
-/// based on the filter output and the original payload.
-pub(crate) trait FilterOutputExt<'exec> {
-    fn apply_to(
-        self,
-        payload: &GraphQLNormalizationPayload,
-    ) -> (Arc<GraphQLNormalizationPayload>, Vec<GraphQLError>);
-}
-
-impl<'exec> FilterOutputExt<'exec> for OperationFilterOutput<'exec> {
-    fn apply_to(
-        self,
-        payload: &GraphQLNormalizationPayload,
-    ) -> (Arc<GraphQLNormalizationPayload>, Vec<GraphQLError>) {
-        let trie = Trie::from_paths(&self.rejected_paths);
-        let new_op = rebuild_nulled_operation(&payload.operation_for_plan, &trie);
-        let new_projection = payload.projection_plan.rewrite(&trie);
-        let new_defer = payload
-            .defer_plans
-            .as_ref()
-            .map(|plans| plans.rewrite(&trie));
-        (
-            payload.with_operation(new_op, new_projection, new_defer),
-            self.errors,
-        )
-    }
-}
-
-pub fn hash_normalized_operation(
-    operation_for_plan: &OperationDefinition,
-    operation_for_introspection: Option<&OperationDefinition>,
-    extracted_variables: &[ExtractedVariable],
-) -> NormalizedOperationHashes {
-    let operation_for_plan_hash = operation_for_plan.hash();
-    let operation_for_introspection_hash =
-        operation_for_introspection.map(OperationDefinition::hash);
-
-    let mut hasher = Xxh3::new();
-    operation_for_plan_hash.hash(&mut hasher);
-    operation_for_introspection_hash.is_some().hash(&mut hasher);
-    if let Some(hash) = operation_for_introspection_hash {
-        hash.hash(&mut hasher);
-    }
-    // `{ user(id: "1") }` and `{ user(id: "2") }` share an operation once the ids are extracted,
-    // so the values have to be in here too, or request dedupe would treat them as one request.
-    extracted_variables.hash(&mut hasher);
-
-    NormalizedOperationHashes {
-        operation_for_plan_hash,
-        operation_for_introspection_hash,
-        combined_operation_hash: hasher.finish(),
-    }
-}
-
-pub struct NormalizedOperationHashes {
-    pub operation_for_plan_hash: u128,
-    pub operation_for_introspection_hash: Option<u128>,
-    pub combined_operation_hash: u64,
-}
-
 #[inline]
 pub async fn normalize_request_with_cache(
     supergraph: &SupergraphSnapshot,
@@ -169,12 +159,12 @@ pub async fn normalize_request_with_cache(
 ) -> Result<Arc<GraphQLNormalizationPayload>, PipelineError> {
     let metrics = &schema_state.telemetry_context.metrics;
     let normalize_cache_capture = metrics.cache.normalize.capture_request();
-    let normalize_span = GraphQLNormalizeSpan::new();
-    async {
+    // ponytail: no span of its own, a cache hit costs a lookup; a miss walks the operation once
+    {
         let cache_key = match &graphql_params.operation_name {
             Some(operation_name) => {
                 let mut hasher = Xxh3::new();
-                graphql_params.query.hash(&mut hasher);
+                parser_payload.parsed.text().hash(&mut hasher);
                 operation_name.hash(&mut hasher);
                 hasher.finish()
             }
@@ -185,92 +175,302 @@ pub async fn normalize_request_with_cache(
             .normalize_cache
             .entry(cache_key)
             .or_try_insert_with::<_, NormalizationError>(async {
-                let doc = normalize_operation(
-                    supergraph.planner.supergraph(),
-                    &parser_payload.parsed_operation,
-                    graphql_params.operation_name.as_deref(),
-                )?;
-
-                debug!(
-                    target: targets::GRAPHQL_NORMALIZATION,
-                    operation_name = ?doc.operation_name,
-                    result = %doc.operation,
-                    "successfully normalized GraphQL operation"
-                );
-
-                let mut operation = doc.operation;
-                // off, a supergraph that defines `@defer` itself gets it ignored, as before it
-                // was supported
-                if !supergraph.options.query_planner.defer {
-                    ignore_defers(&mut operation);
-                }
-                let operation_kind = operation
-                    .operation_kind
-                    .clone()
-                    .unwrap_or(OperationKind::Query);
-                let (root_type_name, projection_plan) =
-                    ProjectionPlan::from_operation(&operation, &supergraph.metadata);
-                let root_type_name = root_type_name.to_string();
-                let projection_plan = Arc::new(projection_plan);
-                let defer_plans = DeferPlans::build(&operation, &supergraph.metadata).map(Arc::new);
-                let mut partitioned_operation = partition_operation(operation);
-                let extracted_variables = if supergraph.options.query_planner.arguments_to_variables
-                {
-                    arguments_to_variables(
-                        &mut partitioned_operation.downstream_operation,
-                        supergraph.planner.supergraph(),
-                    )
-                } else {
-                    Vec::new()
-                };
-                partitioned_operation.downstream_operation.shrink_memory();
-                if let Some(operation) = &mut partitioned_operation.introspection_operation {
-                    operation.shrink_memory();
-                }
-
-                let operation_for_plan = Arc::new(partitioned_operation.downstream_operation);
-                let operation_for_introspection =
-                    partitioned_operation.introspection_operation.map(Arc::new);
-
-                let hashes = hash_normalized_operation(
-                    &operation_for_plan,
-                    operation_for_introspection.as_deref(),
-                    &extracted_variables,
-                );
-
-                let payload = GraphQLNormalizationPayload {
-                    root_type_name,
-                    operation_kind,
-                    projection_plan,
-                    defer_plans,
-                    operation_for_plan,
-                    operation_for_plan_hash: hashes.operation_for_plan_hash,
-                    operation_for_introspection,
-                    operation_for_introspection_hash: hashes.operation_for_introspection_hash,
-                    normalized_operation_hash: hashes.combined_operation_hash,
-                    operation_identity: OperationIdentity {
-                        name: doc.operation_name.clone(),
-                        operation_type: parser_payload.operation_type.clone(),
-                        client_document_hash: parser_payload.cache_key_string.clone(),
-                    },
-                    extracted_variables: Arc::new(extracted_variables),
-                };
-
-                Ok(Arc::new(payload))
+                summarize(supergraph, graphql_params, parser_payload, cache_key).map(Arc::new)
             })
             .await
             .map_err(PipelineError::from)
             .into_result_with_hit_miss(|hit_miss| match hit_miss {
-                CacheHitMiss::Hit => {
-                    normalize_span.record_cache_hit(true);
-                    normalize_cache_capture.finish_hit();
-                }
-                CacheHitMiss::Miss | CacheHitMiss::Error => {
-                    normalize_span.record_cache_hit(false);
-                    normalize_cache_capture.finish_miss();
-                }
+                CacheHitMiss::Hit => normalize_cache_capture.finish_hit(),
+                CacheHitMiss::Miss | CacheHitMiss::Error => normalize_cache_capture.finish_miss(),
             })
     }
-    .instrument(normalize_span.clone())
-    .await
+}
+
+fn summarize(
+    supergraph: &SupergraphSnapshot,
+    graphql_params: &GraphQLParams,
+    parser_payload: &GraphQLParserPayload,
+    cache_key: u64,
+) -> Result<GraphQLNormalizationPayload, NormalizationError> {
+    let parsed = &parser_payload.parsed;
+    let doc = parsed.doc();
+    let name = graphql_params.operation_name.as_deref();
+    let op = select_operation(doc, name)?;
+    let operation_kind = match op.kind {
+        OpKind::Shorthand | OpKind::Query => OperationKind::Query,
+        OpKind::Mutation => OperationKind::Mutation,
+        OpKind::Subscription => OperationKind::Subscription,
+    };
+    let root_type_name = supergraph
+        .schemas()
+        .supergraph_state
+        .root_type_name(Some(&operation_kind))
+        .map_err(|_| NormalizationError::TypeForOperationNotFound {
+            kind: operation_kind.as_str(),
+        })?
+        .to_string();
+    let mut walk = SelectionWalker {
+        doc,
+        visited_fragments: Vec::new(),
+        vars: None,
+    };
+    let has_defer = supergraph.options.query_planner.defer && walk.defers(op.set);
+    walk.visited_fragments.clear();
+    let defers_surely = has_defer && walk.has_unconditional_defer(op.set);
+    walk.visited_fragments.clear();
+    let mut root = RootFields::default();
+    walk.collect_root_field_kinds(op.set, &mut root);
+    let extracted = supergraph
+        .options
+        .query_planner
+        .arguments_to_variables
+        .then(|| extract(doc, op, &root_type_name, &supergraph.schemas().supergraph_state))
+        .flatten()
+        .and_then(|extracted| match Parsed::new(extracted.text.into()) {
+            Ok(parsed) => Some((parsed, extracted.arguments)),
+            // our own rewrite is broken: plan what the client sent, it still works
+            Err(_) => {
+                tracing::error!(text = %parsed.text(), "arguments_to_variables wrote text that doesn't parse");
+                None
+            }
+        });
+    let (planned, extracted) = match extracted {
+        Some((planned, arguments)) => (Some(Arc::new(planned)), arguments.into()),
+        None => (None, Arc::default()),
+    };
+    let variables_doc = planned.as_ref().map_or(doc, |planned| planned.doc());
+    Ok(GraphQLNormalizationPayload {
+        operation_name: name.map(str::to_string),
+        operation_kind: operation_kind.clone(),
+        root_type_name,
+        normalized_operation_hash: cache_key,
+        operation_identity: OperationIdentity {
+            name: name.or(op.name).map(str::to_string),
+            operation_type: operation_kind,
+            client_document_hash: parser_payload.cache_key_string.clone(),
+        },
+        variable_definitions: VariableDefinition::of_doc(variables_doc, name).into(),
+        may_defer: has_defer,
+        has_unconditional_defer: defers_surely,
+        has_introspection: root.introspection,
+        introspects: root.introspection
+            || doc
+                .fields
+                .iter()
+                .any(|f| matches!(f.name, "__schema" | "__type")),
+        extracted_arguments: extracted,
+        rewritten_document: planned,
+        parsed: parsed.clone(),
+    })
+}
+
+/// The operation `name` picks, or the only one there is
+fn select_operation<'d>(
+    doc: &'d Doc<'d>,
+    name: Option<&str>,
+) -> Result<&'d Op<'d>, NormalizationError> {
+    if let Some(wanted) = name {
+        return doc
+            .ops
+            .iter()
+            .find(|op| op.name == Some(wanted))
+            .ok_or_else(|| NormalizationError::SpecifiedOperationNotFound {
+                operation_name: wanted.to_string(),
+            });
+    }
+    match doc.ops.as_slice() {
+        [op] => Ok(op),
+        [] => Err(NormalizationError::OperationNotFound),
+        _ => Err(NormalizationError::MultipleMatchingOperationsFound),
+    }
+}
+
+#[derive(Default)]
+struct RootFields {
+    /// a field some subgraph resolves
+    subgraph: bool,
+    introspection: bool,
+}
+
+/// Walks selections through their fragments, each fragment once
+struct SelectionWalker<'d> {
+    doc: &'d Doc<'d>,
+    visited_fragments: Vec<&'d str>,
+    /// The request's variables, for an `if: $v`; without them only literals count
+    vars: Option<&'d CoerceVariablesPayload>,
+}
+
+impl<'d> SelectionWalker<'d> {
+    /// A selection's inner selections: an inline fragment's, or the fragment a spread names the
+    /// first time it's met
+    fn fragment_selection_set(&mut self, sel: Sel) -> Option<Range> {
+        match sel {
+            Sel::Field(_) => None,
+            Sel::Inline(i) => Some(self.doc.inlines[i as usize].set),
+            Sel::Spread(i) => {
+                let name = self.doc.spreads[i as usize].name;
+                if self.visited_fragments.contains(&name) {
+                    return None;
+                }
+                self.visited_fragments.push(name);
+                self.doc
+                    .frags
+                    .iter()
+                    .find(|f| f.name == name)
+                    .map(|f| f.set)
+            }
+        }
+    }
+
+    fn defers(&mut self, set: Range) -> bool {
+        self.doc.set(set).iter().any(|&sel| {
+            // a `@defer` under `@skip(if: true)` never runs
+            if !self.may_execute(self.doc.sel_dirs(sel)) {
+                return false;
+            }
+            let deferred = !matches!(sel, Sel::Field(_))
+                && self
+                    .doc
+                    .sel_dirs(sel)
+                    .iter()
+                    .any(|dir| dir.name == "defer" && defers_when(self.if_value(dir)));
+            let inner = match sel {
+                Sel::Field(i) => Some(self.doc.fields[i as usize].set),
+                _ => self.fragment_selection_set(sel),
+            };
+            deferred || inner.is_some_and(|set| self.defers(set))
+        })
+    }
+
+    /// A `@defer` without `if:` (or `if: true`), under no `@skip`/`@include`: it's deferred
+    /// whatever the variables say
+    fn has_unconditional_defer(&mut self, set: Range) -> bool {
+        self.doc.set(set).iter().any(|&sel| {
+            let dirs = self.doc.sel_dirs(sel);
+            if dirs.iter().any(|d| d.name == "skip" || d.name == "include") {
+                return false;
+            }
+            let deferred = !matches!(sel, Sel::Field(_))
+                && dirs.iter().any(|dir| {
+                    let has_if = self.doc.args(dir.args).iter().any(|a| a.name == "if");
+                    dir.name == "defer" && (!has_if || literal_if(self.doc, dir) == Some(true))
+                });
+            let inner = match sel {
+                Sel::Field(i) => Some(self.doc.fields[i as usize].set),
+                _ => self.fragment_selection_set(sel),
+            };
+            deferred || inner.is_some_and(|set| self.has_unconditional_defer(set))
+        })
+    }
+
+    fn collect_root_field_kinds(&mut self, set: Range, out: &mut RootFields) {
+        for &sel in self.doc.set(set) {
+            if !self.may_execute(self.doc.sel_dirs(sel)) {
+                continue;
+            }
+            if let Sel::Field(i) = sel {
+                match self.doc.fields[i as usize].name {
+                    "__typename" => {}
+                    "__schema" | "__type" => out.introspection = true,
+                    _ => out.subgraph = true,
+                }
+                continue;
+            }
+            if let Some(inner) = self.fragment_selection_set(sel) {
+                self.collect_root_field_kinds(inner, out);
+            }
+        }
+    }
+
+    /// `@skip(if: true)` and `@include(if: false)` written as literals turn a selection off for
+    /// every request; a variable may turn it on
+    fn may_execute(&self, dirs: &[Dir<'_>]) -> bool {
+        dirs.iter().all(|dir| match dir.name {
+            "skip" => self.if_value(dir) != Some(true),
+            "include" => self.if_value(dir) != Some(false),
+            _ => true,
+        })
+    }
+
+    /// `if:` as written, or the variable's value when the walk has them
+    fn if_value(&self, dir: &Dir<'_>) -> Option<bool> {
+        if let Some(vars) = self.vars {
+            let arg = self.doc.args(dir.args).iter().find(|arg| arg.name == "if");
+            if let Some(Value::Var(v)) = arg.map(|arg| &arg.value) {
+                return vars.variable(v).and_then(sonic_rs::JsonValueTrait::as_bool);
+            }
+        }
+        literal_if(self.doc, dir)
+    }
+}
+
+fn literal_if(doc: &Doc<'_>, dir: &Dir<'_>) -> Option<bool> {
+    match doc
+        .args(dir.args)
+        .iter()
+        .find(|arg| arg.name == "if")?
+        .value
+    {
+        Value::Bool(value) => Some(value),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn walk(text: &str) -> (bool, RootFields) {
+        let doc = crate::query_planner::planner::doc::parse(text).unwrap();
+        let op = select_operation(&doc, None).unwrap();
+        let mut walk = SelectionWalker {
+            doc: &doc,
+            visited_fragments: Vec::new(),
+            vars: None,
+        };
+        let defers = walk.defers(op.set);
+        walk.visited_fragments.clear();
+        let mut root = RootFields::default();
+        walk.collect_root_field_kinds(op.set, &mut root);
+        (defers, root)
+    }
+
+    #[test]
+    fn finds_defer_through_fragments_but_not_a_literal_false() {
+        assert!(walk("{ a { ...F } } fragment F on A { ... @defer { b } }").0);
+        assert!(walk("{ a { ...F @defer } } fragment F on A { b }").0);
+        assert!(walk("query($v: Boolean) { a { ... @defer(if: $v) { b } } }").0);
+        assert!(!walk("{ a { ... @defer(if: false) { b } } }").0);
+        assert!(!walk("{ a @skip(if: true) { ... @defer { b } } }").0);
+        assert!(!walk("{ a { ...F @include(if: false) } } fragment F on A { ... @defer { b } }").0);
+        assert!(walk("query($v: Boolean!) { a @skip(if: $v) { ... @defer { b } } }").0);
+        assert!(!walk("{ a { ... { b } } }").0);
+    }
+
+    #[test]
+    fn tells_local_operations_apart() {
+        let (_, root) =
+            walk("{ __typename ...F } fragment F on Query { __schema { types { name } } }");
+        assert!(!root.subgraph && root.introspection);
+        // a literal skip leaves nothing for the subgraphs
+        let (_, root) = walk("{ __typename me @skip(if: true) { id } }");
+        assert!(!root.subgraph && !root.introspection);
+        // a variable may turn it on
+        let (_, root) = walk("query($v: Boolean!) { __typename me @include(if: $v) { id } }");
+        assert!(root.subgraph);
+    }
+
+    #[test]
+    fn picks_the_operation() {
+        let doc = crate::query_planner::planner::doc::parse("query A { a } query B { b }").unwrap();
+        assert_eq!(select_operation(&doc, Some("B")).unwrap().name, Some("B"));
+        assert!(matches!(
+            select_operation(&doc, None),
+            Err(NormalizationError::MultipleMatchingOperationsFound)
+        ));
+        assert!(matches!(
+            select_operation(&doc, Some("C")),
+            Err(NormalizationError::SpecifiedOperationNotFound { .. })
+        ));
+    }
 }

@@ -15,7 +15,8 @@ use hive_router::plugins::plugin_trait::{
     EarlyHTTPResponse, EndHookPayload, RouterPlugin, StartHookPayload,
 };
 use hive_router::ArcSwap;
-use hive_router::{async_trait, graphql_tools, sonic_rs};
+use hive_router::async_trait;
+use hive_router::plugins::schema_view::{SchemaView, TypeKind};
 use redis::Commands;
 use serde::Deserialize;
 
@@ -60,7 +61,8 @@ impl RouterPlugin for ResponseCachePlugin {
     ) -> OnExecuteStartHookResult<'exec> {
         let key = format!(
             "response_cache:{}:{:?}",
-            payload.query_plan, payload.variable_values
+            payload.operation().print(),
+            payload.variable_values
         );
         if let Ok(mut conn) = self.redis.get() {
             trace!("Checking cache for key: {}", key);
@@ -100,42 +102,35 @@ impl RouterPlugin for ResponseCachePlugin {
                     return payload.proceed();
                 }
 
-                if let Ok(serialized) = sonic_rs::to_vec(&payload.data) {
-                    let ttl_per_type = self.ttl_per_type.load();
-                    trace!("Caching response for key: {}", key);
-                    // Decide on the ttl somehow
-                    // Get the type names
-                    let mut max_ttl = 0;
+                let mut body = b"{\"data\":".to_vec();
+                body.extend_from_slice(&payload.data.to_json());
+                body.push(b'}');
+                trace!("Caching response for key: {}", key);
 
-                    // Imagine this code is traversing the response data to find type names
-                    if let Some(obj) = payload.data.as_object() {
-                        if let Some(typename) = obj
-                            .iter()
-                            .position(|(k, _)| k == &"__typename")
-                            .and_then(|idx| obj[idx].1.as_str())
-                        {
-                            if let Some(ttl) = ttl_per_type.get(typename) {
-                                max_ttl = max_ttl.max(*ttl);
-                            }
-                        }
+                // the longest ttl of the types in the response
+                let ttl_per_type = self.ttl_per_type.load();
+                let mut max_ttl = 0;
+                payload.data.walk_objects(|object| {
+                    if let Some(ttl) = ttl_per_type.get(object.type_name()) {
+                        max_ttl = max_ttl.max(*ttl);
                     }
+                });
 
-                    // If no ttl found, default
-                    if max_ttl == 0 {
-                        max_ttl = self.default_ttl_seconds;
-                    }
-                    trace!("Using TTL of {} seconds for key: {}", max_ttl, key);
+                // If no ttl found, default
+                if max_ttl == 0 {
+                    max_ttl = self.default_ttl_seconds;
+                }
+                trace!("Using TTL of {} seconds for key: {}", max_ttl, key);
 
-                    // Insert the ttl into extensions for client awareness
-                    payload.add_extension("response_cache_ttl", max_ttl);
+                // Insert the ttl into extensions for client awareness
+                payload.add_extension("response_cache_ttl", max_ttl);
 
-                    // Set the cache with the decided ttl
-                    let result = conn.set_ex::<&str, Vec<u8>, ()>(&key, serialized, max_ttl);
-                    if let Err(err) = result {
-                        trace!("Failed to set cache for key {}: {}", key, err);
-                    } else {
-                        trace!("Cached response for key: {} with TTL: {}", key, max_ttl);
-                    }
+                // Set the cache with the decided ttl
+                let result = conn.set_ex::<&str, Vec<u8>, ()>(&key, body, max_ttl);
+                if let Err(err) = result {
+                    trace!("Failed to set cache for key {}: {}", key, err);
+                } else {
+                    trace!("Cached response for key: {} with TTL: {}", key, max_ttl);
                 }
                 payload.proceed()
             });
@@ -148,26 +143,18 @@ impl RouterPlugin for ResponseCachePlugin {
     ) -> OnSupergraphLoadStartHookResult<'a> {
         let mut ttl_per_type = HashMap::new();
         // Visit the schema and update ttl_per_type based on some directive
-        payload.new_ast.definitions.iter().for_each(|def| {
-            if let graphql_tools::parser::schema::Definition::TypeDefinition(
-                graphql_tools::parser::schema::TypeDefinition::Object(obj_type),
-            ) = def
-            {
-                for directive in &obj_type.directives {
-                    if directive.name == "cacheControl" {
-                        for arg in &directive.arguments {
-                            if arg.0 == "maxAge" {
-                                if let graphql_tools::parser::query::Value::Int(max_age) = &arg.1 {
-                                    if let Some(max_age) = max_age.as_i64() {
-                                        ttl_per_type.insert(obj_type.name.clone(), max_age as u64);
-                                    }
-                                }
-                            }
-                        }
-                    }
+        if let Ok(document) = hive_router::sdl::parse(&payload.new_sdl) {
+            let schema = SchemaView::new(&document);
+            for ty in schema.types().filter(|ty| ty.kind() == TypeKind::Object) {
+                let max_age = ty
+                    .directives()
+                    .get("cacheControl")
+                    .and_then(|directive| directive.argument("maxAge")?.as_i64());
+                if let Some(max_age) = max_age {
+                    ttl_per_type.insert(ty.name().to_string(), max_age as u64);
                 }
             }
-        });
+        }
 
         self.ttl_per_type.store(ttl_per_type.into());
 

@@ -1,0 +1,366 @@
+//! Running a program over the transport: sending requests, taking answers, headers and costs.
+
+use super::*;
+
+/// Runs the plan: sends the subgraph requests and merges what they answer
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_query_plan<'p>(
+    program: &'p ExecutionProgram,
+    fast: &'p PlannerSchemas<'_>,
+    variables: &'p [u8],
+    supergraph: &SelectedSupergraph,
+    shared_state: &RouterSharedState,
+    client_request: &ClientRequestDetails<'_>,
+    connection_fingerprint: Option<ConnectionFingerprint>,
+    // the plan for `extensions.queryPlan`, as JSON
+    query_plan: Option<&[u8]>,
+    // members of `extensions` every subgraph request gets (forwarded JWT claims), as JSON
+    request_extensions: Option<&[u8]>,
+    plugin_req_state: Option<&PluginRequestState<'_>>,
+    // with the coerced variables, to price input objects
+    demand_control: Option<(&DemandControlExecutionContext, &Option<VariablesMap>)>,
+    // a subscription's event: the answer of its own request, which isn't sent
+    mut event: Option<&SubgraphResponse<'_>>,
+    // `@defer`: called as requests finish, with the one that just did. True stops the run,
+    // every part is out.
+    mut progress: Option<&mut Progress<'_, 'p>>,
+    // merge identical in-flight subgraph requests (queries, unless a plugin said otherwise)
+    dedupe: bool,
+    // the root fields the router answers itself, see `OperationRun::answer_root`
+    local: Option<Bytes>,
+) -> Result<Executed<'p, 'p>, PipelineError> {
+    let executors = &supergraph.runtime.subgraph_executor_map;
+    let headers_plan = &supergraph.runtime.headers_plan;
+    // a single response's or a part's errors are masked after the telemetry recorded them, and
+    // after the plugins' hooks saw them. An event goes out as the run writes it
+    let masking = supergraph
+        .runtime
+        .error_masking
+        .as_ref()
+        .as_ref()
+        .filter(|_| plugin_req_state.is_none() && event.is_some());
+    let mut run = OperationRun::new(program, fast.schema(), variables);
+    if let Some(local) = local {
+        run.answer_root(local);
+    }
+    let mut outgoing = Vec::new();
+    let mut inflight = FuturesUnordered::new();
+    let mut response_headers = ResponseHeaderAggregator::default();
+    let extensions_plan = &*shared_state.extensions_plan;
+    // bodies with `extensions`, read once everything is in
+    let mut extensions: Vec<(Bytes, u32, u32)> = Vec::new();
+    let mut with_headers = 0usize;
+    let mut subgraph_cost = 0u64;
+    let mut answered = false;
+    let mut last = None;
+    loop {
+        run.prepare_ready_requests(&mut outgoing);
+        for PreparedRequest {
+            ticket: request,
+            mut body,
+        } in outgoing.drain(..)
+        {
+            if is_subscription(program, run.request_of(request)) {
+                if let Some(event) = event.take() {
+                    answer_with_event(&mut run, request, event, masking);
+                    answered = true;
+                    continue;
+                }
+            }
+            if let Some(members) = request_extensions {
+                with_extensions(&mut body, members);
+            }
+            let sg = &*program.requests[run.request_of(request) as usize].sg_name;
+            let span = subgraph_span(sg, &body);
+            // a mutation's entity calls are queries: APQ retries them with the full text
+            let is_query = !body.starts_with(b"{\"query\":\"mutation");
+            let mut headers = HeaderMap::new();
+            let affected = program.requests[run.request_of(request) as usize]
+                .affected_path
+                .as_deref();
+            let modified =
+                modify_subgraph_request_headers(headers_plan, sg, client_request, &mut headers)
+                    .with_plan_context(LazyPlanContext {
+                        subgraph_name: || Some(sg.to_string()),
+                        affected_path: || affected.map(str::to_string),
+                    });
+            // a header rule that fails fails this request only, like a subgraph that's down
+            if let Err(err) = modified {
+                log_failure(&err);
+                run.fail_with(request, &error_json(GraphQLError::from(&err), masking));
+                answered = true;
+                continue;
+            }
+            let execution_request = SubgraphExecutionRequest {
+                query: "",
+                document_name_write_pos: 0,
+                dedupe,
+                operation_name: None,
+                variables: None,
+                headers,
+                raw_variable_values: None,
+                extensions: None,
+                custom_scalar_paths: None,
+                connection_fingerprint,
+                query_hash: None,
+                is_query,
+                body: Some(body),
+                unparsed_body: true,
+            };
+            inflight.push(async move {
+                let response = executors
+                    .execute(
+                        sg,
+                        execution_request,
+                        client_request,
+                        plugin_req_state,
+                        demand_control.map(|(dc, _)| dc),
+                    )
+                    .instrument(span.span.clone())
+                    .await;
+                (request, sg, response, span)
+            });
+        }
+        if let Some(progress) = progress.as_deref_mut() {
+            if progress(
+                &mut run,
+                last.take(),
+                &extensions,
+                &mut response_headers,
+                subgraph_cost,
+            ) {
+                break;
+            }
+        }
+        if run.is_done() {
+            break;
+        }
+        // the event answered its request here, what depends on it is ready now
+        if std::mem::take(&mut answered) {
+            continue;
+        }
+        let Some((request, sg, response, span)) = inflight.next().await else {
+            break;
+        };
+        // `request` is a ticket: a request sent in parts has one per part
+        let index = run.request_of(request) as usize;
+        last = Some(index as u32);
+        let affected = program.requests[index].affected_path.as_deref();
+        let context = || LazyPlanContext {
+            subgraph_name: || Some(sg.to_string()),
+            affected_path: || affected.map(str::to_string),
+        };
+        // the subgraph's response headers, by the header rules, failed or not
+        let mut apply_headers = |headers: &http::HeaderMap, run: &mut OperationRun| {
+            let applied = apply_subgraph_response_headers(
+                headers_plan,
+                sg,
+                headers,
+                client_request,
+                &mut response_headers,
+            )
+            .with_plan_context(context());
+            if let Err(err) = applied {
+                log_failure(&err);
+                run.error(&error_json(GraphQLError::from(&err), masking));
+            }
+        };
+        let response = match response.with_plan_context(context()) {
+            Ok(response) => response,
+            Err(err) => {
+                if let Some(headers) = err.subgraph_response_headers() {
+                    apply_headers(headers, &mut run);
+                }
+                log_failure(&err);
+                let error = GraphQLError::from(&err);
+                span.record_error_count(1);
+                span.record_errors(|| vec![(&error).into()]);
+                run.fail_with(request, &error_json(error, masking));
+                continue;
+            }
+        };
+        if let Some(headers) = &response.headers {
+            apply_headers(headers, &mut run);
+        }
+        // only a response with headers could have sent `cache-control`: a plugin's answer
+        // without any doesn't take `public` away from the subgraphs that sent it
+        if response.headers.is_some() {
+            with_headers += 1;
+        }
+        let bytes = response.bytes.unwrap_or_default();
+        let completion = run.complete(request, bytes.clone());
+        if let (Some((dc, variables)), Completion::Done { .. }) = (demand_control, &completion) {
+            subgraph_cost =
+                subgraph_cost.saturating_add(response_cost(dc, index, &bytes, variables));
+        }
+        if let Completion::Done {
+            extensions: Some((a, b)),
+            ..
+        } = completion
+        {
+            if extensions_plan.propagate.is_some() {
+                extensions.push((bytes.clone(), a, b));
+            }
+        }
+        match completion {
+            Completion::Done { errors: None, .. } => {}
+            Completion::Done {
+                errors: Some((a, b)),
+                ..
+            } => {
+                let entity = matches!(
+                    program.requests[index].kind,
+                    crate::fast_exec::program::RequestKind::Entities(_)
+                );
+                subgraph_errors(
+                    &mut run,
+                    &span,
+                    &bytes[a as usize..b as usize],
+                    sg,
+                    index as u32,
+                    affected,
+                    entity.then_some(request),
+                    masking,
+                    progress.is_none(),
+                    matches!(
+                        program.requests[index].kind,
+                        crate::fast_exec::program::RequestKind::Query(_)
+                    ),
+                );
+            }
+            Completion::Invalid => {
+                // the usual reader names what's wrong with the body
+                let err = SubgraphResponse::deserialize_from_bytes(bytes, None)
+                    .err()
+                    .unwrap_or(SubgraphExecutorError::MalformedResponse(None));
+                let err = Err::<(), _>(err).with_plan_context(context()).unwrap_err();
+                log_failure(&err);
+                let error = GraphQLError::from(&err);
+                span.record_error_count(1);
+                span.record_errors(|| vec![(&error).into()]);
+                run.error(&error_json(error, masking));
+                // the usual pipeline stops at the body, the status isn't reported too
+                continue;
+            }
+        }
+        if let Some(status) = response.status.filter(|s| !s.is_success()) {
+            run.request_failed(index as u32);
+            let mut error = GraphQLError::create_from_status_code(&status, sg);
+            if let Some(path) = affected {
+                error = error.add_affected_path(path);
+            }
+            run.error(&error_json(error, masking));
+        }
+    }
+    let mut extensions = merged_extensions(extensions_plan, &extensions);
+    if let Some(plan) = query_plan {
+        with_query_plan(&mut extensions, plan);
+    }
+    run.ensure_root();
+    Ok(Executed {
+        run,
+        extensions,
+        response_headers,
+        with_headers,
+        finalized: false,
+        subgraph_cost,
+    })
+}
+
+/// The actual cost: what the subgraphs' responses cost (`subgraph_cost`), or the shape of what
+/// the run writes
+pub(super) fn actual_cost(
+    run: &OperationRun<'_, '_>,
+    subgraph_cost: u64,
+    demand_control: &DemandControlExecutionContext,
+    variables: &Option<VariablesMap>,
+    rejected: Option<&crate::pipeline::trie::Trie<'_>>,
+) -> u64 {
+    let CompiledActualCostPlan::ByResponseShape(plan) = demand_control.actual.cost_plan.as_ref()
+    else {
+        return subgraph_cost;
+    };
+    let mut body = b"{\"data\":".to_vec();
+    crate::executor::projection::response::typed_data(run, rejected, &mut body);
+    body.push(b'}');
+    let Ok(response) = SubgraphResponse::deserialize_from_bytes(body.into(), None) else {
+        return 0;
+    };
+    estimate_actual_response_shape_cost_with_compiled_plan(
+        plan,
+        &response.data,
+        variables,
+        &demand_control.actual.supergraph.schemas().supergraph_state,
+    )
+}
+
+/// A `progress` callback for one run's lifetime. Written as a closure's own parameter type,
+/// `Run<'_, '_>` would take any lifetime, and the plugins it hands the run to need this one.
+pub(super) fn one_run<'p, F>(f: F) -> F
+where
+    F: FnMut(
+        &mut OperationRun<'p, 'p>,
+        Option<u32>,
+        &[(Bytes, u32, u32)],
+        &mut ResponseHeaderAggregator,
+        u64,
+    ) -> bool,
+{
+    f
+}
+
+/// The primary part's plugin hook, for one run's lifetime: see `one_run`
+#[allow(clippy::type_complexity)]
+pub(super) fn one_run_hook<'p, F>(f: F) -> F
+where
+    F: FnMut(
+        &mut OperationRun<'p, 'p>,
+        Vec<GraphQLError>,
+        Vec<u8>,
+        bool,
+    ) -> Option<(
+        Vec<GraphQLError>,
+        Vec<u8>,
+        Option<crate::executor::projection::response::Patch>,
+    )>,
+{
+    f
+}
+
+/// What a race of the deadline and the run gave: the run's result, `None` when the deadline
+/// came first. Takes the race by value, so the run is dropped here.
+pub(super) fn settled<T, R, D>(
+    raced: futures::future::Either<(T, R), (R::Output, D)>,
+) -> Option<R::Output>
+where
+    R: std::future::Future,
+{
+    match raced {
+        futures::future::Either::Right((output, _)) => Some(output),
+        futures::future::Either::Left(_) => None,
+    }
+}
+
+/// Request `index` is a subscription's own: the router subscribes with it, each event is its
+/// answer
+/// A subgraph request that failed (sending it, its body, its headers), for the operators: it's
+/// in the response too
+pub(super) fn log_failure(err: &crate::executor::execution::error::PlanExecutionError) {
+    match err.subgraph_name() {
+        Some(subgraph) => error!(
+            target: targets::GRAPHQL_EXECUTION,
+            subgraph = ?subgraph,
+            error = ?err,
+            "Error executing step",
+        ),
+        None => error!(target: targets::GRAPHQL_EXECUTION, error = ?err, "Error executing step"),
+    }
+}
+
+/// `{"query":…,"variables":{…}}` gets `,"extensions":{…}` before its last brace
+pub(super) fn with_extensions(body: &mut Vec<u8>, members: &[u8]) {
+    body.pop();
+    body.extend_from_slice(b",\"extensions\":{");
+    body.extend_from_slice(members);
+    body.extend_from_slice(b"}}");
+}

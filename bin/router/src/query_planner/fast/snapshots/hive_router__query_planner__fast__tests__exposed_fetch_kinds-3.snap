@@ -1,0 +1,27 @@
+---
+source: bin/router/src/query_planner/fast.rs
+expression: "show(\"../../e2e/supergraph.graphql\",\n\"mutation ($file: Upload) { upload(file: $file) }\",)"
+---
+{
+  "kind": "FetchPlan",
+  "version": 1,
+  "variables": [
+    {
+      "name": "file",
+      "type": "Upload"
+    }
+  ],
+  "fetches": [
+    {
+      "id": 0,
+      "kind": "Root",
+      "subgraph": "products",
+      "operationKind": "mutation",
+      "after": [],
+      "variables": [
+        "file"
+      ],
+      "operation": "mutation($file:Upload){upload(file:$file)}"
+    }
+  ]
+}

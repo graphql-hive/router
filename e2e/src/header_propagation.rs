@@ -1,7 +1,7 @@
 #[cfg(test)]
 
 mod header_propagation_e2e_tests {
-    use crate::testkit::{some_header_map, Started, TestRouter, TestSubgraphs};
+    use crate::testkit::{some_header_map, ClientResponseExt, Started, TestRouter, TestSubgraphs};
     use futures::join;
     use hive_router::{
         async_trait,
@@ -10,10 +10,14 @@ mod header_propagation_e2e_tests {
             hooks::{
                 on_execute::{OnExecuteStartHookPayload, OnExecuteStartHookResult},
                 on_plugin_init::{OnPluginInitPayload, OnPluginInitResult},
+                on_subgraph_execute::{
+                    OnSubgraphExecuteStartHookPayload, OnSubgraphExecuteStartHookResult,
+                },
             },
             plugin_trait::{EndHookPayload, RouterPlugin, StartHookPayload},
         },
     };
+    use sonic_rs::JsonValueTrait;
 
     // sets client response headers from the on_execute end hook, which deduped joiners never run
     #[derive(Default)]
@@ -142,6 +146,87 @@ mod header_propagation_e2e_tests {
                 "expected x-context header to be propagated as empty"
             );
         }
+    }
+
+    // has an end hook that does nothing: the router reads the body for it
+    #[derive(Default)]
+    struct SubgraphEndHookPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for SubgraphEndHookPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_subgraph_end_hook"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_subgraph_execute<'exec>(
+            &'exec self,
+            payload: OnSubgraphExecuteStartHookPayload<'exec>,
+        ) -> OnSubgraphExecuteStartHookResult<'exec> {
+            payload.on_end(|payload| payload.proceed())
+        }
+    }
+
+    // an unreadable body read for an end hook still hands the subgraph's headers on
+    #[ntex::test]
+    async fn should_propagate_response_headers_of_an_unreadable_body_with_an_end_hook() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let mut accounts_server = mockito::Server::new_async().await;
+        let host = accounts_server.host_with_port();
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph.graphql
+                  headers:
+                    all:
+                      response:
+                        - propagate:
+                            named: x-subgraph
+                            algorithm: last
+                  override_subgraph_urls:
+                      subgraphs:
+                          accounts:
+                              url: "http://{host}/accounts"
+                  plugins:
+                      test_subgraph_end_hook:
+                          enabled: true
+                  "#
+            ))
+            .with_subgraphs(&subgraphs)
+            .register_plugin::<SubgraphEndHookPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let accounts_response_mock = accounts_server
+            .mock("POST", "/accounts")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_header("x-subgraph", "accounts")
+            .with_body("not json")
+            .expect(1)
+            .create();
+
+        let res = router
+            .send_graphql_request("{ users { id } }", None, None)
+            .await;
+
+        assert!(res.status().is_success(), "Expected 200 OK");
+        accounts_response_mock.assert();
+        assert_eq!(
+            res.headers()
+                .get("x-subgraph")
+                .and_then(|v| v.to_str().ok()),
+            Some("accounts"),
+        );
     }
 
     #[ntex::test]
@@ -610,5 +695,50 @@ mod header_propagation_e2e_tests {
 
         assert!(res.status().is_success(), "Expected 200 OK");
         assert_eq!(subgraph_accept(&subgraphs), ROUTER_SUBGRAPH_ACCEPT);
+    }
+
+    // a header rule that fails at runtime fails the requests it's for: their fields are null
+    // with the error, the rest of the response still comes, with a 200
+    #[ntex::test]
+    async fn failing_header_rule_fails_only_its_requests() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+        supergraph:
+            source: file
+            path: supergraph.graphql
+        error_masking:
+          all:
+            enabled: false
+        headers:
+          subgraphs:
+            reviews:
+              request:
+                - insert:
+                    name: x-custom
+                    expression: string!(.request.headers."x-missing")
+        "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ me { name reviews { body } } }", None, None)
+            .await;
+        assert!(res.status().is_success(), "Expected 200 OK");
+        let json = res.json_body().await;
+        assert_eq!(json["data"]["me"]["name"].as_str(), Some("Uri Goldshtein"));
+        assert!(json["data"]["me"]["reviews"].is_null(), "{json}");
+        let err = &json["errors"][0];
+        assert_eq!(
+            err["extensions"]["code"].as_str(),
+            Some("HEADER_PROPAGATION_FAILURE"),
+            "{json}"
+        );
+        assert_eq!(err["extensions"]["service"].as_str(), Some("reviews"));
+        assert!(subgraphs.get_requests_log("reviews").is_none());
     }
 }

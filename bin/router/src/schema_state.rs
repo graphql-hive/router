@@ -19,7 +19,7 @@ use crate::executor::{
 use crate::pipeline::active_subscriptions::ActiveSubscriptions;
 use crate::pipeline::authorization::metadata::AuthorizationMetadata;
 use crate::pipeline::query_plan::PlannedQuery;
-use crate::query_planner::utils::parsing::safe_parse_schema;
+use crate::pipeline::validation::ValidationError;
 use crate::storage::StorageManager;
 use crate::telemetry::logging::{summary, targets};
 use crate::telemetry::utils::resolve_value_or_expression;
@@ -29,7 +29,6 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
-use graphql_tools::validation::utils::ValidationError;
 use hive_console_sdk::agent::usage_agent::UsageAgent;
 use http::Uri;
 use moka::future::Cache;
@@ -167,8 +166,8 @@ impl RouterSupergraphRuntime {
         context: &RouterSupergraphRuntimeContext,
     ) -> Result<Self, RouterSupergraphRuntimeError> {
         let known_subgraphs: HashSet<_> = snapshot
-            .planner
-            .supergraph()
+            .schemas()
+            .supergraph_state
             .subgraph_endpoint_map
             .keys()
             .map(String::as_str)
@@ -223,7 +222,7 @@ impl RouterSupergraphRuntime {
         }
 
         let subgraph_executor_map = Arc::new(SubgraphExecutorMap::from_http_endpoint_map(
-            &snapshot.planner.supergraph().subgraph_endpoint_map,
+            &snapshot.schemas().supergraph_state.subgraph_endpoint_map,
             snapshot.options.traffic_shaping.clone(),
             snapshot.options.override_subgraph_urls.clone(),
             snapshot.options.subscriptions.clone(),
@@ -233,10 +232,16 @@ impl RouterSupergraphRuntime {
         )?);
         let operation_name_forward_config = Arc::new(OperationNameForwardConfig::new(
             &snapshot.options.traffic_shaping,
-            snapshot.planner.supergraph().known_subgraphs.values(),
+            snapshot
+                .schemas()
+                .supergraph_state
+                .subgraph_endpoint_map
+                .keys(),
         ));
-        let authorization =
-            AuthorizationMetadata::build(snapshot.planner.supergraph(), &snapshot.metadata)?;
+        let authorization = AuthorizationMetadata::build(
+            &snapshot.schemas().supergraph_state,
+            &snapshot.schemas().metadata,
+        )?;
         let demand_control_runtime = DemandControlRuntime::from_config(
             snapshot.options.demand_control.as_ref(),
             context.telemetry.metrics.clone(),
@@ -282,6 +287,15 @@ impl RouterSupergraphRuntime {
                     )
                 })
                 .transpose()?;
+            if hive_usage_agent.is_some() {
+                // usage reports read the supergraph on their own: parse it now, not on a request
+                let snapshot = snapshot.clone();
+                ntex::rt::spawn_blocking(move || {
+                    snapshot.supergraph_schema();
+                })
+                .await
+                .ok();
+            }
             Ok(Self {
                 subgraph_executor_map,
                 operation_name_forward_config,
@@ -462,7 +476,7 @@ impl ConfiguredSupergraph {
         plugins: Option<&Arc<Vec<RouterPluginBoxed>>>,
         runtime_context: &RouterSupergraphRuntimeContext,
     ) -> Result<Self, SupergraphManagerError> {
-        let mut new_ast = safe_parse_schema(&new_sdl).map_err(SupergraphBuildError::from)?;
+        let mut new_sdl = new_sdl;
         let mut on_end_callbacks = vec![];
         let mut new_supergraph = None;
 
@@ -475,7 +489,7 @@ impl ConfiguredSupergraph {
                 .map(|selected| selected.snapshot);
             let mut start_payload = OnSupergraphLoadStartHookPayload {
                 current_supergraph_data,
-                new_ast,
+                new_sdl,
             };
             for plugin in plugins.as_ref() {
                 let result = plugin.on_supergraph_reload(start_payload);
@@ -492,13 +506,13 @@ impl ConfiguredSupergraph {
                     StartControlFlow::OnEnd(callback) => on_end_callbacks.push(callback),
                 }
             }
-            new_ast = start_payload.new_ast;
+            new_sdl = start_payload.new_sdl;
         }
 
         let options = SupergraphOptions::try_from(router_config)
             .map_err(|error| SupergraphManagerError::Configuration(error.to_string()))?;
         let mut new_supergraph = new_supergraph.unwrap_or_else(|| {
-            Supergraph::from_document(DEFAULT_SUPERGRAPH_NAME, new_ast, options)
+            Supergraph::from_sdl(DEFAULT_SUPERGRAPH_NAME, &new_sdl, options)
                 .map_err(SupergraphManagerError::from)
         })?;
 

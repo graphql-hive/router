@@ -92,6 +92,54 @@ mod error_handling_e2e_tests {
     }
 
     // Subgraph returns non-200, with a valid GraphQL body, and also a custom subgraph error in `errors`
+    /// A key written with escapes is the key it spells: `"na\u006de"` is `name`
+    #[ntex::test]
+    async fn escaped_key_in_a_subgraph_response_is_read() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/products" {
+                    return None;
+                }
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                Some(ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"topProducts":[{"upc":"1","na\u006de":"Table"}]}}"#.to_string(),
+                    ),
+                    Some(headers),
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ topProducts { upc name } }", None, None)
+            .await;
+
+        insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
+        {
+          "data": {
+            "topProducts": [
+              {
+                "upc": "1",
+                "name": "Table"
+              }
+            ]
+          }
+        }
+        "#);
+    }
+
     #[ntex::test]
     async fn should_report_error_when_subgraph_responds_with_non_200_and_custom_error() {
         let subgraphs = TestSubgraphs::builder()
@@ -481,6 +529,80 @@ mod error_handling_e2e_tests {
         );
     }
 
+    // `errors` that aren't a list of errors fail the body, data and all
+    #[ntex::test]
+    async fn should_report_error_when_subgraph_errors_are_unreadable() {
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/products" {
+                    return None;
+                }
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                Some(ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"_entities":[{"name":"x"}]},"errors":{"message":"nope"}}"#
+                            .to_string(),
+                    ),
+                    Some(headers),
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let subgraphs_url = subgraphs.url();
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph.graphql
+                  error_masking:
+                    all:
+                      enabled: false
+                  override_subgraph_urls:
+                    subgraphs:
+                      accounts:
+                        url: "{subgraphs_url}/accounts"
+                      reviews:
+                        url: "{subgraphs_url}/reviews"
+                      products:
+                        url: "{subgraphs_url}/products"
+                "#,
+            ))
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ me { reviews { id product { upc name } } } }", None, None)
+            .await;
+
+        assert!(res.status().is_success(), "Expected 200 OK");
+        let body = res.json_body().await;
+        let product = &body["data"]["me"]["reviews"][0]["product"];
+        assert!(product["name"].is_null(), "{body}");
+        let errors = body["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 1, "{body}");
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to deserialize subgraph response"),
+            "{body}"
+        );
+        assert_eq!(
+            errors[0]["extensions"]["service"].as_str(),
+            Some("products")
+        );
+    }
+
     // Subgraph returns 200, with a GraphQL body, with invalid content type
     #[ntex::test]
     async fn should_report_error_when_subgraph_responds_with_200_invalid_content_type() {
@@ -703,7 +825,7 @@ mod error_handling_e2e_tests {
         {
           "errors": [
             {
-              "message": "Failed to parse GraphQL operation: Parse error at 1:14\nUnexpected end of input\nExpected }\n",
+              "message": "Failed to parse GraphQL operation: Parse error at 1:14: expected a selection, found the end of the document",
               "extensions": {
                 "code": "GRAPHQL_PARSE_FAILED"
               }
@@ -771,5 +893,156 @@ mod error_handling_e2e_tests {
         );
 
         request_stage_mock.assert_async().await;
+    }
+
+    /// `top` comes from `b`, fetched again at `make.query`. Its error's path is from `b`'s
+    /// root: it goes under `make.query`, and it explains the null, so no other error comes
+    /// with it.
+    #[ntex::test]
+    async fn error_of_a_query_fetched_at_a_path_goes_under_it() {
+        let header = include_str!("../supergraph.graphql");
+        let header = &header[..header.find("enum join__Graph").unwrap()];
+        let sdl = format!(
+            r#"{header}
+enum join__Graph {{
+  A @join__graph(name: "a", url: "http://0.0.0.0:4200/a")
+  B @join__graph(name: "b", url: "http://0.0.0.0:4200/b")
+}}
+scalar link__Import
+enum link__Purpose {{ SECURITY EXECUTION }}
+type Query @join__type(graph: A) @join__type(graph: B) {{
+  make: Payload @join__field(graph: A)
+  top: String! @join__field(graph: B)
+}}
+type Payload @join__type(graph: A) {{ query: Query @join__field(graph: A) }}
+type Mutation @join__type(graph: A) {{ noop: Boolean }}
+type Subscription @join__type(graph: A) {{ noop: Boolean }}
+"#
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), sdl).unwrap();
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                let body = match req.path.as_str() {
+                    "/a" => r#"{"data":{"make":{"query":{}}}}"#,
+                    "/b" => r#"{"data":{"top":null},"errors":[{"message":"x","path":["top"]}]}"#,
+                    _ => return None,
+                };
+                Some(ResponseLike::new(
+                    http::StatusCode::OK,
+                    Some(body.to_string()),
+                    crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                "supergraph:\n  source: file\n  path: {}\nerror_masking:\n  all:\n    enabled: false\n",
+                file.path().display()
+            ))
+            .build()
+            .start()
+            .await;
+        let body = router
+            .send_graphql_request("{ make { query { top } } }", None, None)
+            .await
+            .string_body()
+            .await;
+        assert_eq!(
+            body,
+            r#"{"data":{"make":{"query":null}},"errors":[{"message":"x","path":["make","query","top"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"b","affectedPath":"make.query"}}]}"#
+        );
+    }
+
+    #[ntex::test]
+    /// An operation type the supergraph doesn't have passes validation (`__typename` is on
+    /// every type), and is refused with a 400, not a worker panic
+    async fn an_operation_type_the_supergraph_lacks_is_refused() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                "supergraph:\n  source: file\n  path: ../bin/router/fixture/tests/skip-entity-fetch.supergraph.graphql\n",
+            )
+            .build()
+            .start()
+            .await;
+        let response = router
+            .send_graphql_request("mutation { __typename }", None, None)
+            .await;
+        assert_eq!(response.status().as_u16(), 400);
+        let body = response.string_body().await;
+        assert!(body.contains("OPERATION_RESOLUTION_FAILURE"), "{body}");
+    }
+
+    /// A failed request carrying entity fetches at several paths names none of them
+    #[ntex::test]
+    async fn batched_entity_request_failure_has_no_affected_path() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(|req| {
+                if req.path != "/inventory" {
+                    return None;
+                }
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                Some(ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some("{}".to_string()),
+                    Some(headers),
+                ))
+            })
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                error_masking:
+                    all:
+                        enabled: false
+                traffic_shaping:
+                    all:
+                        dedupe_enabled: false
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(include_str!("../../bench/operation.graphql"), None, None)
+            .await;
+        assert!(res.status().is_success());
+        let body: serde_json::Value = serde_json::from_str(&res.string_body().await).unwrap();
+        let inventory_errors: Vec<&serde_json::Value> = body["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .filter(|e| e["extensions"]["service"] == "inventory")
+            .collect();
+        assert_eq!(
+            subgraphs
+                .get_requests_log("inventory")
+                .map_or(0, |r| r.len()),
+            1,
+            "one batched inventory request expected"
+        );
+        assert!(!inventory_errors.is_empty());
+        for e in inventory_errors {
+            assert!(
+                e["extensions"]["affectedPath"].is_null(),
+                "a request with fetches at several paths has no affectedPath: {e}"
+            );
+        }
     }
 }

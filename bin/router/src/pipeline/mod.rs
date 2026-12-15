@@ -1,11 +1,13 @@
-use crate::executor::execution::plan::DeferExecution;
-use crate::executor::projection::defer::IncrementalFormat;
+use crate::config::authorization::UnauthorizedMode;
 use crate::http_utils::body::read_body_stream;
+use crate::pipeline::authorization::{
+    collect_required_policies, filter_unauthorized, AuthorizationError,
+};
 use crate::pipeline::request_decompression::negotiate_request_encoding;
 use crate::query_planner::{
-    ast::defer::variable_bool, state::supergraph_state::OperationKind,
-    utils::cancellation::CancellationToken,
+    state::supergraph_state::OperationKind, utils::cancellation::CancellationToken,
 };
+use crate::telemetry::traces::spans::graphql::GraphQLAuthorizeSpan;
 use crate::telemetry::{
     logging::{summary, targets},
     request_scope::RequestTaskScope,
@@ -61,16 +63,18 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::{
     pipeline::{
         active_subscriptions::SubscriptionEvent,
-        authorization::{collect_required_policies, enforce_operation_authorization},
         client_identification::identify_client,
         coerce_variables::coerce_request_variables,
         csrf_prevention::perform_csrf_prevention,
         error::{ClientPipelineError, InternalPipelineError, PipelineError},
-        execution::{execute_plan, PlannedRequest},
+        execution::{
+            execute_plan, expose_mode, ClientOperation, DeferDelivery, ExposeQueryPlanMode,
+            ExposedPlan, PlannedRequest, RejectedPathSegment,
+        },
         execution_request::{GetQueryStr, OperationPreparation, OperationPreparationResult},
         header::{RequestAccepts, ResponseMode, StreamContentType, TEXT_HTML_MIME},
         introspection_policy::handle_introspection_policy,
-        normalize::{FilterOutputExt, GraphQLNormalizationPayload},
+        normalize::GraphQLNormalizationPayload,
         operation::{execute_operation, OperationOutcome, OperationRequest, Transport},
         progressive_override::RequestOverrideContext,
         query_plan::{plan_operation_with_cache, QueryPlanResult},
@@ -105,8 +109,8 @@ pub mod limiter;
 pub mod long_lived_client_limit;
 pub mod multipart_subscribe;
 pub mod normalize;
-pub mod nullify;
 pub(crate) mod operation;
+pub mod operation_text;
 pub mod parser;
 pub mod persisted_documents;
 pub mod progressive_override;
@@ -381,6 +385,10 @@ pub async fn execute_planned_request<'exec>(
     // when the request times out, for the deferred parts that go out after the handler is done
     deadline: Option<Instant>,
 ) -> Result<SharedRouterResponse, PipelineError> {
+    let client_operation = ClientOperation {
+        parsed: normalize_payload.parsed.clone(),
+        name: graphql_params.operation_name.clone(),
+    };
     let jwt_request_details = match &shared_state.jwt_auth_runtime {
         Some(jwt_auth_runtime) => match jwt_auth_runtime
             .validate_headers(&headers, &shared_state.jwt_claims_cache)
@@ -407,34 +415,38 @@ pub async fn execute_planned_request<'exec>(
 
     // decided before anything runs, so a client that can't take the parts costs no subgraph calls
     // the format goes with the plans it's for
-    let defer = match &normalize_payload.defer_plans {
-        Some(plans) if plans.has_active(&variable_payload.variables_map) => {
-            let format = response_mode
-                .stream_content_type()
-                .and_then(StreamContentType::defer_format)
-                .ok_or(ClientPipelineError::DeferTransportNotSupported)?;
-            Some((format, deadline))
+    // a client that can't take parts is refused once the variables say something is deferred
+    let defer = if !normalize_payload.may_defer {
+        DeferDelivery::Disabled
+    } else {
+        match response_mode
+            .stream_content_type()
+            .and_then(StreamContentType::defer_format)
+        {
+            Some(format) => DeferDelivery::Supported { format, deadline },
+            None => DeferDelivery::Unsupported,
         }
-        _ => None,
     };
+    if normalize_payload.has_unconditional_defer && matches!(defer, DeferDelivery::Unsupported) {
+        return Err(ClientPipelineError::DeferTransportNotSupported.into());
+    }
 
     let client_request_details = MutableClientRequestDetails {
         method,
         url,
         headers,
         operation: OperationDetails {
-            name: normalize_payload.operation_for_plan.name.as_deref(),
-            kind: match normalize_payload.operation_for_plan.operation_kind {
-                None | Some(OperationKind::Query) => "query",
-                Some(OperationKind::Mutation) => "mutation",
-                Some(OperationKind::Subscription) => "subscription",
+            name: normalize_payload.op().name,
+            kind: match normalize_payload.operation_kind {
+                OperationKind::Query => "query",
+                OperationKind::Mutation => "mutation",
+                OperationKind::Subscription => "subscription",
             },
             query: graphql_params.get_query()?,
         },
         jwt: jwt_request_details.into(),
         path_params,
     };
-
     match execute_pipeline(
         client_request_details,
         &graphql_params,
@@ -449,6 +461,7 @@ pub async fn execute_planned_request<'exec>(
         response_header_sink.clone(),
         connection_fingerprint,
         defer,
+        client_operation,
     )
     .await?
     {
@@ -617,7 +630,7 @@ pub async fn execute_pipeline<'exec>(
     mut client_request_details: MutableClientRequestDetails<'exec>,
     graphql_params: &GraphQLParams,
     normalize_payload: &Arc<GraphQLNormalizationPayload>,
-    mut variable_payload: CoerceVariablesPayload,
+    variable_payload: CoerceVariablesPayload,
     supergraph: &SelectedSupergraph,
     shared_state: &Arc<RouterSharedState>,
     schema_state: &Arc<SchemaState>,
@@ -626,23 +639,27 @@ pub async fn execute_pipeline<'exec>(
     request_context: &SharedRequestContext,
     response_header_sink: ResponseHeaderSink,
     connection_fingerprint: Option<ConnectionFingerprint>,
-    defer: Option<(IncrementalFormat, Option<Instant>)>,
+    defer: DeferDelivery,
+    client_operation: ClientOperation,
 ) -> Result<QueryPlanExecutionResult, PipelineError> {
-    if normalize_payload.operation_for_introspection.is_some() {
+    if normalize_payload.introspects {
         handle_introspection_policy(&shared_state.introspection_policy, &client_request_details)?;
     }
+    // a client that can't take parts, and the variables turn a `@defer` on: refused before any
+    // stage or plugin sees the operation
+    if matches!(defer, DeferDelivery::Unsupported)
+        && normalize_payload.defer_enabled_for(&variable_payload)
+    {
+        return Err(ClientPipelineError::DeferTransportNotSupported.into());
+    }
 
-    let normalize_payload = normalize_payload.clone();
-    let cancellation_token =
-        CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout);
-
-    // `@policy` requirements are resolved outside of the router, so they are published
-    // to the request context before the analysis stage runs, and read back after it.
+    // `@policy` requirements are decided outside of the router: published to the request
+    // context before the analysis stage, read back after it
     let required_policies = collect_required_policies(
         shared_state.router_config,
-        &normalize_payload,
+        normalize_payload,
         &supergraph.runtime.authorization,
-        &supergraph.snapshot.metadata,
+        &supergraph.snapshot.schemas().metadata,
         &variable_payload,
     )?;
     if !required_policies.is_empty() {
@@ -686,16 +703,13 @@ pub async fn execute_pipeline<'exec>(
                     ResponseBody::Body(Body::Bytes(bytes)) => bytes.to_vec(),
                     _ => Vec::new(),
                 };
-
                 if !response.headers().is_empty() {
-                    // It's an early return, so the headers from the coprocessor response
-                    // should all be applied to the final response.
-                    // No header propagation rules should be applied.
+                    // an early return: the coprocessor's headers all go to the response, no
+                    // header propagation rules apply
                     response_header_sink.store(ResponseHeaderAggregator::from_early_response(
                         response.headers(),
                     ));
                 }
-
                 return Ok(QueryPlanExecutionResult::Single(PlanExecutionOutput {
                     body,
                     error_count: 0,
@@ -704,24 +718,32 @@ pub async fn execute_pipeline<'exec>(
             }
         }
     }
-
     let client_request_details = Arc::new(client_request_details.freeze());
 
-    let mut plugin_filter_output = None;
+    let mut plugin_filtered = None;
+    let mut rejected_fields = Vec::new();
     if let Some(plugin_req_state) = &plugin_req_state {
+        let doc = normalize_payload.doc();
         let mut analysis_payload = OnGraphqlAnalysisHookPayload::new(
             &plugin_req_state.router_http_request,
             &plugin_req_state.context,
             plugin_req_state
                 .request_context
                 .for_plugin::<hooks::OnGraphqlAnalysis>(),
-            &normalize_payload.operation_for_plan,
+            client_operation.view(
+                &supergraph.snapshot.schemas().metadata,
+                &variable_payload.variables_map,
+            ),
             client_request_details.clone(),
             graphql_params,
-            &supergraph.snapshot.metadata,
+            &supergraph.snapshot.schemas().metadata,
             &variable_payload,
+            (
+                doc,
+                graphql_params.operation_name.as_deref(),
+                &normalize_payload.root_type_name,
+            ),
         );
-
         for plugin in plugin_req_state.plugins.iter() {
             match plugin.on_graphql_analysis(&mut analysis_payload).await {
                 OnGraphqlAnalysisHookResult::Proceed => {}
@@ -730,110 +752,155 @@ pub async fn execute_pipeline<'exec>(
                 }
             }
         }
-
-        plugin_filter_output = Some(analysis_payload.run_operation_filters()?);
-    }
-
-    // Authorization enforcement runs after the analysis stage so that `@policy` decisions taken by a
-    // coprocessor _or_ a plugin are already available in the request context
-    let granted_policies = request_context
-        .read_lock()?
-        .authorization
-        .required_policies
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(policy, granted)| granted.unwrap_or(false).then_some(policy))
-        .collect();
-
-    let (mut normalize_payload, authorization_errors) = enforce_operation_authorization(
-        shared_state.router_config,
-        &normalize_payload,
-        &supergraph.runtime.authorization,
-        &supergraph.snapshot.metadata,
-        &variable_payload,
-        &client_request_details.jwt,
-        &granted_policies,
-    )?;
-
-    let mut plugin_graphql_errors = Vec::new();
-    if let Some(filter_output) = plugin_filter_output {
-        if filter_output.has_changes() {
-            (normalize_payload, plugin_graphql_errors) = filter_output.apply_to(&normalize_payload);
+        let mut filtered = analysis_payload.run_operation_filters()?;
+        if filtered.has_changes() {
+            // the planner leaves these out of the subgraph requests, the writer nulls their
+            // paths and adds the errors
+            rejected_fields = std::mem::take(&mut filtered.rejected_fields);
+            let paths: Vec<Vec<RejectedPathSegment>> = filtered
+                .rejected_paths
+                .iter()
+                .map(|path| path.iter().map(RejectedPathSegment::from).collect())
+                .collect();
+            plugin_filtered = Some((paths, filtered.errors));
         }
     }
 
-    let query_plan_result = plan_operation_with_cache(
+    // after the analysis stage, so the `@policy` decisions of a coprocessor or a plugin are in
+    let unauthorized = authorize(
+        shared_state.router_config,
+        normalize_payload,
+        &supergraph.runtime.authorization,
+        &supergraph.snapshot.schemas().metadata,
+        &variable_payload,
+        &client_request_details.jwt,
+        request_context,
+    )?;
+    let unauthorized = unauthorized.map(|(paths, errors, fields)| {
+        rejected_fields.extend(fields);
+        rejected_fields.sort_unstable();
+        rejected_fields.dedup();
+        (paths, errors)
+    });
+    // authorization's errors first, then the plugins'
+    let rejected = match (unauthorized, plugin_filtered) {
+        (None, None) => None,
+        (a, b) => {
+            let (mut paths, mut errors) = a.unwrap_or_default();
+            if let Some((more_paths, more_errors)) = b {
+                paths.extend(more_paths);
+                errors.extend(more_errors);
+            }
+            Some((paths, errors))
+        }
+    };
+
+    let prepared_query_plan = plan_operation_with_cache(
         supergraph,
         schema_state,
-        &normalize_payload,
-        &progressive_override_ctx,
-        &cancellation_token,
+        normalize_payload,
+        graphql_params.operation_name.as_deref(),
+        &mut progressive_override_ctx,
+        &CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout),
         &plugin_req_state,
+        &normalize_payload.remap_rejected_fields(&rejected_fields),
+        normalize_payload.planner_document(),
+        plugin_req_state.is_some().then(|| {
+            client_operation.view(
+                &supergraph.snapshot.schemas().metadata,
+                &variable_payload.variables_map,
+            )
+        }),
     )
     .await?;
-
-    let prepared_query_plan = match query_plan_result {
+    let prepared_query_plan = match prepared_query_plan {
         QueryPlanResult::QueryPlan(prepared) => prepared,
         QueryPlanResult::EarlyResponse(response) => {
             return Ok(QueryPlanExecutionResult::Single(response));
         }
     };
-    let defer_layout = prepared_query_plan.defer.clone();
-    let query_plan_payload = prepared_query_plan.plan;
-    // the plans as authorization and the plugins' filters left them, with their fields nulled
-    let defer =
-        defer
-            .zip(normalize_payload.defer_plans.clone())
-            .map(|((format, deadline), plans)| DeferExecution {
-                plans,
-                format,
-                query_plan: query_plan_payload.clone(),
-                layout: defer_layout.unwrap_or_default(),
-                deadline,
-            });
 
-    // the plan covers every `@defer(if:)` value, the router's own variables pick the copies
-    if let Some(layout) = &prepared_query_plan.defer {
-        let values = &mut variable_payload.variables_map;
-        for (router, client) in &layout.if_variables {
-            let value = variable_bool(values, client).unwrap_or(true);
-            values
-                .get_or_insert_with(Default::default)
-                .insert(router.clone(), sonic_rs::Value::from(value));
-        }
-    }
-    let variable_payload = Arc::new(variable_payload);
-
-    let demand_control_execution_context = match (
+    let demand_control = match (
         supergraph.runtime.demand_control_runtime.as_ref(),
-        prepared_query_plan.demand_control.as_ref(),
+        prepared_query_plan.demand_control.as_deref(),
     ) {
-        (Some(demand_control_runtime), Some(compiled_plan)) => {
-            Some(demand_control_runtime.evaluate(
-                &supergraph.snapshot,
-                &variable_payload,
-                compiled_plan,
-                (&normalize_payload.operation_identity).into(),
-            )?)
-        }
+        (Some(runtime), Some(formula)) => Some(Arc::new(runtime.evaluate(
+            &supergraph.snapshot,
+            &variable_payload,
+            formula,
+            (&normalize_payload.operation_identity).into(),
+        )?)),
         _ => None,
     };
 
+    let exposed_plan = match expose_mode(shared_state, &client_request_details) {
+        ExposeQueryPlanMode::No => None,
+        mode => {
+            let fast = &supergraph.snapshot.schemas().fast_planner;
+            let labels = fast.active_label_mask(&progressive_override_ctx);
+            let flat = !supergraph.snapshot.options.query_planner.defer;
+            // planned like the request's program, from the same text
+            let planned = normalize_payload.planner_document();
+            let options = &supergraph.snapshot.options.query_planner;
+            // under `query_planner.timeout` like the request's own plan (it isn't cached)
+            let timeout =
+                CancellationToken::with_timeout(shared_state.router_config.query_planner.timeout);
+            let plan = fast
+                .exposed_plan(
+                    planned.text(),
+                    graphql_params.operation_name.as_deref(),
+                    labels,
+                    flat,
+                    &normalize_payload.remap_rejected_fields(&rejected_fields),
+                    Some(planned),
+                    options.entity_reuse,
+                    &|sg| options.max_aliases_per_request(sg),
+                )
+                .map_err(|why| {
+                    // the request's program planned fine, so this is the router's own bug
+                    tracing::error!(why, "can't show the operation's plan");
+                    InternalPipelineError::QueryPlanBuildFailed("can't show the operation's plan")
+                })?;
+            // one with nothing to plan isn't timed, as for the request's own
+            let nothing = prepared_query_plan.program.requests.is_empty();
+            if !nothing && timeout.bail_if_cancelled().is_err() {
+                return Err(InternalPipelineError::QueryPlanBuildFailed(
+                    "query planning timed out",
+                )
+                .into());
+            }
+            let json = sonic_rs::to_vec(&plan)
+                .map_err(InternalPipelineError::QueryPlanSerializationFailed)?;
+            Some(ExposedPlan {
+                dry_run: matches!(mode, ExposeQueryPlanMode::DryRun),
+                json,
+            })
+        }
+    };
+
+    let variable_payload = Arc::new(variable_payload);
+    let local = normalize_payload
+        .has_introspection
+        .then(|| {
+            execution::introspection_body(
+                normalize_payload,
+                supergraph,
+                Arc::clone(&variable_payload),
+            )
+        })
+        .flatten();
     let planned_request = PlannedRequest {
-        normalized_payload: normalize_payload,
-        query_plan_payload: &query_plan_payload,
-        variable_payload: variable_payload.clone(),
-        client_request_details: client_request_details.clone(),
-        initial_errors: authorization_errors
-            .iter()
-            .map(|e| e.into())
-            .chain(plugin_graphql_errors)
-            .collect(),
-        demand_control_execution_context,
-        plugin_req_state,
+        program: prepared_query_plan.program,
+        variable_payload,
+        client_request_details,
         connection_fingerprint,
+        exposed_plan,
+        plugin_req_state,
+        client_operation,
+        rejected,
+        demand_control,
         defer,
+        introspection_data: local,
     };
 
     execute_plan(
@@ -894,6 +961,65 @@ pub fn hash_graphql_variables(variables: &HashMap<String, Value>) -> u64 {
 pub fn hash_graphql_extensions(extensions: &HashMap<String, Value>) -> u64 {
     // reused as hash_graphql_variables has the same function signature
     hash_graphql_variables(extensions)
+}
+
+/// The paths this request may not see, with their errors, or the request turned down in reject
+/// mode. `None` when authorization lets all of it through.
+/// The written fields it goes without everywhere (`OperationFilterOutput::rejected_fields`) go
+/// to the planner and the plan cache key: they're all the planner leaves out, so a denied
+/// non-null field takes its nulled parent out of the requests too.
+type AuthorizeOutput = (Vec<Vec<RejectedPathSegment>>, Vec<GraphQLError>, Vec<u32>);
+
+fn authorize(
+    router_config: &crate::config::HiveRouterConfig,
+    normalize_payload: &GraphQLNormalizationPayload,
+    auth_metadata: &crate::pipeline::authorization::metadata::AuthorizationMetadata,
+    schema_metadata: &crate::executor::introspection::schema::SchemaMetadata,
+    variable_payload: &CoerceVariablesPayload,
+    jwt: &crate::executor::execution::client_request_details::JwtRequestDetails,
+    request_context: &SharedRequestContext,
+) -> Result<Option<AuthorizeOutput>, PipelineError> {
+    if !router_config.authorization.directives.enabled {
+        return Ok(None);
+    }
+    // without JWT there's nothing to check, unless the schema has `@policy` requirements
+    if !router_config.jwt.enabled && !auth_metadata.has_policies() {
+        return Ok(None);
+    }
+    let granted: std::collections::HashSet<String> = request_context
+        .read_lock()?
+        .authorization
+        .required_policies
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(policy, granted)| granted.unwrap_or(false).then_some(policy))
+        .collect();
+    let span = GraphQLAuthorizeSpan::new();
+    let _guard = span.span.enter();
+    let Some(output) = filter_unauthorized(
+        normalize_payload,
+        auth_metadata,
+        schema_metadata,
+        variable_payload,
+        jwt,
+        &granted,
+        router_config.jwt.enabled,
+    )?
+    else {
+        return Ok(None);
+    };
+    if router_config.authorization.directives.unauthorized.mode == UnauthorizedMode::Reject {
+        tracing::warn!(target: targets::AUTHORIZATION, "request rejected due to unauthorized fields and reject mode being set");
+        let errors = output.errors.iter().map(AuthorizationError::from).collect();
+        return Err(ClientPipelineError::AuthorizationFailed(errors).into());
+    }
+    let paths = output
+        .rejected_paths
+        .iter()
+        .map(|path| path.iter().map(RejectedPathSegment::from).collect())
+        .collect();
+    Ok(Some((paths, output.errors, output.rejected_fields)))
 }
 
 #[cfg(test)]

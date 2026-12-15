@@ -1,0 +1,1436 @@
+// Turns a plan into requests (merged per subgraph + wave) and operation text.
+
+use super::lex::{push_min, FxMap, Lex, Tk};
+use super::plan::{Plan, SelectionKind};
+use super::schema::{KeySel, Kind, SubgraphId, TypeId, LIST_SHIFT, NONE};
+
+pub struct Alias {
+    pub fetches: Vec<u32>,
+    /// content id of the body (`Classes`)
+    pub body: u32,
+    /// The keys its fetches write, as printed (`KeyStep`)
+    pub keys: Vec<KeyStep>,
+}
+
+/// What the executor needs from a printed body to find the keys a fetch writes that the
+/// client didn't ask for: the object fields it enters and the keys the planner added, in
+/// print order. An enter right before its exit is dropped, so a part with nothing added
+/// leaves nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyStep {
+    /// into the object field at this node
+    Enter(u32),
+    /// a planner-added leaf (`Added`, `Req`) or an aliased client leaf (`Typed`) at this node
+    Leaf(u32),
+    Exit,
+    /// a fragment of the request, by root node (`Request::pieces`)
+    Piece(u32),
+}
+
+pub struct Request {
+    pub sg: SubgraphId,
+    pub wave: u32,
+    /// deferred block (NONE: primary)
+    pub defer: u32,
+    pub entity: bool,
+    pub aliases: Vec<Alias>,
+    pub text: String,
+    /// `KeyStep`s of each fragment the text defines, by root node
+    pub pieces: Vec<(u32, Vec<KeyStep>)>,
+    /// The operation's variables the text uses, by declaration order (index into `Op::vars`)
+    pub vars: Vec<u16>,
+}
+
+/// Root fetches are their own request; entity fetches to the same subgraph in
+/// the same wave become one request with aliased `_entities` calls. Aliases
+/// with the same body (same types, same selection) share one representations
+/// list, so the same fragment replayed at two paths costs one alias.
+pub fn requests(p: &Plan) -> Vec<Request> {
+    requests_capped(p, |_| usize::MAX)
+}
+
+/// `requests`, with at most `max_aliases(subgraph)` aliases in one entity request: a batch
+/// that would have more goes in more requests.
+pub fn requests_capped(p: &Plan, max_aliases: impl Fn(SubgraphId) -> usize) -> Vec<Request> {
+    let mut order: Vec<u32> = (0..p.fetches.len() as u32).collect();
+    order.sort_by_key(|&f| {
+        let x = &p.fetches[f as usize];
+        (x.wave, x.defer, x.is_entity(), x.sg, f)
+    });
+    let mut out: Vec<Request> = Vec::new();
+    let cls = classes(p);
+    for f in order {
+        let x = &p.fetches[f as usize];
+        // same content id = same body
+        let body = cls.id[x.root as usize];
+        // ponytail: a fetch with @fromContext values goes alone, so the executor can send one
+        // request per group of values. Batch them (an alias per group) if it shows up.
+        // fetches with @fromContext values batch only with each other
+        let batch = |r: &Request| {
+            x.is_entity()
+                && r.entity
+                && r.sg == x.sg
+                && r.wave == x.wave
+                && r.defer == x.defer
+                && x.ctx.is_empty() == p.fetches[r.aliases[0].fetches[0] as usize].ctx.is_empty()
+        };
+        // the requests of this batch are the last ones: one with an alias of the same body
+        // takes it whatever the cap, else the last one with room
+        let group = out.iter().rev().take_while(|r| batch(r)).count();
+        let at = out.len() - group;
+        let shared = out[at..]
+            .iter()
+            .position(|r| x.ctx.is_empty() && r.aliases.iter().any(|a| a.body == body));
+        let room =
+            (group > 0 && out[out.len() - 1].aliases.len() < max_aliases(x.sg)).then(|| group - 1);
+        let same = shared.or(room).map(|i| &mut out[at + i]);
+        let req = match same {
+            Some(r) => r,
+            None => {
+                out.push(Request {
+                    sg: x.sg,
+                    wave: x.wave,
+                    defer: x.defer,
+                    entity: x.is_entity(),
+                    aliases: Vec::new(),
+                    text: String::new(),
+                    pieces: Vec::new(),
+                    vars: Vec::new(),
+                });
+                out.last_mut().unwrap()
+            }
+        };
+        // each @fromContext fetch keeps its own alias: its own variables
+        match req
+            .aliases
+            .iter_mut()
+            .find(|a| a.body == body && x.ctx.is_empty())
+        {
+            Some(a) => a.fetches.push(f),
+            None => req.aliases.push(Alias {
+                fetches: vec![f],
+                body,
+                keys: Vec::new(),
+            }),
+        }
+    }
+    for r in out.iter_mut() {
+        if !p.fetches[r.aliases[0].fetches[0] as usize].ctx.is_empty() {
+            // the later fetch first, the order the other planner batches them in
+            r.aliases.reverse();
+        }
+        let (text, keys, pieces, vars) = print_request(p, &cls, r);
+        r.text = text;
+        r.pieces = pieces;
+        r.vars = vars;
+        for (a, k) in r.aliases.iter_mut().zip(keys) {
+            a.keys = k;
+        }
+    }
+    out
+}
+
+fn root_type(p: &Plan, f: u32) -> TypeId {
+    let x = &p.fetches[f as usize];
+    if x.is_entity() {
+        NONE
+    } else if x.is_nested_query {
+        p.s.query
+    } else {
+        p.root_ty()
+    }
+}
+
+/// The request's text, each alias's `KeyStep`s, each fragment's, and the variables it uses
+#[allow(clippy::type_complexity)]
+fn print_request(
+    p: &Plan,
+    cls: &Classes,
+    r: &Request,
+) -> (
+    String,
+    Vec<Vec<KeyStep>>,
+    Vec<(u32, Vec<KeyStep>)>,
+    Vec<u16>,
+) {
+    let mut pr = Printer::new(p, cls);
+    let mut keys = Vec::with_capacity(r.aliases.len());
+    pr.sg = r.sg;
+    // a shared piece used once is printed in place, twice or more as a fragment. With two
+    // @fromContext fetches in it, theirs go in place too: each names its variables its own way
+    let has_ctx = |a: &&Alias| !p.fetches[a.fetches[0] as usize].ctx.is_empty();
+    let own_names = r.aliases.iter().filter(has_ctx).count() > 1;
+    for a in &r.aliases {
+        if own_names && has_ctx(&a) {
+            continue;
+        }
+        pr.count(p.fetches[a.fetches[0] as usize].root);
+    }
+    let mut body = String::new();
+    if !r.entity {
+        let f = r.aliases[0].fetches[0];
+        pr.set(p.fetches[f as usize].root, root_type(p, f));
+        body = std::mem::take(&mut pr.out);
+        keys.push(std::mem::take(&mut pr.keys));
+    } else {
+        let single = r.aliases.len() == 1;
+        let taken = p.batch_reps_taken();
+        body.push('{');
+        for (i, a) in r.aliases.iter().enumerate() {
+            pr.out.clear();
+            let f = a.fetches[0];
+            pr.set(p.fetches[f as usize].root, NONE);
+            keys.push(std::mem::take(&mut pr.keys));
+            if !p.fetches[f as usize].ctx.is_empty() {
+                pr.out = ctx_rename(p, f, &pr.out);
+            }
+            if i > 0 {
+                body.push(' ');
+            }
+            if single {
+                body.push_str("_entities(representations:$representations)");
+            } else if !taken {
+                body.push_str(&format!(
+                    "_e{i}:_entities(representations:$__batch_reps_{i})"
+                ));
+            } else {
+                body.push_str(&format!(
+                    "_e{i}:_entities(representations:${})",
+                    p.batch_reps_name(i)
+                ));
+            }
+            body.push_str(&pr.out);
+        }
+        body.push('}');
+    }
+    let mut frag_text = String::new();
+    let mut pieces = Vec::new();
+    let mut i = 0;
+    while i < pr.defs.len() {
+        let (root, ty, ref name) = pr.defs[i].clone();
+        pr.out.clear();
+        pr.set(root, ty);
+        pieces.push((root, std::mem::take(&mut pr.keys)));
+        frag_text.push_str(&format!(
+            " fragment {name} on {}{}",
+            p.s.type_name(ty),
+            pr.out
+        ));
+        i += 1;
+    }
+    // a fragment has a @fromContext fetch's names only when it's the request's one
+    for a in &r.aliases {
+        if !p.fetches[a.fetches[0] as usize].ctx.is_empty() {
+            frag_text = ctx_rename(p, a.fetches[0], &frag_text);
+        }
+    }
+    let mut vars: Vec<String> = Vec::new();
+    if r.entity && r.aliases.len() == 1 {
+        vars.push("$representations:[_Any!]!".into());
+    } else if r.entity {
+        if p.batch_reps_taken() {
+            vars.extend(
+                (0..r.aliases.len()).map(|i| format!("${}:[_Any!]!", p.batch_reps_name(i))),
+            );
+        } else {
+            vars.extend((0..r.aliases.len()).map(|i| format!("$__batch_reps_{i}:[_Any!]!")));
+        }
+    }
+    let used = used_vars(&body, &frag_text);
+    let mut var_ids = Vec::new();
+    for (i, (name, def)) in p.op.vars.iter().enumerate() {
+        if used.iter().any(|u| *u == p.op.text(*name)) {
+            let mut d = String::new();
+            push_min(&mut d, p.op.text(*def));
+            vars.push(d);
+            var_ids.push(i as u16);
+        }
+    }
+    // the ones the router works out (`SelectionKind::NoneOf`), numbered after the operation's own
+    for k in 0..p.nones.len() as u32 {
+        let name = super::cond::none_var(p.op, k);
+        if used.contains(&name) {
+            vars.push(format!("${name}:Boolean!"));
+            var_ids.push((p.op.vars.len() as u32 + k) as u16);
+        }
+    }
+    if !p.s.ctx_args.is_empty() {
+        ctx_vars(p, r, &used, &mut vars);
+    }
+    // a root query merged in at a path is a query whatever the operation
+    let at_root = !r.entity
+        && r.aliases
+            .iter()
+            .flat_map(|a| &a.fetches)
+            .all(|&f| !p.fetches[f as usize].is_nested_query);
+    let kind = match () {
+        _ if !at_root => "query",
+        _ if p.op.mutation => "mutation",
+        _ if p.op.subscription => "subscription",
+        _ => "query",
+    };
+    let head = if vars.is_empty() {
+        // an anonymous query goes as `{…}`
+        if kind == "query" { "" } else { kind }.to_string()
+    } else {
+        format!("{kind}({})", vars.join(","))
+    };
+    (format!("{head}{body}{frag_text}"), keys, pieces, var_ids)
+}
+
+/// Directives without `@defer(...)`: deferring is the gateway's business,
+/// subgraphs get the fragment plain (with a leading space when any are left).
+#[cold]
+fn no_defer(text: &str) -> String {
+    let mut out = String::new();
+    let mut lx = Lex::new(text);
+    while lx.tk == Tk::P(b'@') {
+        let start = lx.start;
+        lx.bump();
+        let name = lx.text();
+        lx.bump();
+        let mut end = start + 1 + name.len();
+        if lx.tk == Tk::P(b'(') {
+            end = lx.group_span().1 as usize;
+        }
+        if name != "defer" {
+            out.push(' ');
+            push_min(&mut out, &text[start..end]);
+        }
+    }
+    out
+}
+
+/// Name of the variable that carries @fromContext argument `j` of field `fd` while printing;
+/// `ctx_rename` swaps it for the plan's `__context_<n>` after.
+/// Same return type, list shape and nullability
+fn same_type(s: &super::schema::Schema, a: u32, b: u32) -> bool {
+    let (a, b) = (&s.fields[a as usize], &s.fields[b as usize]);
+    a.ret == b.ret && a.flags >> LIST_SHIFT == b.flags >> LIST_SHIFT && a.non_null == b.non_null
+}
+
+/// The field names a printed selection (inside its braces) asks for right in it: `a:b(x:1){…}`
+/// is `b`. Fragments and spreads are skipped, they were valid where they stood.
+fn top_fields(sel: &str) -> Vec<&str> {
+    let b = sel.as_bytes();
+    let mut out = Vec::new();
+    let (mut depth, mut i, mut item) = (0i32, 0, true);
+    while i < b.len() {
+        match b[i] {
+            b'"' => i = crate::fast_exec::program::skip_string(b, i),
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth -= 1,
+            b' ' if depth == 0 => item = true,
+            c if depth == 0 && item && c != b'.' && c != b'@' && c != b' ' => {
+                item = false;
+                let len = sel[i..]
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(sel.len() - i);
+                let mut name = &sel[i..i + len];
+                // an alias: the name comes after the colon
+                if b.get(i + len) == Some(&b':') {
+                    let at = i + len + 1;
+                    let len = sel[at..]
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(sel.len() - at);
+                    name = &sel[at..at + len];
+                    i = at + len;
+                    out.push(name);
+                    continue;
+                }
+                out.push(name);
+                i += len;
+                continue;
+            }
+            // `...on T` or `...F`: skip the head, the `{…}` after it is skipped by depth
+            b'.' if depth == 0 && item => {
+                item = false;
+                i += 3;
+                if sel[i..].starts_with("on ") {
+                    i += 3;
+                }
+                i += sel[i..]
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(sel.len() - i);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn ctx_var(fd: u32, j: usize) -> String {
+    format!("contextualArgument_{fd}_{j}")
+}
+
+/// `text` with each `$contextualArgument_<fd>_<j>` of fetch `f` named by `Plan::ctx_name`.
+#[cold]
+fn ctx_rename(p: &Plan, f: u32, text: &str) -> String {
+    let mut out = text.to_string();
+    for (k, &(fd, j, _)) in p.fetches[f as usize].ctx.iter().enumerate() {
+        let from = format!("${}", ctx_var(fd, j as usize));
+        let to = format!("${}", p.ctx_name(f, k));
+        let mut next = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(&from) {
+            let end = i + from.len();
+            let whole = !rest[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            next.push_str(&rest[..i]);
+            next.push_str(if whole { &to } else { &from });
+            rest = &rest[end..];
+        }
+        next.push_str(rest);
+        out = next;
+    }
+    out
+}
+
+/// Adds a field's @fromContext arguments (as variables) to what's written.
+#[cold]
+fn ctx_args(p: &Plan, sg: SubgraphId, ty: TypeId, name: u32, head: &mut String) {
+    let Some(fd) = p.s.field(ty, name) else {
+        return;
+    };
+    let Some(args) = p.s.ctx_args.get(&(fd, sg)) else {
+        return;
+    };
+    let mut more: Vec<String> = args
+        .iter()
+        .enumerate()
+        .map(|(j, a)| format!("{}:${}", a.name, ctx_var(fd, j)))
+        .collect();
+    if head.ends_with(')') {
+        head.pop();
+        more.insert(0, String::new());
+        head.push_str(&more.join(","));
+    } else {
+        head.push('(');
+        head.push_str(&more.join(","));
+    }
+    head.push(')');
+}
+
+/// Definitions of the @fromContext variables a request uses.
+#[cold]
+fn ctx_vars(p: &Plan, r: &Request, used: &[&str], vars: &mut Vec<String>) {
+    let mut seen: Vec<String> = Vec::new();
+    for a in &r.aliases {
+        let x = &p.fetches[a.fetches[0] as usize];
+        for (k, &(fd, j, _)) in x.ctx.iter().enumerate() {
+            let name = p.ctx_name(a.fetches[0], k);
+            if seen.contains(&name) || !used.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(arg) =
+                p.s.ctx_args
+                    .get(&(fd, x.sg))
+                    .and_then(|v| v.get(j as usize))
+            {
+                vars.push(format!("${name}:{}", arg.ty));
+            }
+            seen.push(name);
+        }
+    }
+}
+
+fn frag_name(p: &Plan, v: u32) -> String {
+    let v = &p.variants[v as usize];
+    let fr = &p.op.frags[v.frag as usize];
+    let name = p.op.text(fr.name);
+    let name = if p.op.text(fr.cond) == p.s.type_name(v.ty) {
+        name.to_string()
+    } else {
+        format!("{name}_{}", p.s.type_name(v.ty))
+    };
+    if v.outer == v.ty {
+        return name;
+    }
+    format!("{name}_in_{}", p.s.type_name(v.outer))
+}
+
+/// The variables `a` and `b` use; a `$` inside a string (`"$s"`) isn't one
+fn used_vars<'t>(a: &'t str, b: &'t str) -> Vec<&'t str> {
+    let mut v = Vec::new();
+    for t in [a, b] {
+        let bytes = t.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => i = crate::fast_exec::program::skip_string(bytes, i),
+                b'$' => {
+                    let rest = &t[i + 1..];
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    v.push(&rest[..end]);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    v
+}
+
+/// Same planned content = same piece. Every node gets a content id built from
+/// its children's ids (field sig, kind, type, directive text), so pieces from
+/// different written selections that planned to the same thing (e.g. a field
+/// whose whole sub-selection escaped, leaving only the keys) share one
+/// fragment. `rep[root]` is the first root seen with that content and type.
+pub struct Classes {
+    /// content id per node
+    id: Vec<u32>,
+    rep: Vec<u32>,
+    /// the node kind that first referenced each representative root, for its name
+    kind: FxMap<u32, SelectionKind>,
+}
+
+pub fn classes(p: &Plan) -> Classes {
+    let mut b = ClassBuilder {
+        p,
+        id: vec![NONE; p.nodes.len()],
+        cons: FxMap::default(),
+        stack: Vec::new(),
+        strs: FxMap::default(),
+        reps: FxMap::default(),
+        rep: vec![NONE; p.nodes.len()],
+        rep_ty: vec![NONE; p.nodes.len()],
+        kind: FxMap::default(),
+    };
+    // id 0: no children; text id 0: no text. Both are most of what's asked.
+    b.cons.insert(Vec::new(), 0);
+    b.strs.insert("", 0);
+    // only what the fetches print: nodes no fetch reaches never need an id
+    let mut roots: Vec<u32> = p.fetches.iter().map(|x| x.root).collect();
+    roots.sort_unstable();
+    for n in roots {
+        b.class(n);
+    }
+    Classes {
+        id: b.id,
+        rep: b.rep,
+        kind: b.kind,
+    }
+}
+
+struct ClassBuilder<'a, 'p> {
+    p: &'a Plan<'p, 'p>,
+    id: Vec<u32>,
+    /// node content: its children's codes, two words each
+    cons: FxMap<Vec<u64>, u32>,
+    /// children's codes of the nodes being classed, innermost last
+    stack: Vec<u64>,
+    strs: FxMap<&'a str, u32>,
+    reps: FxMap<(u32, TypeId), u32>,
+    rep: Vec<u32>,
+    /// the type `rep` was found for
+    rep_ty: Vec<TypeId>,
+    kind: FxMap<u32, SelectionKind>,
+}
+
+impl<'a, 'p> ClassBuilder<'a, 'p> {
+    fn class(&mut self, n: u32) -> u32 {
+        if self.id[n as usize] != NONE {
+            return self.id[n as usize];
+        }
+        let p = self.p;
+        if p.nodes[n as usize].first_child == NONE {
+            self.id[n as usize] = 0;
+            return 0;
+        }
+        let base = self.stack.len();
+        for c in p.children(n) {
+            let (a, b) = self.code(c);
+            self.stack.push(a);
+            self.stack.push(b);
+        }
+        let key = &self.stack[base..];
+        let id = match self.cons.get(key) {
+            Some(&id) => id,
+            None => {
+                let id = self.cons.len() as u32;
+                self.cons.insert(key.to_vec(), id);
+                id
+            }
+        };
+        self.stack.truncate(base);
+        self.id[n as usize] = id;
+        id
+    }
+
+    fn piece(&mut self, root: u32, ty: TypeId, kind: SelectionKind) -> u32 {
+        // a piece referenced again: the same answer
+        if self.rep[root as usize] != NONE && self.rep_ty[root as usize] == ty {
+            return self.rep[root as usize];
+        }
+        self.rep_ty[root as usize] = ty;
+        let id = self.class(root);
+        let rep = *self.reps.entry((id, ty)).or_insert(root);
+        self.kind.entry(rep).or_insert(kind);
+        self.rep[root as usize] = rep;
+        rep
+    }
+
+    fn text(&mut self, d: (u32, u32)) -> u64 {
+        if d.0 == d.1 {
+            return 0;
+        }
+        let t = self.p.op.text(d);
+        let next = self.strs.len() as u32;
+        *self.strs.entry(t).or_insert(next) as u64
+    }
+
+    /// A child's part of its parent's key: (a, b with the kind's tag on top)
+    fn code(&mut self, c: u32) -> (u64, u64) {
+        let p = self.p;
+        let sub = self.class(c) as u64;
+        let (tag, a, b): (u64, u64, u64) = match p.nodes[c as usize].kind {
+            SelectionKind::Root => (0, 0, 0),
+            SelectionKind::Field(fid) => (1, p.op.fields[fid as usize].field_signature as u64, sub),
+            SelectionKind::Added(nm) => (2, nm as u64, sub),
+            SelectionKind::Req(i) => (7, i as u64, sub),
+            SelectionKind::Typed(fid, t) => (
+                8,
+                (p.op.fields[fid as usize].field_signature as u64) << 24 ^ t as u64,
+                sub,
+            ),
+            SelectionKind::Inline(iid) => {
+                let inl = &p.op.inlines[iid as usize];
+                let cond = inl.cond.map_or(NONE as u64, |cs| self.text(cs));
+                (3, cond << 24 ^ self.text(inl.dirs), sub)
+            }
+            SelectionKind::On(t) => (4, t as u64, sub),
+            SelectionKind::Cond(span) => (5, self.text(span), sub),
+            SelectionKind::Not(span) => (9, self.text(span), sub),
+            SelectionKind::NoneOf(k) => (10, k as u64, sub),
+            kind => {
+                let (root, ty, _, dirs) = shared_piece(p, kind).unwrap();
+                let rep = self.piece(root, ty, kind) as u64;
+                (6, rep << 20 ^ ty as u64, self.text(dirs))
+            }
+        };
+        // b is a node id or a text id: 32 bits
+        (a, b | tag << 56)
+    }
+}
+
+/// The leaves printed in one selection, to print each only once: where each sits in the
+/// output, by its text's hash
+#[derive(Default)]
+struct Leaves(FxMap<u64, (u32, u32)>);
+
+impl Leaves {
+    /// Whether `out[start..]` repeats a leaf printed before; remembered when it doesn't. A
+    /// hash shared by two different leaves keeps the first: the second may print twice,
+    /// which is still a valid selection.
+    fn repeated(&mut self, out: &str, start: usize) -> bool {
+        use std::hash::BuildHasher;
+        let text = &out[start..];
+        let h = std::hash::BuildHasherDefault::<super::lex::Fx>::default().hash_one(text);
+        match self.0.entry(h) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let (s, e) = *e.get();
+                out[s as usize..e as usize] == *text
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((start as u32, out.len() as u32));
+                false
+            }
+        }
+    }
+}
+
+struct Printer<'a, 'p> {
+    p: &'a Plan<'p, 'p>,
+    cls: &'a Classes,
+    out: String,
+    /// uses of each shared piece (by root node) in this request
+    uses: FxMap<u32, u32>,
+    /// fragments to define: (root, type, name)
+    defs: Vec<(u32, TypeId, String)>,
+    defined: FxMap<u32, ()>,
+    /// subgraph of the request (for @fromContext arguments)
+    sg: SubgraphId,
+    /// `KeyStep`s of what's printed
+    keys: Vec<KeyStep>,
+}
+
+/// A planned piece referenced from several places: (root, type, the kind it's named after,
+/// directives). The name itself is `piece_name`'s, made only when it's printed.
+fn shared_piece(p: &Plan, kind: SelectionKind) -> Option<(u32, TypeId, SelectionKind, (u32, u32))> {
+    match kind {
+        SelectionKind::Spread(v, sid) => {
+            let var = &p.variants[v as usize];
+            Some((var.root, var.ty, kind, p.op.spreads[sid as usize].dirs))
+        }
+        SelectionKind::Shared(root, ty) => {
+            // a piece that's just one other piece (`{ ...U }`) prints as that piece
+            let mut kids = p.children(root);
+            if let (Some(only), None) = (kids.next(), kids.next()) {
+                if let Some(inner) = shared_piece(p, p.nodes[only as usize].kind) {
+                    if inner.1 == ty {
+                        return Some(inner);
+                    }
+                }
+            }
+            Some((root, ty, kind, (0, 0)))
+        }
+        SelectionKind::Unit(root, ty) => Some((root, ty, kind, (0, 0))),
+        _ => None,
+    }
+}
+
+/// The fragment name of a piece named after `kind` (`shared_piece`'s third)
+fn piece_name(p: &Plan, kind: SelectionKind) -> String {
+    match kind {
+        SelectionKind::Spread(v, _) => frag_name(p, v),
+        SelectionKind::Shared(root, _) => format!("_s{root}"),
+        SelectionKind::Unit(root, _) => format!("_u{root}"),
+        _ => unreachable!(),
+    }
+}
+
+impl<'a, 'p> Printer<'a, 'p> {
+    fn new(p: &'a Plan<'p, 'p>, cls: &'a Classes) -> Self {
+        Printer {
+            p,
+            cls,
+            out: String::new(),
+            uses: FxMap::default(),
+            defs: Vec::new(),
+            defined: FxMap::default(),
+            sg: 0,
+            keys: Vec::new(),
+        }
+    }
+
+    fn count(&mut self, n: u32) {
+        for c in self.p.children(n) {
+            match shared_piece(self.p, self.p.nodes[c as usize].kind) {
+                Some((root, ..)) => {
+                    let root = self.cls.rep[root as usize];
+                    let u = self.uses.entry(root).or_insert(0);
+                    *u += 1;
+                    if *u == 1 {
+                        self.count(root);
+                    }
+                }
+                None => self.count(c),
+            }
+        }
+    }
+
+    /// `{...}` for the children of `n`, at a position of type `ty`.
+    /// False when nothing went in it (`{}`).
+    fn set(&mut self, n: u32, ty: TypeId) -> bool {
+        self.out.push('{');
+        let start = self.out.len();
+        let mut seen = Leaves::default();
+        let mut first = true;
+        self.items(n, ty, &mut seen, &mut first);
+        if self.p.s.fold {
+            self.fold(start);
+        }
+        self.out.push('}');
+        self.out.len() > start + 1
+    }
+
+    /// `...on T` and the like over `{…}`, taken back (with the space before it) when nothing
+    /// went in: `{}` isn't valid. A type node can end up empty when what's under it comes from
+    /// other subgraphs (a `@requires` input of abstract type).
+    fn fragment_set(
+        &mut self,
+        n: u32,
+        ty: TypeId,
+        (mark, was_first, keys): (usize, bool, usize),
+        first: &mut bool,
+    ) {
+        if !self.set(n, ty) {
+            self.out.truncate(mark);
+            self.keys.truncate(keys);
+            *first = was_first;
+        }
+    }
+
+    /// `query_planner.experimental_abstract_type_folding`: the `...on T{…}` fragments written
+    /// right in the selection at `start` that ask for the same thing under the same directives, on object types that are
+    /// all of an interface's members in this subgraph, become one `...on I{…}`. Only the text
+    /// changes: the subgraph sends the same keys back.
+    fn fold(&mut self, start: usize) {
+        let s = self.p.s;
+        let text = &self.out[start..];
+        let b = text.as_bytes();
+        // (start, end, type, directives, body) of every `...on T{…}` on an object type of
+        // this subgraph
+        let mut frags: Vec<(usize, usize, TypeId, &str, &str)> = Vec::new();
+        let (mut depth, mut i) = (0i32, 0);
+        while i < b.len() {
+            match b[i] {
+                b'"' => i = crate::fast_exec::program::skip_string(b, i),
+                b'(' | b'{' | b'[' => depth += 1,
+                b')' | b'}' | b']' => depth -= 1,
+                b'.' if depth == 0 && text[i..].starts_with("...on ") => {
+                    if let Some((end, ty, dirs, body)) = self.object_fragment(text, i) {
+                        frags.push((i, end, ty, dirs, body));
+                        i = end;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut done = vec![false; frags.len()];
+        for a in 0..frags.len() {
+            if done[a] {
+                continue;
+            }
+            let group: Vec<usize> = (a..frags.len())
+                .filter(|&x| !done[x] && frags[x].3 == frags[a].3 && frags[x].4 == frags[a].4)
+                .collect();
+            if group.len() < 2 {
+                continue;
+            }
+            let mut types: Vec<TypeId> = group.iter().map(|&x| frags[x].2).collect();
+            types.sort_unstable();
+            types.dedup();
+            let Some(iface) = self.interface_of(&types, frags[a].4) else {
+                continue;
+            };
+            for (k, &x) in group.iter().enumerate() {
+                done[x] = true;
+                let (from, to, _, dirs, body) = frags[x];
+                if k == 0 {
+                    let name = s.type_name(iface);
+                    edits.push((from, to, format!("...on {name}{dirs}{body}")));
+                    continue;
+                }
+                // with the space before it
+                edits.push((from.saturating_sub(1), to, String::new()));
+            }
+        }
+        edits.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+        for (from, to, with) in edits {
+            self.out.replace_range(start + from..start + to, &with);
+        }
+    }
+
+    /// The `...on T@d{…}` at `at` of `text`, when `T` is an object type of this subgraph: its
+    /// end, `T`, the directives as written, and the `{…}`
+    fn object_fragment<'t>(
+        &self,
+        text: &'t str,
+        at: usize,
+    ) -> Option<(usize, TypeId, &'t str, &'t str)> {
+        let s = self.p.s;
+        let name_at = at + "...on ".len();
+        let name_len = text[name_at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+        let dirs_at = name_at + name_len;
+        // the body's `{` is the first one outside the directives' arguments
+        let b = text.as_bytes();
+        let (mut body_at, mut parens) = (dirs_at, 0i32);
+        while body_at < b.len() && !(b[body_at] == b'{' && parens == 0) {
+            match b[body_at] {
+                b'"' => body_at = crate::fast_exec::program::skip_string(b, body_at),
+                b'(' => parens += 1,
+                b')' => parens -= 1,
+                b'}' if parens == 0 => return None,
+                _ => {}
+            }
+            body_at += 1;
+        }
+        if body_at >= b.len() {
+            return None;
+        }
+        let close = crate::fast_exec::program::matching(&text[body_at + 1..], b'{', b'}')?;
+        let end = body_at + 1 + close + 1;
+        let ty = s.type_by_name(&text[name_at..dirs_at])?;
+        let def = s.ty(ty);
+        (def.kind == Kind::Object && def.sgs.contains(&self.sg)).then_some((
+            end,
+            ty,
+            &text[dirs_at..body_at],
+            &text[body_at..end],
+        ))
+    }
+
+    /// An interface whose members in this subgraph are exactly `types`, with every field
+    /// `body` asks for typed on it as on each of them
+    fn interface_of(&self, types: &[TypeId], body: &str) -> Option<TypeId> {
+        let (s, sg) = (self.p.s, self.sg);
+        let fields = top_fields(&body[1..body.len() - 1]);
+        (0..s.types.len() as TypeId).find(|&i| {
+            let def = s.ty(i);
+            if def.kind != Kind::Interface || !def.sgs.contains(&sg) || def.iobj.contains(&sg) {
+                return false;
+            }
+            let members = def
+                .possible
+                .iter()
+                .filter(|(_, g)| *g == sg)
+                .map(|(o, _)| *o);
+            if !members.eq(types.iter().copied()) {
+                return false;
+            }
+            fields.iter().all(|&name| {
+                if name == "__typename" {
+                    return true;
+                }
+                let Some(nm) = s.names.get(name) else {
+                    return false;
+                };
+                let Some(fi) = s.field(i, nm) else {
+                    return false;
+                };
+                types.iter().all(|&t| {
+                    s.field(t, nm).is_some_and(|fo| {
+                        same_type(s, fi, fo) && !s.sg_typed.contains_key(&(fo, sg))
+                    })
+                }) && !s.sg_typed.contains_key(&(fi, sg))
+            })
+        })
+    }
+
+    fn sep(&mut self, first: &mut bool) {
+        if !*first {
+            self.out.push(' ');
+        }
+        *first = false;
+    }
+
+    /// Prints the children of `n` into the current selection. Pieces used once
+    /// are opened in place, so identical leaves from different fragments merge.
+    fn items(&mut self, n: u32, ty: TypeId, seen: &mut Leaves, first: &mut bool) {
+        let (p, op, s) = (self.p, self.p.op, self.p.s);
+        for c in p.children(n) {
+            let kind = p.nodes[c as usize].kind;
+            let undo = (self.out.len(), *first, self.keys.len());
+            if let Some((root, fty, name, dirs)) = shared_piece(p, kind) {
+                let rep = self.cls.rep[root as usize];
+                let name = if rep == root {
+                    name
+                } else {
+                    shared_piece(p, self.cls.kind[&rep]).unwrap().2
+                };
+                let root = rep;
+                if p.nodes[root as usize].first_child == NONE {
+                    continue; // nothing in it was needed
+                }
+                let named = self.uses.get(&root).copied().unwrap_or(0) > 1;
+                if named {
+                    let name = piece_name(p, name);
+                    self.sep(first);
+                    self.out.push_str("...");
+                    self.out.push_str(&name);
+                    self.dirs(dirs);
+                    self.keys.push(KeyStep::Piece(root));
+                    if self.defined.insert(root, ()).is_none() {
+                        self.defs.push((root, fty, name));
+                    }
+                } else if dirs.0 == dirs.1 && fty == ty {
+                    self.items(root, ty, seen, first);
+                } else {
+                    self.sep(first);
+                    self.out.push_str("...on ");
+                    self.out.push_str(s.type_name(fty));
+                    self.dirs(dirs);
+                    self.fragment_set(root, fty, undo, first);
+                }
+                continue;
+            }
+            match kind {
+                SelectionKind::Root => {}
+                SelectionKind::Field(_)
+                | SelectionKind::Added(_)
+                | SelectionKind::Req(_)
+                | SelectionKind::Typed(..) => {
+                    // written straight out; a repeated leaf is taken back below
+                    let was_first = *first;
+                    let mark = self.out.len();
+                    self.sep(first);
+                    let start = self.out.len();
+                    let head = &mut self.out;
+                    let name = match kind {
+                        SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => {
+                            let f = &op.fields[fid as usize];
+                            if let SelectionKind::Typed(_, t) = kind {
+                                // `typed_alias`
+                                head.push_str(op.keys.name(f.key));
+                                head.push_str("__");
+                                head.push_str(s.type_name(t));
+                                head.push(':');
+                            } else if let Some(a) = f.alias {
+                                head.push_str(op.text(a));
+                                head.push(':');
+                            }
+                            head.push_str(op.text(f.name_span));
+                            push_min(head, op.text(f.args));
+                            if !s.ctx_args.is_empty() && ty != NONE {
+                                ctx_args(p, self.sg, ty, f.name, head);
+                            }
+                            if f.dirs.0 != f.dirs.1 {
+                                head.push(' ');
+                                push_min(head, op.text(f.dirs));
+                            }
+                            f.name
+                        }
+                        SelectionKind::Added(nm) => {
+                            head.push_str(s.names.name(nm));
+                            if !s.ctx_args.is_empty() && ty != NONE {
+                                ctx_args(p, self.sg, ty, nm, head);
+                            }
+                            nm
+                        }
+                        SelectionKind::Req(i) => {
+                            let (nm, args, tag) = &p.reqf[i as usize];
+                            let name = s.names.name(*nm);
+                            super::plan::push_req_alias(head, name, args, *tag);
+                            head.push(':');
+                            head.push_str(name);
+                            push_min(head, args);
+                            *nm
+                        }
+                        _ => unreachable!(),
+                    };
+                    if p.nodes[c as usize].first_child == NONE {
+                        if matches!(
+                            kind,
+                            SelectionKind::Added(_)
+                                | SelectionKind::Req(_)
+                                | SelectionKind::Typed(..)
+                        ) {
+                            self.keys.push(KeyStep::Leaf(c));
+                        }
+                        // same leaf twice in one selection: once is enough
+                        if seen.repeated(&self.out, start) {
+                            self.out.truncate(mark);
+                            *first = was_first;
+                        }
+                        continue;
+                    }
+                    let child = if ty == NONE {
+                        NONE
+                    } else {
+                        s.field(ty, name).map_or(NONE, |f| s.fields[f as usize].ret)
+                    };
+                    self.keys.push(KeyStep::Enter(c));
+                    self.set(c, child);
+                    // a client field with nothing added inside: no need to go in (an aliased one
+                    // goes in, the reader needs its alias)
+                    let client = matches!(kind, SelectionKind::Field(_));
+                    if client && self.keys.last() == Some(&KeyStep::Enter(c)) {
+                        self.keys.pop();
+                    } else {
+                        self.keys.push(KeyStep::Exit);
+                    }
+                }
+                SelectionKind::Inline(iid) => {
+                    let inl = &op.inlines[iid as usize];
+                    let cty = inl
+                        .cond
+                        .and_then(|cs| s.type_by_name(op.text(cs)))
+                        .unwrap_or(ty);
+                    if inl.dirs.0 == inl.dirs.1 && cty == ty {
+                        self.items(c, ty, seen, first);
+                        continue;
+                    }
+                    self.sep(first);
+                    self.out.push_str("...");
+                    if let Some(cs) = inl.cond {
+                        self.out.push_str("on ");
+                        self.out.push_str(op.text(cs));
+                    } else {
+                        self.on(ty);
+                    }
+                    self.dirs(inl.dirs);
+                    self.fragment_set(c, cty, undo, first);
+                }
+                SelectionKind::On(t) => {
+                    if t == ty {
+                        self.items(c, ty, seen, first);
+                        continue;
+                    }
+                    self.sep(first);
+                    self.out.push_str("...on ");
+                    self.out.push_str(s.type_name(t));
+                    self.fragment_set(c, t, undo, first);
+                }
+                SelectionKind::Cond(span) => {
+                    self.sep(first);
+                    self.out.push_str("...");
+                    self.on(ty);
+                    self.dirs(span);
+                    self.fragment_set(c, ty, undo, first);
+                }
+                SelectionKind::Not(span) => {
+                    self.sep(first);
+                    let t = self.p.op.text(span);
+                    let (to, rest) = match t.strip_prefix("@include") {
+                        Some(r) => (" @skip", r),
+                        None => (" @include", &t["@skip".len()..]),
+                    };
+                    self.out.push_str("...");
+                    self.on(ty);
+                    self.out.push_str(to);
+                    push_min(&mut self.out, rest);
+                    self.fragment_set(c, ty, undo, first);
+                }
+                SelectionKind::NoneOf(k) => {
+                    self.sep(first);
+                    self.out.push_str("...");
+                    self.on(ty);
+                    self.out.push_str(" @include(if:$");
+                    self.out.push_str(super::cond::none_var(self.p.op, k));
+                    self.out.push(')');
+                    self.fragment_set(c, ty, undo, first);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// `on T` for a fragment that only adds directives: some readers want every inline
+    /// fragment typed. Left out where the type isn't known.
+    fn on(&mut self, ty: TypeId) {
+        if ty != NONE {
+            self.out.push_str("on ");
+            self.out.push_str(self.p.s.type_name(ty));
+        }
+    }
+
+    fn dirs(&mut self, d: (u32, u32)) {
+        if d.0 == d.1 {
+            return;
+        }
+        let text = self.p.op.text(d);
+        if text.contains("@defer") {
+            return self.out.push_str(&no_defer(text));
+        }
+        self.out.push(' ');
+        push_min(&mut self.out, text);
+    }
+}
+
+/// Counts selected field names in operation text (aliases, args, fragment
+/// names and type conditions don't count). Fragment bodies are counted once.
+pub fn count_fields(text: &str) -> usize {
+    let mut lx = Lex::new(text);
+    let (mut paren, mut brace, mut count) = (0i32, 0i32, 0usize);
+    let mut prev = Tk::Eof;
+    let mut prev_text = "";
+    while lx.tk != Tk::Eof {
+        let (tk, t) = (lx.tk, lx.text());
+        lx.bump();
+        match tk {
+            Tk::P(b'(') => paren += 1,
+            Tk::P(b')') => paren -= 1,
+            Tk::P(b'{') if paren == 0 => brace += 1,
+            Tk::P(b'}') if paren == 0 => brace -= 1,
+            Tk::Name if paren == 0 && brace > 0 => {
+                let after_spread = prev == Tk::Spread || (prev == Tk::Name && prev_text == "on");
+                let directive = prev == Tk::P(b'@');
+                if !after_spread && !directive && lx.tk != Tk::P(b':') {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+        prev = tk;
+        prev_text = t;
+    }
+    count
+}
+
+pub fn path_string(p: &Plan, path: u32) -> String {
+    let mut s = String::new();
+    for (k, list, on) in p.paths.segments(path) {
+        if !s.is_empty() {
+            s.push('.');
+        }
+        // `|T.` keeps only objects of type T before going into the field
+        if on != NONE {
+            s.push('|');
+            s.push_str(p.s.type_name(on));
+            s.push('.');
+        }
+        s.push_str(p.key_name(k));
+        for _ in 0..list {
+            s.push_str(".@");
+        }
+    }
+    s
+}
+
+/// A field set as the representation is built from it: fields with
+/// arguments under the alias the planner selected them with.
+pub fn key_string(p: &Plan, sel: &KeySel) -> String {
+    let mut out = String::new();
+    push_key(&mut out, p, sel);
+    out
+}
+
+/// `key_string` into `out`.
+pub fn push_key(out: &mut String, p: &Plan, sel: &KeySel) {
+    let at = out.len();
+    for (i, (n, sub)) in sel.fields.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let name = p.s.names.name(*n);
+        let args = sel.fargs.get(i).map_or("", |a| a.as_str());
+        if !args.is_empty() || p.is_alias(*n) {
+            out.push_str(&p.added_key(*n, args));
+            out.push(':');
+        }
+        out.push_str(name);
+        push_min(out, args);
+        if !sub.fields.is_empty() || !sub.on.is_empty() {
+            out.push('{');
+            push_key(out, p, sub);
+            out.push('}');
+        }
+    }
+    if !sel.on.is_empty() {
+        if out.len() != at {
+            out.push(' ');
+        }
+        // under the planner's own key, like every `__typename` it adds
+        if p.is_alias(p.s.typename) {
+            out.push_str(&p.added_key(p.s.typename, ""));
+            out.push(':');
+        }
+        out.push_str("__typename");
+    }
+    for (t, sub) in &sel.on {
+        out.push_str(" ...on ");
+        out.push_str(p.s.names.name(*t));
+        out.push('{');
+        push_key(out, p, sub);
+        out.push('}');
+    }
+}
+
+/// `,"context":[{variable, path, selection}]`: the value of each variable is
+/// read at the ancestor at `path`, above each representation.
+fn ctx_json(p: &Plan, f: u32, x: &super::plan::Fetch) -> String {
+    if x.ctx.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = x
+        .ctx
+        .iter()
+        .enumerate()
+        .map(|(k, &(fd, j, anc))| {
+            let a = &p.s.ctx_args[&(fd, x.sg)][j as usize];
+            format!(
+                "{{\"variable\":{},\"path\":{},\"selection\":{}}}",
+                json_str(&p.ctx_name(f, k)),
+                json_str(&path_string(p, anc)),
+                json_str(&key_string(p, &a.sel))
+            )
+        })
+        .collect();
+    format!(",\"context\":[{}]", items.join(","))
+}
+
+/// `label:` of a `... @defer` fragment, as JSON (null if none).
+fn defer_label(p: &Plan, id: u32) -> String {
+    // an inline fragment, or a spread (tagged)
+    const SPR: u32 = 1 << 29;
+    let dirs = if id & SPR != 0 {
+        p.op.spreads[(id & !SPR) as usize].dirs
+    } else {
+        p.op.inlines[id as usize].dirs
+    };
+    let text = p.op.text(dirs);
+    let mut lx = Lex::new(text);
+    while lx.tk != Tk::Eof {
+        if lx.is("label") {
+            lx.bump();
+            lx.bump();
+            return json_str(lx.text());
+        }
+        lx.bump();
+    }
+    "null".into()
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+pub fn summary(p: &Plan) -> String {
+    if p.spots.is_empty() {
+        return "planned fully".into();
+    }
+    let mut kinds: Vec<(&str, String)> = p
+        .spots
+        .iter()
+        .map(|s| {
+            let f = if s.field == NONE {
+                ""
+            } else {
+                p.s.names.name(s.field)
+            };
+            let t = if s.ty == NONE {
+                "?"
+            } else {
+                p.s.type_name(s.ty)
+            };
+            (s.kind.as_str(), format!("{t}.{f}"))
+        })
+        .collect();
+    kinds.sort();
+    let total = kinds.len();
+    kinds.dedup();
+    let mut out = format!(
+        "needs the full planner: {total} spots ({} distinct)",
+        kinds.len()
+    );
+    for (k, at) in kinds.iter().take(20) {
+        out.push_str(&format!("\n  {k} at {at}"));
+    }
+    out
+}
+
+pub fn render(p: &Plan, reqs: &[Request], json: bool) -> String {
+    let mut out = String::new();
+    if !json {
+        return super::display::render(p, reqs);
+    }
+    out.push_str(&format!(
+        "{{\"status\":{},\"fetches\":[",
+        json_str(&summary(p))
+    ));
+    for (i, x) in p.fetches.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let reps: Vec<String> = x
+            .reps
+            .iter()
+            .flat_map(|r| {
+                let mut f = key_string(p, &p.s.ty(r.ty).keys[r.key as usize].sel);
+                for q in &r.requiring_fields {
+                    f.push(' ');
+                    f.push_str(&key_string(p, &p.s.requires[&(*q, x.sg)]));
+                }
+                r.types()
+                    .iter()
+                    .map(move |&t| format!("...on {}{{__typename {f}}}", p.s.type_name(t)))
+            })
+            .collect();
+        let keys: Vec<String> = x
+            .reps
+            .iter()
+            .flat_map(|r| {
+                r.types().iter().map(move |&t| {
+                    format!(
+                        "...on {}{{{}}}",
+                        p.s.type_name(t),
+                        key_string(p, &p.s.ty(r.ty).keys[r.key as usize].sel)
+                    )
+                })
+            })
+            .collect();
+        out.push_str(&format!(
+            "{{\"id\":{i},\"subgraph\":{},\"wave\":{},\"dependsOn\":[{}],\"kind\":\"{}\",\"path\":{},\"requires\":{},\"keys\":{}{}{}}}",
+            json_str(p.s.sg_names[x.sg as usize]),
+            x.wave,
+            std::iter::once(x.parent).chain(x.extra_dependencies.iter().copied()).filter(|&d| d != NONE).map(|d| d.to_string()).collect::<Vec<_>>().join(","),
+            if x.is_entity() { "entity" } else { "root" },
+            json_str(&path_string(p, x.path)),
+            json_str(&reps.join(" ")),
+            json_str(&keys.join(" ")),
+            ctx_json(p, i as u32, x),
+            if x.defer == NONE { String::new() } else { format!(",\"defer\":{}", x.defer) }
+        ));
+    }
+    out.push_str("],\"defers\":[");
+    out.push_str(
+        &p.defers
+            .iter()
+            .map(|d| {
+                format!(
+                    "{{\"path\":{},\"parent\":{},\"label\":{}}}",
+                    json_str(&path_string(p, d.path)),
+                    if d.parent == NONE {
+                        "null".to_string()
+                    } else {
+                        d.parent.to_string()
+                    },
+                    defer_label(p, d.inline)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    out.push_str("],\"renames\":[");
+    out.push_str(
+        &p.renames
+            .iter()
+            .map(|(a, k)| format!("[{},{}]", json_str(a), json_str(k)))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    out.push_str("],\"requests\":[");
+    for (i, r) in reqs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let aliases: Vec<String> = r
+            .aliases
+            .iter()
+            .map(|a| {
+                format!(
+                    "[{}]",
+                    a.fetches
+                        .iter()
+                        .map(|f| f.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "{{\"subgraph\":{},\"wave\":{},{}\"aliases\":[{}],\"operation\":{}}}",
+            json_str(p.s.sg_names[r.sg as usize]),
+            r.wave,
+            if r.defer == NONE {
+                String::new()
+            } else {
+                format!("\"defer\":{},", r.defer)
+            },
+            aliases.join(","),
+            json_str(&r.text)
+        ));
+    }
+    out.push_str("]}\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn top_fields_reads_names_not_aliases() {
+        assert_eq!(
+            super::top_fields(r#"id a:name(x:"b c") ...on T{z} nested{inner} __typename"#),
+            ["id", "name", "nested", "__typename"]
+        );
+    }
+}

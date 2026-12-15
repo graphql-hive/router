@@ -1,0 +1,47 @@
+---
+source: bin/router/src/query_planner/fast.rs
+expression: "show(\"../../bench/supergraph.graphql\",\n\"query ($first: Int = 2) { topProducts(first: $first) { upc inStock } }\",)"
+---
+{
+  "kind": "FetchPlan",
+  "version": 1,
+  "variables": [
+    {
+      "name": "first",
+      "type": "Int",
+      "default": "2"
+    }
+  ],
+  "fetches": [
+    {
+      "id": 0,
+      "kind": "Root",
+      "subgraph": "products",
+      "operationKind": "query",
+      "after": [],
+      "variables": [
+        "first"
+      ],
+      "operation": "query($first:Int = 2){topProducts(first:$first){upc __typename}}"
+    },
+    {
+      "id": 1,
+      "kind": "Entities",
+      "subgraph": "inventory",
+      "after": [
+        0
+      ],
+      "calls": [
+        {
+          "merge": [
+            "topProducts.@"
+          ],
+          "representations": "{...on Product{__typename upc}}",
+          "selection": "{...on Product{inStock}}"
+        }
+      ],
+      "variables": [],
+      "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on Product{inStock}}}"
+    }
+  ]
+}

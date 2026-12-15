@@ -20,7 +20,6 @@ use crate::executor::json_writer::{named_operation_parts, write_named_operation}
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
-use crate::executor::response::shaped::ResponseShape;
 use crate::executor::response::subgraph_response::SubgraphResponse;
 use crate::http_utils::compression;
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
@@ -54,7 +53,9 @@ use thread_local::ThreadLocal;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{debug, trace, warn};
 
-use crate::executor::executors::common::{sha256_hex, SubgraphExecutionRequest};
+use crate::executor::executors::common::{
+    body_query, sha256_hex, SubgraphExecutionRequest, SubgraphRequestExtensions,
+};
 use crate::executor::executors::error::SubgraphExecutorError;
 use crate::executor::utils::consts::CLOSE_BRACE;
 use crate::executor::utils::consts::COLON;
@@ -162,7 +163,7 @@ enum ApqError {
 
 enum HashOnlyResult<'a> {
     Done(SubgraphResponse<'static>),
-    Rejected(SubgraphExecutionRequest<'a>, ApqError),
+    Rejected(Box<SubgraphExecutionRequest<'a>>, ApqError),
 }
 
 /// SHA-256 of the query as sent, operation name included.
@@ -208,6 +209,48 @@ fn apq_rejection(response: &SubgraphResponse<'_>) -> Option<ApqError> {
         }
     });
     apq_error.or((!errors.is_empty()).then_some(ApqError::Failed))
+}
+
+/// `persistedQuery` added to the body's `extensions`, first, or as a new `extensions`
+fn add_persisted_query(body: &mut Vec<u8>, hash: &str) {
+    let mut member = PERSISTED_QUERY_STR.to_vec();
+    member.extend_from_slice(hash.as_bytes());
+    member.extend_from_slice(b"\"}");
+    // the existing object's opening brace, when it's in the body as written
+    let open = sonic_rs::get(&body[..], &["extensions"])
+        .ok()
+        .and_then(|ext| {
+            let raw = ext.as_raw_str();
+            let at = (raw.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
+            (at < body.len() && raw.starts_with('{')).then_some((at, raw == "{}"))
+        });
+    match open {
+        Some((at, empty)) => {
+            if !empty {
+                member.push(b',');
+            }
+            body.splice(at + 1..at + 1, member);
+        }
+        None => {
+            body.pop();
+            if body.last() != Some(&b'{') {
+                body.push(b',');
+            }
+            body.extend_from_slice(EXTENSIONS_STR);
+            body.extend_from_slice(&member);
+            body.extend_from_slice(b"}}");
+        }
+    }
+}
+
+/// `apq_rejection` for a body handed back unread, read only when it has errors
+fn body_apq_rejection(response: &SubgraphResponse<'_>) -> Option<ApqError> {
+    let bytes = response.bytes.as_ref()?;
+    if !bytes.windows(8).any(|w| w == b"\"errors\"") {
+        return None;
+    }
+    let parsed = SubgraphResponse::deserialize_from_bytes(bytes.clone(), None).ok()?;
+    apq_rejection(&parsed)
 }
 
 #[inline]
@@ -342,10 +385,26 @@ pub fn build_request_body(
     build_request_body_with_apq(execution_request, Apq::Off)
 }
 
+/// A body the caller built, with `extensions` an executor adds (a subscription's callback)
+/// merged into its own
+fn prebuilt_body(
+    body: &[u8],
+    extensions: Option<&SubgraphRequestExtensions>,
+) -> Result<Vec<u8>, SubgraphExecutorError> {
+    let mut body = body.to_vec();
+    if let Some(extensions) = extensions.filter(|e| !e.is_empty()) {
+        super::common::add_extensions(&mut body, extensions);
+    }
+    Ok(body)
+}
+
 pub fn build_request_body_with_apq(
     execution_request: &SubgraphExecutionRequest<'_>,
     apq: Apq<'_>,
 ) -> Result<Vec<u8>, SubgraphExecutorError> {
+    if let Some(body) = &execution_request.body {
+        return prebuilt_body(body, execution_request.extensions.as_ref());
+    }
     let capacity = match apq {
         // no query, so mostly the raw variables
         Apq::HashOnly(_) => {
@@ -851,7 +910,10 @@ impl HTTPSubgraphExecutor {
         SubgraphExecutorError,
     > {
         let mut execution_request: SubgraphExecutionRequest<'s> = execution_request;
-        let mut body = build_request_body_with_apq(&execution_request, apq)?;
+        let mut body = match execution_request.body.take() {
+            Some(body) => body,
+            None => build_request_body_with_apq(&execution_request, apq)?,
+        };
 
         self.header_map.iter().for_each(|(key, value)| {
             execution_request.headers.insert(key, value.clone());
@@ -864,6 +926,11 @@ impl HTTPSubgraphExecutor {
         let mut response = None;
 
         if let Some(plugin_req_state) = plugin_req_state.as_ref() {
+            // the request's `query()`, `variables()` and the rest read the body: a copy stays
+            // in it while the hooks run
+            if !plugin_req_state.plugins.is_empty() {
+                execution_request.body = Some(body.clone());
+            }
             let mut start_payload = OnSubgraphHttpRequestHookPayload {
                 subgraph_name: &self.subgraph_name,
                 endpoint: &self.endpoint,
@@ -894,6 +961,7 @@ impl HTTPSubgraphExecutor {
             // Give the ownership back to variables
             method = start_payload.method;
             execution_request = start_payload.execution_request;
+            execution_request.body = None;
             body = start_payload.body;
             deduplicate_request = start_payload.deduplicate_request;
         }
@@ -1057,10 +1125,18 @@ impl HTTPSubgraphExecutor {
             ));
         }
 
-        let response_result = response.deserialize_http_response(
-            execution_request.custom_scalar_paths,
-            execution_request.response_shape,
-        );
+        let response_result = if execution_request.unparsed_body {
+            Ok(SubgraphResponse {
+                data: Default::default(),
+                errors: None,
+                extensions: None,
+                headers: Some(response.headers.clone()),
+                bytes: Some(response.body),
+                status: Some(response.status),
+            })
+        } else {
+            response.deserialize_http_response(execution_request.custom_scalar_paths)
+        };
 
         if let Some(mut http_request_capture) = http_request_capture {
             finish_capture_from_subgraph_result(
@@ -1125,7 +1201,66 @@ impl HTTPSubgraphExecutor {
                 ..execution_request
             },
         };
-        Ok(HashOnlyResult::Rejected(retry, apq_error))
+        Ok(HashOnlyResult::Rejected(Box::new(retry), apq_error))
+    }
+
+    /// APQ for a body the caller built: the body without its query first, then, when the
+    /// subgraph doesn't know the hash, with it
+    async fn execute_body_with_apq<'a>(
+        &self,
+        mut execution_request: SubgraphExecutionRequest<'a>,
+        timeout: Option<Duration>,
+        plugin_req_state: Option<&'a PluginRequestState<'a>>,
+    ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
+        let body = execution_request.body.take().unwrap_or_default();
+        let Some((query_end, query)) = body_query(&body) else {
+            execution_request.body = Some(body);
+            return self
+                .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
+                .await
+                .map(|(response, ..)| response);
+        };
+        // ponytail: hashed per request, a plan's hash could be kept with its request text
+        let hash = sha256_hex([query.as_str()]);
+        // `{"query":"…",` dropped: what's after the query's comma, or `{}` with nothing else
+        let mut hash_only = Vec::with_capacity(body.len() + 100);
+        hash_only.push(b'{');
+        match body.get(query_end) {
+            Some(b',') => hash_only.extend_from_slice(&body[query_end + 1..]),
+            _ => hash_only.push(b'}'),
+        }
+        add_persisted_query(&mut hash_only, &hash);
+
+        let started = Instant::now();
+        let is_query = execution_request.is_query;
+        let mut retry = execution_request.clone();
+        execution_request.body = Some(hash_only);
+        let (response, _, answered_by_plugin) = self
+            .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
+            .await?;
+        let apq_error = match body_apq_rejection(&response) {
+            // a plugin's answer is final
+            _ if answered_by_plugin => None,
+            // only an APQ error proves a mutation didn't run
+            Some(ApqError::Failed) if !is_query => None,
+            apq_error => apq_error,
+        };
+        let Some(apq_error) = apq_error else {
+            return Ok(response);
+        };
+        if apq_error == ApqError::NotSupported {
+            self.turn_apq_off();
+        }
+        let mut body = body;
+        if apq_error == ApqError::NotFound {
+            add_persisted_query(&mut body, &hash);
+        }
+        retry.body = Some(body);
+        // both attempts share one timeout
+        let timeout = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
+        self.attempt(retry, timeout, plugin_req_state, Apq::Off)
+            .await
+            .map(|(response, ..)| response)
     }
 
     fn turn_apq_off(&self) {
@@ -1156,7 +1291,12 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
         timeout: Option<Duration>,
         plugin_req_state: Option<&'a PluginRequestState<'a>>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
-        if !self.apq.should_send_hash() {
+        if execution_request.body.is_some() && self.apq.should_send_hash() {
+            return self
+                .execute_body_with_apq(execution_request, timeout, plugin_req_state)
+                .await;
+        }
+        if !self.apq.should_send_hash() || execution_request.body.is_some() {
             return self
                 .attempt(execution_request, timeout, plugin_req_state, Apq::Off)
                 .await
@@ -1171,7 +1311,7 @@ impl SubgraphExecutor for HTTPSubgraphExecutor {
         {
             HashOnlyResult::Done(response) => return Ok(response),
             HashOnlyResult::Rejected(execution_request, apq_error) => {
-                (execution_request, apq_error)
+                (*execution_request, apq_error)
             }
         };
 
@@ -1382,13 +1522,22 @@ fn finish_capture_from_subgraph_result(
     transport_duration: Duration,
     response_result: &Result<SubgraphResponse<'_>, SubgraphExecutorError>,
 ) {
+    if capture.get().is_none() {
+        return;
+    }
     let error_code = response_result.as_ref().err().map(|err| err.error_code());
-    let graphql_response_status = if response_result.as_ref().is_ok_and(|response| {
-        response
-            .errors
+    // a body read later (`unparsed_body`) is looked into for `errors` here
+    let ok =
+        response_result
             .as_ref()
-            .is_none_or(|errors| errors.is_empty())
-    }) {
+            .is_ok_and(|response| match (&response.errors, &response.bytes) {
+                (Some(errors), _) => errors.is_empty(),
+                (None, Some(body)) => {
+                    !crate::executor::response::subgraph_response::has_errors(body)
+                }
+                (None, None) => true,
+            });
+    let graphql_response_status = if ok {
         GraphQLResponseStatus::Ok
     } else {
         GraphQLResponseStatus::Error
@@ -1465,25 +1614,19 @@ impl SubgraphHttpResponse {
     fn deserialize_http_response(
         self,
         custom_scalar_paths: Option<&CustomScalarPaths>,
-        response_shape: Option<&ResponseShape>,
     ) -> Result<SubgraphResponse<'static>, SubgraphExecutorError> {
-        match response_shape {
-            Some(shape) => {
-                SubgraphResponse::deserialize_with_shape(self.body, shape, custom_scalar_paths)
-            }
-            None => SubgraphResponse::deserialize_from_bytes(self.body, custom_scalar_paths),
-        }
-        .map(|mut resp: SubgraphResponse| {
-            resp.headers = Some(self.headers.clone());
-            resp.status = Some(self.status);
-            resp
-        })
-        .map_err(|e| match e {
-            SubgraphExecutorError::ResponseDeserializationFailure(err, _) => {
-                SubgraphExecutorError::ResponseDeserializationFailure(err, Some(self.headers))
-            }
-            other => other,
-        })
+        SubgraphResponse::deserialize_from_bytes(self.body, custom_scalar_paths)
+            .map(|mut resp: SubgraphResponse| {
+                resp.headers = Some(self.headers.clone());
+                resp.status = Some(self.status);
+                resp
+            })
+            .map_err(|e| match e {
+                SubgraphExecutorError::ResponseDeserializationFailure(err, _) => {
+                    SubgraphExecutorError::ResponseDeserializationFailure(err, Some(self.headers))
+                }
+                other => other,
+            })
     }
 }
 
@@ -1871,10 +2014,11 @@ mod tests {
             raw_variable_values: None,
             extensions: None,
             custom_scalar_paths: None,
-            response_shape: None,
             connection_fingerprint: None,
             query_hash: None,
             is_query: false,
+            body: None,
+            unparsed_body: false,
         };
 
         let body = build_request_body(&execution_request).expect("request body should serialize");
@@ -1905,10 +2049,11 @@ mod tests {
             raw_variable_values: None,
             extensions: None,
             custom_scalar_paths: None,
-            response_shape: None,
             connection_fingerprint: None,
             query_hash: None,
             is_query: false,
+            body: None,
+            unparsed_body: false,
         };
         let hash = query_hash(&execution_request);
 
@@ -1933,6 +2078,35 @@ mod tests {
                 "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } },
             })
         );
+    }
+
+    #[test]
+    fn persisted_query_goes_into_a_built_body() {
+        use super::add_persisted_query;
+        use crate::executor::executors::common::body_query;
+        let body = br#"{"query":"{a(s:\"x\")}","variables":{"v":1}}"#.to_vec();
+        let (end, text) = body_query(&body).unwrap();
+        assert_eq!(text, r#"{a(s:"x")}"#);
+        assert_eq!(&body[end..], br#","variables":{"v":1}}"#);
+
+        let mut with_hash = body.clone();
+        add_persisted_query(&mut with_hash, "h");
+        let json: serde_json::Value = serde_json::from_slice(&with_hash).unwrap();
+        assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
+
+        // a body that's only the query
+        let mut bare = b"{}".to_vec();
+        add_persisted_query(&mut bare, "h");
+        let json: serde_json::Value = serde_json::from_slice(&bare).unwrap();
+        assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
+
+        // claims already there stay
+        let mut jwt =
+            br#"{"query":"{a}","variables":{},"extensions":{"jwt":{"sub":"1"}}}"#.to_vec();
+        add_persisted_query(&mut jwt, "h");
+        let json: serde_json::Value = serde_json::from_slice(&jwt).unwrap();
+        assert_eq!(json["extensions"]["persistedQuery"]["sha256Hash"], "h");
+        assert_eq!(json["extensions"]["jwt"]["sub"], "1");
     }
 
     #[test]
@@ -2012,10 +2186,11 @@ mod tests {
                     raw_variable_values: None,
                     extensions: None,
                     custom_scalar_paths: None,
-                    response_shape: None,
                     connection_fingerprint: None,
                     query_hash: None,
                     is_query: false,
+                    body: None,
+                    unparsed_body: false,
                 };
                 build_request_body(&execution_request).expect("request body should serialize")
             })

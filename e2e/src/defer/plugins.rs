@@ -42,6 +42,10 @@ impl RouterPlugin for DeferHooksPlugin {
         payload.on_end(|mut end_payload: OnExecuteEndHookPayload<'exec>| {
             let has_next = end_payload.has_next;
             end_payload.add_extension("has_next", has_next);
+            if let Some(cost) = &end_payload.demand_control_cost {
+                let estimated = cost.estimated;
+                end_payload.add_extension("estimated", estimated);
+            }
             end_payload.proceed()
         })
     }
@@ -88,6 +92,46 @@ async fn hooks_run_for_deferred_operations() {
     assert!(body.contains(r#""extensions":{"has_next":true}"#), "{body}");
     // the deferred `reviews` fetch went through the subgraph hook too
     assert_eq!(SUBGRAPH_CALLS.load(Ordering::Relaxed), 2, "{body}");
+}
+
+/// With demand control on, the end hook of a deferred operation gets the cost too
+#[ntex::test]
+async fn end_hook_gets_the_cost_with_defer() {
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            defer:
+                enabled: true
+            demand_control:
+                enabled: true
+                operation_cost:
+                  max: 1000
+                  mode: measure
+                subgraphs_budget:
+                  mode: measure
+            plugins:
+                test_defer_hooks:
+                    enabled: true
+            "#,
+        )
+        .register_plugin::<DeferHooksPlugin>()
+        .build()
+        .start()
+        .await;
+    let setup = Setup { subgraphs, router };
+    let (_, body) = setup
+        .send_raw(
+            "{ topProducts(first: 1) { upc ... @defer { reviews { body } } } }",
+            None,
+            "multipart/mixed",
+        )
+        .await;
+    assert!(body.contains(r#""estimated":"#), "{body}");
 }
 
 /// Answers any GraphQL error with a 500
@@ -398,4 +442,179 @@ async fn a_plugin_response_is_not_a_part() {
         response,
         "403 Forbidden\napplication/json\n{\"message\":\"forbidden\"}"
     );
+}
+
+/// Reads and changes the primary part's data in the end hook: the first product goes null (its
+/// deferred part with it), the second one's `name` changes, and it says which objects it saw.
+#[derive(Default)]
+struct EditPrimaryPlugin;
+
+#[hive_router::async_trait]
+impl RouterPlugin for EditPrimaryPlugin {
+    type Config = ();
+
+    fn plugin_name() -> &'static str {
+        "test_edit_primary"
+    }
+
+    fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+        payload.initialize_plugin_with_defaults()
+    }
+
+    async fn on_execute<'exec>(
+        &'exec self,
+        payload: OnExecuteStartHookPayload<'exec>,
+    ) -> OnExecuteStartHookResult<'exec> {
+        payload.on_end(|mut end_payload: OnExecuteEndHookPayload<'exec>| {
+            let mut seen = Vec::new();
+            end_payload.data.walk_objects(|object| {
+                seen.push(object.type_name().to_string());
+            });
+            let mut root = end_payload.data.root_mut().unwrap();
+            let mut top = root.field_mut("topProducts").unwrap();
+            let mut list = top.as_list_mut().unwrap();
+            list.item_mut(0)
+                .unwrap()
+                .set_null_with_error("first product hidden");
+            let mut second = list.item_mut(1).unwrap();
+            let mut product = second.as_object_mut().unwrap();
+            product.field_mut("name").unwrap().set("renamed").unwrap();
+            end_payload.add_extension("seen", seen);
+            end_payload.proceed()
+        })
+    }
+}
+
+/// The end hook reads the run like on a request without `@defer`, and its changes go out: in
+/// the primary part, and in what comes after (no part for the product it nulled)
+#[ntex::test]
+async fn end_hooks_change_the_primary_part() {
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            defer:
+                enabled: true
+            plugins:
+                test_edit_primary:
+                    enabled: true
+            "#,
+        )
+        .register_plugin::<EditPrimaryPlugin>()
+        .build()
+        .start()
+        .await;
+    let setup = Setup { subgraphs, router };
+    let (_, body) = setup
+        .send_raw(
+            "{ topProducts(first: 2) { upc name ... @defer { reviews { body } } } }",
+            None,
+            "multipart/mixed",
+        )
+        .await;
+    let parts = super::multipart_parts(&body);
+    assert_eq!(parts.len(), 2, "{body}");
+    let primary = &parts[0];
+    // the deferred `reviews` aren't there yet, plugins see the primary part
+    assert_eq!(
+        primary["extensions"]["seen"],
+        serde_json::json!(["Query", "Product", "Product"]),
+        "{body}"
+    );
+    assert_eq!(
+        primary["data"]["topProducts"][0],
+        serde_json::Value::Null,
+        "{body}"
+    );
+    assert_eq!(
+        primary["data"]["topProducts"][1]["name"], "renamed",
+        "{body}"
+    );
+    assert_eq!(
+        primary["errors"][0]["message"], "first product hidden",
+        "{body}"
+    );
+    assert_eq!(
+        primary["errors"][0]["path"],
+        serde_json::json!(["topProducts", 0]),
+        "{body}"
+    );
+    // one part pending, for the product still there
+    assert_eq!(
+        primary["pending"],
+        serde_json::json!([{ "id": "0", "path": ["topProducts", 1] }]),
+        "{body}"
+    );
+    let later = &parts[1];
+    assert_eq!(later["incremental"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(later["incremental"][0]["id"], "0", "{body}");
+    assert!(
+        later["incremental"][0]["data"]["reviews"].is_array(),
+        "{body}"
+    );
+    assert_eq!(
+        later["completed"],
+        serde_json::json!([{ "id": "0" }]),
+        "{body}"
+    );
+    assert_eq!(later["hasNext"], false, "{body}");
+}
+
+/// With plugins, the run leaves masking to after their hooks. A timeout ends the response
+/// without them, and the error the deferred part already has is masked all the same.
+#[ntex::test]
+async fn timeout_masks_the_errors_of_the_deferred_parts_with_plugins() {
+    let subgraphs = TestSubgraphs::builder()
+        .with_on_request(|req| {
+            (req.path == "/reviews").then(|| {
+                crate::testkit::ResponseLike::new(
+                    http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"_entities":[{"reviews":null}]},"errors":[{"message":"secret","path":["_entities",0,"reviews"]}]}"#
+                            .to_string(),
+                    ),
+                    crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                )
+            })
+        })
+        .with_path_delay("/inventory", std::time::Duration::from_millis(3000))
+        .build()
+        .start()
+        .await;
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(
+            r#"
+            supergraph:
+                source: file
+                path: supergraph.graphql
+            defer:
+                enabled: true
+            traffic_shaping:
+                router:
+                    request_timeout: 1s
+            plugins:
+                test_error_status:
+                    enabled: true
+            "#,
+        )
+        .register_plugin::<ErrorStatusPlugin>()
+        .build()
+        .start()
+        .await;
+    let setup = Setup { subgraphs, router };
+    let raw = setup
+        .raw(
+            "{ topProducts(first: 1) { upc ... @defer { inStock reviews { body } } } }",
+            None,
+            Some("multipart/mixed"),
+        )
+        .await;
+    assert!(raw.contains("GATEWAY_TIMEOUT"), "{raw}");
+    assert!(raw.contains("Unexpected error"), "{raw}");
+    assert!(!raw.contains("secret"), "{raw}");
 }

@@ -1,9 +1,12 @@
+use std::borrow::Cow;
+
 use ahash::HashMap;
 
-use crate::query_planner::{
-    ast::selection_item::SelectionItem, federation_spec::FederationRules,
-    state::supergraph_state::SupergraphState,
+use crate::query_planner::federation_spec::{
+    directives::{FederationDirective, JoinTypeDirective},
+    FederationRules,
 };
+use crate::sdl::Document;
 
 /// The top-level fields of one resolvable `@key`, without `__typename`: `id` and `org` for
 /// `@key(fields: "id org { id }")`. The subgraph can't find an entity by this key without all of
@@ -21,40 +24,31 @@ pub type KeysByType = HashMap<String, TypeKeys>;
 pub struct EntityKeys(HashMap<String, KeysByType>);
 
 impl EntityKeys {
-    pub fn new(supergraph: &SupergraphState) -> Self {
-        let mut subgraphs: HashMap<String, KeysByType> = HashMap::default();
-        for (type_name, definition) in &supergraph.definitions {
-            for join_type in definition.join_types() {
+    /// `subgraphs`: subgraph id -> name, as `SupergraphState` reads them
+    pub fn new(document: &Document<'_>, subgraphs: &HashMap<&str, Cow<'_, str>>) -> Self {
+        let mut keys: HashMap<String, KeysByType> = HashMap::default();
+        for ty in document.type_defs() {
+            for directive in ty.dirs.iter().filter(|d| JoinTypeDirective::is(d)) {
+                let join_type = JoinTypeDirective::parse(directive);
                 let (true, Some(key)) = (join_type.resolvable, &join_type.key) else {
                     continue;
                 };
-                let Some(subgraph) = supergraph.known_subgraphs.get(&join_type.graph_id) else {
+                let Some(subgraph) = subgraphs.get(join_type.graph_id) else {
                     continue;
                 };
-                let selection =
-                    FederationRules::parse_key(supergraph, &join_type.graph_id, type_name, key);
-                let fields = selection
-                    .selection_set
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        SelectionItem::Field(field) if !field.is_typename() => {
-                            Some(field.name.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect();
-
-                subgraphs
-                    .entry(subgraph.clone())
+                // a key is plain fields, as written: no fragments, aliases or directives
+                let Some(fields) = FederationRules::field_set_names(key) else {
+                    continue;
+                };
+                keys.entry(subgraph.to_string())
                     .or_default()
-                    .entry(type_name.clone())
+                    .entry(ty.name.to_string())
                     .or_default()
                     .push(fields);
             }
         }
 
-        Self(subgraphs)
+        Self(keys)
     }
 
     /// The keys of each entity type in `subgraph`.
@@ -68,9 +62,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{EntityKeys, TypeKeys};
-    use crate::query_planner::{
-        state::supergraph_state::SupergraphState, utils::parsing::parse_schema,
-    };
+    use crate::query_planner::state::supergraph_state::SupergraphState;
+    use crate::sdl::parse as parse_schema;
 
     /// The keys of `type_name` in `subgraph`, each with its fields sorted.
     fn keys_of<'a>(keys: &'a EntityKeys, subgraph: &str, type_name: &str) -> Vec<Vec<&'a str>> {
@@ -97,7 +90,7 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("fixture/tests/keys-mashup.supergraph.graphql");
         let sdl = std::fs::read_to_string(path).expect("fixture should be readable");
-        let supergraph = SupergraphState::new(&parse_schema(&sdl));
+        let supergraph = SupergraphState::new(&parse_schema(&sdl).unwrap());
         let keys = &supergraph.entity_keys;
 
         assert_eq!(keys_of(keys, "a", "A"), [["id"]]);
@@ -130,7 +123,8 @@ mod tests {
               petCount: Int @join__field(graph: PETSEARCH)
             }
             "#,
-        );
+        )
+        .unwrap();
         let supergraph = SupergraphState::new(&schema);
         let keys = &supergraph.entity_keys;
 

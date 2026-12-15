@@ -43,15 +43,11 @@ name = "qp_benches"
 harness = false
 
 [[bench]]
-name = "graph_benches"
+name = "pipeline"
 harness = false
 
 [[bench]]
 name = "supergraph_benches"
-harness = false
-
-[[bench]]
-name = "executor_benches"
 harness = false
 
 [[bench]]
@@ -65,7 +61,7 @@ harness = false
 
 [dependencies]
 hive-console-sdk = { path = "../../lib/hive-console-sdk", version = "0.3.24" }
-graphql-tools =  { path = "../../lib/graphql-tools", version = "0.5.15" }
+graphql-tools = { path = "../../lib/graphql-tools", version = "0.5.15" }
 
 tokio = { workspace = true }
 futures = { workspace = true }
@@ -151,7 +147,6 @@ bytes = { workspace = true }
 object_store = { workspace = true }
 
 # query-planner
-petgraph = "0.8.2"
 bitflags = "2.12.1"
 rustc-hash = "2.1.1"
 
@@ -160,6 +155,7 @@ hyperlocal = "0.9.1"
 brotli = "9.0.0"
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] } # Use zlib-rs for performance
 zstd = "0.14.0"
+hickory-resolver = "0.26"
 hyper-util = { version = "0.1.16", features = [
   "client",
   "client-legacy",
@@ -226,8 +222,6 @@ libc = "0.2.189"
 criterion = { workspace = true }
 insta = { workspace = true }
 mockito = { workspace = true }
-tracing-tree = { workspace = true }
 subgraphs = { path = "../../bench/subgraphs" }
-graphql-differential = { path = "../differential" }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

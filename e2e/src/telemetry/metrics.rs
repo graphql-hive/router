@@ -665,6 +665,61 @@ async fn test_otlp_http_client_semconv_metrics_for_subgraph_request() {
     );
 }
 
+/// A subgraph answering with GraphQL errors is an error response in the HTTP client metrics.
+#[ntex::test]
+async fn test_otlp_http_client_graphql_errors_set_error_status() {
+    let supergraph_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/issues/supergraph.non-null-root-field.graphql");
+
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.http_metrics_endpoint();
+
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {}
+
+          telemetry:
+            metrics:
+              exporters:
+                - kind: otlp
+                  endpoint: {}
+                  protocol: http
+                  interval: 30ms
+                  max_export_timeout: 2s
+                  temporality: cumulative
+      "#,
+            supergraph_path.to_str().unwrap(),
+            otlp_endpoint
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+
+    router
+        .send_graphql_request("{ nullableFieldThatErrors }", None, None)
+        .await;
+
+    wait_for_metrics_export().await;
+
+    let metrics = otlp_collector.metrics_view().await;
+    let attrs = [
+        (labels::HTTP_REQUEST_METHOD, "POST"),
+        (
+            labels::GRAPHQL_RESPONSE_STATUS,
+            values::GraphQLResponseStatus::Error.as_str(),
+        ),
+    ];
+    assert_histogram_count(&metrics, names::HTTP_CLIENT_REQUEST_DURATION, &attrs, 1);
+}
+
 /// Ensures every declared metric exposes its expected attribute keys on a non-happy path.
 ///
 /// We intentionally use a path where error labels may appear to validate the full catalog shape.
@@ -2016,5 +2071,85 @@ async fn test_otlp_http_metrics_wait_for_the_last_deferred_part() {
         size,
         body.len() as f64,
         "the body size should count every part"
+    );
+    // the deferred part's error is counted by its code
+    assert!(
+        metrics.has_counter(
+            names::GRAPHQL_ERRORS_TOTAL,
+            &[(labels::CODE, "SUBREQUEST_MALFORMED_RESPONSE")]
+        ),
+        "the deferred part's error should be in the error metrics, body: {body}"
+    );
+}
+
+/// Masking is for the client: the error metric counts a subgraph error by the code it came
+/// with, also when masking takes the code out of the response
+#[ntex::test]
+async fn test_otlp_graphql_errors_total_counts_codes_before_masking() {
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.http_metrics_endpoint();
+    let subgraphs = TestSubgraphs::builder()
+        .with_on_request(|req| {
+            (req.path == "/inventory").then(|| {
+                crate::testkit::ResponseLike::new(
+                    axum::http::StatusCode::OK,
+                    Some(
+                        r#"{"data":{"_entities":[{"inStock":null}]},"errors":[{"message":"down","path":["_entities",0,"inStock"],"extensions":{"code":"INVENTORY_DOWN"}}]}"#
+                            .to_string(),
+                    ),
+                    crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+                )
+            })
+        })
+        .build()
+        .start()
+        .await;
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {}
+          error_masking:
+            all:
+              extensions:
+                mode: deny
+                keys: [code]
+          telemetry:
+            metrics:
+              exporters:
+                - kind: otlp
+                  endpoint: {}
+                  protocol: http
+                  interval: 30ms
+                  max_export_timeout: 2s
+      "#,
+            supergraph_path.to_str().unwrap(),
+            otlp_endpoint
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+
+    let body = router
+        .send_graphql_request("{ topProducts(first: 1) { upc inStock } }", None, None)
+        .await
+        .string_body()
+        .await;
+    assert!(body.contains("inStock"), "{body}");
+    assert!(!body.contains("INVENTORY_DOWN"), "{body}");
+
+    wait_for_metrics_export().await;
+    let metrics = otlp_collector.metrics_view().await;
+    assert_counter_eq(
+        &metrics,
+        names::GRAPHQL_ERRORS_TOTAL,
+        &[(labels::CODE, "INVENTORY_DOWN")],
+        1.0,
     );
 }

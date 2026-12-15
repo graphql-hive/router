@@ -1,0 +1,39 @@
+---
+source: bin/router/src/query_planner/fast.rs
+expression: "show(\"../../e2e/supergraph.graphql\",\n\"subscription { reviewAdded { body product { name } } }\",)"
+---
+{
+  "kind": "FetchPlan",
+  "version": 1,
+  "variables": [],
+  "fetches": [
+    {
+      "id": 0,
+      "kind": "Root",
+      "subgraph": "reviews",
+      "operationKind": "subscription",
+      "after": [],
+      "variables": [],
+      "operation": "subscription{reviewAdded{body product{__typename upc}}}"
+    },
+    {
+      "id": 1,
+      "kind": "Entities",
+      "subgraph": "products",
+      "after": [
+        0
+      ],
+      "calls": [
+        {
+          "merge": [
+            "reviewAdded.product"
+          ],
+          "representations": "{...on Product{__typename upc}}",
+          "selection": "{...on Product{name}}"
+        }
+      ],
+      "variables": [],
+      "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}}"
+    }
+  ]
+}

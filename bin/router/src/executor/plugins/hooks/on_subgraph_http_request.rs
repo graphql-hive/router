@@ -44,6 +44,14 @@ pub struct OnSubgraphHttpRequestHookPayload<'exec> {
     pub request_context: RequestContextApi,
 }
 
+impl OnSubgraphHttpRequestHookPayload<'_> {
+    /// The variables in `body`, the one that goes out. Parsed on every call, keep the result if
+    /// you need it more than once
+    pub fn variables(&self) -> std::collections::HashMap<String, sonic_rs::Value> {
+        crate::executor::executors::common::body_variables(&self.body)
+    }
+}
+
 impl<'exec> StartHookPayload<OnSubgraphHttpResponseHookPayload<'exec>, SubgraphHttpResponse>
     for OnSubgraphHttpRequestHookPayload<'exec>
 {

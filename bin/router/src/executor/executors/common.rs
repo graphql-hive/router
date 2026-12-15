@@ -6,7 +6,6 @@ use std::{
 
 use aws_lc_rs::digest;
 
-use crate::executor::response::shaped::ResponseShape;
 use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -90,23 +89,26 @@ impl InboundRequestFingerprint {
     }
 }
 
+/// A request to a subgraph. Plugins read what it sends with `query()`, `variables()`,
+/// `operation_name()`, `extensions()` and `body()`; they can change the headers, the operation
+/// name (`set_operation_name`) and add extensions (`add_request_extensions_field`), not the
+/// query, the variables or the body.
 #[derive(Clone)]
 pub struct SubgraphExecutionRequest<'a> {
     /// Holds the query string to be executed.
     /// The query string contains an anonymous GraphQL document.
     /// The name is during execution at `document_name_write_pos` position in the query string.
-    pub query: &'a str,
+    pub(crate) query: &'a str,
     pub document_name_write_pos: usize,
     pub dedupe: bool,
-    pub operation_name: Option<String>,
+    pub(crate) operation_name: Option<String>,
     // TODO: variables could be stringified before even executing the request
-    pub variables: Option<HashMap<&'a str, &'a sonic_rs::Value>>,
+    pub(crate) variables: Option<HashMap<&'a str, &'a sonic_rs::Value>>,
     pub headers: HeaderMap,
-    pub raw_variable_values: Option<Vec<(&'a str, Vec<u8>)>>,
-    pub extensions: Option<SubgraphRequestExtensions>,
+    pub(crate) raw_variable_values: Option<Vec<(&'a str, Vec<u8>)>>,
+    pub(crate) extensions: Option<SubgraphRequestExtensions>,
     pub custom_scalar_paths: Option<&'a CustomScalarPaths>,
     /// The fields the response has, to read it faster
-    pub response_shape: Option<&'a ResponseShape>,
     /// Identifies an existing pooled connection that may execute this request.
     ///
     /// `None` disables pooled lookup and preserves the request's normal transport behavior.
@@ -115,6 +117,10 @@ pub struct SubgraphExecutionRequest<'a> {
     pub query_hash: Option<(&'a str, &'a QueryHash)>,
     /// Only a query is sent again after an error, a mutation may have run already.
     pub is_query: bool,
+    /// A body the caller built (the fast pipeline): sent as it is, without APQ
+    pub(crate) body: Option<Vec<u8>>,
+    /// Hand the response body back unread, in `SubgraphResponse::bytes`
+    pub unparsed_body: bool,
 }
 
 /// SHA-256 (hex) of a plan's query, computed on first use.
@@ -148,9 +154,290 @@ fn sha256_hex_bytes<'a>(parts: impl IntoIterator<Item = &'a str>) -> [u8; 64] {
 }
 
 impl SubgraphExecutionRequest<'_> {
+    /// The operation text, read from the prebuilt body when there is one
+    pub fn query(&self) -> std::borrow::Cow<'_, str> {
+        match &self.body {
+            Some(body) if self.query.is_empty() => body_query(body)
+                .map(|(_, query)| query.into())
+                .unwrap_or_default(),
+            _ => self.query.into(),
+        }
+    }
+
+    /// The variables sent with the operation, read from the prebuilt body when there is one.
+    /// Parsed on every call, keep the result if you need it more than once.
+    pub fn variables(&self) -> HashMap<String, Value> {
+        if let Some(body) = &self.body {
+            return body_variables(body);
+        }
+        let mut variables: HashMap<String, Value> = self
+            .variables
+            .iter()
+            .flatten()
+            .map(|(name, value)| (name.to_string(), (*value).clone()))
+            .collect();
+        for (name, json) in self.raw_variable_values.iter().flatten() {
+            if let Ok(value) = sonic_rs::from_slice(json) {
+                variables.insert(name.to_string(), value);
+            }
+        }
+        variables
+    }
+
+    /// The operation's name, read from the prebuilt body when there is one
+    pub fn operation_name(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(name) = &self.operation_name {
+            return Some(name.as_str().into());
+        }
+        use sonic_rs::JsonValueTrait;
+        let body = self.body.as_ref()?;
+        let name = sonic_rs::get(body.as_slice(), &["operationName"]).ok()?;
+        name.as_str().map(|n| n.to_string().into())
+    }
+
+    /// Renames the operation: `operationName` and the name in the query text
+    pub fn set_operation_name(&mut self, name: impl Into<String>) {
+        self.operation_name = Some(name.into());
+    }
+
+    /// The extensions sent with the operation: the prebuilt body's and the ones plugins added.
+    /// Parsed on every call, keep the result if you need it more than once.
+    pub fn extensions(&self) -> HashMap<String, Value> {
+        let mut all: HashMap<String, Value> = self
+            .body
+            .as_ref()
+            .and_then(|body| sonic_rs::get(body.as_slice(), &["extensions"]).ok())
+            .and_then(|v| sonic_rs::from_str(v.as_raw_str()).ok())
+            .unwrap_or_default();
+        for (name, value) in self.extensions.iter().flatten() {
+            all.insert(name.clone(), value.clone());
+        }
+        all
+    }
+
+    /// The request body as it was built, when it was built ahead of time (JSON)
+    pub fn body(&self) -> Option<&[u8]> {
+        self.body.as_deref()
+    }
+
+    /// The `operationName` and `extensions` a plugin set go into the prebuilt body, spliced in
+    /// as bytes: the rest of the body (the variables) goes out as it was written. Taken out of
+    /// the request after, so nothing adds them again.
+    pub(crate) fn write_plugin_fields_into_body(&mut self) {
+        let Some(body) = self.body.as_mut() else {
+            return;
+        };
+        if let Some(name) = self.operation_name.take() {
+            name_body(body, &name);
+        }
+        if let Some(extensions) = self.extensions.take().filter(|e| !e.is_empty()) {
+            add_extensions(body, &extensions);
+        }
+    }
+
     pub fn add_request_extensions_field(&mut self, key: String, value: Value) {
         self.extensions
             .get_or_insert_with(HashMap::new)
             .insert(key, value);
+    }
+}
+
+/// `text` with its operation called `name`: `{…}` becomes `query name {…}`, a keyword gets
+/// the name after it, in place of the one it has
+fn name_operation(text: &str, name: &str) -> String {
+    let keyword = ["query", "mutation", "subscription"]
+        .into_iter()
+        .find(|k| text.starts_with(k) && !text[k.len()..].starts_with(is_name_char));
+    let (keyword, rest) = match keyword {
+        Some(k) => (k, text[k.len()..].trim_start()),
+        None => ("query", text),
+    };
+    // the name it had, if any
+    let rest = rest.trim_start_matches(is_name_char).trim_start();
+    format!("{keyword} {name}{rest}")
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// `{"query":"<text>"[,"operationName":"<name>"],…}` with its operation called `name`: the text
+/// and `operationName`, the rest as it is
+fn name_body(body: &mut Vec<u8>, name: &str) {
+    let Some((end, text)) = body_query(body) else {
+        return;
+    };
+    let mut rest = &body[end..];
+    // a name it already has goes
+    if let Some(after) = rest.strip_prefix(b",\"operationName\":\"") {
+        let mut i = 0;
+        while i < after.len() && after[i] != b'"' {
+            i += if after[i] == b'\\' { 2 } else { 1 };
+        }
+        rest = after.get(i + 1..).unwrap_or_default();
+    }
+    let json_string = crate::fast_exec::program::json_string;
+    let mut named = Vec::with_capacity(body.len() + 2 * name.len() + 32);
+    named.extend_from_slice(b"{\"query\":");
+    json_string(&mut named, &name_operation(&text, name));
+    named.extend_from_slice(b",\"operationName\":");
+    json_string(&mut named, name);
+    named.extend_from_slice(rest);
+    *body = named;
+}
+
+/// `extensions` added to a JSON object body: merged into the top-level `extensions` it has
+/// (only that object is parsed and written again), else appended before its last brace. The
+/// router writes `extensions` last, so the one that's followed by just the closing brace is it.
+pub(crate) fn add_extensions(body: &mut Vec<u8>, extensions: &SubgraphRequestExtensions) {
+    const KEY: &[u8] = b",\"extensions\":";
+    if body.last() != Some(&b'}') {
+        return;
+    }
+    let last = body.len() - 1;
+    // a key inside the variables isn't followed by just the body's closing brace, so it
+    // doesn't parse as one object up to there
+    let existing = memchr::memmem::rfind(body, KEY).and_then(|at| {
+        let start = at + KEY.len();
+        let has = sonic_rs::from_slice::<SubgraphRequestExtensions>(&body[start..last]).ok()?;
+        Some((start, has))
+    });
+    let (at, mut members) = match existing {
+        Some((start, has)) => (start, has),
+        None => (last, HashMap::new()),
+    };
+    for (key, value) in extensions {
+        members.insert(key.clone(), value.clone());
+    }
+    let Ok(object) = sonic_rs::to_vec(&members) else {
+        return;
+    };
+    let mut tail = Vec::with_capacity(object.len() + KEY.len() + 1);
+    if at == last {
+        // no `extensions` yet: a new member, after the others if there are any
+        if body.len() > 2 {
+            tail.push(b',');
+        }
+        tail.extend_from_slice(&KEY[1..]);
+    }
+    tail.extend_from_slice(&object);
+    tail.push(b'}');
+    body.truncate(at);
+    body.extend_from_slice(&tail);
+}
+
+/// Where the query string of `{"query":"<text>",…` ends (just past its closing quote), and
+/// the text
+/// `variables` of a `{"query":…,"variables":{…}}` body, empty when there are none
+pub(crate) fn body_variables(body: &[u8]) -> HashMap<String, Value> {
+    sonic_rs::get(body, &["variables"])
+        .ok()
+        .and_then(|v| sonic_rs::from_str(v.as_raw_str()).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn body_query(body: &[u8]) -> Option<(usize, String)> {
+    const START: usize = b"{\"query\":".len();
+    if !body.starts_with(b"{\"query\":\"") {
+        return None;
+    }
+    let mut i = START + 1;
+    while i < body.len() && body[i] != b'"' {
+        i += if body[i] == b'\\' { 2 } else { 1 };
+    }
+    let end = i + 1;
+    let text = sonic_rs::from_slice(body.get(START..end)?).ok()?;
+    Some((end, text))
+}
+
+#[cfg(test)]
+mod variables_tests {
+    use sonic_rs::JsonValueTrait;
+
+    #[test]
+    fn reads_variables_from_a_body() {
+        let vars = super::body_variables(br#"{"query":"{a}","variables":{"n":1,"s":"x"}}"#);
+        assert_eq!(vars["n"].as_i64(), Some(1));
+        assert_eq!(vars["s"].as_str(), Some("x"));
+        assert!(super::body_variables(br#"{"query":"{a}"}"#).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod name_operation_tests {
+    #[test]
+    fn names_the_operation() {
+        let name = |text| super::name_operation(text, "Op");
+        assert_eq!(name("{a}"), "query Op{a}");
+        assert_eq!(name("query{a}"), "query Op{a}");
+        assert_eq!(name("query($x:Int){a(x:$x)}"), "query Op($x:Int){a(x:$x)}");
+        assert_eq!(name("mutation Old__2 {a}"), "mutation Op{a}");
+        assert_eq!(name("subscription Old{a}"), "subscription Op{a}");
+    }
+}
+
+#[cfg(test)]
+mod plugin_fields_tests {
+    use super::*;
+    use sonic_rs::JsonValueTrait;
+
+    fn ext(key: &str, value: &str) -> SubgraphRequestExtensions {
+        HashMap::from([(key.to_string(), Value::from(value))])
+    }
+
+    fn named(body: &str, name: &str) -> String {
+        let mut b = body.as_bytes().to_vec();
+        name_body(&mut b, name);
+        String::from_utf8(b).unwrap()
+    }
+
+    fn extended(body: &str, key: &str, value: &str) -> String {
+        let mut b = body.as_bytes().to_vec();
+        add_extensions(&mut b, &ext(key, value));
+        String::from_utf8(b).unwrap()
+    }
+
+    #[test]
+    fn names_the_body_and_keeps_the_rest_as_written() {
+        let vars = r#""variables":{"n":123456789012345678901234567890,"f":1.50}"#;
+        assert_eq!(
+            named(&format!(r#"{{"query":"{{a}}",{vars}}}"#), "P"),
+            format!(r#"{{"query":"query P{{a}}","operationName":"P",{vars}}}"#)
+        );
+        // a name it had is replaced, in the text too
+        assert_eq!(
+            named(
+                &format!(r#"{{"query":"query Old($x:Int){{a}}","operationName":"Old",{vars}}}"#),
+                "P"
+            ),
+            format!(r#"{{"query":"query P($x:Int){{a}}","operationName":"P",{vars}}}"#)
+        );
+    }
+
+    #[test]
+    fn extensions_go_last_or_into_the_ones_there() {
+        assert_eq!(
+            extended(r#"{"query":"{a}","variables":{"n":1.50}}"#, "t", "x"),
+            r#"{"query":"{a}","variables":{"n":1.50},"extensions":{"t":"x"}}"#
+        );
+        let merged = extended(
+            r#"{"query":"{a}","variables":{},"extensions":{"code":"C"}}"#,
+            "t",
+            "x",
+        );
+        let value: sonic_rs::Value = sonic_rs::from_str(&merged).unwrap();
+        assert_eq!(value["extensions"]["code"].as_str(), Some("C"), "{merged}");
+        assert_eq!(value["extensions"]["t"].as_str(), Some("x"), "{merged}");
+        assert!(merged.starts_with(r#"{"query":"{a}","variables":{},"extensions":{"#));
+        assert_eq!(extended("{}", "t", "x"), r#"{"extensions":{"t":"x"}}"#);
+    }
+
+    #[test]
+    fn an_extensions_key_inside_the_variables_is_left_alone() {
+        let body = r#"{"query":"{a}","variables":{"input":{"a":1,"extensions":{"k":1}}}}"#;
+        assert_eq!(
+            extended(body, "t", "x"),
+            r#"{"query":"{a}","variables":{"input":{"a":1,"extensions":{"k":1}}},"extensions":{"t":"x"}}"#
+        );
     }
 }

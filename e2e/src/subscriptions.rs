@@ -156,6 +156,66 @@ mod subscriptions_e2e_tests {
         );
     }
 
+    /// A forwarded name keeps the request a subscription: it streams, with the name on it
+    #[ntex::test]
+    async fn subscription_with_forwarded_operation_name() {
+        let subgraphs = TestSubgraphs::builder()
+            .with_http_streaming_subscriptions_protocol(
+                subgraphs::HTTPStreamingSubscriptionProtocol::SseOnly,
+            )
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                traffic_shaping:
+                    all:
+                        forward_operation_name: true
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request(
+                r#"
+                subscription OnReview {
+                    reviewAdded(intervalInMs: 0) {
+                        product {
+                            upc
+                        }
+                    }
+                }
+                "#,
+                None,
+                some_header_map! {
+                    http::header::ACCEPT => "text/event-stream"
+                },
+            )
+            .await;
+        assert_eq!(res.status(), 200, "Expected 200 OK");
+        let body = res.body().await.unwrap();
+        let body_str = std::str::from_utf8(&body).unwrap();
+        assert_eq!(body_str.matches("event: next").count(), 11, "{body_str}");
+        assert!(body_str.ends_with("event: complete\n\n"), "{body_str}");
+
+        let requests = subgraphs.get_requests_log("reviews").unwrap_or_default();
+        let sent = String::from_utf8_lossy(requests[0].body.as_deref().unwrap_or_default());
+        assert!(
+            sent.contains(r#""query":"subscription OnReview__2("#),
+            "{sent}"
+        );
+        assert!(sent.contains(r#""operationName":"OnReview__2""#), "{sent}");
+    }
+
     #[ntex::test]
     async fn subscription_no_entity_resolution_multipart_subgraph() {
         let subgraphs = TestSubgraphs::builder()
@@ -339,6 +399,58 @@ mod subscriptions_e2e_tests {
             content_type_header, "text/event-stream",
             "Expected Content-Type to be text/event-stream"
         );
+    }
+
+    /// A subscription's root fields can't have @skip / @include (the spec's "Single root
+    /// field"): refused before anything goes out, over every transport
+    #[ntex::test]
+    async fn subscription_with_conditional_root_field_is_invalid() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                subscriptions:
+                    enabled: true
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        for accept in [
+            "text/event-stream",
+            "multipart/mixed",
+            r#"multipart/mixed;subscriptionSpec="1.0""#,
+        ] {
+            let res = router
+                .send_graphql_request(
+                    r#"
+                    subscription Reviews($on: Boolean!) {
+                        reviewAdded(intervalInMs: 0) @include(if: $on) {
+                            id
+                        }
+                    }
+                    "#,
+                    Some(sonic_rs::from_str(r#"{"on":false}"#).unwrap()),
+                    some_header_map! {
+                        http::header::ACCEPT => accept
+                    },
+                )
+                .await;
+            let body = res.body().await.unwrap();
+            let body_str = std::str::from_utf8(&body).unwrap();
+            assert!(
+                body_str.contains("SingleFieldSubscriptions"),
+                "{accept}: {body_str}"
+            );
+        }
+        assert!(subgraphs
+            .get_requests_log("reviews")
+            .is_none_or(|r| r.is_empty()));
     }
 
     #[ntex::test]
@@ -2036,5 +2148,70 @@ mod subscriptions_e2e_tests {
         );
 
         drop(res);
+    }
+
+    /// An event's custom scalar keeps the JSON the subgraph wrote, like in a query: a number
+    /// too big for a float isn't rounded
+    #[ntex::test]
+    async fn subscription_keeps_custom_scalars_as_written() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: next\ndata: {\"data\":{\"priceChanged\":{\"amount\":12345678901234567890.10}}}\n\nevent: complete\n\n",
+                    );
+                    let _ = stream.flush();
+                });
+            }
+        });
+        let header = include_str!("../supergraph.graphql");
+        let header = &header[..header.find("enum join__Graph").unwrap()];
+        let sdl = format!(
+            r#"{header}
+enum join__Graph {{
+  PRICES @join__graph(name: "prices", url: "http://{addr}/prices")
+}}
+scalar link__Import
+enum link__Purpose {{ SECURITY EXECUTION }}
+scalar BigDecimal @join__type(graph: PRICES)
+type Price @join__type(graph: PRICES) {{ amount: BigDecimal }}
+type Query @join__type(graph: PRICES) {{ price: Price }}
+type Mutation @join__type(graph: PRICES) {{ noop: Boolean }}
+type Subscription @join__type(graph: PRICES) {{ priceChanged: Price }}
+"#
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), sdl).unwrap();
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: {}
+                subscriptions:
+                    enabled: true
+                "#,
+                file.path().display()
+            ))
+            .build()
+            .start()
+            .await;
+        let res = router
+            .send_graphql_request(
+                "subscription { priceChanged { amount } }",
+                None,
+                some_header_map! {
+                    http::header::ACCEPT => "text/event-stream"
+                },
+            )
+            .await;
+        let body = res.string_body().await;
+        assert!(body.contains("12345678901234567890.10"), "{body}");
     }
 }

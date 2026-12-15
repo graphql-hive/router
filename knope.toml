@@ -13,7 +13,7 @@ owner = "graphql-hive"
 repo = "router"
 
 [packages.graphql-tools]
-versioned_files = ["lib/graphql-tools/Cargo.toml", { path = "lib/hive-console-sdk/Cargo.toml", dependency = "graphql-tools" }, { path = "bin/router/Cargo.toml", dependency = "graphql-tools" }, "Cargo.lock"]
+versioned_files = ["lib/graphql-tools/Cargo.toml", { path = "lib/hive-console-sdk/Cargo.toml", dependency = "graphql-tools" }, { path = "bin/router/Cargo.toml", dependency = "graphql-tools" }, "Cargo.lock", { path = "apollo-router-workspace/Cargo.lock", dependency = "graphql-tools" }]
 changelog = "lib/graphql-tools/CHANGELOG.md"
 
 [packages.hive-console-sdk]

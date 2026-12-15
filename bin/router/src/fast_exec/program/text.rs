@@ -1,0 +1,341 @@
+//! Text helpers: operation text for waves and @fromContext groups, @defer arguments, JSON strings.
+
+use super::*;
+
+pub(super) fn push_wave(s: &mut String, tpl: &str, w: usize) {
+    let mut parts = tpl.split('\u{1}');
+    s.push_str(parts.next().unwrap_or(""));
+    for part in parts {
+        s.push_str(&w.to_string());
+        s.push_str(part);
+    }
+}
+
+/// The copied parts of `text`, an entity request (`query(<defs>){<fields>}<fragments>`):
+/// (shared definitions, copied ones, fields, fragments). `grouped` are the variables each copy
+/// gets its own of. `None` when the text isn't of that shape.
+pub(super) fn ctx_template(
+    text: &str,
+    grouped: &[String],
+) -> Option<(String, String, String, String)> {
+    let rest = text.strip_prefix("query(")?;
+    let close = matching(rest, b'(', b')')?;
+    let (defs, rest) = (&rest[..close], rest[close + 1..].strip_prefix('{')?);
+    let close = matching(rest, b'{', b'}')?;
+    let (fields, frags) = (&rest[..close], &rest[close + 1..]);
+    let frag_names: Vec<&str> = frags
+        .match_indices("fragment ")
+        .map(|(i, _)| {
+            let s = &frags[i + 9..];
+            &s[..s
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(s.len())]
+        })
+        .collect();
+    let (mut shared, mut copied) = (Vec::new(), Vec::new());
+    for def in split_top(defs, b',') {
+        let name = def.strip_prefix('$')?.split(':').next()?;
+        if grouped.iter().any(|g| g == name) {
+            copied.push(format!("${name}_\u{1}{}", &def[1 + name.len()..]));
+        } else {
+            shared.push(def.to_string());
+        }
+    }
+    let mut out_fields = Vec::new();
+    for field in split_top(fields, b' ') {
+        // `_e3:_entities(...)` or `_entities(...)`
+        let (key, call) = match field.split_once(':') {
+            Some((k, c)) if !k.contains('(') => (k, c),
+            _ => ("_entities", field),
+        };
+        out_fields.push(format!(
+            "{key}_\u{1}:{}",
+            wave_names(call, grouped, &frag_names)
+        ));
+    }
+    Some((
+        shared.join(","),
+        copied.join(","),
+        out_fields.join(" "),
+        wave_names(frags, grouped, &frag_names),
+    ))
+}
+
+/// `text`, an entity request, without the `... on T` parts for the types of `all` other
+/// than `name` (quoted) and without definitions of the variables that leaves unused.
+pub(super) fn only_types(text: &str, name: &[u8], all: &[&[u8]]) -> Option<String> {
+    const CALL: &str = "_entities(representations:$representations){";
+    let at = text.find(CALL)? + CALL.len();
+    let close = at + matching(&text[at..], b'{', b'}')?;
+    let quoted = |t: &str| format!("\"{t}\"");
+    // `...on T{…}` has a space at the top: put the pieces back together
+    let inner = &text[at..close];
+    let mut items: Vec<&str> = Vec::new();
+    let mut glue = false;
+    for piece in split_top(inner, b' ') {
+        match items.last_mut() {
+            Some(last) if glue => {
+                let start = last.as_ptr() as usize - inner.as_ptr() as usize;
+                let end = piece.as_ptr() as usize - inner.as_ptr() as usize + piece.len();
+                *last = &inner[start..end];
+            }
+            _ => items.push(piece),
+        }
+        glue = piece == "...on";
+    }
+    let kept: Vec<&str> = items
+        .into_iter()
+        .filter(|item| {
+            let Some(rest) = item.strip_prefix("...on ") else {
+                return true;
+            };
+            let ty = quoted(&rest[..rest.find(['{', ' ']).unwrap_or(rest.len())]);
+            let ty = ty.as_bytes();
+            name == ty || !all.contains(&ty)
+        })
+        .collect();
+    let body = format!("{}{}{}", &text[..at], kept.join(" "), &text[close..]);
+    // drop definitions of what's no longer used
+    let rest = body.strip_prefix("query(")?;
+    let end = matching(rest, b'(', b')')?;
+    let after = &rest[end + 1..];
+    let defs: Vec<&str> = split_top(&rest[..end], b',')
+        .into_iter()
+        .filter(|d| {
+            let n = d.trim_start_matches('$').split(':').next().unwrap_or("");
+            uses_var(after, n)
+        })
+        .collect();
+    Some(if defs.is_empty() {
+        format!("query{after}")
+    } else {
+        format!("query({}){after}", defs.join(","))
+    })
+}
+
+/// Whether `text` has `$name` (the whole name)
+pub(super) fn uses_var(text: &str, name: &str) -> bool {
+    let pat = format!("${name}");
+    text.match_indices(&pat).any(|(i, _)| {
+        !text[i + pat.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Where the bracket opened before `s` closes (strings skipped)
+pub(crate) fn matching(s: &str, open: u8, close: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut depth, mut i) = (0usize, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => i = skip_string(b, i),
+            c if c == open => depth += 1,
+            c if c == close => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index of the closing quote of the string starting at `i` (block strings too)
+pub(crate) fn skip_string(b: &[u8], i: usize) -> usize {
+    if b[i..].starts_with(b"\"\"\"") {
+        let mut j = i + 3;
+        while j < b.len() && !b[j..].starts_with(b"\"\"\"") {
+            j += if b[j] == b'\\' { 2 } else { 1 };
+        }
+        return (j + 2).min(b.len());
+    }
+    let mut j = i + 1;
+    while j < b.len() && b[j] != b'"' {
+        j += if b[j] == b'\\' { 2 } else { 1 };
+    }
+    j
+}
+
+/// `s` split at `sep` outside brackets and strings
+pub(super) fn split_top(s: &str, sep: u8) -> Vec<&str> {
+    let b = s.as_bytes();
+    let (mut out, mut depth, mut start, mut i) = (Vec::new(), 0i32, 0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => i = skip_string(b, i),
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth -= 1,
+            c if c == sep && depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// `s` with each `$v` of `grouped` and each fragment of `frags` (spread or defined) given
+/// the wave mark
+pub(super) fn wave_names(s: &str, grouped: &[String], frags: &[&str]) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 16);
+    let (mut i, mut copied) = (0, 0);
+    let name_at = |j: usize| {
+        let end = s[j..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(s.len(), |e| j + e);
+        (&s[j..end], end)
+    };
+    while i < b.len() {
+        let mark = match b[i] {
+            b'"' => {
+                i = skip_string(b, i) + 1;
+                continue;
+            }
+            b'$' => {
+                let (n, end) = name_at(i + 1);
+                grouped.iter().any(|g| g == n).then_some(end)
+            }
+            b'.' if s[i..].starts_with("...") => {
+                let (n, end) = name_at(i + 3);
+                frags.contains(&n).then_some(end)
+            }
+            b'f' if s[i..].starts_with("fragment ") && (i == 0 || b[i - 1] == b' ') => {
+                let (n, end) = name_at(i + 9);
+                frags.contains(&n).then_some(end)
+            }
+            _ => None,
+        };
+        match mark {
+            Some(end) => {
+                out.push_str(&s[copied..end]);
+                out.push_str("_\u{1}");
+                copied = end;
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
+/// The `@defer` in a fragment's directives: its label and `if:` variable. `None` without one,
+/// or with `if: false`.
+pub(crate) fn defer_dir(text: &str) -> Option<(Option<Box<str>>, Option<&str>)> {
+    defer_args(text).map(|(label, var, ..)| (label, var))
+}
+
+/// Only `@defer` on it, without `if: false`
+pub(crate) fn bare_defer(text: &str) -> bool {
+    defer_args(text).is_some_and(|(_, _, alone)| alone)
+}
+
+/// `DeferArgs` of `text`. None: no `@defer`, or `if: false`. Read token by token: a label may
+/// hold anything, `null` included.
+pub(super) fn defer_args(text: &str) -> Option<DeferArgs<'_>> {
+    use graphql_tools::lex::{Lex, Tk};
+    let mut lx = Lex::new(text);
+    let mut dirs = 0;
+    let mut found = None;
+    while lx.tk != Tk::Eof {
+        if lx.tk != Tk::P(b'@') {
+            lx.bump();
+            continue;
+        }
+        lx.bump();
+        dirs += 1;
+        let defer = lx.is("defer");
+        lx.bump();
+        if !defer || found.is_some() || lx.tk != Tk::P(b'(') {
+            if defer && found.is_none() {
+                found = Some((None, None));
+            }
+            continue;
+        }
+        lx.bump();
+        let (mut label, mut var) = (None, None);
+        while lx.tk == Tk::Name {
+            let name = lx.text();
+            lx.bump();
+            if lx.tk != Tk::P(b':') {
+                return None;
+            }
+            lx.bump();
+            match (name, lx.tk) {
+                ("label", Tk::Str) => {
+                    label = Some(graphql_tools::unquote(&text[lx.start..lx.end]).into())
+                }
+                ("if", Tk::Name) if lx.is("false") => return None,
+                ("if", Tk::P(b'$')) => {
+                    lx.bump();
+                    var = Some(lx.text());
+                }
+                _ => {}
+            }
+            lx.skip_group();
+        }
+        found = Some((label, var));
+    }
+    let (label, var) = found?;
+    Some((label, var, dirs == 1))
+}
+
+pub(crate) fn quoted(name: &str) -> Box<[u8]> {
+    let mut q = Vec::with_capacity(name.len() + 2);
+    q.push(b'"');
+    q.extend_from_slice(name.as_bytes());
+    q.push(b'"');
+    q.into()
+}
+
+/// `s` as a JSON string
+/// Where the first byte that needs a JSON escape is: 8 bytes at a time while none of them
+/// can be, then byte by byte.
+pub(super) fn next_escape(b: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    // a byte of `v` is 0 => its high bit in the result (bytes above it may be false hits)
+    let zero = |v: u64| v.wrapping_sub(LO) & !v & HI;
+    let mut i = 0;
+    while let Some(chunk) = b.get(i..i + 8) {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap_or_default());
+        let control = v.wrapping_sub(LO * 0x20) & !v & HI;
+        if control | zero(v ^ (LO * b'"' as u64)) | zero(v ^ (LO * b'\\' as u64)) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    b[i..]
+        .iter()
+        .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+        .map(|p| p + i)
+}
+
+pub fn json_string(out: &mut Vec<u8>, s: &str) {
+    out.reserve(s.len() + 2);
+    out.push(b'"');
+    let mut rest = s.as_bytes();
+    // copy runs between the bytes that need an escape, not byte by byte
+    while let Some(i) = next_escape(rest) {
+        out.extend_from_slice(&rest[..i]);
+        match rest[i] {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
+        }
+        rest = &rest[i + 1..];
+    }
+    out.extend_from_slice(rest);
+    out.push(b'"');
+}

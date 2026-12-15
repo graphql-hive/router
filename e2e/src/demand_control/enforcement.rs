@@ -224,4 +224,64 @@ mod enforcement_tests {
             "Expected subscription stream to complete after demand-control rejection"
         );
     }
+
+    /// Every event's fetches follow the subgraph budgets, like a query's
+    #[ntex::test]
+    async fn subscription_event_skips_over_budget_subgraph() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                    supergraph:
+                        source: file
+                        path: supergraph.graphql
+                    websocket:
+                        enabled: true
+                    subscriptions:
+                        enabled: true
+                    demand_control:
+                        enabled: true
+                        operation_cost:
+                          max: 1000
+                          mode: enforce
+                        subgraphs_budget:
+                          mode: enforce
+                          subgraphs:
+                            accounts: 0
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let wsconn = router.ws().await;
+        let mut client = WsClient::new(wsconn)
+            .init(None)
+            .await
+            .expect("Failed to init WsClient");
+        let subscribe_payload = SubscribePayload {
+            query: "subscription { reviewAdded(step: 1, intervalInMs: 0) { id author { name } } }"
+                .into(),
+            ..Default::default()
+        };
+        let mut stream = client
+            .subscribe(subscribe_payload, None)
+            .await
+            .expect("Failed to subscribe")
+            .map(|response| response.expect("WebSocket response failed"));
+        let first = stream.next().await.expect("Expected an event");
+        let errors = first.errors.expect("Expected the skipped subgraph's error");
+        assert_eq!(
+            errors[0].extensions.code.as_deref(),
+            Some("SUBGRAPH_COST_ESTIMATED_TOO_EXPENSIVE")
+        );
+        assert!(
+            sonic_rs::to_string(&first.data)
+                .unwrap()
+                .contains("\"name\":null"),
+            "{:?}",
+            first.data
+        );
+    }
 }

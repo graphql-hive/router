@@ -9,17 +9,17 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
         "nodes": [
           {
             "kind": "Fetch",
-            "serviceName": "products",
+            "serviceName": "accounts",
             "operationKind": "query",
-            "operation": "{topProducts{__typename upc name price weight}}",
-            "id": 13,
+            "operation": "{users{id username name __typename}}",
+            "id": 1,
             "dependsOn": []
           },
           {
             "kind": "Fetch",
-            "serviceName": "accounts",
+            "serviceName": "products",
             "operationKind": "query",
-            "operation": "{users{__typename id username name}}",
+            "operation": "{topProducts{name price upc weight __typename}}",
             "id": 2,
             "dependsOn": []
           }
@@ -29,40 +29,12 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
         "kind": "BatchFetch",
         "serviceName": "reviews",
         "operationKind": "query",
-        "operation": "query($__batch_reps_0:[_Any!]!, $__batch_reps_1:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Product{reviews{...a}}} _e1: _entities(representations: $__batch_reps_1){...on User{reviews{id body product{__typename upc reviews{...a}}}}}}\\n\\nfragment a on Review {id body author{__typename id username reviews{id body product{__typename upc}}}}\\n",
+        "operation": "query($__batch_reps_0:[_Any!]!,$__batch_reps_1:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on User{reviews{...Review product{...Product reviews{..._s26}}}}} _e1:_entities(representations:$__batch_reps_1){...on Product{reviews{..._s26}}}} fragment Review on Review{id body} fragment Product on Product{upc __typename} fragment _s26 on Review{...Review author{id username __typename reviews{...Review product{...Product}}}}",
         "entityBatch": {
           "aliases": [
             {
               "alias": "_e0",
               "representationsVariableName": "__batch_reps_0",
-              "paths": [
-                [
-                  {
-                    "Field": "topProducts"
-                  },
-                  "@"
-                ]
-              ],
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "upc"
-                    }
-                  ]
-                }
-              ]
-            },
-            {
-              "alias": "_e1",
-              "representationsVariableName": "__batch_reps_1",
               "paths": [
                 [
                   {
@@ -87,16 +59,43 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
                   ]
                 }
               ]
+            },
+            {
+              "alias": "_e1",
+              "representationsVariableName": "__batch_reps_1",
+              "paths": [
+                [
+                  {
+                    "Field": "topProducts"
+                  },
+                  "@"
+                ]
+              ],
+              "requires": [
+                {
+                  "kind": "InlineFragment",
+                  "typeCondition": "Product",
+                  "selections": [
+                    {
+                      "kind": "Field",
+                      "name": "__typename"
+                    },
+                    {
+                      "kind": "Field",
+                      "name": "upc"
+                    }
+                  ]
+                }
+              ]
             }
           ]
         },
-        "id": 17,
+        "id": 3,
         "dependsOn": [
-          2,
-          13
+          1,
+          2
         ],
         "completes": [
-          17,
           3
         ]
       },
@@ -105,130 +104,15 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
         "nodes": [
           {
             "kind": "BatchFetch",
-            "serviceName": "products",
-            "operationKind": "query",
-            "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Product{name price weight}}}",
-            "entityBatch": {
-              "aliases": [
-                {
-                  "alias": "_e0",
-                  "representationsVariableName": "__batch_reps_0",
-                  "paths": [
-                    [
-                      {
-                        "Field": "topProducts"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "author"
-                      },
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "product"
-                      }
-                    ],
-                    [
-                      {
-                        "Field": "users"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "product"
-                      },
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "author"
-                      },
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "product"
-                      }
-                    ],
-                    [
-                      {
-                        "Field": "users"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "product"
-                      }
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "Product",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "upc"
-                        }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            },
-            "id": 22,
-            "dependsOn": [
-              3,
-              17
-            ],
-            "completes": [
-              22,
-              12,
-              7
-            ]
-          },
-          {
-            "kind": "BatchFetch",
             "serviceName": "accounts",
             "operationKind": "query",
-            "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on User{name}}}",
+            "operation": "query($__batch_reps_0:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on User{name}}}",
             "entityBatch": {
               "aliases": [
                 {
                   "alias": "_e0",
                   "representationsVariableName": "__batch_reps_0",
                   "paths": [
-                    [
-                      {
-                        "Field": "topProducts"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "author"
-                      }
-                    ],
                     [
                       {
                         "Field": "users"
@@ -241,6 +125,19 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
                       {
                         "Field": "product"
                       },
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "author"
+                      }
+                    ],
+                    [
+                      {
+                        "Field": "topProducts"
+                      },
+                      "@",
                       {
                         "Field": "reviews"
                       },
@@ -269,14 +166,111 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
                 }
               ]
             },
-            "id": 18,
+            "id": 4,
             "dependsOn": [
-              3,
-              17
+              3
             ],
             "completes": [
-              18,
-              8
+              4
+            ]
+          },
+          {
+            "kind": "BatchFetch",
+            "serviceName": "products",
+            "operationKind": "query",
+            "operation": "query($__batch_reps_0:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on Product{name price weight}}}",
+            "entityBatch": {
+              "aliases": [
+                {
+                  "alias": "_e0",
+                  "representationsVariableName": "__batch_reps_0",
+                  "paths": [
+                    [
+                      {
+                        "Field": "users"
+                      },
+                      "@",
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "product"
+                      }
+                    ],
+                    [
+                      {
+                        "Field": "users"
+                      },
+                      "@",
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "product"
+                      },
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "author"
+                      },
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "product"
+                      }
+                    ],
+                    [
+                      {
+                        "Field": "topProducts"
+                      },
+                      "@",
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "author"
+                      },
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "product"
+                      }
+                    ]
+                  ],
+                  "requires": [
+                    {
+                      "kind": "InlineFragment",
+                      "typeCondition": "Product",
+                      "selections": [
+                        {
+                          "kind": "Field",
+                          "name": "__typename"
+                        },
+                        {
+                          "kind": "Field",
+                          "name": "upc"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "id": 5,
+            "dependsOn": [
+              3
+            ],
+            "completes": [
+              5
             ]
           }
         ]
@@ -285,7 +279,7 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
         "kind": "BatchFetch",
         "serviceName": "inventory",
         "operationKind": "query",
-        "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Product{inStock shippingEstimate}}}",
+        "operation": "query($__batch_reps_0:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on Product{inStock shippingEstimate}}}",
         "entityBatch": {
           "aliases": [
             {
@@ -294,16 +288,9 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
               "paths": [
                 [
                   {
-                    "Field": "topProducts"
+                    "Field": "users"
                   },
                   "@",
-                  {
-                    "Field": "reviews"
-                  },
-                  "@",
-                  {
-                    "Field": "author"
-                  },
                   {
                     "Field": "reviews"
                   },
@@ -331,19 +318,6 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
                   {
                     "Field": "author"
                   },
-                  {
-                    "Field": "reviews"
-                  },
-                  "@",
-                  {
-                    "Field": "product"
-                  }
-                ],
-                [
-                  {
-                    "Field": "users"
-                  },
-                  "@",
                   {
                     "Field": "reviews"
                   },
@@ -357,6 +331,26 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
                     "Field": "topProducts"
                   },
                   "@"
+                ],
+                [
+                  {
+                    "Field": "topProducts"
+                  },
+                  "@",
+                  {
+                    "Field": "reviews"
+                  },
+                  "@",
+                  {
+                    "Field": "author"
+                  },
+                  {
+                    "Field": "reviews"
+                  },
+                  "@",
+                  {
+                    "Field": "product"
+                  }
                 ]
               ],
               "requires": [
@@ -386,18 +380,14 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
             }
           ]
         },
-        "id": 19,
+        "id": 6,
         "dependsOn": [
-          7,
-          12,
-          13,
-          22
+          3,
+          5,
+          2
         ],
         "completes": [
-          19,
-          9,
-          4,
-          15
+          6
         ]
       }
     ]
@@ -406,226 +396,621 @@ exports[`fixtures > should plan federation-example/query.graphql 1`] = `
     "rootType": "Query",
     "fields": [
       {
-        "name": "users",
-        "itemNonNull": [
+        "key": "users",
+        "kind": "object",
+        "from": [
+          "users"
+        ],
+        "nonNull": [
+          false,
           false
         ],
-        "selections": [
-          {
-            "name": "id",
-            "nonNull": true
-          },
-          {
-            "name": "username"
-          },
-          {
-            "name": "name"
-          },
-          {
-            "name": "reviews",
-            "itemNonNull": [
-              false
-            ],
-            "selections": [
-              {
-                "name": "id",
-                "nonNull": true
-              },
-              {
-                "name": "body"
-              },
-              {
-                "name": "product",
-                "selections": [
+        "selection": {
+          "objectType": "User",
+          "fields": [
+            {
+              "key": "id",
+              "kind": "scalar",
+              "from": [
+                "id"
+              ],
+              "nonNull": [
+                true
+              ]
+            },
+            {
+              "key": "username",
+              "kind": "scalar",
+              "from": [
+                "username"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "name",
+              "kind": "scalar",
+              "from": [
+                "name"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "reviews",
+              "kind": "object",
+              "from": [
+                "reviews"
+              ],
+              "nonNull": [
+                false,
+                false
+              ],
+              "selection": {
+                "objectType": "Review",
+                "fields": [
                   {
-                    "name": "inStock"
+                    "key": "id",
+                    "kind": "scalar",
+                    "from": [
+                      "id"
+                    ],
+                    "nonNull": [
+                      true
+                    ]
                   },
                   {
-                    "name": "name"
+                    "key": "body",
+                    "kind": "scalar",
+                    "from": [
+                      "body"
+                    ],
+                    "nonNull": [
+                      false
+                    ]
                   },
                   {
-                    "name": "price"
-                  },
-                  {
-                    "name": "shippingEstimate"
-                  },
-                  {
-                    "name": "upc",
-                    "nonNull": true
-                  },
-                  {
-                    "name": "weight"
-                  },
-                  {
-                    "name": "reviews",
-                    "itemNonNull": [
+                    "key": "product",
+                    "kind": "object",
+                    "from": [
+                      "product"
+                    ],
+                    "nonNull": [
                       false
                     ],
-                    "selections": [
-                      {
-                        "name": "id",
-                        "nonNull": true
-                      },
-                      {
-                        "name": "body"
-                      },
-                      {
-                        "name": "author",
-                        "selections": [
-                          {
-                            "name": "id",
-                            "nonNull": true
-                          },
-                          {
-                            "name": "username"
-                          },
-                          {
-                            "name": "name"
-                          },
-                          {
-                            "name": "reviews",
-                            "itemNonNull": [
-                              false
-                            ],
-                            "selections": [
+                    "selection": {
+                      "objectType": "Product",
+                      "fields": [
+                        {
+                          "key": "inStock",
+                          "kind": "scalar",
+                          "from": [
+                            "inStock"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "name",
+                          "kind": "scalar",
+                          "from": [
+                            "name"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "price",
+                          "kind": "scalar",
+                          "from": [
+                            "price"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "shippingEstimate",
+                          "kind": "scalar",
+                          "from": [
+                            "shippingEstimate"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "upc",
+                          "kind": "scalar",
+                          "from": [
+                            "upc"
+                          ],
+                          "nonNull": [
+                            true
+                          ]
+                        },
+                        {
+                          "key": "weight",
+                          "kind": "scalar",
+                          "from": [
+                            "weight"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "reviews",
+                          "kind": "object",
+                          "from": [
+                            "reviews"
+                          ],
+                          "nonNull": [
+                            false,
+                            false
+                          ],
+                          "selection": {
+                            "objectType": "Review",
+                            "fields": [
                               {
-                                "name": "id",
-                                "nonNull": true
-                              },
-                              {
-                                "name": "body"
-                              },
-                              {
-                                "name": "product",
-                                "selections": [
-                                  {
-                                    "name": "inStock"
-                                  },
-                                  {
-                                    "name": "name"
-                                  },
-                                  {
-                                    "name": "price"
-                                  },
-                                  {
-                                    "name": "shippingEstimate"
-                                  },
-                                  {
-                                    "name": "upc",
-                                    "nonNull": true
-                                  },
-                                  {
-                                    "name": "weight"
-                                  }
+                                "key": "id",
+                                "kind": "scalar",
+                                "from": [
+                                  "id"
+                                ],
+                                "nonNull": [
+                                  true
                                 ]
+                              },
+                              {
+                                "key": "body",
+                                "kind": "scalar",
+                                "from": [
+                                  "body"
+                                ],
+                                "nonNull": [
+                                  false
+                                ]
+                              },
+                              {
+                                "key": "author",
+                                "kind": "object",
+                                "from": [
+                                  "author"
+                                ],
+                                "nonNull": [
+                                  false
+                                ],
+                                "selection": {
+                                  "objectType": "User",
+                                  "fields": [
+                                    {
+                                      "key": "id",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "id"
+                                      ],
+                                      "nonNull": [
+                                        true
+                                      ]
+                                    },
+                                    {
+                                      "key": "username",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "username"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "name",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "name"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "reviews",
+                                      "kind": "object",
+                                      "from": [
+                                        "reviews"
+                                      ],
+                                      "nonNull": [
+                                        false,
+                                        false
+                                      ],
+                                      "selection": {
+                                        "objectType": "Review",
+                                        "fields": [
+                                          {
+                                            "key": "id",
+                                            "kind": "scalar",
+                                            "from": [
+                                              "id"
+                                            ],
+                                            "nonNull": [
+                                              true
+                                            ]
+                                          },
+                                          {
+                                            "key": "body",
+                                            "kind": "scalar",
+                                            "from": [
+                                              "body"
+                                            ],
+                                            "nonNull": [
+                                              false
+                                            ]
+                                          },
+                                          {
+                                            "key": "product",
+                                            "kind": "object",
+                                            "from": [
+                                              "product"
+                                            ],
+                                            "nonNull": [
+                                              false
+                                            ],
+                                            "selection": {
+                                              "objectType": "Product",
+                                              "fields": [
+                                                {
+                                                  "key": "inStock",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "inStock"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "name",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "name"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "price",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "price"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "shippingEstimate",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "shippingEstimate"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "upc",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "upc"
+                                                  ],
+                                                  "nonNull": [
+                                                    true
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "weight",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "weight"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                }
+                                              ]
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
                               }
                             ]
                           }
-                        ]
-                      }
-                    ]
+                        }
+                      ]
+                    }
                   }
                 ]
               }
-            ]
-          }
-        ]
+            }
+          ]
+        }
       },
       {
-        "name": "topProducts",
-        "itemNonNull": [
+        "key": "topProducts",
+        "kind": "object",
+        "from": [
+          "topProducts"
+        ],
+        "nonNull": [
+          false,
           false
         ],
-        "selections": [
-          {
-            "name": "inStock"
-          },
-          {
-            "name": "name"
-          },
-          {
-            "name": "price"
-          },
-          {
-            "name": "shippingEstimate"
-          },
-          {
-            "name": "upc",
-            "nonNull": true
-          },
-          {
-            "name": "weight"
-          },
-          {
-            "name": "reviews",
-            "itemNonNull": [
-              false
-            ],
-            "selections": [
-              {
-                "name": "id",
-                "nonNull": true
-              },
-              {
-                "name": "body"
-              },
-              {
-                "name": "author",
-                "selections": [
+        "selection": {
+          "objectType": "Product",
+          "fields": [
+            {
+              "key": "inStock",
+              "kind": "scalar",
+              "from": [
+                "inStock"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "name",
+              "kind": "scalar",
+              "from": [
+                "name"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "price",
+              "kind": "scalar",
+              "from": [
+                "price"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "shippingEstimate",
+              "kind": "scalar",
+              "from": [
+                "shippingEstimate"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "upc",
+              "kind": "scalar",
+              "from": [
+                "upc"
+              ],
+              "nonNull": [
+                true
+              ]
+            },
+            {
+              "key": "weight",
+              "kind": "scalar",
+              "from": [
+                "weight"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "reviews",
+              "kind": "object",
+              "from": [
+                "reviews"
+              ],
+              "nonNull": [
+                false,
+                false
+              ],
+              "selection": {
+                "objectType": "Review",
+                "fields": [
                   {
-                    "name": "id",
-                    "nonNull": true
+                    "key": "id",
+                    "kind": "scalar",
+                    "from": [
+                      "id"
+                    ],
+                    "nonNull": [
+                      true
+                    ]
                   },
                   {
-                    "name": "username"
+                    "key": "body",
+                    "kind": "scalar",
+                    "from": [
+                      "body"
+                    ],
+                    "nonNull": [
+                      false
+                    ]
                   },
                   {
-                    "name": "name"
-                  },
-                  {
-                    "name": "reviews",
-                    "itemNonNull": [
+                    "key": "author",
+                    "kind": "object",
+                    "from": [
+                      "author"
+                    ],
+                    "nonNull": [
                       false
                     ],
-                    "selections": [
-                      {
-                        "name": "id",
-                        "nonNull": true
-                      },
-                      {
-                        "name": "body"
-                      },
-                      {
-                        "name": "product",
-                        "selections": [
-                          {
-                            "name": "inStock"
-                          },
-                          {
-                            "name": "name"
-                          },
-                          {
-                            "name": "price"
-                          },
-                          {
-                            "name": "shippingEstimate"
-                          },
-                          {
-                            "name": "upc",
-                            "nonNull": true
-                          },
-                          {
-                            "name": "weight"
+                    "selection": {
+                      "objectType": "User",
+                      "fields": [
+                        {
+                          "key": "id",
+                          "kind": "scalar",
+                          "from": [
+                            "id"
+                          ],
+                          "nonNull": [
+                            true
+                          ]
+                        },
+                        {
+                          "key": "username",
+                          "kind": "scalar",
+                          "from": [
+                            "username"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "name",
+                          "kind": "scalar",
+                          "from": [
+                            "name"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "reviews",
+                          "kind": "object",
+                          "from": [
+                            "reviews"
+                          ],
+                          "nonNull": [
+                            false,
+                            false
+                          ],
+                          "selection": {
+                            "objectType": "Review",
+                            "fields": [
+                              {
+                                "key": "id",
+                                "kind": "scalar",
+                                "from": [
+                                  "id"
+                                ],
+                                "nonNull": [
+                                  true
+                                ]
+                              },
+                              {
+                                "key": "body",
+                                "kind": "scalar",
+                                "from": [
+                                  "body"
+                                ],
+                                "nonNull": [
+                                  false
+                                ]
+                              },
+                              {
+                                "key": "product",
+                                "kind": "object",
+                                "from": [
+                                  "product"
+                                ],
+                                "nonNull": [
+                                  false
+                                ],
+                                "selection": {
+                                  "objectType": "Product",
+                                  "fields": [
+                                    {
+                                      "key": "inStock",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "inStock"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "name",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "name"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "price",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "price"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "shippingEstimate",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "shippingEstimate"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "upc",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "upc"
+                                      ],
+                                      "nonNull": [
+                                        true
+                                      ]
+                                    },
+                                    {
+                                      "key": "weight",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "weight"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
                           }
-                        ]
-                      }
-                    ]
+                        }
+                      ]
+                    }
                   }
                 ]
               }
-            ]
-          }
-        ]
+            }
+          ]
+        }
       }
     ]
   }
@@ -639,36 +1024,64 @@ exports[`fixtures > should plan simple-inaccessible/test-2.graphql 1`] = `
     "kind": "Fetch",
     "serviceName": "friends",
     "operationKind": "query",
-    "operation": "{usersInFriends{id friends(type: FRIEND){id}}}",
-    "id": 2,
+    "operation": "{usersInFriends{id friends(type:FRIEND){id}}}",
+    "id": 1,
     "dependsOn": []
   },
   "projection": {
     "rootType": "Query",
     "fields": [
       {
-        "name": "usersInFriends",
-        "nonNull": true,
-        "itemNonNull": [
+        "key": "usersInFriends",
+        "kind": "object",
+        "from": [
+          "usersInFriends"
+        ],
+        "nonNull": [
+          true,
           true
         ],
-        "selections": [
-          {
-            "name": "id"
-          },
-          {
-            "name": "friends",
-            "nonNull": true,
-            "itemNonNull": [
-              true
-            ],
-            "selections": [
-              {
-                "name": "id"
+        "selection": {
+          "objectType": "User",
+          "fields": [
+            {
+              "key": "id",
+              "kind": "scalar",
+              "from": [
+                "id"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "friends",
+              "kind": "object",
+              "from": [
+                "friends"
+              ],
+              "nonNull": [
+                true,
+                true
+              ],
+              "selection": {
+                "objectType": "User",
+                "fields": [
+                  {
+                    "key": "id",
+                    "kind": "scalar",
+                    "from": [
+                      "id"
+                    ],
+                    "nonNull": [
+                      false
+                    ]
+                  }
+                ]
               }
-            ]
-          }
-        ]
+            }
+          ]
+        }
       }
     ]
   }
@@ -686,17 +1099,17 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
         "nodes": [
           {
             "kind": "Fetch",
-            "serviceName": "products",
+            "serviceName": "accounts",
             "operationKind": "query",
-            "operation": "{topProducts{__typename upc name price weight}}",
-            "id": 13,
+            "operation": "{users{id username name __typename}}",
+            "id": 1,
             "dependsOn": []
           },
           {
             "kind": "Fetch",
-            "serviceName": "accounts",
+            "serviceName": "products",
             "operationKind": "query",
-            "operation": "{users{__typename id username name}}",
+            "operation": "{topProducts{name price upc weight __typename}}",
             "id": 2,
             "dependsOn": []
           }
@@ -706,40 +1119,12 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
         "kind": "BatchFetch",
         "serviceName": "reviews",
         "operationKind": "query",
-        "operation": "query($__batch_reps_0:[_Any!]!, $__batch_reps_1:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Product{reviews{...a}}} _e1: _entities(representations: $__batch_reps_1){...on User{reviews{id body product{__typename upc reviews{...a}}}}}}\\n\\nfragment a on Review {id body author{__typename id username reviews{id body product{__typename upc}}}}\\n",
+        "operation": "query($__batch_reps_0:[_Any!]!,$__batch_reps_1:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on User{reviews{...Review product{...Product reviews{..._s26}}}}} _e1:_entities(representations:$__batch_reps_1){...on Product{reviews{..._s26}}}} fragment Review on Review{id body} fragment Product on Product{upc __typename} fragment _s26 on Review{...Review author{id username __typename reviews{...Review product{...Product}}}}",
         "entityBatch": {
           "aliases": [
             {
               "alias": "_e0",
               "representationsVariableName": "__batch_reps_0",
-              "paths": [
-                [
-                  {
-                    "Field": "topProducts"
-                  },
-                  "@"
-                ]
-              ],
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Product",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "upc"
-                    }
-                  ]
-                }
-              ]
-            },
-            {
-              "alias": "_e1",
-              "representationsVariableName": "__batch_reps_1",
               "paths": [
                 [
                   {
@@ -764,16 +1149,43 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
                   ]
                 }
               ]
+            },
+            {
+              "alias": "_e1",
+              "representationsVariableName": "__batch_reps_1",
+              "paths": [
+                [
+                  {
+                    "Field": "topProducts"
+                  },
+                  "@"
+                ]
+              ],
+              "requires": [
+                {
+                  "kind": "InlineFragment",
+                  "typeCondition": "Product",
+                  "selections": [
+                    {
+                      "kind": "Field",
+                      "name": "__typename"
+                    },
+                    {
+                      "kind": "Field",
+                      "name": "upc"
+                    }
+                  ]
+                }
+              ]
             }
           ]
         },
-        "id": 17,
+        "id": 3,
         "dependsOn": [
-          2,
-          13
+          1,
+          2
         ],
         "completes": [
-          17,
           3
         ]
       },
@@ -782,130 +1194,15 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
         "nodes": [
           {
             "kind": "BatchFetch",
-            "serviceName": "products",
-            "operationKind": "query",
-            "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Product{name price weight}}}",
-            "entityBatch": {
-              "aliases": [
-                {
-                  "alias": "_e0",
-                  "representationsVariableName": "__batch_reps_0",
-                  "paths": [
-                    [
-                      {
-                        "Field": "topProducts"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "author"
-                      },
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "product"
-                      }
-                    ],
-                    [
-                      {
-                        "Field": "users"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "product"
-                      },
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "author"
-                      },
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "product"
-                      }
-                    ],
-                    [
-                      {
-                        "Field": "users"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "product"
-                      }
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "Product",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "upc"
-                        }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            },
-            "id": 22,
-            "dependsOn": [
-              3,
-              17
-            ],
-            "completes": [
-              22,
-              12,
-              7
-            ]
-          },
-          {
-            "kind": "BatchFetch",
             "serviceName": "accounts",
             "operationKind": "query",
-            "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on User{name}}}",
+            "operation": "query($__batch_reps_0:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on User{name}}}",
             "entityBatch": {
               "aliases": [
                 {
                   "alias": "_e0",
                   "representationsVariableName": "__batch_reps_0",
                   "paths": [
-                    [
-                      {
-                        "Field": "topProducts"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "author"
-                      }
-                    ],
                     [
                       {
                         "Field": "users"
@@ -918,6 +1215,19 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
                       {
                         "Field": "product"
                       },
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "author"
+                      }
+                    ],
+                    [
+                      {
+                        "Field": "topProducts"
+                      },
+                      "@",
                       {
                         "Field": "reviews"
                       },
@@ -946,14 +1256,111 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
                 }
               ]
             },
-            "id": 18,
+            "id": 4,
             "dependsOn": [
-              3,
-              17
+              3
             ],
             "completes": [
-              18,
-              8
+              4
+            ]
+          },
+          {
+            "kind": "BatchFetch",
+            "serviceName": "products",
+            "operationKind": "query",
+            "operation": "query($__batch_reps_0:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on Product{name price weight}}}",
+            "entityBatch": {
+              "aliases": [
+                {
+                  "alias": "_e0",
+                  "representationsVariableName": "__batch_reps_0",
+                  "paths": [
+                    [
+                      {
+                        "Field": "users"
+                      },
+                      "@",
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "product"
+                      }
+                    ],
+                    [
+                      {
+                        "Field": "users"
+                      },
+                      "@",
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "product"
+                      },
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "author"
+                      },
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "product"
+                      }
+                    ],
+                    [
+                      {
+                        "Field": "topProducts"
+                      },
+                      "@",
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "author"
+                      },
+                      {
+                        "Field": "reviews"
+                      },
+                      "@",
+                      {
+                        "Field": "product"
+                      }
+                    ]
+                  ],
+                  "requires": [
+                    {
+                      "kind": "InlineFragment",
+                      "typeCondition": "Product",
+                      "selections": [
+                        {
+                          "kind": "Field",
+                          "name": "__typename"
+                        },
+                        {
+                          "kind": "Field",
+                          "name": "upc"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "id": 5,
+            "dependsOn": [
+              3
+            ],
+            "completes": [
+              5
             ]
           }
         ]
@@ -962,7 +1369,7 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
         "kind": "BatchFetch",
         "serviceName": "inventory",
         "operationKind": "query",
-        "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Product{inStock shippingEstimate}}}",
+        "operation": "query($__batch_reps_0:[_Any!]!){_e0:_entities(representations:$__batch_reps_0){...on Product{inStock shippingEstimate}}}",
         "entityBatch": {
           "aliases": [
             {
@@ -971,16 +1378,9 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
               "paths": [
                 [
                   {
-                    "Field": "topProducts"
+                    "Field": "users"
                   },
                   "@",
-                  {
-                    "Field": "reviews"
-                  },
-                  "@",
-                  {
-                    "Field": "author"
-                  },
                   {
                     "Field": "reviews"
                   },
@@ -1008,19 +1408,6 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
                   {
                     "Field": "author"
                   },
-                  {
-                    "Field": "reviews"
-                  },
-                  "@",
-                  {
-                    "Field": "product"
-                  }
-                ],
-                [
-                  {
-                    "Field": "users"
-                  },
-                  "@",
                   {
                     "Field": "reviews"
                   },
@@ -1034,6 +1421,26 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
                     "Field": "topProducts"
                   },
                   "@"
+                ],
+                [
+                  {
+                    "Field": "topProducts"
+                  },
+                  "@",
+                  {
+                    "Field": "reviews"
+                  },
+                  "@",
+                  {
+                    "Field": "author"
+                  },
+                  {
+                    "Field": "reviews"
+                  },
+                  "@",
+                  {
+                    "Field": "product"
+                  }
                 ]
               ],
               "requires": [
@@ -1063,18 +1470,14 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
             }
           ]
         },
-        "id": 19,
+        "id": 6,
         "dependsOn": [
-          7,
-          12,
-          13,
-          22
+          3,
+          5,
+          2
         ],
         "completes": [
-          19,
-          9,
-          4,
-          15
+          6
         ]
       }
     ]
@@ -1083,226 +1486,621 @@ exports[`fixtures > should planAsync federation-example/query.graphql 1`] = `
     "rootType": "Query",
     "fields": [
       {
-        "name": "users",
-        "itemNonNull": [
+        "key": "users",
+        "kind": "object",
+        "from": [
+          "users"
+        ],
+        "nonNull": [
+          false,
           false
         ],
-        "selections": [
-          {
-            "name": "id",
-            "nonNull": true
-          },
-          {
-            "name": "username"
-          },
-          {
-            "name": "name"
-          },
-          {
-            "name": "reviews",
-            "itemNonNull": [
-              false
-            ],
-            "selections": [
-              {
-                "name": "id",
-                "nonNull": true
-              },
-              {
-                "name": "body"
-              },
-              {
-                "name": "product",
-                "selections": [
+        "selection": {
+          "objectType": "User",
+          "fields": [
+            {
+              "key": "id",
+              "kind": "scalar",
+              "from": [
+                "id"
+              ],
+              "nonNull": [
+                true
+              ]
+            },
+            {
+              "key": "username",
+              "kind": "scalar",
+              "from": [
+                "username"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "name",
+              "kind": "scalar",
+              "from": [
+                "name"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "reviews",
+              "kind": "object",
+              "from": [
+                "reviews"
+              ],
+              "nonNull": [
+                false,
+                false
+              ],
+              "selection": {
+                "objectType": "Review",
+                "fields": [
                   {
-                    "name": "inStock"
+                    "key": "id",
+                    "kind": "scalar",
+                    "from": [
+                      "id"
+                    ],
+                    "nonNull": [
+                      true
+                    ]
                   },
                   {
-                    "name": "name"
+                    "key": "body",
+                    "kind": "scalar",
+                    "from": [
+                      "body"
+                    ],
+                    "nonNull": [
+                      false
+                    ]
                   },
                   {
-                    "name": "price"
-                  },
-                  {
-                    "name": "shippingEstimate"
-                  },
-                  {
-                    "name": "upc",
-                    "nonNull": true
-                  },
-                  {
-                    "name": "weight"
-                  },
-                  {
-                    "name": "reviews",
-                    "itemNonNull": [
+                    "key": "product",
+                    "kind": "object",
+                    "from": [
+                      "product"
+                    ],
+                    "nonNull": [
                       false
                     ],
-                    "selections": [
-                      {
-                        "name": "id",
-                        "nonNull": true
-                      },
-                      {
-                        "name": "body"
-                      },
-                      {
-                        "name": "author",
-                        "selections": [
-                          {
-                            "name": "id",
-                            "nonNull": true
-                          },
-                          {
-                            "name": "username"
-                          },
-                          {
-                            "name": "name"
-                          },
-                          {
-                            "name": "reviews",
-                            "itemNonNull": [
-                              false
-                            ],
-                            "selections": [
+                    "selection": {
+                      "objectType": "Product",
+                      "fields": [
+                        {
+                          "key": "inStock",
+                          "kind": "scalar",
+                          "from": [
+                            "inStock"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "name",
+                          "kind": "scalar",
+                          "from": [
+                            "name"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "price",
+                          "kind": "scalar",
+                          "from": [
+                            "price"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "shippingEstimate",
+                          "kind": "scalar",
+                          "from": [
+                            "shippingEstimate"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "upc",
+                          "kind": "scalar",
+                          "from": [
+                            "upc"
+                          ],
+                          "nonNull": [
+                            true
+                          ]
+                        },
+                        {
+                          "key": "weight",
+                          "kind": "scalar",
+                          "from": [
+                            "weight"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "reviews",
+                          "kind": "object",
+                          "from": [
+                            "reviews"
+                          ],
+                          "nonNull": [
+                            false,
+                            false
+                          ],
+                          "selection": {
+                            "objectType": "Review",
+                            "fields": [
                               {
-                                "name": "id",
-                                "nonNull": true
-                              },
-                              {
-                                "name": "body"
-                              },
-                              {
-                                "name": "product",
-                                "selections": [
-                                  {
-                                    "name": "inStock"
-                                  },
-                                  {
-                                    "name": "name"
-                                  },
-                                  {
-                                    "name": "price"
-                                  },
-                                  {
-                                    "name": "shippingEstimate"
-                                  },
-                                  {
-                                    "name": "upc",
-                                    "nonNull": true
-                                  },
-                                  {
-                                    "name": "weight"
-                                  }
+                                "key": "id",
+                                "kind": "scalar",
+                                "from": [
+                                  "id"
+                                ],
+                                "nonNull": [
+                                  true
                                 ]
+                              },
+                              {
+                                "key": "body",
+                                "kind": "scalar",
+                                "from": [
+                                  "body"
+                                ],
+                                "nonNull": [
+                                  false
+                                ]
+                              },
+                              {
+                                "key": "author",
+                                "kind": "object",
+                                "from": [
+                                  "author"
+                                ],
+                                "nonNull": [
+                                  false
+                                ],
+                                "selection": {
+                                  "objectType": "User",
+                                  "fields": [
+                                    {
+                                      "key": "id",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "id"
+                                      ],
+                                      "nonNull": [
+                                        true
+                                      ]
+                                    },
+                                    {
+                                      "key": "username",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "username"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "name",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "name"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "reviews",
+                                      "kind": "object",
+                                      "from": [
+                                        "reviews"
+                                      ],
+                                      "nonNull": [
+                                        false,
+                                        false
+                                      ],
+                                      "selection": {
+                                        "objectType": "Review",
+                                        "fields": [
+                                          {
+                                            "key": "id",
+                                            "kind": "scalar",
+                                            "from": [
+                                              "id"
+                                            ],
+                                            "nonNull": [
+                                              true
+                                            ]
+                                          },
+                                          {
+                                            "key": "body",
+                                            "kind": "scalar",
+                                            "from": [
+                                              "body"
+                                            ],
+                                            "nonNull": [
+                                              false
+                                            ]
+                                          },
+                                          {
+                                            "key": "product",
+                                            "kind": "object",
+                                            "from": [
+                                              "product"
+                                            ],
+                                            "nonNull": [
+                                              false
+                                            ],
+                                            "selection": {
+                                              "objectType": "Product",
+                                              "fields": [
+                                                {
+                                                  "key": "inStock",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "inStock"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "name",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "name"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "price",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "price"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "shippingEstimate",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "shippingEstimate"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "upc",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "upc"
+                                                  ],
+                                                  "nonNull": [
+                                                    true
+                                                  ]
+                                                },
+                                                {
+                                                  "key": "weight",
+                                                  "kind": "scalar",
+                                                  "from": [
+                                                    "weight"
+                                                  ],
+                                                  "nonNull": [
+                                                    false
+                                                  ]
+                                                }
+                                              ]
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
                               }
                             ]
                           }
-                        ]
-                      }
-                    ]
+                        }
+                      ]
+                    }
                   }
                 ]
               }
-            ]
-          }
-        ]
+            }
+          ]
+        }
       },
       {
-        "name": "topProducts",
-        "itemNonNull": [
+        "key": "topProducts",
+        "kind": "object",
+        "from": [
+          "topProducts"
+        ],
+        "nonNull": [
+          false,
           false
         ],
-        "selections": [
-          {
-            "name": "inStock"
-          },
-          {
-            "name": "name"
-          },
-          {
-            "name": "price"
-          },
-          {
-            "name": "shippingEstimate"
-          },
-          {
-            "name": "upc",
-            "nonNull": true
-          },
-          {
-            "name": "weight"
-          },
-          {
-            "name": "reviews",
-            "itemNonNull": [
-              false
-            ],
-            "selections": [
-              {
-                "name": "id",
-                "nonNull": true
-              },
-              {
-                "name": "body"
-              },
-              {
-                "name": "author",
-                "selections": [
+        "selection": {
+          "objectType": "Product",
+          "fields": [
+            {
+              "key": "inStock",
+              "kind": "scalar",
+              "from": [
+                "inStock"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "name",
+              "kind": "scalar",
+              "from": [
+                "name"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "price",
+              "kind": "scalar",
+              "from": [
+                "price"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "shippingEstimate",
+              "kind": "scalar",
+              "from": [
+                "shippingEstimate"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "upc",
+              "kind": "scalar",
+              "from": [
+                "upc"
+              ],
+              "nonNull": [
+                true
+              ]
+            },
+            {
+              "key": "weight",
+              "kind": "scalar",
+              "from": [
+                "weight"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "reviews",
+              "kind": "object",
+              "from": [
+                "reviews"
+              ],
+              "nonNull": [
+                false,
+                false
+              ],
+              "selection": {
+                "objectType": "Review",
+                "fields": [
                   {
-                    "name": "id",
-                    "nonNull": true
+                    "key": "id",
+                    "kind": "scalar",
+                    "from": [
+                      "id"
+                    ],
+                    "nonNull": [
+                      true
+                    ]
                   },
                   {
-                    "name": "username"
+                    "key": "body",
+                    "kind": "scalar",
+                    "from": [
+                      "body"
+                    ],
+                    "nonNull": [
+                      false
+                    ]
                   },
                   {
-                    "name": "name"
-                  },
-                  {
-                    "name": "reviews",
-                    "itemNonNull": [
+                    "key": "author",
+                    "kind": "object",
+                    "from": [
+                      "author"
+                    ],
+                    "nonNull": [
                       false
                     ],
-                    "selections": [
-                      {
-                        "name": "id",
-                        "nonNull": true
-                      },
-                      {
-                        "name": "body"
-                      },
-                      {
-                        "name": "product",
-                        "selections": [
-                          {
-                            "name": "inStock"
-                          },
-                          {
-                            "name": "name"
-                          },
-                          {
-                            "name": "price"
-                          },
-                          {
-                            "name": "shippingEstimate"
-                          },
-                          {
-                            "name": "upc",
-                            "nonNull": true
-                          },
-                          {
-                            "name": "weight"
+                    "selection": {
+                      "objectType": "User",
+                      "fields": [
+                        {
+                          "key": "id",
+                          "kind": "scalar",
+                          "from": [
+                            "id"
+                          ],
+                          "nonNull": [
+                            true
+                          ]
+                        },
+                        {
+                          "key": "username",
+                          "kind": "scalar",
+                          "from": [
+                            "username"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "name",
+                          "kind": "scalar",
+                          "from": [
+                            "name"
+                          ],
+                          "nonNull": [
+                            false
+                          ]
+                        },
+                        {
+                          "key": "reviews",
+                          "kind": "object",
+                          "from": [
+                            "reviews"
+                          ],
+                          "nonNull": [
+                            false,
+                            false
+                          ],
+                          "selection": {
+                            "objectType": "Review",
+                            "fields": [
+                              {
+                                "key": "id",
+                                "kind": "scalar",
+                                "from": [
+                                  "id"
+                                ],
+                                "nonNull": [
+                                  true
+                                ]
+                              },
+                              {
+                                "key": "body",
+                                "kind": "scalar",
+                                "from": [
+                                  "body"
+                                ],
+                                "nonNull": [
+                                  false
+                                ]
+                              },
+                              {
+                                "key": "product",
+                                "kind": "object",
+                                "from": [
+                                  "product"
+                                ],
+                                "nonNull": [
+                                  false
+                                ],
+                                "selection": {
+                                  "objectType": "Product",
+                                  "fields": [
+                                    {
+                                      "key": "inStock",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "inStock"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "name",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "name"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "price",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "price"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "shippingEstimate",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "shippingEstimate"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    },
+                                    {
+                                      "key": "upc",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "upc"
+                                      ],
+                                      "nonNull": [
+                                        true
+                                      ]
+                                    },
+                                    {
+                                      "key": "weight",
+                                      "kind": "scalar",
+                                      "from": [
+                                        "weight"
+                                      ],
+                                      "nonNull": [
+                                        false
+                                      ]
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
                           }
-                        ]
-                      }
-                    ]
+                        }
+                      ]
+                    }
                   }
                 ]
               }
-            ]
-          }
-        ]
+            }
+          ]
+        }
       }
     ]
   }
@@ -1316,36 +2114,64 @@ exports[`fixtures > should planAsync simple-inaccessible/test-2.graphql 1`] = `
     "kind": "Fetch",
     "serviceName": "friends",
     "operationKind": "query",
-    "operation": "{usersInFriends{id friends(type: FRIEND){id}}}",
-    "id": 2,
+    "operation": "{usersInFriends{id friends(type:FRIEND){id}}}",
+    "id": 1,
     "dependsOn": []
   },
   "projection": {
     "rootType": "Query",
     "fields": [
       {
-        "name": "usersInFriends",
-        "nonNull": true,
-        "itemNonNull": [
+        "key": "usersInFriends",
+        "kind": "object",
+        "from": [
+          "usersInFriends"
+        ],
+        "nonNull": [
+          true,
           true
         ],
-        "selections": [
-          {
-            "name": "id"
-          },
-          {
-            "name": "friends",
-            "nonNull": true,
-            "itemNonNull": [
-              true
-            ],
-            "selections": [
-              {
-                "name": "id"
+        "selection": {
+          "objectType": "User",
+          "fields": [
+            {
+              "key": "id",
+              "kind": "scalar",
+              "from": [
+                "id"
+              ],
+              "nonNull": [
+                false
+              ]
+            },
+            {
+              "key": "friends",
+              "kind": "object",
+              "from": [
+                "friends"
+              ],
+              "nonNull": [
+                true,
+                true
+              ],
+              "selection": {
+                "objectType": "User",
+                "fields": [
+                  {
+                    "key": "id",
+                    "kind": "scalar",
+                    "from": [
+                      "id"
+                    ],
+                    "nonNull": [
+                      false
+                    ]
+                  }
+                ]
               }
-            ]
-          }
-        ]
+            }
+          ]
+        }
       }
     ]
   }
@@ -1353,7 +2179,7 @@ exports[`fixtures > should planAsync simple-inaccessible/test-2.graphql 1`] = `
 `;
 
 exports[`should expose consumer schema without federation internals 1`] = `
-"schema @transport(subgraph: \\"age\\", kind: \\"http\\", location: \\"http://localhost/simple-inaccessible/age\\") @transport(subgraph: \\"friends\\", kind: \\"http\\", location: \\"http://localhost/simple-inaccessible/friends\\") {\\n  query: Query\\n}\\n\\nenum FriendType {\\n  FRIEND\\n}\\n\\ntype Query {\\n  usersInAge: [User!]!\\n  usersInFriends: [User!]!\\n  __schema: __Schema!\\n  __type(name: String!): __Type\\n}\\n\\ntype User {\\n  id: ID\\n  age: Int\\n  friends: [User!]!\\n  type: FriendType\\n}\\n\\n\\"Directs the executor to skip this field or fragment when the \`if\` argument is true.\\"\\ndirective @skip(\\"Skipped when true.\\" if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\\n\\n\\"Directs the executor to include this field or fragment only when the \`if\` argument is true.\\"\\ndirective @include(\\"Included when true.\\" if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\\n\\ndirective @deprecated(reason: String = \\"No longer supported\\") on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE\\n\\ndirective @specifiedBy(url: String!) on SCALAR\\n\\ndirective @oneOf on INPUT_OBJECT\\n\\n\\"The \`Boolean\` scalar type represents \`true\` or \`false\` values.\\"\\nscalar Boolean\\n\\n\\"The \`Float\` scalar type represents signed double-precision fractional values as specified by [IEEE 754](https://en.wikipedia.org/wiki/IEEE_floating_point). Float can represent values between -(2^53 - 1) and 2^53 - 1, inclusive.\\"\\nscalar Float\\n\\n\\"The \`Int\` scalar type represents non-fractional signed whole numeric values. Int can represent values between -(2^31) and 2^31 - 1.\\"\\nscalar Int\\n\\n\\"The \`ID\` scalar type represents a unique identifier, often used to refetch an object or as key for a cache. The ID type appears in a JSON response as a String; however, it is not intended to be human-readable. When expected as an input type, any string (such as \`\\\\\\"4\\\\\\"\`) or integer (such as \`4\`) input value will be accepted as an ID.\\"\\nscalar ID\\n\\n\\"The \`String\` scalar type represents textual data, represented as UTF-8 character sequences. The String type is most often used by GraphQL to represent free-form human-readable text.\\"\\nscalar String\\n\\ntype __Schema {\\n  description: String\\n  types: [__Type!]!\\n  queryType: __Type!\\n  mutationType: __Type\\n  subscriptionType: __Type\\n  directives: [__Directive!]!\\n}\\n\\ntype __Type {\\n  kind: __TypeKind!\\n  name: String\\n  description: String\\n  specifiedByURL: String\\n  fields(includeDeprecated: Boolean = false): [__Field!]\\n  interfaces: [__Type!]\\n  possibleTypes: [__Type!]\\n  enumValues(includeDeprecated: Boolean = false): [__EnumValue!]\\n  inputFields(includeDeprecated: Boolean = false): [__InputValue!]\\n  ofType: __Type\\n  isOneOf: Boolean\\n}\\n\\ntype __Field {\\n  name: String!\\n  description: String\\n  args(includeDeprecated: Boolean = false): [__InputValue!]!\\n  type: __Type!\\n  isDeprecated: Boolean!\\n  deprecationReason: String\\n}\\n\\ntype __InputValue {\\n  name: String!\\n  description: String\\n  type: __Type!\\n  defaultValue: String\\n  isDeprecated: Boolean!\\n  deprecationReason: String\\n}\\n\\ntype __EnumValue {\\n  name: String!\\n  description: String\\n  isDeprecated: Boolean!\\n  deprecationReason: String\\n}\\n\\nenum __TypeKind {\\n  SCALAR\\n  OBJECT\\n  INTERFACE\\n  UNION\\n  ENUM\\n  INPUT_OBJECT\\n  LIST\\n  NON_NULL\\n}\\n\\ntype __Directive {\\n  name: String!\\n  description: String\\n  locations: [__DirectiveLocation!]!\\n  args(includeDeprecated: Boolean = false): [__InputValue!]!\\n  isRepeatable: Boolean!\\n}\\n\\nenum __DirectiveLocation {\\n  QUERY\\n  MUTATION\\n  SUBSCRIPTION\\n  FIELD\\n  FRAGMENT_DEFINITION\\n  FRAGMENT_SPREAD\\n  INLINE_FRAGMENT\\n  SCHEMA\\n  SCALAR\\n  OBJECT\\n  FIELD_DEFINITION\\n  ARGUMENT_DEFINITION\\n  INTERFACE\\n  UNION\\n  ENUM\\n  ENUM_VALUE\\n  INPUT_OBJECT\\n  INPUT_FIELD_DEFINITION\\n}\\n"
+"schema @transport(subgraph: \\"age\\", kind: \\"http\\", location: \\"http://localhost/simple-inaccessible/age\\") @transport(subgraph: \\"friends\\", kind: \\"http\\", location: \\"http://localhost/simple-inaccessible/friends\\") {\\n  query: Query\\n}\\n\\nenum FriendType {\\n  FRIEND\\n}\\n\\ntype Query {\\n  usersInAge: [User!]!\\n  usersInFriends: [User!]!\\n  __schema: __Schema!\\n  __type(name: String!): __Type\\n}\\n\\ntype User {\\n  id: ID\\n  age: Int\\n  friends: [User!]!\\n  type: FriendType\\n}\\n\\n\\"Directs the executor to skip this field or fragment when the \`if\` argument is true.\\"\\ndirective @skip(\\n    \\"Skipped when true.\\"\\n    if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\\n\\n\\"Directs the executor to include this field or fragment only when the \`if\` argument is true.\\"\\ndirective @include(\\n    \\"Included when true.\\"\\n    if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT\\n\\ndirective @deprecated(reason: String = \\"No longer supported\\") on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE\\n\\ndirective @specifiedBy(url: String!) on SCALAR\\n\\ndirective @oneOf on INPUT_OBJECT\\n\\n\\"The \`Boolean\` scalar type represents \`true\` or \`false\` values.\\"\\nscalar Boolean\\n\\n\\"The \`Float\` scalar type represents signed double-precision fractional values as specified by [IEEE 754](https://en.wikipedia.org/wiki/IEEE_floating_point). Float can represent values between -(2^53 - 1) and 2^53 - 1, inclusive.\\"\\nscalar Float\\n\\n\\"The \`Int\` scalar type represents non-fractional signed whole numeric values. Int can represent values between -(2^31) and 2^31 - 1.\\"\\nscalar Int\\n\\n\\"The \`ID\` scalar type represents a unique identifier, often used to refetch an object or as key for a cache. The ID type appears in a JSON response as a String; however, it is not intended to be human-readable. When expected as an input type, any string (such as \`\\\\\\"4\\\\\\"\`) or integer (such as \`4\`) input value will be accepted as an ID.\\"\\nscalar ID\\n\\n\\"The \`String\` scalar type represents textual data, represented as UTF-8 character sequences. The String type is most often used by GraphQL to represent free-form human-readable text.\\"\\nscalar String\\n\\ntype __Schema {\\n  description: String\\n  types: [__Type!]!\\n  queryType: __Type!\\n  mutationType: __Type\\n  subscriptionType: __Type\\n  directives: [__Directive!]!\\n}\\n\\ntype __Type {\\n  kind: __TypeKind!\\n  name: String\\n  description: String\\n  specifiedByURL: String\\n  fields(includeDeprecated: Boolean = false): [__Field!]\\n  interfaces: [__Type!]\\n  possibleTypes: [__Type!]\\n  enumValues(includeDeprecated: Boolean = false): [__EnumValue!]\\n  inputFields(includeDeprecated: Boolean = false): [__InputValue!]\\n  ofType: __Type\\n  isOneOf: Boolean\\n}\\n\\ntype __Field {\\n  name: String!\\n  description: String\\n  args(includeDeprecated: Boolean = false): [__InputValue!]!\\n  type: __Type!\\n  isDeprecated: Boolean!\\n  deprecationReason: String\\n}\\n\\ntype __InputValue {\\n  name: String!\\n  description: String\\n  type: __Type!\\n  defaultValue: String\\n  isDeprecated: Boolean!\\n  deprecationReason: String\\n}\\n\\ntype __EnumValue {\\n  name: String!\\n  description: String\\n  isDeprecated: Boolean!\\n  deprecationReason: String\\n}\\n\\nenum __TypeKind {\\n  SCALAR\\n  OBJECT\\n  INTERFACE\\n  UNION\\n  ENUM\\n  INPUT_OBJECT\\n  LIST\\n  NON_NULL\\n}\\n\\ntype __Directive {\\n  name: String!\\n  description: String\\n  locations: [__DirectiveLocation!]!\\n  args(includeDeprecated: Boolean = false): [__InputValue!]!\\n  isRepeatable: Boolean!\\n}\\n\\nenum __DirectiveLocation {\\n  QUERY\\n  MUTATION\\n  SUBSCRIPTION\\n  FIELD\\n  FRAGMENT_DEFINITION\\n  FRAGMENT_SPREAD\\n  INLINE_FRAGMENT\\n  SCHEMA\\n  SCALAR\\n  OBJECT\\n  FIELD_DEFINITION\\n  ARGUMENT_DEFINITION\\n  INTERFACE\\n  UNION\\n  ENUM\\n  ENUM_VALUE\\n  INPUT_OBJECT\\n  INPUT_FIELD_DEFINITION\\n}\\n"
 `;
 
 exports[`should expose the response projection 1`] = `
@@ -1361,104 +2187,146 @@ exports[`should expose the response projection 1`] = `
   "rootType": "Query",
   "fields": [
     {
-      "name": "owner",
-      "selections": [
-        {
-          "name": "__typename",
-          "typename": true,
-          "nonNull": true
-        },
-        {
-          "name": "grid",
-          "nonNull": true,
-          "itemNonNull": [
-            false,
-            true
-          ]
-        },
-        {
-          "name": "pets",
-          "itemNonNull": [
-            true
-          ],
-          "condition": {
-            "and": [
-              {
-                "fieldType": [
-                  "Cat",
-                  "Dog",
-                  "Pet"
-                ]
-              },
-              {
-                "include": "withPets"
-              }
+      "key": "owner",
+      "kind": "object",
+      "from": [
+        "owner"
+      ],
+      "nonNull": [
+        false
+      ],
+      "selection": {
+        "objectType": "Owner",
+        "fields": [
+          {
+            "key": "__typename",
+            "kind": "typename",
+            "nonNull": [
+              true
             ]
           },
-          "selections": [
-            {
-              "name": "name",
-              "nonNull": true,
-              "condition": {
-                "include": "withPets"
-              }
+          {
+            "key": "grid",
+            "kind": "scalar",
+            "from": [
+              "grid"
+            ],
+            "nonNull": [
+              true,
+              false,
+              true
+            ]
+          },
+          {
+            "key": "pets",
+            "kind": "object",
+            "from": [
+              "pets"
+            ],
+            "nonNull": [
+              false,
+              true
+            ],
+            "if": {
+              "withPets": true
             },
-            {
-              "name": "breed",
-              "alias": "kind",
-              "parentTypes": [
-                "Dog"
-              ],
-              "condition": {
-                "and": [
-                  {
-                    "include": "withPets"
-                  },
-                  {
-                    "enumValues": [
-                      "LAB",
-                      "POODLE"
-                    ]
-                  }
-                ]
-              }
-            },
-            {
-              "name": "lives",
-              "parentTypes": [
+            "selection": {
+              "possibleTypes": [
+                "Dog",
                 "Cat"
               ],
-              "condition": {
-                "include": "withPets"
-              }
+              "abstractType": "Pet",
+              "fields": [
+                {
+                  "key": "name",
+                  "kind": "scalar",
+                  "from": [
+                    "name"
+                  ],
+                  "nonNull": [
+                    true
+                  ],
+                  "if": {
+                    "withPets": true
+                  }
+                },
+                {
+                  "key": "kind",
+                  "kind": "enum",
+                  "from": [
+                    "kind"
+                  ],
+                  "nonNull": [
+                    false
+                  ],
+                  "if": {
+                    "withPets": true
+                  },
+                  "parentTypes": [
+                    "Dog"
+                  ],
+                  "enumValues": [
+                    "LAB",
+                    "POODLE"
+                  ]
+                },
+                {
+                  "key": "lives",
+                  "kind": "scalar",
+                  "from": [
+                    "lives"
+                  ],
+                  "nonNull": [
+                    false
+                  ],
+                  "if": {
+                    "withPets": true
+                  },
+                  "parentTypes": [
+                    "Cat"
+                  ]
+                }
+              ]
             }
-          ]
-        },
-        {
-          "name": "favorite",
-          "condition": {
-            "fieldType": [
-              "Animal",
-              "Cat",
-              "Dog"
-            ]
           },
-          "selections": [
-            {
-              "name": "breed",
-              "parentTypes": [
-                "Dog"
+          {
+            "key": "favorite",
+            "kind": "object",
+            "from": [
+              "favorite"
+            ],
+            "nonNull": [
+              false
+            ],
+            "selection": {
+              "possibleTypes": [
+                "Dog",
+                "Cat"
               ],
-              "condition": {
-                "enumValues": [
-                  "LAB",
-                  "POODLE"
-                ]
-              }
+              "abstractType": "Animal",
+              "fields": [
+                {
+                  "key": "breed",
+                  "kind": "enum",
+                  "from": [
+                    "breed"
+                  ],
+                  "nonNull": [
+                    false
+                  ],
+                  "parentTypes": [
+                    "Dog"
+                  ],
+                  "enumValues": [
+                    "LAB",
+                    "POODLE"
+                  ]
+                }
+              ]
             }
-          ]
-        }
-      ]
+          }
+        ]
+      }
     }
   ]
 }

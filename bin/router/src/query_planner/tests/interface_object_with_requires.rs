@@ -1,5 +1,5 @@
 use crate::query_planner::{
-    graph::PlannerOverrideContext,
+    tests::testkit::PlannerOverrideContext,
     tests::testkit::{build_query_plan, build_query_plan_with_defaults, init_logger},
     utils::parsing::parse_operation,
 };
@@ -24,168 +24,33 @@ fn interface_object_requiring_interface_fields() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            anotherUsers {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "a") {
-            {
-              ... on NodeWithName {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                name
-              }
-            }
-          },
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "b") {
-            {
-              ... on NodeWithName {
-                __typename
-                name
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                username
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] b               [0], [1]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{anotherUsers{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "anotherUsers"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{name}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "NodeWithName",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "inputRewrites": [
-                {
-                  "ValueSetter": {
-                    "path": [
-                      {
-                        "TypenameEquals": [
-                          "NodeWithName"
-                        ]
-                      },
-                      {
-                        "Key": "__typename"
-                      }
-                    ],
-                    "setValueTo": "NodeWithName"
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "anotherUsers"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{username}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "NodeWithName",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "name"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "inputRewrites": [
-                {
-                  "ValueSetter": {
-                    "path": [
-                      {
-                        "TypenameEquals": [
-                          "NodeWithName"
-                        ]
-                      },
-                      {
-                        "Key": "__typename"
-                      }
-                    ],
-                    "setValueTo": "NodeWithName"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] b
+      out
+        { anotherUsers { id __typename } }
+
+    [1] a   after [0]
+      merge
+        anotherUsers.@
+      in
+        ... on NodeWithName { __typename id }
+      out
+        ... on NodeWithName { name }
+
+    [2] b   after [0], [1]
+      merge
+        anotherUsers.@
+      in
+        ... on NodeWithName { __typename id name }
+      out
+        ... on NodeWithName { username }
+    ");
 
     Ok(())
 }
@@ -209,106 +74,24 @@ fn interface_field_from_remote_graph_with_requires() -> Result<(), Box<dyn Error
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            users {
-              __typename
-              id
-              name
-            }
-          }
-        },
-        Flatten(path: "users.@") {
-          Fetch(service: "b") {
-            {
-              ... on NodeWithName {
-                __typename
-                name
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                username
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "{users{__typename id name}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "users"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{username}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "NodeWithName",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "name"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "inputRewrites": [
-                {
-                  "ValueSetter": {
-                    "path": [
-                      {
-                        "TypenameEquals": [
-                          "NodeWithName"
-                        ]
-                      },
-                      {
-                        "Key": "__typename"
-                      }
-                    ],
-                    "setValueTo": "NodeWithName"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] a
+      out
+        { users { id name __typename } }
+
+    [1] b   after [0]
+      merge
+        users.@
+      in
+        ... on NodeWithName { __typename id name }
+      out
+        ... on NodeWithName { username }
+    ");
 
     Ok(())
 }
@@ -332,103 +115,24 @@ fn inline_fragment_on_interface_object_for_remote_type_field() -> Result<(), Box
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            anotherUsers {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "a") {
-            {
-              ... on NodeWithName {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                __typename
-                ... on User {
-                  age
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{anotherUsers{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "anotherUsers"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{__typename ...on User{age}}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "NodeWithName",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "inputRewrites": [
-                {
-                  "ValueSetter": {
-                    "path": [
-                      {
-                        "TypenameEquals": [
-                          "NodeWithName"
-                        ]
-                      },
-                      {
-                        "Key": "__typename"
-                      }
-                    ],
-                    "setValueTo": "NodeWithName"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] b
+      out
+        { anotherUsers { __typename id } }
+
+    [1] a   after [0]
+      merge
+        anotherUsers.@
+      in
+        ... on NodeWithName { __typename id }
+      out
+        ... on NodeWithName { ... on User { age } __typename }
+    ");
 
     Ok(())
 }
@@ -452,32 +156,15 @@ fn inline_fragment_on_local_type_behind_interface() -> Result<(), Box<dyn Error>
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        {
-          users {
-            __typename
-            ... on User {
-              age
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "a",
-        "operationKind": "query",
-        "operation": "{users{__typename ...on User{age}}}"
-      }
-    }
-    "#);
+    [0] a
+      out
+        { users { ... on User { age } __typename } }
+    ");
 
     Ok(())
 }
@@ -506,174 +193,33 @@ fn interface_object_field_with_requires_and_inline_fragment() -> Result<(), Box<
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            anotherUsers {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "a") {
-            {
-              ... on NodeWithName {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                __typename
-                ... on User {
-                  age
-                  name
-                  id
-                }
-                name
-              }
-            }
-          },
-        },
-        Flatten(path: "anotherUsers.@") {
-          Fetch(service: "b") {
-            {
-              ... on NodeWithName {
-                __typename
-                name
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                username
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+      [2] b               [1]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{anotherUsers{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "anotherUsers"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{__typename ...on User{age name id} name}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "NodeWithName",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "inputRewrites": [
-                {
-                  "ValueSetter": {
-                    "path": [
-                      {
-                        "TypenameEquals": [
-                          "NodeWithName"
-                        ]
-                      },
-                      {
-                        "Key": "__typename"
-                      }
-                    ],
-                    "setValueTo": "NodeWithName"
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "anotherUsers"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{username}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "NodeWithName",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "name"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "inputRewrites": [
-                {
-                  "ValueSetter": {
-                    "path": [
-                      {
-                        "TypenameEquals": [
-                          "NodeWithName"
-                        ]
-                      },
-                      {
-                        "Key": "__typename"
-                      }
-                    ],
-                    "setValueTo": "NodeWithName"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] b
+      out
+        { anotherUsers { id __typename } }
+
+    [1] a   after [0]
+      merge
+        anotherUsers.@
+      in
+        ... on NodeWithName { __typename id }
+      out
+        ... on NodeWithName { ... on User { age id name __typename } __typename name }
+
+    [2] b   after [1]
+      merge
+        anotherUsers.@
+      in
+        ... on User { __typename id name }
+      out
+        ... on NodeWithName { username }
+    ");
 
     Ok(())
 }
@@ -703,117 +249,24 @@ fn interface_field_from_remote_graph_with_requires_and_inline_fragment(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            users {
-              __typename
-              ... on User {
-                __typename
-                age
-                name
-                id
-              }
-              id
-              name
-            }
-          }
-        },
-        Flatten(path: "users.@|[User]") {
-          Fetch(service: "b") {
-            {
-              ... on NodeWithName {
-                __typename
-                name
-                id
-              }
-            } =>
-            {
-              ... on NodeWithName {
-                username
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "{users{__typename ...on User{__typename age name id} id name}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "users"
-              },
-              "@",
-              {
-                "TypeCondition": [
-                  "User"
-                ]
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on NodeWithName{username}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "NodeWithName",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "name"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "inputRewrites": [
-                {
-                  "ValueSetter": {
-                    "path": [
-                      {
-                        "TypenameEquals": [
-                          "NodeWithName"
-                        ]
-                      },
-                      {
-                        "Key": "__typename"
-                      }
-                    ],
-                    "setValueTo": "NodeWithName"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] a
+      out
+        { users { ... on User { age id name __typename } id name __typename } }
+
+    [1] b   after [0]
+      merge
+        users.@
+      in
+        ... on User { __typename id name }
+      out
+        ... on NodeWithName { username }
+    ");
 
     Ok(())
 }
@@ -841,22 +294,20 @@ fn conditional_same_type_fragment_under_a_type_condition() -> Result<(), Box<dyn
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($v:Boolean!) {
-          users {
-            __typename
-            ... on User {
-              ... on User @skip(if: $v) {
-                id
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $v: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { users { ... on User { ... on User @skip(if: $v) { id } } __typename } }
+      vars
+        $v
+    ");
 
     Ok(())
 }
@@ -883,22 +334,20 @@ fn conditional_type_condition_inside_a_conditional_fragment() -> Result<(), Box<
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "a") {
-        query ($a:Boolean!,$b:Boolean!) {
-          users {
-            __typename
-            ... on User @skip(if: $a) {
-              ... on User @skip(if: $b) {
-                id
-              }
-            }
-          }
-        }
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $a: Boolean!, $b: Boolean!
+
+    fetches
+      fetch               after
+      [0] a               -
+
+    [0] a
+      out
+        { users { ... on NodeWithName @skip(if: $a) { ... on User @skip(if: $b) { id } } __typename } }
+      vars
+        $a, $b
+    ");
 
     Ok(())
 }
@@ -922,63 +371,33 @@ fn interface_object_requires_field_external_in_one_member() -> Result<(), Box<dy
 
     // `fourth` needs `Account.title`. `first` has the field on the interface, but `Admin.title`
     // is `@external` there, so it can't give it for an `Admin`. That one comes from `third`.
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              id
-              ... on Admin {
-                __typename
-                id
-              }
-              ... on Moderator {
-                title
-              }
-            }
-          }
-        },
-        Flatten(path: "accounts.@|[Admin]") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                title
-              }
-            }
-          },
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "fourth") {
-            {
-              ... on Account {
-                __typename
-                id
-                ... on Admin {
-                  title
-                }
-                ... on Moderator {
-                  title
-                }
-              }
-            } =>
-            {
-              ... on Account {
-                fullTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+      [2] fourth          [0], [1]
+
+    [0] first
+      out
+        { accounts { __typename id ... on Admin { __typename id } ... on Moderator { title } } }
+
+    [1] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { title }
+
+    [2] fourth   after [0], [1]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id title }
+      out
+        ... on Account { fullTitle }
+    ");
 
     Ok(())
 }
@@ -995,63 +414,33 @@ fn interface_object_requires_field_overridden_in_one_member() -> Result<(), Box<
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              id
-              ... on Admin {
-                __typename
-                id
-              }
-              ... on Moderator {
-                title
-              }
-            }
-          }
-        },
-        Flatten(path: "accounts.@|[Admin]") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                title
-              }
-            }
-          },
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "fourth") {
-            {
-              ... on Account {
-                __typename
-                id
-                ... on Admin {
-                  title
-                }
-                ... on Moderator {
-                  title
-                }
-              }
-            } =>
-            {
-              ... on Account {
-                fullTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+      [2] fourth          [0], [1]
+
+    [0] first
+      out
+        { accounts { __typename id ... on Admin { __typename id } ... on Moderator { title } } }
+
+    [1] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { title }
+
+    [2] fourth   after [0], [1]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id title }
+      out
+        ... on Account { fullTitle }
+    ");
 
     Ok(())
 }
@@ -1072,63 +461,33 @@ fn interface_object_requires_field_progressively_overridden_in_one_member(
         PlannerOverrideContext::from_percentage(0.0),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", in_range), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              id
-              ... on Admin {
-                __typename
-                id
-              }
-              ... on Moderator {
-                title
-              }
-            }
-          }
-        },
-        Flatten(path: "accounts.@|[Admin]") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                title
-              }
-            }
-          },
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "fourth") {
-            {
-              ... on Account {
-                __typename
-                id
-                ... on Admin {
-                  title
-                }
-                ... on Moderator {
-                  title
-                }
-              }
-            } =>
-            {
-              ... on Account {
-                fullTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", in_range), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+      [2] fourth          [0], [1]
+
+    [0] first
+      out
+        { accounts { __typename id ... on Admin { __typename id } ... on Moderator { title } } }
+
+    [1] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { title }
+
+    [2] fourth   after [0], [1]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id title }
+      out
+        ... on Account { fullTitle }
+    ");
 
     let out_of_range = build_query_plan(
         fixture,
@@ -1136,42 +495,24 @@ fn interface_object_requires_field_progressively_overridden_in_one_member(
         PlannerOverrideContext::from_percentage(90.0),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", out_of_range), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              id
-              title
-            }
-          }
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "fourth") {
-            {
-              ... on Account {
-                __typename
-                ... on Admin {
-                  title
-                }
-                ... on Moderator {
-                  title
-                }
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                fullTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", out_of_range), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] fourth          [0]
+
+    [0] first
+      out
+        { accounts { __typename id title } }
+
+    [1] fourth   after [0]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id title }
+      out
+        ... on Account { fullTitle }
+    ");
 
     Ok(())
 }
@@ -1192,63 +533,33 @@ fn interface_object_requires_field_overridden_by_flag_in_one_member() -> Result<
         PlannerOverrideContext::from_flag("beta".to_string()),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", on), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              id
-              ... on Admin {
-                __typename
-                id
-              }
-              ... on Moderator {
-                title
-              }
-            }
-          }
-        },
-        Flatten(path: "accounts.@|[Admin]") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                title
-              }
-            }
-          },
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "fourth") {
-            {
-              ... on Account {
-                __typename
-                id
-                ... on Admin {
-                  title
-                }
-                ... on Moderator {
-                  title
-                }
-              }
-            } =>
-            {
-              ... on Account {
-                fullTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", on), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+      [2] fourth          [0], [1]
+
+    [0] first
+      out
+        { accounts { __typename id ... on Admin { __typename id } ... on Moderator { title } } }
+
+    [1] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { title }
+
+    [2] fourth   after [0], [1]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id title }
+      out
+        ... on Account { fullTitle }
+    ");
 
     let off = build_query_plan(
         fixture,
@@ -1256,42 +567,24 @@ fn interface_object_requires_field_overridden_by_flag_in_one_member() -> Result<
         PlannerOverrideContext::default(),
         Default::default(),
     )?;
-    insta::assert_snapshot!(format!("{}", off), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              id
-              title
-            }
-          }
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "fourth") {
-            {
-              ... on Account {
-                __typename
-                ... on Admin {
-                  title
-                }
-                ... on Moderator {
-                  title
-                }
-                id
-              }
-            } =>
-            {
-              ... on Account {
-                fullTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", off), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] fourth          [0]
+
+    [0] first
+      out
+        { accounts { __typename id title } }
+
+    [1] fourth   after [0]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id title }
+      out
+        ... on Account { fullTitle }
+    ");
 
     Ok(())
 }
@@ -1310,63 +603,33 @@ fn interface_object_requires_field_progressively_overridden_and_selected(
         Default::default(),
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "first") {
-          {
-            accounts {
-              __typename
-              ... on Admin {
-                __typename
-                id
-              }
-              ... on Moderator {
-                title
-              }
-              id
-            }
-          }
-        },
-        Flatten(path: "accounts.@|[Admin]") {
-          Fetch(service: "third") {
-            {
-              ... on Admin {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Admin {
-                title
-              }
-            }
-          },
-        },
-        Flatten(path: "accounts.@") {
-          Fetch(service: "fourth") {
-            {
-              ... on Account {
-                __typename
-                id
-                ... on Admin {
-                  title
-                }
-                ... on Moderator {
-                  title
-                }
-              }
-            } =>
-            {
-              ... on Account {
-                fullTitle
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] first           -
+      [1] third           [0]
+      [2] fourth          [0], [1]
+
+    [0] first
+      out
+        { accounts { ... on Moderator { title } __typename ... on Admin { __typename id } id } }
+
+    [1] third   after [0]
+      merge
+        accounts.@
+      in
+        ... on Admin { __typename id }
+      out
+        ... on Admin { title }
+
+    [2] fourth   after [0], [1]
+      merge
+        accounts.@
+      in
+        ... on Account { __typename id title }
+      out
+        ... on Account { fullTitle }
+    ");
 
     Ok(())
 }

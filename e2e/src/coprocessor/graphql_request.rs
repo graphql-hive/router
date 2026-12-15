@@ -642,6 +642,61 @@ async fn condition_check() {
     );
 }
 
+#[ntex::test]
+/// The query the coprocessor puts in place is validated like the client's: one whose fragments
+/// spread each other is a validation error, not a planner that never ends
+async fn validates_the_query_put_in_place() {
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+    let mut coprocessor = TestCoprocessor::new().await;
+    let host = coprocessor.host_with_port();
+
+    let request_stage_mock = coprocessor
+        .mock_stage("graphql.request")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "version": 1,
+                "control": "continue",
+                "body": {
+                    "query": "{ topProducts { ...A } } fragment A on Product { name ...B } fragment B on Product { upc ...A }"
+                }
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+
+    let router = TestRouter::builder()
+        .with_subgraphs(&subgraphs)
+        .inline_config(format!(
+            r#"
+                supergraph:
+                  source: file
+                  path: supergraph.graphql
+                coprocessor:
+                  url: http://{host}/coprocessor
+                  protocol: http1
+                  stages:
+                    graphql:
+                      request:
+                        include:
+                          body: [query]
+                "#
+        ))
+        .build()
+        .start()
+        .await;
+
+    let response = router
+        .send_graphql_request("{ topProducts(first:1) { name } }", None, None)
+        .await;
+    let body = response.json_body_string_pretty_stable().await;
+    assert!(body.contains("NoFragmentsCycle"), "{body}");
+
+    request_stage_mock.assert_async().await;
+}
+
 mod websocket {
     use futures::StreamExt;
     use hive_router::executor::executors::{
@@ -888,5 +943,106 @@ mod websocket {
         }
 
         request_stage_mock.assert_async().await;
+    }
+}
+
+mod validation_hooks_once {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hive_router::plugins::hooks::on_graphql_validation::{
+        OnGraphQLValidationStartHookPayload, OnGraphQLValidationStartHookResult,
+    };
+    use hive_router::plugins::hooks::on_plugin_init::{OnPluginInitPayload, OnPluginInitResult};
+    use hive_router::plugins::plugin_trait::{RouterPlugin, StartHookPayload};
+    use sonic_rs::json;
+
+    use crate::testkit::{
+        coprocessor::TestCoprocessor, ClientResponseExt, TestRouter, TestSubgraphs,
+    };
+
+    static VALIDATIONS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Default)]
+    struct CountValidations;
+
+    #[hive_router::async_trait]
+    impl RouterPlugin for CountValidations {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_count_validations"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_validation<'exec>(
+            &'exec self,
+            payload: OnGraphQLValidationStartHookPayload<'exec>,
+        ) -> OnGraphQLValidationStartHookResult<'exec> {
+            VALIDATIONS.fetch_add(1, Ordering::SeqCst);
+            payload.proceed()
+        }
+    }
+
+    /// The plugins' validation hooks run once, also when the coprocessor replaces the query
+    #[ntex::test]
+    async fn validation_hook_runs_once() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let mut coprocessor = TestCoprocessor::new().await;
+        let host = coprocessor.host_with_port();
+
+        let stage = coprocessor
+            .mock_stage("graphql.request")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "version": 1,
+                    "control": "continue",
+                    "body": { "query": "{ me { id } }" }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create();
+
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(format!(
+                r#"
+                supergraph:
+                  source: file
+                  path: supergraph.graphql
+                coprocessor:
+                  url: http://{host}/coprocessor
+                  protocol: http1
+                  stages:
+                    graphql:
+                      request:
+                        include:
+                          body: [query]
+                plugins:
+                  test_count_validations:
+                    enabled: true
+                "#
+            ))
+            .register_plugin::<CountValidations>()
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ topProducts(first: 1) { upc } }", None, None)
+            .await;
+        assert_eq!(res.status().as_u16(), 200);
+        // the query the coprocessor put in place is the one that ran
+        let body = res.json_body_string_pretty_stable().await;
+        assert!(body.contains("\"me\""), "{body}");
+        stage.assert_async().await;
+
+        let count = VALIDATIONS.load(Ordering::SeqCst);
+        assert_eq!(count, 1);
     }
 }

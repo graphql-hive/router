@@ -1,7 +1,41 @@
-use crate::query_planner::ast::value::Value as AstValue;
-use graphql_tools::parser::schema::Directive;
-
 use super::directives::FederationDirective;
+use crate::sdl::{unquote, Dir, Value};
+
+/// What a `@requiresScopes(scopes:)` or `@policy(policies:)` argument holds: OR groups of AND
+/// groups of names. The other variants say why it doesn't, the auth code turns them into errors.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum NameGroups {
+    Groups(Vec<Vec<String>>),
+    /// the argument isn't a list, as written in the schema
+    NotList(String),
+    /// one of the groups isn't a list
+    GroupNotList,
+    /// one of the names isn't a string, as written in the schema
+    NotString(String),
+}
+
+impl NameGroups {
+    fn read(value: Option<&Value<'_>>) -> Self {
+        let Some(Value::List(groups)) = value else {
+            return Self::NotList(value.map_or_else(|| "null".into(), |v| v.to_string()));
+        };
+        let mut read = Vec::with_capacity(groups.len());
+        for group in groups.iter() {
+            let Value::List(names) = group else {
+                return Self::GroupNotList;
+            };
+            let mut group = Vec::with_capacity(names.len());
+            for name in names.iter() {
+                let Value::Str(raw) = name else {
+                    return Self::NotString(name.to_string());
+                };
+                group.push(unquote(raw).into_owned());
+            }
+            read.push(group);
+        }
+        Self::Groups(read)
+    }
+}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AuthenticatedDirective {}
@@ -10,91 +44,87 @@ impl AuthenticatedDirective {
     pub const NAME: &str = "authenticated";
 }
 
-impl FederationDirective for AuthenticatedDirective {
+impl FederationDirective<'_> for AuthenticatedDirective {
     fn directive_name() -> &'static str {
         Self::NAME
     }
 
-    fn parse(_directive: &Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
+    fn parse(_directive: &Dir<'_>) -> Self {
         Self {}
     }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct RequiresScopesDirective {
-    pub scopes: AstValue,
+    pub scopes: NameGroups,
 }
 
 impl RequiresScopesDirective {
     pub const NAME: &str = "requiresScopes";
 }
 
-impl FederationDirective for RequiresScopesDirective {
+impl FederationDirective<'_> for RequiresScopesDirective {
     fn directive_name() -> &'static str {
         Self::NAME
     }
 
-    fn parse(directive: &Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
-        let mut result = Self {
-            scopes: AstValue::Null,
-        };
-
-        for (arg_name, arg_value) in &directive.arguments {
-            if arg_name.eq("scopes") {
-                // I don't like the fact it's converted from graphql_parser::Value
-                // to our Value from the ast module.
-                // It mixes ASTs from different modules,
-                // but it's the only way to avoid using lifetimes here,
-                // or refactoring big chunk of code to support `Result<T,E>` here.
-                // We pass `scopes` as `Value`, so that the higher level code can
-                // validate it and handle it correctly with `Result<T,E>`.
-                // The rule here is that we only "read",
-                // so other modules can verify and validate it.
-                result.scopes = arg_value.into()
-            }
+    // only reads: the auth code validates the value and reports errors
+    fn parse(directive: &Dir<'_>) -> Self {
+        Self {
+            scopes: NameGroups::read(directive.arg("scopes")),
         }
-
-        result
     }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PolicyDirective {
-    pub policies: AstValue,
+    pub policies: NameGroups,
 }
 
 impl PolicyDirective {
     pub const NAME: &str = "policy";
 }
 
-impl FederationDirective for PolicyDirective {
+impl FederationDirective<'_> for PolicyDirective {
     fn directive_name() -> &'static str {
         Self::NAME
     }
 
-    fn parse(directive: &Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
-        let mut result = Self {
-            policies: AstValue::Null,
-        };
-
-        for (arg_name, arg_value) in &directive.arguments {
-            if arg_name.eq("policies") {
-                // Same reasoning as `@requiresScopes(scopes:)` above: we only "read"
-                // the argument here and leave validation to the higher level code,
-                // which can report errors with `Result<T, E>`.
-                result.policies = arg_value.into()
-            }
+    // only reads, like `@requiresScopes`
+    fn parse(directive: &Dir<'_>) -> Self {
+        Self {
+            policies: NameGroups::read(directive.arg("policies")),
         }
+    }
+}
 
-        result
+#[cfg(test)]
+mod tests {
+    use super::NameGroups;
+
+    fn read(scopes: &str) -> NameGroups {
+        let text = format!("type Q {{ f: Int @requiresScopes(scopes: {scopes}) }}");
+        let doc = crate::sdl::parse(&text).expect("parses");
+        let field = &doc.types().next().expect("a type").fields[0];
+        NameGroups::read(field.dirs[0].arg("scopes"))
+    }
+
+    #[test]
+    fn reads_groups_and_says_what_is_wrong() {
+        let groups = |g: &[&[&str]]| {
+            NameGroups::Groups(
+                g.iter()
+                    .map(|g| g.iter().map(|s| s.to_string()).collect())
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            read(r#"[["a", "b"], ["c"]]"#),
+            groups(&[&["a", "b"], &["c"]])
+        );
+        assert_eq!(read("[]"), groups(&[]));
+        assert_eq!(read(r#""a""#), NameGroups::NotList(r#""a""#.into()));
+        assert_eq!(read(r#"["a"]"#), NameGroups::GroupNotList);
+        assert_eq!(read("[[1]]"), NameGroups::NotString("1".into()));
     }
 }

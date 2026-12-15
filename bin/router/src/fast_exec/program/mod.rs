@@ -1,0 +1,1053 @@
+//! What the executor runs: built once per operation from the planner's plan and printed requests.
+//!
+//! - **Store classes**: every object in the response is a block of cells of its class. A class
+//!   is a set of the client's selection sets (hash-consed by the planner, so a fragment spread in
+//!   100 places is one), with every response key any of them or any fetch writes there. Classes
+//!   are merged when one parsed object has to fit both places (a batched alias at several
+//!   paths), and their children with the same key along with them.
+//! - **Requests**: the printed texts, ready to send, their dependencies, conditions, and for
+//!   entity requests per alias the paths to the entity targets and how to write their
+//!   representations.
+//! - **Client layouts**: how to write the client response, see `executor/projection/plan/layout.rs`.
+
+use crate::executor::projection::plan::layout::{Children, LayoutBufs, ObjectLayout};
+use crate::query_planner::planner::cond::{self, Atom};
+use crate::query_planner::planner::lex::FxMap;
+use crate::query_planner::planner::op::{Op, Sel, Span};
+use crate::query_planner::planner::plan::{req_alias, typed_alias, Plan, SelectionKind};
+use crate::query_planner::planner::print::{KeyStep, Request as Printed};
+use crate::query_planner::planner::schema::{KeySel, Schema, TypeId, LIST_SHIFT, NONE};
+
+mod classes;
+mod conditions;
+mod requests;
+mod reuse;
+mod text;
+pub use self::text::*;
+
+pub const NO_FIELD: u16 = u16::MAX;
+/// No type set: a step that keeps every object
+pub const NO_SET: u32 = u32::MAX;
+pub const NO_CLASS: u32 = u32::MAX;
+/// A condition that never holds (`@include(if: false)`, or `$a` and `!$a`)
+pub const NEVER: u32 = u32::MAX;
+
+pub struct ExecutionProgram {
+    pub classes: Vec<StoreClass>,
+    /// Slots of the parser's next-key guesses, see `StoreClass::guesses`
+    pub guesses: u32,
+    pub widths: Vec<u16>,
+    pub root_class: u32,
+    pub requests: Vec<RequestTemplate>,
+    pub layouts: Vec<ObjectLayout>,
+    /// For an object field: the layout per concrete type of its value
+    pub children: Vec<Children>,
+    pub root_layout: u32,
+    pub root_ty: TypeId,
+    /// The operation's variables, by id
+    pub vars: Vec<Var>,
+    /// Conditions as all-of atoms (variable id, wanted value); 0 always holds
+    pub conds: Vec<Box<[(u16, bool)]>>,
+    /// Enum values, by `FieldLayout::child` of an enum leaf
+    pub enums: Vec<Box<[Box<[u8]>]>>,
+    pub mutation: bool,
+    pub root_type: Box<str>,
+    /// Type names a step keeps (an abstract type's objects, or one object type)
+    pub type_sets: Vec<Box<[Box<[u8]>]>>,
+    /// Type sets of `FieldLayout::type_guard`, sorted
+    pub guards: Vec<Box<[TypeId]>>,
+    /// Size of the last client response, to size the next one's buffer
+    pub output_hint: std::sync::atomic::AtomicU32,
+    /// The `@defer` fragments, parents before their children. Empty without `@defer`.
+    pub blocks: Vec<DeferBlock>,
+    /// Per condition, the innermost block among its atoms (`NONE` for none). Empty without
+    /// `@defer`.
+    pub cond_block: Vec<u32>,
+    /// (request, block): the requests a block's part waits for. A request in no pair is the
+    /// primary part's.
+    pub block_requests: Box<[(u32, u32)]>,
+    /// Where the names of the written fields authorization or a plugin's filter took out
+    /// start in the planned text, sorted. The actual cost leaves them out.
+    pub masked: Box<[u32]>,
+}
+
+/// Condition atoms from this variable id up are `@defer` blocks (`id - DEFER_ATOM`): the
+/// block's fields hold in the primary part only when the block isn't deferred
+pub const DEFER_ATOM: u16 = 0x8000;
+
+/// A spread's id among `@defer` fragments, next to inline fragment ids (same as the planner's)
+pub const SPREAD: u32 = 1 << 29;
+
+/// A `@defer` fragment where it's written: the same fragment under another block is another
+/// block
+pub struct DeferBlock {
+    /// The block it's nested in, `NONE` for the primary part
+    pub parent: u32,
+    /// The inline fragment, or the spread with `SPREAD`
+    pub frag: u32,
+    pub label: Option<Box<str>>,
+    /// `if: $var`: deferred only when the variable is true
+    pub var: Option<u16>,
+    /// The conditions it sits under, one per place it's written: it's in the response when
+    /// one holds
+    pub conds: Vec<u32>,
+}
+
+impl DeferBlock {
+    /// Whether its `if:` defers it, `value` reading a variable (`None`: null, or missing with
+    /// no default)
+    pub fn deferred(&self, value: impl Fn(u16) -> Option<bool>) -> bool {
+        self.var.is_none_or(|v| defers_when(value(v)))
+    }
+}
+
+/// What `@defer(if:)` means: deferred unless it's false. True, null, a variable missing with
+/// no default, and no `if:` at all defer.
+pub fn defers_when(value: Option<bool>) -> bool {
+    value != Some(false)
+}
+
+pub struct Var {
+    pub name: Box<str>,
+    /// `$name` with quotes, as a JSON key: `"name":`
+    pub json_key: Box<[u8]>,
+    /// The default when it's a literal boolean, for conditions
+    pub default_bool: Option<bool>,
+    /// One the router works out (`SelectionKind::NoneOf`): true unless all of these (variable id,
+    /// wanted value) hold. The client doesn't send it.
+    pub none_of: Option<Box<[(u16, bool)]>>,
+}
+
+pub struct StoreClass {
+    /// The cell of each key, by position
+    pub keys: Box<[Key]>,
+    /// The cell of `__typename`, `NO_FIELD` when there's none
+    pub typename: u16,
+    /// Where the class's slots start in the parser's next-key guesses (`keys.len() + 1` slots)
+    pub guesses: u32,
+}
+
+pub struct Key {
+    /// The key with its quotes (`name()` is the inside)
+    pub quoted_key: Box<[u8]>,
+    /// Length of the key with its quotes
+    pub quoted: u16,
+    /// The first (up to) 8 bytes of the quoted key, little endian
+    pub prefix: u64,
+    /// The quoted key and its colon, when that fits 16 bytes, 0 otherwise
+    pub key_colon: u128,
+    /// The class of objects under it, `NO_CLASS` for a leaf
+    pub child: u32,
+    /// Its cell: its own position, or for a field the planner aliased per type (`key__Type`)
+    /// the cell of the key it stands for
+    pub cell: u16,
+}
+
+impl Key {
+    fn new(name: &str, child: u32, cell: usize) -> Key {
+        let mut quoted = Vec::with_capacity(name.len() + 2);
+        quoted.push(b'"');
+        quoted.extend_from_slice(name.as_bytes());
+        quoted.push(b'"');
+        let mut prefix = [0u8; 8];
+        let n = quoted.len().min(8);
+        prefix[..n].copy_from_slice(&quoted[..n]);
+        let mut key_colon = 0u128;
+        if quoted.len() < 16 {
+            let mut kc = [0u8; 16];
+            kc[..quoted.len()].copy_from_slice(&quoted);
+            kc[quoted.len()] = b':';
+            key_colon = u128::from_le_bytes(kc);
+        }
+        Key {
+            quoted: quoted.len() as u16,
+            quoted_key: quoted.into(),
+            prefix: u64::from_le_bytes(prefix),
+            key_colon,
+            child,
+            cell: cell as u16,
+        }
+    }
+
+    /// Response keys are GraphQL names: the quotes are all there is to strip
+    pub fn name(&self) -> &str {
+        std::str::from_utf8(&self.quoted_key[1..self.quoted_key.len() - 1]).unwrap_or_default()
+    }
+
+    pub fn index_in(keys: &[Key], name: &str) -> u16 {
+        // bytes, not `name()`: no UTF-8 check per key compared
+        let name = name.as_bytes();
+        keys.iter()
+            .position(|k| &k.quoted_key[1..k.quoted_key.len() - 1] == name)
+            .map_or(NO_FIELD, |i| i as u16)
+    }
+}
+
+/// Any of these conditions (ids into `ExecutionProgram::conds`); `None` always.
+pub type RunConditions = Option<Box<[u32]>>;
+
+pub struct RequestTemplate {
+    pub sg: u16,
+    pub sg_name: Box<str>,
+    /// `{"query":"<the text>","variables":{`
+    pub body_prefix: Box<[u8]>,
+    /// The operation's variables the text uses
+    pub vars: Box<[u16]>,
+    /// Requests that have to be done first
+    pub deps: Box<[u32]>,
+    /// Requests waiting for this one
+    pub dependents: Box<[u32]>,
+    /// Size of the last body sent, to size the next one
+    pub last_body_size: std::sync::atomic::AtomicU32,
+    pub when: RunConditions,
+    /// The class `data` is read with
+    pub class: u32,
+    pub kind: RequestKind,
+    /// Where it merges, as errors name it (`users.@.reviews`); `None` at the root
+    pub affected_path: Option<Box<str>>,
+    /// A root request: the root cells its fields fill. In a mutation the next one only goes
+    /// when these didn't make `data` null; a failed one explains the nulls under them.
+    pub root_cells: Box<[u16]>,
+    /// An entity request with @fromContext values: how it goes out when they make several
+    /// groups of entities
+    pub ctx: Option<Box<CtxReq>>,
+}
+
+/// (quoted type name, request head, the variables it declares), see `CtxReq::by_type`
+pub type TypeSplit = (Box<[u8]>, Box<[u8]>, Box<[u16]>);
+
+/// Most waves of @fromContext groups one request carries.
+/// ponytail: a fixed cap so `CtxReq::class` is static; more waves go in more requests
+pub const GROUP_WAVES: usize = 64;
+
+/// How an entity request with @fromContext values goes out. Each alias's entities are
+/// grouped by their values; wave `w` takes every alias's group `w` (an alias out of groups
+/// sends no entities and null values). One wave is the plain request. More go in one request
+/// with a copy of the aliases, variables and fragments per wave, `_{w}` added to their names:
+/// `_entities_3:_entities(representations:$representations_3)`.
+pub struct CtxReq {
+    /// A variable is non-null, so a wave can't leave it null: one plain request per wave
+    pub one_per_wave: bool,
+    /// Most waves one request carries, `GROUP_WAVES` or fewer when the subgraph limits its
+    /// aliases (each wave has a copy of every alias)
+    pub waves_per_request: usize,
+    /// `data` of a request with copies: alias `a` of copy `k` at key `k * aliases + a`
+    pub class: u32,
+    /// The operation's own variable definitions, the same in every copy
+    pub shared: Box<str>,
+    /// The copied parts, `\u{1}` where the wave number goes
+    pub defs: Box<str>,
+    pub fields: Box<str>,
+    pub frags: Box<str>,
+    /// One alias with non-null variables and several types: per type (quoted name), the
+    /// request head (`{"query":…,"variables":{`) with only that type's parts, and the variables
+    /// it declares (indexes into the alias's). A null for another type's variable would fail
+    /// the request.
+    pub by_type: Box<[TypeSplit]>,
+    /// The forwarded operation name, for the text with copies
+    pub name: Option<Box<str>>,
+}
+
+impl CtxReq {
+    /// The text with copies for waves `0..n`
+    pub fn text(&self, n: usize) -> String {
+        let mut s = String::with_capacity(
+            16 + n * (self.defs.len() + self.fields.len() + self.frags.len() + 8),
+        );
+        s.push_str("query");
+        if let Some(name) = &self.name {
+            s.push(' ');
+            s.push_str(name);
+        }
+        s.push('(');
+        s.push_str(&self.shared);
+        for w in 0..n {
+            if !s.ends_with('(') {
+                s.push(',');
+            }
+            push_wave(&mut s, &self.defs, w);
+        }
+        s.push_str("){");
+        for w in 0..n {
+            if w > 0 {
+                s.push(' ');
+            }
+            push_wave(&mut s, &self.fields, w);
+        }
+        s.push('}');
+        for w in 0..n {
+            push_wave(&mut s, &self.frags, w);
+        }
+        s
+    }
+}
+
+pub enum RequestKind {
+    /// Its `data` merges into the root object
+    Root,
+    /// A root query merged in at the objects at a path
+    Query(Path),
+    Entities(Box<[Alias]>),
+}
+
+pub struct Alias {
+    /// The representations variable, `"representations":`
+    pub var_key: Box<[u8]>,
+    /// Its cell in `data`'s class
+    pub field: u16,
+    pub when: RunConditions,
+    pub paths: Box<[Path]>,
+    /// The class of the entities (and of every entity target)
+    pub class: u32,
+    /// Per type an entity target can have: what its representation holds
+    pub reps: Box<[RepresentationTemplate]>,
+    /// Entities already in the response the alias copies instead of asking for
+    pub reuse: Option<Box<Reuse>>,
+    /// @fromContext values, per path (empty when there are none): the entities are sent in
+    /// one request per distinct set of values
+    pub ctx: Box<[Box<[CtxVar]>]>,
+    /// In a request with several aliases, `affectedPath` of the alias's errors: its path,
+    /// when it has one. With one alias the request's own `affected_path` is it.
+    pub affected: Option<Box<str>>,
+}
+
+/// A @fromContext argument's variable: read at an ancestor of each entity
+pub struct CtxVar {
+    /// `"name":`
+    pub json_key: Box<[u8]>,
+    /// The ancestor: after this many steps of the alias's path (the path's length: the entity)
+    pub depth: u16,
+    /// Steps from the ancestor to the value, one list per way to it (`... on` parts): the first
+    /// that leads somewhere wins, null when none does
+    pub sources: Box<[Path]>,
+    /// Its type is non-null
+    pub non_null: bool,
+}
+
+/// An entity target whose representation matches an object at one of the sources is the same
+/// entity with the same inputs: the fields the alias asks for are copied from that object, and
+/// the target isn't sent.
+pub struct Reuse {
+    /// The cells the alias fills in its entity targets
+    pub copy: Box<[u16]>,
+    pub sources: Box<[ReuseSource]>,
+}
+
+/// Objects filled by a fetch the alias's request waits for (directly or through others), so
+/// they're in by the time it goes
+pub struct ReuseSource {
+    pub path: Path,
+    /// `__typename`'s cell at the source
+    pub typename: u16,
+    /// `Alias::reps`, read at the source
+    pub reps: Box<[Box<[RepresentationField]>]>,
+    /// The cells copied, in `Reuse::copy` order
+    pub copy: Box<[u16]>,
+}
+
+pub type Path = Box<[Step]>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    /// Keep only objects whose type is in this set first (`ExecutionProgram::type_sets`), `NO_SET`: all
+    pub on: u32,
+    /// The cell of the field
+    pub field: u16,
+}
+
+pub struct RepresentationTemplate {
+    /// The entity target types it's for (sorted)
+    pub types: Box<[TypeId]>,
+    /// Their names
+    pub names: Box<[Box<[u8]>]>,
+    pub fields: Box<[RepresentationField]>,
+    /// When its entities are asked anything (its types' parts can be switched off)
+    pub when: RunConditions,
+    /// `"Name"` written as `__typename` instead of the object's own: the subgraph has the
+    /// type as an interface object and knows only the interface. Empty: the object's own
+    pub send_as: Box<[u8]>,
+}
+
+/// `... on T` fields in a key: the types and their fields
+pub type OnType = (Box<[TypeId]>, Box<[RepresentationField]>);
+
+#[derive(Clone)]
+pub struct RepresentationField {
+    /// `"name":`, as written into the representation
+    pub json_key: Box<[u8]>,
+    /// Its cell in the object read
+    pub field: u16,
+    /// More cells it may be in, read when `field` is missing: where the planner aliased it
+    /// per type (`Plan::apart_tags`)
+    pub fallback_cells: Box<[u16]>,
+    /// Fields of an object value, empty for a leaf
+    pub fields: Box<[RepresentationField]>,
+    /// Per type of an object value: more fields (`... on T` in a key)
+    pub on: Box<[OnType]>,
+    /// Write `__typename` of the object value first
+    pub typename: bool,
+    /// A `@requires` field: sent as `null` when it's missing or null. A key field that's
+    /// missing leaves the entity out, the subgraph can't find it without; a null one is sent.
+    pub nullable: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// What a program is built with
+#[derive(Clone, Copy, Default)]
+pub struct CompileOptions {
+    /// entity aliases copy entities the response already has (`traffic_shaping.entity_reuse`)
+    pub entity_reuse: bool,
+    /// `@defer` fragments make parts; without it (`@defer` turned off) they're plain fragments
+    pub defer: bool,
+    /// also return the reuse each alias got as response paths (`build_described`)
+    pub describe_reuse: bool,
+}
+
+pub fn build(s: &Schema, p: &Plan, requests: &[Printed]) -> ExecutionProgram {
+    let opts = CompileOptions {
+        defer: true,
+        ..Default::default()
+    };
+    build_for(s, p, requests, opts)
+}
+
+/// `build`, with entity aliases copying entities the response already has
+/// (`traffic_shaping.entity_reuse`)
+pub fn build_with_reuse(s: &Schema, p: &Plan, requests: &[Printed]) -> ExecutionProgram {
+    let opts = CompileOptions {
+        entity_reuse: true,
+        defer: true,
+        ..Default::default()
+    };
+    build_for(s, p, requests, opts)
+}
+
+pub fn build_for(
+    s: &Schema,
+    p: &Plan,
+    requests: &[Printed],
+    opts: CompileOptions,
+) -> ExecutionProgram {
+    build_inner(s, p, requests, opts).0
+}
+
+/// `build_with_reuse` without `@defer`, plus the reuse each alias got as response paths, for
+/// showing it in a plan (the node addon)
+pub fn build_described(
+    s: &Schema,
+    p: &Plan,
+    requests: &[Printed],
+) -> (ExecutionProgram, Vec<DescribedReuse>) {
+    let opts = CompileOptions {
+        entity_reuse: true,
+        defer: false,
+        describe_reuse: true,
+    };
+    build_inner(s, p, requests, opts)
+}
+
+/// A step of a reuse source: response key, type condition, how many lists deep the field is
+pub type SourceStep = (Box<str>, Option<Box<str>>, u8);
+
+/// An alias's `Reuse` in response terms
+pub struct DescribedReuse {
+    pub request: u32,
+    pub alias: u32,
+    /// The entity type the copied fields are on
+    pub ty: Box<str>,
+    /// Per source, its steps
+    pub sources: Vec<Vec<SourceStep>>,
+    /// (response key, field name) of each copied field
+    pub copy: Vec<(Box<str>, Box<str>)>,
+}
+
+/// The request and alias a fetch went to
+#[derive(Clone, Copy, Default)]
+struct FetchAt {
+    request: u32,
+    alias: u32,
+}
+
+fn build_inner(
+    s: &Schema,
+    p: &Plan,
+    requests: &[Printed],
+    opts: CompileOptions,
+) -> (ExecutionProgram, Vec<DescribedReuse>) {
+    let mut b = Builder::new(s, p);
+    b.has_defer &= opts.defer;
+    b.describe = opts.describe_reuse;
+    // never in mutations: a root field may change what an earlier one returned
+    b.reuse = opts.entity_reuse && !p.op.mutation;
+    b.client_classes();
+    let entity_classes = b.request_classes(requests);
+    // each fetch's keys as its alias printed them, fetches in plan order
+    let mut printed = vec![FetchAt::default(); p.fetches.len()];
+    for (ri, r) in requests.iter().enumerate() {
+        for (ai, a) in r.aliases.iter().enumerate() {
+            for &f in &a.fetches {
+                printed[f as usize] = FetchAt {
+                    request: ri as u32,
+                    alias: ai as u32,
+                };
+            }
+        }
+    }
+    for (f, at) in printed.iter().enumerate() {
+        let r = &requests[at.request as usize];
+        b.fetch_keys(f as u32, &r.aliases[at.alias as usize].keys, &r.pieces);
+    }
+    b.finish_classes();
+    let reqs = b.requests(requests, &printed, &entity_classes);
+    let root_type = p.root_ty();
+    let root_class = b.final_class(0);
+    let root_layout = b.layout(b.root_group, root_class, root_type);
+    let described = std::mem::take(&mut b.described);
+    b.put_back();
+    let cond_block = if b.blocks.is_empty() {
+        Vec::new()
+    } else {
+        b.conds.iter().map(|c| innermost(c)).collect()
+    };
+    let mut classes = std::mem::take(&mut b.classes_out);
+    let mut guesses = 0;
+    for c in classes.iter_mut() {
+        c.guesses = guesses;
+        guesses += c.keys.len() as u32 + 1;
+    }
+    let program = ExecutionProgram {
+        masked: Box::default(),
+        guesses,
+        widths: classes.iter().map(|c| c.keys.len() as u16).collect(),
+        classes,
+        root_class,
+        requests: reqs,
+        layouts: b.layouts,
+        children: b.children,
+        root_layout,
+        root_ty: root_type,
+        vars: b.vars,
+        conds: b.conds,
+        enums: b.enums,
+        mutation: p.op.mutation,
+        root_type: s.type_name(root_type).into(),
+        type_sets: std::mem::take(&mut b.type_sets),
+        guards: std::mem::take(&mut b.guards),
+        output_hint: Default::default(),
+        cond_block,
+        block_requests: block_requests(p, requests, &b.blocks),
+        blocks: std::mem::take(&mut b.blocks),
+    };
+    (program, described)
+}
+
+/// Which blocks each deferred request is for. The planner defers fewer fragments than are
+/// written (none at the root, say), so a planned block goes to every block of its fragment
+/// under a match of its parent.
+fn block_requests(p: &Plan, requests: &[Printed], blocks: &[DeferBlock]) -> Box<[(u32, u32)]> {
+    fn matches(p: &Plan, blocks: &[DeferBlock], b: u32, d: u32) -> bool {
+        let planned = &p.defers[d as usize];
+        if blocks[b as usize].frag != planned.inline {
+            return false;
+        }
+        if planned.parent == NONE {
+            return true;
+        }
+        let mut a = blocks[b as usize].parent;
+        while a != NONE {
+            if matches(p, blocks, a, planned.parent) {
+                return true;
+            }
+            a = blocks[a as usize].parent;
+        }
+        false
+    }
+    let mut out = Vec::new();
+    for (i, r) in requests.iter().enumerate() {
+        if r.defer == NONE {
+            continue;
+        }
+        for b in 0..blocks.len() as u32 {
+            if matches(p, blocks, b, r.defer) && !out.contains(&(i as u32, b)) {
+                out.push((i as u32, b));
+            }
+        }
+    }
+    out.into()
+}
+
+/// A leaf field of a selection, as matched for entity reuse: by key, name and arguments
+struct Leaf<'a> {
+    key: &'a str,
+    name: u32,
+    args: &'a str,
+    /// resolved by the fetch's subgraph itself, not through `@provides`
+    owned: bool,
+}
+
+/// Objects a fetch fills: where, of which types, with which leaf fields
+struct Position<'a> {
+    /// the position it's under, `NONE` for the fetch's own path (`Positions::segs`)
+    parent: u32,
+    /// its own step: response key and type condition
+    seg: (&'a str, TypeId),
+    /// how many lists deep its field is
+    list: u8,
+    possible: &'a [TypeId],
+    /// the selection's first node and type, for its leaves when asked
+    first: u32,
+    ret: TypeId,
+    sg: u16,
+    /// range into `Positions::leaves`, once asked
+    leaves: Option<(u32, u32)>,
+}
+
+/// A response path: response keys and type conditions
+type Segs<'a> = Box<[(&'a str, TypeId)]>;
+
+/// A fetch's positions, their paths and leaves in shared lists
+#[derive(Default)]
+struct Positions<'a> {
+    at: Vec<Position<'a>>,
+    /// the fetch's own path, above every position
+    segs: Vec<(&'a str, TypeId)>,
+    /// how many lists deep each of `segs` is
+    seg_lists: Vec<u8>,
+    leaves: Vec<Leaf<'a>>,
+    /// own-path slots only: the parent fetch's position at the same path (`NONE`: none),
+    /// once asked
+    parent_at: Option<u32>,
+}
+
+impl<'a> Positions<'a> {
+    /// The response path to position `i`: the fetch's path, then each position down to it
+    fn path(&self, mut i: usize) -> Box<[(&'a str, TypeId)]> {
+        let mut path = Vec::new();
+        while i != NONE as usize {
+            path.push(self.at[i].seg);
+            i = self.at[i].parent as usize;
+        }
+        path.extend(self.segs.iter().rev());
+        path.reverse();
+        path.into()
+    }
+
+    /// `path`'s list depths
+    fn lists(&self, mut i: usize) -> Vec<u8> {
+        let mut lists = Vec::new();
+        while i != NONE as usize {
+            lists.push(self.at[i].list);
+            i = self.at[i].parent as usize;
+        }
+        lists.extend(self.seg_lists.iter().rev());
+        lists.reverse();
+        lists
+    }
+
+    /// Whether position `i` here and `j` in `b` sit at the same response path, without
+    /// building either
+    fn same_path(a: &Self, mut i: usize, b: &Self, mut j: usize) -> bool {
+        while i != NONE as usize && j != NONE as usize {
+            if a.at[i].seg != b.at[j].seg {
+                return false;
+            }
+            i = a.at[i].parent as usize;
+            j = b.at[j].parent as usize;
+        }
+        // what's left of either side, then the fetch paths, must line up
+        let rest = |p: &Self, mut i: usize| {
+            let mut v = Vec::new();
+            while i != NONE as usize {
+                v.push(p.at[i].seg);
+                i = p.at[i].parent as usize;
+            }
+            v.extend(p.segs.iter().rev());
+            v
+        };
+        rest(a, i) == rest(b, j)
+    }
+}
+
+macro_rules! scratch {
+    ($($f:ident: $t:ty),* $(,)?; keep $($k:ident: $kt:ty),* $(,)?) => {
+        /// The builder's own containers (none of them ends up in the program), kept per thread
+        /// between builds so a build doesn't allocate them again
+        #[derive(Default)]
+        struct Scratch {
+            $($f: $t,)*
+            $($k: $kt,)*
+        }
+
+        impl Builder<'_, '_, '_> {
+            /// hands the scratch containers back, empty, for the next build on this thread
+            fn put_back(&mut self) {
+                let mut sc = Scratch {
+                    $($f: std::mem::take(&mut self.$f),)*
+                    $($k: std::mem::take(&mut self.$k),)*
+                };
+                $(sc.$f.clear();)*
+                SCRATCH.set(Some(Box::new(sc)));
+            }
+        }
+    };
+}
+
+scratch! {
+    classes: Vec<StoreClassBuilder>,
+    set_lists: FxMap<Vec<u32>, u32>,
+    path_class: Vec<u32>,
+    walked: FxMap<(u32, u32), ()>,
+    final_ids: Vec<u32>,
+    cond_ids: FxMap<Vec<(u16, bool)>, u32>,
+    groups: FxMap<Vec<(u32, u32)>, u32>,
+    group_list: Vec<Vec<(u32, u32)>>,
+    canon_sets: Vec<u32>,
+    canon_ids: FxMap<u32, u32>,
+    layout_ids: FxMap<(u32, u32, TypeId), u32>,
+    guard_ids: FxMap<Box<[TypeId]>, u32>,
+    narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
+    masks: Vec<u64>,
+    children_ids: FxMap<(u32, u32, TypeId), u32>,
+    cond_types: FxMap<u32, TypeId>,
+    key_slot: Vec<u32>,
+    enum_ids: FxMap<TypeId, u32>,
+    type_set_ids: FxMap<TypeId, u32>,
+    path_steps: Vec<Option<(Step, u32)>>,
+    class_kids: Vec<Box<[(u32, u16)]>>,
+    named: Vec<u32>,
+    chain: Vec<u32>,
+    key_stack: Vec<u32>;
+    keep
+    layout_bufs: Vec<Box<LayoutBufs>>,
+}
+
+thread_local! {
+    // keeps the biggest build's capacity per thread: memory traded for build time
+    static SCRATCH: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
+}
+
+struct StoreClassBuilder {
+    /// union-find parent (itself for a root)
+    parent: u32,
+    /// (key, child class or NO_CLASS), in the order seen
+    children_by_key: Vec<(u32, u32)>,
+    /// (key, alias) of fields the planner aliased per type, see `SelectionKind::Typed`
+    aliases: Vec<(u32, u32)>,
+}
+
+pub(crate) struct Builder<'a, 's, 'o> {
+    pub(crate) s: &'a Schema<'s>,
+    p: &'a Plan<'s, 'o>,
+    pub(crate) op: &'a Op<'o>,
+    /// response key names, by key id
+    key_names: Vec<std::borrow::Cow<'a, str>>,
+    key_ids: FxMap<std::borrow::Cow<'a, str>, u32>,
+    classes: Vec<StoreClassBuilder>,
+    set_lists: FxMap<Vec<u32>, u32>,
+    /// class of each path node, NO_CLASS until asked
+    path_class: Vec<u32>,
+    walked: FxMap<(u32, u32), ()>,
+    /// final class id of each root class
+    final_ids: Vec<u32>,
+    pub(crate) classes_out: Vec<StoreClass>,
+    vars: Vec<Var>,
+    conds: Vec<Box<[(u16, bool)]>>,
+    cond_ids: FxMap<Vec<(u16, bool)>, u32>,
+    pub(crate) groups: FxMap<Vec<(u32, u32)>, u32>,
+    pub(crate) group_list: Vec<Vec<(u32, u32)>>,
+    /// per selection set, the first set written the same way (`canon`)
+    pub(crate) canon_sets: Vec<u32>,
+    pub(crate) canon_ids: FxMap<u32, u32>,
+    root_group: u32,
+    pub(crate) layouts: Vec<ObjectLayout>,
+    /// layouts by (group, class, field type): one per place in the response, shared by every
+    /// concrete type there
+    pub(crate) layout_ids: FxMap<(u32, u32, TypeId), u32>,
+    /// the field type of the layout being built
+    pub(crate) pos_ret: TypeId,
+    /// type sets entries are kept to (`FieldLayout::type_guard`), 0 for none
+    pub(crate) guards: Vec<Box<[TypeId]>>,
+    pub(crate) guard_ids: FxMap<Box<[TypeId]>, u32>,
+    /// the object types of the layout being built
+    pub(crate) pos_types: &'a [TypeId],
+    /// `narrow`'s answers by (field type, type set, type condition)
+    pub(crate) narrowed: FxMap<(TypeId, u32, TypeId), Option<u32>>,
+    /// Some escaped field is asked for only on some object types (`Plan::unit_objs`): reps
+    /// may need splitting per object type
+    objs_narrowed: bool,
+    pub(crate) masks: Vec<u64>,
+    /// child lists by (group, class, field type)
+    pub(crate) children_ids: FxMap<(u32, u32, TypeId), u32>,
+    /// type of each type condition, by where it starts in the text
+    pub(crate) cond_types: FxMap<u32, TypeId>,
+    /// per key id, a scratch index while one class groups its keys, else u32::MAX
+    key_slot: Vec<u32>,
+    /// boxed: taking one and putting it back moves a pointer, not seven vectors
+    #[allow(clippy::vec_box)]
+    pub(crate) layout_bufs: Vec<Box<LayoutBufs>>,
+    pub(crate) children: Vec<Children>,
+    pub(crate) enums: Vec<Box<[Box<[u8]>]>>,
+    pub(crate) enum_ids: FxMap<TypeId, u32>,
+    type_sets: Vec<Box<[Box<[u8]>]>>,
+    type_set_ids: FxMap<TypeId, u32>,
+    reuse: bool,
+    /// Record each alias's reuse in response terms too (`build_described`)
+    describe: bool,
+    described: Vec<DescribedReuse>,
+    /// What `reuse` found last, for the caller to put in `described` with its alias
+    last_described: Option<DescribedReuse>,
+    /// per fetch, the object positions it fills (entity reuse), found when first asked
+    positions: Vec<Option<Positions<'a>>>,
+    /// per path node, its store step and the class under it, found once
+    path_steps: Vec<Option<(Step, u32)>>,
+    /// per final class, (key id, field) sorted by key id
+    class_kids: Vec<Box<[(u32, u16)]>>,
+    pub(crate) named: Vec<u32>,
+    chain: Vec<u32>,
+    /// `replay_keys`' class stack
+    key_stack: Vec<u32>,
+    /// The operation has `@defer` (then sets aren't shared by content, see `canon`)
+    pub(crate) has_defer: bool,
+    pub(crate) blocks: Vec<DeferBlock>,
+    block_ids: FxMap<(u32, u32), u32>,
+    /// The anchors `collect` found for the layout being built
+    pub(crate) anchors: Vec<crate::executor::projection::plan::layout::DeferAnchor>,
+}
+
+impl<'a, 's, 'o> Builder<'a, 's, 'o> {
+    fn new(s: &'a Schema<'s>, p: &'a Plan<'s, 'o>) -> Self {
+        let op = p.op;
+        let vars = op
+            .vars
+            .iter()
+            .map(|&(name, def)| {
+                let name = op.text(name).trim_start_matches('$');
+                let def = op.text(def);
+                let default_bool = def.split_once('=').and_then(|(_, d)| match d.trim() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                });
+                Var {
+                    name: name.into(),
+                    json_key: format!("\"{name}\":").into_bytes().into(),
+                    default_bool,
+                    none_of: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        // the router's own, right after: the printer numbers them so
+        let mut vars = vars;
+        // a `@defer(if: $v)` defers unless `$v` says false: not sent means true
+        if p.has_defer_if() {
+            let dirs = op.inlines.iter().map(|i| i.dirs);
+            for d in dirs.chain(op.spreads.iter().map(|sp| sp.dirs)) {
+                let Some((_, Some(v))) = defer_dir(op.text(d)) else {
+                    continue;
+                };
+                if let Some(var) = vars.iter_mut().find(|x| &*x.name == v) {
+                    var.default_bool.get_or_insert(true);
+                }
+            }
+        }
+        for (k, atoms) in p.nones.iter().enumerate() {
+            let id = |name: &str| {
+                let at = op
+                    .vars
+                    .iter()
+                    .position(|&(n, _)| op.text(n).trim_start_matches('$') == name);
+                // not declared: never true, like `var_id`'s
+                at.map_or(u16::MAX, |i| i as u16)
+            };
+            let name = crate::query_planner::planner::cond::none_var(op, k as u32);
+            vars.push(Var {
+                name: name.into(),
+                json_key: format!("\"{name}\":").into_bytes().into(),
+                default_bool: None,
+                none_of: Some(atoms.iter().map(|a| (id(a.var), a.want)).collect()),
+            });
+        }
+        // the builder's own maps, sized from the plan so they don't grow step by step (none of
+        // them stays in the program)
+        let nodes = p.nodes.len();
+        let sets = op.sets.len();
+        let mut sc = SCRATCH.take().unwrap_or_default();
+        sc.path_class.resize(p.paths.nodes.len(), NO_CLASS);
+        sc.walked.reserve(nodes);
+        sc.groups.reserve(sets);
+        sc.canon_sets.resize(op.sets.len(), NONE);
+        sc.canon_ids.reserve(sets);
+        sc.layout_ids.reserve(sets);
+        sc.children_ids.reserve(sets);
+        sc.path_steps.resize(p.paths.nodes.len(), None);
+        let mut b = Builder {
+            s,
+            p,
+            op,
+            key_names: Vec::new(),
+            key_ids: map(op.fields.len()),
+            classes: sc.classes,
+            set_lists: sc.set_lists,
+            path_class: sc.path_class,
+            walked: sc.walked,
+            final_ids: sc.final_ids,
+            classes_out: Vec::new(),
+            vars,
+            conds: vec![Box::new([])],
+            cond_ids: sc.cond_ids,
+            groups: sc.groups,
+            group_list: sc.group_list,
+            canon_sets: sc.canon_sets,
+            canon_ids: sc.canon_ids,
+            root_group: 0,
+            layouts: Vec::new(),
+            layout_ids: sc.layout_ids,
+            pos_ret: NONE,
+            guards: vec![Box::new([])],
+            guard_ids: sc.guard_ids,
+            pos_types: &[],
+            narrowed: sc.narrowed,
+            objs_narrowed: p.unit_objs.values().any(|o| !o.is_empty()),
+            masks: sc.masks,
+            children_ids: sc.children_ids,
+            cond_types: sc.cond_types,
+            key_slot: sc.key_slot,
+            layout_bufs: sc.layout_bufs,
+            children: Vec::new(),
+            enums: Vec::new(),
+            enum_ids: sc.enum_ids,
+            type_sets: Vec::new(),
+            type_set_ids: sc.type_set_ids,
+            reuse: false,
+            describe: false,
+            described: Vec::new(),
+            last_described: None,
+            positions: Vec::new(),
+            path_steps: sc.path_steps,
+            class_kids: sc.class_kids,
+            named: sc.named,
+            chain: sc.chain,
+            key_stack: sc.key_stack,
+            has_defer: op.src.contains("@defer"),
+            blocks: Vec::new(),
+            block_ids: FxMap::default(),
+            anchors: Vec::new(),
+        };
+        b.cond_ids.insert(Vec::new(), 0);
+        // the op's keys first, so an op key id is its key id here too
+        // borrowed: no copy of the names
+        for &name in &op.keys.names {
+            b.insert_key(std::borrow::Cow::Borrowed(name));
+        }
+        b.root_group = b.group(&[(op.root, 0)]);
+        b
+    }
+
+    // ---- store classes ----------------------------------------------------------------------
+
+    // ---- entity reuse -------------------------------------------------------------------------
+
+    // ---- requests ---------------------------------------------------------------------------
+}
+
+/// A `__schema` or `__type` field, as written
+pub(crate) fn is_introspection(op: &Op, fid: u32) -> bool {
+    matches!(
+        op.text(op.fields[fid as usize].name_span),
+        "__schema" | "__type"
+    )
+}
+
+fn map<K, V>(n: usize) -> FxMap<K, V> {
+    FxMap::with_capacity_and_hasher(n, Default::default())
+}
+
+/// Whether object type `o` is in `possible` (sorted by type)
+/// `"name"`: type names and enum values are compared with the raw JSON string, quotes and all
+/// The innermost block among a condition's atoms, `NONE` for none. Blocks are made after their
+/// parents and atoms are sorted, so it's the last atom.
+pub fn innermost(atoms: &[(u16, bool)]) -> u32 {
+    match atoms.last() {
+        Some(&(v, _)) if v >= DEFER_ATOM => (v - DEFER_ATOM) as u32,
+        _ => NONE,
+    }
+}
+
+/// `@defer`'s label and `if` variable, and whether it's the only directive
+type DeferArgs<'a> = (Option<Box<str>>, Option<&'a str>, bool);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn json_string_escapes() {
+        let mut out = Vec::new();
+        super::json_string(&mut out, "a\"b\\c\nd\u{1}e");
+        assert_eq!(out, b"\"a\\\"b\\\\c\\nd\\u0001e\"");
+        out.clear();
+        super::json_string(&mut out, "plain");
+        assert_eq!(out, b"\"plain\"");
+        // escapes past the first 8-byte chunks, and a tail shorter than a chunk
+        out.clear();
+        super::json_string(&mut out, "query { a(x: \"long value\") \\ }\t é");
+        assert_eq!(
+            out,
+            "\"query { a(x: \\\"long value\\\") \\\\ }\\t é\"".as_bytes()
+        );
+    }
+
+    #[test]
+    fn keys_only_fetch_runs_with_the_one_needing_it() {
+        use crate::query_planner::planner::{op, plan, print, schema};
+        let sdl = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixture/tests/testing.supergraph.graphql"
+        ))
+        .unwrap();
+        let s = schema::load(Box::leak(sdl.into_boxed_str())).unwrap();
+        // `info` only fetches the key `cost` needs, and `cost` only runs with `$b0`
+        let q = "query($b0: Boolean!) { products { price @include(if: $b0) { amount } id } }";
+        let o = op::parse(q, &s).unwrap();
+        let p = plan::plan(&s, &o);
+        let reqs = print::requests(&p);
+        let program = super::build(&s, &p, &reqs);
+        // an entity request's conditions are its aliases'
+        let when = |sg: &str| {
+            let r = program.requests.iter().find(|r| &*r.sg_name == sg).unwrap();
+            match &r.kind {
+                super::RequestKind::Entities(aliases) => aliases[0].when.is_some(),
+                _ => r.when.is_some(),
+            }
+        };
+        assert!(!when("store"));
+        assert!(when("info"));
+        assert!(when("cost"));
+    }
+
+    #[test]
+    fn defer_args_read_by_token() {
+        use super::{bare_defer, defer_dir};
+        let d =
+            |t: &str| defer_dir(t).map(|(l, v)| (l.map(|l| l.to_string()), v.map(str::to_string)));
+        assert_eq!(d("@defer"), Some((None, None)));
+        assert_eq!(d("@defer(label: null)"), Some((None, None)));
+        assert_eq!(
+            d(r#"@defer(label: "a)b")"#),
+            Some((Some("a)b".into()), None))
+        );
+        assert_eq!(
+            d(r#"@defer(label: "a\"b")"#),
+            Some((Some("a\"b".into()), None))
+        );
+        assert_eq!(d("@defer(if: $label)"), Some((None, Some("label".into()))));
+        assert_eq!(
+            d(r#"@defer(label: "if: false", if: $d)"#),
+            Some((Some("if: false".into()), Some("d".into())))
+        );
+        assert_eq!(d("@defer(if: false)"), None);
+        assert_eq!(d("@skip(if: $defer)"), None);
+        assert!(bare_defer(r#"@defer(label: "@x")"#));
+        assert!(!bare_defer("@defer @skip(if: $s)"));
+        assert!(!bare_defer("@defer(if: false)"));
+    }
+}

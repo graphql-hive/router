@@ -2,18 +2,8 @@
 #![recursion_limit = "256"]
 
 use hive_router::http::StatusCode;
-use hive_router::query_planner::ast::selection_item::SelectionItem;
 use hive_router::{
-    async_trait,
-    graphql_tools::{
-        ast::{OperationVisitor, OperationVisitorContext},
-        static_graphql,
-        validation::{
-            rules::ValidationRule,
-            utils::{ValidationError, ValidationErrorContext},
-        },
-    },
-    tracing, GraphQLError,
+    async_trait, tracing, GraphQLError, ValidationError,
 };
 use serde::Deserialize;
 
@@ -48,47 +38,40 @@ impl RouterPlugin for RootFieldLimitPlugin {
         &'exec self,
         payload: OnGraphQLValidationStartHookPayload<'exec>,
     ) -> OnGraphQLValidationStartHookResult<'exec> {
-        let rule = RootFieldLimitRule {
-            max_root_fields: self.max_root_fields,
-        };
-
-        payload.with_validation_rule(rule).proceed()
+        let max_root_fields = self.max_root_fields;
+        payload
+            .with_rule(move |operation, _schema, errors| {
+                // fragments read as inlined, so a root field in a fragment counts too
+                let count = operation.fields().count();
+                if count > max_root_fields {
+                    errors.push(ValidationError {
+                        error_code: "TOO_MANY_ROOT_FIELDS",
+                        locations: vec![],
+                        message: format!(
+                            "Query has too many root fields: {count}, maximum allowed is {max_root_fields}"
+                        ),
+                    });
+                }
+            })
+            .proceed()
     }
     // Or during query planning
     async fn on_query_plan<'exec>(
         &'exec self,
         payload: OnQueryPlanStartHookPayload<'exec>,
     ) -> OnQueryPlanStartHookResult<'exec> {
-        let mut cnt = 0;
-        for selection in payload
-            .filtered_operation_for_plan
-            .selection_set
-            .items
-            .iter()
-        {
-            match selection {
-                SelectionItem::Field(_) => {
-                    cnt += 1;
-                    if cnt > self.max_root_fields {
-                        let err_msg = format!(
-                            "Query has too many root fields: {}, maximum allowed is {}",
-                            cnt, self.max_root_fields
-                        );
-                        tracing::warn!("{}", err_msg);
-                        // Return error
-                        return payload.end_with_graphql_error(
-                            GraphQLError::from_message_and_code(err_msg, "TOO_MANY_ROOT_FIELD"),
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                        );
-                    }
-                }
-                SelectionItem::InlineFragment(_) => {
-                    unreachable!("Inline fragments should have been inlined before query planning");
-                }
-                SelectionItem::FragmentSpread(_) => {
-                    unreachable!("Fragment spreads should have been inlined before query planning");
-                }
-            }
+        // fragments read as inlined, so a root field in a fragment counts too
+        let cnt = payload.operation().fields().count();
+        if cnt > self.max_root_fields {
+            let err_msg = format!(
+                "Query has too many root fields: {}, maximum allowed is {}",
+                cnt, self.max_root_fields
+            );
+            tracing::warn!("{}", err_msg);
+            return payload.end_with_graphql_error(
+                GraphQLError::from_message_and_code(err_msg, "TOO_MANY_ROOT_FIELD"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            );
         }
         payload.proceed()
     }
@@ -101,53 +84,6 @@ pub struct RootFieldLimitPluginConfig {
 
 pub struct RootFieldLimitPlugin {
     max_root_fields: usize,
-}
-
-pub struct RootFieldLimitRule {
-    max_root_fields: usize,
-}
-
-struct RootFieldSelections {
-    max_root_fields: usize,
-    count: usize,
-}
-
-impl<'a> OperationVisitor<'a, ValidationErrorContext> for RootFieldSelections {
-    fn enter_field(
-        &mut self,
-        visitor_context: &mut OperationVisitorContext,
-        user_context: &mut ValidationErrorContext,
-        field: &static_graphql::query::Field,
-    ) {
-        let parent_type_name = visitor_context.current_parent_type().map(|t| t.name());
-        if parent_type_name == Some("Query") {
-            self.count += 1;
-            if self.count > self.max_root_fields {
-                let err_msg = format!(
-                    "Query has too many root fields: {}, maximum allowed is {}",
-                    self.count, self.max_root_fields
-                );
-                user_context.report_error(ValidationError {
-                    error_code: "TOO_MANY_ROOT_FIELDS",
-                    locations: vec![field.position],
-                    message: err_msg,
-                });
-            }
-        }
-    }
-}
-
-impl ValidationRule for RootFieldLimitRule {
-    fn error_code(&self) -> &'static str {
-        "TOO_MANY_ROOT_FIELDS"
-    }
-
-    fn visitor<'a>(&self) -> hive_router::graphql_tools::validation::rules::ValidationVisitor<'a> {
-        Box::new(RootFieldSelections {
-            max_root_fields: self.max_root_fields,
-            count: 0,
-        })
-    }
 }
 
 #[cfg(test)]

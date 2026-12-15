@@ -44,8 +44,8 @@ async fn deferred_field_error_keeps_its_patch() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":null},"errors":[{"message":"Unexpected error","path":["me","name"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"accounts","affectedPath":"me"}}]}],"completed":[{"id":"0"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename id}}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{id __typename}}
     "#);
 }
 
@@ -87,7 +87,7 @@ async fn primary_fetch_error_goes_to_the_deferred_part() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"warehouse":{"id":"1"}},"pending":[{"id":"0","path":["warehouse"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"location":null},"errors":[{"message":"Unexpected error","locations":[{"line":1,"column":93}],"path":["warehouse","location"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}}]}],"completed":[{"id":"0"}]}
-    inventory: query($_v0:ID!){warehouse(id: $_v0){id location}} {"_v0":"1"}
+    inventory: query($_v0:ID!){warehouse(id:$_v0){id location}} {"_v0":"1"}
     "#);
 }
 
@@ -128,7 +128,7 @@ async fn invalid_error_paths_are_dropped_or_cut_back() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"warehouse":{"id":"1"}},"errors":[{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}},{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}}],"pending":[{"id":"0","path":["warehouse"]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"location":null},"errors":[{"message":"Unexpected error","path":["warehouse","location"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"inventory"}}]}],"completed":[{"id":"0"}]}
-    inventory: query($_v0:ID!){warehouse(id: $_v0){id location}} {"_v0":"1"}
+    inventory: query($_v0:ID!){warehouse(id:$_v0){id location}} {"_v0":"1"}
     "#);
 }
 
@@ -157,10 +157,10 @@ async fn null_in_a_list_item_fragment_stops_at_the_fragment() {
         .await;
     assert_snapshot!(deferred.text, @r#"
     {"data":{"me":{"favoriteProduct":{"id":"0","relatedProducts":[{"id":"1"},{"id":"2"},{"id":"3"}]}}},"pending":[{"id":"0","path":["me","favoriteProduct","relatedProducts",0]},{"id":"1","path":["me","favoriteProduct","relatedProducts",1]},{"id":"2","path":["me","favoriteProduct","relatedProducts",2]}],"hasNext":true}
-    {"incremental":[{"id":"1","data":{"sku":"SKU-2"}}],"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["me","favoriteProduct","relatedProducts",0]}]},{"id":"1"},{"id":"2","errors":[{"message":"Cannot return null for non-nullable field.","path":["me","favoriteProduct","relatedProducts",2]}]}]}
-    accounts: {me{favoriteProduct{__typename id}}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{relatedProducts{__typename id}}}} {"representations":[{"__typename":"Product","id":"0"}]}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{sku}}} {"representations":[{"__typename":"Product","id":"1"},{"__typename":"Product","id":"2"},{"__typename":"Product","id":"3"}]}
+    {"incremental":[{"id":"1","data":{"sku":"SKU-2"}}],"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field Product.sku.","path":["me","favoriteProduct","relatedProducts",0,"sku"],"extensions":{"code":"NON_NULL_VIOLATION"}}]},{"id":"1"},{"id":"2","errors":[{"message":"Cannot return null for non-nullable field Product.sku.","path":["me","favoriteProduct","relatedProducts",2,"sku"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}]}
+    accounts: {me{favoriteProduct{id __typename}}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{relatedProducts{id __typename}}}} {"representations":[{"__typename":"Product","id":"0"}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{sku}}} {"representations":[{"__typename":"Product","id":"1"},{"__typename":"Product","id":"2"},{"__typename":"Product","id":"3"}]}
     "#);
 }
 
@@ -192,7 +192,7 @@ async fn list_item_errors_go_to_their_parts() {
             ),
             (
                 "products",
-                "relatedProducts{__typename id}",
+                "relatedProducts{id __typename}",
                 json!({
                     "data": { "_entities": [{ "relatedProducts": [
                         { "__typename": "Product", "id": "1" },
@@ -230,9 +230,9 @@ async fn list_item_errors_go_to_their_parts() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"me":{"favoriteProduct":{"id":"0","relatedProducts":[{"id":"1"},{"id":"2"},{"id":"3"}]}}},"pending":[{"id":"0","path":["me","favoriteProduct","relatedProducts",0]},{"id":"1","path":["me","favoriteProduct","relatedProducts",1]},{"id":"2","path":["me","favoriteProduct","relatedProducts",2]}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"name":null},"errors":[{"message":"Unexpected error","path":["me","favoriteProduct","relatedProducts",0,"name"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products","affectedPath":"me.favoriteProduct.relatedProducts.@"}}]},{"id":"1","data":{"name":"Chair"}},{"id":"2","data":{"name":null},"errors":[{"message":"Unexpected error","path":["me","favoriteProduct","relatedProducts",2,"name"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products","affectedPath":"me.favoriteProduct.relatedProducts.@"}}]}],"completed":[{"id":"0"},{"id":"1"},{"id":"2"}]}
-    accounts: {me{favoriteProduct{__typename id}}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{name}}} {"representations":[{"__typename":"Product","id":"1"},{"__typename":"Product","id":"2"},{"__typename":"Product","id":"3"}]}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{relatedProducts{__typename id}}}} {"representations":[{"__typename":"Product","id":"0"}]}
+    accounts: {me{favoriteProduct{id __typename}}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{name}}} {"representations":[{"__typename":"Product","id":"1"},{"__typename":"Product","id":"2"},{"__typename":"Product","id":"3"}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{relatedProducts{id __typename}}}} {"representations":[{"__typename":"Product","id":"0"}]}
     "#);
 }
 
@@ -292,11 +292,11 @@ async fn discard_patches_below_a_nulled_parent() {
         .collect();
     assert_snapshot!(text.join("\n"), @r#"
     {"data":{"me":{"name":"Ada"}},"pending":[{"id":"0","path":["me"]}],"hasNext":true}
-    {"incremental":[{"id":"0","data":{"favorite":null}}],"completed":[{"id":"0"}]}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{favorite: favoriteProduct{__typename id}}}} {"representations":[{"__typename":"User","id":"1"}]}
-    accounts: {me{__typename name id}}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{createdBy{__typename id}}}} {"representations":[{"__typename":"Product","id":"2"}]}
-    products: query($representations:[_Any!]!){_entities(representations: $representations){...on Product{sku}}} {"representations":[{"__typename":"Product","id":"2"}]}
+    {"incremental":[{"id":"0","data":{"favorite":null},"errors":[{"message":"Cannot return null for non-nullable field Product.sku.","path":["me","favorite","sku"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}],"completed":[{"id":"0"}]}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{favorite:favoriteProduct{id __typename}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: {me{name __typename id}}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{createdBy{__typename id}}}} {"representations":[{"__typename":"Product","id":"2"}]}
+    products: query($representations:[_Any!]!){_entities(representations:$representations){...on Product{sku}}} {"representations":[{"__typename":"Product","id":"2"}]}
     "#);
 }
 
@@ -361,8 +361,8 @@ async fn non_null_error_drops_the_whole_fragment() {
     assert_snapshot!(parts, @r#"
     {"data":{"user":{"name":"Ada"}},"pending":[{"id":"0","path":["user"],"label":"email"}],"hasNext":true}
     {"completed":[{"id":"0","errors":[{"message":"Unexpected error","path":["user","email"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"accounts","affectedPath":"user"}}]}]}
-    accounts: query($_v0:ID!){user(id: $_v0){__typename name id}} {"_v0":"1"}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{email}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($_v0:ID!){user(id:$_v0){name __typename id}} {"_v0":"1"}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{email}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
 }
 
@@ -417,7 +417,7 @@ async fn inaccessible_type_nulls_the_pending_ancestor() {
         .await;
     assert_snapshot!(parts, @r#"
     {"data":{"category":{"id":"1","banner":{"title":"Summer"}}},"pending":[{"id":"0","path":["category","banner"],"label":"hidden"}],"hasNext":true}
-    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["category","banner"]}]}]}
+    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field Banner.badge.","path":["category","banner","badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}]}
     products: {category{id banner{title badge{__typename label}}}}
     "#);
 }
@@ -441,7 +441,7 @@ async fn inaccessible_type_in_a_list_gives_one_null_patch() {
         .await;
     assert_snapshot!(parts, @r#"
     {"data":{"categories":[{"id":"1"},{"id":"2"},{"id":"3"}]},"pending":[{"id":"0","path":["categories",0],"label":"hidden"},{"id":"1","path":["categories",1],"label":"hidden"},{"id":"2","path":["categories",2],"label":"hidden"}],"hasNext":true}
-    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["categories",0]}]},{"id":"1","errors":[{"message":"Cannot return null for non-nullable field.","path":["categories",1]}]},{"id":"2","errors":[{"message":"Cannot return null for non-nullable field.","path":["categories",2]}]}]}
+    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field Category.badge.","path":["categories",0,"badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]},{"id":"1","errors":[{"message":"Cannot return null for non-nullable field Category.badge.","path":["categories",1,"badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]},{"id":"2","errors":[{"message":"Cannot return null for non-nullable field Category.badge.","path":["categories",2,"badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}]}
     products: {categories{id badge{__typename label}}}
     "#);
 }
@@ -470,7 +470,7 @@ async fn null_above_the_pending_path_drops_the_patch() {
         .await;
     assert_snapshot!(parts, @r#"
     {"data":{"catalog":{"shelf":{"title":"Garden","section":{"title":"Tools"}}}},"pending":[{"id":"0","path":["catalog","shelf","section"],"label":"hidden"}],"hasNext":true}
-    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["catalog","shelf","section"]}]}]}
+    {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field Section.badge.","path":["catalog","shelf","section","badge"],"extensions":{"code":"NON_NULL_VIOLATION"}}]}]}
     products: {catalog{shelf{title section{title badge{__typename label}}}}}
     "#);
 }
@@ -502,7 +502,7 @@ async fn unauthorized_deferred_field_fails_only_its_part() {
     assert_snapshot!(deferred.text, @r#"
     {"data":{"product":{"id":"1","createdBy":{"id":"2"}}},"errors":[{"message":"Unauthorized field or type","extensions":{"code":"UNAUTHORIZED_FIELD_OR_TYPE","affectedPath":"product.cost"}}],"pending":[{"id":"0","path":["product"]}],"hasNext":true}
     {"completed":[{"id":"0","errors":[{"message":"Cannot return null for non-nullable field.","path":["product"]}]}]}
-    products: query($_v0:ID!){product(id: $_v0){id createdBy{id}}} {"_v0":"1"}
+    products: query($_v0:ID!){product(id:$_v0){id createdBy{id}}} {"_v0":"1"}
     "#);
     // the null from the unauthorized non-null field has to stop at the deferred fragment,
     // `product` and its other fields are primary data
@@ -548,7 +548,7 @@ async fn failed_deferred_call_before_the_primary_part_stays_deferred() {
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":[],"label":"products"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":null},"errors":[{"message":"Unexpected error","extensions":{"code":"SUBREQUEST_MALFORMED_RESPONSE","service":"products"}}]}],"completed":[{"id":"0"}]}
     accounts: {me{id}}
-    products: query($_v0:Int){topProducts(first: $_v0){upc}} {"_v0":1}
+    products: query($_v0:Int){topProducts(first:$_v0){upc}} {"_v0":1}
     "#);
 }
 
@@ -581,7 +581,7 @@ async fn early_deferred_error_with_an_unknown_path_drops_the_path() {
     {"data":{"me":{"id":"1"}},"pending":[{"id":"0","path":[],"label":"products"}],"hasNext":true}
     {"incremental":[{"id":"0","data":{"topProducts":[{"upc":"1"}]},"errors":[{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"products"}}]}],"completed":[{"id":"0"}]}
     accounts: {me{id}}
-    products: query($_v0:Int){topProducts(first: $_v0){upc}} {"_v0":1}
+    products: query($_v0:Int){topProducts(first:$_v0){upc}} {"_v0":1}
     "#);
 }
 
@@ -613,9 +613,9 @@ async fn failed_subgraph_call_fails_only_its_part() {
     {"data":{"user":{"id":"1"}},"pending":[{"id":"0","path":["user"],"label":"name"},{"id":"1","path":["user"],"label":"reviews"}],"hasNext":true}
     {"completed":[{"id":"1","errors":[{"message":"Unexpected error","extensions":{"code":"SUBREQUEST_MALFORMED_RESPONSE","service":"reviews","affectedPath":"user"}}]}]}
     {"incremental":[{"id":"0","data":{"name":"Ada"}}],"completed":[{"id":"0"}]}
-    accounts: query($_v0:ID!){user(id: $_v0){__typename id}} {"_v0":"1"}
-    accounts: query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
-    reviews: query($representations:[_Any!]!){_entities(representations: $representations){...on User{reviews{title}}}} {"representations":[{"__typename":"User","id":"1"}]}
+    accounts: query($_v0:ID!){user(id:$_v0){id __typename}} {"_v0":"1"}
+    accounts: query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}} {"representations":[{"__typename":"User","id":"1"}]}
+    reviews: query($representations:[_Any!]!){_entities(representations:$representations){...on User{reviews{title}}}} {"representations":[{"__typename":"User","id":"1"}]}
     "#);
     assert_eq!(
         deferred.parts.last().unwrap()["hasNext"],
@@ -665,4 +665,99 @@ async fn extensions_of_a_deferred_call_go_with_its_part() {
     -----
     "#
     );
+}
+
+#[ntex::test]
+/// `users` fails and nulls `data`, so the deferred fragment is never announced. Its
+/// `topReviews` fetch already failed too, and that error still goes out, with the primary part.
+async fn error_of_a_fragment_never_announced_goes_out() {
+    let setup = start_on(
+        SUPERGRAPH,
+        TestSubgraphs::builder()
+            .with_on_request(
+                canned(vec![
+                    (
+                        "accounts",
+                        "users",
+                        json!({ "data": null, "errors": [{ "message": "x", "path": ["users"] }] }),
+                    ),
+                    (
+                        "reviews",
+                        "topReviews",
+                        json!({ "data": null, "errors": [{ "message": "y", "path": ["topReviews"] }] }),
+                    ),
+                ])
+                .unwrap(),
+            )
+            .with_path_delay("/accounts", std::time::Duration::from_millis(300)),
+        "",
+    )
+    .await;
+    let deferred = setup
+        .send(
+            "query { users { id } ... @defer { topReviews { id } } }",
+            None,
+        )
+        .await;
+    assert_snapshot!(deferred.text, @r#"
+    {"data":null,"errors":[{"message":"Unexpected error","path":["users"],"extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"accounts"}},{"message":"Unexpected error","extensions":{"code":"DOWNSTREAM_SERVICE_ERROR","service":"reviews"}}]}
+    accounts: {users{id}}
+    reviews: {topReviews{id}}
+    "#);
+}
+
+/// A deferred error's code is counted before masking takes it out
+#[ntex::test]
+async fn deferred_error_codes_are_counted_before_masking() {
+    let otlp_collector = crate::testkit::otel::OtlpCollector::start()
+        .await
+        .expect("otlp collector");
+    let endpoint = otlp_collector.http_metrics_endpoint();
+    let subgraphs = crate::testkit::TestSubgraphs::builder().with_on_request(|req| {
+        (req.path == "/inventory").then(|| {
+            crate::testkit::ResponseLike::new(
+                axum::http::StatusCode::OK,
+                Some(
+                    r#"{"data":{"_entities":[{"inStock":null}]},"errors":[{"message":"down","path":["_entities",0,"inStock"],"extensions":{"code":"INVENTORY_DOWN"}}]}"#
+                        .to_string(),
+                ),
+                crate::some_header_map! { http::header::CONTENT_TYPE => "application/json" },
+            )
+        })
+    });
+    let setup = crate::defer::start_on(
+        "supergraph.graphql",
+        subgraphs,
+        &format!(
+            "error_masking:\n  all:\n    extensions:\n      mode: deny\n      keys: [code]\ntelemetry:\n  metrics:\n    exporters:\n      - kind: otlp\n        endpoint: {endpoint}\n        protocol: http\n        interval: 30ms\n        max_export_timeout: 2s\n"
+        ),
+    )
+    .await;
+
+    let (_, body) = setup
+        .send_raw(
+            "{ topProducts(first: 1) { upc ... @defer { inStock } } }",
+            None,
+            "multipart/mixed",
+        )
+        .await;
+    assert!(
+        body.contains("down") || body.contains("Unexpected error"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("INVENTORY_DOWN"),
+        "masking keeps the code out: {body}"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let metrics = otlp_collector.metrics_view().await;
+    let count = metrics.latest_counter(
+        hive_router::telemetry::metrics::catalog::names::GRAPHQL_ERRORS_TOTAL,
+        &[(
+            hive_router::telemetry::metrics::catalog::labels::CODE,
+            "INVENTORY_DOWN",
+        )],
+    );
+    assert_eq!(count, 1.0, "the code is counted before masking");
 }
