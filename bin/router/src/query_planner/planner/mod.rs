@@ -107,8 +107,6 @@ pub struct Planner {
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum PlannerError {
-    #[error(transparent)]
-    ConnectorLoadError(#[from] ConnectorLoadError),
     #[error("failed to initalize relations graph: {0}")]
     GraphInitError(#[from] GraphError),
     #[error("failed to locate operation to execute")]
@@ -121,6 +119,12 @@ pub enum PlannerError {
     QueryPlanBuildFailed(#[from] QueryPlanError),
     #[error(transparent)]
     CancellationError(#[from] CancellationError),
+}
+
+impl From<ConnectorLoadError> for PlannerError {
+    fn from(error: ConnectorLoadError) -> Self {
+        Self::QueryPlanBuildFailed(QueryPlanError::Internal(error.to_string()))
+    }
 }
 
 impl Planner {

@@ -15,6 +15,20 @@ use super::{
 
 pub(in crate::executor) struct ConnectorHeaderRule(Rule);
 
+#[derive(Debug, thiserror::Error)]
+pub(in crate::executor) enum ConnectorHeaderError {
+    #[error(transparent)]
+    Rule(#[from] HeaderRuleCompileError),
+    #[error("connector propagation destination is reserved")]
+    PropagationDestinationReserved,
+    #[error("connector insertion destination is reserved")]
+    InsertionDestinationReserved,
+    #[error("connector propagation default needs a single named header or a rename")]
+    InvalidDefault,
+    #[error("invalid connector header insertion")]
+    InvalidInsertion,
+}
+
 enum Rule {
     Propagate {
         filter: HeaderMatchSpecResult,
@@ -29,13 +43,13 @@ enum Rule {
 impl ConnectorHeaderRule {
     pub(in crate::executor) fn compile(
         rule: &config::RequestHeaderRule,
-    ) -> Result<Self, HeaderRuleCompileError> {
+    ) -> Result<Self, ConnectorHeaderError> {
         let rule = match rule {
             config::RequestHeaderRule::Propagate(rule) => {
                 let filter = materialize_match_spec(&rule.spec, None, None)?;
                 let rename = rule.rename.as_deref().map(build_header_name).transpose()?;
                 if rename.as_ref().is_some_and(is_reserved_for_propagation) {
-                    return Err(HeaderRuleCompileError::ConnectorPropagationDestinationReserved);
+                    return Err(ConnectorHeaderError::PropagationDestinationReserved);
                 }
                 let fallback = rule
                     .default
@@ -45,9 +59,9 @@ impl ConnectorHeaderRule {
                             .as_ref()
                             .or_else(|| filter.single_name())
                             .filter(|name| !is_reserved_for_propagation(name))
-                            .ok_or(HeaderRuleCompileError::ConnectorInvalidDefault)?;
+                            .ok_or(ConnectorHeaderError::InvalidDefault)?;
                         let value = build_header_value(name.as_str(), value)?;
-                        Ok::<_, HeaderRuleCompileError>((name.clone(), value))
+                        Ok::<_, ConnectorHeaderError>((name.clone(), value))
                     })
                     .transpose()?;
                 Rule::Propagate {
@@ -62,14 +76,14 @@ impl ConnectorHeaderRule {
             config::RequestHeaderRule::Insert(config) => {
                 let name = build_header_name(&config.name)?;
                 if is_transport_header(&name) {
-                    return Err(HeaderRuleCompileError::ConnectorInsertionDestinationReserved);
+                    return Err(ConnectorHeaderError::InsertionDestinationReserved);
                 }
                 let mut actions = Vec::new();
                 rule.compile(&mut actions)?;
                 match actions.pop() {
                     Some(RequestHeaderRule::InsertStatic(rule)) => Rule::InsertStatic(rule),
                     Some(RequestHeaderRule::InsertExpression(rule)) => Rule::InsertExpression(rule),
-                    _ => return Err(HeaderRuleCompileError::ConnectorInvalidInsertion),
+                    _ => return Err(ConnectorHeaderError::InvalidInsertion),
                 }
             }
         };
