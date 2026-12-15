@@ -44,6 +44,9 @@ pub struct ExpansionError {
 /// `CONNECTOR_n` identifiers depend on processing order and are local to each consumer.
 /// Never correlate them across consumers. Use synthetic names or coordinates instead:
 /// their occurrence indices depend only on declaration order at the same position.
+///
+/// Expansion assumes valid declarations. Mapped fields the subgraph does not declare are left
+/// out of the synthetic subgraphs instead of being reported, so run connector validation first.
 pub struct Expansion {
     graph_ids: HashSet<String>,
     names: HashSet<String>,

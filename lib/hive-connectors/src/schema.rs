@@ -106,7 +106,8 @@ pub struct TypeDefinition {
     pub enum_values: BTreeSet<String>,
     /// The entity keys in declaration order.
     pub keys: Vec<Key>,
-    /// Whether this type represents an interface via `@interfaceObject`.
+    /// Whether this type represents an interface via `@interfaceObject`. Such a type has
+    /// kind [`TypeKind::Object`], the interface itself is declared by other subgraphs.
     pub interface_object: bool,
     /// Whether the subgraph extends this type.
     pub extension: bool,
@@ -170,7 +171,9 @@ pub struct Field {
     pub override_from: Option<String>,
     /// The progressive override label, if present.
     pub override_label: Option<String>,
-    /// Set when another subgraph declares `@override` on this coordinate.
+    /// Set when another subgraph declares `@override` on this coordinate. This is a fact about
+    /// other subgraphs, so it cannot be read from this subgraph's SDL and the caller fills it
+    /// from the other subgraphs it knows about.
     pub overridden: bool,
 }
 
