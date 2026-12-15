@@ -205,12 +205,11 @@ impl Service<'_> {
                 for (name, output) in &mut parent_type.fields {
                     output.external |= name != field;
                 }
-            } else {
-                parent_type.fields.insert(
-                    field.clone(),
-                    source.types[parent].fields[field].synthetic(false),
-                );
             }
+            parent_type.fields.insert(
+                field.clone(),
+                source.types[parent].fields[field].synthetic(false),
+            );
             self.add_provides(parent, field, &coverage);
         } else {
             for (field, coverage) in &coverage.fields {

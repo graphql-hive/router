@@ -94,6 +94,23 @@ fn repeated_outputs_only_provide_extra_fields_on_their_own_path() {
 }
 
 #[test]
+fn self_returning_field_is_an_entry_even_when_its_mapping_omits_it() {
+    let mut source = schema("Item", Some("related"), json!({"selection": "id name"}));
+    let mut item = object(&[("id", "ID!"), ("name", "String"), ("related", "Item")]);
+    item.fields.get_mut("related").unwrap().requires = Some("id".into());
+    source.types.insert("Item".into(), item);
+    let (metadata, schema) = expand_one(&source);
+    assert_eq!(metadata.key.as_deref(), Some("id"));
+    let item = &schema.types["Item"];
+    assert!(item.fields["id"].external);
+    assert!(item.fields["name"].external);
+    let related = &item.fields["related"];
+    assert!(!related.external);
+    assert_eq!(related.requires, None);
+    assert_eq!(related.provides.as_deref(), Some("id name"));
+}
+
+#[test]
 fn entity_connector_derives_key_from_arguments() {
     let source = schema(
         "Query",
