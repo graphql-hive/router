@@ -662,6 +662,21 @@ type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") { id: I
 "#;
 
 #[test]
+fn a_field_aliased_typename_moves_the_added_one() {
+    // the client's `__typename: x` takes the key: the type comes under another one
+    let out = run(
+        BRANCHES,
+        "{ thing { ... on Left { __typename: x { id } } } }",
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.spots, 0);
+    assert_eq!(
+        out.ops[0].2,
+        "{thing{...on Left{__typename:x{id}} __typename_811c9dc5:__typename}}"
+    );
+}
+
+#[test]
 fn branches_that_cant_merge_get_their_own_fetch() {
     // `y` means f(a:1) under Left and f(a:2) under Right: one entity selection
     // at `thing.x` can't hold both, so each branch gets its own fetch

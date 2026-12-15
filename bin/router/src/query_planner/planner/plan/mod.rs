@@ -1050,6 +1050,15 @@ fn alias_bits(s: &Schema, op: &Op) -> Vec<u64> {
             continue;
         }
         let Some(n) = s.names.get(key) else { continue };
+        // the planner adds `__typename` anywhere, and the executor reads the type from it
+        if n == s.typename {
+            let w = n as usize / 64;
+            if out.len() <= w {
+                out.resize(w + 1, 0);
+            }
+            out[w] |= 1 << (n % 64);
+            continue;
+        }
         if !s.may_add_somewhere(n) {
             continue; // most names: no key or @requires has them, no walk needed
         }

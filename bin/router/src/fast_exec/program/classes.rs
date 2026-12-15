@@ -339,7 +339,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 next += 1;
             }
         }
-        let typename = self.intern_key("__typename");
+        // the planner's own `__typename`: under an alias when the operation uses the name
+        // for another field
+        let typename = self.intern_key(&self.p.added_key(self.s.typename, ""));
         for c in 0..n as u32 {
             if self.find(c) != c {
                 continue;

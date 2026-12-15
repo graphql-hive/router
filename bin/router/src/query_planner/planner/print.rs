@@ -1194,11 +1194,15 @@ pub fn push_key(out: &mut String, p: &Plan, sel: &KeySel) {
         }
     }
     if !sel.on.is_empty() {
-        out.push_str(if out.len() == at {
-            "__typename"
-        } else {
-            " __typename"
-        });
+        if out.len() != at {
+            out.push(' ');
+        }
+        // under the planner's own key, like every `__typename` it adds
+        if p.is_alias(p.s.typename) {
+            out.push_str(&p.added_key(p.s.typename, ""));
+            out.push(':');
+        }
+        out.push_str("__typename");
     }
     for (t, sub) in &sel.on {
         out.push_str(" ...on ");

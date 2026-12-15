@@ -1205,6 +1205,7 @@ mod actual_cost_tests {
                         "query": {
                             "someUnion": {
                                 "__typename": "FirstObjectType",
+                                "field1": 7,
                                 "innerList": [
                                     { "__typename": "SecondObjectType", "field1": 1 },
                                     { "__typename": "SecondObjectType", "field1": 2 }
@@ -1252,5 +1253,20 @@ mod actual_cost_tests {
             let actual = res.cost_header("x-cost-actual");
             assert_eq!(actual, Some(3), "{query}");
         }
+
+        // a field aliased `__typename`: the router's own `__typename` goes under another key
+        let res = router
+            .send_graphql_request(
+                "{ someUnion { ... on FirstObjectType { __typename: field1 innerList { field1 } } } }",
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(res.cost_header("x-cost-actual"), Some(3));
+        let body = res.json_body().await;
+        assert_eq!(
+            body,
+            sonic_rs::json!({"data": {"someUnion": {"__typename": 7, "innerList": [{"field1": 1}, {"field1": 2}]}}})
+        );
     }
 }
