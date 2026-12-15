@@ -174,6 +174,7 @@ impl SubgraphExecutor for EventExecutor {
             let _active = subscriptions.active_subgraph_operation(&graph.name);
             let interface_objects = BTreeSet::new();
             while let Some(message) = messages.next().await {
+                tokio::task::consume_budget().await;
                 let bytes = message?;
                 let response = event.format.decode(&bytes).and_then(|input| {
                     let mapped = event.selection.apply_event(&input, &vars)?;
@@ -233,6 +234,7 @@ mod tests {
         Online,
         Offline,
         Disconnect,
+        Flood(tokio::sync::watch::Sender<usize>),
     }
 
     #[async_trait]
@@ -244,6 +246,14 @@ mod tests {
         {
             let event = Bytes::from_static(br#"{"__typename":"Stock","id":7}"#);
             match self {
+                Self::Flood(sent) => {
+                    let sent = sent.clone();
+                    Ok(futures::stream::iter((1..=4096).map(move |n| {
+                        sent.send_replace(n);
+                        Ok(Bytes::new())
+                    }))
+                    .boxed())
+                }
                 Self::Offline => Err(EventProviderError("unavailable".into())),
                 Self::Online => Ok(futures::stream::iter([Ok(event)]).boxed()),
                 Self::Disconnect => Ok(futures::stream::iter([
@@ -307,6 +317,18 @@ mod tests {
         let error = executor.subscribe(request, None).await.err().unwrap();
         assert_eq!(<&str>::from(&error), "EVENT_PROVIDER_ERROR");
         insta::assert_snapshot!(error, @"Event provider failed: unavailable");
+    }
+
+    #[ntex::test]
+    async fn disconnect_interrupts_an_always_ready_stream_of_invalid_messages() {
+        let (sent, mut progress) = tokio::sync::watch::channel(0);
+        let (executor, request) = subscription(TestProvider::Flood(sent));
+        let stream = executor.subscribe(request, None).await.unwrap();
+        drop(executor);
+        progress.changed().await.unwrap();
+        drop(stream);
+        while progress.changed().await.is_ok() {}
+        assert!(*progress.borrow() < 4096);
     }
 
     #[ntex::test]
