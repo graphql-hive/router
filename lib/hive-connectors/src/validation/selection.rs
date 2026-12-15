@@ -61,6 +61,9 @@ impl SubgraphSchema {
         seen: &mut Vec<(String, String)>,
     ) -> Result<(), Diagnostic> {
         use OutputShape::*;
+        if let Array(item) = shape {
+            return self.walk_selection(parent, item, path, seen);
+        }
         if let OneOf(choices) = shape {
             let mut matched = false;
             let mut failed = false;
@@ -99,7 +102,8 @@ impl SubgraphSchema {
                 .lookup_field(parent, name)
                 .map_err(|_| problem("SELECTED_FIELD_NOT_FOUND", "is not declared"))?;
             let target = split_type_ref(&field.ty).0;
-            let group = matches!(child, Object(_) | Array(_));
+            let group = matches!(child, Object(_) | Array(_))
+                || matches!(child, OneOf(choices) if choices.iter().any(|item| matches!(item, Object(_) | Array(_))));
             let object = self.kind(target) == Some(TypeKind::Object);
             if (!legacy || (group && field.arguments.is_empty())) && path.contains(&target) {
                 return Err(problem(

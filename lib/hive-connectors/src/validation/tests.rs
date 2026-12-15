@@ -633,6 +633,43 @@ fn typename_alternatives_cover_concrete_keys() {
     let input = directives(
         json!({"http":{"GET":"https://a/{$args.id}"}, "entity":true, "selection":"__typename: $.kind->match(['book', 'Book'], [@, 'Film']) id name"}),
     );
+    let result = validate(&schema, input);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    schema.connectors = result
+        .connectors
+        .into_iter()
+        .map(std::sync::Arc::new)
+        .collect();
+    let expanded = crate::Expansion::new(HashSet::new(), HashSet::new())
+        .expand(&schema)
+        .unwrap();
+    for member in ["Book", "Film"] {
+        assert!(expanded[0].1.types[member].fields.contains_key("name"));
+    }
+}
+
+#[test]
+fn arrays_and_nested_alternatives_cover_object_fields() {
+    let mut schema = items();
+    schema
+        .types
+        .get_mut("Query")
+        .unwrap()
+        .fields
+        .get_mut("item")
+        .unwrap()
+        .ty = "[Item]".into();
+    schema.types.get_mut("Item").unwrap().fields.insert(
+        "children".into(),
+        Field {
+            ty: "[Child]".into(),
+            ..Field::default()
+        },
+    );
+    schema.types.insert("Child".into(), object(&[("id", "ID")]));
+    let input = directives(
+        json!({"selection":"[{id: 1, name: 'a', children: $config.x->match([1, [{id: 2}]], [@, null])}]"}),
+    );
     assert!(codes(&schema, input).is_empty());
 }
 
