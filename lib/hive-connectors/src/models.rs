@@ -13,8 +13,8 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct Diagnostic {
-    /// An Apollo Connectors validation code, or the Hive extension `INVALID_BATCH`
-    /// for a nonpositive `batch.maxSize`.
+    /// An Apollo Connectors validation code, with `GRAPHQL_ERROR` for malformed arguments
+    /// and the Hive extension `INVALID_BATCH` for a nonpositive `batch.maxSize`.
     pub code: &'static str,
     /// The directive argument path, such as `http.headers[0].value`, when known.
     pub argument: Option<String>,
@@ -680,7 +680,7 @@ fn parse_url(
 fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T, Diagnostic> {
     if !args.is_object() {
         return Err(Diagnostic {
-            code: "GRAPH_QL_ERROR",
+            code: "GRAPHQL_ERROR",
             argument: None,
             message: "args must be an object".into(),
             offset: None,
@@ -696,7 +696,7 @@ fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T, Diagnostic> {
             _ => error,
         };
         Diagnostic {
-            code: "GRAPH_QL_ERROR",
+            code: "GRAPHQL_ERROR",
             argument: None,
             message,
             offset: None,
@@ -827,7 +827,7 @@ mod tests {
             assert_eq!(error.argument.as_deref(), Some(argument), "{error}");
         }
         let error = Source::compile(ConnectVersion::V0_4, json!(null)).unwrap_err();
-        assert_eq!(error.code, "GRAPH_QL_ERROR");
+        assert_eq!(error.code, "GRAPHQL_ERROR");
         assert_eq!(error.argument, None);
     }
 
