@@ -1484,6 +1484,36 @@ fn malformed_connector_literals_fail_load_with_coordinates() {
     let catalog = read_supergraph(CATALOG);
     for (valid, invalid, coordinate, reason) in [
         (
+            r#"source: "catalog", http: {GET: "/plants/{$this.id}/observations"}, selection: "id""#,
+            r#"source: "missing", http: {GET: "/"}, selection: "{""#,
+            "Plant.observations",
+            "unknown source missing",
+        ),
+        (
+            r#"source: "catalog", http: {GET: "/plants/{$this.id}/observations"}"#,
+            r#"source: "missing", http: {GET: "/", POST: "/"}, batch: {maxSize: 0}"#,
+            "Plant.observations",
+            "exactly one HTTP method",
+        ),
+        (
+            r#"source: "catalog", http: {GET: "/plants/{$this.id}/observations"}"#,
+            r#"source: "missing""#,
+            "Plant.observations",
+            "http is required before connect v0.4",
+        ),
+        (
+            r#"name: "x-client-id", from: "x-shop-id""#,
+            r#"name: "Proxy-Connection""#,
+            "schema @rest__source (catalog)",
+            "header is reserved for the HTTP transport",
+        ),
+        (
+            r#"source: "catalog", http: {GET: "/plants/{$this.id}/observations"}, selection: "id""#,
+            r#"http: {GET: "/", headers: [{name: "x", value: "{"}, {name: "connection"}]}, selection: "{""#,
+            "Plant.observations",
+            "header is reserved for the HTTP transport",
+        ),
+        (
             r#"as: "rest", import:"#,
             r#"as: "not-a-namespace", import:"#,
             "schema @link(connect) (catalog)",

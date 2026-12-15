@@ -83,13 +83,35 @@ impl Connector {
         position: ConnectorPosition,
         arguments: Value,
     ) -> Result<Self, Diagnostic> {
+        Self::compile_with(version, position, arguments, |_| false, |_| true)
+    }
+
+    /// Applies additional header restrictions and resolves source names before parsing mappings.
+    #[doc(hidden)]
+    pub fn compile_with(
+        version: ConnectVersion,
+        position: ConnectorPosition,
+        arguments: Value,
+        denied: fn(&HeaderName) -> bool,
+        source_exists: impl FnOnce(&str) -> bool,
+    ) -> Result<Self, Diagnostic> {
         let args: ConnectArguments = decode_args(arguments)?;
-        if args.http.is_none() && version != ConnectVersion::V0_4 {
+        let http = args.http.map(|http| http.validate(denied)).transpose()?;
+        if http.is_none() && version != ConnectVersion::V0_4 {
             return Err(Diagnostic::new(
                 "HTTP_OMITTED_REQUIRES_V0_4",
                 "http",
                 "http is required before connect v0.4",
             ));
+        }
+        if let Some(source) = args.source.as_deref() {
+            if !source_exists(source) {
+                return Err(Diagnostic::new(
+                    "SOURCE_NAME_MISMATCH",
+                    "source",
+                    format!("unknown source {source}"),
+                ));
+            }
         }
         if args
             .batch
@@ -110,8 +132,7 @@ impl Connector {
             source: args.source,
             selection: parse_selection(version, "selection", &args.selection)?,
             entity: args.entity.unwrap_or_default(),
-            http: args
-                .http
+            http: http
                 .map(|http| http.compile(version, has_source))
                 .transpose()?,
             batch: args.batch,
@@ -277,19 +298,19 @@ impl From<ConnectorHttpMethod> for http::Method {
 
 /// An HTTP request declared by `@connect`.
 #[derive(Debug)]
-pub struct ConnectHttp {
+pub struct ConnectHttp<S = Selection, T = StringTemplate> {
     /// The method selected by the URL argument.
     pub method: ConnectorHttpMethod,
     /// The relative or absolute request URL.
-    pub url: StringTemplate,
+    pub url: T,
     /// Computes additional path segments.
-    pub path: Option<Selection>,
+    pub path: Option<S>,
     /// Computes additional query parameters.
-    pub query_params: Option<Selection>,
+    pub query_params: Option<S>,
     /// Computes the request body.
-    pub body: Option<Selection>,
+    pub body: Option<S>,
     /// Request headers in declaration order.
-    pub headers: Vec<Header>,
+    pub headers: Vec<Header<T>>,
 }
 
 #[derive(Deserialize)]
@@ -314,20 +335,20 @@ struct ConnectHttpArguments {
 
 /// A request header declared by a connector or source.
 #[derive(Clone, Debug)]
-pub struct Header {
+pub struct Header<T = StringTemplate> {
     /// The outbound header name.
     pub name: HeaderName,
     /// How the header value is obtained.
-    pub value: HeaderValue,
+    pub value: HeaderValue<T>,
 }
 
 /// The two mutually exclusive ways to supply a connector header.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HeaderValue {
+pub enum HeaderValue<T = StringTemplate> {
     /// Copies the named incoming header.
     From(HeaderName),
     /// Renders a value template.
-    Value(StringTemplate),
+    Value(T),
 }
 
 #[derive(Deserialize)]
@@ -440,7 +461,18 @@ struct ConnectArguments {
 impl Source {
     /// Compiles the JSON object of `@source` arguments for a subgraph's Connect version.
     pub fn compile(version: ConnectVersion, arguments: Value) -> Result<Self, Diagnostic> {
+        Self::compile_with(version, arguments, |_| false)
+    }
+
+    /// Applies additional header restrictions before parsing source templates.
+    #[doc(hidden)]
+    pub fn compile_with(
+        version: ConnectVersion,
+        arguments: Value,
+        denied: fn(&HeaderName) -> bool,
+    ) -> Result<Self, Diagnostic> {
         let args: SourceArguments = decode_args(arguments)?;
+        let headers = validate_headers(args.http.headers, denied)?;
         Ok(Source {
             name: args.name,
             http: SourceHttp {
@@ -456,7 +488,7 @@ impl Source {
                     "http.queryParams",
                     args.http.query_params,
                 )?,
-                headers: compile_headers(version, args.http.headers)?,
+                headers: compile_headers(version, headers)?,
             },
             errors: compile_errors(version, args.errors)?,
             is_success: parse_optional_selection(version, "isSuccess", args.is_success)?,
@@ -465,7 +497,10 @@ impl Source {
 }
 
 impl ConnectHttpArguments {
-    fn compile(self, version: ConnectVersion, has_source: bool) -> Result<ConnectHttp, Diagnostic> {
+    fn validate(
+        self,
+        denied: fn(&HeaderName) -> bool,
+    ) -> Result<ConnectHttp<String, String>, Diagnostic> {
         use ConnectorHttpMethod::*;
         let mut methods = [
             (Get, self.get),
@@ -483,16 +518,28 @@ impl ConnectHttpArguments {
         if methods.next().is_some() {
             return Err(Diagnostic::new("MULTIPLE_HTTP_METHODS", "http", reason));
         }
-        let argument = format!("http.{}", http::Method::from(method));
+        Ok(ConnectHttp {
+            method,
+            url,
+            path: self.path,
+            query_params: self.query_params,
+            body: self.body,
+            headers: validate_headers(self.headers, denied)?,
+        })
+    }
+}
+
+impl ConnectHttp<String, String> {
+    fn compile(self, version: ConnectVersion, has_source: bool) -> Result<ConnectHttp, Diagnostic> {
+        let argument = format!("http.{}", http::Method::from(self.method));
         let kind = if has_source {
             UrlKind::SourcedConnect
         } else {
             UrlKind::SourcelessConnect
         };
-        let url = parse_url(version, &argument, &url, kind)?;
         Ok(ConnectHttp {
-            method,
-            url,
+            method: self.method,
+            url: parse_url(version, &argument, &self.url, kind)?,
             path: parse_optional_selection(version, "http.path", self.path)?,
             query_params: parse_optional_selection(version, "http.queryParams", self.query_params)?,
             body: parse_optional_selection(version, "http.body", self.body)?,
@@ -519,10 +566,10 @@ fn compile_errors(
         .transpose()
 }
 
-fn compile_headers(
-    version: ConnectVersion,
+fn validate_headers(
     headers: Vec<HeaderArguments>,
-) -> Result<Vec<Header>, Diagnostic> {
+    denied: fn(&HeaderName) -> bool,
+) -> Result<Vec<Header<String>>, Diagnostic> {
     headers
         .into_iter()
         .enumerate()
@@ -536,7 +583,7 @@ fn compile_headers(
             };
             let name = HeaderName::try_from(header.name)
                 .map_err(|_| invalid(".name", "invalid header name"))?;
-            if is_transport_header(&name) {
+            if is_transport_header(&name) || denied(&name) {
                 return Err(invalid(
                     ".name",
                     "header is reserved for the HTTP transport",
@@ -552,7 +599,25 @@ fn compile_headers(
                             .map_err(|_| invalid(".from", "invalid from header name"))?,
                     )
                 }
-                (None, Some(value)) => {
+                (None, Some(value)) => HeaderValue::Value(value),
+                _ => return Err(invalid("", "header requires exactly one of from or value")),
+            };
+            Ok(Header { name, value })
+        })
+        .collect()
+}
+
+fn compile_headers(
+    version: ConnectVersion,
+    headers: Vec<Header<String>>,
+) -> Result<Vec<Header>, Diagnostic> {
+    headers
+        .into_iter()
+        .enumerate()
+        .map(|(index, header)| {
+            let value = match header.value {
+                HeaderValue::From(name) => HeaderValue::From(name),
+                HeaderValue::Value(value) => {
                     HeaderValue::Value(StringTemplate::parse(&value, version).map_err(|error| {
                         Diagnostic::parse(
                             "INVALID_HEADER",
@@ -561,9 +626,11 @@ fn compile_headers(
                         )
                     })?)
                 }
-                _ => return Err(invalid("", "header requires exactly one of from or value")),
             };
-            Ok(Header { name, value })
+            Ok(Header {
+                name: header.name,
+                value,
+            })
         })
         .collect()
 }

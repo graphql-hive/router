@@ -254,10 +254,12 @@ impl ConnectorDefinitions {
                         if type_name.is_some() {
                             return Err(fail("source must be declared on the schema".into()));
                         }
-                        let source =
-                            Source::compile(link.version, directive_args(directive).map_err(fail)?)
-                                .map_err(|error| fail(error.message))?;
-                        validate_headers(&source.http.headers).map_err(fail)?;
+                        let source = Source::compile_with(
+                            link.version,
+                            directive_args(directive).map_err(fail)?,
+                            denied_header,
+                        )
+                        .map_err(|error| fail(error.message))?;
                         let name = source.name.clone();
                         if entry
                             .sources
@@ -270,25 +272,17 @@ impl ConnectorDefinitions {
                         let type_name = type_name.ok_or_else(|| {
                             fail("connect must be declared on a type or field".into())
                         })?;
-                        let connector = Connector::compile(
+                        let connector = Connector::compile_with(
                             link.version,
                             ConnectorPosition {
                                 type_name: type_name.to_owned(),
                                 field_name: field_name.map(str::to_owned),
                             },
                             directive_args(directive).map_err(fail)?,
+                            denied_header,
+                            |source| entry.sources.contains_key(source),
                         )
                         .map_err(|error| fail(error.message))?;
-                        if let Some(http) = &connector.http {
-                            validate_headers(&http.headers).map_err(fail)?;
-                        }
-                        if let Some(source) = connector
-                            .source
-                            .as_ref()
-                            .filter(|source| !entry.sources.contains_key(*source))
-                        {
-                            return Err(fail(format!("unknown source {source}")));
-                        }
                         entry.connectors.push(Arc::new(connector));
                     }
                 }
@@ -348,15 +342,9 @@ fn list_or_single<'a, 'doc>(value: &'a Literal<'doc>) -> &'a [Literal<'doc>] {
     }
 }
 
-fn validate_headers(headers: &[Header]) -> Result<(), String> {
+fn denied_header(name: &http::HeaderName) -> bool {
     // connectors may still override host
-    if headers
-        .iter()
-        .any(|header| header.name != http::header::HOST && is_denied_header(&header.name))
-    {
-        return Err("header is reserved for the HTTP transport".into());
-    }
-    Ok(())
+    name != http::header::HOST && is_denied_header(name)
 }
 
 fn directive_args(directive: &Directive<'_, String>) -> Result<serde_json::Value, String> {
@@ -416,11 +404,14 @@ mod tests {
     #[test]
     fn sdl_headers_reject_transport_headers_except_host() {
         let header = |name: &str| {
-            let source = Source::compile(ConnectVersion::V0_4, serde_json::json!({
-                "name": "api",
-                "http": {"baseURL": "https://example.com", "headers": {"name": name, "value": ""}}
-            })).map_err(|error| error.message)?;
-            validate_headers(&source.http.headers)
+            Source::compile_with(
+                ConnectVersion::V0_4,
+                serde_json::json!({
+                    "name": "api",
+                    "http": {"baseURL": "https://example.com", "headers": {"name": name, "value": ""}}
+                }),
+                denied_header,
+            )
         };
         assert!(header("proxy-connection").is_err());
         assert!(header("accept-encoding").is_err());
