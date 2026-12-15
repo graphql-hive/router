@@ -56,7 +56,8 @@ use crate::executor::{
     execution::{
         client_request_details::ClientRequestDetails,
         error::{
-            IntoPlanExecutionError, LazyPlanContext, PlanExecutionError, PlanExecutionErrorKind,
+            ExecutionFailure, IntoPlanExecutionError, LazyPlanContext, PlanExecutionError,
+            PlanExecutionErrorKind,
         },
         jwt_forward::JwtAuthForwardingPlan,
         rewrites::FetchRewriteExt,
@@ -392,6 +393,15 @@ pub(crate) async fn execute_query_plan_with_context<'exec>(
             );
         }
 
+        if opts.executors.is_connector(&fetch_node.service_name) {
+            return Err(PlanExecutionError::new(
+                ExecutionFailure::ConnectorSubscriptionUnsupported,
+                LazyPlanContext {
+                    subgraph_name: || Some(fetch_node.service_name.to_string()),
+                    affected_path: || None,
+                },
+            ));
+        }
         let mut response_stream = opts
             .executors
             .subscribe(
@@ -2838,7 +2848,7 @@ impl<'exec> Executor<'exec> {
 
             let mut response = self
                 .executors
-                .execute(
+                .execute_with_connectors(
                     opts.subgraph_name,
                     subgraph_request,
                     self.client_request,
