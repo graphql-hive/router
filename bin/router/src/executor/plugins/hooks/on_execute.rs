@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 
-use crate::query_planner::ast::operation::OperationDefinition;
-use crate::query_planner::planner::plan_nodes::QueryPlan;
 use serde::Serialize;
 use sonic_rs::json;
 
@@ -9,6 +7,7 @@ use crate::executor::execution::plan::PlanExecutionOutput;
 use crate::executor::headers::plan::HeaderAggregationStrategy;
 use crate::executor::headers::response::ResponseHeaderAggregator;
 use crate::executor::headers::sanitizer::is_denied_response_header;
+use crate::executor::operation_view::OperationView;
 use crate::executor::plugin_context::{PluginContext, RouterHttpRequest};
 use crate::executor::plugin_trait::{
     from_graphql_errors_to_bytes, EarlyHTTPResponse, EndHookPayload, EndHookResult,
@@ -16,7 +15,7 @@ use crate::executor::plugin_trait::{
 };
 use crate::executor::request_context::RequestContextPluginApi;
 use crate::executor::response::graphql_error::GraphQLError;
-use crate::executor::response::value::Value;
+use crate::executor::response_data::ResponseData;
 use http::{HeaderName, HeaderValue};
 
 type RequestContextApi = RequestContextPluginApi<super::OnExecute>;
@@ -80,16 +79,9 @@ pub struct OnExecuteStartHookPayload<'exec> {
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
     pub request_context: RequestContextApi,
-    /// The query plan generated for the incoming GraphQL request.
-    /// It includes the details of how the router plans to execute the request across the subgraphs.
-    pub query_plan: &'exec QueryPlan,
-    /// The operation definition from the GraphQL document that is being executed.
-    /// It includes the details of the operation such as its name, type (query/mutation/subscription), etc.
-    pub operation_for_plan: &'exec OperationDefinition,
+    /// The operation, see [`operation`](Self::operation)
+    pub(crate) operation: OperationView<'exec>,
 
-    /// The root value of the execution
-    /// Anything here will be merged into the execution result
-    pub data: Value<'exec>,
     /// Initial set of GraphQL errors in the execution result
     /// Any error passed here will be merged into the execution result errors list
     pub errors: Vec<GraphQLError>,
@@ -111,6 +103,11 @@ pub struct OnExecuteStartHookPayload<'exec> {
 }
 
 impl<'exec> OnExecuteStartHookPayload<'exec> {
+    /// The operation the router is about to run: its variables and its fields, with their
+    /// types and arguments. See [`OperationView`].
+    pub fn operation(&self) -> OperationView<'exec> {
+        self.operation
+    }
     /// Add a GraphQL error to the execution result. This error will be merged into the execution result errors list.
     pub fn add_error(&mut self, error: GraphQLError) {
         self.errors.push(error);
@@ -182,9 +179,8 @@ pub type OnExecuteStartHookResult<'exec> = StartHookResult<
 >;
 
 pub struct OnExecuteEndHookPayload<'exec> {
-    /// The final value of the execution result. This will be sent to the client as the "data" field in the GraphQL response.
-    /// Plugins can modify this value before proceeding, and the modified value will be sent to the client.
-    pub data: Value<'exec>,
+    /// The data the client gets, to read and change. See [`ResponseData`].
+    pub data: ResponseData<'exec>,
     /// The final list of GraphQL errors in the execution result.
     /// This will be sent to the client as the "errors" field in the GraphQL response.
     /// Plugins can modify this list before proceeding, and the modified list will be sent to the client.
@@ -207,9 +203,10 @@ pub struct OnExecuteEndHookPayload<'exec> {
     // kept private so plugins only go through the accessor methods below. stored into the
     // shared response after all end callbacks so deduped joiners get the same headers
     pub(crate) response_headers: ResponseHeaderAggregator,
-    /// `true` for an operation with `@defer` that sends more parts after this one.
-    /// The hook then runs once, before the primary part, with the data fetched for it so far.
-    /// What it changes in `data` shows in the later parts too.
+    /// `true` for an operation with `@defer` that defers a fragment: more parts come after
+    /// this one. The hook then runs once, before the primary part, and `data` is that part's:
+    /// the deferred fields aren't in it. What it changes goes out in that part, and a part
+    /// under an object it set to null isn't sent.
     pub has_next: bool,
 }
 

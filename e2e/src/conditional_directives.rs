@@ -418,6 +418,31 @@ mod conditional_directives_e2e_tests {
         }
     "#;
 
+    // comments and commas inside the directives change nothing
+    const FIELD_CONDITIONS_WITH_COMMENTS_QUERY: &str = r#"
+        query($skip: Boolean!, $include: Boolean!) {
+            me {
+                reviews {
+                    product {
+                        upc
+                        name @skip(if: # why
+                            $skip,) @include(, if: # why
+                            $include)
+                    }
+                }
+            }
+        }
+    "#;
+
+    #[ntex::test]
+    async fn field_conditions_with_comments_include() {
+        run_test(FIELD_CONDITIONS_WITH_COMMENTS_QUERY, false, true, true).await;
+    }
+    #[ntex::test]
+    async fn field_conditions_with_comments_skip() {
+        run_test(FIELD_CONDITIONS_WITH_COMMENTS_QUERY, true, true, false).await;
+    }
+
     // If skip: true, the selection should be skipped regardless of the include value
     #[ntex::test]
     async fn field_skip_true_and_include_true() {
@@ -705,5 +730,157 @@ mod conditional_directives_e2e_tests {
                 .get_requests_log("accounts")
                 .is_none_or(|log| log.is_empty()));
         }
+    }
+}
+
+#[cfg(test)]
+mod repeated_mutation_field_e2e_tests {
+    use crate::testkit::mock_subgraphs::mock_subgraphs;
+    use crate::testkit::{ClientResponseExt, TestRouter, TestSubgraphs};
+    use serde_json::json;
+
+    const QUERY: &str = r#"mutation ($a0: Boolean!, $b0: Boolean!, $a1: Boolean!, $b1: Boolean!) {
+      create: addProduct(input: { name: "new", price: 1 }) @include(if: $a0) @skip(if: $b0) { name }
+      c0: add(num: 0)
+      create: addProduct(input: { name: "new", price: 1 }) @include(if: $a1) @skip(if: $b1) { price }
+      c1: add(num: 1)
+      create: addProduct(input: { name: "new", price: 1 }) { id }
+    }"#;
+
+    /// The response and the variables of each request `a` got
+    async fn run(variables: sonic_rs::Value) -> (String, Vec<serde_json::Value>) {
+        let mocks = mock_subgraphs(json!({
+            "a": { "mutation": { "addProduct": { "id": "p1", "name": "new", "price": 1 } } },
+            "c": { "mutation": { "add": 1 } }
+        }));
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(mocks)
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph-mutations.graphql
+                  "#,
+            )
+            .build()
+            .start()
+            .await;
+        let res = router
+            .send_graphql_request(QUERY, Some(variables), None)
+            .await;
+        assert!(res.status().is_success(), "Expected 200 OK");
+        let body = res.json_body_string_pretty().await;
+        let sent = subgraphs
+            .get_requests_log("a")
+            .unwrap_or_default()
+            .iter()
+            .map(|r| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(r.body.as_ref().expect("a body")).unwrap();
+                body["variables"].clone()
+            })
+            .collect();
+        (body, sent)
+    }
+
+    /// The last `create` runs when the earlier ones are off, on the router's own `$__none_k`
+    /// that the client doesn't send: it's still costed
+    #[ntex::test]
+    async fn last_selection_is_costed_when_every_earlier_one_is_off() {
+        let mocks = mock_subgraphs(json!({
+            "a": { "mutation": { "addProduct": { "id": "p1", "name": "new", "price": 1 } } },
+            "c": { "mutation": { "add": 1 } }
+        }));
+        let subgraphs = TestSubgraphs::builder()
+            .with_on_request(mocks)
+            .build()
+            .start()
+            .await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                  supergraph:
+                    source: file
+                    path: supergraph-mutations.graphql
+                  demand_control:
+                    enabled: true
+                    operation_cost:
+                      max: 100000
+                      mode: measure
+                      expose_headers:
+                        estimated: true
+                        actual: true
+                    subgraphs_budget:
+                      mode: measure
+                    actual_cost_mode: by_subgraph
+                  "#,
+            )
+            .build()
+            .start()
+            .await;
+        let res = router
+            .send_graphql_request(
+                QUERY,
+                Some(sonic_rs::json!({ "a0": true, "b0": true, "a1": false, "b1": false })),
+                None,
+            )
+            .await;
+        let cost = res.cost_header("x-cost-estimated");
+        assert_eq!(res.cost_header("x-cost-actual"), Some(2));
+        // three mutation requests (`c0`, `c1`, the last `create`) at 10 each, and the
+        // `create` field with its input object
+        assert_eq!(cost, Some(32));
+    }
+
+    /// Both earlier `create`s are off: the last one goes on its own, and the router tells `a`
+    /// that each earlier one is off (`$__none_k`)
+    #[ntex::test]
+    async fn last_selection_runs_when_every_earlier_one_is_off() {
+        let (body, sent) = run(sonic_rs::json!({
+            "a0": true, "b0": true, "a1": false, "b1": false
+        }))
+        .await;
+        insta::assert_snapshot!(body, @r#"
+        {
+          "data": {
+            "c0": 1,
+            "c1": 1,
+            "create": {
+              "id": "p1"
+            }
+          }
+        }
+        "#);
+        insta::assert_snapshot!(serde_json::to_string(&sent).unwrap(), @r#"[{"_v0":{"name":"new","price":1},"__none_0":true,"__none_1":true}]"#);
+    }
+
+    /// The first `create` is on: it runs there, with the last one's `id` in it, and the last
+    /// selection doesn't run again
+    #[ntex::test]
+    async fn first_selection_on_takes_the_last_ones_fields() {
+        let (body, sent) = run(sonic_rs::json!({
+            "a0": true, "b0": false, "a1": true, "b1": false
+        }))
+        .await;
+        insta::assert_snapshot!(body, @r#"
+        {
+          "data": {
+            "create": {
+              "name": "new",
+              "price": 1,
+              "id": "p1"
+            },
+            "c0": 1,
+            "c1": 1
+          }
+        }
+        "#);
+        insta::assert_snapshot!(serde_json::to_string(&sent).unwrap(), @r#"[{"a0":true,"b0":false,"a1":true,"b1":false,"_v0":{"name":"new","price":1}}]"#);
     }
 }

@@ -250,3 +250,47 @@ async fn short_circuit_preserves_headers() {
 
     analysis_stage_mock.assert_async().await;
 }
+
+#[ntex::test]
+/// A JSON-only client whose variables turn a `@defer` on gets its 406 before the stage is called
+async fn deferred_by_variable_is_refused_before_the_stage() {
+    let mut coprocessor = TestCoprocessor::new().await;
+    let host = coprocessor.host_with_port();
+    let analysis_stage_mock = coprocessor
+        .mock_stage("graphql.analysis")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(json!({ "version": 1, "control": "continue" }).to_string())
+        .expect(0)
+        .create();
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+                supergraph:
+                  source: file
+                  path: supergraph.graphql
+                defer:
+                  enabled: true
+                coprocessor:
+                  url: http://{host}/coprocessor
+                  protocol: http1
+                  stages:
+                    graphql:
+                      analysis: {{}}
+                "#
+        ))
+        .build()
+        .start()
+        .await;
+
+    let response = router
+        .send_graphql_request(
+            "query ($d: Boolean!) { topProducts { upc ... @defer(if: $d) { name } } }",
+            Some(sonic_rs::from_str(r#"{"d":true}"#).unwrap()),
+            crate::some_header_map! { ntex::http::header::ACCEPT => "application/json" },
+        )
+        .await;
+
+    assert_eq!(response.status(), 406);
+    analysis_stage_mock.assert_async().await;
+}

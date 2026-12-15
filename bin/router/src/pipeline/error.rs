@@ -14,10 +14,10 @@ use crate::executor::{
     response::graphql_error::GraphQLError,
 };
 use crate::http_utils::body::ReadBodyStreamError;
-use crate::query_planner::{ast::normalization::error::NormalizationError, planner::PlannerError};
+use crate::pipeline::normalize::NormalizationError;
+use crate::pipeline::validation::ValidationError;
 use crate::telemetry::logging::{summary, targets};
 use futures_util::stream;
-use graphql_tools::validation::utils::ValidationError;
 use hive_console_sdk::expressions::{
     values::boolean::BooleanConversionError, ProgramResolutionError,
 };
@@ -107,7 +107,7 @@ pub enum ClientPipelineError {
 
     #[error("Failed to parse GraphQL operation: {0}")]
     #[strum(serialize = "GRAPHQL_PARSE_FAILED")]
-    FailedToParseOperation(Arc<graphql_tools::parser::query::ParseError>),
+    FailedToParseOperation(Arc<ParseError>),
 
     #[error("Persisted document not found: {0}")]
     #[strum(serialize = "PERSISTED_DOCUMENT_NOT_FOUND")]
@@ -200,11 +200,7 @@ pub enum ClientPipelineError {
 pub enum InternalPipelineError {
     #[error("Failed to produce a plan: {0}")]
     #[strum(serialize = "QUERY_PLAN_BUILD_FAILED")]
-    PlannerError(Arc<PlannerError>),
-
-    #[error("Failed to minify parsed GraphQL operation: {0}")]
-    #[strum(serialize = "GRAPHQL_PARSE_MINIFY_FAILED")]
-    FailedToMinifyParsedOperation(String),
+    QueryPlanBuildFailed(&'static str),
 
     #[error("No supergraph available yet, unable to process request")]
     #[strum(serialize = "NO_SUPERGRAPH_AVAILABLE")]
@@ -306,12 +302,6 @@ impl From<ReadBodyStreamError> for PipelineError {
     }
 }
 
-impl From<Arc<PlannerError>> for PipelineError {
-    fn from(value: Arc<PlannerError>) -> Self {
-        InternalPipelineError::PlannerError(value).into()
-    }
-}
-
 impl From<PlanExecutionError> for PipelineError {
     fn from(value: PlanExecutionError) -> Self {
         InternalPipelineError::PlanExecutionError(value).into()
@@ -354,12 +344,12 @@ impl From<RouterSupergraphRuntimeError> for PipelineError {
     }
 }
 
+pub use crate::query_planner::planner::doc::ParseError;
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum ParserCacheError {
     #[error("Failed to parse GraphQL operation: {0}")]
-    ParseError(Arc<graphql_tools::parser::query::ParseError>),
-    #[error("Failed to minify parsed GraphQL operation: {0}")]
-    MinifyError(String),
+    ParseError(Arc<ParseError>),
     #[error("Validation errors")]
     ValidationErrors(Arc<Vec<ValidationError>>),
 }
@@ -369,9 +359,6 @@ impl From<Arc<ParserCacheError>> for PipelineError {
         match value.as_ref() {
             ParserCacheError::ParseError(err) => {
                 ClientPipelineError::FailedToParseOperation(err.clone()).into()
-            }
-            ParserCacheError::MinifyError(err) => {
-                InternalPipelineError::FailedToMinifyParsedOperation(err.clone()).into()
             }
             ParserCacheError::ValidationErrors(errs) => {
                 ClientPipelineError::ValidationErrors(errs.clone()).into()

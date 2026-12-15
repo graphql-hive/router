@@ -5,12 +5,13 @@ use crate::pipeline::authorization::metadata::{
     PolicyInterner, RequiredPolicies, RequiredScopes, ScopeAndGroup, ScopeId, ScopeInterner,
     TypeFieldRulesMap, TypeRulesMap,
 };
-use crate::query_planner::ast::value::Value;
+use crate::query_planner::federation_spec::authorization::NameGroups;
 use crate::query_planner::federation_spec::authorization::{
     AuthenticatedDirective, RequiresScopesDirective,
 };
 use crate::query_planner::federation_spec::directives::PolicyDirective;
 use crate::query_planner::state::supergraph_state::{SupergraphDefinition, SupergraphState};
+use crate::sdl::Kind;
 use ahash::{HashMap, HashSet};
 
 /// Authorization context for a single incoming request.
@@ -137,7 +138,7 @@ impl AuthorizationMetadata {
 
     /// Computes whether each type has auth rules in its subtree.
     fn compute_type_auth_metadata(
-        definitions: &HashMap<String, SupergraphDefinition>,
+        definitions: &ahash::HashMap<&str, SupergraphDefinition>,
         schema_metadata: &SchemaMetadata,
         type_rules: &TypeRulesMap,
         field_rules: &TypeFieldRulesMap,
@@ -155,7 +156,7 @@ impl AuthorizationMetadata {
                 field_rules,
                 &mut visited,
             );
-            result.insert(type_name.clone(), has_auth);
+            result.insert(type_name.to_string(), has_auth);
         }
 
         result
@@ -201,7 +202,7 @@ impl AuthorizationMetadata {
         if let Some(type_fields) = schema_metadata.get_type_fields(type_name) {
             for field_info in type_fields.values() {
                 if Self::type_has_any_auth_recursive(
-                    &field_info.output_type_name,
+                    field_info.output_type_name,
                     schema_metadata,
                     type_rules,
                     field_rules,
@@ -223,54 +224,23 @@ impl AuthorizationMetadata {
         scopes_interner: &mut ScopeInterner,
         policies_interner: &mut PolicyInterner,
     ) -> Result<(), AuthorizationMetadataError> {
-        let (
-            type_name,
-            authenticated_directives,
-            requires_scopes_directives,
-            policy_directives,
-            maybe_fields,
-        ) = match type_def {
-            SupergraphDefinition::Scalar(s) => (
-                &s.name,
-                &s.authenticated,
-                &s.requires_scopes,
-                &s.policy,
-                None,
-            ),
-            SupergraphDefinition::Object(o) => (
-                &o.name,
-                &o.authenticated,
-                &o.requires_scopes,
-                &o.policy,
-                Some(&o.fields),
-            ),
-            SupergraphDefinition::Interface(i) => (
-                &i.name,
-                &i.authenticated,
-                &i.requires_scopes,
-                &i.policy,
-                Some(&i.fields),
-            ),
-            SupergraphDefinition::Enum(e) => (
-                &e.name,
-                &e.authenticated,
-                &e.requires_scopes,
-                &e.policy,
-                None,
-            ),
-            // Unions and InputObjects do not have output authorization rules applicable here.
-            SupergraphDefinition::Union(_) | SupergraphDefinition::InputObject(_) => return Ok(()),
+        // unions and input objects have no output rules of their own
+        let maybe_fields = match type_def.kind {
+            Kind::Scalar | Kind::Enum => None,
+            Kind::Object | Kind::Interface => Some(&type_def.fields),
+            Kind::Union | Kind::InputObject => return Ok(()),
         };
+        let type_name = type_def.name;
 
         // Extract type-level rules
         if let Some(rule) = Self::extract_rule_from_directives(
-            authenticated_directives,
-            requires_scopes_directives,
-            policy_directives,
+            type_def.authenticated(),
+            type_def.requires_scopes(),
+            type_def.policy(),
             scopes_interner,
             policies_interner,
         )? {
-            type_rules.insert(type_name.clone(), rule);
+            type_rules.insert(type_name.to_string(), rule);
         }
 
         // Extract field-level rules
@@ -278,19 +248,19 @@ impl AuthorizationMetadata {
             let mut type_field_rules = FieldRulesMap::default();
             for (field_name, field_def) in fields {
                 let maybe_field_rules = Self::extract_rule_from_directives(
-                    &field_def.authenticated,
-                    &field_def.requires_scopes,
-                    &field_def.policy,
+                    field_def.authenticated(),
+                    field_def.requires_scopes(),
+                    field_def.policy(),
                     scopes_interner,
                     policies_interner,
                 )?;
                 if let Some(rule) = maybe_field_rules {
-                    type_field_rules.insert(field_name.clone(), rule);
+                    type_field_rules.insert(field_name.to_string(), rule);
                 }
             }
 
             if !type_field_rules.is_empty() {
-                field_rules.insert(type_name.clone(), type_field_rules);
+                field_rules.insert(type_name.to_string(), type_field_rules);
             }
         }
         Ok(())
@@ -334,106 +304,81 @@ impl AuthorizationMetadata {
         Ok((!rule.is_empty()).then_some(rule))
     }
 
-    /// Parses and normalizes the `scopes` argument from a `@requiresScopes` directive.
+    /// Normalizes the `scopes` argument of a `@requiresScopes` directive.
     /// Returns `None` when the argument requires nothing: an empty OR list (`[]`), or an empty
     /// AND group (`[[]]`), which every request satisfies.
     fn normalize_scopes_arg(
-        value: &Value,
+        value: &NameGroups,
         interner: &mut ScopeInterner,
     ) -> Result<Option<RequiredScopes>, AuthorizationMetadataError> {
-        let Value::List(or_groups_val) = value else {
-            return Err(AuthorizationMetadataError::InvalidRequiresScopesArgs(
-                format!("expected a list, got '{}'", value),
-            ));
+        let groups = match value {
+            NameGroups::Groups(groups) => groups,
+            NameGroups::NotList(value) => {
+                return Err(AuthorizationMetadataError::InvalidRequiresScopesArgs(
+                    format!("expected a list, got '{value}'"),
+                ))
+            }
+            NameGroups::GroupNotList => {
+                return Err(AuthorizationMetadataError::InvalidRequiresScopesArgs(
+                    "expected a list for AND group".to_string(),
+                ))
+            }
+            NameGroups::NotString(value) => {
+                return Err(AuthorizationMetadataError::InvalidScopeValue(format!(
+                    "expected scope to be a string, got: '{value}'"
+                )))
+            }
         };
-
-        let mut or_groups: Vec<_> = or_groups_val
-            .iter()
-            .map(|v| Self::normalize_and_group(v, interner))
-            .collect::<Result<_, _>>()?;
-
-        if or_groups.is_empty() || or_groups.iter().any(|group| group.0.is_empty()) {
-            return Ok(None);
-        }
-
-        or_groups.sort();
-        Ok(Some(RequiredScopes(or_groups)))
+        let or_groups = interned(groups, |name| interner.get_or_intern(name));
+        Ok(or_groups.map(|groups| RequiredScopes(groups.into_iter().map(ScopeAndGroup).collect())))
     }
 
-    /// Parses and normalizes the `policies` argument from a `@policy` directive.
-    /// Returns `None` when the argument requires nothing: an empty OR list (`[]`), or an empty
-    /// AND group (`[[]]`), which every request satisfies.
+    /// Normalizes the `policies` argument of a `@policy` directive, like `normalize_scopes_arg`.
     fn normalize_policies_arg(
-        value: &Value,
+        value: &NameGroups,
         interner: &mut PolicyInterner,
     ) -> Result<Option<RequiredPolicies>, AuthorizationMetadataError> {
-        let Value::List(or_groups_val) = value else {
-            return Err(AuthorizationMetadataError::InvalidPolicyArgs(format!(
-                "expected a list, got '{}'",
-                value
-            )));
+        let groups = match value {
+            NameGroups::Groups(groups) => groups,
+            NameGroups::NotList(value) => {
+                return Err(AuthorizationMetadataError::InvalidPolicyArgs(format!(
+                    "expected a list, got '{value}'"
+                )))
+            }
+            NameGroups::GroupNotList => {
+                return Err(AuthorizationMetadataError::InvalidPolicyArgs(
+                    "expected a list for AND group".to_string(),
+                ))
+            }
+            NameGroups::NotString(value) => {
+                return Err(AuthorizationMetadataError::InvalidPolicyValue(format!(
+                    "expected policy to be a string, got: '{value}'"
+                )))
+            }
         };
-
-        let mut or_groups: Vec<_> = or_groups_val
-            .iter()
-            .map(|v| Self::normalize_policy_and_group(v, interner))
-            .collect::<Result<_, _>>()?;
-
-        if or_groups.is_empty() || or_groups.iter().any(|group| group.0.is_empty()) {
-            return Ok(None);
-        }
-
-        or_groups.sort();
-        Ok(Some(RequiredPolicies(or_groups)))
+        let or_groups = interned(groups, |name| interner.get_or_intern(name));
+        Ok(or_groups
+            .map(|groups| RequiredPolicies(groups.into_iter().map(PolicyAndGroup).collect())))
     }
+}
 
-    fn normalize_policy_and_group(
-        value: &Value,
-        interner: &mut PolicyInterner,
-    ) -> Result<PolicyAndGroup, AuthorizationMetadataError> {
-        let Value::List(and_group_val) = value else {
-            return Err(AuthorizationMetadataError::InvalidPolicyArgs(
-                "expected a list for AND group".to_string(),
-            ));
-        };
-
-        let mut and_group: Vec<PolicyId> = and_group_val
-            .iter()
-            .map(|v| match v {
-                Value::String(s) => Ok(interner.get_or_intern(s)),
-                _ => Err(AuthorizationMetadataError::InvalidPolicyValue(format!(
-                    "expected policy to be a string, got: '{}'",
-                    v
-                ))),
-            })
-            .collect::<Result<_, _>>()?;
-
-        and_group.sort();
-        Ok(PolicyAndGroup(and_group))
+/// Each AND group interned and sorted, the groups sorted. `None` when it requires nothing: no
+/// groups, or an empty one.
+fn interned<Id: Ord>(
+    groups: &[Vec<String>],
+    mut intern: impl FnMut(&str) -> Id,
+) -> Option<Vec<Vec<Id>>> {
+    if groups.is_empty() || groups.iter().any(Vec::is_empty) {
+        return None;
     }
-
-    fn normalize_and_group(
-        value: &Value,
-        interner: &mut ScopeInterner,
-    ) -> Result<ScopeAndGroup, AuthorizationMetadataError> {
-        let Value::List(and_group_val) = value else {
-            return Err(AuthorizationMetadataError::InvalidRequiresScopesArgs(
-                "expected a list for AND group".to_string(),
-            ));
-        };
-
-        let mut and_group: Vec<ScopeId> = and_group_val
-            .iter()
-            .map(|v| match v {
-                Value::String(s) => Ok(interner.get_or_intern(s)),
-                _ => Err(AuthorizationMetadataError::InvalidScopeValue(format!(
-                    "expected scope to be a string, got: '{}'",
-                    v
-                ))),
-            })
-            .collect::<Result<_, _>>()?;
-
-        and_group.sort();
-        Ok(ScopeAndGroup(and_group))
-    }
+    let mut groups: Vec<Vec<Id>> = groups
+        .iter()
+        .map(|group| {
+            let mut ids: Vec<Id> = group.iter().map(|name| intern(name)).collect();
+            ids.sort();
+            ids
+        })
+        .collect();
+    groups.sort();
+    Some(groups)
 }

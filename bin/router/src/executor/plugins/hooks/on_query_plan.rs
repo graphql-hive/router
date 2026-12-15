@@ -1,10 +1,5 @@
-use std::sync::Arc;
-
-use crate::query_planner::{
-    ast::operation::OperationDefinition,
-    planner::{plan_nodes::QueryPlan, Planner},
-    utils::cancellation::CancellationToken,
-};
+use crate::executor::operation_view::OperationView;
+use crate::query_planner::utils::cancellation::CancellationToken;
 
 use crate::executor::{
     execution::plan::PlanExecutionOutput,
@@ -32,12 +27,18 @@ pub struct OnQueryPlanStartHookPayload<'exec> {
     /// [Learn more about the context data sharing in the docs](https://the-guild.dev/graphql/hive/docs/router/extensibility/plugin_system#context-data-sharing)
     pub context: &'exec PluginContext,
     pub request_context: RequestContextApi,
-    /// The GraphQL Document AST that will be used for query planning.
-    pub filtered_operation_for_plan: &'exec OperationDefinition,
+    /// The operation, see [`operation`](Self::operation)
+    pub(crate) operation: OperationView<'exec>,
     /// The cancellation token that can be used to check if the request has been cancelled by the client or not.
     pub cancellation_token: &'exec CancellationToken,
-    /// The query planner instance that will be used to generate the query plan for the incoming GraphQL request.
-    pub planner: &'exec Planner,
+}
+
+impl<'exec> OnQueryPlanStartHookPayload<'exec> {
+    /// The operation the router is about to plan: its variables and its fields, with their
+    /// types and arguments. See [`OperationView`].
+    pub fn operation(&self) -> OperationView<'exec> {
+        self.operation
+    }
 }
 
 impl<'exec> StartHookPayload<OnQueryPlanEndHookPayload, PlanExecutionOutput>
@@ -53,24 +54,11 @@ pub type OnQueryPlanStartHookResult<'exec> = StartHookResult<
 >;
 
 pub struct OnQueryPlanEndHookPayload {
-    /// The generated query plan for the incoming GraphQL request.
-    pub(crate) query_plan: Arc<QueryPlan>,
     /// The cache hint for the generated query plan.
     /// - If this is `CacheHint::Hit`, it means the query planning process didn't happen because the result was retrieved from the cache.
     /// - If this is `CacheHint::Miss`, it means the query planning process happened and the result was not retrieved from the cache.
     pub cache_hint: CacheHint,
     pub request_context: RequestContextApi,
-}
-
-impl OnQueryPlanEndHookPayload {
-    /// Returns the generated query plan for the incoming GraphQL request.
-    pub fn query_plan(&self) -> &QueryPlan {
-        &self.query_plan
-    }
-
-    pub(crate) fn into_query_plan(self) -> Arc<QueryPlan> {
-        self.query_plan
-    }
 }
 
 impl EndHookPayload<PlanExecutionOutput> for OnQueryPlanEndHookPayload {}

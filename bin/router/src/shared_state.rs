@@ -10,6 +10,7 @@ use crate::executor::executors::inflight::{InFlightCleanupGuard, InFlightMap};
 use crate::executor::extensions::{compile::compile_extensions_plan, plan::ExtensionsPlan};
 use crate::executor::headers::sanitizer::is_never_join_header;
 use crate::executor::plugin_trait::RouterPluginBoxed;
+use crate::executor::variables::ValidationOptions;
 use crate::telemetry::logging::targets;
 use crate::telemetry::metrics::catalog::values::SubscriptionEndReason;
 use crate::telemetry::metrics::subscription_metrics::SubscriptionTransport;
@@ -17,7 +18,6 @@ use crate::telemetry::metrics::Metrics;
 use crate::telemetry::TelemetryContext;
 use crate::vrl::expressions::{BooleanOrProgram, ExpressionCompileError};
 use futures::Stream;
-use graphql_tools::validation::{rules::ValidationOptions, validate::ValidationPlan};
 use http::StatusCode;
 use moka::future::Cache;
 use moka::Expiry;
@@ -459,7 +459,6 @@ impl Expiry<String, Arc<JwtTokenPayload>> for JwtClaimsExpiry {
     }
 }
 pub struct RouterSharedState {
-    pub validation_plan: Arc<ValidationPlan>,
     pub validation_options: ValidationOptions,
     pub parse_cache: Cache<u64, ParseCacheEntry>,
     pub router_config: &'static HiveRouterConfig,
@@ -493,7 +492,6 @@ impl RouterSharedState {
     pub fn new(
         router_config: &'static HiveRouterConfig,
         jwt_auth_runtime: Option<JwtAuthRuntime>,
-        validation_plan: ValidationPlan,
         validation_options: ValidationOptions,
         telemetry_context: Arc<TelemetryContext>,
         plugins: Option<Arc<Vec<RouterPluginBoxed>>>,
@@ -517,7 +515,6 @@ impl RouterSharedState {
         check_laboratory_config(&router_config.laboratory)?;
 
         Ok(Self {
-            validation_plan: Arc::new(validation_plan),
             validation_options,
             extensions_plan: Arc::new(compile_extensions_plan(&router_config.response_extensions)),
             parse_cache,

@@ -1,4 +1,7 @@
-use crate::query_planner::federation_spec::{directives::FederationDirective, FederationRules};
+use crate::query_planner::federation_spec::{
+    directives::FederationDirective, string_arg, FederationRules,
+};
+use crate::sdl::{Dir, Value};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CostDirective {
@@ -9,7 +12,7 @@ impl CostDirective {
     pub const NAME: &str = "cost";
 }
 
-impl FederationDirective for CostDirective {
+impl FederationDirective<'_> for CostDirective {
     fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
         self.weight.cmp(&other.weight)
     }
@@ -18,22 +21,12 @@ impl FederationDirective for CostDirective {
         Self::NAME
     }
 
-    fn parse(directive: &graphql_tools::parser::schema::Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
-        for (arg_name, arg_value) in &directive.arguments {
-            if arg_name == "weight" {
-                if let graphql_tools::parser::schema::Value::Int(int_value) = arg_value {
-                    if let Some(weight_value) = int_value.as_i64() {
-                        return Self {
-                            weight: u64::try_from(weight_value).expect(
-                                "'cost' directive 'weight' argument must be a non-negative integer",
-                            ),
-                        };
-                    }
-                }
-            }
+    fn parse(directive: &Dir<'_>) -> Self {
+        if let Some(Value::Int(weight)) = directive.arg("weight") {
+            return Self {
+                weight: u64::try_from(*weight)
+                    .expect("'cost' directive 'weight' argument must be a non-negative integer"),
+            };
         }
 
         panic!(
@@ -61,7 +54,7 @@ impl ListSizeDirective {
     pub const NAME: &str = "listSize";
 }
 
-impl FederationDirective for ListSizeDirective {
+impl FederationDirective<'_> for ListSizeDirective {
     fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
         // Compare all arguments nestedly
         self.assumed_size
@@ -78,79 +71,44 @@ impl FederationDirective for ListSizeDirective {
         Self::NAME
     }
 
-    fn parse(directive: &graphql_tools::parser::schema::Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
+    fn parse(directive: &Dir<'_>) -> Self {
         let mut assumed_size = None;
         let mut slicing_arguments = None;
         let mut sized_fields = None;
         let mut require_one_slicing_argument = true;
 
-        for (arg_name, arg_value) in &directive.arguments {
-            match arg_name.as_str() {
-                "assumedSize" => {
-                    if let graphql_tools::parser::schema::Value::Int(int_value) = arg_value {
-                        assumed_size = int_value.as_i64().map(|v| {
-                            usize::try_from(v).expect(
-                                "'listSize' directive 'assumedSize' argument must be a non-negative integer",
-                            )
-                        });
+        for (arg_name, arg_value) in &directive.args {
+            match (*arg_name, arg_value) {
+                ("assumedSize", Value::Int(value)) => {
+                    assumed_size = Some(usize::try_from(*value).expect(
+                        "'listSize' directive 'assumedSize' argument must be a non-negative integer",
+                    ));
+                }
+                ("slicingArguments", Value::List(items)) => {
+                    let parsed: Vec<DotNotationFieldList> = items
+                        .iter()
+                        .filter_map(string_arg)
+                        .map(|path| path.split('.').map(str::to_string).collect())
+                        .collect();
+                    if !parsed.is_empty() {
+                        slicing_arguments = Some(parsed);
                     }
                 }
-                "slicingArguments" => {
-                    if let graphql_tools::parser::schema::Value::List(list_value) = arg_value {
-                        let parsed_val: Vec<DotNotationFieldList> = list_value
-                            .iter()
-                            .filter_map(|item| {
-                                if let graphql_tools::parser::schema::Value::String(str_value) =
-                                    item
-                                {
-                                    Some(
-                                        str_value
-                                            .split('.')
-                                            .map(|str| str.to_string())
-                                            .collect::<Vec<_>>(),
-                                    )
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if !parsed_val.is_empty() {
-                            slicing_arguments = Some(parsed_val);
-                        }
+                ("sizedFields", Value::List(items)) => {
+                    let parsed: Vec<FieldCoordinateSteps> = items
+                        .iter()
+                        .filter_map(string_arg)
+                        .map(|selection| {
+                            FederationRules::parse_list_size_sized_fields(&selection)
+                                .expect("failed to parse sizedFields")
+                        })
+                        .collect();
+                    if !parsed.is_empty() {
+                        sized_fields = Some(parsed);
                     }
                 }
-                "sizedFields" => {
-                    if let graphql_tools::parser::schema::Value::List(list_value) = arg_value {
-                        let parsed_val: Vec<FieldCoordinateSteps> = list_value
-                            .iter()
-                            .filter_map(|item| {
-                                if let graphql_tools::parser::schema::Value::String(
-                                    selection_set_str,
-                                ) = item
-                                {
-                                    Some(
-                                        FederationRules::parse_list_size_sized_fields(
-                                            selection_set_str,
-                                        )
-                                        .expect("failed to parse sizedFields"),
-                                    )
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if !parsed_val.is_empty() {
-                            sized_fields = Some(parsed_val);
-                        }
-                    }
-                }
-                "requireOneSlicingArgument" => {
-                    if let graphql_tools::parser::schema::Value::Boolean(bool_value) = arg_value {
-                        require_one_slicing_argument = *bool_value;
-                    }
+                ("requireOneSlicingArgument", Value::Bool(value)) => {
+                    require_one_slicing_argument = *value;
                 }
                 _ => {}
             }

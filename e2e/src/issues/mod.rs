@@ -844,7 +844,7 @@ mod issues_e2e_tests {
                 let body = r.body().unwrap();
                 let body_str = String::from_utf8(body.clone()).unwrap();
 
-                body_str.contains("first: productRef(") && body_str.contains("second: productRef(")
+                body_str.contains("first:productRef(") && body_str.contains("second:productRef(")
             })
             .expect(1)
             .with_status(200)
@@ -886,15 +886,15 @@ mod issues_e2e_tests {
                   "data": {
                     "_e0": [
                       {
-                        "renamedMetadata": {
-                          "batch.two\t": "second"
+                        "metadata": {
+                          "batch.one\t": "first"
                         }
                       }
                     ],
                     "_e1": [
                       {
-                        "metadata": {
-                          "batch.one\t": "first"
+                        "renamedMetadata": {
+                          "batch.two\t": "second"
                         }
                       }
                     ]
@@ -1208,10 +1208,11 @@ mod issues_e2e_tests {
                 let query = parsed
                     .get(&"query")
                     .and_then(|v| v.as_str().map(|s| s.to_string()))
-                    .expect("subgraph body must contain a `query` string");
+                    .expect("subgraph body must contain a `query` string")
+                    .replace(": ", ":");
 
-                let has_escaped = query.contains(r#"payload: "\"quoted\"""#);
-                let has_unescaped = query.contains(r#"payload: ""quoted"""#);
+                let has_escaped = query.contains(r#"payload:"\"quoted\"""#);
+                let has_unescaped = query.contains(r#"payload:""quoted"""#);
 
                 assert!(
                     has_escaped,
@@ -1626,9 +1627,84 @@ mod issues_e2e_tests {
         // `email: String!` is `null`, so it bubbles `email -> user -> Order`, then all the way up to `data`.
         insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
         {
-          "data": null
+          "data": null,
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field User.email.",
+              "path": [
+                "orders",
+                0,
+                "user",
+                "email"
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
+    }
+
+    #[ntex::test]
+    /// Same as above, but `users` says why the entity is null: its error is the one the client
+    /// gets, at the client's path, and the null needs no error of its own.
+    async fn subgraph_error_explains_the_null() {
+        let mut server = mockito::Server::new_async().await;
+        let host = server.host_with_port();
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                  supergraph:
+                    source: file
+                    path: src/issues/supergraph.1110.graphql
+                  override_subgraph_urls:
+                    subgraphs:
+                      orders:
+                        url: "http://{host}/orders"
+                      users:
+                        url: "http://{host}/users"
+                  "#
+            ))
+            .build()
+            .start()
+            .await;
+
+        let _orders = server
+            .mock("POST", "/orders")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"data":{"orders":[{"id":"1","user":{"__typename":"User","id":"5"}}]}}"#)
+            .create();
+        let _users = server
+            .mock("POST", "/users")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"data":{"_entities":[null]},"errors":[{"message":"no such user","path":["_entities",0,"email"]}]}"#,
+            )
+            .create();
+
+        let res = router
+            .send_graphql_request("{ orders { id user { id name email } } }", None, None)
+            .await;
+        assert!(res.status().is_success(), "Expected 200 OK");
+
+        let body: serde_json::Value = serde_json::from_str(&res.string_body().await).unwrap();
+        assert_eq!(body["data"], serde_json::Value::Null, "{body}");
+        // the message is masked, the code says it's the subgraph's
+        let errors = body["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{body}");
+        assert_eq!(
+            errors[0]["extensions"]["code"], "DOWNSTREAM_SERVICE_ERROR",
+            "{body}"
+        );
+        assert_eq!(
+            errors[0]["path"],
+            serde_json::json!(["orders", 0, "user", "email"]),
+            "{body}"
+        );
     }
 
     #[ntex::test]
@@ -1682,7 +1758,20 @@ mod issues_e2e_tests {
                 3
               ]
             ]
-          }
+          },
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Query.grid.",
+              "path": [
+                "grid",
+                0,
+                1
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }
@@ -1797,7 +1886,20 @@ mod issues_e2e_tests {
                 ]
               ]
             ]
-          }
+          },
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Query.cube.",
+              "path": [
+                "cube",
+                0,
+                1
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }
@@ -1869,7 +1971,22 @@ mod issues_e2e_tests {
                 ]
               }
             ]
-          }
+          },
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Product.measurements.",
+              "path": [
+                "products",
+                0,
+                "measurements",
+                0,
+                1
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
 
@@ -1877,12 +1994,22 @@ mod issues_e2e_tests {
             .send_graphql_request("{ productsNoNulls { id measurements } }", None, None)
             .await;
         assert!(res.status().is_success(), "Expected 200 OK");
-        // Product 1's `null` bubbles `Int! -> inner list -> outer list -> measurements ->
-        // Product`, collapsing it to `null` (kept, since the list element is nullable).
-        // Product 2 is unaffected.
+        // the mock has no `productsNoNulls`, so the non-null root field is missing and `data`
+        // goes null, with the error pointing at that field
         insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
         {
-          "data": null
+          "data": null,
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Query.productsNoNulls.",
+              "path": [
+                "productsNoNulls"
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }
@@ -2452,7 +2579,20 @@ mod issues_e2e_tests {
                 "caption": "beach"
               }
             ]
-          }
+          },
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Photo.caption.",
+              "path": [
+                "feedNullable",
+                0,
+                "caption"
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }
@@ -2795,7 +2935,20 @@ mod issues_e2e_tests {
         assert!(res.status().is_success(), "Expected 200 OK");
         insta::assert_snapshot!(res.json_body_string_pretty().await, @r#"
         {
-          "data": null
+          "data": null,
+          "errors": [
+            {
+              "message": "Cannot return null for non-nullable field Photo.caption.",
+              "path": [
+                "feed",
+                0,
+                "caption"
+              ],
+              "extensions": {
+                "code": "NON_NULL_VIOLATION"
+              }
+            }
+          ]
         }
         "#);
     }
@@ -3464,8 +3617,8 @@ mod issues_e2e_tests {
     #[ntex::test]
     /// `usd` needs `price(currency: "USD")` and `eur` needs `price(currency: "EUR")`, both from
     /// `orders`, and the `Order`s come out of an `_entities` fetch. The router asks `orders` for
-    /// both prices (the EUR one as `_internal_qp_alias_0`), and has to send each one to
-    /// `catalog` for the field that needs it.
+    /// both prices (under an alias each), and has to send each one to `catalog` for the field
+    /// that needs it.
     ///
     /// `catalog` answers with whatever price it gets, so `eur` must be `90`. We used to send
     /// plain `price` - the USD value - for both, and returned `100`.
@@ -3492,7 +3645,28 @@ mod issues_e2e_tests {
                     return mocks(req);
                 }
                 // `mock_subgraphs` ignores field arguments, so it can't return a different
-                // `price` per currency. Answer the one `orders` fetch by hand.
+                // `price` per currency. Answer the one `orders` fetch by hand, under the keys
+                // the query asks each price as.
+                let body: serde_json::Value =
+                    serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap();
+                let query = body["query"].as_str().unwrap_or_default();
+                let key = |currency: &str| {
+                    let field = format!("price(currency:\"{currency}\")");
+                    let at = query.find(&field).expect("price asked for");
+                    match query[..at].strip_suffix(':') {
+                        Some(head) => head
+                            .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap()
+                            .to_string(),
+                        None => "price".to_string(),
+                    }
+                };
+                let mut order = serde_json::Map::new();
+                order.insert("__typename".into(), json!("Order"));
+                order.insert("id".into(), json!("o1"));
+                order.insert(key("USD"), json!(100));
+                order.insert(key("EUR"), json!(90));
                 let mut headers = http::HeaderMap::new();
                 headers.insert(
                     http::header::CONTENT_TYPE,
@@ -3500,15 +3674,7 @@ mod issues_e2e_tests {
                 );
                 Some(ResponseLike::new(
                     axum::http::StatusCode::OK,
-                    Some(
-                        json!({ "data": { "_entities": [{ "orders": [{
-                            "__typename": "Order",
-                            "id": "o1",
-                            "price": 100,
-                            "_internal_qp_alias_0": 90
-                        }] }] } })
-                        .to_string(),
-                    ),
+                    Some(json!({ "data": { "_entities": [{ "orders": [order] }] } }).to_string()),
                     Some(headers),
                 ))
             })
@@ -3566,15 +3732,15 @@ mod issues_e2e_tests {
             "__batch_reps_0": [
               {
                 "__typename": "Order",
-                "price": 100,
-                "id": "o1"
+                "id": "o1",
+                "price": 100
               }
             ],
             "__batch_reps_1": [
               {
                 "__typename": "Order",
-                "price": 90,
-                "id": "o1"
+                "id": "o1",
+                "price": 90
               }
             ]
           }
@@ -3697,33 +3863,33 @@ mod issues_e2e_tests {
             "__batch_reps_0": [
               {
                 "__typename": "Product",
+                "upc": "p1",
                 "category": {
                   "averagePrice": 15
-                },
-                "upc": "p1"
+                }
               },
               {
                 "__typename": "Product",
+                "upc": "p2",
                 "category": {
                   "averagePrice": 8
-                },
-                "upc": "p2"
+                }
               }
             ],
             "__batch_reps_1": [
               {
                 "__typename": "Product",
+                "upc": "p1",
                 "category": {
                   "averagePrice": 30
-                },
-                "upc": "p1"
+                }
               },
               {
                 "__typename": "Product",
+                "upc": "p2",
                 "category": {
                   "averagePrice": 16
-                },
-                "upc": "p2"
+                }
               }
             ]
           }
@@ -3882,7 +4048,7 @@ mod issues_e2e_tests {
         insta::assert_snapshot!(called.join("\n"), @r#"
         /search 
         /catalog {"__typename":"Cat","id":"c1"} {"__typename":"Dog","id":"d1"}
-        /ranking {"__typename":"Listing","pet":{"__typename":"Cat","whiskers":12},"id":"l1"} {"__typename":"Listing","pet":{"__typename":"Dog","tricks":3},"id":"l2"} {"__typename":"Listing","pet":{"__typename":"Bird"},"id":"l3"}
+        /ranking {"__typename":"Listing","id":"l1","pet":{"__typename":"Cat","whiskers":12}} {"__typename":"Listing","id":"l2","pet":{"__typename":"Dog","tricks":3}} {"__typename":"Listing","id":"l3","pet":{"__typename":"Bird"}}
         "#);
     }
 
@@ -4037,9 +4203,9 @@ mod issues_e2e_tests {
         }
 
         insta::assert_snapshot!(results.join("\n"), @r#"
-        x=true y=true => [{"__typename":"Node","price":11,"id":"c1"},{"__typename":"Node","price":33,"id":"d1"}] [{"__typename":"Node","price":11,"id":"c1"}]
-        x=true y=false => [{"__typename":"Node","price":11,"id":"c1"},{"__typename":"Node","price":33,"id":"d1"}]
-        x=false y=true => [{"__typename":"Node","price":11,"id":"c1"}]
+        x=true y=true => [{"__typename":"Node","id":"c1","price":11},{"__typename":"Node","id":"d1","price":33}]
+        x=true y=false => [{"__typename":"Node","id":"c1","price":11},{"__typename":"Node","id":"d1","price":33}]
+        x=false y=true => [{"__typename":"Node","id":"c1","price":11}]
         x=false y=false =>
         "#);
     }
@@ -4386,7 +4552,7 @@ mod issues_e2e_tests {
         let response = router
             .send_graphql_request(query, Some(sonic_rs::json!({ "b": false })), None)
             .await;
-        insta::assert_snapshot!(response.string_body().await, @r#"{"data":{"create":{"id":"1"},"count":1}}"#);
+        insta::assert_snapshot!(response.string_body().await, @r#"{"data":{"count":1,"create":{"id":"1"}}}"#);
         assert_eq!(*answered.lock().unwrap(), vec!["/c", "/a"]);
     }
 
@@ -4468,7 +4634,7 @@ mod issues_e2e_tests {
                 None,
             )
             .await;
-        insta::assert_snapshot!(response.string_body().await, @r#"{"data":{"create":{"id":"1"},"count":1}}"#);
+        insta::assert_snapshot!(response.string_body().await, @r#"{"data":{"count":1,"create":{"id":"1"}}}"#);
         assert_eq!(
             std::mem::take(&mut *answered.lock().unwrap()),
             vec!["/c", "/a"]
@@ -5094,7 +5260,8 @@ mod issues_e2e_tests {
     #[ntex::test]
     /// A provided field the subgraph's type doesn't list, selected twice on one type: both
     /// selections are one field in the subgraph's response, so with `$show` the client gets both
-    /// children in one object. Next to `Book.details` the two `Movie.details` share one alias.
+    /// children in one object. Next to `Book.details` (same type) the two `Movie.details` stay
+    /// one field, without an alias.
     async fn provided_field_missing_from_the_subgraph_keeps_its_selections_together() {
         let mut server = mockito::Server::new_async().await;
         let host = server.host_with_port();
@@ -5130,14 +5297,15 @@ mod issues_e2e_tests {
         let _shared_alias = server
             .mock("POST", "/shelf")
             .match_body(mockito::Matcher::Regex(
-                r"on Movie\{_internal_qp_alias_0: details\{\.\.\.a\} _internal_qp_alias_0: details @include".to_string(),
+                r"on Book\{details\{[^}]*\}\} \.\.\.on Movie\{details\{[^}]*\} details @include"
+                    .to_string(),
             ))
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
                 r#"{"data":{"media":[
                     {"__typename":"Book","details":{"x":"bx"}},
-                    {"__typename":"Movie","_internal_qp_alias_0":{"x":"mx","y":"my"}}
+                    {"__typename":"Movie","details":{"x":"mx","y":"my"}}
                 ]}}"#,
             )
             .create();
@@ -5202,9 +5370,9 @@ mod issues_e2e_tests {
     }
 
     #[ntex::test]
-    /// A provided field the subgraph's type doesn't list gets an alias next to `Book.extras`,
-    /// and `Film.x` under it gets one too, as `Print.x` has another type. The client gets both
-    /// keys back.
+    /// A provided field the subgraph's type doesn't list, next to `Book.extras` of the same type,
+    /// and `Film.x` under it, which gets an alias as `Print.x` has another type in the subgraph.
+    /// The client gets both keys back.
     async fn provided_field_missing_from_the_subgraph_and_a_field_under_it_get_aliases() {
         let mut server = mockito::Server::new_async().await;
         let host = server.host_with_port();
@@ -5229,15 +5397,15 @@ mod issues_e2e_tests {
         let _shelf = server
             .mock("POST", "/shelf")
             .match_body(mockito::Matcher::Regex(
-                r"on Movie\{_internal_qp_alias_0: extras\{__typename \.\.\.on Print\{\.\.\.a\} \.\.\.on Film\{_internal_qp_alias_0: x\}".to_string(),
+                r"on Movie\{extras\{\.\.\.on Print\{[^}]*\} \.\.\.on Film\{x__Film:x\}".to_string(),
             ))
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
                 r#"{"data":{"media":[
                     {"__typename":"Book","extras":{"__typename":"Print","x":"bp"}},
-                    {"__typename":"Movie","_internal_qp_alias_0":{"__typename":"Film","_internal_qp_alias_0":"mf"}},
-                    {"__typename":"Movie","_internal_qp_alias_0":{"__typename":"Print","x":"mp"}}
+                    {"__typename":"Movie","extras":{"__typename":"Film","x__Film":"mf"}},
+                    {"__typename":"Movie","extras":{"__typename":"Print","x":"mp"}}
                 ]}}"#,
             )
             .create();

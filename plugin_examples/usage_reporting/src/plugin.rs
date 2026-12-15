@@ -60,14 +60,12 @@ impl RouterPlugin for UsageReportingPlugin {
         &'exec self,
         payload: OnExecuteStartHookPayload<'exec>,
     ) -> OnExecuteStartHookResult<'exec> {
+        let operation = payload.operation();
         self.reports.lock().await.push(UsageReport {
-            query: payload.operation_for_plan.to_string(),
-            operation_name: payload.operation_for_plan.name.clone(),
+            query: operation.print(),
+            operation_name: operation.name().map(str::to_string),
         });
-        tracing::trace!(
-            "Pushed usage report for operation: {:?}",
-            payload.operation_for_plan.name
-        );
+        tracing::trace!("Pushed usage report for operation: {:?}", operation.name());
         payload.proceed()
     }
     async fn on_shutdown<'exec>(&'exec self) {

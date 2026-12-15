@@ -1,5 +1,6 @@
+use crate::pipeline::demand_control::formula::DemandControlFormulaPlan;
 use std::hash::Hash;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};
 use crate::executor::execution::plan::PlanExecutionOutput;
@@ -9,202 +10,166 @@ use crate::executor::hooks::on_query_plan::{
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
-use crate::pipeline::demand_control::formula::DemandControlFormulaPlan;
-use crate::pipeline::error::PipelineError;
+use crate::pipeline::error::{ClientPipelineError, InternalPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
-use crate::pipeline::progressive_override::{RequestOverrideContext, StableOverrideContext};
-use crate::query_planner::ast::defer::{has_defer, prepare_for_planning, DeferLayout};
-use crate::query_planner::ast::hash::Blake3Hasher;
-use crate::query_planner::planner::plan_nodes::{Planning, QueryPlan};
-use crate::query_planner::state::supergraph_state::OperationKind;
+use crate::pipeline::progressive_override::RequestOverrideContext;
+use crate::pipeline::validation::ValidationError;
+use crate::query_planner::fast::ProgramError;
 use crate::query_planner::utils::cancellation::CancellationToken;
 use crate::schema_state::{SchemaState, SelectedSupergraph};
 use crate::telemetry::traces::spans::graphql::GraphQLPlanSpan;
+use crate::utils::Blake3Hasher;
 use tracing::Instrument;
+
+/// What running the operation needs: the requests to send and how to write the response, see
+/// `crate::fast_exec::Program`.
+#[derive(Clone)]
+pub struct PlannedQuery {
+    pub program: Arc<crate::fast_exec::ExecutionProgram>,
+    /// The cost formula of its requests, when demand control is on
+    pub demand_control: Option<Arc<DemandControlFormulaPlan>>,
+}
 
 pub enum QueryPlanResult {
     QueryPlan(PlannedQuery),
+    /// A plugin answered instead
     EarlyResponse(PlanExecutionOutput),
 }
 
-#[derive(Clone)]
-pub struct PlannedQuery {
-    pub plan: Arc<QueryPlan>,
-    pub demand_control: Option<Arc<DemandControlFormulaPlan>>,
-    /// The deferred parts the plan's fetches are for. `None` without a `@defer`.
-    pub defer: Option<Arc<DeferLayout>>,
-}
-
-static EMPTY_QUERY_PLAN: LazyLock<Arc<QueryPlan>> = LazyLock::new(|| Arc::new(QueryPlan::empty()));
-
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub async fn plan_operation_with_cache(
     supergraph: &SelectedSupergraph,
     schema_state: &SchemaState,
     normalized_operation: &GraphQLNormalizationPayload,
-    request_override_context: &RequestOverrideContext,
+    operation_name: Option<&str>,
+    request_override_context: &mut RequestOverrideContext,
     cancellation_token: &CancellationToken,
     plugin_req_state: &Option<PluginRequestState<'_>>,
+    // written fields authorization or the plugins' filters took out: left out of the plan
+    rejected_fields: &[u32],
+    // the parse stage's parse of the client's text: plans keep argument values, so they're
+    // made and cached by the text
+    parsed: &crate::query_planner::planner::doc::Parsed,
+    // what the plugins' `on_query_plan` reads, when there are plugins
+    operation: Option<crate::executor::operation_view::OperationView<'_>>,
 ) -> Result<QueryPlanResult, PipelineError> {
     let plan_span = GraphQLPlanSpan::new();
 
     async {
         let mut on_end_callbacks = vec![];
-        let mut filtered_operation_for_plan = normalized_operation.operation_for_plan.as_ref();
-        if let Some(plugin_req_state) = plugin_req_state {
+        if let (Some(plugin_req_state), Some(operation)) = (plugin_req_state, operation) {
             let mut start_payload = OnQueryPlanStartHookPayload {
                 router_http_request: &plugin_req_state.router_http_request,
                 context: &plugin_req_state.context,
                 request_context: plugin_req_state
                     .request_context
                     .for_plugin::<hooks::OnQueryPlan>(),
-                filtered_operation_for_plan,
+                operation,
                 cancellation_token,
-                planner: &supergraph.snapshot.planner,
             };
-
             for plugin in plugin_req_state.plugins.iter() {
                 let result = plugin.on_query_plan(start_payload).await;
                 start_payload = result.payload;
                 match result.control_flow {
-                    StartControlFlow::Proceed => {
-                        // continue to next plugin
-                    }
+                    StartControlFlow::Proceed => {}
                     StartControlFlow::EndWithResponse(response) => {
                         return Ok(QueryPlanResult::EarlyResponse(response));
                     }
-                    StartControlFlow::OnEnd(callback) => {
-                        on_end_callbacks.push(callback);
-                    }
+                    StartControlFlow::OnEnd(callback) => on_end_callbacks.push(callback),
                 }
             }
+            // the hook can turn override labels on
+            request_override_context.update_from(&plugin_req_state.request_context)?;
+        }
 
-            filtered_operation_for_plan = start_payload.filtered_operation_for_plan;
+        let options = &supergraph.snapshot.options.query_planner;
+        let fast = &supergraph.snapshot.schemas().fast_planner;
+        let query = parsed.text();
+        let labels = if fast.has_labels() {
+            fast.active_label_mask(request_override_context)
+        } else {
+            0
         };
 
         let metrics = &schema_state.telemetry_context.metrics;
         let plan_cache_capture = metrics.cache.plan.capture_request();
-
-        let stable_override_context = StableOverrideContext::new(
-            supergraph.snapshot.planner.supergraph(),
-            request_override_context,
+        let plan_cache_key = calculate_cache_key(
+            query,
+            operation_name,
+            options.entity_reuse,
+            labels,
+            rejected_fields,
         );
-        let operation_for_plan_hash = if std::ptr::eq(
-            filtered_operation_for_plan,
-            normalized_operation.operation_for_plan.as_ref(),
-        ) {
-            normalized_operation.operation_for_plan_hash
-        } else {
-            filtered_operation_for_plan.hash()
-        };
-        let is_subscription = matches!(
-            filtered_operation_for_plan.operation_kind,
-            Some(OperationKind::Subscription)
-        );
-        let plan_cache_key = calculate_cache_key(operation_for_plan_hash, &stable_override_context);
-        let is_plan_operation_empty = filtered_operation_for_plan.selection_set.is_empty();
-        let is_projection_plan_empty = normalized_operation.projection_plan.is_empty();
-        let contains_introspection = normalized_operation.operation_for_introspection.is_some();
-        let is_pure_introspection = is_plan_operation_empty && contains_introspection;
-        let compile_demand_control = |plan: &QueryPlan<Planning>| {
-            supergraph
-                .runtime
-                .demand_control_runtime
-                .as_ref()
-                .map(|runtime| {
-                    Arc::new(runtime.compile_plan(
-                        plan,
-                        filtered_operation_for_plan,
-                        &normalized_operation.root_type_name,
-                        supergraph.snapshot.planner.supergraph(),
-                    ))
-                })
-        };
 
-        let plan = || {
-            // one plan covers every `@defer(if:)` value, see `prepare_for_planning`
-            let deferred = has_defer(&filtered_operation_for_plan.selection_set).then(|| {
-                prepare_for_planning(
-                    filtered_operation_for_plan,
-                    supergraph.snapshot.planner.supergraph(),
-                    supergraph.snapshot.options.query_planner.allow_expose,
-                )
-            });
-            let operation = deferred
-                .as_ref()
-                .map_or(filtered_operation_for_plan, |deferred| &deferred.operation);
-            supergraph
-                .snapshot
-                .planner
-                .plan_from_normalized_operation(
-                    operation,
-                    (&request_override_context.clone()).into(),
-                    cancellation_token,
-                )
-                .and_then(|plan| {
-                    let defer = deferred
-                        .map(|deferred| deferred.layout)
-                        .filter(|layout| !layout.parts.is_empty());
-                    let plan = match &defer {
-                        Some(layout) => plan.with_defer_parts(&layout.parts)?,
-                        None => plan,
-                    };
-                    let demand_control = compile_demand_control(&plan);
-                    let plan = plan.into_executable(supergraph.snapshot.planner.supergraph());
-                    Ok(PlannedQuery {
-                        defer: defer.map(Arc::new),
-                        plan: Arc::new(plan),
-                        demand_control,
-                    })
-                })
-        };
+        // the name is part of the request text
+        let forwarded = normalized_operation
+            .operation_identity
+            .name
+            .as_deref()
+            .map(|name| (name, &*supergraph.runtime.operation_name_forward_config));
 
         let mut cache_hint = CacheHint::Hit;
         plan_span.record_cache_hit(true);
-        let mut prepared = supergraph
+        let prepared = supergraph
             .runtime
             .plan_cache
             .entry(plan_cache_key)
             .or_try_insert_with(async {
-                if is_pure_introspection {
-                    return Ok(PlannedQuery {
-                        plan: EMPTY_QUERY_PLAN.clone(),
-                        demand_control: compile_demand_control(&QueryPlan::<Planning>::empty()),
-                        defer: None,
-                    });
+                let program = fast.program(
+                    query,
+                    operation_name,
+                    forwarded,
+                    options.entity_reuse,
+                    labels,
+                    |sg| options.max_aliases_per_request(sg),
+                    rejected_fields,
+                    normalized_operation.may_defer,
+                    Some(parsed),
+                )?;
+                // `query_planner.timeout`: a plan that took longer fails and isn't cached.
+                // ponytail: checked once planning is done, the planner isn't stopped midway;
+                // check the token inside its loops if plans ever take seconds
+                // One without subgraph requests (introspection) had nothing to plan.
+                if !program.requests.is_empty() && cancellation_token.bail_if_cancelled().is_err() {
+                    return Err(ProgramError::Unplannable("query planning timed out"));
                 }
-
-                // If the operation is empty, but the projection plan is not,,
-                // we don't need to run the planner,
-                // as there is nothing to plan,
-                // but we can't error out either,
-                // as it would unwind into PipelineError,
-                // and the response would be malformed.
-                //
-                // One example here is a scenario when all requested fields
-                // were unauthorized and stripped out from the operation,
-                // but we still need to project nulls for them in the response.
-                // That's why we return an empty plan,
-                // and allow for response projection to happen later.
-                //
-                // The same goes for a query or a mutation whose fields were all skipped,
-                // like `topProducts @skip(if: true)`: its data is `{}`.
-                // A subscription has to select one field, so that one still fails to plan.
-                if is_plan_operation_empty && (!is_projection_plan_empty || !is_subscription) {
-                    return Ok(PlannedQuery {
-                        plan: EMPTY_QUERY_PLAN.clone(),
-                        demand_control: compile_demand_control(&QueryPlan::<Planning>::empty()),
-                        defer: None,
-                    });
-                }
-
-                plan()
+                let demand_control =
+                    supergraph
+                        .runtime
+                        .demand_control_runtime
+                        .as_ref()
+                        .map(|runtime| {
+                            Arc::new(runtime.compile_program(
+                                &program,
+                                parsed.doc(),
+                                operation_name,
+                                &normalized_operation.root_type_name,
+                                &supergraph.snapshot.schemas().supergraph_state,
+                            ))
+                        });
+                Ok::<_, ProgramError>(PlannedQuery {
+                    program,
+                    demand_control,
+                })
             })
             .await
-            .map_err(PipelineError::from)
+            .map_err(|error| match &*error {
+                ProgramError::Invalid(why) => {
+                    PipelineError::from(ClientPipelineError::ValidationErrors(Arc::new(vec![
+                        ValidationError {
+                            locations: Vec::new(),
+                            message: why.to_string(),
+                            error_code: why.rule(),
+                        },
+                    ])))
+                }
+                &ProgramError::Unplannable(why) => {
+                    PipelineError::from(InternalPipelineError::QueryPlanBuildFailed(why))
+                }
+            })
             .into_result_with_hit_miss(|hit_miss| match hit_miss {
                 CacheHitMiss::Hit => {
-                    cache_hint = CacheHint::Hit;
                     plan_span.record_cache_hit(true);
                     plan_cache_capture.finish_hit();
                 }
@@ -215,29 +180,23 @@ pub async fn plan_operation_with_cache(
                 }
             })?;
 
-        if !on_end_callbacks.is_empty() {
+        if let Some(plugin_req_state) = plugin_req_state
+            .as_ref()
+            .filter(|_| !on_end_callbacks.is_empty())
+        {
             let mut end_payload = OnQueryPlanEndHookPayload {
-                query_plan: prepared.plan,
                 cache_hint,
                 request_context: plugin_req_state
-                    .as_ref()
-                    .map(|state| state.request_context.for_plugin::<hooks::OnQueryPlan>())
-                    .unwrap(),
+                    .request_context
+                    .for_plugin::<hooks::OnQueryPlan>(),
             };
             for callback in on_end_callbacks {
                 let result = callback(end_payload);
                 end_payload = result.payload;
-                match result.control_flow {
-                    EndControlFlow::Proceed => {
-                        // continue to next callback
-                    }
-                    EndControlFlow::EndWithResponse(response) => {
-                        return Ok(QueryPlanResult::EarlyResponse(response));
-                    }
+                if let EndControlFlow::EndWithResponse(response) = result.control_flow {
+                    return Ok(QueryPlanResult::EarlyResponse(response));
                 }
             }
-            // Give the ownership back to variables
-            prepared.plan = end_payload.into_query_plan();
         }
 
         Ok(QueryPlanResult::QueryPlan(prepared))
@@ -246,12 +205,26 @@ pub async fn plan_operation_with_cache(
     .await
 }
 
+/// The plan cache key: the client's text, the operation picked from it, and what changes the
+/// plan for that text.
 #[inline]
-pub fn calculate_cache_key(operation_hash: u128, context: &StableOverrideContext) -> u128 {
-    // `operation_hash` is already a 128-bit BLAKE3, we use the same for calculating the final cache key
-    // that's based on the operation hash + the overrive context hash
+pub fn calculate_cache_key(
+    query: &str,
+    operation_name: Option<&str>,
+    entity_reuse: bool,
+    labels: u64,
+    // `OperationFilterOutput::rejected_fields`: exactly what the planner masks, empty when
+    // neither authorization nor a plugin filter took anything out
+    rejected_fields: &[u32],
+) -> u128 {
     let mut hasher = Blake3Hasher::default();
-    operation_hash.hash(&mut hasher);
-    context.hash(&mut hasher);
+    query.hash(&mut hasher);
+    operation_name.hash(&mut hasher);
+    entity_reuse.hash(&mut hasher);
+    labels.hash(&mut hasher);
+    // an empty list hashes to nothing: the key stays what it was without plugins
+    if !rejected_fields.is_empty() {
+        rejected_fields.hash(&mut hasher);
+    }
     hasher.finish_u128()
 }

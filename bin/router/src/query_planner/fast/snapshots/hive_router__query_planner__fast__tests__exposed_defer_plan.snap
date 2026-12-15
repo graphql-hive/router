@@ -1,0 +1,51 @@
+---
+source: bin/router/src/query_planner/fast.rs
+expression: "show(r#\"{ topProducts { upc ... @defer(label: \"reviews\") { reviews { body } } } }\"#)"
+---
+{
+  "kind": "FetchPlan",
+  "version": 1,
+  "variables": [],
+  "fetches": [
+    {
+      "id": 0,
+      "kind": "Root",
+      "subgraph": "products",
+      "operationKind": "query",
+      "after": [],
+      "variables": [],
+      "operation": "{topProducts{upc __typename}}"
+    },
+    {
+      "id": 1,
+      "kind": "Entities",
+      "subgraph": "reviews",
+      "after": [
+        0
+      ],
+      "defer": 0,
+      "calls": [
+        {
+          "merge": [
+            "topProducts.@"
+          ],
+          "representations": "{...on Product{__typename upc}}",
+          "selection": "{...on Product{reviews{body}}}"
+        }
+      ],
+      "variables": [],
+      "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{body}}}}"
+    }
+  ],
+  "defers": [
+    {
+      "id": 0,
+      "label": "reviews",
+      "path": "topProducts.@",
+      "selection": "{ reviews { body } }",
+      "fetches": [
+        1
+      ]
+    }
+  ]
+}

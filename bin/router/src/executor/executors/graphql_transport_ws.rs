@@ -91,6 +91,12 @@ impl TryFrom<SubgraphExecutionRequest<'_>> for SubscribePayload {
     type Error = SubgraphExecutorError;
 
     fn try_from(execution_request: SubgraphExecutionRequest<'_>) -> Result<Self, Self::Error> {
+        // a body the caller built is already `{"query":…,"variables":…}`
+        if let Some(body) = &execution_request.body {
+            return sonic_rs::from_slice(body).map_err(|error| {
+                SubgraphExecutorError::VariablesSerializationFailure("body".to_string(), error)
+            });
+        }
         let mut variables: HashMap<String, Value> = execution_request
             .variables
             .unwrap_or_default()
@@ -475,10 +481,11 @@ mod tests {
             raw_variable_values: None,
             extensions: None,
             custom_scalar_paths: None,
-            response_shape: None,
             connection_fingerprint: None,
             query_hash: None,
             is_query: false,
+            body: None,
+            unparsed_body: false,
         }
     }
 

@@ -1,0 +1,830 @@
+//! Root fields: which subgraph answers each one, and splitting a root field's selection between owners.
+
+use super::*;
+
+// What makes a root field's owner worse, most first (`root_cost`): an issue planning below it,
+// a field it can't key from there, each subgraph the tree goes to (a request each), an owner
+// that resolves nothing below (a request only to get in), then each deep escape
+const ROOT_ISSUE: usize = 1_000_000_000;
+const ROOT_KEYLESS: usize = 1_000_000;
+const ROOT_SUBGRAPH: usize = 10_000;
+const ROOT_IDLE: usize = 1_000;
+
+impl<'s, 'o> Planner<'s, 'o> {
+    pub(super) fn plan_root(&mut self) {
+        let op = self.op;
+        let root_ty = self.plan.root_ty();
+        let mut last_root = NONE;
+        if !op.mutation {
+            self.root_needs(op.root, root_ty);
+        }
+        self.root_set(op.root, root_ty, &mut Vec::new(), NONE, &mut last_root);
+        // root-level `... @defer` once the primary root fetches are known, to reuse them
+        let mut i = 0;
+        while i < self.defer_walk.later.len() {
+            let DeferredRoot {
+                id,
+                set,
+                mut wraps,
+                conds,
+                parent,
+            } = self.defer_walk.later[i].clone();
+            self.defer_walk.cur = parent;
+            let b = self.root_block(id);
+            self.defer_walk.cur = b;
+            self.root_set(set, root_ty, &mut wraps, conds, &mut last_root);
+            self.defer_walk.cur = NONE;
+            i += 1;
+        }
+        // owners of multi-owner fields once every root field made its
+        // fetches: one that gets a request anyway is free
+        self.pick_owners();
+    }
+
+    /// `root_need`: the subgraphs of root fields with one owner, through fragments
+    fn root_needs(&mut self, set: u32, root_ty: TypeId) {
+        let (s, op) = (self.s, self.op);
+        for &sel in op.set(set) {
+            let inner = match sel {
+                Sel::Field(fid) => {
+                    let fd = s.field(root_ty, op.fields[fid as usize].name);
+                    if let Some(&[g]) = fd.map(|fd| s.owners(fd)) {
+                        if !self.root_need.contains(&g) {
+                            self.root_need.push(g);
+                        }
+                    }
+                    continue;
+                }
+                Sel::Inline(i) => op.inlines[i as usize].set,
+                Sel::Spread(sid) => op.frags[op.spreads[sid as usize].frag as usize].set,
+            };
+            self.root_needs(inner, root_ty);
+        }
+    }
+
+    /// Root selections; fragments at the root just wrap the fields below
+    /// them in their directives, in whichever fetch each field lands.
+    fn root_set(
+        &mut self,
+        set: u32,
+        root_ty: TypeId,
+        wraps: &mut Vec<Span>,
+        conds: u32,
+        last_root: &mut u32,
+    ) {
+        let (s, op) = (self.s, self.op);
+        for &sel in op.set(set) {
+            let (cond, dirs, inner) = match sel {
+                Sel::Field(fid) => {
+                    self.root_field(fid, root_ty, wraps, conds, last_root);
+                    continue;
+                }
+                Sel::Inline(i) => {
+                    let inl = &op.inlines[i as usize];
+                    (inl.cond, inl.dirs, inl.set)
+                }
+                Sel::Spread(sid) => {
+                    let sp = &op.spreads[sid as usize];
+                    let fr = &op.frags[sp.frag as usize];
+                    (Some(fr.cond), sp.dirs, fr.set)
+                }
+            };
+            // `on Query`, or on an interface / union the root type is in
+            let fits = |t: TypeId| t == root_ty || has_type(&s.ty(t).possible, root_ty);
+            if cond.is_some_and(|cs| !s.type_by_name(op.text(cs)).is_some_and(fits)) {
+                self.record_issue(IssueKind::RootFragment, root_ty, NONE);
+                continue;
+            }
+            if dirs.0 == dirs.1 {
+                self.root_set(inner, root_ty, wraps, conds, last_root);
+                continue;
+            }
+            // a query's root-level `... @defer`: its fields get root fetches of their own, under
+            // the fragment's other directives
+            if !op.mutation && !op.subscription && self.is_defer(dirs) {
+                let id = match sel {
+                    Sel::Spread(sid) => sid | SPREAD,
+                    Sel::Inline(i) => i,
+                    Sel::Field(_) => unreachable!(),
+                };
+                let mut wraps = wraps.clone();
+                let conds = if self.bare_defer(dirs) {
+                    conds
+                } else {
+                    wraps.push(dirs);
+                    self.push_cond(dirs, conds)
+                };
+                self.defer_walk.later.push(DeferredRoot {
+                    id,
+                    set: inner,
+                    wraps,
+                    conds,
+                    parent: self.defer_walk.cur,
+                });
+                continue;
+            }
+            let conds = self.push_cond(dirs, conds);
+            wraps.push(dirs);
+            self.root_set(inner, root_ty, wraps, conds, last_root);
+            wraps.pop();
+        }
+    }
+
+    fn root_field(
+        &mut self,
+        fid: u32,
+        root_ty: TypeId,
+        wraps: &[Span],
+        conds: u32,
+        last_root: &mut u32,
+    ) {
+        let (s, op) = (self.s, self.op);
+        let name = op.fields[fid as usize].name;
+        if name == s.typename || op.masked(fid) {
+            return; // answered by the gateway itself
+        }
+        let Some(fd) = s.field(root_ty, name) else {
+            // introspection: answered by the router next to the subgraphs' data
+            let written = op.text(op.fields[fid as usize].name_span);
+            if matches!(written, "__schema" | "__type") {
+                return;
+            }
+            self.record_issue(IssueKind::UnknownField, root_ty, name);
+            return;
+        };
+        let owners = s.owners(fd);
+        if owners.is_empty() {
+            self.record_issue(IssueKind::NoOwner, root_ty, name);
+            return;
+        }
+        // a mutation root key runs once, where it's first included
+        let seen = if op.mutation {
+            self.mut_keys
+                .iter()
+                .position(|m| m.key == op.fields[fid as usize].key)
+        } else {
+            None
+        };
+        if let Some(i) = seen {
+            // merged into each place it may run already...
+            for (sf, sn, sd) in self.mut_keys[i].places.clone() {
+                let mut node = sn;
+                for d in cond_dirs(op, sd).into_iter().chain(wraps.iter().copied()) {
+                    node = self.get_or_append_child(node, SelectionKind::Cond(d));
+                }
+                self.root_walk(sf, node, root_ty, conds, fid);
+            }
+            // ...and here only when none of those is included
+            if self.mut_keys[i].occurrences.iter().any(|o| o.is_empty()) {
+                return;
+            }
+        }
+        // a root fetch of another part: what can be fetched apart from here is deferred
+        let mut defer = NONE;
+        let fetch = if op.mutation {
+            // a field joins the request before it only when nothing was planned
+            // after that request: a field's whole value is done before the next
+            // field starts, and a later fetch under the earlier field would run
+            // after this one (deferred ones run after every field anyway)
+            let last = (*last_root != NONE
+                && self.plan.fetches[*last_root as usize + 1..]
+                    .iter()
+                    .all(|x| x.defer != NONE))
+            .then(|| self.plan.fetches[*last_root as usize].sg)
+            .filter(|g| owners.contains(g));
+            let pref = match last {
+                Some(g) => g,
+                None => self.next_root_pick(fid, owners).unwrap_or(owners[0]),
+            };
+            let g = self.root_owner(fid, fd, pref);
+            if last != Some(g) {
+                *last_root = self.new_fetch(g, NONE, 0, false);
+            }
+            *last_root
+        } else if self.defer_walk.cur != NONE {
+            let (f, reused) = self.defer_root(fid, fd);
+            if reused {
+                defer = self.plan.defers[self.defer_walk.cur as usize].inline;
+            }
+            f
+        } else {
+            // an owner with a request already, or one that gets one anyway
+            let pref = owners
+                .iter()
+                .copied()
+                .find(|g| self.root_memo.contains_key(g))
+                .or_else(|| owners.iter().copied().find(|g| self.root_need.contains(g)))
+                .unwrap_or(owners[0]);
+            let g = self.root_owner(fid, fd, pref);
+            match self.root_memo.get(&g) {
+                Some(&f) => f,
+                None => {
+                    let f = self.new_fetch(g, NONE, 0, false);
+                    self.root_memo.insert(g, f);
+                    f
+                }
+            }
+        };
+        let mut node = self.plan.fetches[fetch as usize].root;
+        for &d in wraps {
+            node = self.get_or_append_child(node, SelectionKind::Cond(d));
+        }
+        if !op.mutation {
+            return self.root_walk_in(fetch, node, root_ty, conds, fid, defer);
+        }
+        let dirs = op.fields[fid as usize].dirs;
+        let mine: Vec<Span> = wraps
+            .iter()
+            .chain([&dirs])
+            .flat_map(|&d| cond_dirs(op, d))
+            .collect();
+        let Some(i) = seen else {
+            self.mut_keys.push(MutationKey {
+                key: op.fields[fid as usize].key,
+                occurrences: vec![mine],
+                places: vec![(fetch, node, dirs)],
+            });
+            return self.root_walk(fetch, node, root_ty, conds, fid);
+        };
+        // not (a and b) as exclusive branches: !a, a !b; for every earlier occurrence. Two
+        // directives or more would double the copies per occurrence, so those are one
+        // condition the router works out per request (`SelectionKind::NoneOf`)
+        let mut leaves = vec![node];
+        for o in self.mut_keys[i].occurrences.clone() {
+            if o.len() >= 2 {
+                let mut atoms = Vec::new();
+                // a literal `if:` that never holds: the earlier one is never on
+                if !o.iter().all(|&d| cond::push_dirs(op, d, false, &mut atoms)) {
+                    continue;
+                }
+                // every directive a literal that holds: the earlier one is always on
+                if atoms.is_empty() {
+                    leaves.clear();
+                    break;
+                }
+                let k = self.none_of(atoms);
+                for l in leaves.iter_mut() {
+                    *l = self.get_or_append_child(*l, SelectionKind::NoneOf(k));
+                }
+                continue;
+            }
+            let mut next = Vec::new();
+            for &l in &leaves {
+                for j in 0..o.len() {
+                    let mut n = l;
+                    for &d in &o[..j] {
+                        n = self.get_or_append_child(n, SelectionKind::Cond(d));
+                    }
+                    next.push(self.get_or_append_child(n, SelectionKind::Not(o[j])));
+                }
+            }
+            leaves = next;
+        }
+        for n in leaves {
+            self.root_walk(fetch, n, root_ty, conds, fid);
+            self.mut_keys[i].places.push((fetch, n, dirs));
+        }
+        self.mut_keys[i].occurrences.push(mine);
+    }
+
+    /// The `nones` entry for `atoms`, shared by equal ones
+    pub(super) fn none_of(&mut self, mut atoms: Vec<cond::Atom<'o>>) -> u32 {
+        atoms.sort_unstable();
+        atoms.dedup();
+        if let Some(k) = self.plan.nones.iter().position(|a| *a == atoms) {
+            return k as u32;
+        }
+        self.plan.nones.push(atoms);
+        (self.plan.nones.len() - 1) as u32
+    }
+
+    fn root_walk(&mut self, fetch: u32, node: u32, root_ty: TypeId, conds: u32, fid: u32) {
+        self.root_walk_in(fetch, node, root_ty, conds, fid, NONE)
+    }
+
+    /// `root_walk`, in `... @defer` fragment `defer`
+    fn root_walk_in(
+        &mut self,
+        fetch: u32,
+        node: u32,
+        root_ty: TypeId,
+        conds: u32,
+        fid: u32,
+        defer: u32,
+    ) {
+        let sg = self.plan.fetches[fetch as usize].sg;
+        let c = SelectionContext {
+            conds,
+            defer,
+            ..SelectionContext::new(sg, fetch, node, root_ty, 0)
+        };
+        let mark = self.pending.len();
+        if defer == NONE || !self.defer_below(c, fid) {
+            self.walk_field(c, fid);
+        }
+        self.finish_pending(mark);
+    }
+
+    /// The owner a root field is fetched from: `pref` (already fetched from,
+    /// or first), unless what's below it would miss keys there and another
+    /// owner does better.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn root_owner(&mut self, fid: u32, fd: u32, pref: SubgraphId) -> SubgraphId {
+        let owners = self.s.owners(fd);
+        if owners.len() == 1 || self.op.fields[fid as usize].set == NONE {
+            return pref;
+        }
+        let mut best = (self.root_cost(fid, fd, pref), pref);
+        for &g in owners {
+            if g == pref {
+                continue;
+            }
+            let cost = self.root_cost(fid, fd, g);
+            if cost < best.0 {
+                best = (cost, g);
+            }
+        }
+        best.1
+    }
+
+    /// Fields below root field `fid` planned in `g` that can't be keyed
+    /// from there (and spots, worth a lot more).
+    fn root_cost(&mut self, fid: u32, fd: u32, g: SubgraphId) -> usize {
+        let s = self.s;
+        let root_ty = self.plan.root_ty();
+        let c = SelectionContext::new(g, NONE, NONE, root_ty, 0);
+        let prov = self.child_prov(c, fd);
+        let scope = self.child_scope(c, fd);
+        let before = self.plan.spots.len();
+        let (root, range) = self.set_piece(
+            self.op.fields[fid as usize].set,
+            g,
+            s.fields[fd as usize].ret,
+            prov,
+            scope,
+        );
+        let idle = !self.has_local(root);
+        let mut used = vec![g];
+        self.tree_sgs(range, g, &mut used);
+        // a piece planned before comes back from its memo without its issues again: use the
+        // count from the first time
+        let found = self.plan.spots.len() - before;
+        let issues = if found > 0 {
+            self.root_issues.insert(root, found);
+            found
+        } else {
+            self.root_issues.get(&root).copied().unwrap_or(0)
+        };
+        let n = issues * ROOT_ISSUE
+            + self.keyless_cost(range) * ROOT_KEYLESS
+            + used.len() * ROOT_SUBGRAPH
+            + idle as usize * ROOT_IDLE
+            + self.deep_escapes(range);
+        let new: Vec<PlanningIssue> = self.plan.spots.drain(before..).collect();
+        if !new.is_empty() {
+            self.stashed.entry(root).or_default().extend(new);
+        }
+        n
+    }
+
+    /// Does the planned selection resolve anything itself (not just
+    /// `__typename`, which any subgraph answers)?
+    fn has_local(&self, node: u32) -> bool {
+        let mut c = self.plan.nodes[node as usize].first_child;
+        while c != NONE {
+            let n = &self.plan.nodes[c as usize];
+            match n.kind {
+                SelectionKind::Field(fid)
+                    if self.op.fields[fid as usize].name == self.s.typename => {}
+                SelectionKind::Added(_) => {}
+                _ => return true,
+            }
+            c = n.next_sibling;
+        }
+        false
+    }
+
+    /// Subgraphs the escapes in a list (and what they escape in turn) go
+    /// to, added to `used`: of several owners, one already in it.
+    fn tree_sgs(&mut self, (a, b): (u32, u32), from: SubgraphId, used: &mut Vec<SubgraphId>) {
+        for i in a..b {
+            let e = self.escapes[i as usize];
+            if e.field == Item::LIST {
+                self.tree_sgs(e.range, from, used);
+                continue;
+            }
+            if e.hop {
+                // the key's fields come from other subgraphs first: requests too
+                let sel = &self.s.ty(e.ty).keys[e.key as usize].sel;
+                let o = if e.at != NONE { e.at } else { e.ty };
+                for (n, sub) in &sel.fields {
+                    if let Ok(Some((h, _))) = self.provider_in(o, *n, sub, from, &mut Vec::new()) {
+                        if !used.contains(&h) {
+                            used.push(h);
+                        }
+                    }
+                }
+            }
+            let g = if e.multi && e.field.written().is_some() {
+                let owners = self
+                    .s
+                    .field(e.ty, self.op.fields[e.field.field_id() as usize].name)
+                    .map_or(&[][..], |fd| self.s.owners(fd));
+                owners
+                    .iter()
+                    .copied()
+                    .find(|g| used.contains(g))
+                    .unwrap_or(e.sg)
+            } else {
+                e.sg
+            };
+            if g == NOBODY {
+                continue;
+            }
+            if !used.contains(&g) {
+                used.push(g);
+            }
+            if e.field.written().is_some()
+                && e.key != NONE
+                && self.op.fields[e.field.field_id() as usize].set != NONE
+            {
+                let (r, _) = self.quiet_unit(e.field, g, e.ty);
+                self.tree_sgs(r, g, used);
+            }
+        }
+    }
+
+    /// Escaped fields in a list, and in turn what each of them escapes.
+    fn deep_escapes(&mut self, (a, b): (u32, u32)) -> usize {
+        let mut n = 0;
+        for i in a..b {
+            let e = self.escapes[i as usize];
+            if e.field == Item::LIST {
+                n += self.deep_escapes(e.range);
+                continue;
+            }
+            n += 1;
+            if e.field.written().is_some()
+                && e.key != NONE
+                && !e.multi
+                && self.op.fields[e.field.field_id() as usize].set != NONE
+            {
+                let (r, _) = self.quiet_unit(e.field, e.sg, e.ty);
+                n += self.deep_escapes(r);
+            }
+        }
+        n
+    }
+
+    /// About how many fetches the escapes of a list make: per relative path,
+    /// the fewest subgraphs that cover what escapes there (greedy).
+    fn escape_fetches(&self, range: (u32, u32), g: SubgraphId) -> usize {
+        let mut at: Vec<(u32, Vec<SubgraphId>)> = Vec::new();
+        let mut providers = 0;
+        self.escape_owners(range, g, &mut at, &mut providers);
+        at.sort_unstable_by_key(|x| x.0);
+        let mut n = 0;
+        let mut i = 0;
+        while i < at.len() {
+            let j = i + at[i..].iter().take_while(|x| x.0 == at[i].0).count();
+            let mut left: Vec<&Vec<SubgraphId>> = at[i..j].iter().map(|x| &x.1).collect();
+            while !left.is_empty() {
+                // the owner most of what's left can go to
+                let mut best = (0, NOBODY);
+                for os in &left {
+                    for &g in os.iter() {
+                        let k = left.iter().filter(|o| o.contains(&g)).count();
+                        if k > best.0 || k == best.0 && g < best.1 {
+                            best = (k, g);
+                        }
+                    }
+                }
+                left.retain(|o| !o.contains(&best.1));
+                n += 1;
+            }
+            i = j;
+        }
+        n + providers
+    }
+
+    /// Owners per escape, and how many required fields need something `g`
+    /// can't resolve fetched first (a provider fetch each).
+    fn escape_owners(
+        &self,
+        (a, b): (u32, u32),
+        g: SubgraphId,
+        out: &mut Vec<(u32, Vec<SubgraphId>)>,
+        providers: &mut usize,
+    ) {
+        let s = self.s;
+        for i in a..b {
+            let e = &self.escapes[i as usize];
+            if e.field == Item::LIST {
+                self.escape_owners(e.range, g, out, providers);
+                continue;
+            }
+            if e.req && e.field.written().is_some() {
+                let fd = s.field(e.ty, self.op.fields[e.field.field_id() as usize].name);
+                let mine = fd
+                    .and_then(|fd| s.requires.get(&(fd, e.sg)))
+                    .is_some_and(|r| {
+                        r.fields
+                            .iter()
+                            .all(|(n, _)| s.field(e.ty, *n).is_some_and(|f| s.owns(f, g)))
+                    });
+                if !mine {
+                    *providers += 1;
+                }
+            }
+            let multi = e.multi && e.field.written().is_some();
+            let owners = match multi
+                .then(|| s.field(e.ty, self.op.fields[e.field.field_id() as usize].name))
+                .flatten()
+            {
+                Some(fd) => s.owners(fd).to_vec(),
+                None => vec![e.sg],
+            };
+            out.push((e.rel, owners));
+        }
+    }
+
+    /// Keyless escapes at the root of a list, those nobody can fetch worth more.
+    fn keyless_cost(&self, range: (u32, u32)) -> usize {
+        if self.keyless == 0 {
+            return 0;
+        }
+        let mut found = Vec::new();
+        self.keyless_in(range, &mut found);
+        found
+            .iter()
+            .map(|&k| {
+                if self.escapes[k as usize].sg == NOBODY {
+                    1000
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+
+    /// Escaped fields with several owners, once everything else under the root
+    /// field is planned. Pick the owner already fetched at that position, then
+    /// one already fetched in that wave (no new request), then the first.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn pick_owners(&mut self) {
+        if self.multi_q.is_empty() {
+            return;
+        }
+        // fields with selections first: where what's below stays local pins
+        // their owner, leaves then follow them there
+        let op = self.op;
+        self.multi_q
+            .sort_by_key(|(_, e)| op.fields[e.field.field_id() as usize].set == NONE);
+        let mut takes: FxMap<(u32, u32, SubgraphId), u32> = FxMap::default();
+        let mut i = 0;
+        while i < self.multi_q.len() {
+            let (c, e) = self.multi_q[i];
+            i += 1;
+            let fd = self
+                .s
+                .field(e.ty, self.op.fields[e.field.field_id() as usize].name)
+                .unwrap();
+            self.count_takes(i - 1, &mut takes);
+            let Some((g, key)) =
+                self.cheapest_owner(c, e.ty, e.rel, fd, e.field.field_id(), &takes)
+            else {
+                self.record_issue(
+                    IssueKind::NoUsableKey,
+                    e.ty,
+                    self.op.fields[e.field.field_id() as usize].name,
+                );
+                continue;
+            };
+            let mut p = self.pends[e.pend as usize];
+            p.key = key;
+            p.target = g;
+            self.add_keys(p);
+            self.escape_at(
+                c,
+                Escape {
+                    sg: g,
+                    key,
+                    multi: false,
+                    ..e
+                },
+            );
+        }
+        self.multi_q.clear();
+    }
+
+    /// How many of the fields still queued at item `i`'s position each
+    /// owner could take, leaving out those that join a fetch already there:
+    /// the owner that takes the most makes one fetch instead of several.
+    fn count_takes(&mut self, i: usize, takes: &mut FxMap<(u32, u32, SubgraphId), u32>) {
+        takes.clear();
+        let (c, e) = self.multi_q[i];
+        let path = self.fetch_path(e.rel);
+        for j in i..self.multi_q.len() {
+            let (cj, ej) = self.multi_q[j];
+            if cj.fetch != c.fetch || ej.rel != e.rel {
+                continue;
+            }
+            let fd = self
+                .s
+                .field(ej.ty, self.op.fields[ej.field.field_id() as usize].name)
+                .unwrap();
+            let owners = self.s.owners(fd);
+            if j != i
+                && owners
+                    .iter()
+                    .any(|&g| self.fetch_memo.contains_key(&(g, path, c.fetch)))
+            {
+                continue;
+            }
+            for &g in owners {
+                *takes.entry((c.fetch, e.rel, g)).or_default() += 1;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cheapest_owner(
+        &mut self,
+        c: SelectionContext,
+        o: TypeId,
+        path: u32,
+        fd: u32,
+        fid: u32,
+        takes: &FxMap<(u32, u32, SubgraphId), u32>,
+    ) -> Option<(SubgraphId, u32)> {
+        let rel = path;
+        let mut owners: Vec<(SubgraphId, u32)> = self
+            .s
+            .owners(fd)
+            .iter()
+            .filter_map(|&g| self.key_here(c, o, g).map(|k| (g, k)))
+            .collect();
+        // some fields below can't be keyed from one owner: take the owners
+        // that leave the fewest of those (looked at only when the first does)
+        if owners.len() > 1 && self.unkeyed(Item::field(fid), owners[0].0, o) > 0 {
+            let counts: Vec<usize> = owners
+                .iter()
+                .map(|&(g, _)| self.unkeyed(Item::field(fid), g, o))
+                .collect();
+            let min = counts.iter().copied().min().unwrap_or(0);
+            let mut i = 0;
+            owners.retain(|_| {
+                i += 1;
+                counts[i - 1] == min
+            });
+        }
+        // the owners that leave the least below for other fetches (none: it
+        // all stays local)
+        if owners.len() > 1 && self.op.fields[fid as usize].set != NONE {
+            let left: Vec<usize> = owners
+                .iter()
+                .map(|&(g, _)| {
+                    let (r, spots) = self.quiet_unit(Item::field(fid), g, o);
+                    spots * 1000 + self.escape_fetches(r, g)
+                })
+                .collect();
+            let min = left.iter().copied().min().unwrap_or(0);
+            let mut i = 0;
+            owners.retain(|_| {
+                i += 1;
+                left[i - 1] == min
+            });
+        }
+        let path = self.fetch_path(path);
+        let here = owners
+            .iter()
+            .find(|(g, _)| self.fetch_memo.contains_key(&(*g, path, c.fetch)));
+        let depth = self.depth(c.fetch) + 1;
+        let same_wave = || {
+            owners.iter().find(|(g, _)| {
+                self.plan
+                    .fetches
+                    .iter()
+                    .enumerate()
+                    .any(|(f, x)| x.sg == *g && x.is_entity() && self.depth(f as u32) == depth)
+            })
+        };
+        // a request to it later on: moved there to share it (`delay_to_batch`)
+        let later = || {
+            owners.iter().find(|(g, _)| {
+                self.plan
+                    .fetches
+                    .iter()
+                    .enumerate()
+                    .any(|(f, x)| x.sg == *g && x.is_entity() && self.depth(f as u32) > depth)
+            })
+        };
+        let most = || {
+            owners.iter().max_by_key(|(g, _)| {
+                (
+                    takes.get(&(c.fetch, rel, *g)).copied().unwrap_or(0),
+                    std::cmp::Reverse(*g),
+                )
+            })
+        };
+        here.or_else(same_wave)
+            .or_else(later)
+            .or_else(most)
+            .copied()
+    }
+
+    /// How badly escaped field `fid` planned in `g` on `o` misses keys: the
+    /// fields below it that can't be keyed (spots count a lot more).
+    fn unkeyed(&mut self, item: Item, g: SubgraphId, o: TypeId) -> usize {
+        let (r, spots) = self.quiet_unit(item, g, o);
+        self.keyless_cost(r) + spots * 1000
+    }
+
+    /// The unit's escapes, planning it if needed. Spots of a unit that may
+    /// never be used wait in `stashed` until it is.
+    pub(super) fn quiet_unit(
+        &mut self,
+        item: Item,
+        g: SubgraphId,
+        o: TypeId,
+    ) -> ((u32, u32), usize) {
+        let before = self.plan.spots.len();
+        let (root, r) = self.escape_unit(item, g, o);
+        let n = self.plan.spots.len() - before;
+        if n > 0 {
+            let new: Vec<PlanningIssue> = self.plan.spots.drain(before..).collect();
+            self.stashed.entry(root).or_default().extend(new);
+        }
+        (r, n)
+    }
+
+    /// Of a mutation field's `owners`, one the next fields at the root go to as cheaply as
+    /// anywhere: those then join its request. `None` when nothing after it decides.
+    #[cold]
+    #[inline(never)]
+    fn next_root_pick(&mut self, fid: u32, owners: &[SubgraphId]) -> Option<SubgraphId> {
+        if owners.len() < 2 {
+            return None;
+        }
+        let (s, op) = (self.s, self.op);
+        let set = op.set(op.root);
+        let at = set
+            .iter()
+            .position(|&x| matches!(x, Sel::Field(f) if f == fid))?;
+        let root_ty = self.plan.root_ty();
+        let mut cand = owners.to_vec();
+        for &sel in &set[at + 1..] {
+            let Sel::Field(next) = sel else { break };
+            let Some(fd) = s.field(root_ty, op.fields[next as usize].name) else {
+                break;
+            };
+            let theirs = s.owners(fd);
+            if !cand.iter().any(|g| theirs.contains(g)) {
+                break;
+            }
+            if op.fields[next as usize].set == NONE {
+                cand.retain(|g| theirs.contains(g));
+                continue;
+            }
+            // the cheapest of all its owners, when one we share is that cheap
+            let mut best = usize::MAX;
+            let mut pick = None;
+            for &g in theirs {
+                let cost = self.root_cost(next, fd, g);
+                if cost < best {
+                    best = cost;
+                    pick = None;
+                }
+                if cost == best && pick.is_none() && cand.contains(&g) {
+                    pick = Some(g);
+                }
+            }
+            return pick.or(Some(cand[0]));
+        }
+        (cand.len() < owners.len()).then(|| cand[0])
+    }
+}
+
+/// A mutation root response key: it runs once, where it's first included
+pub(super) struct MutationKey {
+    key: u32,
+    /// the `@include`/`@skip` of each occurrence
+    occurrences: Vec<Vec<Span>>,
+    /// where it may run: (fetch, node, the field's own directives)
+    places: Vec<(u32, u32, Span)>,
+}
+
+/// A root-level `... @defer` fragment, planned after the rest of the root
+#[derive(Clone)]
+pub(super) struct DeferredRoot {
+    id: u32,
+    set: u32,
+    /// the directives wrapping it
+    wraps: Vec<Span>,
+    conds: u32,
+    /// the block it's written in
+    parent: u32,
+}

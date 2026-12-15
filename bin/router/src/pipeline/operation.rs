@@ -144,13 +144,19 @@ pub(crate) async fn execute_operation<'exec>(
     transport.record_operation_identity(graphql_params.operation_name.as_deref(), None);
 
     // matched in place, so the early response (not `Send`) isn't held across the next await
-    let mut parser_payload =
-        match parse_operation_with_cache(shared_state, &graphql_params, &plugin_req_state).await? {
-            ParseResult::Payload(payload) => payload,
-            ParseResult::EarlyResponse(response) => {
-                return Ok(OperationOutcome::EarlyResponse(response));
-            }
-        };
+    let mut parser_payload = match parse_operation_with_cache(
+        shared_state,
+        &graphql_params,
+        &plugin_req_state,
+        &supergraph.snapshot,
+    )
+    .await?
+    {
+        ParseResult::Payload(payload) => payload,
+        ParseResult::EarlyResponse(response) => {
+            return Ok(OperationOutcome::EarlyResponse(response));
+        }
+    };
 
     summary::record(|s| {
         s.set_operation_name(parser_payload.operation_name.as_deref());
@@ -171,6 +177,8 @@ pub(crate) async fn execute_operation<'exec>(
         schema_state,
         shared_state,
         &parser_payload,
+        graphql_params.operation_name.as_deref(),
+        &graphql_params.variables,
         &plugin_req_state,
     )
     .await?
@@ -187,8 +195,8 @@ pub(crate) async fn execute_operation<'exec>(
         // Set initial state for progressive overrides in request context
         let progressive_overrides = &supergraph
             .snapshot
-            .planner
-            .supergraph()
+            .schemas()
+            .supergraph_state
             .progressive_overrides;
         if !progressive_overrides.flags.is_empty() {
             ctx.progressive_override.unresolved_labels = Some(progressive_overrides.flags.clone());
@@ -214,15 +222,34 @@ pub(crate) async fn execute_operation<'exec>(
         };
 
         if performed_mutations.body {
-            parser_payload =
-                match parse_operation_with_cache(shared_state, &graphql_params, &plugin_req_state)
-                    .await?
-                {
-                    ParseResult::Payload(payload) => payload,
-                    ParseResult::EarlyResponse(response) => {
-                        return Ok(OperationOutcome::EarlyResponse(response));
-                    }
-                };
+            parser_payload = match parse_operation_with_cache(
+                shared_state,
+                &graphql_params,
+                &plugin_req_state,
+                &supergraph.snapshot,
+            )
+            .await?
+            {
+                ParseResult::Payload(payload) => payload,
+                ParseResult::EarlyResponse(response) => {
+                    return Ok(OperationOutcome::EarlyResponse(response));
+                }
+            };
+            // the new text is the one that runs, so it's the one to validate. The plugins'
+            // validation hooks ran once already, on the client's text: not again
+            if let Some(response) = validate_operation_with_cache(
+                supergraph,
+                schema_state,
+                shared_state,
+                &parser_payload,
+                graphql_params.operation_name.as_deref(),
+                &graphql_params.variables,
+                &None,
+            )
+            .await?
+            {
+                return Ok(OperationOutcome::EarlyResponse(response));
+            }
 
             request_context.update(|ctx| {
                 ctx.operation.update(
@@ -259,21 +286,16 @@ pub(crate) async fn execute_operation<'exec>(
         })?;
     }
 
-    if method == Method::GET {
-        if let Some(OperationKind::Mutation) = normalize_payload.operation_for_plan.operation_kind {
-            warn!(
-                target: targets::GRAPHQL_VALIDATION,
-                "Mutation is not allowed over GET, stopping"
-            );
+    if method == Method::GET && normalize_payload.operation_kind == OperationKind::Mutation {
+        warn!(
+            target: targets::GRAPHQL_VALIDATION,
+            "Mutation is not allowed over GET, stopping"
+        );
 
-            return Err(ClientPipelineError::MutationNotAllowedOverHttpGet.into());
-        }
+        return Err(ClientPipelineError::MutationNotAllowedOverHttpGet.into());
     }
 
-    let is_subscription = matches!(
-        normalize_payload.operation_for_plan.operation_kind,
-        Some(OperationKind::Subscription)
-    );
+    let is_subscription = normalize_payload.operation_kind == OperationKind::Subscription;
 
     // in-process subscriptions aren't supported yet: their streams spawn on the ntex runtime,
     // which the caller's thread doesn't have
@@ -338,14 +360,13 @@ pub(crate) async fn execute_operation<'exec>(
         )
     });
 
-    // no dedupe for `@defer`, clients with different `Accept` headers want different bytes
+    // no dedupe for `@defer`: the later parts go to one client only, and clients with
+    // different `Accept` headers want different bytes
     let fingerprint = if request_dedupe_enabled
-        && normalize_payload.defer_plans.is_none()
-        && matches!(
-            normalize_payload.operation_for_plan.operation_kind,
-            // same deduplication applies for queries and subscriptions
-            None | Some(OperationKind::Query) | Some(OperationKind::Subscription)
-        ) {
+        && !normalize_payload.may_defer
+        // same deduplication applies for queries and subscriptions
+        && normalize_payload.operation_kind != OperationKind::Mutation
+    {
         let variables_hash = hash_graphql_variables(&graphql_params.variables);
         let extensions_hash = graphql_params
             .extensions
@@ -434,12 +455,12 @@ pub(crate) async fn execute_operation<'exec>(
             .is_some()
             .then(|| usage_reporting::CompletionUsage {
                 runtime: supergraph.runtime.clone(),
-                schema: supergraph.snapshot.supergraph_schema.clone(),
+                schema: supergraph.snapshot.supergraph_schema().clone(),
                 started_at,
                 client_name: client_name.map(str::to_string),
                 client_version: client_version.map(str::to_string),
-                operation_name: normalize_payload.operation_for_plan.name.clone(),
-                operation_kind: normalize_payload.operation_for_plan.operation_kind.clone(),
+                operation_name: normalize_payload.op().name.map(str::to_string),
+                operation_kind: Some(normalize_payload.operation_kind.clone()),
                 document: parser_payload.minified_document.clone(),
                 request_details: usage_request_details,
                 persisted_document_id: resolved_document_id.map(str::to_string),

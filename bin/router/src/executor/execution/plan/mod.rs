@@ -1,0 +1,515 @@
+//! Running a program for one client request. Synchronous: the caller sends the requests
+//! `prepare_ready_requests` gives it and hands each body back to `complete`, so the same code
+//! runs under the router's transport, in benches and in tests. `execute_query_plan` is that
+//! transport.
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+
+use crate::query_planner::planner::lex::FxMap;
+use crate::query_planner::planner::schema::{Schema, TypeId, NONE};
+use bytes::Bytes;
+use futures::stream::BoxStream;
+use futures::stream::{FuturesUnordered, StreamExt};
+use http::HeaderMap;
+use http::StatusCode;
+use serde::Serialize;
+use sonic_rs::JsonValueTrait;
+use tracing::{error, Instrument};
+
+use crate::executor::execution::client_request_details::{ClientRequestDetails, OperationDetails};
+use crate::executor::execution::demand_control::{
+    estimate_actual_response_shape_cost_with_compiled_plan,
+    estimate_actual_subgraph_response_cost_with_compiled_plan, CompiledActualCostPlan,
+    DemandControlExecutionContext,
+};
+use crate::executor::execution::error::{IntoPlanExecutionError, LazyPlanContext};
+use crate::executor::execution::error_masking::ErrorMaskingRuntime;
+use crate::executor::executors::common::{
+    body_query, ConnectionFingerprint, SubgraphExecutionRequest,
+};
+use crate::executor::executors::error::SubgraphExecutorError;
+use crate::executor::extensions::aggregator::{apply_subgraph_extensions, ExtensionsAggregator};
+use crate::executor::extensions::plan::ExtensionsPlan;
+use crate::executor::headers::cache_control;
+use crate::executor::headers::request::modify_subgraph_request_headers;
+use crate::executor::headers::response::{
+    apply_subgraph_response_headers, ResponseHeaderAggregator, ResponseHeaderSink,
+};
+use crate::executor::plugin_context::PluginRequestState;
+use crate::executor::projection::defer::{Hooks, Incremental, IncrementalFormat};
+use crate::executor::projection::request::mix_cell;
+use crate::executor::response::graphql_error::GraphQLError;
+use crate::executor::response::graphql_error::{GraphQLErrorPath, GraphQLErrorPathSegment};
+use crate::executor::response::storage::{Arena, Cell};
+use crate::executor::response::subgraph_response::ParsedSubgraphBody;
+use crate::executor::response::subgraph_response::SubgraphResponse;
+use crate::executor::response::subgraph_response::{self as parse, parse_body};
+use crate::executor::response::value::Value;
+use crate::fast_exec::program::{
+    Alias, CtxVar, ExecutionProgram, Path, RequestKind, RunConditions, Step, TypeSplit, DEFER_ATOM,
+    GROUP_WAVES, NO_CLASS, NO_FIELD, NO_SET,
+};
+use crate::pipeline::error::PipelineError;
+use crate::query_planner::fast::PlannerSchemas;
+use crate::query_planner::planner::plan_nodes::hash_minified_query;
+use crate::schema_state::SelectedSupergraph;
+use crate::shared_state::RouterSharedState;
+use crate::telemetry::logging::{summary, targets};
+use crate::telemetry::traces::spans::graphql::{
+    GraphQLOperationSpan, GraphQLSpanOperationIdentity, GraphQLSubgraphOperationSpan,
+};
+
+mod driver;
+mod incremental;
+mod merge;
+mod parts;
+mod prepare;
+mod scheduler;
+mod subgraph;
+mod subscription;
+mod variables;
+pub(crate) use self::driver::*;
+pub(crate) use self::incremental::*;
+pub(crate) use self::merge::*;
+use self::subgraph::*;
+pub(crate) use self::subscription::*;
+
+pub type VariablesMap = HashMap<String, sonic_rs::Value>;
+
+#[derive(Clone, Debug, Default)]
+pub struct CoerceVariablesPayload {
+    pub variables_map: Option<VariablesMap>,
+}
+
+impl CoerceVariablesPayload {
+    /// All coerced variables, including any defaults applied during coercion.
+    pub fn variables(&self) -> Option<&VariablesMap> {
+        self.variables_map.as_ref()
+    }
+
+    /// The coerced value of `name`, including any default applied during coercion.
+    pub fn variable(&self, name: &str) -> Option<&sonic_rs::Value> {
+        self.variables().and_then(|vars| vars.get(name))
+    }
+
+    pub fn variable_equals_true(&self, name: &str) -> bool {
+        self.variable(name)
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
+}
+
+pub struct PlanSubscriptionOutput {
+    pub body: BoxStream<'static, Vec<u8>>,
+    pub error_count: usize,
+}
+
+pub enum QueryPlanExecutionResult {
+    Single(PlanExecutionOutput),
+    Stream(PlanSubscriptionOutput),
+    /// An incremental (`@defer`) response, the primary part first.
+    Parts(PlanPartsOutput),
+}
+
+/// An incremental response: its first part, already run, and the parts after it. `error_count`
+/// adds up the errors of the parts as they go out.
+pub struct PlanPartsOutput {
+    pub head: PartsHead,
+    pub rest: BoxStream<'static, Vec<u8>>,
+    pub error_count: Arc<AtomicUsize>,
+}
+
+/// The first item of an incremental response: the primary part, a plugin's response or a
+/// failure.
+#[derive(Default)]
+pub struct PartsHead {
+    pub body: Vec<u8>,
+    /// The status of the response head. `on_graphql_error` can change it for the primary part,
+    /// like for a regular response. Later parts can't, the head is out by then.
+    pub status: StatusCode,
+    /// The body is a plugin's answer from `on_execute`, not a part. It goes out as a regular
+    /// response, the way it would without `@defer`.
+    pub plugin_response: bool,
+}
+
+#[derive(Default)]
+pub struct PlanExecutionOutput {
+    pub body: Vec<u8>,
+    pub error_count: usize,
+    pub status_code: StatusCode,
+}
+
+#[derive(Serialize)]
+pub struct FailedExecutionResult {
+    pub errors: Vec<GraphQLError>,
+}
+
+impl FailedExecutionResult {
+    pub fn serialize(&self) -> Vec<u8> {
+        sonic_rs::to_vec(&self).unwrap_or_else(|err| {
+            // should never happen. result should always serialize - but hey, no unwraps
+            error!(target: targets::CORE, error = ?err, "Failed to serialize pipeline error to response");
+
+            sonic_rs::to_vec(&FailedExecutionResult {
+                errors: vec![GraphQLError::from_message_and_code(
+                    "Failed to serialize error response",
+                    "INTERNAL_SERVER_ERROR",
+                )],
+            })
+            .unwrap()
+        })
+    }
+}
+
+// ---- running a program ----------------------------------------------------------------------
+
+/// Which waves a request part's aliases are for: one, or copies for several starting at it
+#[derive(Clone, Copy, Default)]
+struct Group(u32);
+
+impl Group {
+    const COPIES: u32 = 1 << 31;
+
+    fn single(wave: usize) -> Self {
+        Group(wave as u32)
+    }
+    fn copies(first_wave: usize) -> Self {
+        Group(first_wave as u32 | Self::COPIES)
+    }
+    fn has_copies(self) -> bool {
+        self.0 & Self::COPIES != 0
+    }
+    fn first_wave(self) -> usize {
+        (self.0 & !Self::COPIES) as usize
+    }
+}
+
+/// What a sent request answers to: a request, or one part of a request sent in parts (one per
+/// group of @fromContext values), see `OperationRun::request_of`
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ticket(u32);
+
+impl Ticket {
+    /// Tickets of a run count up from 0: a table can be keyed by them
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// One group of @fromContext values of a request sent in parts
+#[derive(Default)]
+struct Part {
+    /// `,"name":value` per variable
+    values: Vec<u8>,
+    /// where each value is in `values`
+    spans: Vec<(u32, u32)>,
+    /// its entities' type, when `CtxReq::by_type` splits them by it
+    rep: u32,
+    /// the representations, comma-separated
+    reps: Vec<u8>,
+    count: u32,
+    seen: FxMap<u64, u32>,
+    /// (target block, entity index)
+    targets: Vec<(u32, u32)>,
+}
+
+/// A subgraph request to send
+pub struct PreparedRequest {
+    pub ticket: Ticket,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestState {
+    Waiting,
+    Sent,
+    Done,
+    /// Finished without being sent: its condition was off, or nothing to send
+    Skipped,
+}
+
+/// A segment of a response path
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSeg<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+/// What a subgraph body turned out to be
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    /// Read and merged; where its `errors` and `extensions` are in the body
+    Done {
+        errors: Option<(u32, u32)>,
+        extensions: Option<(u32, u32)>,
+    },
+    /// Not JSON, or neither data nor errors: nothing merged
+    Invalid,
+}
+
+pub struct OperationRun<'p, 's> {
+    pub(crate) program: &'p ExecutionProgram,
+    pub(crate) schema: &'p Schema<'s>,
+    pub(crate) arena: Arena,
+    /// Client variables JSON
+    variables: &'p [u8],
+    pub(crate) root: Cell,
+    remaining_requests: usize,
+    /// Everything else a run needs, kept with the pooled arena so a run allocates nothing
+    pub(crate) buffers: RunBuffers,
+}
+
+/// The per-run buffers, pooled with the arena.
+#[derive(Default)]
+pub struct RunBuffers {
+    /// Where each variable's value is in the client's variables
+    var_spans: Vec<Option<(u32, u32)>>,
+    values: Vec<bool>,
+    pub(crate) cond_ok: Vec<bool>,
+    /// `@defer` only: per condition, whether its variables hold (blocks left out)
+    pub(crate) cond_vars: Vec<bool>,
+    /// `@defer` only: per block, the part its fields go out in (itself, or for a block not
+    /// deferred its parent's, `NONE` for the primary part)
+    pub(crate) effective_blocks: Vec<u32>,
+    state: Vec<RequestState>,
+    /// A mutation field made `data` null, nothing more is sent
+    stopped: bool,
+    /// unfinished dependencies per request
+    waiting_on: Vec<u32>,
+    /// entity targets of each sent request: per alias (target block, entity index)
+    targets: Vec<Vec<Vec<(u32, u32)>>>,
+    /// Errors so far, as JSON array elements separated by commas
+    pub(crate) errors: Vec<u8>,
+    /// How many errors `errors` has
+    pub(crate) error_count: usize,
+    /// Something failed in this run, even when `@defer` already sent its errors
+    pub(crate) failed: bool,
+    /// Requests that failed, or sent errors the router couldn't place: the nulls under them
+    /// are theirs, they get no error of their own
+    pub(crate) failed_requests: Vec<u32>,
+    pub(crate) seen: FxMap<u64, u32>,
+    /// Entity reuse: source objects by representation fingerprint, (source << 32) | first
+    pub(crate) sources: FxMap<u64, u64>,
+    pub(crate) reuse_found: Vec<Cell>,
+    /// Requests sent in parts (one per group of @fromContext values): (request, group) of
+    /// each ticket past the requests, see `request_of`
+    parts: Vec<(u32, Group)>,
+    /// parts not back yet, per request
+    parts_left: Vec<u32>,
+    pub(crate) found: Vec<Cell>,
+    frontier: Vec<Cell>,
+    next: Vec<Cell>,
+}
+
+impl RunBuffers {
+    pub fn clear(&mut self) {
+        self.var_spans.clear();
+        self.values.clear();
+        self.cond_ok.clear();
+        self.cond_vars.clear();
+        self.effective_blocks.clear();
+        self.state.clear();
+        self.stopped = false;
+        self.waiting_on.clear();
+        for t in &mut self.targets {
+            t.clear();
+        }
+        self.errors.clear();
+        self.error_count = 0;
+        self.failed = false;
+        self.failed_requests.clear();
+        self.seen.clear();
+        self.parts.clear();
+        self.parts_left.clear();
+        self.found.clear();
+        self.frontier.clear();
+        self.next.clear();
+    }
+
+    pub fn estimated_retained_bytes(&self) -> usize {
+        self.errors.capacity()
+            + (self.found.capacity() + self.frontier.capacity() + self.next.capacity()) * 16
+    }
+}
+
+impl<'p, 's> OperationRun<'p, 's> {
+    /// An empty run to leave in this one's place while plugins have it. Allocates nothing.
+    pub(crate) fn empty_placeholder(&self) -> Self {
+        OperationRun {
+            program: self.program,
+            schema: self.schema,
+            arena: Arena::default(),
+            variables: self.variables,
+            root: Cell::Missing,
+            remaining_requests: 0,
+            buffers: RunBuffers::default(),
+        }
+    }
+
+    /// `variables`: the client's `variables` JSON object (or empty).
+    pub fn new(program: &'p ExecutionProgram, schema: &'p Schema<'s>, variables: &'p [u8]) -> Self {
+        let n = program.requests.len();
+        let mut arena = Arena::take();
+        let mut s = std::mem::take(&mut arena.run);
+        arena.guesses.resize(
+            program.guesses as usize,
+            crate::executor::response::storage::NO_GUESS,
+        );
+        s.var_spans.resize(program.vars.len(), None);
+        s.cond_ok.resize(program.conds.len(), true);
+        s.state.resize(n, RequestState::Waiting);
+        s.parts_left.resize(n, 1);
+        s.waiting_on
+            .extend(program.requests.iter().map(|r| r.deps.len() as u32));
+        if s.targets.len() < n {
+            s.targets.resize_with(n, Vec::new);
+        }
+        let mut run = OperationRun {
+            program,
+            schema,
+            arena,
+            variables,
+            root: Cell::Missing,
+            remaining_requests: n,
+            buffers: s,
+        };
+        run.read_variables();
+        run
+    }
+}
+
+#[allow(dead_code)]
+const _: u32 = NO_CLASS;
+
+// ---- the transport around a run -------------------------------------------------------------
+
+/// A run with every subgraph answered, the response not written yet
+pub(crate) struct Executed<'p, 's> {
+    pub(crate) run: OperationRun<'p, 's>,
+    /// The response's `extensions`, a JSON object (empty when there are none)
+    pub(crate) extensions: Vec<u8>,
+    pub(crate) response_headers: ResponseHeaderAggregator,
+    with_headers: usize,
+    /// `cache-control` is final already (plugins saw it)
+    finalized: bool,
+    /// What the subgraphs' responses cost, for demand control's actual cost
+    subgraph_cost: u64,
+}
+
+impl Executed<'_, '_> {
+    /// The actual cost: what the subgraphs' responses cost, or the response's own shape
+    pub(crate) fn actual_cost(
+        &self,
+        demand_control: &DemandControlExecutionContext,
+        variables: &Option<VariablesMap>,
+        rejected: Option<&crate::pipeline::trie::Trie<'_>>,
+    ) -> u64 {
+        actual_cost(
+            &self.run,
+            self.subgraph_cost,
+            demand_control,
+            variables,
+            rejected,
+        )
+    }
+    /// `cache-control` from what the subgraphs said, stricter for mutations and errors
+    pub(crate) fn finalize_headers(&mut self, errors: bool) {
+        cache_control::finalize(
+            &mut self.response_headers,
+            self.run.program.mutation || errors,
+            self.with_headers,
+        );
+        self.finalized = true;
+    }
+
+    /// Writes the response, with what plugins changed in `patches`
+    pub(crate) fn finish(
+        mut self,
+        rejected: Option<&crate::pipeline::trie::Trie<'_>>,
+        patches: Option<&crate::executor::projection::response::Patch>,
+        response_header_sink: &ResponseHeaderSink,
+    ) -> PlanExecutionOutput {
+        let mutation = self.run.program.mutation;
+        let (body, error_count) = self.run.finish_masked(&self.extensions, rejected, patches);
+        // what the client got: a null went up to `data` (or a plugin nulled it)
+        let data_is_null = body.starts_with(b"{\"data\":null");
+        summary::record(|s| s.set_partial_response(error_count > 0 && !data_is_null));
+        if !self.finalized {
+            cache_control::finalize(
+                &mut self.response_headers,
+                mutation || error_count > 0,
+                self.with_headers,
+            );
+        }
+        response_header_sink.store(self.response_headers);
+        PlanExecutionOutput {
+            body,
+            error_count,
+            status_code: StatusCode::OK,
+        }
+    }
+}
+
+/// See `run_query_plan`'s `progress`
+/// (the run, the request that just finished, the bodies with `extensions` so far, the
+/// response headers so far, what the subgraphs' responses cost so far)
+pub(crate) type Progress<'a, 'p> = dyn FnMut(
+        &mut OperationRun<'p, 'p>,
+        Option<u32>,
+        &[(Bytes, u32, u32)],
+        &mut ResponseHeaderAggregator,
+        u64,
+    ) -> bool
+    + Send
+    + 'a;
+
+/// What an incremental (`@defer`) response runs with, owned by its stream
+pub(crate) struct DeferRun {
+    pub(crate) program: Arc<ExecutionProgram>,
+    pub(crate) supergraph: SelectedSupergraph,
+    pub(crate) shared_state: Arc<RouterSharedState>,
+    /// The coerced variables, as JSON
+    pub(crate) variables: Vec<u8>,
+    pub(crate) connection_fingerprint: Option<ConnectionFingerprint>,
+    pub(crate) request_extensions: Option<Vec<u8>>,
+    pub(crate) query_plan: Option<Vec<u8>>,
+    pub(crate) format: IncrementalFormat,
+    /// When the request times out: the parts still pending then fail
+    pub(crate) deadline: Option<std::time::Instant>,
+    /// Errors from before the run (authorization's), masked
+    pub(crate) errors: Vec<GraphQLError>,
+    /// The fields those errors are for, written as null whatever the run has
+    pub(crate) rejected: Vec<Vec<crate::pipeline::execution::RejectedPathSegment>>,
+    pub(crate) response_header_sink: ResponseHeaderSink,
+    pub(crate) plugins: Option<crate::pipeline::execution::DeferredHookContext>,
+    /// `graphql.operation`, kept open until the last part like `graphql.execute`
+    pub(crate) operation_span: GraphQLOperationSpan,
+    pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
+    pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
+    /// The root fields the router answers itself, see `OperationRun::answer_root`
+    pub(crate) local: Option<Bytes>,
+}
+
+/// What a subscription needs to run the plan for each event, owned by the event stream
+pub(crate) struct SubscriptionRun<F> {
+    pub(crate) program: Arc<ExecutionProgram>,
+    pub(crate) supergraph: SelectedSupergraph,
+    pub(crate) shared_state: Arc<RouterSharedState>,
+    /// The coerced variables, as JSON
+    pub(crate) variables: Vec<u8>,
+    pub(crate) connection_fingerprint: Option<ConnectionFingerprint>,
+    pub(crate) request_extensions: Option<Vec<u8>>,
+    /// The subscription's request body, from [`subscription_request`]
+    pub(crate) request: Vec<u8>,
+    /// Writes the response of one event
+    pub(crate) finish: F,
+    /// What authorization and the plugins' filters left out, masked: every event has them
+    pub(crate) errors: Vec<GraphQLError>,
+    /// The events' errors go on it
+    pub(crate) operation_span: GraphQLOperationSpan,
+    /// Each event's fetches follow the subgraph budgets, and its actual cost is reported
+    pub(crate) demand_control: Option<Arc<DemandControlExecutionContext>>,
+    pub(crate) variable_payload: Arc<CoerceVariablesPayload>,
+}

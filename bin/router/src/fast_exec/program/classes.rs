@@ -1,0 +1,429 @@
+//! Store classes: the response keys each object can hold, joined across the requests that write it.
+
+use super::*;
+
+impl<'a, 's, 'o> Builder<'a, 's, 'o> {
+    pub(super) fn intern_key(&mut self, name: &str) -> u32 {
+        if let Some(&k) = self.key_ids.get(name) {
+            return k;
+        }
+        self.insert_key(std::borrow::Cow::Owned(name.to_string()))
+    }
+
+    pub(super) fn insert_key(&mut self, name: std::borrow::Cow<'a, str>) -> u32 {
+        let k = self.key_names.len() as u32;
+        self.key_names.push(name.clone());
+        self.key_ids.insert(name, k);
+        k
+    }
+
+    pub(super) fn new_class(&mut self) -> u32 {
+        let id = self.classes.len() as u32;
+        self.classes.push(StoreClassBuilder {
+            parent: id,
+            children_by_key: Vec::new(),
+            aliases: Vec::new(),
+        });
+        id
+    }
+
+    pub(super) fn find(&mut self, mut c: u32) -> u32 {
+        while self.classes[c as usize].parent != c {
+            let gp = self.classes[self.classes[c as usize].parent as usize].parent;
+            self.classes[c as usize].parent = gp;
+            c = gp;
+        }
+        c
+    }
+
+    /// One class for both, and for their children with the same key.
+    pub(super) fn union(&mut self, a: u32, b: u32) {
+        let mut work = vec![(a, b)];
+        while let Some((a, b)) = work.pop() {
+            let (a, b) = (self.find(a), self.find(b));
+            if a == b {
+                continue;
+            }
+            self.classes[b as usize].parent = a;
+            for x in std::mem::take(&mut self.classes[b as usize].aliases) {
+                if !self.classes[a as usize].aliases.contains(&x) {
+                    self.classes[a as usize].aliases.push(x);
+                }
+            }
+            let kids = std::mem::take(&mut self.classes[b as usize].children_by_key);
+            for (k, cb) in kids {
+                match self.classes[a as usize]
+                    .children_by_key
+                    .iter()
+                    .position(|&(ka, _)| ka == k)
+                {
+                    Some(i) => {
+                        let ca = self.classes[a as usize].children_by_key[i].1;
+                        match (ca == NO_CLASS, cb == NO_CLASS) {
+                            (false, false) => work.push((ca, cb)),
+                            (true, false) => self.classes[a as usize].children_by_key[i].1 = cb,
+                            _ => {}
+                        }
+                    }
+                    None => self.classes[a as usize].children_by_key.push((k, cb)),
+                }
+            }
+        }
+    }
+
+    /// The child class of `c` at key `k`, made when there's none. `object`: the value is an
+    /// object (a leaf kid becomes one).
+    pub(super) fn ensure_child_class(&mut self, c: u32, k: u32, is_object: bool) -> u32 {
+        let c = self.find(c);
+        if let Some(i) = self.classes[c as usize]
+            .children_by_key
+            .iter()
+            .position(|&(ka, _)| ka == k)
+        {
+            let child = self.classes[c as usize].children_by_key[i].1;
+            if child != NO_CLASS || !is_object {
+                return child;
+            }
+            let n = self.new_class();
+            self.classes[c as usize].children_by_key[i].1 = n;
+            return n;
+        }
+        let child = if is_object {
+            self.new_class()
+        } else {
+            NO_CLASS
+        };
+        self.classes[c as usize].children_by_key.push((k, child));
+        child
+    }
+
+    /// Classes from the client's selections: the root class holds the root set, a key's child
+    /// class every sub-selection of the fields with that key, fragments included.
+    pub(super) fn client_classes(&mut self) {
+        let mut intro = Vec::new();
+        self.collect_introspection_keys(self.op.root, &mut intro);
+        let root = self.new_class();
+        self.set_lists.insert(vec![self.op.root], root);
+        let mut work = vec![(root, vec![self.op.root])];
+        let mut flat: Vec<(u32, u32)> = Vec::new();
+        while let Some((c, sets)) = work.pop() {
+            flat.clear();
+            for &set in &sets {
+                self.flatten(set, &mut flat);
+            }
+            // key -> its child sets, in the order seen
+            let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
+            self.key_slot.resize(self.key_names.len(), u32::MAX);
+            for &(k, child) in &flat {
+                let slot = &mut self.key_slot[k as usize];
+                if *slot == u32::MAX {
+                    *slot = groups.len() as u32;
+                    groups.push((k, Vec::new()));
+                }
+                let g = &mut groups[*slot as usize].1;
+                if child != NONE && !g.contains(&child) {
+                    g.push(child);
+                }
+            }
+            for g in &groups {
+                self.key_slot[g.0 as usize] = u32::MAX;
+            }
+            for (k, mut child_sets) in groups {
+                // introspection is answered by the router as one value: kept whole, like a
+                // custom scalar
+                if child_sets.is_empty() || (c == root && intro.contains(&k)) {
+                    self.classes[c as usize].children_by_key.push((k, NO_CLASS));
+                    continue;
+                }
+                child_sets.sort_unstable();
+                let child = match self.set_lists.get(&child_sets) {
+                    Some(&id) => id,
+                    None => {
+                        let id = self.new_class();
+                        self.set_lists.insert(child_sets.clone(), id);
+                        work.push((id, child_sets));
+                        id
+                    }
+                };
+                self.classes[c as usize].children_by_key.push((k, child));
+            }
+        }
+    }
+
+    pub(crate) fn root_ty(&self) -> TypeId {
+        self.p.root_ty()
+    }
+
+    /// The keys of the root's `__schema` and `__type` fields, fragments opened
+    pub(super) fn collect_introspection_keys(&self, set: u32, out: &mut Vec<u32>) {
+        let op = self.op;
+        for &sel in op.set(set) {
+            match sel {
+                Sel::Field(fid) => {
+                    let f = &op.fields[fid as usize];
+                    if is_introspection(op, fid) {
+                        out.push(f.key);
+                    }
+                }
+                Sel::Inline(i) => self.collect_introspection_keys(op.inlines[i as usize].set, out),
+                Sel::Spread(sp) => {
+                    let frag = op.spreads[sp as usize].frag;
+                    self.collect_introspection_keys(op.frags[frag as usize].set, out)
+                }
+            }
+        }
+    }
+
+    /// Every (key, sub-selection set) of `set`, fragments opened, type conditions ignored.
+    pub(super) fn flatten(&mut self, set: u32, out: &mut Vec<(u32, u32)>) {
+        let op = self.op;
+        for &sel in op.set(set) {
+            match sel {
+                Sel::Field(fid) => {
+                    let f = &op.fields[fid as usize];
+                    let k = f.key;
+                    // sets written the same way share a class, like a fragment's
+                    let child = if op.set(f.set).is_empty() {
+                        NONE
+                    } else {
+                        self.canon(f.set)
+                    };
+                    out.push((k, child));
+                }
+                Sel::Inline(i) => self.flatten(op.inlines[i as usize].set, out),
+                Sel::Spread(sp) => {
+                    let frag = op.spreads[sp as usize].frag;
+                    self.flatten(op.frags[frag as usize].set, out)
+                }
+            }
+        }
+    }
+
+    pub(super) fn path_class(&mut self, path: u32) -> u32 {
+        if path == 0 {
+            return self.find(0);
+        }
+        let known = self.path_class[path as usize];
+        if known != NO_CLASS {
+            return self.find(known);
+        }
+        let (parent, key, _, _) = self.p.paths.nodes[path as usize];
+        let pc = self.path_class(parent);
+        // past the op's keys: one the plan added
+        let k = if key as usize >= self.op.keys.names.len() {
+            self.intern_key(self.p.key_name(key))
+        } else {
+            key
+        };
+        let c = self.ensure_child_class(pc, k, true);
+        self.path_class[path as usize] = c;
+        c
+    }
+
+    /// Unions the classes of every path an alias is sent for. Returns per request, per alias,
+    /// the class of its entities.
+    pub(super) fn request_classes(&mut self, requests: &[Printed]) -> Vec<Vec<u32>> {
+        let mut out = Vec::with_capacity(requests.len());
+        for r in requests {
+            let mut per = Vec::new();
+            if r.entity {
+                for a in &r.aliases {
+                    let mut class = NO_CLASS;
+                    for &f in &a.fetches {
+                        let c = self.path_class(self.p.fetches[f as usize].path);
+                        if class == NO_CLASS {
+                            class = c;
+                        } else {
+                            self.union(class, c);
+                        }
+                    }
+                    per.push(class);
+                }
+            }
+            out.push(per);
+        }
+        out
+    }
+
+    /// Adds the keys fetch `f` writes that the client didn't ask for (keys, `@requires` fields,
+    /// `__typename`), from the steps its printed body left (`KeyStep`).
+    pub(super) fn fetch_keys(&mut self, f: u32, steps: &[KeyStep], pieces: &[(u32, Vec<KeyStep>)]) {
+        let x = &self.p.fetches[f as usize];
+        let class = if x.parent == NONE {
+            self.find(0)
+        } else {
+            self.path_class(x.path)
+        };
+        self.replay_keys(steps, class, pieces);
+    }
+
+    pub(super) fn replay_keys(
+        &mut self,
+        steps: &[KeyStep],
+        class: u32,
+        pieces: &[(u32, Vec<KeyStep>)],
+    ) {
+        let mut stack = std::mem::take(&mut self.key_stack);
+        let base = stack.len();
+        let mut cur = self.find(class);
+        for &step in steps {
+            match step {
+                KeyStep::Enter(n) => {
+                    let k = self.node_key(n);
+                    self.note_alias(cur, n, k);
+                    let kid = self.ensure_child_class(cur, k, true);
+                    stack.push(cur);
+                    cur = self.find(kid);
+                }
+                KeyStep::Leaf(n) => {
+                    let k = self.node_key(n);
+                    self.note_alias(cur, n, k);
+                    self.ensure_child_class(cur, k, false);
+                }
+                KeyStep::Exit => cur = stack.pop().unwrap_or(cur),
+                KeyStep::Piece(root) => {
+                    // a fragment once per class it's under
+                    if self.walked.insert((root, cur), ()).is_some() {
+                        continue;
+                    }
+                    if let Some((_, sub)) = pieces.iter().find(|p| p.0 == root) {
+                        self.key_stack = stack;
+                        self.replay_keys(sub, cur, pieces);
+                        stack = std::mem::take(&mut self.key_stack);
+                    }
+                }
+            }
+        }
+        stack.truncate(base);
+        self.key_stack = stack;
+    }
+
+    /// A field the planner aliased per type comes back under `key__Type`: the reader puts it
+    /// in the cell of `key`
+    pub(super) fn note_alias(&mut self, class: u32, n: u32, k: u32) {
+        let SelectionKind::Typed(_, t) = self.p.nodes[n as usize].kind else {
+            return;
+        };
+        let alias = self.intern_key(&typed_alias(
+            &self.key_names[k as usize].clone(),
+            self.s.type_name(t),
+        ));
+        let c = self.find(class);
+        if !self.classes[c as usize].aliases.contains(&(k, alias)) {
+            self.classes[c as usize].aliases.push((k, alias));
+        }
+    }
+
+    /// The response key of a field node
+    pub(super) fn node_key(&mut self, n: u32) -> u32 {
+        let (p, op, s) = (self.p, self.op, self.s);
+        match p.nodes[n as usize].kind {
+            SelectionKind::Field(fid) | SelectionKind::Typed(fid, _) => op.fields[fid as usize].key,
+            SelectionKind::Added(nm) => self.intern_key(s.names.name(nm)),
+            SelectionKind::Req(i) => {
+                let (nm, args, tag) = &p.reqf[i as usize];
+                self.intern_key(&req_alias(s.names.name(*nm), args, *tag))
+            }
+            _ => unreachable!("a key step on a node that isn't a field"),
+        }
+    }
+
+    /// Gives every root class its final id and its keys their cells.
+    pub(super) fn finish_classes(&mut self) {
+        let n = self.classes.len();
+        self.final_ids = vec![NO_CLASS; n];
+        let mut next = 0u32;
+        for c in 0..n as u32 {
+            if self.find(c) == c {
+                self.final_ids[c as usize] = next;
+                next += 1;
+            }
+        }
+        // the planner's own `__typename`: under an alias when the operation uses the name
+        // for another field
+        let typename = self.intern_key(&self.p.added_key(self.s.typename, ""));
+        for c in 0..n as u32 {
+            if self.find(c) != c {
+                continue;
+            }
+            let kids = std::mem::take(&mut self.classes[c as usize].children_by_key);
+            let mut keys = Vec::with_capacity(kids.len());
+            let mut tn = NO_FIELD;
+            for &(k, child) in &kids {
+                if k == typename {
+                    tn = keys.len() as u16;
+                }
+                let child = if child == NO_CLASS {
+                    NO_CLASS
+                } else {
+                    self.final_class(child)
+                };
+                keys.push(Key::new(&self.key_names[k as usize], child, keys.len()));
+            }
+            // after every key of its own, so a key's position stays its cell
+            for &(k, alias) in &self.classes[c as usize].aliases {
+                let Some(at) = kids.iter().position(|x| x.0 == k) else {
+                    continue;
+                };
+                let key = Key::new(&self.key_names[alias as usize], keys[at].child, at);
+                keys.push(key);
+            }
+            let mut by_key: Vec<(u32, u16)> = kids
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.0, i as u16))
+                .collect();
+            by_key.sort_unstable();
+            self.class_kids.push(by_key.into());
+            self.classes[c as usize].children_by_key = kids;
+            self.classes_out.push(StoreClass {
+                keys: keys.into(),
+                typename: tn,
+                guesses: 0,
+            });
+        }
+    }
+
+    /// The root cells a root request's fields fill, found by their response keys
+    pub(super) fn root_cells(&mut self, r: &Printed) -> Box<[u16]> {
+        let p = self.p;
+        let class = self.final_class(0);
+        let keys = &self.classes_out[class as usize].keys;
+        let mut cells = Vec::new();
+        let mut stack: Vec<u32> = r.aliases[0]
+            .fetches
+            .iter()
+            .map(|&f| p.nodes[p.fetches[f as usize].root as usize].first_child)
+            .collect();
+        while let Some(n) = stack.pop() {
+            if n == NONE {
+                continue;
+            }
+            let node = &p.nodes[n as usize];
+            stack.push(node.next_sibling);
+            let SelectionKind::Field(fid) = node.kind else {
+                // `@include` / `@skip` wrappers hold fields too
+                stack.push(node.first_child);
+                continue;
+            };
+            let key = p.op.keys.name(p.op.fields[fid as usize].key);
+            let at = Key::index_in(keys, key);
+            if at != NO_FIELD {
+                cells.push(at);
+            }
+        }
+        cells.into()
+    }
+
+    /// The field of key id `k` in final class `class`
+    pub(crate) fn field_of(&self, class: u32, k: u32) -> u16 {
+        let kids = &self.class_kids[class as usize];
+        kids.binary_search_by_key(&k, |e| e.0)
+            .map_or(NO_FIELD, |i| kids[i].1)
+    }
+
+    pub(super) fn final_class(&mut self, c: u32) -> u32 {
+        let r = self.find(c);
+        self.final_ids[r as usize]
+    }
+}

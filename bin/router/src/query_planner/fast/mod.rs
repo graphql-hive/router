@@ -1,0 +1,811 @@
+//! Plans an operation with the planner (`planner`) and builds the program the executor runs
+//! (`program`); an operation it can't plan is a `ProgramError`. Also turns a plan into the
+//! query plan shown to clients and plugins (`plan_nodes`).
+
+use crate::executor::execution::operation_name::OperationNameForwardConfig;
+
+use crate::fast_exec::program::{defer_dir, SPREAD};
+use crate::query_planner::ast::defer::{
+    DeferDisplay, DeferId, DeferLayout, DeferPart, PartPathSegment,
+};
+use crate::query_planner::planner::doc;
+use crate::query_planner::planner::lex::{push_min, FxMap};
+use crate::query_planner::planner::{cond, display, op, plan, print, schema};
+
+use crate::pipeline::progressive_override::RequestOverrideContext;
+use crate::query_planner::{
+    ast::{operation::SubgraphFetchOperation, requires::RequiresSelectionSet},
+    federation_spec::join_field::JoinFieldDirective,
+    federation_spec::join_field::OverrideLabel,
+    planner::plan_nodes::{
+        any_of, custom_scalar_paths_for_document, BatchFetchNode, ConditionGroup, EntityBatch,
+        EntityBatchAlias, EntityReuse, FetchContext, FetchId, FetchIdList, FetchNode,
+        FetchNodePathSegment, FetchRewrite, FlattenNode, FlattenNodePath, KeyRenamer, PathSegment,
+        PlanNode, Planning, QueryPlan, SubscriptionNode, TypeCondition, ValueSetter,
+    },
+    state::supergraph_state::{OperationKind, SupergraphState},
+};
+
+mod exposed;
+use self::exposed::*;
+
+/// The supergraph as the fast planner reads it. It borrows the SDL it was loaded from.
+pub struct PlannerSchemas<'s> {
+    /// the schema per set of progressive override labels that are on (bit i: label i of
+    /// `schema.override_labels`), loaded the first time a request has that set
+    // a Mutex: under threads it beats RwLock (~20x) and moka (~9x) on hits
+    variants: std::sync::Mutex<FxMap<u64, std::sync::Arc<schema::Schema<'s>>>>,
+    /// `schema.override_labels` as the router reads them
+    labels: Vec<OverrideLabel>,
+    /// every label off
+    schema: schema::Schema<'s>,
+    sdl: &'s str,
+}
+
+/// label sets kept at once, see `PlannerSchemas::schema_for_mask`
+const VARIANTS: usize = 64;
+
+impl<'s> PlannerSchemas<'s> {
+    pub fn new(sdl: &'s str) -> Result<Self, String> {
+        let schema = schema::load(sdl)?;
+        if schema.override_labels.len() > 64 {
+            return Err("more than 64 progressive override labels".into());
+        }
+        let labels = schema
+            .override_labels
+            .iter()
+            .map(|l| JoinFieldDirective::parse_override_label(l))
+            .collect();
+        Ok(Self {
+            variants: Default::default(),
+            labels,
+            schema,
+            sdl,
+        })
+    }
+
+    /// Subgraph requests ask for matching object type fragments through an interface, see
+    /// `query_planner.experimental_abstract_type_folding`
+    pub fn with_abstract_type_folding(mut self, on: bool) -> Self {
+        self.schema.fold = on;
+        self
+    }
+
+    /// Does the supergraph have progressive override labels?
+    pub fn has_labels(&self) -> bool {
+        !self.labels.is_empty()
+    }
+
+    /// The labels on for this request, as bits (see `variants`). Same rules as the router's
+    /// planner: a flag when it's active, a percentage when the request's value is below it.
+    pub fn active_label_mask(&self, overrides: &RequestOverrideContext) -> u64 {
+        let mut mask = 0;
+        for (i, l) in self.labels.iter().enumerate() {
+            let is_active = match l {
+                OverrideLabel::Custom(flag) => overrides.active_flags.contains(flag),
+                OverrideLabel::Percentage(p) => overrides.percentage_value < *p,
+            };
+            mask |= (is_active as u64) << i;
+        }
+        mask
+    }
+
+    /// The schema with labels `on`, None when it can't load (it loaded with all of them off,
+    /// so it shouldn't happen).
+    fn schema_for_mask(&self, on: u64) -> Option<std::sync::Arc<schema::Schema<'s>>> {
+        if let Some(schema) = self.variants.lock().ok()?.get(&on) {
+            return Some(std::sync::Arc::clone(schema));
+        }
+        let labels = (0..self.labels.len())
+            .filter(|i| on & (1 << i) != 0)
+            .map(|i| self.schema.override_labels[i])
+            .collect();
+        let mut schema = schema::load_with(self.sdl, labels).ok()?;
+        schema.fold = self.schema.fold;
+        let mut variants = self.variants.lock().ok()?;
+        // ponytail: forgets every set at the cap, an LRU if requests cycle through more sets
+        if variants.len() >= VARIANTS {
+            variants.clear();
+        }
+        Some(std::sync::Arc::clone(
+            variants
+                .entry(on)
+                .or_insert_with(|| std::sync::Arc::new(schema)),
+        ))
+    }
+
+    pub fn schema(&self) -> &schema::Schema<'s> {
+        &self.schema
+    }
+
+    /// The plan for `query` as text (see `crate::query_planner::planner::display`), with override labels `on` (see
+    /// `active_label_mask`). For people and snapshots: dev-cli and the planner tests.
+    pub fn render(&self, query: &str, on: u64) -> Result<String, String> {
+        let held;
+        let s = if on == 0 {
+            &self.schema
+        } else {
+            held = self
+                .schema_for_mask(on)
+                .ok_or("can't load the supergraph for these override labels")?;
+            &*held
+        };
+        let op = op::parse(query, s)?;
+        let p = plan::plan(s, &op);
+        Ok(crate::query_planner::planner::display::render(
+            &p,
+            &print::requests(&p),
+        ))
+    }
+
+    /// The fast pipeline's program for `query`, or the reason it can't run it yet. Cached by
+    /// the plan cache, see `plan_operation_with_cache`.
+    ///
+    /// `forwarded` is the operation's name and which subgraphs get it, the name is part of the
+    /// request text, so it's baked in here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn program(
+        &self,
+        query: &str,
+        // which operation of the document, when it has several
+        operation_name: Option<&str>,
+        forwarded: Option<(&str, &OperationNameForwardConfig)>,
+        reuse: bool,
+        labels: u64,
+        // the most `_entities` aliases one request to the subgraph carries
+        max_aliases: impl Fn(&str) -> usize,
+        // written fields authorization or the plugins' filters took out, as indexes into the
+        // parse's field table (`OperationFilterOutput::rejected_fields`)
+        rejected: &[u32],
+        // `@defer` makes parts (it's on)
+        defer: bool,
+        // the parse stage's parse of `query`, when this request made it
+        parsed: Option<&super::planner::doc::Parsed>,
+    ) -> Result<std::sync::Arc<crate::fast_exec::ExecutionProgram>, ProgramError> {
+        let held;
+        let s = if labels == 0 {
+            &self.schema
+        } else {
+            held = self
+                .schema_for_mask(labels)
+                .ok_or(ProgramError::Unplannable(
+                    "the supergraph can't load with these override labels",
+                ))?;
+            &*held
+        };
+        let held_doc;
+        let doc = match parsed.filter(|p| p.text() == query) {
+            Some(parsed) => parsed.doc(),
+            None => {
+                held_doc = super::planner::doc::parse(query)
+                    .map_err(|_| ProgramError::Unplannable("the operation doesn't parse"))?;
+                &held_doc
+            }
+        };
+        let mut op = op::from_doc(doc, s, operation_name).map_err(ProgramError::Invalid)?;
+        if !rejected.is_empty() {
+            op::mask_written(&mut op, doc, rejected);
+        }
+        let p = plan::plan_with(s, &op, reuse);
+        // nothing can fetch what the operation asks for there
+        if let Some(spot) = p.spots.first() {
+            return Err(ProgramError::Unplannable(spot.kind.as_str()));
+        }
+        let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
+        let opts = crate::fast_exec::program::CompileOptions {
+            entity_reuse: reuse,
+            defer,
+            describe_reuse: false,
+        };
+        let mut program = crate::fast_exec::build_for(s, &p, &requests, opts);
+        let mut masked: Vec<u32> = (op.fields.iter().zip(&op.masked))
+            .filter(|(_, &out)| out)
+            .map(|(f, _)| f.name_span.0)
+            .collect();
+        masked.sort_unstable();
+        program.masked = masked.into();
+        if let Some((name, config)) = forwarded {
+            name_requests(&mut program, name, config);
+        }
+        cap_waves(&mut program, &max_aliases);
+        Ok(std::sync::Arc::new(program))
+    }
+
+    /// The plan for `query`, the client's document, `None` for what isn't covered yet.
+    pub fn plan(
+        &self,
+        query: &str,
+        supergraph: &SupergraphState,
+        labels: u64,
+    ) -> Option<QueryPlan<Planning>> {
+        self.plan_with(query, supergraph, labels, false)
+    }
+
+    /// Like `plan`, but with `flat_defer` a `@defer`red part is planned as plain fetches,
+    /// for one response with everything in it (`@defer` off, or the node addon)
+    pub fn plan_with(
+        &self,
+        query: &str,
+        supergraph: &SupergraphState,
+        labels: u64,
+        flat_defer: bool,
+    ) -> Option<QueryPlan<Planning>> {
+        let args = (query, None, labels, flat_defer, &[][..], None, false);
+        self.with_plan(supergraph, args, &|_| usize::MAX, |_, _, _, plan| plan)
+            .ok()
+    }
+
+    /// `plan_with` for a request: the operation called `name`, without what authorization or
+    /// the plugins' filters took out (`rejected`, see `program`), so it shows what the request
+    /// runs
+    #[allow(clippy::too_many_arguments)]
+    pub fn exposed_plan(
+        &self,
+        query: &str,
+        name: Option<&str>,
+        labels: u64,
+        flat_defer: bool,
+        rejected: &[u32],
+        parsed: Option<&super::planner::doc::Parsed>,
+        // like `program`'s, so it shows the requests that run
+        reuse: bool,
+        max_aliases: &dyn Fn(&str) -> usize,
+    ) -> Result<display::FetchPlan, String> {
+        let args = (query, name, labels, flat_defer, rejected, parsed, reuse);
+        self.with_requests(args, max_aliases, |_, p, reqs| {
+            if flat_defer {
+                return Ok(display::fetch_plan(p, reqs, None));
+            }
+            let selections = defer_layout(p).display.parts;
+            let defers: Vec<display::DeferInfo> = p
+                .defers
+                .iter()
+                .zip(selections)
+                .map(|(d, selection)| {
+                    let (label, if_variable) =
+                        defer_dir(p.op.text(frag_dirs(p.op, d.inline))).unwrap_or_default();
+                    display::DeferInfo {
+                        label: label.map(String::from),
+                        if_variable: if_variable.map(|v| v.trim_start_matches('$').to_string()),
+                        selection,
+                    }
+                })
+                .collect();
+            Ok(display::fetch_plan(p, reqs, Some(&defers)))
+        })
+    }
+
+    /// The node addon's plan for the operation called `name`: the plan nodes, and the program
+    /// built from the same plan, which says how the response is written. `@defer` is planned
+    /// as plain fetches, like `@defer` turned off. `max_aliases` is like `program`'s.
+    /// Fails with what it doesn't cover yet, or why the operation can't be planned.
+    pub fn plan_and_program(
+        &self,
+        parsed: &super::planner::doc::Parsed,
+        name: Option<&str>,
+        supergraph: &SupergraphState,
+        labels: u64,
+        max_aliases: &dyn Fn(&str) -> usize,
+        entity_reuse: bool,
+    ) -> Result<(QueryPlan<Planning>, crate::fast_exec::ExecutionProgram), String> {
+        let args = (
+            parsed.text(),
+            name,
+            labels,
+            true,
+            &[][..],
+            Some(parsed),
+            entity_reuse,
+        );
+        self.with_plan(supergraph, args, max_aliases, |s, p, requests, plan| {
+            if !entity_reuse {
+                let mut program = crate::fast_exec::build_for(s, p, requests, Default::default());
+                cap_waves(&mut program, max_aliases);
+                return Ok((plan, program));
+            }
+            let (mut program, described) = crate::fast_exec::build_described(s, p, requests);
+            cap_waves(&mut program, max_aliases);
+            let mut node = plan.into_node();
+            if let Some(node) = node.as_mut() {
+                show_reuse(node, &program, &described)?;
+            }
+            let plan = QueryPlan::new(node).map_err(|e| e.to_string())?;
+            Ok((plan, program))
+        })?
+    }
+    /// The plan nodes for `exposed_plan`'s arguments, handed to `then` with the planner's plan
+    /// and requests they came from
+    fn with_plan<R>(
+        &self,
+        supergraph: &SupergraphState,
+        args: PlanArgs<'_>,
+        max_aliases: &dyn Fn(&str) -> usize,
+        then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request], QueryPlan<Planning>) -> R,
+    ) -> Result<R, String> {
+        let flat_defer = args.3;
+        self.with_requests(args, max_aliases, |s, p, requests| {
+            let plan = plan_nodes(s, p, requests, flat_defer, supergraph)?;
+            Ok(then(s, p, requests, plan))
+        })
+    }
+
+    /// The planner's plan and requests for `exposed_plan`'s arguments, handed to `then`
+    fn with_requests<R>(
+        &self,
+        (query, name, labels, _, rejected, parsed, reuse): PlanArgs<'_>,
+        max_aliases: &dyn Fn(&str) -> usize,
+        then: impl FnOnce(&schema::Schema, &plan::Plan, &[print::Request]) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let no = |why: &str| Err(why.to_string());
+        let held;
+        let s = if labels == 0 {
+            &self.schema
+        } else {
+            held = self
+                .schema_for_mask(labels)
+                .ok_or("the supergraph can't load with these override labels")?;
+            &*held
+        };
+        let held_doc;
+        let doc = match parsed.filter(|p| p.text() == query) {
+            Some(parsed) => parsed.doc(),
+            None => {
+                held_doc = super::planner::doc::parse(query).map_err(|e| e.to_string())?;
+                &held_doc
+            }
+        };
+        let mut op = op::from_doc(doc, s, name)?;
+        if !rejected.is_empty() {
+            op::mask_written(&mut op, doc, rejected);
+        }
+        let p = plan::plan_with(s, &op, reuse);
+        if !p.spots.is_empty() {
+            return no("nothing can fetch some of the fields");
+        }
+        // the planner reads context values only in entity fetches
+        debug_assert!(p.fetches.iter().all(|x| x.ctx.is_empty() || x.is_entity()));
+        let requests = print::requests_capped(&p, |sg| max_aliases(s.sg_names[sg as usize]));
+        then(s, &p, &requests)
+    }
+}
+
+const UNREADABLE: &str = "the router can't read its own subgraph operation back";
+const REQUIRES: &str = "a fetch's requires can't be written as a selection";
+
+/// `exposed_plan`'s arguments: query, operation name, labels, flat `@defer`, denied, rejected,
+/// the parse
+/// How many @fromContext waves one request of each entity call carries: every wave repeats
+/// all of the request's aliases, so the subgraph's alias limit divided by them
+fn cap_waves(
+    program: &mut crate::fast_exec::ExecutionProgram,
+    max_aliases: &dyn Fn(&str) -> usize,
+) {
+    for r in program.requests.iter_mut() {
+        let n = match &r.kind {
+            crate::fast_exec::program::RequestKind::Entities(aliases) => aliases.len().max(1),
+            _ => continue,
+        };
+        let max = max_aliases(&r.sg_name);
+        if let Some(ctx) = r.ctx.as_mut() {
+            ctx.waves_per_request = (max / n).clamp(1, crate::fast_exec::program::GROUP_WAVES);
+        }
+    }
+}
+
+type PlanArgs<'a> = (
+    &'a str,
+    Option<&'a str>,
+    u64,
+    bool,
+    &'a [u32],
+    Option<&'a super::planner::doc::Parsed>,
+    // planned for entity reuse
+    bool,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::PlannerSchemas;
+    use crate::query_planner::tests::testkit::read_supergraph_state;
+
+    /// The operations plan fully against `supergraph`, and the plans are ones the executor takes.
+    /// One test per supergraph, so each loads once and they run side by side.
+    fn plans_operations(supergraph: &str, operations: &[&str]) {
+        let sdl = std::fs::read_to_string(supergraph).unwrap();
+        let state = read_supergraph_state(supergraph);
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        for operation in operations {
+            let query = std::fs::read_to_string(operation).unwrap();
+            let plan = fast
+                .plan(&query, &state, 0)
+                .unwrap_or_else(|| panic!("{operation} isn't planned"));
+            let plan = plan.into_executable();
+            assert!(plan.schedule().fetch_count() > 0, "{operation}");
+        }
+    }
+
+    // what authorization took out is where its name starts in the text, for the actual cost
+    #[test]
+    fn program_lists_the_masked_fields() {
+        let path = "fixture/tests/abstract-types.supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let query = "{ products { id dimensions { size } } }";
+        let doc = super::super::planner::doc::parse(query).unwrap();
+        let rejected: Vec<u32> = (0..doc.fields.len() as u32)
+            .filter(|&i| doc.fields[i as usize].name == "dimensions")
+            .collect();
+        let program = fast
+            .program(
+                query,
+                None,
+                None,
+                false,
+                0,
+                |_| usize::MAX,
+                &rejected,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            &*program.masked,
+            &[query.find("dimensions").unwrap() as u32]
+        );
+    }
+
+    // a @fromContext request with copies per value still carries the forwarded name
+    #[test]
+    fn forwarded_name_goes_on_requests_with_copies() {
+        use crate::executor::execution::operation_name::OperationNameForwardConfig;
+        use crate::fast_exec::{OperationRun, PreparedRequest};
+        const SDL: &str = r#"
+schema { query: Query }
+enum join__Graph {
+  A @join__graph(name: "a", url: "")
+  B @join__graph(name: "b", url: "")
+}
+type Query @join__type(graph: A) { ps: [P] @join__field(graph: A) }
+type P @join__type(graph: A, key: "id") @context(name: "c") {
+  id: ID!
+  currency: String @join__field(graph: A)
+  items: [I] @join__field(graph: A)
+}
+type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+  id: ID!
+  price: String @join__field(graph: B, contextArguments: [{context: "c", name: "cur", type: "String", selection: "{ currency }"}])
+}
+"#;
+        let fast = PlannerSchemas::new(SDL).unwrap();
+        let query = "query Shop { ps { items { price } } }";
+        let config = OperationNameForwardConfig::all();
+        let program = fast
+            .program(
+                query,
+                None,
+                Some(("Shop", &config)),
+                false,
+                0,
+                |_| usize::MAX,
+                &[],
+                false,
+                None,
+            )
+            .unwrap();
+        let mut run = OperationRun::new(&program, fast.schema(), b"{}");
+        let (mut out, mut sent) = (Vec::new(), Vec::new());
+        while !run.is_done() {
+            out.clear();
+            run.prepare_ready_requests(&mut out);
+            for PreparedRequest {
+                ticket: request,
+                body,
+            } in out.drain(..)
+            {
+                let body = String::from_utf8(body).unwrap();
+                let answer = if body.contains("_entities") {
+                    r#"{"data":{}}"#
+                } else {
+                    r#"{"data":{"ps":[{"id":"1","currency":"EUR","items":[{"__typename":"I","id":"a"}]},{"id":"2","currency":"USD","items":[{"__typename":"I","id":"b"}]}]}}"#
+                };
+                sent.push(body);
+                run.complete(request, bytes::Bytes::from(answer));
+            }
+        }
+        let entities: Vec<&String> = sent.iter().filter(|b| b.contains("_entities")).collect();
+        assert_eq!(entities.len(), 1, "{entities:#?}");
+        assert!(entities[0].contains("query Shop__3("), "{}", entities[0]);
+        assert!(
+            entities[0].contains(r#""operationName":"Shop__3""#),
+            "{}",
+            entities[0]
+        );
+    }
+
+    #[test]
+    fn plans_the_wfg_operations() {
+        plans_operations(
+            "fixture/wfg/supergraph.graphql",
+            &[
+                "fixture/wfg/query-1.graphql",
+                "fixture/wfg/query-2.graphql",
+                "fixture/wfg/mutation-1.graphql",
+            ],
+        );
+    }
+
+    #[test]
+    fn plans_the_bfg_operations() {
+        plans_operations(
+            "fixture/bfg/supergraph.graphql",
+            &[
+                "fixture/bfg/operation-2.graphql",
+                "fixture/bfg/operation-1.graphql",
+            ],
+        );
+    }
+
+    #[test]
+    fn plans_the_bench_operation() {
+        plans_operations(
+            "../../bench/supergraph.graphql",
+            &["../../bench/operation.graphql"],
+        );
+    }
+
+    /// A mutation field waits for the entity call under the one before it, and shares a
+    /// request with it only when that one is done there.
+    #[test]
+    fn mutation_plan() {
+        let path = "fixture/tests/mutation-stops-on-null.supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let state = read_supergraph_state(path);
+        let plan = |query| {
+            fast.plan(query, &state, 0)
+                .unwrap()
+                .into_executable()
+                .to_string()
+        };
+        insta::assert_snapshot!(plan(
+            r#"mutation { create(name: "x") { id isExpensive } double: multiply(by: 2) }"#
+        ));
+        insta::assert_snapshot!(plan(
+            r#"mutation { create(name: "x") { id name } double: multiply(by: 2) }"#
+        ));
+    }
+
+    /// A fetch whose fields are all under `@include`/`@skip` runs only when one of them is on,
+    /// a batch alias the same.
+    #[test]
+    fn run_if_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let state = read_supergraph_state(path);
+        let plan = fast
+            .plan(
+                "query($skip: Boolean!, $include: Boolean!) { me { name reviews { product { upc ... on Product @skip(if: $skip) @include(if: $include) { name } } } } }",
+                &state,
+                 0,
+            )
+            .unwrap();
+        insta::assert_snapshot!(plan.into_executable().to_string());
+    }
+
+    #[test]
+    fn products_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let state = read_supergraph_state(path);
+        let plan = fast
+            .plan(
+                "query($n: Int) { topProducts(first: $n) { upc name reviews { body author { name } } } }",
+                &state,
+                 0,
+            )
+            .unwrap();
+        insta::assert_snapshot!(plan.into_executable().to_string());
+    }
+
+    /// A literal `if:` is planned like the router runs it: an always-off selection isn't
+    /// fetched, an always-on one is fetched without conditions. A fetch whose conditions can't
+    /// all hold is left out.
+    #[test]
+    fn literal_if_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let state = read_supergraph_state(path);
+        let plan = |query| {
+            fast.plan(query, &state, 0)
+                .unwrap()
+                .into_executable()
+                .to_string()
+        };
+        insta::assert_snapshot!(plan(
+            "{ me { name @include(if: true) id @skip(if: true) reviews @skip(if: false) { body } } }"
+        ));
+        insta::assert_snapshot!(plan(
+            "query($x: Boolean!) { me { name ... @include(if: $x) { reviews @skip(if: $x) { product { name } } } } }"
+        ));
+    }
+
+    /// A plan with `@defer` lists each deferred part with what it delivers and its fetches
+    #[test]
+    fn exposed_defer_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let show = |query| {
+            let plan = fast
+                .exposed_plan(query, None, 0, false, &[], None, false, &|_| usize::MAX)
+                .unwrap();
+            sonic_rs::to_string_pretty(&plan).unwrap()
+        };
+        insta::assert_snapshot!(show(
+            r#"{ topProducts { upc ... @defer(label: "reviews") { reviews { body } } } }"#
+        ));
+        insta::assert_snapshot!(show(
+            r#"{ topProducts { upc ... @defer(label: "reviews") { reviews { body author { id ... @defer(label: "author") { name } } } } } }"#
+        ));
+    }
+
+    /// How a subscription, a `@fromContext` argument and an interface object show in an
+    /// exposed plan
+    #[test]
+    fn exposed_plan_shapes() {
+        let show = |path: &str, query: &str| {
+            let sdl = std::fs::read_to_string(path).unwrap();
+            let fast = PlannerSchemas::new(&sdl).unwrap();
+            let state = read_supergraph_state(path);
+            let plan = fast.plan(query, &state, 0).unwrap();
+            sonic_rs::to_string_pretty(&plan).unwrap()
+        };
+        insta::assert_snapshot!(show(
+            "../../e2e/supergraph.graphql",
+            "subscription { reviewAdded { body product { name } } }",
+        ));
+        insta::assert_snapshot!(show(
+            "fixture/tests/context-basic.supergraph.graphql",
+            "{ account { txs { fromInterface } } }",
+        ));
+        insta::assert_snapshot!(show(
+            "fixture/tests/simple-interface-object.supergraph.graphql",
+            "{ users { id username } }",
+        ));
+    }
+
+    /// `extensions.queryPlan` for each kind of fetch: variables, a subscription, a mutation, a
+    /// `@fromContext` argument
+    #[test]
+    fn exposed_fetch_kinds() {
+        let show = |path: &str, query: &str| {
+            let sdl = std::fs::read_to_string(path).unwrap();
+            let fast = PlannerSchemas::new(&sdl).unwrap();
+            let plan = fast
+                .exposed_plan(query, None, 0, false, &[], None, false, &|_| usize::MAX)
+                .unwrap();
+            sonic_rs::to_string_pretty(&plan).unwrap()
+        };
+        insta::assert_snapshot!(show(
+            "../../bench/supergraph.graphql",
+            "query ($first: Int = 2) { topProducts(first: $first) { upc inStock } }",
+        ));
+        insta::assert_snapshot!(show(
+            "../../e2e/supergraph.graphql",
+            "subscription { reviewAdded { body product { name } } }",
+        ));
+        insta::assert_snapshot!(show(
+            "../../e2e/supergraph.graphql",
+            "mutation ($file: Upload) { upload(file: $file) }",
+        ));
+        insta::assert_snapshot!(show(
+            "fixture/tests/context-basic.supergraph.graphql",
+            "{ account { txs { fromInterface } } }",
+        ));
+    }
+
+    /// With `flat_defer` the deferred part is planned as plain fetches, the same ones the
+    /// operation without `@defer` gets
+    #[test]
+    fn flat_defer_plan() {
+        let path = "../../bench/supergraph.graphql";
+        let sdl = std::fs::read_to_string(path).unwrap();
+        let fast = PlannerSchemas::new(&sdl).unwrap();
+        let state = read_supergraph_state(path);
+        let deferred =
+            "{ topProducts { upc name ... @defer { reviews { body author { name } } } } }";
+        let flat = fast.plan_with(deferred, &state, 0, true).unwrap();
+        let plain = fast
+            .plan(
+                "{ topProducts { upc name reviews { body author { name } } } }",
+                &state,
+                0,
+            )
+            .unwrap();
+        let count =
+            |p: super::QueryPlan<super::Planning>| p.into_executable().schedule().fetch_count();
+        assert_eq!(count(flat), count(plain));
+    }
+}
+
+/// Names each request the forwarding config picks `<name>__<fetch id>`, in its text and as
+/// `operationName`. Fetch ids start at 2, as the usual pipeline counts them.
+fn name_requests(
+    program: &mut crate::fast_exec::ExecutionProgram,
+    name: &str,
+    config: &OperationNameForwardConfig,
+) {
+    for (i, r) in program.requests.iter_mut().enumerate() {
+        if !config.should_forward(&r.sg_name) {
+            continue;
+        }
+        let full = format!("{name}__{}", i + 2);
+        let Some(head) = named_head(&r.body_prefix, &full) else {
+            continue;
+        };
+        r.body_prefix = head.into_boxed_slice();
+        // the heads of a @fromContext request that goes out other ways are named too
+        let Some(ctx) = r.ctx.as_mut() else {
+            continue;
+        };
+        ctx.name = Some(full.as_str().into());
+        for (_, head, _) in ctx.by_type.iter_mut() {
+            if let Some(named) = named_head(head, &full) {
+                *head = named.into_boxed_slice();
+            }
+        }
+    }
+}
+
+/// Request head `head` (`{"query":"…","variables":{`) with operation name `full`
+fn named_head(head: &[u8], full: &str) -> Option<Vec<u8>> {
+    const HEAD: &[u8] = b"{\"query\":\"";
+    let text = head.strip_prefix(HEAD)?;
+    let mut quoted = Vec::with_capacity(full.len() + 2);
+    let _ = sonic_rs::to_writer(&mut quoted, &full);
+    // the text ends where the head's `","variables":{` starts
+    let text_end = text.len().checked_sub(b"\",\"variables\":{".len())?;
+    let (text, tail) = text.split_at(text_end);
+    // the name goes after the query, so the body still starts with `{"query":"`: the
+    // subscription check, APQ and plugins read the text there
+    let mut out = Vec::with_capacity(head.len() + 2 * full.len() + 32);
+    out.extend_from_slice(HEAD);
+    // `{…}` is a query (a mutation's own requests are printed with their keyword), the
+    // others take the name after their keyword
+    let keyword = [&b"query"[..], b"mutation", b"subscription"]
+        .into_iter()
+        .find(|k| text.starts_with(k));
+    let rest = match keyword {
+        Some(k) => {
+            out.extend_from_slice(k);
+            &text[k.len()..]
+        }
+        None => {
+            out.extend_from_slice(b"query");
+            text
+        }
+    };
+    out.push(b' ');
+    // the name inside the text, without its quotes
+    out.extend_from_slice(&quoted[1..quoted.len() - 1]);
+    if rest.first() == Some(&b'{') {
+        out.push(b' ');
+    }
+    out.extend_from_slice(rest);
+    out.extend_from_slice(b"\",\"operationName\":");
+    out.extend_from_slice(&quoted);
+    out.extend_from_slice(&tail[1..]);
+    Some(out)
+}
+
+/// Why `PlannerSchemas::program` has no program
+#[derive(Debug, Clone)]
+pub enum ProgramError {
+    /// The document has no operation to plan: validation catches it, unless a plugin skipped it
+    Invalid(op::OpError),
+    /// The planner can't plan the operation: what it ran into
+    Unplannable(&'static str),
+}

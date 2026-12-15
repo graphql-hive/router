@@ -406,6 +406,7 @@ impl SubgraphExecutorMap {
             // Give the ownership back to variables
             execution_request = start_payload.execution_request;
             executor = start_payload.executor;
+            execution_request.write_plugin_fields_into_body();
         }
 
         // plugins run before opportunistic websocket routing so their decisions always win
@@ -483,10 +484,18 @@ impl SubgraphExecutorMap {
             }
         }
 
+        // the fast pipeline reads bodies only, a response a plugin built or saw is written back
+        let unparsed = execution_request.unparsed_body;
+        let mut write_back = execution_result
+            .as_ref()
+            .is_some_and(|result| result.bytes.is_none());
+        // a body read for the end hooks, and how it reads written back
+        let mut original = None;
+        let mut read_as = Vec::new();
         let mut execution_result = match execution_result {
             Some(execution_result) => execution_result,
             None => {
-                debug!(target: targets::EXECUTOR, operation = execution_request.query, dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "executing subgraph request");
+                debug!(target: targets::EXECUTOR, operation = %execution_request.query(), dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "executing subgraph request");
                 summary::record(|s| s.record_subgraph(subgraph_name));
                 let call_started_at = Instant::now();
 
@@ -560,6 +569,26 @@ impl SubgraphExecutorMap {
         };
 
         if !on_end_callbacks.is_empty() {
+            // end hooks read the response, an unread body gets read for them
+            if let Some(bytes) = execution_result.bytes.take_if(|_| unparsed) {
+                let headers = execution_result.headers.take();
+                let status = execution_result.status;
+                original = Some(bytes.clone());
+                execution_result = match SubgraphResponse::deserialize_from_bytes(bytes, None) {
+                    Ok(parsed) => parsed,
+                    // the error keeps the subgraph's headers, like a body read right away
+                    Err(SubgraphExecutorError::ResponseDeserializationFailure(err, _)) => {
+                        return Err(SubgraphExecutorError::ResponseDeserializationFailure(
+                            err, headers,
+                        ));
+                    }
+                    Err(other) => return Err(other),
+                };
+                execution_result.headers = headers;
+                execution_result.status = status;
+                write_back = true;
+                read_as = execution_result.body();
+            }
             if let Some(plugin_req_state) = plugin_req_state.as_ref() {
                 let mut end_payload = OnSubgraphExecuteEndHookPayload {
                     context: &plugin_req_state.context,
@@ -602,6 +631,17 @@ impl SubgraphExecutorMap {
           "subgraph execution completed"
         );
 
+        // an executor's own answer may have no body either (a custom one built from `data`)
+        if unparsed && (write_back || execution_result.bytes.is_none()) {
+            // read without the custom scalars' paths (big numbers as floats): a body the hooks
+            // left as read goes on as it came
+            // ponytail: a hook that changes anything gets the whole body written back, rounded
+            let body = execution_result.body();
+            execution_result = match original.filter(|_| body == read_as) {
+                Some(original) => execution_result.with_body(original),
+                None => execution_result.with_body(body.into()),
+            };
+        }
         Ok(execution_result)
     }
 
@@ -617,7 +657,7 @@ impl SubgraphExecutorMap {
         let endpoint_str = self.resolve_endpoint(subgraph_name, client_request)?;
         let executor = self.get_or_create_subscription_executor(subgraph_name, &endpoint_str)?;
         let timeout = self.resolve_subgraph_timeout(subgraph_name, client_request)?;
-        debug!(target: targets::EXECUTOR, operation = execution_request.query, dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "subscribing subgraph request");
+        debug!(target: targets::EXECUTOR, operation = %execution_request.query(), dedupe = execution_request.dedupe, subgraph = subgraph_name, executor = executor.executor_name(), "subscribing subgraph request");
         summary::record(|s| s.record_subgraph(subgraph_name));
         let call_started_at = Instant::now();
 

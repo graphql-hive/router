@@ -21,71 +21,42 @@ fn requires_circular_1() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            feed {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "b") {
-            {
-              ... on Post {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                author {
-                  __typename
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@.author") {
-          Fetch(service: "a") {
-            {
-              ... on Author {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Author {
-                yearsOfExperience
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "b") {
-            {
-              ... on Post {
-                __typename
-                author {
-                  yearsOfExperience
-                }
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                byNovice
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [1]
+      [3] b               [0], [1], [2]
+
+    [0] a
+      out
+        { feed { __typename id } }
+
+    [1] b   after [0]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post { author { __typename id } }
+
+    [2] a   after [1]
+      merge
+        feed.@.author
+      in
+        ... on Author { __typename id }
+      out
+        ... on Author { yearsOfExperience }
+
+    [3] b   after [0], [1], [2]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id author { yearsOfExperience } }
+      out
+        ... on Post { byNovice }
+    ");
 
     Ok(())
 }
@@ -107,87 +78,51 @@ fn requires_circular_2() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            feed {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "b") {
-            {
-              ... on Post {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                author {
-                  __typename
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@.author") {
-          Fetch(service: "a") {
-            {
-              ... on Author {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Author {
-                yearsOfExperience
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "b") {
-            {
-              ... on Post {
-                __typename
-                author {
-                  yearsOfExperience
-                }
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                byNovice
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "a") {
-            {
-              ... on Post {
-                __typename
-                byNovice
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                byExpert
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [1]
+      [3] b               [0], [1], [2]
+      [4] a               [0], [3]
+
+    [0] a
+      out
+        { feed { __typename id } }
+
+    [1] b   after [0]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post { author { __typename id } }
+
+    [2] a   after [1]
+      merge
+        feed.@.author
+      in
+        ... on Author { __typename id }
+      out
+        ... on Author { yearsOfExperience }
+
+    [3] b   after [0], [1], [2]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id author { yearsOfExperience } }
+      out
+        ... on Post { byNovice }
+
+    [4] a   after [0], [3]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id byNovice }
+      out
+        ... on Post { byExpert }
+    ");
 
     Ok(())
 }

@@ -1,14 +1,17 @@
 use std::sync::Arc;
 
-use graphql_tools::static_graphql::query::Document;
 use ntex::http::Response;
 
 use crate::executor::{
+    execution::plan::VariablesMap,
     hooks::on_graphql_params::GraphQLParams,
+    hooks::on_supergraph_load::SupergraphSnapshot,
+    operation_view::OperationView,
     plugin_context::{PluginContext, RouterHttpRequest},
     plugin_trait::{CacheHint, EndHookPayload, EndHookResult, StartHookPayload, StartHookResult},
     request_context::RequestContextPluginApi,
 };
+use crate::query_planner::planner::doc::Parsed;
 
 type RequestContextApi = RequestContextPluginApi<super::OnGraphqlParse>;
 
@@ -48,15 +51,32 @@ pub type OnGraphQLParseHookResult<'exec> = StartHookResult<
 >;
 
 pub struct OnGraphQLParseEndHookPayload {
-    /// Parsed GraphQL document from the query string in the GraphQL parameters.
-    /// It contains the Abstract Syntax Tree (AST) representation of the GraphQL query, mutation, or subscription
-    /// sent by the client in the request body.
-    pub document: Arc<Document>,
+    /// The client's document, read through [`operation`](OnGraphQLParseEndHookPayload::operation)
+    pub(crate) parsed: Arc<Parsed>,
     /// The cache hint for the parsed GraphQL document.
     /// - If this is `CacheHint::Hit`, it means the parsing process didn't happen because the result was retrieved from the cache.
     /// - If this is `CacheHint::Miss`, it means the parsing process happened and the result was not retrieved from the cache.
     pub cache_hint: CacheHint,
     pub request_context: RequestContextApi,
+    /// the schema the operation view reads types from
+    pub(crate) supergraph: SupergraphSnapshot,
+    pub(crate) operation_name: Option<String>,
+    pub(crate) variables: VariablesMap,
+}
+
+impl OnGraphQLParseEndHookPayload {
+    /// The operation the request's `operationName` picks, as the client wrote it: its fragments
+    /// followed, introspection fields included, variables as the request sends them. `None`
+    /// when the document has no such operation. See [`OperationView`].
+    pub fn operation(&self) -> Option<OperationView<'_>> {
+        OperationView::parsed(
+            self.parsed.doc(),
+            self.operation_name.as_deref(),
+            &self.supergraph.schemas().metadata,
+            Some(&self.variables),
+            false,
+        )
+    }
 }
 
 impl EndHookPayload<Response> for OnGraphQLParseEndHookPayload {}

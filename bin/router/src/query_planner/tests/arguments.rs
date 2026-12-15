@@ -26,181 +26,46 @@ fn fed_audit_requires_with_argument_conflict() -> Result<(), Box<dyn Error>> {
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            products {
-              __typename
-              upc
-              name
-              price(currency: "USD")
-              weight
-              _internal_qp_alias_0: price(currency: "EUR")
-              category {
-                averagePrice(currency: "USD")
-              }
-            }
-          }
-        },
-        BatchFetch(service: "a") {
-          {
-            _e0 {
-              paths: [
-                "products.@"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  price
-                  weight
-                  upc
-                  category {
-                    averagePrice
-                  }
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "products.@"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  price: _internal_qp_alias_0
-                  weight
-                  upc
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Product {
-                shippingEstimate
-                isExpensiveCategory
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Product {
-                shippingEstimateEUR
-              }
-            }
-          }
-        },
-      },
-    },
-    "#);
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "b",
-            "operationKind": "query",
-            "operation": "{products{__typename upc name price(currency: \"USD\") weight _internal_qp_alias_0: price(currency: \"EUR\") category{averagePrice(currency: \"USD\")}}}"
-          },
-          {
-            "kind": "BatchFetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "query($__batch_reps_0:[_Any!]!, $__batch_reps_1:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Product{shippingEstimate isExpensiveCategory}} _e1: _entities(representations: $__batch_reps_1){...on Product{shippingEstimateEUR}}}",
-            "entityBatch": {
-              "aliases": [
-                {
-                  "alias": "_e0",
-                  "representationsVariableName": "__batch_reps_0",
-                  "paths": [
-                    [
-                      {
-                        "Field": "products"
-                      },
-                      "@"
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "Product",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "price"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "weight"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "upc"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "category",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "averagePrice"
-                            }
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                },
-                {
-                  "alias": "_e1",
-                  "representationsVariableName": "__batch_reps_1",
-                  "paths": [
-                    [
-                      {
-                        "Field": "products"
-                      },
-                      "@"
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "Product",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "_internal_qp_alias_0",
-                          "alias": "price"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "weight"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "upc"
-                        }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            }
+    [0] b
+      out
+        {
+          products {
+            upc
+            name
+            __typename
+            price_b7a0b5ed: price(currency: "USD")
+            weight
+            price_1486c2a1: price(currency: "EUR")
+            category { averagePrice_b7a0b5ed: averagePrice(currency: "USD") }
           }
-        ]
-      }
-    }
+        }
+
+    [1] a   after [0]
+      alias _e0
+        merge
+          products.@
+        in
+          ... on Product {
+            __typename
+            upc
+            price_b7a0b5ed: price(currency: "USD")
+            weight
+            category { averagePrice_b7a0b5ed: averagePrice(currency: "USD") }
+          }
+        out
+          ... on Product { shippingEstimate isExpensiveCategory }
+      alias _e1
+        merge
+          products.@
+        in
+          ... on Product { __typename upc price_1486c2a1: price(currency: "EUR") weight }
+        out
+          ... on Product { shippingEstimateEUR }
     "#);
 
     Ok(())
@@ -230,201 +95,45 @@ fn requires_arguments_deeply_nested_requires() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "c") {
-          {
-            feed {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "d") {
-            {
-              ... on Post {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                _internal_qp_alias_0: comments(limit: 3) {
-                  __typename
-                  id
-                }
-                comments(limit: 1) {
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@._internal_qp_alias_0.@") {
-          Fetch(service: "c") {
-            {
-              ... on Comment {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Comment {
-                authorId
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "d") {
-            {
-              ... on Post {
-                __typename
-                comments: _internal_qp_alias_0 {
-                  authorId
-                }
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                author {
-                  id
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] c               -
+      [1] d               [0]
+      [2] c               [1]
+      [3] d               [0], [1], [2]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "c",
-            "operationKind": "query",
-            "operation": "{feed{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "feed"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Post{_internal_qp_alias_0: comments(limit: 3){__typename id} comments(limit: 1){id}}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Post",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "feed"
-              },
-              "@",
-              {
-                "Field": "_internal_qp_alias_0"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Comment{authorId}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Comment",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "feed"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Post{author{id}}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Post",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "_internal_qp_alias_0",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "authorId"
-                        }
-                      ],
-                      "alias": "comments"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] c
+      out
+        { feed { __typename id } }
+
+    [1] d   after [0]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post {
+          comments(limit: 1) { id }
+          comments_899b8e08: comments(limit: 3) { __typename id }
+        }
+
+    [2] c   after [1]
+      merge
+        feed.@.comments_899b8e08.@
+      in
+        ... on Comment { __typename id }
+      out
+        ... on Comment { authorId }
+
+    [3] d   after [0], [1], [2]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id comments_899b8e08: comments(limit: 3) { authorId } }
+      out
+        ... on Post { author { id } }
+    ");
 
     Ok(())
 }
@@ -452,204 +161,50 @@ fn requires_arguments_deeply_nested_requires_with_variable() -> Result<(), Box<d
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "c") {
-          {
-            feed {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "d") {
-            {
-              ... on Post {
-                __typename
-                id
-              }
-            } =>
-            ($limit:Int=1) {
-              ... on Post {
-                _internal_qp_alias_0: comments(limit: 3) {
-                  __typename
-                  id
-                }
-                comments(limit: $limit) {
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@._internal_qp_alias_0.@") {
-          Fetch(service: "c") {
-            {
-              ... on Comment {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Comment {
-                authorId
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "d") {
-            {
-              ... on Post {
-                __typename
-                comments: _internal_qp_alias_0 {
-                  authorId
-                }
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                author {
-                  id
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $limit: Int = 1
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "c",
-            "operationKind": "query",
-            "operation": "{feed{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "feed"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "variableUsages": [
-                "limit"
-              ],
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!, $limit:Int=1){_entities(representations: $representations){...on Post{_internal_qp_alias_0: comments(limit: 3){__typename id} comments(limit: $limit){id}}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Post",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "feed"
-              },
-              "@",
-              {
-                "Field": "_internal_qp_alias_0"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Comment{authorId}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Comment",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "feed"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Post{author{id}}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Post",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "_internal_qp_alias_0",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "authorId"
-                        }
-                      ],
-                      "alias": "comments"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    fetches
+      fetch               after
+      [0] c               -
+      [1] d               [0]
+      [2] c               [1]
+      [3] d               [0], [1], [2]
+
+    [0] c
+      out
+        { feed { __typename id } }
+
+    [1] d   after [0]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post {
+          comments(limit: $limit) { id }
+          comments_899b8e08: comments(limit: 3) { __typename id }
+        }
+      vars
+        $limit
+
+    [2] c   after [1]
+      merge
+        feed.@.comments_899b8e08.@
+      in
+        ... on Comment { __typename id }
+      out
+        ... on Comment { authorId }
+
+    [3] d   after [0], [1], [2]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id comments_899b8e08: comments(limit: 3) { authorId } }
+      out
+        ... on Post { author { id } }
+    ");
 
     Ok(())
 }
@@ -688,204 +243,51 @@ fn requires_arguments_deeply_nested_requires_with_variables_and_fragments(
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "c") {
-          {
-            feed {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "d") {
-            {
-              ... on Post {
-                __typename
-                id
-              }
-            } =>
-            ($limit:Int=1) {
-              ... on Post {
-                _internal_qp_alias_0: comments(limit: 3) {
-                  __typename
-                  id
-                }
-                comments(limit: $limit) {
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@._internal_qp_alias_0.@") {
-          Fetch(service: "c") {
-            {
-              ... on Comment {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Comment {
-                authorId
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "d") {
-            {
-              ... on Post {
-                __typename
-                comments: _internal_qp_alias_0 {
-                  authorId
-                }
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                author {
-                  id
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $limit: Int = 1
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "c",
-            "operationKind": "query",
-            "operation": "{feed{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "feed"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "variableUsages": [
-                "limit"
-              ],
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!, $limit:Int=1){_entities(representations: $representations){...on Post{_internal_qp_alias_0: comments(limit: 3){__typename id} comments(limit: $limit){id}}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Post",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "feed"
-              },
-              "@",
-              {
-                "Field": "_internal_qp_alias_0"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "c",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Comment{authorId}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Comment",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "feed"
-              },
-              "@"
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "d",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Post{author{id}}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Post",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "_internal_qp_alias_0",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "authorId"
-                        }
-                      ],
-                      "alias": "comments"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    fetches
+      fetch               after
+      [0] c               -
+      [1] d               [0]
+      [2] c               [1]
+      [3] d               [0], [1], [2]
+
+    [0] c
+      out
+        { feed { ...Foo ...Foo __typename id } }
+        fragment Foo on Post { __typename id }
+
+    [1] d   after [0]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post {
+          comments(limit: $limit) { id }
+          comments_899b8e08: comments(limit: 3) { __typename id }
+        }
+      vars
+        $limit
+
+    [2] c   after [1]
+      merge
+        feed.@.comments_899b8e08.@
+      in
+        ... on Comment { __typename id }
+      out
+        ... on Comment { authorId }
+
+    [3] d   after [0], [1], [2]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id comments_899b8e08: comments(limit: 3) { authorId } }
+      out
+        ... on Post { author { id } }
+    ");
 
     Ok(())
 }
@@ -912,196 +314,41 @@ fn multiple_requires_with_args_that_conflicts() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            test {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "test") {
-          Fetch(service: "b") {
-            {
-              ... on Test {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Test {
-                otherField(arg: 2)
-                _internal_qp_alias_0: otherField(arg: 3)
-              }
-            }
-          },
-        },
-        BatchFetch(service: "a") {
-          {
-            _e0 {
-              paths: [
-                "test"
-              ]
-              {
-                ... on Test {
-                  __typename
-                  otherField: _internal_qp_alias_0
-                  id
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "test"
-              ]
-              {
-                ... on Test {
-                  __typename
-                  otherField
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Test {
-                anotherWithRequiresAndArgs
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Test {
-                fieldWithRequiresAndArgs
-              }
-            }
-          }
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [0], [1]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "{test{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "test"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Test{otherField(arg: 2) _internal_qp_alias_0: otherField(arg: 3)}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Test",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "BatchFetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "query($__batch_reps_0:[_Any!]!, $__batch_reps_1:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Test{anotherWithRequiresAndArgs}} _e1: _entities(representations: $__batch_reps_1){...on Test{fieldWithRequiresAndArgs}}}",
-            "entityBatch": {
-              "aliases": [
-                {
-                  "alias": "_e0",
-                  "representationsVariableName": "__batch_reps_0",
-                  "paths": [
-                    [
-                      {
-                        "Field": "test"
-                      }
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "Test",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "_internal_qp_alias_0",
-                          "alias": "otherField"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "id"
-                        }
-                      ]
-                    }
-                  ]
-                },
-                {
-                  "alias": "_e1",
-                  "representationsVariableName": "__batch_reps_1",
-                  "paths": [
-                    [
-                      {
-                        "Field": "test"
-                      }
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "Test",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "otherField"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "id"
-                        }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] a
+      out
+        { test { id __typename } }
+
+    [1] b   after [0]
+      merge
+        test
+      in
+        ... on Test { __typename id }
+      out
+        ... on Test { otherField_076eb7dc: otherField(arg: 2) otherField_e36c4099: otherField(arg: 3) }
+
+    [2] a   after [0], [1]
+      alias _e0
+        merge
+          test
+        in
+          ... on Test { __typename id otherField_076eb7dc: otherField(arg: 2) }
+        out
+          ... on Test { fieldWithRequiresAndArgs }
+      alias _e1
+        merge
+          test
+        in
+          ... on Test { __typename id otherField_e36c4099: otherField(arg: 3) }
+        out
+          ... on Test { anotherWithRequiresAndArgs }
+    ");
 
     Ok(())
 }
@@ -1129,198 +376,45 @@ fn multiple_plain_field_and_requires_with_args_that_conflicts() -> Result<(), Bo
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            test {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "test") {
-          Fetch(service: "b") {
-            {
-              ... on Test {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Test {
-                otherField(arg: 1)
-                _internal_qp_alias_0: otherField(arg: 2)
-                _internal_qp_alias_1: otherField(arg: 3)
-              }
-            }
-          },
-        },
-        BatchFetch(service: "a") {
-          {
-            _e0 {
-              paths: [
-                "test"
-              ]
-              {
-                ... on Test {
-                  __typename
-                  otherField: _internal_qp_alias_0
-                  id
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "test"
-              ]
-              {
-                ... on Test {
-                  __typename
-                  otherField: _internal_qp_alias_1
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Test {
-                fieldWithRequiresAndArgs
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Test {
-                anotherWithRequiresAndArgs
-              }
-            }
-          }
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [0], [1]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "{test{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "test"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Test{otherField(arg: 1) _internal_qp_alias_0: otherField(arg: 2) _internal_qp_alias_1: otherField(arg: 3)}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Test",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "BatchFetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "query($__batch_reps_0:[_Any!]!, $__batch_reps_1:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Test{fieldWithRequiresAndArgs}} _e1: _entities(representations: $__batch_reps_1){...on Test{anotherWithRequiresAndArgs}}}",
-            "entityBatch": {
-              "aliases": [
-                {
-                  "alias": "_e0",
-                  "representationsVariableName": "__batch_reps_0",
-                  "paths": [
-                    [
-                      {
-                        "Field": "test"
-                      }
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "Test",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "_internal_qp_alias_0",
-                          "alias": "otherField"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "id"
-                        }
-                      ]
-                    }
-                  ]
-                },
-                {
-                  "alias": "_e1",
-                  "representationsVariableName": "__batch_reps_1",
-                  "paths": [
-                    [
-                      {
-                        "Field": "test"
-                      }
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "Test",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "_internal_qp_alias_1",
-                          "alias": "otherField"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "id"
-                        }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] a
+      out
+        { test { id __typename } }
+
+    [1] b   after [0]
+      merge
+        test
+      in
+        ... on Test { __typename id }
+      out
+        ... on Test {
+          otherField(arg: 1)
+          otherField_076eb7dc: otherField(arg: 2)
+          otherField_e36c4099: otherField(arg: 3)
+        }
+
+    [2] a   after [0], [1]
+      alias _e0
+        merge
+          test
+        in
+          ... on Test { __typename id otherField_076eb7dc: otherField(arg: 2) }
+        out
+          ... on Test { fieldWithRequiresAndArgs }
+      alias _e1
+        merge
+          test
+        in
+          ... on Test { __typename id otherField_e36c4099: otherField(arg: 3) }
+        out
+          ... on Test { anotherWithRequiresAndArgs }
+    ");
 
     Ok(())
 }
@@ -1347,132 +441,33 @@ fn multiple_plain_field_and_requires_with_args_that_does_not_conflicts_should_me
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            test {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "test") {
-          Fetch(service: "b") {
-            {
-              ... on Test {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Test {
-                otherField(arg: 2)
-              }
-            }
-          },
-        },
-        Flatten(path: "test") {
-          Fetch(service: "a") {
-            {
-              ... on Test {
-                __typename
-                otherField
-                id
-              }
-            } =>
-            {
-              ... on Test {
-                fieldWithRequiresAndArgs
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [0], [1]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "{test{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "test"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Test{otherField(arg: 2)}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Test",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "test"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Test{fieldWithRequiresAndArgs}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Test",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "otherField"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] a
+      out
+        { test { id __typename } }
+
+    [1] b   after [0]
+      merge
+        test
+      in
+        ... on Test { __typename id }
+      out
+        ... on Test { otherField(arg: 2) otherField_076eb7dc: otherField(arg: 2) }
+
+    [2] a   after [0], [1]
+      merge
+        test
+      in
+        ... on Test { __typename id otherField_076eb7dc: otherField(arg: 2) }
+      out
+        ... on Test { fieldWithRequiresAndArgs }
+    ");
 
     Ok(())
 }
@@ -1494,132 +489,33 @@ fn simple_requires_arguments() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            test {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "test") {
-          Fetch(service: "b") {
-            {
-              ... on Test {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Test {
-                otherField(arg: 2)
-              }
-            }
-          },
-        },
-        Flatten(path: "test") {
-          Fetch(service: "a") {
-            {
-              ... on Test {
-                __typename
-                otherField
-                id
-              }
-            } =>
-            {
-              ... on Test {
-                fieldWithRequiresAndArgs
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [0], [1]
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "a",
-            "operationKind": "query",
-            "operation": "{test{__typename id}}"
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "test"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "b",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Test{otherField(arg: 2)}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Test",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "Flatten",
-            "path": [
-              {
-                "Field": "test"
-              }
-            ],
-            "node": {
-              "kind": "Fetch",
-              "serviceName": "a",
-              "operationKind": "query",
-              "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Test{fieldWithRequiresAndArgs}}}",
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Test",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "otherField"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
-    "#);
+    [0] a
+      out
+        { test { id __typename } }
+
+    [1] b   after [0]
+      merge
+        test
+      in
+        ... on Test { __typename id }
+      out
+        ... on Test { otherField_076eb7dc: otherField(arg: 2) }
+
+    [2] a   after [0], [1]
+      merge
+        test
+      in
+        ... on Test { __typename id otherField_076eb7dc: otherField(arg: 2) }
+      out
+        ... on Test { fieldWithRequiresAndArgs }
+    ");
 
     Ok(())
 }
@@ -1642,73 +538,42 @@ fn requires_with_arguments() -> Result<(), Box<dyn Error>> {
         document,
     )?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "a") {
-          {
-            feed {
-              __typename
-              id
-            }
-          }
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "b") {
-            {
-              ... on Post {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                comments(limit: 3) {
-                  __typename
-                  id
-                }
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@.comments.@") {
-          Fetch(service: "a") {
-            {
-              ... on Comment {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Comment {
-                somethingElse
-              }
-            }
-          },
-        },
-        Flatten(path: "feed.@") {
-          Fetch(service: "b") {
-            {
-              ... on Post {
-                __typename
-                comments {
-                  somethingElse
-                }
-                id
-              }
-            } =>
-            {
-              ... on Post {
-                author {
-                  id
-                }
-              }
-            }
-          },
-        },
-      },
-    },
-    "#);
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    fetches
+      fetch               after
+      [0] a               -
+      [1] b               [0]
+      [2] a               [1]
+      [3] b               [0], [1], [2]
+
+    [0] a
+      out
+        { feed { __typename id } }
+
+    [1] b   after [0]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id }
+      out
+        ... on Post { comments_899b8e08: comments(limit: 3) { __typename id } }
+
+    [2] a   after [1]
+      merge
+        feed.@.comments_899b8e08.@
+      in
+        ... on Comment { __typename id }
+      out
+        ... on Comment { somethingElse }
+
+    [3] b   after [0], [1], [2]
+      merge
+        feed.@
+      in
+        ... on Post { __typename id comments_899b8e08: comments(limit: 3) { somethingElse } }
+      out
+        ... on Post { author { id } }
+    ");
 
     Ok(())
 }
@@ -1738,36 +603,20 @@ fn arguments_in_different_levels() -> Result<(), Box<dyn Error>> {
         build_query_plan_with_defaults("fixture/spotify-supergraph.graphql", document)?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "spotify") {
+    fetches
+      fetch               after
+      [0] spotify         -
+
+    [0] spotify
+      out
         {
           album(id: "5") {
             albumType
             name
             genres
-            tracks(limit: 5, offset: 10) {
-              edges {
-                node {
-                  name
-                }
-              }
-            }
+            tracks(limit: 5, offset: 10) { edges { node { name } } }
           }
         }
-      },
-    },
-    "#);
-
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "spotify",
-        "operationKind": "query",
-        "operation": "{album(id: \"5\"){albumType name genres tracks(limit: 5, offset: 10){edges{node{name}}}}}"
-      }
-    }
     "#);
 
     Ok(())
@@ -1797,41 +646,28 @@ fn arguments_and_variables() -> Result<(), Box<dyn Error>> {
     let query_plan =
         build_query_plan_with_defaults("fixture/spotify-supergraph.graphql", document)?;
 
-    insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Fetch(service: "spotify") {
-        query ($id:ID!,$limit:Int) {
+    insta::assert_snapshot!(format!("{}", query_plan), @r"
+    variables
+      $id: ID!, $limit: Int
+
+    fetches
+      fetch               after
+      [0] spotify         -
+
+    [0] spotify
+      out
+        {
           album(id: $id) {
             albumType
             name
             genres
-            tracks(limit: $limit, offset: 10) {
-              edges {
-                node {
-                  name
-                }
-              }
-            }
+            tracks(limit: $limit, offset: 10) { edges { node { name } } }
           }
         }
-      },
-    },
-    "#);
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Fetch",
-        "serviceName": "spotify",
-        "variableUsages": [
-          "id",
-          "limit"
-        ],
-        "operationKind": "query",
-        "operation": "query($id:ID!, $limit:Int){album(id: $id){albumType name genres tracks(limit: $limit, offset: 10){edges{node{name}}}}}"
-      }
-    }
-    "#);
+      vars
+        $id, $limit
+    ");
+
     Ok(())
 }
 
@@ -1867,101 +703,47 @@ fn arguments_with_aliases() -> Result<(), Box<dyn Error>> {
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "d") {
-          {
-            firstProduct: productFromD(id: "1") {
-              ...a
-            }
-            secondProduct: productFromD(id: "2") {
-              ...a
-            }
-          }
-          fragment a on Product {
-            __typename
-            id
-            name
-          }
-        },
-        Parallel {
-          BatchFetch(service: "a") {
-            {
-              _e0 {
-                paths: [
-                  "secondProduct"
-                  "firstProduct"
-                ]
-                {
-                  ... on Product {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-            {
-              _e0: _entities(representations: $__batch_reps_0) {
-                ... on Product {
-                  category {
-                    details
-                  }
-                }
-              }
-            }
-          },
-          BatchFetch(service: "b") {
-            {
-              _e0 {
-                paths: [
-                  "secondProduct"
-                  "firstProduct"
-                ]
-                {
-                  ... on Product {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-            {
-              _e0: _entities(representations: $__batch_reps_0) {
-                ... on Product {
-                  category {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-          },
-        },
-        BatchFetch(service: "c") {
-          {
-            _e0 {
-              paths: [
-                "secondProduct.category"
-                "firstProduct.category"
-              ]
-              {
-                ... on Category {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Category {
-                name
-              }
-            }
-          }
-        },
-      },
-    },
+    fetches
+      fetch               after
+      [0] d               -
+      [1] a               [0]
+      [2] b               [0]
+      [3] c               [2]
+
+    [0] d
+      out
+        {
+          firstProduct: productFromD(id: "1") { ..._s2 }
+          secondProduct: productFromD(id: "2") { ..._s2 }
+        }
+        fragment _s2 on Product { id name __typename }
+
+    [1] a   after [0]
+      merge
+        firstProduct
+        secondProduct
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { category { details } }
+
+    [2] b   after [0]
+      merge
+        firstProduct
+        secondProduct
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { category { id __typename } }
+
+    [3] c   after [2]
+      merge
+        firstProduct.category
+        secondProduct.category
+      in
+        ... on Category { __typename id }
+      out
+        ... on Category { name }
     "#);
     Ok(())
 }
@@ -1998,258 +780,52 @@ fn arguments_variables_mixed() -> Result<(), Box<dyn Error>> {
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "d") {
-          query ($secondProductId:ID!) {
-            firstProduct: productFromD(id: "1") {
-              ...a
-            }
-            secondProduct: productFromD(id: $secondProductId) {
-              ...a
-            }
-          }
-          fragment a on Product {
-            __typename
-            id
-            name
-          }
-        },
-        Parallel {
-          BatchFetch(service: "a") {
-            {
-              _e0 {
-                paths: [
-                  "secondProduct"
-                  "firstProduct"
-                ]
-                {
-                  ... on Product {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-            {
-              _e0: _entities(representations: $__batch_reps_0) {
-                ... on Product {
-                  category {
-                    details
-                  }
-                }
-              }
-            }
-          },
-          BatchFetch(service: "b") {
-            {
-              _e0 {
-                paths: [
-                  "secondProduct"
-                  "firstProduct"
-                ]
-                {
-                  ... on Product {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-            {
-              _e0: _entities(representations: $__batch_reps_0) {
-                ... on Product {
-                  category {
-                    __typename
-                    id
-                  }
-                }
-              }
-            }
-          },
-        },
-        BatchFetch(service: "c") {
-          {
-            _e0 {
-              paths: [
-                "secondProduct.category"
-                "firstProduct.category"
-              ]
-              {
-                ... on Category {
-                  __typename
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Category {
-                name
-              }
-            }
-          }
-        },
-      },
-    },
-    "#);
+    variables
+      $secondProductId: ID!
 
-    insta::assert_snapshot!(format!("{}", sonic_rs::to_string_pretty(&query_plan).unwrap_or_default()), @r#"
-    {
-      "kind": "QueryPlan",
-      "node": {
-        "kind": "Sequence",
-        "nodes": [
-          {
-            "kind": "Fetch",
-            "serviceName": "d",
-            "variableUsages": [
-              "secondProductId"
-            ],
-            "operationKind": "query",
-            "operation": "query($secondProductId:ID!){firstProduct: productFromD(id: \"1\"){...a} secondProduct: productFromD(id: $secondProductId){...a}}\n\nfragment a on Product {__typename id name}\n"
-          },
-          {
-            "kind": "Parallel",
-            "nodes": [
-              {
-                "kind": "BatchFetch",
-                "serviceName": "a",
-                "operationKind": "query",
-                "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Product{category{details}}}}",
-                "entityBatch": {
-                  "aliases": [
-                    {
-                      "alias": "_e0",
-                      "representationsVariableName": "__batch_reps_0",
-                      "paths": [
-                        [
-                          {
-                            "Field": "secondProduct"
-                          }
-                        ],
-                        [
-                          {
-                            "Field": "firstProduct"
-                          }
-                        ]
-                      ],
-                      "requires": [
-                        {
-                          "kind": "InlineFragment",
-                          "typeCondition": "Product",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "__typename"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "id"
-                            }
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                }
-              },
-              {
-                "kind": "BatchFetch",
-                "serviceName": "b",
-                "operationKind": "query",
-                "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Product{category{__typename id}}}}",
-                "entityBatch": {
-                  "aliases": [
-                    {
-                      "alias": "_e0",
-                      "representationsVariableName": "__batch_reps_0",
-                      "paths": [
-                        [
-                          {
-                            "Field": "secondProduct"
-                          }
-                        ],
-                        [
-                          {
-                            "Field": "firstProduct"
-                          }
-                        ]
-                      ],
-                      "requires": [
-                        {
-                          "kind": "InlineFragment",
-                          "typeCondition": "Product",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "__typename"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "id"
-                            }
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                }
-              }
-            ]
-          },
-          {
-            "kind": "BatchFetch",
-            "serviceName": "c",
-            "operationKind": "query",
-            "operation": "query($__batch_reps_0:[_Any!]!){_e0: _entities(representations: $__batch_reps_0){...on Category{name}}}",
-            "entityBatch": {
-              "aliases": [
-                {
-                  "alias": "_e0",
-                  "representationsVariableName": "__batch_reps_0",
-                  "paths": [
-                    [
-                      {
-                        "Field": "secondProduct"
-                      },
-                      {
-                        "Field": "category"
-                      }
-                    ],
-                    [
-                      {
-                        "Field": "firstProduct"
-                      },
-                      {
-                        "Field": "category"
-                      }
-                    ]
-                  ],
-                  "requires": [
-                    {
-                      "kind": "InlineFragment",
-                      "typeCondition": "Category",
-                      "selections": [
-                        {
-                          "kind": "Field",
-                          "name": "__typename"
-                        },
-                        {
-                          "kind": "Field",
-                          "name": "id"
-                        }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        ]
-      }
-    }
+    fetches
+      fetch               after
+      [0] d               -
+      [1] a               [0]
+      [2] b               [0]
+      [3] c               [2]
+
+    [0] d
+      out
+        {
+          firstProduct: productFromD(id: "1") { ..._s2 }
+          secondProduct: productFromD(id: $secondProductId) { ..._s2 }
+        }
+        fragment _s2 on Product { id name __typename }
+      vars
+        $secondProductId
+
+    [1] a   after [0]
+      merge
+        firstProduct
+        secondProduct
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { category { details } }
+
+    [2] b   after [0]
+      merge
+        firstProduct
+        secondProduct
+      in
+        ... on Product { __typename id }
+      out
+        ... on Product { category { id __typename } }
+
+    [3] c   after [2]
+      merge
+        firstProduct.category
+        secondProduct.category
+      in
+        ... on Category { __typename id }
+      out
+        ... on Category { name }
     "#);
 
     Ok(())
@@ -2285,78 +861,46 @@ fn requires_with_argument_conflict_after_entity_hop() -> Result<(), Box<dyn Erro
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "users") {
-          {
-            user {
-              __typename
-              id
-            }
+    fetches
+      fetch               after
+      [0] users           -
+      [1] orders          [0]
+      [2] catalog         [1]
+
+    [0] users
+      out
+        { user { __typename id } }
+
+    [1] orders   after [0]
+      merge
+        user
+      in
+        ... on User { __typename id }
+      out
+        ... on User {
+          orders {
+            __typename
+            id
+            price_b7a0b5ed: price(currency: "USD")
+            price_1486c2a1: price(currency: "EUR")
           }
-        },
-        Flatten(path: "user") {
-          Fetch(service: "orders") {
-            {
-              ... on User {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on User {
-                orders {
-                  __typename
-                  id
-                  price(currency: "USD")
-                  _internal_qp_alias_0: price(currency: "EUR")
-                }
-              }
-            }
-          },
-        },
-        BatchFetch(service: "catalog") {
-          {
-            _e0 {
-              paths: [
-                "user.orders.@"
-              ]
-              {
-                ... on Order {
-                  __typename
-                  price
-                  id
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "user.orders.@"
-              ]
-              {
-                ... on Order {
-                  __typename
-                  price: _internal_qp_alias_0
-                  id
-                }
-              }
-            }
-          }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Order {
-                usd
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Order {
-                eur
-              }
-            }
-          }
-        },
-      },
-    },
+        }
+
+    [2] catalog   after [1]
+      alias _e0
+        merge
+          user.orders.@
+        in
+          ... on Order { __typename id price_b7a0b5ed: price(currency: "USD") }
+        out
+          ... on Order { usd }
+      alias _e1
+        merge
+          user.orders.@
+        in
+          ... on Order { __typename id price_1486c2a1: price(currency: "EUR") }
+        out
+          ... on Order { eur }
     "#);
 
     Ok(())
@@ -2388,69 +932,48 @@ fn requires_with_nested_argument_conflict() -> Result<(), Box<dyn Error>> {
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            products {
-              __typename
-              upc
-              usdAverage: category {
-                averagePrice(currency: "USD")
-              }
-              category {
-                averagePrice(currency: "USD")
-                _internal_qp_alias_0: averagePrice(currency: "EUR")
-              }
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        {
+          products {
+            upc
+            usdAverage: category { averagePrice(currency: "USD") }
+            __typename
+            category {
+              averagePrice_b7a0b5ed: averagePrice(currency: "USD")
+              averagePrice_1486c2a1: averagePrice(currency: "EUR")
             }
           }
-        },
-        BatchFetch(service: "a") {
-          {
-            _e0 {
-              paths: [
-                "products.@"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  category {
-                    averagePrice
-                  }
-                  upc
-                }
-              }
-            }
-            _e1 {
-              paths: [
-                "products.@"
-              ]
-              {
-                ... on Product {
-                  __typename
-                  category {
-                    averagePrice: _internal_qp_alias_0
-                  }
-                  upc
-                }
-              }
-            }
+        }
+
+    [1] a   after [0]
+      alias _e0
+        merge
+          products.@
+        in
+          ... on Product {
+            __typename
+            upc
+            category { averagePrice_b7a0b5ed: averagePrice(currency: "USD") }
           }
-          {
-            _e0: _entities(representations: $__batch_reps_0) {
-              ... on Product {
-                expensiveUsdCategory
-              }
-            }
-            _e1: _entities(representations: $__batch_reps_1) {
-              ... on Product {
-                expensiveEurCategory
-              }
-            }
+        out
+          ... on Product { expensiveUsdCategory }
+      alias _e1
+        merge
+          products.@
+        in
+          ... on Product {
+            __typename
+            upc
+            category { averagePrice_1486c2a1: averagePrice(currency: "EUR") }
           }
-        },
-      },
-    },
+        out
+          ... on Product { expensiveEurCategory }
     "#);
 
     Ok(())
@@ -2477,40 +1000,29 @@ fn requires_with_same_nested_arguments_share_a_call() -> Result<(), Box<dyn Erro
     )?;
 
     insta::assert_snapshot!(format!("{}", query_plan), @r#"
-    QueryPlan {
-      Sequence {
-        Fetch(service: "b") {
-          {
-            products {
-              __typename
-              upc
-              category {
-                averagePrice(currency: "USD")
-              }
-            }
-          }
-        },
-        Flatten(path: "products.@") {
-          Fetch(service: "a") {
-            {
-              ... on Product {
-                __typename
-                category {
-                  averagePrice
-                }
-                upc
-              }
-            } =>
-            {
-              ... on Product {
-                expensiveUsdCategory
-                cheapUsdCategory
-              }
-            }
-          },
-        },
-      },
-    },
+    fetches
+      fetch               after
+      [0] b               -
+      [1] a               [0]
+
+    [0] b
+      out
+        {
+          products { __typename upc category { averagePrice_b7a0b5ed: averagePrice(currency: "USD") } }
+        }
+
+    [1] a   after [0]
+      merge
+        products.@
+      in
+        ... on Product {
+          __typename
+          upc
+          category { averagePrice_b7a0b5ed: averagePrice(currency: "USD") }
+          category { averagePrice_b7a0b5ed: averagePrice(currency: "USD") }
+        }
+      out
+        ... on Product { expensiveUsdCategory cheapUsdCategory }
     "#);
 
     Ok(())

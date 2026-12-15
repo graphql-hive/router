@@ -1,18 +1,16 @@
 #![deny(clippy::all)]
 
 mod query_plan;
-use hive_router::executor::introspection::schema::{SchemaMetadata, SchemaWithMetadata};
-use hive_router::query_planner::graph::PERCENTAGE_SCALE_FACTOR;
-use hive_router::query_planner::planner::{Planner, QueryPlannerOptions};
+use hive_router::query_planner::federation_spec::join_field::PERCENTAGE_SCALE_FACTOR;
 use hive_router::query_planner::utils::cancellation::CancellationToken;
-use hive_router::query_planner::utils::parsing::safe_parse_schema;
+use hive_router::schemas::{LoadedSchemas, SchemaOptions};
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::query_plan::{QueryPlanError, QueryPlanTask};
+use crate::query_plan::{Planner, QueryPlanTask};
 
 /// How the planner plans, like the router's planner options from its config. Every option is
 /// off or unlimited when missing.
@@ -29,17 +27,17 @@ pub struct JsQueryPlannerOptions {
     pub subgraph_max_aliases_per_request: Option<HashMap<String, f64>>,
     /// Folds matching object type fragments into an interface fragment even when that interface
     /// isn't the field's type, like the router's
-    /// `query_planner.experimental_abstract_type_folding`. Only the subgraph operations change.
+    /// `query_planner.experimental_abstract_type_folding`.
     pub experimental_abstract_type_folding: Option<bool>,
-    /// Finds where entity fetches in queries can reuse data in the response, like the
-    /// router's `traffic_shaping.entity_reuse`. Off by default.
+    /// Finds where entity fetches in queries can copy entities the response already has,
+    /// like the router's `traffic_shaping.entity_reuse`: those fetches and batch aliases get
+    /// `entityReuse`, and wait for the fetches they copy from. Off by default.
     pub entity_reuse: Option<bool>,
 }
 
 #[napi]
 pub struct QueryPlanner {
     planner: Planner,
-    metadata: SchemaMetadata,
     pub consumer_schema: String,
     pub override_labels: Vec<String>,
     pub override_percentages: Vec<f64>,
@@ -53,10 +51,7 @@ pub struct QueryPlanner {
 impl QueryPlanner {
     #[napi(constructor)]
     pub fn new(supergraph_sdl: String, options: Option<JsQueryPlannerOptions>) -> Result<Self> {
-        let parsed_supergraph =
-            safe_parse_schema(&supergraph_sdl).map_err(QueryPlanError::SchemaParse)?;
-
-        // capped at u32 so an emitted `maxContextGroups` above it can only mean no limit
+        // capped at u32 like the router's config
         let alias_limit = |name: &str, value: f64| {
             if value.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&value) {
                 Ok(value as usize)
@@ -67,34 +62,43 @@ impl QueryPlanner {
                 )))
             }
         };
-        let mut planner_options = QueryPlannerOptions::default();
+        let mut max_aliases = None;
+        let mut subgraph_max_aliases = HashMap::new();
+        let mut fold = false;
+        let mut entity_reuse = false;
         if let Some(options) = options {
-            planner_options.experimental_abstract_type_folding =
-                options.experimental_abstract_type_folding.unwrap_or(false);
-            // keep reuse opt-in so executors only get reuse dependencies when they ask for them
-            planner_options.entity_reuse = options.entity_reuse.unwrap_or(false);
-            planner_options.max_aliases_per_request = options
+            fold = options.experimental_abstract_type_folding.unwrap_or(false);
+            entity_reuse = options.entity_reuse.unwrap_or(false);
+            max_aliases = options
                 .max_aliases_per_request
                 .map(|value| alias_limit("maxAliasesPerRequest", value))
                 .transpose()?;
-            planner_options.subgraph_max_aliases_per_request = options
-                .subgraph_max_aliases_per_request
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(subgraph, value)| {
-                    let limit =
-                        alias_limit(&format!("subgraphMaxAliasesPerRequest.{subgraph}"), value)?;
-                    Ok((subgraph, limit))
-                })
-                .collect::<Result<_>>()?;
+            for (subgraph, value) in options.subgraph_max_aliases_per_request.unwrap_or_default() {
+                let limit =
+                    alias_limit(&format!("subgraphMaxAliasesPerRequest.{subgraph}"), value)?;
+                subgraph_max_aliases.insert(subgraph, limit);
+            }
         }
 
-        let planner =
-            Planner::new_from_supergraph(&parsed_supergraph, planner_options).map_err(|err| {
-                napi::Error::from_reason(format!("Failed to create query planner: {}", err))
-            })?;
+        let schemas = LoadedSchemas::new(
+            supergraph_sdl,
+            SchemaOptions {
+                abstract_type_folding: fold,
+                ..Default::default()
+            },
+        )
+        .map_err(|err| {
+            napi::Error::from_reason(format!("Failed to create query planner: {}", err))
+        })?;
+        let planner = Planner {
+            schemas,
+            max_aliases,
+            subgraph_max_aliases,
+            entity_reuse,
+        };
 
-        let consumer_schema = planner.consumer_schema.document.to_string();
+        let metadata = &planner.schemas.get().metadata;
+        let consumer_schema = planner.schemas.get().consumer_schema.sdl().to_string();
         let override_labels = planner
             .supergraph()
             .progressive_overrides
@@ -120,11 +124,10 @@ impl QueryPlanner {
                     .iter()
                     .map(|(type_name, keys)| (type_name.clone(), keys.clone()))
                     .collect();
-                Some((subgraph.clone(), keys))
+                Some((subgraph.to_string(), keys))
             })
             .collect();
 
-        let metadata = planner.consumer_schema.schema_metadata();
         let possible_types = metadata
             .interface_types
             .iter()
@@ -133,16 +136,15 @@ impl QueryPlanner {
                 let mut types: Vec<String> = metadata
                     .get_possible_types(abstract_type)?
                     .iter()
-                    .cloned()
+                    .map(|t| t.to_string())
                     .collect();
                 types.sort_unstable();
-                Some((abstract_type.clone(), types))
+                Some((abstract_type.to_string(), types))
             })
             .collect();
 
         Ok(QueryPlanner {
             planner,
-            metadata,
             consumer_schema,
             override_labels,
             override_percentages,
@@ -180,16 +182,14 @@ impl QueryPlanner {
         operation_name: Option<String>,
         active_labels: HashSet<String>,
         percentage_value: f64,
-    ) -> Result<String> {
-        let cache_key = query_plan::compute_cache_key(
+    ) -> String {
+        query_plan::compute_cache_key(
             &self.planner,
             query.as_str(),
             operation_name.as_deref(),
             active_labels,
             percentage_value,
-        )?;
-
-        Ok(cache_key)
+        )
     }
 
     // queryplan located in query-plan.d.ts and will be merged with index.d.ts on build
@@ -207,7 +207,6 @@ impl QueryPlanner {
         let cancellation_token = create_cancellation_token(&signal);
         let query_plan = query_plan::query_plan(
             &self.planner,
-            &self.metadata,
             query.as_str(),
             operation_name.as_deref(),
             active_labels,
@@ -231,7 +230,6 @@ impl QueryPlanner {
         AsyncTask::with_optional_signal(
             QueryPlanTask {
                 planner: &self.planner,
-                metadata: &self.metadata,
                 query,
                 operation_name,
                 active_labels,

@@ -1,0 +1,375 @@
+//! @defer: which fragments really get deferred and the fetches their fields go to.
+
+use super::*;
+
+impl<'s, 'o> Planner<'s, 'o> {
+    /// Root field `fid` of a `... @defer` fragment in another part's root fetch: planned as
+    /// `fid { ... @defer { … } }`, the field here and what's below it fetched apart where it
+    /// can be keyed. False for a leaf
+    #[cold]
+    #[inline(never)]
+    pub(super) fn defer_below(&mut self, c: SelectionContext, fid: u32) -> bool {
+        let (s, op) = (self.s, self.op);
+        let f = &op.fields[fid as usize];
+        if f.set == NONE || f.name == s.typename || op.masked(fid) {
+            return false;
+        }
+        let Some(fd) = s.field(c.ty, f.name) else {
+            return false;
+        };
+        let Some(node) = self.field_node(c, fid, false) else {
+            return true;
+        };
+        let (path, ty) = self.child_pos(c, fid, fd);
+        let prov = self.child_prov(c, fd);
+        let set = f.set;
+        self.walk_set(
+            SelectionContext {
+                node,
+                ty,
+                path,
+                outer: ty,
+                prov,
+                on: NONE,
+                ..c
+            },
+            set,
+        );
+        true
+    }
+
+    /// `... @defer` (no `if: false`; other directives on it go along) with no other type
+    /// condition at an object position the subgraph can key itself at:
+    /// its fields are fetched again from here, in a deferred block. Anywhere
+    /// else it's planned like any fragment (deferring is only a hint).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn deferrable(&self, c: SelectionContext, dirs: Span) -> bool {
+        let s = self.s;
+        self.is_defer(dirs) && c.ty != s.query && c.ty != s.mutation && c.ty != s.subscription
+    }
+
+    /// `... @defer(if: $v)`: walked once more, not deferred, into the first part on unless `$v`
+    /// (`walk`), and the deferred copy goes on under on unless `!$v`: the same request runs
+    /// whichever way `$v` goes, never both
+    #[cold]
+    #[inline(never)]
+    pub(super) fn defer_if(
+        &mut self,
+        c: SelectionContext,
+        id: u32,
+        dirs: Span,
+        walk: impl Fn(&mut Self, SelectionContext),
+    ) -> SelectionContext {
+        let Some((_, Some(v))) = crate::fast_exec::program::defer_dir(self.op.text(dirs)) else {
+            return c;
+        };
+        self.plan.defer_ifs = true;
+        let atom = |want| cond::Atom { var: v, want };
+        let (off, on) = (
+            self.none_of(vec![atom(true)]),
+            self.none_of(vec![atom(false)]),
+        );
+        let prev = std::mem::replace(&mut self.defer_walk.off, id);
+        let node = self.get_or_append_child(c.node, SelectionKind::NoneOf(off));
+        let conds = self.push_cond((NONE, off), c.conds);
+        walk(self, SelectionContext { node, conds, ..c });
+        self.defer_walk.off = prev;
+        let conds = self.push_cond((NONE, on), c.conds);
+        SelectionContext { conds, ..c }
+    }
+
+    /// `@defer` on it, without `if: false`
+    pub(super) fn is_defer(&self, dirs: Span) -> bool {
+        crate::fast_exec::program::defer_dir(self.op.text(dirs)).is_some()
+    }
+
+    /// Only `@defer` on it, without `if: false`
+    pub(super) fn bare_defer(&self, dirs: Span) -> bool {
+        crate::fast_exec::program::bare_defer(self.op.text(dirs))
+    }
+
+    /// The block of root-level `... @defer` `id`, in the block it's written in
+    #[cold]
+    #[inline(never)]
+    pub(super) fn root_block(&mut self, id: u32) -> u32 {
+        let next = self.plan.defers.len() as u32;
+        let b = *self.defer_walk.ids.entry((id, 0)).or_insert(next);
+        if b == next {
+            self.plan.defers.push(Defer {
+                inline: id,
+                path: 0,
+                parent: self.defer_walk.cur,
+            });
+        }
+        b
+    }
+
+    /// The root fetch for root field `fid` in the current root-level block, and whether it's
+    /// the primary part's: that one only when it has this very field already (anything new in
+    /// it would hold the first part back), else one per subgraph and block
+    #[cold]
+    #[inline(never)]
+    pub(super) fn defer_root(&mut self, fid: u32, fd: u32) -> (u32, bool) {
+        let b = self.defer_walk.cur;
+        if let Some(f) = self.primary_with(fid) {
+            return (f, true);
+        }
+        let owners = self.s.owners(fd);
+        let pref = owners
+            .iter()
+            .copied()
+            .find(|&g| self.defer_walk.roots.contains_key(&(g, b)))
+            .unwrap_or(owners[0]);
+        let g = self.root_owner(fid, fd, pref);
+        if let Some(&f) = self.defer_walk.roots.get(&(g, b)) {
+            return (f, false);
+        }
+        let f = self.new_fetch(g, NONE, 0, false);
+        self.plan.fetches[f as usize].defer = b;
+        self.defer_walk.roots.insert((g, b), f);
+        (f, false)
+    }
+
+    /// The primary part's root fetch with root field `fid` (same alias, name, arguments and
+    /// directives) right at its root
+    fn primary_with(&self, fid: u32) -> Option<u32> {
+        let sig = self.op.fields[fid as usize].field_signature;
+        self.root_memo.values().copied().find(|&f| {
+            self.plan
+                .children(self.plan.fetches[f as usize].root)
+                .any(|n| {
+                    matches!(self.plan.nodes[n as usize].kind,
+                    SelectionKind::Field(x) if self.op.fields[x as usize].field_signature == sig)
+                })
+        })
+    }
+
+    /// Is a field of a `... @defer` fragment fetched again, apart: when
+    /// this subgraph can key the position, and the primary doesn't have it
+    /// anyway (`stays`). Positions it can't key keep their fields.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn forced(&self, c: SelectionContext, fid: u32, fd: u32) -> bool {
+        c.defer != NONE
+            && !self.stays(c, fid, fd)
+            && !self.has_here(c.node, fid)
+            && self.key_here(c, c.ty, c.sg).is_some()
+    }
+
+    /// Does `node` hold field `fid` already, its whole selection the same (written outside a
+    /// `... @defer` before it)? Then the deferred copy is in the first part anyway.
+    // ponytail: only one written before the fragment; one after it is fetched twice
+    fn has_here(&self, node: u32, fid: u32) -> bool {
+        let full = self.op.fields[fid as usize].subtree_signature;
+        self.plan.children(node).any(|n| {
+            matches!(self.plan.nodes[n as usize].kind,
+                SelectionKind::Field(x) if self.op.fields[x as usize].subtree_signature == full)
+        })
+    }
+
+    /// A spread in a `... @defer` fragment (or deferred itself): its body is
+    /// walked right here, so its fields are fetched apart too. False when
+    /// its condition picks between abstract types (planned as usual).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn defer_spread(&mut self, c: SelectionContext, sid: u32, t: TypeId) -> bool {
+        let set = self.op.frags[self.op.spreads[sid as usize].frag as usize].set;
+        match self.applies(c, t) {
+            Apply::Skip => {}
+            Apply::Plain(_) if t != c.ty => return false,
+            Apply::Plain(_) => self.walk_set(c, set),
+            Apply::Direct(o) => {
+                let node = if o == c.ty {
+                    c.node
+                } else {
+                    self.get_or_append_child(c.node, SelectionKind::On(o))
+                };
+                self.walk_set(
+                    SelectionContext {
+                        node,
+                        ty: o,
+                        outer: o,
+                        ..c
+                    },
+                    set,
+                );
+            }
+            Apply::Split(objs) => {
+                for o in objs {
+                    let node = self.get_or_append_child(c.node, SelectionKind::On(o));
+                    self.walk_set(
+                        SelectionContext {
+                            node,
+                            ty: o,
+                            outer: o,
+                            ..c
+                        },
+                        set,
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    /// A field of a `... @defer` fragment the primary fetch has anyway (a
+    /// field of the key it's fetched again by), or only through @provides
+    /// (fetching it again wouldn't resolve it): selected right here.
+    #[cold]
+    #[inline(never)]
+    fn stays(&self, c: SelectionContext, fid: u32, fd: u32) -> bool {
+        let s = self.s;
+        if !s.owns(fd, c.sg) {
+            return true;
+        }
+        let f = &self.op.fields[fid as usize];
+        if f.set != NONE && self.all_elsewhere(c.sg, s.fields[fd as usize].ret, f.set) {
+            return true;
+        }
+        let Some(k) = self.key_here(c, c.ty, c.sg) else {
+            return false;
+        };
+        f.set == NONE
+            && f.args.0 == f.args.1
+            && s.ty(c.ty).keys[k as usize]
+                .sel
+                .fields
+                .iter()
+                .any(|(n, sub)| *n == f.name && sub.fields.is_empty())
+    }
+
+    /// Is nothing in `set` on object `t` for `sg` but its key? Then the field
+    /// stays for the keys and what's below is fetched in the block anyway.
+    fn all_elsewhere(&self, sg: SubgraphId, t: TypeId, set: u32) -> bool {
+        let s = self.s;
+        if !s.is_object(t) {
+            return false;
+        }
+        let Some(k) = self.key_for(t, sg, sg) else {
+            return false;
+        };
+        let key = &s.ty(t).keys[k as usize].sel;
+        self.op.set(set).iter().all(|sel| {
+            let Sel::Field(fid) = *sel else { return false };
+            let f = &self.op.fields[fid as usize];
+            f.name == s.typename
+                || s.field(t, f.name).is_some_and(|x| !s.owns(x, sg))
+                || (f.set == NONE
+                    && key
+                        .fields
+                        .iter()
+                        .any(|(n, sub)| *n == f.name && sub.fields.is_empty()))
+        })
+    }
+
+    /// The entity fetch for a field of a `... @defer` fragment: in the block
+    /// for that fragment at this path, apart from the fetches outside it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn defer_fetch(&mut self, c: SelectionContext, e: &Escape) -> u32 {
+        let parent = self.plan.fetches[c.fetch as usize].defer;
+        // ponytail: one block per fragment, the same fragment at two paths
+        // shares it; key by (fragment, path of the `... @defer`) if that matters
+        let b = *self
+            .defer_walk
+            .ids
+            .entry((e.defer, 0))
+            .or_insert(self.plan.defers.len() as u32);
+        if b as usize == self.plan.defers.len() {
+            self.plan.defers.push(Defer {
+                inline: e.defer,
+                path: e.rel,
+                parent,
+            });
+        }
+        // fetches made for it (providers of required fields too) go to the block
+        let prev = std::mem::replace(&mut self.defer_walk.cur, b);
+        let f = if e.req {
+            self.requires_fetch(c, e)
+        } else if e.hop {
+            self.hop_fetch(c, e)
+        } else {
+            self.entity_fetch(e.sg, e.rel, c.fetch, false)
+        };
+        self.defer_walk.cur = prev;
+        f
+    }
+
+    /// Does the entity fetch of `c`'s part at `e`'s place have `e`'s field already (written
+    /// outside the `... @defer` too)? Then the deferred copy needs no fetch of its own
+    #[cold]
+    #[inline(never)]
+    pub(super) fn fetched_apart(&mut self, c: SelectionContext, e: &Escape) -> bool {
+        if e.req || e.hop || e.multi || e.conds != NONE {
+            return false;
+        }
+        let path = self.fetch_path(e.rel);
+        let Some(&f) = self.fetch_memo.get(&(e.sg, path, c.fetch)) else {
+            return false;
+        };
+        if self.plan.fetches[f as usize].defer != self.plan.fetches[c.fetch as usize].defer {
+            return false;
+        }
+        let (unit, _) = self.escape_unit(e.field, e.sg, e.ty);
+        let mut n = self.plan.nodes[self.plan.fetches[f as usize].root as usize].first_child;
+        while n != NONE {
+            let node = &self.plan.nodes[n as usize];
+            if matches!(node.kind, SelectionKind::On(t) if t == e.ty) {
+                return self.same_field.contains_key(&(n, unit | 1 << 30));
+            }
+            n = node.next_sibling;
+        }
+        false
+    }
+
+    /// `entity_fetch_v` in the current deferred block, from a fetch outside it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn block_fetch(
+        &mut self,
+        sg: SubgraphId,
+        path: u32,
+        parent: u32,
+        req: bool,
+        v: u32,
+    ) -> u32 {
+        let path = self.fetch_path(path);
+        let key = (self.defer_walk.cur, sg, path, v << 1 | req as u32);
+        if let Some(&f) = self.defer_walk.memo.get(&key) {
+            return f;
+        }
+        let f = self.new_fetch(sg, parent, path, req);
+        self.plan.fetches[f as usize].defer = self.defer_walk.cur;
+        self.defer_walk.memo.insert(key, f);
+        f
+    }
+}
+
+/// The `@defer` walk
+pub(super) struct DeferWalk {
+    /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
+    pub(super) off: u32,
+    /// (inline fragment, plain path) -> block
+    ids: FxMap<(u32, u32), u32>,
+    /// (block, subgraph, path) -> fetch
+    pub(super) memo: FxMap<(u32, SubgraphId, u32, u32), u32>,
+    /// block the entity fetches made right now go to (see `defer_fetch`)
+    pub(super) cur: u32,
+    /// The first root fetch of a root-level `... @defer` block, per subgraph
+    roots: FxMap<(SubgraphId, u32), u32>,
+    pub(super) later: Vec<DeferredRoot>,
+}
+
+impl Default for DeferWalk {
+    fn default() -> Self {
+        DeferWalk {
+            off: NONE,
+            ids: FxMap::default(),
+            memo: FxMap::default(),
+            cur: NONE,
+            roots: FxMap::default(),
+            later: Vec::new(),
+        }
+    }
+}

@@ -1,136 +1,73 @@
-pub(crate) mod prune_inacessible;
-pub(crate) mod strip_schema_internals;
+pub(crate) mod build;
 
-use std::{
-    hash::{Hash as _, Hasher},
-    sync::Arc,
-};
+use crate::query_planner::planner::lex::FxMap;
+use crate::sdl::{self, Def, Document, TypeDef};
 
-use graphql_tools::static_graphql::schema::{Definition, Document, TypeDefinition};
-use prune_inacessible::PruneInaccessible;
-use strip_schema_internals::StripSchemaInternals;
-
-#[derive(Debug)]
-pub struct ConsumerSchema {
-    pub document: Arc<Document>,
+/// The schema clients see, read off the supergraph's text
+pub struct ConsumerSchema<'s> {
+    /// Same supergraph text and options, same hash: tells schemas apart in caches
     pub hash: u64,
+    sdl: Document<'s>,
+    /// type name -> its definition's index in `sdl.defs`, the first definition of a name
+    type_index: FxMap<&'s str, usize>,
 }
 
-impl From<Arc<Document>> for ConsumerSchema {
-    fn from(document: Arc<Document>) -> Self {
-        let hash = {
-            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-            document.hash(&mut hasher);
-            hasher.finish()
-        };
-        Self { document, hash }
+impl std::fmt::Debug for ConsumerSchema<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumerSchema")
+            .field("hash", &self.hash)
+            .finish()
     }
 }
 
-impl ConsumerSchema {
-    /// `defer` adds the `@defer` directive, so operations that use it pass validation
-    /// and introspection shows it.
-    pub fn new_from_supergraph(supergraph: &Document, defer: bool) -> Self {
-        let document: Arc<Document> = Self::create_consumer_schema(supergraph, defer).into();
-        document.into()
+impl<'s> ConsumerSchema<'s> {
+    /// `text` is the supergraph's SDL. `defer` adds the `@defer` directive, so operations that
+    /// use it pass validation and introspection shows it.
+    pub fn new(text: &'s str, defer: bool) -> Result<Self, String> {
+        Ok(Self::from_supergraph(text, &sdl::parse(text)?, defer))
     }
 
-    fn create_consumer_schema(supergraph: &Document, defer: bool) -> Document {
-        let mut result = PruneInaccessible::prune(supergraph);
-        result = StripSchemaInternals::strip_schema_internals(&result);
-        // Add introspection schema to the consumer schema
-        let introspection_schema = include_str!("introspection_schema.graphql");
-        let mut parsed_introspection_schema =
-            graphql_tools::parser::schema::parse_schema(introspection_schema).unwrap();
-
-        let query_type_name = result
-            .query_type_name()
-            .map(|name| name.to_string())
-            // SAFETY: Supergraph is guaranteed to have a query type, it's one of the validation rules
-            .expect("Query type not found in schema");
-
-        parsed_introspection_schema
-            .definitions
-            .iter_mut()
-            .for_each(|def| {
-                match def {
-                    Definition::TypeDefinition(TypeDefinition::Object(
-                        type_def_in_introspection,
-                    )) => {
-                        if type_def_in_introspection.name == "Query" {
-                            match result.definitions.iter_mut().find(|d| {
-                                if let Definition::TypeDefinition(TypeDefinition::Object(
-                                    query_def,
-                                )) = d
-                                {
-                                    query_def.name == query_type_name
-                                } else {
-                                    false
-                                }
-                            }) {
-                                Some(Definition::TypeDefinition(TypeDefinition::Object(
-                                    query_def,
-                                ))) => {
-                                    // Query type already exists, extend it
-                                    query_def
-                                        .fields
-                                        .extend(type_def_in_introspection.fields.clone());
-                                }
-                                _ => {
-                                    // Add the Query type from introspection schema
-                                    result.definitions.push(def.clone());
-                                }
-                            }
-                        } else {
-                            // Add other types from introspection schema
-                            result.definitions.push(def.clone());
-                        }
-                    }
-                    Definition::DirectiveDefinition(directive_def_in_introspection) => {
-                        // Supergraphs may already define built-in directives (e.g. `@oneOf`),
-                        // keep theirs to avoid duplicate definitions
-                        let already_defined = result.definitions.iter().any(|d| {
-                            matches!(
-                                d,
-                                Definition::DirectiveDefinition(existing)
-                                    if existing.name == directive_def_in_introspection.name
-                            )
-                        });
-                        if !already_defined {
-                            result.definitions.push(def.clone());
-                        }
-                    }
-                    _ => result.definitions.push(def.clone()),
+    /// [`new`](Self::new), with the supergraph already read: `supergraph` is `text` parsed
+    pub fn from_supergraph(text: &'s str, supergraph: &Document<'s>, defer: bool) -> Self {
+        let sdl = build::consumer_document(supergraph, defer);
+        let mut type_index = FxMap::default();
+        for (i, def) in sdl.defs.iter().enumerate() {
+            if let Def::Type(t) = def {
+                if !t.extend {
+                    type_index.entry(t.name).or_insert(i);
                 }
-            });
-        if defer {
-            let defer_directive = graphql_tools::parser::schema::parse_schema(
-                "directive @defer(if: Boolean! = true, label: String) on FRAGMENT_SPREAD | INLINE_FRAGMENT",
-            )
-            .expect("valid @defer definition");
-            let already_defined = result.definitions.iter().any(|d| {
-                matches!(d, Definition::DirectiveDefinition(existing) if existing.name == "defer")
-            });
-            if !already_defined {
-                result.definitions.extend(defer_directive.definitions);
             }
         }
-        result
+        let hash = xxhash_rust::xxh3::xxh3_64_with_seed(text.as_bytes(), defer as u64);
+        Self {
+            hash,
+            sdl,
+            type_index,
+        }
+    }
+
+    /// The consumer schema as [`crate::sdl`] reads it
+    pub fn sdl(&self) -> &Document<'s> {
+        &self.sdl
+    }
+
+    /// The first definition of a type by that name, extensions left out
+    pub fn type_by_name(&self, name: &str) -> Option<&TypeDef<'s>> {
+        match &self.sdl.defs[*self.type_index.get(name)?] {
+            Def::Type(t) => Some(t),
+            _ => None,
+        }
     }
 }
 
 #[cfg(test)]
 mod test {
-    use graphql_tools::static_graphql::schema::Definition;
-
-    use crate::query_planner::utils::parsing::parse_schema;
-
     use super::ConsumerSchema;
+    use crate::sdl::Def;
 
     #[test]
     fn does_not_duplicate_built_in_directives_defined_in_supergraph() {
-        let supergraph = parse_schema(
-            r#"
+        let text = r#"
             schema
               @link(url: "https://specs.apollo.dev/link/v1.0")
               @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION) {
@@ -150,16 +87,14 @@ mod test {
             type Query {
               search(filter: Filter!, old: String @deprecated): String
             }
-            "#,
-        );
-
-        let consumer_schema = ConsumerSchema::new_from_supergraph(&supergraph, false);
+            "#;
+        let consumer_schema = ConsumerSchema::new(text, false).unwrap();
         let directive_count = |name: &str| {
             consumer_schema
-                .document
-                .definitions
+                .sdl()
+                .defs
                 .iter()
-                .filter(|d| matches!(d, Definition::DirectiveDefinition(dir) if dir.name == name))
+                .filter(|d| matches!(d, Def::Directive(dir) if dir.name == name))
                 .count()
         };
 

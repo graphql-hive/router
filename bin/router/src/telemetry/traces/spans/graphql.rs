@@ -152,47 +152,6 @@ impl GraphQLVariableCoercionSpan {
     }
 }
 
-pub struct GraphQLNormalizeSpan {
-    pub span: Span,
-}
-
-impl std::ops::Deref for GraphQLNormalizeSpan {
-    type Target = Span;
-    fn deref(&self) -> &Self::Target {
-        &self.span
-    }
-}
-
-impl Default for GraphQLNormalizeSpan {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GraphQLNormalizeSpan {
-    pub fn new() -> Self {
-        if !is_level_enabled(Level::INFO) {
-            return Self {
-                span: disabled_span(),
-            };
-        }
-
-        let kind: &'static str = HiveSpanKind::GraphqlNormalize.into();
-        let span = info_span!(
-            target: TARGET_NAME,
-            "graphql.normalize",
-            "hive.kind" = kind,
-            "otel.kind" = "Internal",
-            "cache.hit" = Empty,
-        );
-        GraphQLNormalizeSpan { span }
-    }
-
-    pub fn record_cache_hit(&self, hit: bool) {
-        self.span.record(attributes::CACHE_HIT, hit);
-    }
-}
-
 pub struct GraphQLAuthorizeSpan {
     pub span: Span,
 }
@@ -450,6 +409,14 @@ impl std::ops::Deref for GraphQLSubgraphOperationSpan {
 
 impl GraphQLSubgraphOperationSpan {
     pub fn new(subgraph_name: &str, document: &str) -> Self {
+        let span = Self::without_document(subgraph_name);
+        span.record_document(document);
+        span
+    }
+
+    /// The span with its document left for `record_document`, for callers that only make the
+    /// text when the span is on
+    pub fn without_document(subgraph_name: &str) -> Self {
         if !is_level_enabled(Level::INFO) {
             return Self {
                 span: disabled_span(),
@@ -473,8 +440,13 @@ impl GraphQLSubgraphOperationSpan {
             // Hive Console Attributes
             "hive.graphql.subgraph.name" = subgraph_name,
         );
-        record_graphql_document(&span, document);
         GraphQLSubgraphOperationSpan { span }
+    }
+
+    pub fn record_document(&self, document: &str) {
+        if !self.span.is_disabled() {
+            record_graphql_document(&self.span, document);
+        }
     }
 
     pub fn record_error_count(&self, count: usize) {

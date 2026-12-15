@@ -1,38 +1,86 @@
-//! graphql-tools
-//! ==============
-//!
-//! This library implements tooling around GraphQL for Rust libraries.
-//! Most of the tools are based on `trait`s and `struct`s implemented in `graphql_parser` crate.
-//!
+//! GraphQL documents that borrow from the text they were read from: operations ([`doc`]) and
+//! schemas ([`sdl`]), on one lexer ([`lex`]), and operation [`validation`] against a schema.
 
-pub mod ast;
+pub mod doc;
+pub mod lex;
+pub mod sdl;
+pub mod validation;
 
-pub mod static_graphql {
-    macro_rules! static_graphql {
-    ($m:ident, $m2:ident, {$($n:ident,)*}) => {
-        pub mod $m {
-            use crate::parser::$m2 as $m;
-            pub use $m::*;
-            $(
-                pub type $n = $m::$n<'static, String>;
-            )*
+use std::borrow::Cow;
+
+/// The string a string token stands for.
+pub fn unquote(raw: &str) -> Cow<'_, str> {
+    if raw.starts_with("\"\"\"") {
+        return Cow::Owned(unquote_block(raw));
+    }
+    let inner = &raw[1..raw.len() - 1];
+    if !inner.contains('\\') {
+        return Cow::Borrowed(inner);
+    }
+    let mut res = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            res.push(c);
+            continue;
         }
-    };
-  }
-
-    static_graphql!(query, query, {
-      Document, Value, OperationDefinition, InlineFragment, TypeCondition,
-      FragmentSpread, Field, Selection, SelectionSet, FragmentDefinition,
-      Directive, VariableDefinition, Type, Query, Definition, Subscription, Mutation,
-    });
-    static_graphql!(schema, schema, {
-      Field, Directive, InterfaceType, ObjectType, Value, TypeDefinition,
-      EnumType, Type, Document, ScalarType, InputValue, DirectiveDefinition,
-      UnionType, InputObjectType, EnumValue, SchemaDefinition,
-    });
+        match chars.next() {
+            Some(c @ ('"' | '\\' | '/')) => res.push(c),
+            // graphql-tools turns \b into U+0010, kept for the same messages
+            Some('b') => res.push('\u{0010}'),
+            Some('f') => res.push('\u{000C}'),
+            Some('n') => res.push('\n'),
+            Some('r') => res.push('\r'),
+            Some('t') => res.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    res.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    Cow::Owned(res)
 }
 
-pub mod introspection;
-
-pub mod parser;
-pub mod validation;
+fn unquote_block(raw: &str) -> String {
+    let lines = raw[3..raw.len() - 3].lines();
+    let mut common_indent = usize::MAX;
+    let mut first = None;
+    let mut last = 0;
+    for (idx, line) in lines.clone().enumerate() {
+        let indent = line.len() - line.trim_start().len();
+        if indent == line.len() {
+            continue;
+        }
+        first.get_or_insert(idx);
+        last = idx;
+        if idx != 0 {
+            common_indent = common_indent.min(indent);
+        }
+    }
+    let Some(first) = first else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let picked = lines
+        .enumerate()
+        .skip(first)
+        .take(last - first + 1)
+        .map(|(idx, line)| {
+            if idx != 0 && line.len() >= common_indent {
+                &line[common_indent..]
+            } else {
+                line
+            }
+        })
+        .map(|x| x.replace(r#"\""""#, r#"""""#));
+    for (n, line) in picked.enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    out
+}

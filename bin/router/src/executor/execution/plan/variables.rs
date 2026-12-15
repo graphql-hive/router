@@ -1,0 +1,120 @@
+//! The client's variables as requests send them, and which @defer blocks they leave on.
+
+use super::*;
+
+/// The objects in `cell`, lists flattened, into `out`
+#[inline]
+/// `@defer(if: $d)` with `"d": null` defers, like a missing `if` (its default is `true`):
+/// fetch conditions read `$d` as true then, the same as the deferral does
+#[cold]
+pub(super) fn defer_null_is_true(
+    blocks: &[crate::fast_exec::program::DeferBlock],
+    spans: &[Option<(u32, u32)>],
+    variables: &[u8],
+    values: &mut [bool],
+) {
+    for v in blocks.iter().filter_map(|b| b.var) {
+        if let Some((a, z)) = spans[v as usize] {
+            if &variables[a as usize..z as usize] == b"null" {
+                values[v as usize] = true;
+            }
+        }
+    }
+}
+
+impl<'p, 's> OperationRun<'p, 's> {
+    /// What a request sends for variable `v`: the client's value, or the router's own for a
+    /// condition it works out. `None` when the client didn't send it.
+    pub(super) fn var_value(&self, v: u16) -> Option<&'p [u8]> {
+        if self.program.vars[v as usize].none_of.is_some() {
+            return Some(if self.buffers.values[v as usize] {
+                b"true"
+            } else {
+                b"false"
+            });
+        }
+        let (a, b) = self.buffers.var_spans[v as usize]?;
+        Some(&self.variables[a as usize..b as usize])
+    }
+
+    pub(super) fn read_variables(&mut self) {
+        if !self.variables.is_empty() {
+            let vars = &self.program.vars;
+            let spans = &mut self.buffers.var_spans;
+            parse::object_entries(self.variables, |key, start, end| {
+                if let Some(i) = vars.iter().position(|v| v.name.as_bytes() == key) {
+                    spans[i] = Some((start, end));
+                }
+            });
+        }
+        let variables = self.variables;
+        let s = &mut self.buffers;
+        s.values.extend(
+            self.program
+                .vars
+                .iter()
+                .zip(&s.var_spans)
+                .map(|(v, span)| match span {
+                    Some((a, b)) => &variables[*a as usize..*b as usize] == b"true",
+                    None => v.default_bool.unwrap_or(false),
+                }),
+        );
+        if !self.program.blocks.is_empty() {
+            defer_null_is_true(&self.program.blocks, &s.var_spans, variables, &mut s.values);
+        }
+        // the router's own, from the client's
+        for (i, v) in self.program.vars.iter().enumerate() {
+            if let Some(atoms) = &v.none_of {
+                let holds =
+                    |&(a, want): &(u16, bool)| s.values.get(a as usize).is_some_and(|&x| x == want);
+                s.values[i] = !atoms.iter().all(holds);
+            }
+        }
+        if !self.program.blocks.is_empty() {
+            return self.resolve_defer_blocks();
+        }
+        for (i, atoms) in self.program.conds.iter().enumerate() {
+            s.cond_ok[i] = atoms.iter().all(|&(v, want)| s.values[v as usize] == want);
+        }
+    }
+
+    /// Conditions with `@defer` blocks: a block's atom holds where its fields go out in the
+    /// primary part
+    #[cold]
+    pub(super) fn resolve_defer_blocks(&mut self) {
+        let s = &mut self.buffers;
+        let variables = self.variables;
+        for (i, b) in self.program.blocks.iter().enumerate() {
+            let deferred = b.deferred(|v| match s.var_spans[v as usize] {
+                Some((a, z)) => match &variables[a as usize..z as usize] {
+                    b"true" => Some(true),
+                    b"false" => Some(false),
+                    _ => None,
+                },
+                None => self.program.vars[v as usize].default_bool,
+            });
+            let effective_block = if deferred {
+                i as u32
+            } else if b.parent == NONE {
+                NONE
+            } else {
+                s.effective_blocks[b.parent as usize]
+            };
+            s.effective_blocks.push(effective_block);
+        }
+        s.cond_vars.resize(self.program.conds.len(), true);
+        for (i, atoms) in self.program.conds.iter().enumerate() {
+            let mut vars = true;
+            let mut primary = true;
+            for &(v, want) in atoms.iter() {
+                if v >= DEFER_ATOM {
+                    primary &= s.effective_blocks[(v - DEFER_ATOM) as usize] == NONE;
+                } else {
+                    vars &= s.values[v as usize] == want;
+                }
+            }
+            s.cond_vars[i] = vars;
+            s.cond_ok[i] = vars && primary;
+        }
+    }
+}

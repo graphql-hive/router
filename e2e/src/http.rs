@@ -61,6 +61,65 @@ mod http_tests {
         }
     }
 
+    /// Skips the router's validation: says there are no errors before it runs
+    #[derive(Default)]
+    struct SkipValidationTestPlugin;
+
+    #[async_trait]
+    impl RouterPlugin for SkipValidationTestPlugin {
+        type Config = ();
+
+        fn plugin_name() -> &'static str {
+            "test_skip_validation"
+        }
+
+        fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
+            payload.initialize_plugin_with_defaults()
+        }
+
+        async fn on_graphql_validation<'exec>(
+            &'exec self,
+            mut payload: OnGraphQLValidationStartHookPayload<'exec>,
+        ) -> OnGraphQLValidationStartHookResult<'exec> {
+            payload.errors = Some(std::sync::Arc::new(Vec::new()));
+            payload.proceed()
+        }
+    }
+
+    /// With validation skipped by a plugin, a document the planner can't take (an unknown
+    /// fragment) is still the client's mistake: a validation error, no subgraph call
+    #[ntex::test]
+    async fn invalid_document_past_skipped_validation() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                plugins:
+                    test_skip_validation:
+                        enabled: true
+                "#,
+            )
+            .register_plugin::<SkipValidationTestPlugin>()
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ topProducts { ...Missing } }", None, None)
+            .await;
+        assert_eq!(res.status(), 400);
+        let body = res.string_body().await;
+        assert!(body.contains(r#"Unknown fragment \"Missing\"."#), "{body}");
+        assert!(body.contains(r#""code":"KnownFragmentNames""#), "{body}");
+        assert!(subgraphs
+            .get_requests_log("products")
+            .is_none_or(|r| r.is_empty()));
+    }
+
     /// Contributes a dedupe partition from the `on_graphql_validation` hook, deriving it from the
     /// number of root fields in the parsed operation. This exercises the validation-hook setter,
     /// which runs after the query is parsed but before the dedupe fingerprint is computed.
@@ -83,28 +142,7 @@ mod http_tests {
             &'exec self,
             payload: OnGraphQLValidationStartHookPayload<'exec>,
         ) -> OnGraphQLValidationStartHookResult<'exec> {
-            let root_fields: usize = payload
-                .document
-                .definitions
-                .iter()
-                .map(|def| match def {
-                    graphql_tools::static_graphql::query::Definition::Operation(op) => match op {
-                        graphql_tools::static_graphql::query::OperationDefinition::Query(q) => {
-                            q.selection_set.items.len()
-                        }
-                        graphql_tools::static_graphql::query::OperationDefinition::SelectionSet(
-                            s,
-                        ) => s.items.len(),
-                        graphql_tools::static_graphql::query::OperationDefinition::Mutation(m) => {
-                            m.selection_set.items.len()
-                        }
-                        graphql_tools::static_graphql::query::OperationDefinition::Subscription(
-                            s,
-                        ) => s.selection_set.items.len(),
-                    },
-                    _ => 0,
-                })
-                .sum();
+            let root_fields = payload.operation().map_or(0, |op| op.fields().count());
 
             payload.add_inbound_dedupe_partition(root_fields as u64);
             payload.proceed()
@@ -155,6 +193,46 @@ mod http_tests {
             .expect("failed to send graphql request");
 
         assert_eq!(res.status(), 404);
+    }
+
+    /// A plan that takes longer than `query_planner.timeout` fails, like a planner error
+    #[ntex::test]
+    async fn should_fail_planning_past_the_timeout() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                query_planner:
+                    timeout: 0s
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+
+        let res = router
+            .send_graphql_request("{ topProducts { name } }", None, None)
+            .await;
+        assert_eq!(res.status(), 500);
+        let body = res.string_body().await;
+        assert!(body.contains("QUERY_PLAN_BUILD_FAILED"), "{body}");
+        assert_eq!(
+            subgraphs
+                .get_requests_log("products")
+                .unwrap_or_default()
+                .len(),
+            0
+        );
+
+        // nothing to plan: introspection is answered
+        let res = router
+            .send_graphql_request("{ __schema { queryType { name } } }", None, None)
+            .await;
+        assert_eq!(res.status(), 200, "{}", res.string_body().await);
     }
 
     #[ntex::test]
@@ -257,6 +335,42 @@ mod http_tests {
         assert!(json_body["extensions"]["queryPlan"].is_object());
     }
 
+    /// An operation the router answers on its own goes through the same stages: its plan
+    /// shows, and a dry run gives no data
+    #[ntex::test]
+    async fn should_expose_the_plan_of_introspection() {
+        let subgraphs = TestSubgraphs::builder().build().start().await;
+        let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
+            .inline_config(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                query_planner:
+                    allow_expose: true
+                "#,
+            )
+            .build()
+            .start()
+            .await;
+        for (mode, has_data) in [("true", true), ("dry-run", false)] {
+            let body = router
+                .send_graphql_request(
+                    "{ __typename __schema { queryType { name } } }",
+                    None,
+                    some_header_map! {
+                        http::header::HeaderName::from_static(EXPOSE_QUERY_PLAN_HEADER.as_str()) => mode
+                    },
+                )
+                .await
+                .json_body()
+                .await;
+            assert!(body["extensions"]["queryPlan"].is_object(), "{body}");
+            assert_eq!(body["data"]["__schema"].is_object(), has_data, "{body}");
+        }
+    }
+
     #[ntex::test]
     async fn should_dry_run_and_expose_query_plan() {
         let subgraphs = TestSubgraphs::builder().build().start().await;
@@ -312,95 +426,66 @@ mod http_tests {
             "expected no requests to products subgraph"
         );
 
-        insta::assert_snapshot!(body, @r###"
+        insta::assert_snapshot!(body, @r#"
         {
           "extensions": {
             "queryPlan": {
-              "kind": "QueryPlan",
-              "node": {
-                "kind": "Sequence",
-                "nodes": [
-                  {
-                    "kind": "Fetch",
-                    "operation": "{topProducts{__typename name price upc}}",
-                    "operationKind": "query",
-                    "serviceName": "products"
-                  },
-                  {
-                    "kind": "Flatten",
-                    "node": {
-                      "kind": "Fetch",
-                      "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on Product{reviews{author{__typename id}}}}}",
-                      "operationKind": "query",
-                      "requires": [
-                        {
-                          "kind": "InlineFragment",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "__typename"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "upc"
-                            }
-                          ],
-                          "typeCondition": "Product"
-                        }
+              "fetches": [
+                {
+                  "after": [],
+                  "id": 0,
+                  "kind": "Root",
+                  "operation": "{topProducts{name price __typename upc}}",
+                  "operationKind": "query",
+                  "subgraph": "products",
+                  "variables": []
+                },
+                {
+                  "after": [
+                    0
+                  ],
+                  "calls": [
+                    {
+                      "merge": [
+                        "topProducts.@"
                       ],
-                      "serviceName": "reviews"
-                    },
-                    "path": [
-                      {
-                        "Field": "topProducts"
-                      },
-                      "@"
-                    ]
-                  },
-                  {
-                    "kind": "Flatten",
-                    "node": {
-                      "kind": "Fetch",
-                      "operation": "query($representations:[_Any!]!){_entities(representations: $representations){...on User{name}}}",
-                      "operationKind": "query",
-                      "requires": [
-                        {
-                          "kind": "InlineFragment",
-                          "selections": [
-                            {
-                              "kind": "Field",
-                              "name": "__typename"
-                            },
-                            {
-                              "kind": "Field",
-                              "name": "id"
-                            }
-                          ],
-                          "typeCondition": "User"
-                        }
+                      "representations": "{...on Product{__typename upc}}",
+                      "selection": "{...on Product{reviews{author{__typename id}}}}"
+                    }
+                  ],
+                  "id": 1,
+                  "kind": "Entities",
+                  "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on Product{reviews{author{__typename id}}}}}",
+                  "subgraph": "reviews",
+                  "variables": []
+                },
+                {
+                  "after": [
+                    1
+                  ],
+                  "calls": [
+                    {
+                      "merge": [
+                        "topProducts.@.reviews.@.author"
                       ],
-                      "serviceName": "accounts"
-                    },
-                    "path": [
-                      {
-                        "Field": "topProducts"
-                      },
-                      "@",
-                      {
-                        "Field": "reviews"
-                      },
-                      "@",
-                      {
-                        "Field": "author"
-                      }
-                    ]
-                  }
-                ]
-              }
+                      "representations": "{...on User{__typename id}}",
+                      "selection": "{...on User{name}}"
+                    }
+                  ],
+                  "id": 2,
+                  "kind": "Entities",
+                  "operation": "query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}}",
+                  "subgraph": "accounts",
+                  "variables": []
+                }
+              ],
+              "kind": "FetchPlan",
+              "variables": [],
+              "version": 1
             }
           }
         }
-        "###);
+        "#);
     }
 
     #[ntex::test]

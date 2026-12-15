@@ -1,15 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use hive_router::{
     async_trait,
-    graphql_tools::{
-        ast::TypeDefinitionFields,
-        parser::schema::Definition,
-        static_graphql::{
-            query::Value,
-            schema::{Document, EnumType, InputObjectType, ObjectType, TypeDefinition},
-        },
-    },
     plugins::{
         hooks::{
             on_http_request::{OnHttpRequestHookFuture, OnHttpRequestHookPayload},
@@ -17,8 +9,8 @@ use hive_router::{
             on_supergraph_load::{Supergraph, SupergraphOptions},
         },
         plugin_trait::{RouterPlugin, StartHookPayload},
+        schema_filter::SchemaElement,
     },
-    query_planner::utils::parsing::safe_parse_schema,
 };
 
 const SUPERGRAPH_SDL: &str = include_str!("../supergraph.graphql");
@@ -30,8 +22,8 @@ const SUPERGRAPH_SDL: &str = include_str!("../supergraph.graphql");
 /// Overriding a supergraph also affects introspection, because introspection is built from the
 /// same schema snapshot that parsing/validation/planning use.
 ///
-/// Here we build one extra `Arc<Supergraph>` (stripping `@feature`-tagged types/fields from
-/// the *supergraph* document, not the public schema - the public/consumer schema is derived by
+/// Here we build one extra `Arc<Supergraph>` (filtering `@feature`-tagged types/fields out of
+/// the *supergraph*, not the public schema - the public/consumer schema is derived by
 /// the router from whatever we hand it) and swap it in only when the `x-schema-variant: basic`
 /// request header is present. Without that header (or with any other value), the router's own
 /// default supergraph is used unchanged.
@@ -50,16 +42,18 @@ impl RouterPlugin for ReplaceSchemaPlugin {
     fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
         let subgraphs_url = std::env::var("REPLACE_SCHEMA_SUBGRAPHS_URL")
             .expect("REPLACE_SCHEMA_SUBGRAPHS_URL must be set for tests");
-        let document =
-            safe_parse_schema(&SUPERGRAPH_SDL.replace("http://0.0.0.0:4200", &subgraphs_url))?;
-        let document = strip_disabled_features(document, &["inStock", "shippingEstimate"]);
+        let sdl = SUPERGRAPH_SDL.replace("http://0.0.0.0:4200", &subgraphs_url);
+        let supergraph = Supergraph::from_sdl("full", &sdl, SupergraphOptions::default())?;
 
         let mut options = SupergraphOptions::default();
         options.traffic_shaping.all.forward_operation_name = true;
         options.error_masking.redacted_error_message = "Basic variant error".to_string();
         options.hive_target = Some("example/router/basic".to_string());
 
-        let basic_variant = Arc::new(Supergraph::from_document("basic", document, options)?);
+        let basic = supergraph.filter_with("basic", options, |element| {
+            !has_disabled_feature(&["inStock", "shippingEstimate"], element)
+        })?;
+        let basic_variant = Arc::new(basic);
         payload.initialize_plugin(Self { basic_variant })
     }
 
@@ -83,102 +77,11 @@ impl RouterPlugin for ReplaceSchemaPlugin {
     }
 }
 
-fn strip_disabled_features(document: Document, disabled_features: &[&str]) -> Document {
-    let mut removed_definitions: Vec<String> = vec![];
-    let mut removed_fields: HashMap<String, Vec<String>> = HashMap::new();
-
-    for definition in &document.definitions {
-        let Some(def_name) = definition.name() else {
-            continue;
-        };
-        if let Some(directives) = definition.directives() {
-            if has_disabled_feature(disabled_features, directives) {
-                removed_definitions.push(def_name.to_string());
-                continue;
-            }
-        }
-        if let Some(TypeDefinitionFields::Fields(fields)) = definition.fields() {
-            for field in fields {
-                if has_disabled_feature(disabled_features, &field.directives) {
-                    removed_fields
-                        .entry(def_name.to_string())
-                        .or_default()
-                        .push(field.name.clone());
-                }
-            }
-        }
-    }
-
-    let definitions = document
-        .definitions
-        .into_iter()
-        .filter(|def| {
-            def.name()
-                .map_or(true, |name| !removed_definitions.iter().any(|d| d == name))
-        })
-        .map(|def| {
-            let Some(def_name) = def.name().map(str::to_string) else {
-                return def;
-            };
-            let Some(fields_to_remove) = removed_fields.get(&def_name) else {
-                return def;
-            };
-            match def {
-                Definition::TypeDefinition(TypeDefinition::Object(obj)) => {
-                    Definition::TypeDefinition(TypeDefinition::Object(ObjectType {
-                        fields: obj
-                            .fields
-                            .into_iter()
-                            .filter(|field| !fields_to_remove.contains(&field.name))
-                            .collect(),
-                        ..obj
-                    }))
-                }
-                Definition::TypeDefinition(TypeDefinition::InputObject(input_obj)) => {
-                    Definition::TypeDefinition(TypeDefinition::InputObject(InputObjectType {
-                        fields: input_obj
-                            .fields
-                            .into_iter()
-                            .filter(|field| !fields_to_remove.contains(&field.name))
-                            .collect(),
-                        ..input_obj
-                    }))
-                }
-                Definition::TypeDefinition(TypeDefinition::Enum(enum_def)) => {
-                    Definition::TypeDefinition(TypeDefinition::Enum(EnumType {
-                        values: enum_def
-                            .values
-                            .into_iter()
-                            .filter(|value| !fields_to_remove.contains(&value.name))
-                            .collect(),
-                        ..enum_def
-                    }))
-                }
-                other => other,
-            }
-        })
-        .collect();
-
-    Document { definitions }
-}
-
-fn has_disabled_feature(
-    disabled_features: &[&str],
-    directives: &[hive_router::graphql_tools::static_graphql::schema::Directive],
-) -> bool {
-    for directive in directives {
-        if directive.name.as_str() != "feature" {
-            continue;
-        }
-        for (argument_name, argument_value) in &directive.arguments {
-            if argument_name == "name" {
-                if let Value::String(feature_name) = argument_value {
-                    if disabled_features.contains(&feature_name.as_str()) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+fn has_disabled_feature(disabled_features: &[&str], element: &SchemaElement<'_>) -> bool {
+    element.directives().get_all("feature").any(|feature| {
+        feature
+            .argument("name")
+            .and_then(|name| name.as_str())
+            .is_some_and(|name| disabled_features.contains(&name))
+    })
 }

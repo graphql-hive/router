@@ -5,8 +5,7 @@ use crate::executor::execution::client_request_details::ClientRequestDetailsView
 use crate::executor::request_context::RequestContextError;
 use crate::executor::request_context::SharedRequestContext;
 use crate::query_planner::{
-    graph::{PlannerOverrideContext, PERCENTAGE_SCALE_FACTOR},
-    state::supergraph_state::SupergraphState,
+    federation_spec::join_field::PERCENTAGE_SCALE_FACTOR, state::supergraph_state::SupergraphState,
 };
 use crate::vrl::expressions::CompileExpression;
 use rand::prelude::*;
@@ -117,12 +116,6 @@ impl RequestOverrideContext {
         self.active_flags = active_labels.unwrap_or_default();
 
         Ok(())
-    }
-}
-
-impl From<&RequestOverrideContext> for PlannerOverrideContext {
-    fn from(value: &RequestOverrideContext) -> Self {
-        Self::new(value.active_flags.clone(), value.percentage_value)
     }
 }
 

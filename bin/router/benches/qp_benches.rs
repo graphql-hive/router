@@ -1,56 +1,33 @@
 use criterion::{criterion_group, criterion_main, measurement::WallTime, Bencher, Criterion};
-use graphql_tools::parser::query::Document;
-use hive_router::query_planner::ast::minification::minify_operation;
-use hive_router::query_planner::ast::normalization::normalize_operation;
-use hive_router::query_planner::ast::operation::OperationDefinition;
-use hive_router::query_planner::graph::PlannerOverrideContext;
-use hive_router::query_planner::planner::{Planner, QueryPlannerOptions};
+use hive_router::query_planner::fast::PlannerSchemas;
 use hive_router::query_planner::state::supergraph_state::SupergraphState;
-use hive_router::query_planner::utils::cancellation::CancellationToken;
-use hive_router::query_planner::utils::parsing::{parse_operation, parse_schema};
 use std::hint::black_box;
 use std::time::Duration;
 
-/// Entity reuse is off by default, but its planning is on here so its cost stays measured
-fn planner_options() -> QueryPlannerOptions {
-    QueryPlannerOptions {
-        entity_reuse: true,
-        ..Default::default()
+/// The planner and the supergraph it plans over
+struct Planner {
+    fast: PlannerSchemas<'static>,
+    supergraph: SupergraphState<'static>,
+}
+
+impl Planner {
+    fn new(schema_path: &str) -> Self {
+        // kept for the whole run
+        let sdl = std::fs::read_to_string(schema_path)
+            .expect("Unable to read supergraph")
+            .leak();
+        Self {
+            supergraph: SupergraphState::new(&hive_router::sdl::parse(sdl).unwrap()),
+            fast: PlannerSchemas::new(sdl).expect("failed to create planner"),
+        }
     }
 }
 
-fn get_operation(operation_path: &str) -> Document<'static, String> {
-    let document_text = std::fs::read_to_string(operation_path).expect("Unable to read input file");
-    parse_operation(&document_text)
-}
-
-fn get_executable_operation(
-    parsed_document: &Document<'static, String>,
-    supergraph_state: &SupergraphState,
-    operation_name: Option<&str>,
-) -> OperationDefinition {
-    normalize_operation(supergraph_state, parsed_document, operation_name)
-        .unwrap()
-        .operation
-}
-
-fn bench_query_plan(
-    c: &mut Criterion,
-    name: &str,
-    planner: &Planner,
-    operation: &OperationDefinition,
-) {
-    let cancellation_token = CancellationToken::new();
-
-    // the router's own way to plan, fragment groups included
+fn bench_query_plan(c: &mut Criterion, name: &str, planner: &Planner, query: &str) {
     let mut benchmark = |b: &mut Bencher<'_, WallTime>| {
         b.iter(|| {
-            let query_plan = black_box(planner)
-                .plan_from_normalized_operation(
-                    black_box(operation),
-                    PlannerOverrideContext::default(),
-                    &cancellation_token,
-                )
+            let query_plan = black_box(&planner.fast)
+                .plan(black_box(query), &planner.supergraph, 0)
                 .unwrap();
             black_box(query_plan);
         })
@@ -71,15 +48,10 @@ fn bench_query_plan(
 }
 
 fn query_plan_pipeline(c: &mut Criterion) {
-    let supergraph_sdl = std::fs::read_to_string("../../bench/supergraph.graphql")
-        .expect("Unable to read input file");
-    let planner = Planner::new_from_supergraph(&parse_schema(&supergraph_sdl), planner_options())
-        .expect("failed to create planner");
-    let supergraph_state = &*planner.supergraph();
+    let planner = Planner::new("../../bench/supergraph.graphql");
 
-    let parsed_document = get_operation("../../bench/operation.graphql");
-    let operation = get_executable_operation(&parsed_document, supergraph_state, Some("TestQuery"));
-    bench_query_plan(c, "query_plan", &planner, &operation);
+    let query = std::fs::read_to_string("../../bench/operation.graphql").unwrap();
+    bench_query_plan(c, "query_plan", &planner, &query);
 
     bench_fixture_plans(
         c,
@@ -88,64 +60,34 @@ fn query_plan_pipeline(c: &mut Criterion) {
                 "query_plan_grafbase_many_plans",
                 "./fixture/grafbase-many-plans/supergraph.graphql",
                 "./fixture/grafbase-many-plans/operation.graphql",
-                Some("ManyPlansQuery"),
             ),
             (
                 "query_plan_bfg_operation_1",
                 "./fixture/bfg/supergraph.graphql",
                 "./fixture/bfg/operation-1.graphql",
-                Some("Query1"),
             ),
             (
                 "query_plan_bfg_operation_2",
                 "./fixture/bfg/supergraph.graphql",
                 "./fixture/bfg/operation-2.graphql",
-                Some("Query2"),
             ),
             (
                 "query_plan_wfg_mutation_1",
                 "./fixture/wfg/supergraph.graphql",
                 "./fixture/wfg/mutation-1.graphql",
-                Some("Mutation1"),
             ),
             (
                 "query_plan_wfg_query_1",
                 "./fixture/wfg/supergraph.graphql",
                 "./fixture/wfg/query-1.graphql",
-                Some("Query1"),
             ),
             (
                 "query_plan_wfg_query_2",
                 "./fixture/wfg/supergraph.graphql",
                 "./fixture/wfg/query-2.graphql",
-                Some("Query2"),
             ),
         ],
     );
-
-    c.bench_function("normalization", |b| {
-        b.iter(|| {
-            let op = get_executable_operation(
-                black_box(&parsed_document),
-                black_box(supergraph_state),
-                black_box(Some("TestQuery")),
-            );
-            black_box(op);
-        })
-    });
-
-    c.bench_function("minification", |b| {
-        b.iter_batched(
-            || operation.clone(),
-            |cloned_operation| {
-                let bb_supergraph_state = black_box(supergraph_state);
-                let bb_operation = black_box(cloned_operation);
-                let op = minify_operation(bb_operation, bb_supergraph_state, None).unwrap();
-                black_box(op);
-            },
-            criterion::BatchSize::SmallInput,
-        )
-    });
 }
 
 fn cache_preparation(c: &mut Criterion) {
@@ -162,22 +104,14 @@ fn cache_preparation(c: &mut Criterion) {
             "./fixture/grafbase-many-plans/operation.graphql",
         ),
     ] {
-        let schema = parse_schema(&std::fs::read_to_string(schema_path).unwrap());
-        let planner = Planner::new_from_supergraph(&schema, planner_options()).unwrap();
-        let document = get_operation(operation_path);
-        let operation = get_executable_operation(&document, planner.supergraph(), None);
-        let plan = planner
-            .plan_from_normalized_operation(
-                &operation,
-                PlannerOverrideContext::default(),
-                &CancellationToken::new(),
-            )
-            .unwrap();
+        let planner = Planner::new(schema_path);
+        let query = std::fs::read_to_string(operation_path).unwrap();
+        let plan = planner.fast.plan(&query, &planner.supergraph, 0).unwrap();
         // Planning and cloning are setup. Only consuming the plan is measured.
         group.bench_function(name, |b| {
             b.iter_batched(
                 || plan.clone(),
-                |plan| black_box(plan.into_executable(planner.supergraph())),
+                |plan| black_box(plan.into_executable()),
                 criterion::BatchSize::SmallInput,
             )
         });
@@ -188,34 +122,21 @@ fn cache_preparation(c: &mut Criterion) {
 /// `@provides` under one union member, with fields from both members and a `@requires` that
 /// reads the provided field.
 fn provides_planning(c: &mut Criterion) {
-    let schema = parse_schema(
-        &std::fs::read_to_string("./fixture/tests/provides-union-member.supergraph.graphql")
-            .unwrap(),
-    );
-    let planner = Planner::new_from_supergraph(&schema, planner_options()).unwrap();
-    let document = parse_operation(
+    let planner = Planner::new("./fixture/tests/provides-union-member.supergraph.graphql");
+    bench_query_plan(
+        c,
+        "query_plan_provides_union",
+        &planner,
         "{ user { orders { label item { ... on Book { isbn stock } ... on Movie { title } } } } }",
     );
-    let operation = get_executable_operation(&document, planner.supergraph(), None);
-    bench_query_plan(c, "query_plan_provides_union", &planner, &operation);
 }
 
 /// Plans one operation per fixture, each bench named after the fixture
-fn bench_fixture_plans(c: &mut Criterion, fixtures: &[(&str, &str, &str, Option<&str>)]) {
-    for &(benchmark_name, schema_path, operation_path, operation_name) in fixtures {
-        let supergraph_sdl =
-            std::fs::read_to_string(schema_path).expect("Unable to read supergraph fixture");
-        let fixture_planner =
-            Planner::new_from_supergraph(&parse_schema(&supergraph_sdl), planner_options())
-                .expect("failed to create planner");
-        let fixture_document = get_operation(operation_path);
-        let fixture_operation = get_executable_operation(
-            &fixture_document,
-            &fixture_planner.supergraph(),
-            operation_name,
-        );
-
-        bench_query_plan(c, benchmark_name, &fixture_planner, &fixture_operation);
+fn bench_fixture_plans(c: &mut Criterion, fixtures: &[(&str, &str, &str)]) {
+    for &(benchmark_name, schema_path, operation_path) in fixtures {
+        let planner = Planner::new(schema_path);
+        let query = std::fs::read_to_string(operation_path).expect("Unable to read operation");
+        bench_query_plan(c, benchmark_name, &planner, &query);
     }
 }
 
@@ -229,13 +150,11 @@ fn slow_query_plans(c: &mut Criterion) {
                 "query_plan_abstract_many_subgraphs",
                 "./fixture/abstract-many-subgraphs/supergraph.graphql",
                 "./fixture/abstract-many-subgraphs/operation.graphql",
-                Some("AbstractManySubgraphsBench"),
             ),
             (
                 "query_plan_heavy_query",
                 "./fixture/heavy-query/supergraph.graphql",
                 "./fixture/heavy-query/operation.graphql",
-                Some("TvpVod"),
             ),
         ],
     );

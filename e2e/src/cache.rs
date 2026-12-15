@@ -4,12 +4,13 @@ mod cache_e2e_tests {
 
     use sonic_rs::JsonValueTrait;
 
-    use crate::testkit::{ClientResponseExt, TestRouter};
+    use crate::testkit::{ClientResponseExt, TestRouter, TestSubgraphs};
 
     /// Introspection needs no subgraph resolution, so it works against the default
     /// file supergraph with no `TestSubgraphs` and exercises every router-runtime
     /// cache (parse, validate, normalize, plan) on each request.
     const INTROSPECT_QUERY: &str = r#"{ __type(name: "Query") { fields { name } } }"#;
+    const USERS_QUERY: &str = "{ users { id } }";
 
     #[ntex::test]
     async fn router_runtime_caches_honor_configured_limits() {
@@ -119,9 +120,15 @@ mod cache_e2e_tests {
 
     #[ntex::test]
     async fn short_ttl_evicts_plan_cache_entries() {
+        // introspection is answered without a plan, so this one asks a subgraph
+        let subgraphs = TestSubgraphs::builder().build().start().await;
         let router = TestRouter::builder()
+            .with_subgraphs(&subgraphs)
             .inline_config(
                 r#"
+                supergraph:
+                  source: file
+                  path: supergraph.graphql
                 cache:
                   supergraph:
                     query_plans:
@@ -140,9 +147,7 @@ mod cache_e2e_tests {
         // wait for the request below to populate the plan cache
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let res = router
-                .send_graphql_request(INTROSPECT_QUERY, None, None)
-                .await;
+            let res = router.send_graphql_request(USERS_QUERY, None, None).await;
             assert!(res.status().is_success(), "Expected 200 OK");
 
             runtime.plan_cache.run_pending_tasks().await;
@@ -171,9 +176,7 @@ mod cache_e2e_tests {
         }
 
         // ... and the next request transparently recomputes the evicted plan
-        let res = router
-            .send_graphql_request(INTROSPECT_QUERY, None, None)
-            .await;
+        let res = router.send_graphql_request(USERS_QUERY, None, None).await;
         assert!(res.status().is_success(), "Expected 200 OK");
         let body = res.json_body().await;
         assert!(body["data"].is_object());

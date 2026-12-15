@@ -1,46 +1,31 @@
-use graphql_tools::parser::schema::{Directive, Value};
-
 use super::directives::FederationDirective;
+use super::name_arg;
+use crate::sdl::Dir;
 
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
-pub struct JoinUnionMemberDirective {
-    pub graph: String,
-    pub member: String,
+pub struct JoinUnionMemberDirective<'s> {
+    pub graph: &'s str,
+    pub member: &'s str,
 }
 
-impl JoinUnionMemberDirective {
+impl JoinUnionMemberDirective<'_> {
     pub const NAME: &str = "join__unionMember";
 }
 
-impl FederationDirective for JoinUnionMemberDirective {
+impl<'s> FederationDirective<'s> for JoinUnionMemberDirective<'s> {
     fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
-        self.graph.cmp(&other.graph)
+        self.graph.cmp(other.graph)
     }
 
     fn directive_name() -> &'static str {
         Self::NAME
     }
 
-    fn parse(directive: &Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
-        let mut result = Self::default();
-
-        for (arg_name, arg_value) in &directive.arguments {
-            if arg_name.eq("graph") {
-                match arg_value {
-                    Value::String(value) => result.graph = value.clone(),
-                    Value::Enum(value) => result.graph = value.clone(),
-                    _ => {}
-                }
-            } else if arg_name.eq("member") {
-                if let Value::String(value) = arg_value {
-                    result.member = value.clone()
-                }
-            }
+    fn parse(directive: &Dir<'s>) -> Self {
+        let name = |arg| directive.arg(arg).and_then(name_arg).unwrap_or_default();
+        Self {
+            graph: name("graph"),
+            member: name("member"),
         }
-
-        result
     }
 }

@@ -1,73 +1,49 @@
-use graphql_tools::parser::schema::{Directive, Value};
+use std::borrow::Cow;
 
 use super::directives::FederationDirective;
+use super::{name_arg, string_arg};
+use crate::sdl::{Dir, Value};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct JoinTypeDirective {
-    pub graph_id: String,
-    pub key: Option<String>,
+pub struct JoinTypeDirective<'s> {
+    pub graph_id: &'s str,
+    pub key: Option<Cow<'s, str>>,
     pub extension: bool,
     pub resolvable: bool,
     pub is_interface_object: bool,
 }
 
-impl Default for JoinTypeDirective {
-    fn default() -> Self {
-        Self {
-            graph_id: Default::default(),
-            key: None,
-            extension: false,
-            resolvable: true,
-            is_interface_object: false,
-        }
-    }
-}
-
-impl JoinTypeDirective {
+impl JoinTypeDirective<'_> {
     pub const NAME: &str = "join__type";
 }
 
-impl FederationDirective for JoinTypeDirective {
+impl<'s> FederationDirective<'s> for JoinTypeDirective<'s> {
     fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
-        self.graph_id.cmp(&other.graph_id)
+        self.graph_id.cmp(other.graph_id)
     }
 
     fn directive_name() -> &'static str {
         Self::NAME
     }
 
-    fn parse(directive: &Directive<'_, String>) -> Self
-    where
-        Self: Sized,
-    {
-        let mut result = Self::default();
-
-        for (arg_name, arg_value) in &directive.arguments {
-            if arg_name.eq("graph") {
-                match arg_value {
-                    Value::String(value) => result.graph_id = value.clone(),
-                    Value::Enum(value) => result.graph_id = value.clone(),
-                    _ => {}
-                }
-            } else if arg_name.eq("key") {
-                if let Value::String(value) = arg_value {
-                    result.key = Some(value.clone())
-                }
-            } else if arg_name.eq("extension") {
-                if let Value::Boolean(value) = arg_value {
-                    result.extension = *value
-                }
-            } else if arg_name.eq("resolvable") {
-                if let Value::Boolean(value) = arg_value {
-                    result.resolvable = *value
-                }
-            } else if arg_name.eq("isInterfaceObject") {
-                if let Value::Boolean(value) = arg_value {
-                    result.is_interface_object = *value
-                }
+    fn parse(directive: &Dir<'s>) -> Self {
+        let mut result = Self {
+            graph_id: "",
+            key: None,
+            extension: false,
+            resolvable: true,
+            is_interface_object: false,
+        };
+        for (name, value) in &directive.args {
+            match (*name, value) {
+                ("graph", value) => result.graph_id = name_arg(value).unwrap_or_default(),
+                ("key", value) => result.key = string_arg(value),
+                ("extension", Value::Bool(value)) => result.extension = *value,
+                ("resolvable", Value::Bool(value)) => result.resolvable = *value,
+                ("isInterfaceObject", Value::Bool(value)) => result.is_interface_object = *value,
+                _ => {}
             }
         }
-
         result
     }
 }

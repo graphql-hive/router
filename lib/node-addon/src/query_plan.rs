@@ -1,52 +1,80 @@
-use std::{
-    collections::{BTreeSet, HashSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hash;
+use std::sync::Arc;
 
-use graphql_tools::parser::{query, schema};
+use hive_router::schemas::LoadedSchemas;
 use hive_router::{
-    executor::{
-        introspection::schema::SchemaMetadata,
-        projection::plan::{
-            Condition, ConditionId, FieldRecord, Guard, ProjectionPlan, ShapeFlags, TypeGuardId,
-        },
+    executor::projection::plan::layout::EntryKind,
+    fast_exec::{
+        program::{Key, NO_CLASS, NO_FIELD},
+        ExecutionProgram,
     },
-    pipeline::{
-        progressive_override::{RequestOverrideContext, StableOverrideContext},
-        query_plan::calculate_cache_key,
-    },
+    pipeline::progressive_override::RequestOverrideContext,
     query_planner::{
-        ast::{
-            defer::{ignore_defers, DeferId},
-            normalization::{error::NormalizationError, normalize_operation},
-            operation::PlanningFetchOperation,
-            requires::RequiresSelectionSet,
-        },
-        graph::{PlannerOverrideContext, PERCENTAGE_SCALE_FACTOR},
+        fast::PlannerSchemas,
+        federation_spec::join_field::PERCENTAGE_SCALE_FACTOR,
         planner::{
+            doc::{ParseError, Parsed},
             plan_nodes::planning::{
-                CustomScalarPaths, DeferDependency, EntityBatchAlias, EntityReuse, FetchContext,
-                FetchId, FetchNode, FlattenNodePath, PlanNode, QueryPlan,
+                BatchFetchNode, DeferDependency, FetchContext, FetchId, FetchNode, FlattenNodePath,
+                PlanNode, QueryPlan,
             },
-            Planner, PlannerError,
+            schema::{Schema, NONE},
         },
-        state::supergraph_state::OperationKind,
-        utils::{cancellation::CancellationToken, parsing::safe_parse_operation},
+        state::supergraph_state::SupergraphState,
+        utils::cancellation::CancellationToken,
     },
+    Blake3Hasher,
 };
 use napi::{Task, Unknown};
 use serde::{Serialize, Serializer};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueryPlanError {
-    #[error("Failed to parse supergraph SDL: {0}")]
-    SchemaParse(#[from] schema::ParseError),
     #[error("Failed to parse query: {0}")]
-    QueryParse(#[from] query::ParseError),
-    #[error("Failed to normalize operation: {0}")]
-    Normalization(#[from] NormalizationError),
+    QueryParse(#[from] ParseError),
     #[error("Failed to plan query: {0}")]
-    Planner(#[from] PlannerError),
+    Plan(String),
+    #[error("Failed to plan query: cancelled")]
+    Cancelled,
+}
+
+/// The supergraph as the planner reads it
+pub struct Planner {
+    pub schemas: LoadedSchemas,
+    /// `maxAliasesPerRequest`, then per subgraph
+    pub max_aliases: Option<usize>,
+    pub subgraph_max_aliases: HashMap<String, usize>,
+    /// Plan entity reuse and show it on the fetches (`entityReuse`)
+    pub entity_reuse: bool,
+}
+
+impl Planner {
+    pub fn fast(&self) -> &PlannerSchemas<'_> {
+        &self.schemas.get().fast_planner
+    }
+
+    /// The subgraph's alias limit, `None` without one. 0 counts as 1
+    fn alias_limit(&self, subgraph: &str) -> Option<usize> {
+        let limit = self
+            .subgraph_max_aliases
+            .get(subgraph)
+            .copied()
+            .or(self.max_aliases)?;
+        Some(limit.max(1))
+    }
+
+    pub fn supergraph(&self) -> &SupergraphState<'_> {
+        &self.schemas.get().supergraph_state
+    }
+
+    /// The override labels the request turns on
+    fn labels(&self, active_labels: HashSet<String>, percentage_value: f64) -> u64 {
+        self.fast().active_label_mask(&RequestOverrideContext {
+            active_flags: active_labels,
+            percentage_value: (percentage_value * (PERCENTAGE_SCALE_FACTOR as f64)) as u64,
+        })
+    }
 }
 
 impl From<QueryPlanError> for napi::Error {
@@ -55,245 +83,284 @@ impl From<QueryPlanError> for napi::Error {
     }
 }
 
+/// Same key, same plan: the text, the operation picked out of it and the override labels on,
+/// all the planner reads from a request. Like the router, the key is the text as written.
 pub fn compute_cache_key(
     planner: &Planner,
     query: &str,
     operation_name: Option<&str>,
     active_labels: HashSet<String>,
     percentage_value: f64,
-) -> core::result::Result<String, QueryPlanError> {
-    let parsed_operation = safe_parse_operation(query)?;
-
-    let normalized_operation =
-        normalize_operation(planner.supergraph(), &parsed_operation, operation_name)?;
-
-    let request_override_context = RequestOverrideContext {
-        active_flags: active_labels,
-        percentage_value: (percentage_value * (PERCENTAGE_SCALE_FACTOR as f64)) as u64,
-    };
-
-    let stable_override_context =
-        StableOverrideContext::new(planner.supergraph(), &request_override_context);
-
-    let operation_hash = normalized_operation.operation.hash();
-    let cache_key = calculate_cache_key(operation_hash, &stable_override_context);
-
-    Ok(cache_key.to_string())
+) -> String {
+    let mut hasher = Blake3Hasher::default();
+    query.hash(&mut hasher);
+    operation_name.hash(&mut hasher);
+    planner
+        .labels(active_labels, percentage_value)
+        .hash(&mut hasher);
+    hasher.finish_u128().to_string()
 }
 
 pub fn query_plan(
     planner: &Planner,
-    metadata: &SchemaMetadata,
     query: &str,
     operation_name: Option<&str>,
     active_labels: HashSet<String>,
     percentage_value: f64,
     cancellation_token: &CancellationToken,
 ) -> core::result::Result<JsQueryPlan, QueryPlanError> {
-    let parsed_operation = safe_parse_operation(query)?;
-    let mut normalized_operation =
-        normalize_operation(planner.supergraph(), &parsed_operation, operation_name)?;
+    let parsed = Parsed::new(query.into())?;
+    let labels = planner.labels(active_labels, percentage_value);
+    if cancellation_token.bail_if_cancelled().is_err() {
+        return Err(QueryPlanError::Cancelled);
+    }
     // one plan and one response, like a router without `@defer`: the deferred fields are
-    // planned and projected with the rest
-    ignore_defers(&mut normalized_operation.operation);
-
-    let request_override_context = PlannerOverrideContext::new(
-        active_labels,
-        (percentage_value * (PERCENTAGE_SCALE_FACTOR as f64)) as u64,
-    );
-
-    let plan = planner.plan_from_normalized_operation(
-        &normalized_operation.operation,
-        request_override_context,
-        cancellation_token,
-    )?;
-
-    // after planning, it fails for an operation without a root type, `from_operation` panics
-    let (root_type, projection) =
-        ProjectionPlan::from_operation(&normalized_operation.operation, metadata);
-
+    // planned and written with the rest
+    let (plan, program) = planner
+        .fast()
+        .plan_and_program(
+            &parsed,
+            operation_name,
+            planner.supergraph(),
+            labels,
+            &|sg| planner.alias_limit(sg).unwrap_or(usize::MAX),
+            planner.entity_reuse,
+        )
+        .map_err(QueryPlanError::Plan)?;
+    let schema = planner.fast().schema();
+    let context_groups = program
+        .requests
+        .iter()
+        .map(|r| {
+            let ctx = r.ctx.as_ref()?;
+            if ctx.one_per_wave {
+                return Some(1);
+            }
+            // no limit for the subgraph: every group in one request
+            planner.alias_limit(&r.sg_name)?;
+            u32::try_from(ctx.waves_per_request).ok()
+        })
+        .collect();
     Ok(JsQueryPlan {
         plan,
-        root_type: root_type.to_string(),
-        projection,
+        context_groups,
+        computed_variables: computed_variables(&program),
+        projection: JsProjection {
+            root_type: program.root_type.to_string(),
+            fields: fields(&program, schema, program.root_layout, program.root_class),
+        },
     })
 }
 
 /// The plan as the addon gives it to JS. Serializes like the router's own plan, but every
 /// fetch also has its `id` and `dependsOn`, and every batch fetch its `completes`, so JS can
 /// start each fetch once the fetches it depends on are done. A fetch with context variables
-/// also has its `maxContextGroups`, unless it has no limit. Eligible entity fetches and batch
-/// aliases carry `entityReuse` when requested. The router's own serialization skips these
-/// details, so the addon serializes the nodes holding fetches itself. It also has the
-/// `projection` the router shapes the operation's response with.
+/// also has its `maxContextGroups`, unless it has no limit. The router's own serialization
+/// skips them, so the addon serializes the nodes holding fetches itself. It also has the
+/// variables the router works out and the `projection` the router writes the response with,
+/// both read off the router's program for the same plan.
 pub struct JsQueryPlan {
     plan: QueryPlan,
-    root_type: String,
-    projection: ProjectionPlan,
+    /// Per fetch id - 1: the most context groups one request of it carries, `None` for no limit
+    context_groups: Vec<Option<u32>>,
+    computed_variables: BTreeMap<String, JsComputedVariable>,
+    projection: JsProjection,
 }
 
 impl Serialize for JsQueryPlan {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Plan<'a> {
             kind: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             node: Option<JsPlanNode<'a>>,
-            projection: JsProjection<'a>,
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct JsProjection<'a> {
-            root_type: &'a str,
-            fields: JsProjectionFields<'a>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            computed_variables: &'a BTreeMap<String, JsComputedVariable>,
+            projection: &'a JsProjection,
         }
         Plan {
             kind: self.plan.kind,
-            node: self.plan.node().map(JsPlanNode),
-            projection: JsProjection {
-                root_type: &self.root_type,
-                fields: JsProjectionFields(&self.projection, self.projection.root_fields()),
-            },
+            node: self
+                .plan
+                .node()
+                .map(|node| JsPlanNode(node, &self.context_groups)),
+            computed_variables: &self.computed_variables,
+            projection: &self.projection,
         }
         .serialize(serializer)
     }
 }
 
-struct JsProjectionFields<'a>(&'a ProjectionPlan, &'a [FieldRecord]);
-
-impl Serialize for JsProjectionFields<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self(plan, fields) = *self;
-        serializer.collect_seq(fields.iter().map(|field| JsProjectionField(plan, field)))
-    }
-}
-
-struct JsProjectionField<'a>(&'a ProjectionPlan, &'a FieldRecord);
-
-impl Serialize for JsProjectionField<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Field<'a> {
-            name: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            alias: Option<&'a str>,
-            #[serde(skip_serializing_if = "std::ops::Not::not")]
-            typename: bool,
-            #[serde(skip_serializing_if = "std::ops::Not::not")]
-            non_null: bool,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            item_non_null: Vec<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            parent_types: Option<JsTypeGuard<'a>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            condition: Option<JsProjectionCondition<'a>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            selections: Option<JsProjectionFields<'a>>,
-        }
-        let Self(plan, field) = *self;
-        let name = plan.field_name(field);
-        let response_key = plan.response_key(field);
-        // a list level's item comes right after it in the shape
-        let item_non_null = plan
-            .shape(field.nullability())
-            .windows(2)
-            .take_while(|levels| ShapeFlags::from_bits_retain(levels[0]).contains(ShapeFlags::LIST))
-            .map(|levels| ShapeFlags::from_bits_retain(levels[1]).contains(ShapeFlags::NON_NULL))
-            .collect();
-        // a field the router forces to `null` comes from authorization rewrites, the addon has
-        // none
-        Field {
-            name,
-            alias: (response_key != name).then_some(response_key),
-            typename: field.is_typename(),
-            non_null: field.is_non_null(),
-            item_non_null,
-            parent_types: field.parent_guard.map(|guard| JsTypeGuard(plan, guard)),
-            condition: field
-                .condition
-                .map(|condition| JsProjectionCondition(plan, condition)),
-            selections: field
-                .has_children()
-                .then(|| JsProjectionFields(plan, plan.fields(field.children))),
-        }
-        .serialize(serializer)
-    }
-}
-
-struct JsTypeGuard<'a>(&'a ProjectionPlan, TypeGuardId);
-
-impl Serialize for JsTypeGuard<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self(plan, guard) = *self;
-        match plan.guard(guard) {
-            Guard::Exact(name) => serializer.collect_seq([plan.text(name)]),
-            Guard::Set(set) => {
-                serializer.collect_seq(plan.members(set).iter().map(|name| plan.text(*name)))
-            }
-        }
-    }
-}
-
-struct JsProjectionCondition<'a>(&'a ProjectionPlan, ConditionId);
-
-impl Serialize for JsProjectionCondition<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        enum Tagged<'a> {
-            Include(&'a str),
-            Skip(&'a str),
-            ParentType(JsTypeGuard<'a>),
-            FieldType(JsTypeGuard<'a>),
-            EnumValues(Vec<&'a str>),
-            And([JsProjectionCondition<'a>; 2]),
-            Or([JsProjectionCondition<'a>; 2]),
-        }
-        let Self(plan, condition) = *self;
-        match plan.condition(condition) {
-            Condition::Include(variable) => Tagged::Include(plan.text(variable)),
-            Condition::Skip(variable) => Tagged::Skip(plan.text(variable)),
-            Condition::ParentType(guard) => Tagged::ParentType(JsTypeGuard(plan, guard)),
-            Condition::FieldType(guard) => Tagged::FieldType(JsTypeGuard(plan, guard)),
-            Condition::EnumValues(set) => Tagged::EnumValues(
-                plan.members(set)
-                    .iter()
-                    .map(|value| plan.text(*value))
-                    .collect(),
-            ),
-            Condition::And(left, right) => Tagged::And([
-                JsProjectionCondition(plan, left),
-                JsProjectionCondition(plan, right),
-            ]),
-            Condition::Or(left, right) => Tagged::Or([
-                JsProjectionCondition(plan, left),
-                JsProjectionCondition(plan, right),
-            ]),
-        }
-        .serialize(serializer)
-    }
-}
-
-struct JsPlanNode<'a>(&'a PlanNode);
-
-struct JsPlanNodes<'a>(&'a [PlanNode]);
-
-// use the plan's path and selection serializers so reuse reads the same as flatten and requires
+/// A Boolean variable the router works out from the client's: `true` unless every variable
+/// of `notAll` has its value there
 #[derive(Serialize)]
-struct JsEntityReuse<'a> {
-    sources: &'a [FlattenNodePath],
-    copy: &'a RequiresSelectionSet,
+#[serde(rename_all = "camelCase")]
+pub struct JsComputedVariable {
+    not_all: BTreeMap<String, bool>,
 }
 
-impl<'a> From<&'a EntityReuse> for JsEntityReuse<'a> {
-    fn from(reuse: &'a EntityReuse) -> Self {
-        Self {
-            sources: &reuse.sources,
-            copy: &reuse.copy,
-        }
-    }
+fn computed_variables(program: &ExecutionProgram) -> BTreeMap<String, JsComputedVariable> {
+    program
+        .vars
+        .iter()
+        .filter_map(|var| {
+            let atoms = var.none_of.as_deref()?;
+            let not_all = condition(program, atoms);
+            Some((var.name.to_string(), JsComputedVariable { not_all }))
+        })
+        .collect()
 }
+
+/// (variable name, wanted value) of each atom
+fn condition(program: &ExecutionProgram, atoms: &[(u16, bool)]) -> BTreeMap<String, bool> {
+    atoms
+        .iter()
+        .map(|&(var, want)| (program.vars[var as usize].name.to_string(), want))
+        .collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsProjection {
+    root_type: String,
+    fields: Vec<JsField>,
+}
+
+/// One place a response key is written in an object, see `ProjectionField` in
+/// `query-plan.d.ts`
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsField {
+    key: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<Vec<String>>,
+    non_null: Vec<bool>,
+    #[serde(rename = "if", skip_serializing_if = "Option::is_none")]
+    condition: Option<BTreeMap<String, bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_types: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enum_values: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection: Option<JsSelection>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSelection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_type: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    possible_types: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abstract_type: Option<String>,
+    fields: Vec<JsField>,
+}
+
+/// The fields of `layout`, an object stored in `class` (`NO_CLASS`: nothing brings it)
+fn fields(program: &ExecutionProgram, schema: &Schema, layout: u32, class: u32) -> Vec<JsField> {
+    let keys: &[Key] = match class {
+        NO_CLASS => &[],
+        class => &program.classes[class as usize].keys,
+    };
+    program.layouts[layout as usize]
+        .entries
+        .iter()
+        .map(|e| {
+            // a key's own cell is its position, the keys the planner aliased per type
+            // (`key__Type`) come after every own key
+            let stored = (e.cell_index != NO_FIELD)
+                .then(|| keys.get(e.cell_index as usize))
+                .flatten();
+            let from = (e.kind != EntryKind::Typename).then(|| {
+                stored
+                    .map(|own| {
+                        keys.iter()
+                            .filter(|k| k.cell == own.cell)
+                            .map(|k| k.name().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            let enum_values = (e.kind == EntryKind::Enum).then(|| {
+                program.enums[e.child as usize]
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(&v[1..v.len() - 1]).into_owned())
+                    .collect()
+            });
+            let selection = match e.kind {
+                EntryKind::Object => selection(
+                    program,
+                    schema,
+                    e.child,
+                    stored.map_or(NO_CLASS, |k| k.child),
+                ),
+                _ => None,
+            };
+            JsField {
+                key: e.response_key().to_string(),
+                kind: match e.kind {
+                    EntryKind::Typename => "typename",
+                    EntryKind::Scalar => "scalar",
+                    EntryKind::Enum => "enum",
+                    EntryKind::Object => "object",
+                },
+                from,
+                non_null: (0..=e.list_depth)
+                    .map(|l| e.non_null_mask & (1 << l) != 0)
+                    .collect(),
+                condition: (e.cond != 0)
+                    .then(|| condition(program, &program.conds[e.cond as usize])),
+                parent_types: (e.type_guard != 0).then(|| {
+                    program.guards[e.type_guard as usize]
+                        .iter()
+                        .map(|&t| schema.type_name(t).to_string())
+                        .collect()
+                }),
+                enum_values,
+                selection,
+            }
+        })
+        .collect()
+}
+
+/// What an object field's value is written from, `None` when it's always `null`. Its type is
+/// worked out like the router's writer does (`object_type`).
+fn selection(
+    program: &ExecutionProgram,
+    schema: &Schema,
+    child: u32,
+    class: u32,
+) -> Option<JsSelection> {
+    let children = &program.children[child as usize];
+    if children.ty == NONE {
+        return None;
+    }
+    let types = schema.possible_all(children.ty);
+    let visible = |t: &&u32| !schema.ty(**t).hidden;
+    let name = |t: &u32| schema.type_name(*t).to_string();
+    let (object_type, possible_types, abstract_type) = match types {
+        [only] => (Some(name(only)), Vec::new(), None),
+        // an interface object subgraph names the interface itself
+        _ => (
+            None,
+            types.iter().filter(visible).map(name).collect(),
+            (!types.is_empty() && !schema.ty(children.ty).hidden).then(|| name(&children.ty)),
+        ),
+    };
+    Some(JsSelection {
+        object_type,
+        possible_types,
+        abstract_type,
+        fields: fields(program, schema, children.layout, class),
+    })
+}
+
+struct JsPlanNode<'a>(&'a PlanNode, &'a [Option<u32>]);
+
+struct JsPlanNodes<'a>(&'a [PlanNode], &'a [Option<u32>]);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -304,77 +371,39 @@ struct JsFetchNode<'a> {
     depends_on: &'a [FetchId],
     #[serde(skip_serializing_if = "Option::is_none")]
     max_context_groups: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    entity_reuse: Option<JsEntityReuse<'a>>,
 }
 
-impl<'a> From<&'a FetchNode> for JsFetchNode<'a> {
-    fn from(fetch: &'a FetchNode) -> Self {
+impl<'a> JsFetchNode<'a> {
+    fn new(fetch: &'a FetchNode, context_groups: &[Option<u32>]) -> Self {
         let contextual = !FetchContext::variables(&fetch.context).is_empty();
         Self {
             fetch,
             id: fetch.id,
             depends_on: &fetch.depends_on,
-            max_context_groups: contextual
-                .then(|| max_context_groups(fetch.operation.operation.max_context_groups()))
-                .flatten(),
-            entity_reuse: fetch.entity_reuse.as_deref().map(JsEntityReuse::from),
+            max_context_groups: max_context_groups(contextual, fetch.id, context_groups),
         }
     }
 }
 
-/// The most context groups one request may carry, `None` when there's no limit. Configured alias
-/// limits fit in a `u32`, so only no limit gives more: `usize::MAX`, or that divided by the
-/// aliases of a batch.
-fn max_context_groups(groups: usize) -> Option<u32> {
-    u32::try_from(groups).ok()
+/// The most context groups one request of fetch `id` may carry, `None` for no limit
+fn max_context_groups(contextual: bool, id: FetchId, groups: &[Option<u32>]) -> Option<u32> {
+    let groups = groups
+        .get((id.0 as usize).wrapping_sub(1))
+        .copied()
+        .flatten();
+    groups.filter(|_| contextual)
 }
 
-// the batch owns the wire shape here so each nested alias can carry its own reuse data
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsBatchFetchNode<'a> {
-    service_name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    variable_usages: Option<&'a BTreeSet<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operation_kind: Option<&'a OperationKind>,
-    operation: &'a PlanningFetchOperation,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    custom_scalar_paths: Option<&'a CustomScalarPaths>,
-    entity_batch: JsEntityBatch<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    defer: Option<DeferId>,
+    #[serde(flatten)]
+    batch: &'a BatchFetchNode,
     id: FetchId,
     depends_on: &'a [FetchId],
     completes: &'a [FetchId],
     #[serde(skip_serializing_if = "Option::is_none")]
     max_context_groups: Option<u32>,
-}
-
-#[derive(Serialize)]
-struct JsEntityBatch<'a> {
-    #[serde(serialize_with = "serialize_batch_aliases")]
-    aliases: &'a [EntityBatchAlias],
-}
-
-fn serialize_batch_aliases<S: Serializer>(
-    aliases: &[EntityBatchAlias],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(aliases.iter().map(|alias| JsEntityBatchAlias {
-        alias,
-        entity_reuse: alias.entity_reuse.as_deref().map(JsEntityReuse::from),
-    }))
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct JsEntityBatchAlias<'a> {
-    #[serde(flatten)]
-    alias: &'a EntityBatchAlias,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    entity_reuse: Option<JsEntityReuse<'a>>,
 }
 
 #[derive(Serialize)]
@@ -424,45 +453,39 @@ enum JsTaggedPlanNode<'a> {
 impl Serialize for JsPlanNode<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
-            PlanNode::Fetch(fetch) => JsTaggedPlanNode::Fetch(fetch.as_ref().into()),
+            PlanNode::Fetch(fetch) => JsTaggedPlanNode::Fetch(JsFetchNode::new(fetch, self.1)),
             PlanNode::BatchFetch(batch) => JsTaggedPlanNode::BatchFetch(JsBatchFetchNode {
-                service_name: &batch.service_name,
-                variable_usages: batch.variable_usages.as_ref(),
-                operation_kind: batch.operation_kind.as_ref(),
-                operation: &batch.operation,
-                custom_scalar_paths: batch.custom_scalar_paths.as_ref(),
-                entity_batch: JsEntityBatch {
-                    aliases: &batch.entity_batch.aliases,
-                },
-                defer: batch.defer,
+                batch,
                 id: batch.id,
                 depends_on: &batch.depends_on,
                 completes: &batch.completes,
-                max_context_groups: batch
-                    .entity_batch
-                    .aliases
-                    .iter()
-                    .any(|alias| !FetchContext::variables(&alias.context).is_empty())
-                    .then(|| max_context_groups(batch.operation.operation.max_context_groups()))
-                    .flatten(),
+                max_context_groups: max_context_groups(
+                    batch
+                        .entity_batch
+                        .aliases
+                        .iter()
+                        .any(|alias| !FetchContext::variables(&alias.context).is_empty()),
+                    batch.id,
+                    self.1,
+                ),
             }),
             PlanNode::Sequence(sequence) => JsTaggedPlanNode::Sequence {
-                nodes: JsPlanNodes(&sequence.nodes),
+                nodes: JsPlanNodes(&sequence.nodes, self.1),
             },
             PlanNode::Parallel(parallel) => JsTaggedPlanNode::Parallel {
-                nodes: JsPlanNodes(&parallel.nodes),
+                nodes: JsPlanNodes(&parallel.nodes, self.1),
             },
             PlanNode::Flatten(flatten) => JsTaggedPlanNode::Flatten {
                 path: &flatten.path,
-                node: JsPlanNode(&flatten.node),
+                node: JsPlanNode(&flatten.node, self.1),
             },
             PlanNode::Subscription(subscription) => JsTaggedPlanNode::Subscription {
-                primary: (&subscription.primary).into(),
+                primary: JsFetchNode::new(&subscription.primary, self.1),
             },
             PlanNode::Defer(defer) => JsTaggedPlanNode::Defer {
                 primary: JsDeferPrimary {
                     subselection: &defer.primary.subselection,
-                    node: defer.primary.node.as_deref().map(JsPlanNode),
+                    node: defer.primary.node.as_deref().map(|n| JsPlanNode(n, self.1)),
                 },
                 deferred: defer
                     .deferred
@@ -472,7 +495,7 @@ impl Serialize for JsPlanNode<'_> {
                         label: &deferred.label,
                         query_path: &deferred.query_path,
                         subselection: &deferred.subselection,
-                        node: deferred.node.as_deref().map(JsPlanNode),
+                        node: deferred.node.as_deref().map(|n| JsPlanNode(n, self.1)),
                     })
                     .collect(),
             },
@@ -483,13 +506,12 @@ impl Serialize for JsPlanNode<'_> {
 
 impl Serialize for JsPlanNodes<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(JsPlanNode))
+        serializer.collect_seq(self.0.iter().map(|n| JsPlanNode(n, self.1)))
     }
 }
 
 pub struct QueryPlanTask<'a> {
     pub planner: &'a Planner,
-    pub metadata: &'a SchemaMetadata,
     pub query: String,
     pub operation_name: Option<String>,
     pub active_labels: HashSet<String>,
@@ -504,7 +526,6 @@ impl<'a> Task for QueryPlanTask<'a> {
     fn compute(&mut self) -> Result<Self::Output, napi::Error> {
         Ok(query_plan(
             self.planner,
-            self.metadata,
             &self.query,
             self.operation_name.as_deref(),
             std::mem::take(&mut self.active_labels),

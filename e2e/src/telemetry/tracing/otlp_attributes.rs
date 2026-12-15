@@ -801,3 +801,57 @@ async fn test_custom_resource_attributes() {
         "Expected 'custom.foo' resource attribute to be 'bar'"
     );
 }
+
+/// A forwarded operation name is on the subgraph span, with the request's own operation type
+#[ntex::test]
+async fn subgraph_span_has_the_forwarded_operation_name() {
+    let supergraph_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supergraph.graphql");
+    let supergraph_path = supergraph_path.to_str().unwrap();
+
+    let otlp_collector = OtlpCollector::start()
+        .await
+        .expect("Failed to start OTLP collector");
+    let otlp_endpoint = otlp_collector.http_traces_endpoint();
+
+    let subgraphs = TestSubgraphs::builder().build().start().await;
+
+    let router = TestRouter::builder()
+        .inline_config(format!(
+            r#"
+          supergraph:
+            source: file
+            path: {supergraph_path}
+
+          traffic_shaping:
+            all:
+              forward_operation_name: true
+
+          telemetry:
+            tracing:
+              exporters:
+                - kind: otlp
+                  endpoint: {otlp_endpoint}
+                  protocol: http
+                  batch_processor:
+                    scheduled_delay: 50ms
+                    max_export_timeout: 2s
+      "#,
+        ))
+        .with_subgraphs(&subgraphs)
+        .build()
+        .start()
+        .await;
+
+    let res = router
+        .send_graphql_request("query Users { users { id } }", None, None)
+        .await;
+    assert!(res.status().is_success());
+
+    let span = otlp_collector
+        .wait_for_span_by_hive_kind_one("graphql.subgraph.operation")
+        .await;
+    let span = span.to_string();
+    assert!(span.contains("graphql.operation.name: Users__2"), "{span}");
+    assert!(span.contains("graphql.operation.type: query"), "{span}");
+}

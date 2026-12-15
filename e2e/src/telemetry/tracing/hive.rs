@@ -87,9 +87,6 @@ async fn test_hive_http_export() {
     let variable_coercion_span = otlp_collector
         .wait_for_span_by_hive_kind_one("graphql.variable_coercion")
         .await;
-    let normalization_span = otlp_collector
-        .wait_for_span_by_hive_kind_one("graphql.normalize")
-        .await;
     let plan_span = otlp_collector
         .wait_for_span_by_hive_kind_one("graphql.plan")
         .await;
@@ -175,19 +172,6 @@ async fn test_hive_http_export() {
       Status: message='' code='0'
       Attributes:
         hive.kind: graphql.variable_coercion
-        target: hive-router
-    "
-    );
-
-    insta::assert_snapshot!(
-      normalization_span,
-      @r"
-    Span: graphql.normalize
-      Kind: Internal
-      Status: message='' code='0'
-      Attributes:
-        cache.hit: false
-        hive.kind: graphql.normalize
         target: hive-router
     "
     );

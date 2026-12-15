@@ -1,3 +1,4 @@
+use crate::executor::hooks::on_supergraph_load::SupergraphSnapshot;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -8,65 +9,31 @@ use crate::executor::hooks::on_graphql_parse::{
 use crate::executor::plugin_context::PluginRequestState;
 use crate::executor::plugin_trait::{CacheHint, EndControlFlow, StartControlFlow};
 use crate::executor::plugins::hooks;
+use crate::pipeline::operation_text::{hive_operation_hash, minify};
+use crate::pipeline::validation::{Pos, ValidationError};
+use crate::query_planner::planner::doc::{OpKind, Parsed};
 use crate::query_planner::state::supergraph_state::OperationKind;
-use crate::query_planner::utils::parsing::{
-    safe_parse_operation, safe_parse_operation_with_token_limit, shrink_parsed_operation,
-};
 use crate::telemetry::logging::targets;
 use crate::telemetry::traces::spans::graphql::{GraphQLParseSpan, GraphQLSpanOperationIdentity};
-use combine::easy::Info;
-use graphql_tools::parser::minify_query;
-use graphql_tools::parser::query::{Definition, Document, OperationDefinition};
-use graphql_tools::validation::utils::ValidationError;
-use hive_console_sdk::agent::utils::normalize_operation as hive_sdk_normalize_operation;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::cache_state::{CacheHitMiss, EntryResultHitMissExt};
-use crate::pipeline::error::{InternalPipelineError, ParserCacheError, PipelineError};
+use crate::pipeline::error::{ParserCacheError, PipelineError};
 use crate::pipeline::execution_request::GetQueryStr;
 use crate::shared_state::RouterSharedState;
-use tracing::{debug, error, warn, Instrument};
+use tracing::{debug, warn, Instrument};
 
 #[derive(Clone)]
 pub struct ParseCacheEntry {
-    document: Arc<Document<'static, String>>,
+    parsed: Arc<Parsed>,
     document_minified_string: Arc<String>,
     hive_operation_hash: Arc<String>,
 }
 
-impl ParseCacheEntry {
-    #[inline]
-    pub fn try_new(
-        parsed_arc: Arc<Document<'static, String>>,
-        query_str: &str,
-    ) -> Result<Self, PipelineError> {
-        let minified_arc = {
-            Arc::new(minify_query(query_str).map_err(|err| {
-                error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify parsed GraphQL operation");
-                InternalPipelineError::FailedToMinifyParsedOperation(err.to_string())
-            })?)
-        };
-        let hive_normalized_operation = hive_sdk_normalize_operation(&parsed_arc);
-        let hive_minified =
-            minify_query(hive_normalized_operation.to_string().as_ref()).map_err(|err| {
-                error!(
-                    target: targets::GRAPHQL_PARSING,
-                    error = ?err,
-                    "failed to minify GraphQL operation normalized for Hive SDK"
-                );
-                InternalPipelineError::FailedToMinifyParsedOperation(err.to_string())
-            })?;
-        Ok(ParseCacheEntry {
-            document: parsed_arc,
-            document_minified_string: minified_arc,
-            hive_operation_hash: Arc::new(format!("{:x}", md5::compute(hive_minified))),
-        })
-    }
-}
-
 #[derive(Debug)]
 pub struct GraphQLParserPayload {
-    pub parsed_operation: Arc<Document<'static, String>>,
+    /// The client's text parsed, what every later stage reads the operation from
+    pub parsed: Arc<Parsed>,
     pub minified_document: Arc<String>,
     pub operation_name: Option<String>,
     pub operation_type: OperationKind,
@@ -94,6 +61,8 @@ pub async fn parse_operation_with_cache(
     app_state: &RouterSharedState,
     graphql_params: &GraphQLParams,
     plugin_req_state: &Option<PluginRequestState<'_>>,
+    // the schema the parse end hooks' operation view reads types from
+    supergraph: &SupergraphSnapshot,
 ) -> Result<ParseResult, PipelineError> {
     let parse_span = GraphQLParseSpan::new();
 
@@ -144,53 +113,14 @@ pub async fn parse_operation_with_cache(
             .parse_cache
             .entry(cache_key)
             .or_try_insert_with::<_, ParserCacheError>(async {
-                let mut parsed = match app_state.router_config.limits.max_tokens.as_ref() {
-                    Some(cfg) => safe_parse_operation_with_token_limit(query_str, cfg.n),
-                    _ => safe_parse_operation(query_str),
-                }
-                .map_err(|err| {
-                    if let Some(combine::stream::easy::Error::Message(Info::Static(msg))) =
-                        err.0.errors.first()
-                    {
-                        if *msg == "Token limit exceeded" {
-                            warn!(target: targets::GRAPHQL_PARSING, "token limit exceeded");
-
-                            return ParserCacheError::ValidationErrors(
-                                vec![ValidationError {
-                                    locations: vec![err.0.position],
-                                    message: "Token limit exceeded.".to_string(),
-                                    error_code: "TOKEN_LIMIT_EXCEEDED",
-                                }]
-                                .into(),
-                            );
-                        }
-                    }
-
-                    debug!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to parse GraphQL operation");
-
-                    ParserCacheError::ParseError(Arc::new(err))
-                })?;
-
-                shrink_parsed_operation(&mut parsed);
-
-                let parsed_arc = Arc::new(parsed);
-                let minified_arc = Arc::new(minify_query(query_str).map_err(|err| {
-                    error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify parsed GraphQL operation");
-
-                    ParserCacheError::MinifyError(err.to_string())
-                })?);
-                let hive_normalized_operation = hive_sdk_normalize_operation(&parsed_arc);
-                let hive_minified = minify_query(hive_normalized_operation.to_string().as_ref())
-                    .map_err(|err| {
-                        error!(target: targets::GRAPHQL_PARSING, error = ?err, "failed to minify GraphQL operation normalized for Hive SDK");
-
-                        ParserCacheError::MinifyError(err.to_string())
-                    })?;
+                let parsed = parse_text(app_state, query_str)?;
+                let minified_arc = Arc::new(minify(query_str));
+                let hive_operation_hash = hive_operation_hash(parsed.doc());
 
                 Ok(ParseCacheEntry {
-                    document: parsed_arc,
+                    parsed,
                     document_minified_string: minified_arc,
-                    hive_operation_hash: Arc::new(format!("{:x}", md5::compute(hive_minified))),
+                    hive_operation_hash: Arc::new(hive_operation_hash),
                 })
             })
             .await
@@ -207,16 +137,19 @@ pub async fn parse_operation_with_cache(
                 }
             })?;
 
-        let mut parsed_operation = parse_cache_item.document;
+        let parsed = parse_cache_item.parsed;
 
         if !on_end_callbacks.is_empty() {
             let mut end_payload = OnGraphQLParseEndHookPayload {
-                document: parsed_operation,
+                parsed: parsed.clone(),
                 cache_hint,
                 request_context: plugin_req_state
                     .as_ref()
                     .map(|state| state.request_context.for_plugin::<hooks::OnGraphqlParse>())
                     .unwrap(),
+                supergraph: supergraph.clone(),
+                operation_name: graphql_params.operation_name.clone(),
+                variables: graphql_params.variables.clone(),
             };
             for callback in on_end_callbacks {
                 let result = callback(end_payload);
@@ -232,43 +165,20 @@ pub async fn parse_operation_with_cache(
                     }
                 }
             }
-            // Give the ownership back to variables
-            parsed_operation = end_payload.document;
         }
 
         let cache_key_string = cache_key.to_string();
 
-        let (operation_type, operation_name) =
-            match parsed_operation
-                .definitions
-                .iter()
-                .find_map(|def| match def {
-                    Definition::Operation(op) => Some(op),
-                    _ => None,
-                }) {
-                Some(OperationDefinition::Query(def)) => (
-                    OperationKind::Query,
-                    def.name.as_ref().map(|s| s.to_string()),
-                ),
-                Some(OperationDefinition::Mutation(def)) => (
-                    OperationKind::Mutation,
-                    def.name.as_ref().map(|s| s.to_string()),
-                ),
-                Some(OperationDefinition::Subscription(def)) => (
-                    OperationKind::Subscription,
-                    def.name.as_ref().map(|s| s.to_string()),
-                ),
-                Some(OperationDefinition::SelectionSet(_)) => (OperationKind::Query, None),
-                None => {
-                    // This should not happen as we must have at least one operation definition
-                    // but just in case, we handle it gracefully,
-                    // the error will be caught later in the pipeline, specifically in the validation stage
-                    (OperationKind::Query, None)
-                }
-            };
+        let first = parsed.doc().ops.first();
+        let operation_type = match first.map(|op| op.kind) {
+            Some(OpKind::Mutation) => OperationKind::Mutation,
+            Some(OpKind::Subscription) => OperationKind::Subscription,
+            _ => OperationKind::Query,
+        };
+        let operation_name = first.and_then(|op| op.name).map(str::to_string);
 
         let payload = GraphQLParserPayload {
-            parsed_operation,
+            parsed,
             minified_document: parse_cache_item.document_minified_string,
             operation_name,
             operation_type,
@@ -283,4 +193,36 @@ pub async fn parse_operation_with_cache(
     }
     .instrument(parse_span.clone())
     .await
+}
+
+/// The text parsed by the router's parser, with at most `limits.max_tokens` tokens (every
+/// token counts once)
+fn parse_text(app_state: &RouterSharedState, query: &str) -> Result<Arc<Parsed>, ParserCacheError> {
+    let max_tokens = app_state
+        .router_config
+        .limits
+        .max_tokens
+        .as_ref()
+        .map_or(u32::MAX, |cfg| u32::try_from(cfg.n).unwrap_or(u32::MAX));
+    Parsed::with_limit(query.into(), max_tokens)
+        .map(Arc::new)
+        .map_err(|err| {
+            if err.token_limit {
+                warn!(target: targets::GRAPHQL_PARSING, "token limit exceeded");
+                let at = Pos {
+                    line: err.line as usize,
+                    column: err.column as usize,
+                };
+                return ParserCacheError::ValidationErrors(
+                    vec![ValidationError {
+                        locations: vec![at],
+                        message: "Token limit exceeded.".to_string(),
+                        error_code: "TOKEN_LIMIT_EXCEEDED",
+                    }]
+                    .into(),
+                );
+            }
+            debug!(target: targets::GRAPHQL_PARSING, error = %err, "failed to parse GraphQL operation");
+            ParserCacheError::ParseError(Arc::new(err))
+        })
 }

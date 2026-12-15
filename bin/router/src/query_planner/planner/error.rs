@@ -1,16 +1,7 @@
-use crate::query_planner::{
-    ast::fragment_expansion::FragmentExpansionError, graph::error::GraphError,
-    utils::cancellation::CancellationError,
-};
-
-use super::{fetch::error::FetchGraphError, plan_nodes::FetchId};
+use super::plan_nodes::FetchId;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum QueryPlanError {
-    #[error("FetchGraph error: {0}")]
-    FetchGraphFailure(#[from] FetchGraphError),
-    #[error("Graph error: {0}")]
-    GraphFailure(#[from] GraphError),
     #[error("Root fetch is missing")]
     NoRoot,
     #[error("Failed to build a plan")]
@@ -23,8 +14,4 @@ pub enum QueryPlanError {
     DependsOnFetchOfOtherPart { fetch: FetchId, dependency: FetchId },
     #[error("Two fetches have id {id}")]
     DuplicateFetchId { id: FetchId },
-    #[error("Fragment expansion error: {0}")]
-    FragmentExpansionFailure(#[from] FragmentExpansionError),
-    #[error(transparent)]
-    CancellationError(#[from] CancellationError),
 }

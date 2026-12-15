@@ -1,11 +1,20 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::pipeline::validation::fast::doc::{Doc, Ty, Value as DocValue};
 use crate::query_planner::state::supergraph_state::TypeNode;
 use sonic_rs::{JsonNumberTrait, Value, ValueRef};
 
 use crate::executor::introspection::schema::{InputObjectInfo, SchemaMetadata};
-use graphql_tools::validation::rules::ValidationOptions;
+
+/// How strictly variable values are checked
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ValidationOptions {
+    pub disable_int_value_range_validation: bool,
+    /// Accept input object variables with fields their type doesn't define. Only used when
+    /// coercing variable values, inline values are still checked by validation.
+    pub disable_unknown_input_fields_validation: bool,
+}
 
 /// A request error raised while coercing an operation's variable values
 /// (spec: "Coercing Variable Values"). Messages follow graphql-js.
@@ -126,7 +135,7 @@ impl fmt::Display for ValuePath {
 /// An invalid value found by `validate_runtime_value`. The path is collected while the error
 /// travels up, so it holds the innermost segment first.
 #[derive(Debug, PartialEq)]
-struct InvalidValue {
+pub(crate) struct InvalidValue {
     reversed_path: Vec<PathSegment>,
     reason: InvalidValueReason,
 }
@@ -139,43 +148,92 @@ impl InvalidValue {
         }
     }
 
-    fn path(mut self) -> (ValuePath, Box<InvalidValueReason>) {
+    pub(crate) fn path(mut self) -> (ValuePath, Box<InvalidValueReason>) {
         self.reversed_path.reverse();
         (ValuePath(self.reversed_path), Box::new(self.reason))
     }
 }
 
-#[inline]
-pub fn collect_variables(
-    operation: &crate::query_planner::ast::operation::OperationDefinition,
-    variables_map: &mut HashMap<String, Value>,
-    schema_metadata: &SchemaMetadata,
-) -> Result<Option<HashMap<String, Value>>, VariableCoercionError> {
-    collect_variables_with_options(
-        operation,
-        variables_map,
-        schema_metadata,
-        ValidationOptions::default(),
-    )
+/// A variable an operation defines, read once from its parse: what coercion checks a request's
+/// values against
+#[derive(Debug, Clone)]
+pub struct VariableDefinition {
+    pub name: String,
+    pub ty: TypeNode,
+    /// already JSON, so a request doesn't convert it again
+    pub default: Option<Value>,
+}
+
+impl VariableDefinition {
+    /// The variables of the operation called `operation_name` (the first one, without a name)
+    pub fn of_doc(doc: &Doc, operation_name: Option<&str>) -> Vec<VariableDefinition> {
+        let Some(op) = doc
+            .ops
+            .iter()
+            .find(|op| operation_name.is_none() || op.name == operation_name)
+        else {
+            return Vec::new();
+        };
+        doc.vars(op.vars)
+            .iter()
+            .map(|v| VariableDefinition {
+                name: v.name.to_string(),
+                ty: type_node(&v.ty),
+                default: v.default.as_ref().map(|d| json(doc, d)),
+            })
+            .collect()
+    }
+}
+
+fn type_node(ty: &Ty) -> TypeNode {
+    match ty {
+        Ty::Named(name) => TypeNode::Named(name.to_string()),
+        Ty::List(inner) => TypeNode::List(Box::new(type_node(inner))),
+        Ty::NonNull(inner) => TypeNode::NonNull(Box::new(type_node(inner))),
+    }
+}
+
+/// A default value as JSON. Object fields sorted by name, the last one wins on repeats.
+fn json(doc: &Doc, value: &DocValue) -> Value {
+    match value {
+        DocValue::Var(_) | DocValue::Null => Value::new_null(),
+        DocValue::Int(i) => (*i).into(),
+        DocValue::Float(f) => Value::new_f64(*f).unwrap_or_else(Value::new_null),
+        DocValue::Str(raw) => doc.string(raw).into(),
+        DocValue::Bool(b) => (*b).into(),
+        DocValue::Enum(e) => (*e).into(),
+        DocValue::List(items) => {
+            let mut list = Value::new_array_with(items.len());
+            for item in items.iter() {
+                list.append_value(json(doc, item));
+            }
+            list
+        }
+        DocValue::Object(fields) => {
+            let fields: std::collections::BTreeMap<&str, &DocValue> =
+                fields.iter().map(|(k, v)| (&**k, v)).collect();
+            let mut object = Value::new_object_with(fields.len());
+            for (k, v) in fields {
+                object.insert(k, json(doc, v));
+            }
+            object
+        }
+    }
 }
 
 #[inline]
 pub fn collect_variables_with_options(
-    operation: &crate::query_planner::ast::operation::OperationDefinition,
+    variable_definitions: &[VariableDefinition],
     variables_map: &mut HashMap<String, Value>,
     schema_metadata: &SchemaMetadata,
     options: ValidationOptions,
 ) -> Result<Option<HashMap<String, Value>>, VariableCoercionError> {
-    let Some(variable_definitions) = operation.variable_definitions.as_ref() else {
-        return Ok(None);
-    };
-
     let mut variable_values: HashMap<String, Value> =
         HashMap::with_capacity(variable_definitions.len());
 
     for variable_definition in variable_definitions {
         let variable_name = variable_definition.name.as_str();
-        let variable_type = &variable_definition.variable_type;
+        let variable_type = &variable_definition.ty;
 
         if let Some(variable_value) = variables_map.remove(variable_name) {
             validate_runtime_value(
@@ -196,8 +254,7 @@ pub fn collect_variables_with_options(
             continue;
         }
 
-        if let Some(default_value) = &variable_definition.default_value {
-            let default_value_coerced: Value = default_value.into();
+        if let Some(default_value_coerced) = &variable_definition.default {
             validate_runtime_value(
                 default_value_coerced.as_ref(),
                 variable_type,
@@ -212,7 +269,7 @@ pub fn collect_variables_with_options(
                     reason,
                 }
             })?;
-            variable_values.insert(variable_name.to_string(), default_value_coerced);
+            variable_values.insert(variable_name.to_string(), default_value_coerced.clone());
             continue;
         }
 
@@ -235,7 +292,7 @@ pub fn collect_variables_with_options(
 }
 
 #[inline]
-fn validate_runtime_value(
+pub(crate) fn validate_runtime_value(
     value: ValueRef,
     type_node: &TypeNode,
     schema_metadata: &SchemaMetadata,
@@ -252,7 +309,7 @@ fn validate_runtime_value(
     }
     match type_node {
         TypeNode::Named(name) => {
-            if let Some(enum_values) = schema_metadata.enum_values.get(name) {
+            if let Some(enum_values) = schema_metadata.enum_values.get(name.as_str()) {
                 if let ValueRef::String(s) = value {
                     if !enum_values.contains(s) {
                         return Err(InvalidValue::new(InvalidValueReason::InvalidEnumValue {
@@ -266,7 +323,7 @@ fn validate_runtime_value(
                         value: inspect(value),
                     }));
                 }
-            } else if let Some(input_object) = schema_metadata.input_objects.get(name) {
+            } else if let Some(input_object) = schema_metadata.input_objects.get(name.as_str()) {
                 validate_input_object(value, name, input_object, schema_metadata, options)?;
             } else {
                 validate_scalar(name, value, options).map_err(InvalidValue::new)?;
@@ -346,7 +403,7 @@ fn validate_input_object(
             .map_err(|mut invalid| {
                 invalid
                     .reversed_path
-                    .push(PathSegment::Field(field.name.clone()));
+                    .push(PathSegment::Field(field.name.to_string()));
                 invalid
             })?,
             // A field is required only when it is non-null and has no default.
@@ -354,7 +411,7 @@ fn validate_input_object(
                 return Err(InvalidValue::new(
                     InvalidValueReason::MissingRequiredField {
                         type_name: type_name.to_string(),
-                        field_name: field.name.clone(),
+                        field_name: field.name.to_string(),
                         value: inspect(value),
                     },
                 ));

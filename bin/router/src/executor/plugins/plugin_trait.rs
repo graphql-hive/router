@@ -37,7 +37,7 @@ pub enum StartControlFlow<'exec, TEndPayload, TResponse> {
 
 // Override using methods (Like builder pattern)
 // Async Drop
-// Re-export Plugin related types from router crate (graphql_tools validation stuff, plugin stuff from internal crate)
+// Re-export Plugin related types from router crate (plugin stuff from internal crate)
 // Move Plugin stuff from executor to internal
 
 pub trait StartHookPayload<TEndPayload: EndHookPayload<TResponse>, TResponse>

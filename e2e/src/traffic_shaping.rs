@@ -148,3 +148,70 @@ mod traffic_shaping_e2e_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod concurrency_limit_e2e_tests {
+    use std::{thread::sleep, time::Duration};
+
+    use crate::testkit::TestRouter;
+
+    // with one slot and no queue, an operation that comes while another runs is turned away;
+    // `__typename` calls no subgraph and isn't held back
+    #[ntex::test]
+    async fn rejects_operations_over_the_limit() {
+        let mut accounts_server = mockito::Server::new_async().await;
+        let host = accounts_server.host_with_port();
+        let _mock = accounts_server
+            .mock("POST", "/accounts")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_chunked_body(|writer| {
+                sleep(Duration::from_millis(500));
+                writer.write_all(b"{\"data\":{\"users\":[{\"id\":\"1\"}]}}")
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let router = TestRouter::builder()
+            .inline_config(format!(
+                r#"
+                supergraph:
+                    source: file
+                    path: supergraph.graphql
+                traffic_shaping:
+                    router:
+                        concurrency_limit:
+                            min: 1
+                            max: 1
+                            queue: false
+                            reject_status: 429
+                override_subgraph_urls:
+                    subgraphs:
+                        accounts:
+                            url: "http://{host}/accounts"
+                "#
+            ))
+            .build()
+            .start()
+            .await;
+
+        let slow = router.send_graphql_request("{ users { id } }", None, None);
+        let rejected = async {
+            ntex::time::sleep(Duration::from_millis(150)).await;
+            let typename = router
+                .send_graphql_request("{ __typename }", None, None)
+                .await;
+            let users = router
+                .send_graphql_request("{ users { id } }", None, None)
+                .await;
+            (typename, users)
+        };
+        let (slow, (typename, users)) = futures::join!(slow, rejected);
+
+        assert!(slow.status().is_success(), "{}", slow.status());
+        assert!(typename.status().is_success(), "{}", typename.status());
+        assert_eq!(users.status(), ntex::http::StatusCode::TOO_MANY_REQUESTS);
+        assert!(users.headers().contains_key("retry-after"));
+    }
+}

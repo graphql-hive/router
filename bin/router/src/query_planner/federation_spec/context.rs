@@ -1,18 +1,20 @@
-use graphql_tools::parser::schema::{Directive, Value};
+use std::borrow::Cow;
 
 use super::directives::FederationDirective;
+use super::string_arg;
+use crate::sdl::Dir;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ContextDirective {
-    pub name: String,
+pub struct ContextDirective<'s> {
+    pub name: Cow<'s, str>,
 }
 
-impl ContextDirective {
+impl ContextDirective<'_> {
     pub const NAME: &str = "context";
     pub const FROM_CONTEXT_NAME: &str = "context__fromContext";
 }
 
-impl FederationDirective for ContextDirective {
+impl<'s> FederationDirective<'s> for ContextDirective<'s> {
     fn sort_order(&self, other: &Self) -> std::cmp::Ordering {
         self.name.cmp(&other.name)
     }
@@ -21,17 +23,12 @@ impl FederationDirective for ContextDirective {
         Self::NAME
     }
 
-    fn parse(directive: &Directive<'_, String>) -> Self {
-        let mut result = Self::default();
-
-        for (arg_name, arg_value) in &directive.arguments {
-            if arg_name == "name" {
-                if let Value::String(value) = arg_value {
-                    result.name = value.clone();
-                }
-            }
+    fn parse(directive: &Dir<'s>) -> Self {
+        Self {
+            name: directive
+                .arg("name")
+                .and_then(string_arg)
+                .unwrap_or_default(),
         }
-
-        result
     }
 }
