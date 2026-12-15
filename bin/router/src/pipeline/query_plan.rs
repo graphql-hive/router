@@ -105,11 +105,15 @@ pub async fn plan_operation_with_cache(
             .plan_cache
             .entry(plan_cache_key)
             .or_try_insert_with(async {
-                let program =
-                    fast.program(input, forwarded, |sg| options.max_aliases_per_request(sg))?;
-                // `query_planner.timeout`: a plan that took longer fails and isn't cached.
-                // ponytail: checked once planning is done, the planner isn't stopped midway;
-                // check the token inside its loops if plans ever take seconds
+                let program = fast.program(
+                    input,
+                    forwarded,
+                    |sg| options.max_aliases_per_request(sg),
+                    cancellation_token.deadline(),
+                )?;
+                // `query_planner.timeout`: the planner gives up at the deadline, and one that
+                // got done after it (printing and building the program) fails too. Neither is
+                // cached.
                 // One without subgraph requests (introspection) had nothing to plan.
                 if !program.requests.is_empty() && cancellation_token.bail_if_cancelled().is_err() {
                     return Err(ProgramError::Unplannable("query planning timed out".into()));

@@ -580,6 +580,8 @@ pub enum IssueKind {
     NoUsableKey,
     UnprovidableRequires,
     RequiresLoop,
+    /// Planning ran past its deadline and stopped
+    TimedOut,
 }
 
 impl IssueKind {
@@ -599,6 +601,7 @@ impl IssueKind {
             IssueKind::NoUsableKey => "no usable key",
             IssueKind::UnprovidableRequires => "@requires field nobody can provide",
             IssueKind::RequiresLoop => "@requires that loops back on itself",
+            IssueKind::TimedOut => "query planning timed out",
         }
     }
 }
@@ -870,6 +873,10 @@ struct Planner<'s, 'o> {
     replays: Replays,
     /// the `@defer` block being walked
     defer_walk: DeferWalk,
+    /// When to give up (`query_planner.timeout`)
+    deadline: Option<std::time::Instant>,
+    /// Past `deadline`: fields aren't walked anymore, and the plan is `TimedOut`
+    late: bool,
 }
 
 /// Entity fetches are merged by response path alone, type conditions left
@@ -885,7 +892,19 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
 /// an entity fetch right below a root fetch isn't moved into a later request
 /// with fetches that could copy from it, so they can (`ReuseIndex::conflict`).
 pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) -> Plan<'s, 'o> {
-    Planner::new(s, op).build(entity_reuse)
+    plan_by(s, op, entity_reuse, None)
+}
+
+/// `plan_with`, giving up at `deadline`: then the plan's only spot is `IssueKind::TimedOut`
+pub fn plan_by<'s, 'o>(
+    s: &'s Schema<'s>,
+    op: &'o Op<'o>,
+    entity_reuse: bool,
+    deadline: Option<std::time::Instant>,
+) -> Plan<'s, 'o> {
+    let mut planner = Planner::new(s, op);
+    planner.deadline = deadline;
+    planner.build(entity_reuse)
 }
 
 impl<'s, 'o> Plan<'s, 'o> {
@@ -977,23 +996,66 @@ impl<'s, 'o> Planner<'s, 'o> {
             req: ReqSite::default(),
             replays: Replays::for_op(op),
             defer_walk: DeferWalk::default(),
+            deadline: None,
+            late: false,
         }
+    }
+
+    /// Past the deadline? Looks at the clock once every 1024 fields walked, so it costs a
+    /// counter test; `late` stays on once it is
+    #[inline]
+    pub(super) fn out_of_time(&mut self) -> bool {
+        self.late || (self.plan.stats.visited & 1023 == 0 && self.past_deadline())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn past_deadline(&mut self) -> bool {
+        self.late = self
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d);
+        self.late
+    }
+
+    /// What a planning that ran out of time gives: no fetches, one `TimedOut` spot
+    #[cold]
+    fn timed_out(mut self) -> Plan<'s, 'o> {
+        self.plan.spots.clear();
+        self.plan.spots.push(PlanningIssue {
+            kind: IssueKind::TimedOut,
+            ty: NONE,
+            field: NONE,
+        });
+        self.plan
     }
 
     /// The whole of planning, in order
     fn build(mut self, entity_reuse: bool) -> Plan<'s, 'o> {
+        // the deadline is checked as fields are walked and between the steps. Between the
+        // steps only with fetches: one without (introspection) had nothing to plan, it isn't
+        // timed. A walk that stopped left fields out, so that one always fails.
+        let deadline = self.deadline.is_some();
         if !self.ctx_sels.is_empty() {
             self.mark_ctx_sets();
         }
         self.plan_root();
+        if self.late || deadline && !self.plan.fetches.is_empty() && self.past_deadline() {
+            return self.timed_out();
+        }
         if self.clash.needs_second_pass() {
             self.again();
+            if self.late || deadline && self.past_deadline() {
+                return self.timed_out();
+            }
         }
         self.split_branches();
         if !self.apart_at.is_empty() {
             self.check_apart();
         }
         self.compute_waves();
+        if deadline && !self.plan.fetches.is_empty() && self.past_deadline() {
+            return self.timed_out();
+        }
         self.join_same_place();
         self.delay_to_batch(entity_reuse);
         self.join_same_place();

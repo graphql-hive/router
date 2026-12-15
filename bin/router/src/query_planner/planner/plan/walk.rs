@@ -602,7 +602,8 @@ impl<'s, 'o> Planner<'s, 'o> {
 
     pub(super) fn walk_field(&mut self, c: SelectionContext, fid: u32) {
         self.plan.stats.visited += 1;
-        if self.op.masked(fid) {
+        // out of time: the field is left out, like a masked one, and the plan is thrown away
+        if self.op.masked(fid) || self.out_of_time() {
             return;
         }
         let s = self.s;

@@ -16,6 +16,11 @@ impl CancellationToken {
         Self(tokio_util::sync::CancellationToken::new(), Some(deadline))
     }
 
+    /// When `with_timeout` runs out
+    pub fn deadline(&self) -> Option<Instant> {
+        self.1
+    }
+
     pub fn cancel(&self) {
         self.0.cancel();
     }

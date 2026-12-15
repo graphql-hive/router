@@ -144,11 +144,13 @@ impl<'s> PlannerSchemas<'s> {
     /// `forwarded` is the operation's name and which subgraphs get it, the name is part of the
     /// request text, so it's baked in here. It and `max_aliases` (the most `_entities` aliases
     /// one request to the subgraph carries) follow from the text and the router's options.
+    /// Planning gives up at `deadline`.
     pub fn program(
         &self,
         input: &PlanningInput<'_>,
         forwarded: Option<(&str, &OperationNameForwardConfig)>,
         max_aliases: impl Fn(&str) -> usize,
+        deadline: Option<std::time::Instant>,
     ) -> Result<std::sync::Arc<crate::fast_exec::ExecutionProgram>, ProgramError> {
         let held;
         let s = if input.labels == 0 {
@@ -169,9 +171,12 @@ impl<'s> PlannerSchemas<'s> {
         if !rejected.is_empty() {
             op::mask_written(&mut op, doc, rejected);
         }
-        let p = plan::plan_with(s, &op, reuse);
+        let p = plan::plan_by(s, &op, reuse, deadline);
         // nothing can fetch what the operation asks for there
         if let Some(spot) = p.spots.first() {
+            if spot.kind == plan::IssueKind::TimedOut {
+                return Err(ProgramError::Unplannable(spot.kind.as_str().into()));
+            }
             let t = if spot.ty == schema::NONE {
                 "?"
             } else {
@@ -472,9 +477,12 @@ mod tests {
             .filter(|&i| doc.fields[i as usize].name == "dimensions")
             .collect();
         let program = fast
-            .program(&input(&parse(query), &rejected, false), None, |_| {
-                usize::MAX
-            })
+            .program(
+                &input(&parse(query), &rejected, false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
             .unwrap();
         assert_eq!(
             &*program.masked,
@@ -493,8 +501,14 @@ type Query @join__type(graph: A) { me: User @join__field(graph: A) }
 type User @join__type(graph: A) { id: ID! }
 "#;
         let fast = PlannerSchemas::new(SDL).unwrap();
-        let build =
-            |query: &str| fast.program(&input(&parse(query), &[], false), None, |_| usize::MAX);
+        let build = |query: &str| {
+            fast.program(
+                &input(&parse(query), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
+        };
         let aliases = |n: usize| {
             let mut q = String::from("{ me {");
             for i in 0..n {
@@ -536,9 +550,12 @@ type User @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
 "#;
         let fast = PlannerSchemas::new(SDL).unwrap();
         let mut program = fast
-            .program(&input(&parse("{ me { name } }"), &[], false), None, |_| {
-                usize::MAX
-            })
+            .program(
+                &input(&parse("{ me { name } }"), &[], false),
+                None,
+                |_| usize::MAX,
+                None,
+            )
             .unwrap();
         assert_eq!(program.requests.len(), 2);
         // the root request now waits for the entity one, which waits for it
@@ -591,11 +608,37 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
         q.push_str(" fragment F24 on P { items { price } }");
         let start = std::time::Instant::now();
         let program = fast
-            .program(&input(&parse(&q), &[], false), None, |_| usize::MAX)
+            .program(&input(&parse(&q), &[], false), None, |_| usize::MAX, None)
             .unwrap();
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_secs(2), "{took:?}");
         assert_eq!(program.requests.len(), 2);
+    }
+
+    // planning gives up at the deadline instead of finishing a plan nobody waits for
+    #[test]
+    fn planning_past_the_deadline_stops() {
+        let fast =
+            PlannerSchemas::new(include_str!("../../../../../bench/supergraph.graphql")).unwrap();
+        let mut q = String::from("{ topProducts {");
+        for i in 0..4000 {
+            q.push_str(&format!(" p{i}: upc"));
+        }
+        q.push_str(" } }");
+        let parsed = parse(&q);
+        let past = Some(std::time::Instant::now());
+        let err = fast
+            .program(&input(&parsed, &[], false), None, |_| usize::MAX, past)
+            .err()
+            .expect("timed out");
+        assert!(
+            matches!(&err, super::ProgramError::Unplannable(why) if why == "query planning timed out"),
+            "{err:?}"
+        );
+        let later = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert!(fast
+            .program(&input(&parsed, &[], false), None, |_| usize::MAX, later)
+            .is_ok());
     }
 
     // a @fromContext request with copies per value still carries the forwarded name
@@ -628,6 +671,7 @@ type I @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
                 &input(&parse(query), &[], false),
                 Some(("Shop", &config)),
                 |_| usize::MAX,
+                None,
             )
             .unwrap();
         let mut run = OperationRun::new(&program, fast.schema(), b"{}");
