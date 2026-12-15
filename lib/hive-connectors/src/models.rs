@@ -13,8 +13,11 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct Diagnostic {
-    /// A stable identifier such as `INVALID_SELECTION` or `INVALID_URL`.
+    /// An Apollo Connectors validation code, or the Hive extension `INVALID_BATCH`
+    /// for a nonpositive `batch.maxSize`.
     pub code: &'static str,
+    /// The directive argument path, such as `http.headers[0].value`, when known.
+    pub argument: Option<String>,
     /// A human-readable explanation, including the affected argument when known.
     pub message: String,
     /// The zero-based byte offset in the decoded argument string, when known.
@@ -22,9 +25,10 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    fn new(code: &'static str, argument: &str, message: impl Into<String>) -> Self {
         Self {
             code,
+            argument: Some(argument.to_owned()),
             message: message.into(),
             offset: None,
         }
@@ -33,6 +37,7 @@ impl Diagnostic {
     fn parse(code: &'static str, argument: &str, error: ParseError) -> Self {
         Self {
             code,
+            argument: Some(argument.to_owned()),
             message: format!("{argument}: {error}"),
             offset: Some(error.offset),
         }
@@ -82,6 +87,7 @@ impl Connector {
         if args.http.is_none() && version != ConnectVersion::V0_4 {
             return Err(Diagnostic::new(
                 "HTTP_OMITTED_REQUIRES_V0_4",
+                "http",
                 "http is required before connect v0.4",
             ));
         }
@@ -93,6 +99,7 @@ impl Connector {
         {
             return Err(Diagnostic::new(
                 "INVALID_BATCH",
+                "batch.maxSize",
                 "batch.maxSize must be positive",
             ));
         }
@@ -331,8 +338,8 @@ struct HeaderArguments {
     value: Option<String>,
 }
 
-/// Returns true for headers that the connector HTTP client manages itself, so neither connector
-/// declarations nor router header rules may set or propagate them.
+/// Returns true for headers that the HTTP client manages itself, so connector declarations
+/// may not set them.
 pub fn is_transport_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -416,7 +423,7 @@ struct ErrorsArguments {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConnectArguments {
-    // accepted and type-checked, unused at runtime
+    // accepted and type-checked, unused by the router at runtime
     id: Option<String>,
     source: Option<String>,
     selection: String,
@@ -472,9 +479,9 @@ impl ConnectHttpArguments {
         let reason = "http requires exactly one HTTP method";
         let (method, url) = methods
             .next()
-            .ok_or_else(|| Diagnostic::new("MISSING_HTTP_METHOD", reason))?;
+            .ok_or_else(|| Diagnostic::new("MISSING_HTTP_METHOD", "http", reason))?;
         if methods.next().is_some() {
-            return Err(Diagnostic::new("MULTIPLE_HTTP_METHODS", reason));
+            return Err(Diagnostic::new("MULTIPLE_HTTP_METHODS", "http", reason));
         }
         let argument = format!("http.{}", http::Method::from(method));
         let kind = if has_source {
@@ -516,24 +523,33 @@ fn compile_headers(
     version: ConnectVersion,
     headers: Vec<HeaderArguments>,
 ) -> Result<Vec<Header>, Diagnostic> {
-    let invalid = |reason| Diagnostic::new("INVALID_HEADER", reason);
     headers
         .into_iter()
         .enumerate()
         .map(|(index, header)| {
-            let name =
-                HeaderName::try_from(header.name).map_err(|_| invalid("invalid header name"))?;
+            let invalid = |field: &str, reason| {
+                Diagnostic::new(
+                    "INVALID_HEADER",
+                    &format!("http.headers[{index}]{field}"),
+                    reason,
+                )
+            };
+            let name = HeaderName::try_from(header.name)
+                .map_err(|_| invalid(".name", "invalid header name"))?;
             if is_transport_header(&name) {
-                return Err(invalid("header is reserved for the HTTP transport"));
+                return Err(invalid(
+                    ".name",
+                    "header is reserved for the HTTP transport",
+                ));
             }
             let value = match (header.from, header.value) {
                 (Some(from), None) => {
                     if is_static_header(&name) {
-                        return Err(invalid("header does not support from"));
+                        return Err(invalid(".from", "header does not support from"));
                     }
                     HeaderValue::From(
                         HeaderName::try_from(from)
-                            .map_err(|_| invalid("invalid from header name"))?,
+                            .map_err(|_| invalid(".from", "invalid from header name"))?,
                     )
                 }
                 (None, Some(value)) => {
@@ -545,7 +561,7 @@ fn compile_headers(
                         )
                     })?)
                 }
-                _ => return Err(invalid("header requires exactly one of from or value")),
+                _ => return Err(invalid("", "header requires exactly one of from or value")),
             };
             Ok(Header { name, value })
         })
@@ -560,7 +576,8 @@ fn parse_selection(
     Selection::parse(value, version).map_err(|error| {
         let code = match argument {
             "http.body" => "INVALID_BODY",
-            "errors.message" => "INVALID_ERRORS_MESSAGE",
+            "http.path" | "http.queryParams" => "INVALID_URL_PROPERTY",
+            "errors.message" | "errors.extensions" => "INVALID_ERRORS_MESSAGE",
             "isSuccess" => "INVALID_IS_SUCCESS",
             _ => "INVALID_SELECTION",
         };
@@ -587,14 +604,20 @@ fn parse_url(
 ) -> Result<StringTemplate, Diagnostic> {
     let url = StringTemplate::parse(value, version)
         .map_err(|error| Diagnostic::parse("INVALID_URL", argument, error))?;
-    url.validate_url(kind)
-        .map_err(|reason| Diagnostic::new("INVALID_URL", format!("{argument}: {reason}")))?;
+    url.validate_url(kind).map_err(|(code, reason)| {
+        Diagnostic::new(code, argument, format!("{argument}: {reason}"))
+    })?;
     Ok(url)
 }
 
 fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T, Diagnostic> {
     if !args.is_object() {
-        return Err(Diagnostic::new("GRAPHQL_ERROR", "args must be an object"));
+        return Err(Diagnostic {
+            code: "GRAPH_QL_ERROR",
+            argument: None,
+            message: "args must be an object".into(),
+            offset: None,
+        });
     }
     serde_json::from_value(args).map_err(|error| {
         let error = error.to_string();
@@ -605,7 +628,12 @@ fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T, Diagnostic> {
             }
             _ => error,
         };
-        Diagnostic::new("GRAPHQL_ERROR", message)
+        Diagnostic {
+            code: "GRAPH_QL_ERROR",
+            argument: None,
+            message,
+            offset: None,
+        }
     })
 }
 
@@ -631,14 +659,109 @@ mod tests {
 
         let error = compile(json!({"selection": "{"})).unwrap_err();
         assert_eq!(error.code, "INVALID_SELECTION");
+        assert_eq!(error.argument.as_deref(), Some("selection"));
         assert!(error.offset.is_some());
         let error = compile(json!({"selection": "$", "http": {"GET": "/é/{"}})).unwrap_err();
         assert_eq!(error.code, "INVALID_URL");
+        assert_eq!(error.argument.as_deref(), Some("http.GET"));
         assert_eq!(error.offset, Some("/é/".len()));
         assert_eq!(
             error.message,
             "http.GET: unterminated template expression at byte 4"
         );
+    }
+
+    #[test]
+    fn compilation_diagnostics_identify_the_argument() {
+        for (mut args, code, argument) in [
+            (json!({}), "HTTP_OMITTED_REQUIRES_V0_4", "http"),
+            (json!({"http": {}}), "MISSING_HTTP_METHOD", "http"),
+            (
+                json!({"http": {"GET": "/", "POST": "/"}}),
+                "MULTIPLE_HTTP_METHODS",
+                "http",
+            ),
+            (
+                json!({"http": {"GET": "ftp://example.com"}, "source": null}),
+                "INVALID_URL_SCHEME",
+                "http.GET",
+            ),
+            (
+                json!({"http": {"GET": "/"}, "source": null}),
+                "RELATIVE_CONNECT_URL_WITHOUT_SOURCE",
+                "http.GET",
+            ),
+            (
+                json!({"http": {"GET": "https://example.com"}}),
+                "ABSOLUTE_CONNECT_URL_WITH_SOURCE",
+                "http.GET",
+            ),
+            (json!({"http": {"GET": "/.."}}), "INVALID_URL", "http.GET"),
+            (
+                json!({"http": {"GET": "/", "path": "{"}}),
+                "INVALID_URL_PROPERTY",
+                "http.path",
+            ),
+            (
+                json!({"http": {"GET": "/", "queryParams": "{"}}),
+                "INVALID_URL_PROPERTY",
+                "http.queryParams",
+            ),
+            (
+                json!({"http": {"POST": "/", "body": "{"}}),
+                "INVALID_BODY",
+                "http.body",
+            ),
+            (
+                json!({"http": {"GET": "/", "headers": {"name": "host", "from": "x"}}}),
+                "INVALID_HEADER",
+                "http.headers[0].from",
+            ),
+            (
+                json!({"http": {"GET": "/", "headers": {"name": "x", "value": "{"}}}),
+                "INVALID_HEADER",
+                "http.headers[0].value",
+            ),
+            (
+                json!({"http": {"GET": "/"}, "batch": {"maxSize": 0}}),
+                "INVALID_BATCH",
+                "batch.maxSize",
+            ),
+            (
+                json!({"http": {"GET": "/"}, "errors": {"message": "{"}}),
+                "INVALID_ERRORS_MESSAGE",
+                "errors.message",
+            ),
+            (
+                json!({"http": {"GET": "/"}, "errors": {"extensions": "{"}}),
+                "INVALID_ERRORS_MESSAGE",
+                "errors.extensions",
+            ),
+            (
+                json!({"http": {"GET": "/"}, "isSuccess": "{"}),
+                "INVALID_IS_SUCCESS",
+                "isSuccess",
+            ),
+        ] {
+            args["selection"] = json!("$");
+            if args.get("source").is_none() {
+                args["source"] = json!("api");
+            }
+            let error = Connector::compile(
+                ConnectVersion::V0_3,
+                ConnectorPosition {
+                    type_name: "Query".into(),
+                    field_name: Some("item".into()),
+                },
+                args,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, code, "{error}");
+            assert_eq!(error.argument.as_deref(), Some(argument), "{error}");
+        }
+        let error = Source::compile(ConnectVersion::V0_4, json!(null)).unwrap_err();
+        assert_eq!(error.code, "GRAPH_QL_ERROR");
+        assert_eq!(error.argument, None);
     }
 
     #[test]
