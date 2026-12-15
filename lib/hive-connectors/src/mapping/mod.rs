@@ -15,6 +15,7 @@ pub use eval::Variables;
 #[doc(hidden)]
 pub use methods::scalar_string;
 pub use parser::ParseError;
+pub(crate) use parser::MAX_DEPTH;
 pub use shape::{OutputShape, VariablePath};
 #[doc(hidden)]
 pub use template::{

@@ -118,6 +118,7 @@ impl Expansion {
                     interface_objects: BTreeSet::new(),
                 },
                 outputs: BTreeSet::new(),
+                remaining: 10_000,
             };
             service.build(connector).map_err(fail)?;
             services.push((service.metadata, service.schema));
@@ -131,6 +132,7 @@ struct Service<'a> {
     schema: SubgraphSchema,
     metadata: SyntheticSubgraph,
     outputs: BTreeSet<String>,
+    remaining: usize,
 }
 
 struct Coverage {
@@ -295,32 +297,31 @@ impl Service<'_> {
     }
 
     fn add_type(&mut self, name: &str) {
-        if self.schema.types.contains_key(name) {
-            return;
-        }
-        let Some(def) = self.source.types.get(name) else {
-            return;
-        };
-        let mut ty = TypeDefinition::new(def.kind);
-        ty.extension = def.extension;
-        ty.interface_object = def.interface_object;
-        ty.shareable = def.shareable;
-        ty.implements.clone_from(&def.implements);
-        ty.enum_values.clone_from(&def.enum_values);
-        if def.interface_object {
-            ty.keys.clone_from(&def.keys);
-            for key in &mut ty.keys {
-                key.resolvable = false;
+        let mut pending = vec![name];
+        while let Some(name) = pending.pop() {
+            if self.schema.types.contains_key(name) {
+                continue;
             }
-        }
-        if def.kind == TypeKind::InputObject {
-            ty.fields.clone_from(&def.fields);
-        }
-        self.schema.types.insert(name.into(), ty);
-        if def.kind == TypeKind::InputObject {
-            for field in def.fields.values() {
-                self.add_type(split_type_ref(&field.ty).0);
+            let Some(def) = self.source.types.get(name) else {
+                continue;
+            };
+            let mut ty = TypeDefinition::new(def.kind);
+            ty.extension = def.extension;
+            ty.interface_object = def.interface_object;
+            ty.shareable = def.shareable;
+            ty.implements.clone_from(&def.implements);
+            ty.enum_values.clone_from(&def.enum_values);
+            if def.interface_object {
+                ty.keys.clone_from(&def.keys);
+                for key in &mut ty.keys {
+                    key.resolvable = false;
+                }
             }
+            if def.kind == TypeKind::InputObject {
+                ty.fields.clone_from(&def.fields);
+                pending.extend(def.fields.values().map(|field| split_type_ref(&field.ty).0));
+            }
+            self.schema.types.insert(name.into(), ty);
         }
     }
 
@@ -374,6 +375,9 @@ impl Service<'_> {
                                     "{member} is not a member of {name} in the connector subgraph"
                                 ));
                             }
+                            if !item.charge(&mut self.remaining, 0) {
+                                return Err("abstract output exceeds the shape limit".into());
+                            }
                             by_member.entry(member).or_default().push(item.clone());
                         }
                     }
@@ -389,6 +393,9 @@ impl Service<'_> {
                                 .collect(),
                         );
                         for member in source.implementers(name) {
+                            if !stub.charge(&mut self.remaining, 0) {
+                                return Err("abstract output exceeds the shape limit".into());
+                            }
                             by_member.entry(member).or_default().push(stub.clone());
                         }
                     }
@@ -609,6 +616,9 @@ impl FieldSet {
                     "cannot derive an entity key from the whole ${} variable",
                     path.variable
                 ));
+            }
+            if path.path.len() > crate::mapping::MAX_DEPTH {
+                return Err("entity key path exceeds the depth limit".into());
             }
             fields.insert(&path.path);
         }
