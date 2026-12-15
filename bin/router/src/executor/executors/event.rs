@@ -82,12 +82,10 @@ impl EventExecutor {
         timeout: Option<Duration>,
     ) -> Result<BoxStream<'static, Result<SubgraphResponse<'static>, Error>>, Error> {
         let document = parse_operation(request.query).ok_or(Error::EventInvalidOperation)?;
-        let variables =
-            Operation::request_variables(&mut request).map_err(|_| Error::EventInvalidOperation)?;
         let paths = request.custom_scalar_paths.cloned();
         let graph = self.graph.clone();
-        let operation = Operation::new(&document, request.variables.take(), variables)
-            .map_err(|_| Error::EventInvalidOperation)?;
+        let operation =
+            Operation::new(&document, &mut request).map_err(|_| Error::EventInvalidOperation)?;
         let root = graph
             .schema
             .subscription_type_name
@@ -157,7 +155,10 @@ impl EventExecutor {
         );
         Ok(Box::pin(async_stream::try_stream! {
             // reborrow the owned document inside the stream rather than cloning the selection tree
-            let variables = variables.iter_mut().map(|(name, value)| (name.as_str(), value.take())).collect();
+            let variables = variables
+                .iter_mut()
+                .map(|(name, value)| (name.as_str(), value.take()))
+                .collect();
             let operation = Operation { document: &document, inputs: None, variables };
             let schema = &graph.schema;
             let (key, group) = operation.subscription_field(schema, &root)?;
@@ -351,6 +352,20 @@ mod tests {
         }
         "#);
         assert!(stream.next().await.is_none());
+    }
+
+    #[ntex::test]
+    async fn keeps_supplied_and_default_variables_for_event_projection() {
+        let (executor, mut request) = subscription(TestProvider::Online);
+        request.query = "subscription($hide: Boolean!, $show: Boolean = false) {
+            asset { __typename ... on Stock { id @skip(if: $hide) other: id @include(if: $show) } }
+        }";
+        let hide = sonic_rs::json!(true);
+        request.variables = Some(HashMap::from([("hide", &hide)]));
+        let mut stream = executor.subscribe(request, None).await.unwrap();
+        let response = stream.next().await.unwrap().unwrap();
+        let payload: Value = serde_json::from_slice(response.bytes.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["data"]["asset"], json!({"__typename": "Stock"}));
     }
 
     #[ntex::test]

@@ -257,13 +257,11 @@ impl ConnectorExecutor {
                 (&parsed, &pruned)
             }
         };
-        let operation = operation::Operation::request_variables(&mut request)
-            .and_then(|vars| operation::Operation::new(document, request.variables.take(), vars))
-            .map_err(|_| {
-                SubgraphExecutorError::ConnectorInvalidOperation(
-                    "the fetch operation could not be read",
-                )
-            })?;
+        let operation = operation::Operation::new(document, &mut request).map_err(|_| {
+            SubgraphExecutorError::ConnectorInvalidOperation(
+                "the fetch operation could not be read",
+            )
+        })?;
         use crate::query_planner::state::supergraph_state::OperationKind;
         let (kind, selections, _) = operation.root().map_err(|_| {
             SubgraphExecutorError::ConnectorInvalidOperation("the fetch has no query or mutation")

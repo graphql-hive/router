@@ -130,9 +130,10 @@ pub(in crate::executor::executors) struct Operation<'a> {
 }
 
 impl<'doc> Operation<'doc> {
-    pub(in crate::executor::executors) fn request_variables(
+    pub(in crate::executor::executors) fn new(
+        document: &'doc gql::Document,
         request: &mut SubgraphExecutionRequest<'doc>,
-    ) -> Result<HashMap<&'doc str, Value>, ConnectorFailure> {
+    ) -> Result<Self, ConnectorFailure> {
         let mut variables = HashMap::new();
         for (name, variable) in request.raw_variable_values.take().into_iter().flatten() {
             let FetchVariable::Value(value) = variable else {
@@ -140,17 +141,9 @@ impl<'doc> Operation<'doc> {
             };
             variables.insert(name, *value);
         }
-        Ok(variables)
-    }
-
-    pub(in crate::executor::executors) fn new(
-        document: &'doc gql::Document,
-        inputs: Option<HashMap<&'doc str, &'doc sonic_rs::Value>>,
-        variables: HashMap<&'doc str, Value>,
-    ) -> Result<Self, ConnectorFailure> {
         let mut operation = Self {
             document,
-            inputs,
+            inputs: request.variables.take(),
             variables,
         };
         let (_, _, definitions) = operation.root()?;
