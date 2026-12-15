@@ -10,8 +10,6 @@ pub(crate) use hive_connectors::{
 #[cfg(test)]
 pub(crate) use hive_connectors::{ConnectorHttpMethod, Errors};
 
-use crate::executor::headers::sanitizer::is_denied_header;
-
 use super::{
     federation_spec::join_directive::JoinDirectiveDirective,
     state::supergraph_state::{SchemaDocument, SupergraphState},
@@ -68,25 +66,22 @@ struct ConnectLink {
 
 impl ConnectLink {
     fn parse(version: &str, args: &[(String, Literal<'_>)]) -> Result<Self, String> {
-        let version = match version {
-            "v0.1" => ConnectVersion::V0_1,
-            "v0.2" => ConnectVersion::V0_2,
-            "v0.3" => ConnectVersion::V0_3,
-            "v0.4" => ConnectVersion::V0_4,
+        let version = version.parse::<ConnectVersion>().map_err(|reason| {
             // the link url is operator text, only echo it when it looks like a version
-            _ if version
+            if version
                 .strip_prefix('v')
                 .and_then(|version| version.split_once('.'))
                 .is_some_and(|(major, minor)| {
                     [major, minor]
                         .iter()
                         .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-                }) =>
+                })
             {
-                return Err(format!("unsupported connect version {version}"))
+                format!("{reason} {version}")
+            } else {
+                reason.to_owned()
             }
-            _ => return Err("unsupported connect version".into()),
-        };
+        })?;
         let namespace = match argument(args, "as") {
             None | Some(Value::Null) => "connect",
             Some(Value::String(namespace)) if is_name(namespace) => namespace,
@@ -254,12 +249,9 @@ impl ConnectorDefinitions {
                         if type_name.is_some() {
                             return Err(fail("source must be declared on the schema".into()));
                         }
-                        let source = Source::compile_with(
-                            link.version,
-                            directive_args(directive).map_err(fail)?,
-                            denied_header,
-                        )
-                        .map_err(|error| fail(error.message))?;
+                        let source =
+                            Source::compile(link.version, directive_args(directive).map_err(fail)?)
+                                .map_err(|error| fail(error.message))?;
                         let name = source.name.clone();
                         if entry
                             .sources
@@ -279,7 +271,6 @@ impl ConnectorDefinitions {
                                 field_name: field_name.map(str::to_owned),
                             },
                             directive_args(directive).map_err(fail)?,
-                            denied_header,
                             |source| entry.sources.contains_key(source),
                         )
                         .map_err(|error| fail(error.message))?;
@@ -342,11 +333,6 @@ fn list_or_single<'a, 'doc>(value: &'a Literal<'doc>) -> &'a [Literal<'doc>] {
     }
 }
 
-fn denied_header(name: &http::HeaderName) -> bool {
-    // connectors may still override host
-    name != http::header::HOST && is_denied_header(name)
-}
-
 fn directive_args(directive: &Directive<'_, String>) -> Result<serde_json::Value, String> {
     let args = argument(&directive.arguments, "args").ok_or("missing args")?;
     if !matches!(args, Value::Object(_)) {
@@ -404,13 +390,12 @@ mod tests {
     #[test]
     fn sdl_headers_reject_transport_headers_except_host() {
         let header = |name: &str| {
-            Source::compile_with(
+            Source::compile(
                 ConnectVersion::V0_4,
                 serde_json::json!({
                     "name": "api",
                     "http": {"baseURL": "https://example.com", "headers": {"name": name, "value": ""}}
                 }),
-                denied_header,
             )
         };
         assert!(header("proxy-connection").is_err());
