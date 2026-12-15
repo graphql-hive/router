@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Classes with this many keys or fewer find one by scanning: cheaper than hashing
+const KID_SCAN: usize = 16;
+
 impl<'a, 's, 'o> Builder<'a, 's, 'o> {
     pub(super) fn intern_key(&mut self, name: &str) -> u32 {
         if let Some(&k) = self.key_ids.get(name) {
@@ -52,11 +55,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             }
             let kids = std::mem::take(&mut self.classes[b as usize].children_by_key);
             for (k, cb) in kids {
-                match self.classes[a as usize]
-                    .children_by_key
-                    .iter()
-                    .position(|&(ka, _)| ka == k)
-                {
+                match self.kid_pos(a, k) {
                     Some(i) => {
                         let ca = self.classes[a as usize].children_by_key[i].1;
                         match (ca == NO_CLASS, cb == NO_CLASS) {
@@ -65,7 +64,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                             _ => {}
                         }
                     }
-                    None => self.classes[a as usize].children_by_key.push((k, cb)),
+                    None => self.push_kid(a, k, cb),
                 }
             }
         }
@@ -73,13 +72,32 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
 
     /// The child class of `c` at key `k`, made when there's none. `object`: the value is an
     /// object (a leaf kid becomes one).
+    /// Where key `k` is in class `c`'s `children_by_key`
+    fn kid_pos(&self, c: u32, k: u32) -> Option<usize> {
+        let kids = &self.classes[c as usize].children_by_key;
+        if kids.len() <= KID_SCAN {
+            return kids.iter().position(|&(ka, _)| ka == k);
+        }
+        self.kid_at.get(&(c, k)).map(|&i| i as usize)
+    }
+
+    /// Adds key `k` to class `c`, `child` its class
+    fn push_kid(&mut self, c: u32, k: u32, child: u32) {
+        let kids = &mut self.classes[c as usize].children_by_key;
+        kids.push((k, child));
+        let n = kids.len();
+        if n == KID_SCAN + 1 {
+            for (i, &(k, _)) in kids.iter().enumerate() {
+                self.kid_at.insert((c, k), i as u32);
+            }
+        } else if n > KID_SCAN + 1 {
+            self.kid_at.insert((c, k), n as u32 - 1);
+        }
+    }
+
     pub(super) fn ensure_child_class(&mut self, c: u32, k: u32, is_object: bool) -> u32 {
         let c = self.find(c);
-        if let Some(i) = self.classes[c as usize]
-            .children_by_key
-            .iter()
-            .position(|&(ka, _)| ka == k)
-        {
+        if let Some(i) = self.kid_pos(c, k) {
             let child = self.classes[c as usize].children_by_key[i].1;
             if child != NO_CLASS || !is_object {
                 return child;
@@ -93,7 +111,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
         } else {
             NO_CLASS
         };
-        self.classes[c as usize].children_by_key.push((k, child));
+        self.push_kid(c, k, child);
         child
     }
 
@@ -136,7 +154,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                 // introspection is answered by the router as one value: kept whole, like a
                 // custom scalar
                 if child_sets.is_empty() || (c == root && intro.contains(&k)) {
-                    self.classes[c as usize].children_by_key.push((k, NO_CLASS));
+                    self.push_kid(c, k, NO_CLASS);
                     continue;
                 }
                 child_sets.sort_unstable();
@@ -149,7 +167,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
                         id
                     }
                 };
-                self.classes[c as usize].children_by_key.push((k, child));
+                self.push_kid(c, k, child);
             }
         }
     }

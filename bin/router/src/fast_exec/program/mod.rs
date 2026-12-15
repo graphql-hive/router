@@ -768,6 +768,9 @@ pub(crate) struct Builder<'a, 's, 'o> {
     key_names: Vec<std::borrow::Cow<'a, str>>,
     key_ids: FxMap<std::borrow::Cow<'a, str>, u32>,
     classes: Vec<StoreClassBuilder>,
+    /// (class, key) -> its place in `children_by_key`, for classes with more than
+    /// `KID_SCAN` keys (fewer are scanned)
+    kid_at: FxMap<(u32, u32), u32>,
     set_lists: FxMap<Vec<u32>, u32>,
     /// class of each path node, NO_CLASS until asked
     path_class: Vec<u32>,
@@ -912,6 +915,7 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             key_names: Vec::new(),
             key_ids: map(op.fields.len()),
             classes: sc.classes,
+            kid_at: FxMap::default(),
             set_lists: sc.set_lists,
             path_class: sc.path_class,
             walked: sc.walked,

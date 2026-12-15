@@ -1153,3 +1153,25 @@ fn fragments_spread_twice_per_level_compile_in_linear_time() {
         Some(1)
     );
 }
+
+#[test]
+fn many_aliases_compile_in_linear_time() {
+    // every alias is a key of `me` and an entity fetch path: walking a node's keys per key
+    // made planning and building quadratic (20k of each took 3 s, release)
+    let mut q = String::from("{ me {");
+    for i in 0..30_000 {
+        q.push_str(&format!(" a{i}: reviews {{ body }} n{i}: name"));
+    }
+    q.push_str(" } }");
+    let q: &'static str = Box::leak(q.into_boxed_str());
+    let src: &'static str = Box::leak(format!("{HEAD}{USERS}").into_boxed_str());
+    let s = schema::load(src).unwrap();
+    let start = std::time::Instant::now();
+    let o = op::parse(q, &s).unwrap();
+    let p = plan::plan_with(&s, &o, false);
+    let reqs = print::requests(&p);
+    let program = crate::fast_exec::program::build(&s, &p, &reqs);
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    assert!(program.too_large().is_none());
+}

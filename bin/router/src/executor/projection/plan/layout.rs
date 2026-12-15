@@ -18,16 +18,18 @@ pub struct ObjectLayout {
     pub duplicate_slot_count: u16,
     /// The `@defer` fragments written right in this object
     pub anchors: Box<[DeferAnchor]>,
-    /// (entry, field name) for the entries whose key is an alias: null errors name the field
+    /// (entry, field name) for the entries whose key is an alias, by entry: null errors name
+    /// the field
     pub aliased: Box<[(u16, Box<str>)]>,
 }
 
 impl ObjectLayout {
     /// The field name of entry `i`, its key when it isn't aliased
     pub fn field_name<'a>(&'a self, i: usize, e: &'a FieldLayout) -> &'a str {
-        match self.aliased.iter().find(|a| a.0 as usize == i) {
-            Some(a) => &a.1,
-            None => e.response_key(),
+        // sorted by entry
+        match self.aliased.binary_search_by_key(&i, |a| a.0 as usize) {
+            Ok(at) => &self.aliased[at].1,
+            Err(_) => e.response_key(),
         }
     }
 }
@@ -661,8 +663,9 @@ impl<'a, 's, 'o> Builder<'a, 's, 'o> {
             .iter()
             .enumerate()
             .filter_map(|(at, &(_, x))| {
-                let a = aliased.iter().find(|a| a.0 == x)?;
-                Some((at as u16, a.1.into()))
+                // pushed as the entries were: sorted by entry
+                let a = aliased.binary_search_by_key(&x, |a| a.0).ok()?;
+                Some((at as u16, aliased[a].1.into()))
             })
             .collect();
         let l = &mut self.layouts[id as usize];

@@ -788,6 +788,10 @@ struct Planner<'s, 'o> {
     /// (name, type signature) per tag - 1, see `alias_apart`
     apart_sigs: Vec<(u32, (TypeId, u16, u8))>,
     req_ids: FxMap<(u32, String, u32), u32>,
+    /// `ensure` answers after a long walk of a node's children, (node, name, sub-selection
+    /// empty) -> the child that has it, `WRITTEN` when a written field does. Children are only
+    /// ever appended, so an answer holds: what's before it doesn't change.
+    ensured: FxMap<(u32, u32, bool), u32>,
     /// built on first use, see `key_shared`
     set_links: Option<SetLinks>,
     /// the field an escape unit is being planned for (see `split_off`)
@@ -931,6 +935,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             escapes: Vec::new(),
             apart_sigs: Vec::new(),
             req_ids: FxMap::default(),
+            ensured: FxMap::default(),
             set_links: None,
             unit_root: NONE,
             extra_ids: FxMap::default(),
