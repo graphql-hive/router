@@ -289,7 +289,7 @@ fn request_mappings_cannot_mix_batch_and_this() {
 }
 
 #[test]
-fn path_allows_unknown_but_not_nullable_segments() {
+fn path_rejects_unknown_and_nullable_segments() {
     let mut schema = schema();
     schema
         .types
@@ -304,10 +304,13 @@ fn path_allows_unknown_but_not_nullable_segments() {
         .ty = "[ID]!".into();
     let input =
         |path| directives(json!({"http":{"GET":"https://a", "path":path}, "selection":"$"}));
-    assert!(codes(&schema, input("$([$config.a])")).is_empty());
-    for path in ["$args.id", "$([null])"] {
+    assert!(codes(&schema, input("$config.a")).is_empty());
+    for path in ["[$config.a]", "$([$config.a])", "$args.id", "$([null])"] {
         assert_eq!(codes(&schema, input(path)), ["INVALID_URL_PROPERTY"]);
     }
+    let mut source = directives(json!({"source":"s", "http":{"GET":"/x"}, "selection":"$"}));
+    source.sources.push(json!({"name":"s", "http":{"baseURL":"https://e.com", "path":"[$config.x]", "queryParams":"a: $request.headers.x->first"}}));
+    assert_eq!(codes(&schema, source), ["INVALID_URL_PROPERTY"]);
 }
 
 #[test]
