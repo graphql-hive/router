@@ -397,9 +397,9 @@ pub fn parse_body(
     parsed
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 const ONES: u64 = 0x0101_0101_0101_0101;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 const HIGH: u64 = 0x8080_8080_8080_8080;
 
 #[inline(always)]
@@ -416,7 +416,7 @@ fn load_padded_u64_le(input: &[u8], pos: usize) -> u64 {
 }
 
 /// The index of the first quote, backslash or control byte in the chunk, 8 when none.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 fn first_special_offset(chunk: u64) -> usize {
     let zero = |bytes: u64| bytes.wrapping_sub(ONES) & !bytes & HIGH;
@@ -924,7 +924,7 @@ unsafe fn nibbles(mask: std::arch::aarch64::uint8x16_t) -> u64 {
     ))))
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 fn chunk16(input: &[u8], pos: usize) -> (usize, bool) {
     let a = load_padded_u64_le(input, pos);
@@ -934,6 +934,67 @@ fn chunk16(input: &[u8], pos: usize) -> (usize, bool) {
     }
     let b = load_padded_u64_le(input, pos + 8);
     (8 + first_special_offset(b), (a | b) & HIGH != 0)
+}
+
+/// The x86_64 `chunk16`: SSE2, which every x86_64 CPU has
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn chunk16(input: &[u8], pos: usize) -> (usize, bool) {
+    let Some(bytes) = input.get(pos..pos + 16) else {
+        let mut padded = [0u8; 16];
+        let rest = input.get(pos..).unwrap_or_default();
+        padded[..rest.len()].copy_from_slice(rest);
+        return chunk16(&padded, 0);
+    };
+    // SAFETY: 16 bytes in bounds, SSE2 is part of x86_64
+    unsafe {
+        use std::arch::x86_64::*;
+        let v = _mm_loadu_si128(bytes.as_ptr().cast());
+        let found = _mm_movemask_epi8(specials_x86(v)) as u32;
+        let high = _mm_movemask_epi8(v) as u32;
+        if found == 0 {
+            return (16, high != 0);
+        }
+        let at = found.trailing_zeros();
+        (at as usize, high & ((1u32 << at) - 1) != 0)
+    }
+}
+
+/// 0xff in the lanes of quotes, backslashes and control bytes
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn specials_x86(v: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    // SSE2 compares are signed: `max(v, 0x1f) == 0x1f` is the unsigned `v < 0x20`
+    let control = _mm_cmpeq_epi8(_mm_max_epu8(v, _mm_set1_epi8(0x1f)), _mm_set1_epi8(0x1f));
+    let quote = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'"' as i8));
+    let backslash = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\\' as i8));
+    _mm_or_si128(_mm_or_si128(quote, backslash), control)
+}
+
+/// The x86_64 `scan`, the same one pass as the aarch64 one, in SSE2
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn scan(input: &[u8], mut pos: usize, high: &mut u8) -> Option<usize> {
+    use std::arch::x86_64::*;
+    // SAFETY: every load reads 16 bytes that are in bounds, SSE2 is part of x86_64
+    unsafe {
+        let mut acc = _mm_setzero_si128();
+        while pos + 32 <= input.len() {
+            let a = _mm_loadu_si128(input.as_ptr().add(pos).cast());
+            let b = _mm_loadu_si128(input.as_ptr().add(pos + 16).cast());
+            acc = _mm_or_si128(acc, _mm_or_si128(a, b));
+            let found = _mm_movemask_epi8(specials_x86(a)) as u32
+                | (_mm_movemask_epi8(specials_x86(b)) as u32) << 16;
+            if found != 0 {
+                *high |= if _mm_movemask_epi8(acc) != 0 { 0x80 } else { 0 };
+                return Some(pos + found.trailing_zeros() as usize);
+            }
+            pos += 32;
+        }
+        *high |= if _mm_movemask_epi8(acc) != 0 { 0x80 } else { 0 };
+    }
+    scan_tail(input, pos, high)
 }
 
 /// The first quote, backslash or control byte at or after `pos`, in one pass. ORs the bytes
@@ -980,7 +1041,7 @@ fn scan(input: &[u8], mut pos: usize, high: &mut u8) -> Option<usize> {
     scan_tail(input, pos, high)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
 fn scan(input: &[u8], pos: usize, high: &mut u8) -> Option<usize> {
     let end = pos + memchr::memchr2(b'"', b'\\', input.get(pos..)?)?;
@@ -1000,7 +1061,7 @@ fn scan(input: &[u8], pos: usize, high: &mut u8) -> Option<usize> {
     Some(end)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn scan_tail(input: &[u8], mut pos: usize, high: &mut u8) -> Option<usize> {
     while let Some(&byte) = input.get(pos) {
         if byte == b'"' || byte == b'\\' || byte < 0x20 {
@@ -1126,6 +1187,55 @@ pub fn array_items(input: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use crate::query_planner::planner::plan_nodes::CustomScalarPaths;
+
+    /// `chunk16` and `scan` against a byte by byte loop, at every offset of mixed inputs
+    #[test]
+    fn string_scans_find_what_a_loop_finds() {
+        let special = |b: u8| b == b'"' || b == b'\\' || b < 0x20;
+        let alphabet = [
+            b'a', b'z', b' ', b'"', b'\\', 0x01, 0x1f, 0x7f, 0x80, 0xc3, 0xa9, 0xff,
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for len in 0..90 {
+            for _ in 0..40 {
+                let input: Vec<u8> = (0..len)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        // mostly plain bytes, so specials land at every distance
+                        match seed % 16 {
+                            0..=9 => b'a' + (seed % 26) as u8,
+                            n => alphabet[(n as usize + (seed >> 8) as usize) % alphabet.len()],
+                        }
+                    })
+                    .collect();
+                for pos in 0..=len {
+                    // past the end reads as a control byte
+                    let byte = |i: usize| input.get(i).copied().unwrap_or(0);
+                    let at = (0..16).find(|&i| special(byte(pos + i))).unwrap_or(16);
+                    let high = (0..at).any(|i| byte(pos + i) >= 0x80);
+                    assert_eq!(
+                        super::chunk16(&input, pos),
+                        (at, high),
+                        "{input:?} at {pos}"
+                    );
+
+                    let found = (pos..len).find(|&i| special(input[i]));
+                    let mut seen = 0;
+                    assert_eq!(
+                        super::scan(&input, pos, &mut seen),
+                        found,
+                        "{input:?} at {pos}"
+                    );
+                    let end = found.unwrap_or(len);
+                    if input[pos..end].iter().any(|&b| b >= 0x80) {
+                        assert!(seen >= 0x80, "{input:?} at {pos}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn has_errors_looks_at_top_level_errors() {
