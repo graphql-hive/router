@@ -246,7 +246,7 @@ fn union_outputs_select_local_members_and_report_the_failing_connector() {
         schema(
             "Query",
             Some("item"),
-            json!({"selection": "__typename: \"Game\" title"}),
+            json!({"selection": "__typename: $.kind->match(['book', 'Book'], [@, 'Game']) title"}),
         )
         .connectors,
     );

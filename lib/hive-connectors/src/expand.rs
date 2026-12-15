@@ -350,24 +350,32 @@ impl Service<'_> {
                     continue;
                 };
                 match fields.get("__typename") {
-                    Some(OutputShape::StringLiteral(member)) => {
-                        let valid = if def.kind == TypeKind::Union {
-                            def.members.contains(member)
-                        } else {
-                            source
-                                .types
-                                .get(member)
-                                .is_some_and(|ty| ty.implements.iter().any(|i| i == name))
+                    Some(typename) => {
+                        let alternatives = match typename {
+                            OutputShape::OneOf(items) => items.as_slice(),
+                            other => std::slice::from_ref(other),
                         };
-                        if !valid {
-                            return Err(format!(
-                                "{member} is not a member of {name} in the connector subgraph"
-                            ));
+                        for alternative in alternatives {
+                            let OutputShape::StringLiteral(member) = alternative else {
+                                return Err(format!(
+                                    "{name} output needs a statically known __typename"
+                                ));
+                            };
+                            let valid = source.types.get(member).is_some_and(|ty| {
+                                ty.kind == TypeKind::Object
+                                    && if def.kind == TypeKind::Union {
+                                        def.members.contains(member)
+                                    } else {
+                                        ty.implements.iter().any(|i| i == name)
+                                    }
+                            });
+                            if !valid {
+                                return Err(format!(
+                                    "{member} is not a member of {name} in the connector subgraph"
+                                ));
+                            }
+                            by_member.entry(member).or_default().push(item.clone());
                         }
-                        by_member.entry(member).or_default().push(item.clone());
-                    }
-                    Some(_) => {
-                        return Err(format!("{name} output needs a statically known __typename"));
                     }
                     None if def.kind == TypeKind::Interface => {
                         let stub = OutputShape::Object(
