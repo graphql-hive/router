@@ -328,6 +328,112 @@ fn entity_resolver_positions_and_argument_types() {
 }
 
 #[test]
+fn schema_rules_run_only_after_connector_checks() {
+    let mut schema = items();
+    schema.subscription = Some("Events".into());
+    schema
+        .types
+        .insert("Events".into(), object(&[("event", "ID")]));
+    schema
+        .types
+        .insert("Result".into(), TypeDefinition::new(TypeKind::Union));
+    schema.version = V0_3;
+    let mut input = directives(json!({"http":{"GET":"https://a"}, "selection":"id"}));
+    input.federation_imports = vec!["@context".into(), "fromContext".into()];
+    assert_eq!(
+        codes(&schema, input),
+        [
+            "SUBSCRIPTION_IN_CONNECTORS",
+            "CONNECTORS_UNSUPPORTED_ABSTRACT_TYPE",
+            "CONNECTORS_UNSUPPORTED_FEDERATION_DIRECTIVE",
+            "CONNECTORS_UNSUPPORTED_FEDERATION_DIRECTIVE"
+        ]
+    );
+    assert_eq!(
+        codes(&schema, directives(json!({"http":{}, "selection":"id"}))),
+        ["MISSING_HTTP_METHOD"]
+    );
+    schema.version = V0_4;
+    schema.subscription = None;
+    schema.types.remove("Events");
+    let input = || directives(json!({"http":{"GET":"https://a"}, "selection":"id"}));
+    assert_eq!(codes(&schema, input()), ["CONNECTORS_UNRESOLVED_FIELD"]);
+    schema
+        .types
+        .get_mut("Item")
+        .unwrap()
+        .fields
+        .get_mut("name")
+        .unwrap()
+        .external = true;
+    assert!(codes(&schema, input()).is_empty());
+}
+
+#[test]
+fn resolvable_keys_require_a_covering_connector() {
+    let mut schema = items();
+    schema
+        .types
+        .get_mut("Item")
+        .unwrap()
+        .keys
+        .push(crate::schema::Key {
+            fields: "id".into(),
+            resolvable: true,
+        });
+    let input = || directives(json!({"http":{"GET":"https://a"},"selection":"name"}));
+    assert_eq!(codes(&schema, input()), ["MISSING_ENTITY_CONNECTOR"]);
+    let mut resolved = input();
+    resolved.connectors.push(connect(
+        "Item",
+        None,
+        json!({"http":{"GET":"https://a/{$this.id}/{$this.name}"},"selection":"name"}),
+    ));
+    assert!(codes(&schema, resolved).is_empty());
+    let mut invalid = input();
+    invalid.connectors.push(connect(
+        "Item",
+        None,
+        json!({"http":{"POST":"https://a","body":"$this"},"selection":"name"}),
+    ));
+    assert_eq!(codes(&schema, invalid), ["CONNECTORS_CANNOT_RESOLVE_KEY"]);
+    schema.types.get_mut("Item").unwrap().keys[0].resolvable = false;
+    assert_eq!(codes(&schema, input()), ["CONNECTORS_UNRESOLVED_FIELD"]);
+}
+
+#[test]
+fn batch_keys_are_read_from_each_response() {
+    let mut schema = items();
+    schema
+        .types
+        .get_mut("Item")
+        .unwrap()
+        .keys
+        .push(crate::schema::Key {
+            fields: "id".into(),
+            resolvable: true,
+        });
+    let batch = |selection| {
+        let mut input = directives(json!({"http":{"GET":"https://a"},"selection":"id"}));
+        input.connectors.push(connect(
+            "Item",
+            None,
+            json!({"http":{"POST":"https://a","body":"$batch { id }"},"selection":selection}),
+        ));
+        input
+    };
+    assert_eq!(
+        codes(&schema, batch("name")),
+        ["CONNECTORS_BATCH_KEY_NOT_IN_SELECTION"]
+    );
+    assert_eq!(
+        codes(&schema, batch("name id: $context.id")),
+        ["CONNECTORS_NON_ROOT_BATCH_KEY"]
+    );
+    assert!(codes(&schema, batch("name id: $.key")).is_empty());
+}
+
+#[test]
 fn transport_structure() {
     for (http, code) in [
         (json!({}), "MISSING_HTTP_METHOD"),

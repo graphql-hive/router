@@ -81,6 +81,40 @@ impl Selection {
         shape(&self.0, &Unknown, &Unknown, &mut variables)
     }
 
+    pub(crate) fn maps_from_variable(&self, path: &[String]) -> bool {
+        fn external(expr: &Expr, path: &[String], inherited: bool) -> bool {
+            let (fields, source) = match expr {
+                Expr::Fields(fields) | Expr::Object(fields) | Expr::LegacyObject(fields) => {
+                    (fields, inherited)
+                }
+                Expr::Path(head, steps, children) => {
+                    let source = match head {
+                        Head::Variable(_) => true,
+                        Head::Expression(inner) | Head::Literal(inner) => {
+                            external(inner, &[], inherited)
+                        }
+                        _ => inherited,
+                    } && steps
+                        .iter()
+                        .all(|step| matches!(step, Step::Key(_) | Step::Optional));
+                    let Some(fields) = children else {
+                        return source;
+                    };
+                    (fields, source)
+                }
+                _ => return false,
+            };
+            let Some((name, rest)) = path.split_first() else {
+                return false;
+            };
+            fields.iter().any(|member| match &member.name {
+                Some(key) => key == name && external(&member.value, rest, source),
+                None => external(&member.value, path, source),
+            })
+        }
+        external(&self.0, path, false)
+    }
+
     pub(crate) fn legacy_shape(&self) -> OutputShape {
         // legacy selection groups come from syntax, not the result of a method or literal
         fn group(expr: &Expr) -> OutputShape {
