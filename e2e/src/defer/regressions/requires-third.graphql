@@ -1,0 +1,59 @@
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION) @link(url: "https://specs.apollo.dev/context/v0.1", import: ["@context"], for: SECURITY) {
+  query: Query
+}
+
+directive @context(name: String!) repeatable on INTERFACE | OBJECT | UNION
+
+directive @context__fromContext(field: context__ContextFieldValue) on ARGUMENT_DEFINITION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+scalar context__ContextFieldValue
+
+scalar join__FieldSet
+
+scalar join__FieldValue
+
+scalar link__Import
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+enum link__Purpose {
+  SECURITY
+  EXECUTION
+}
+
+enum join__Graph {
+  E_e63426b01e74c808 @join__graph(name: "g_d39d5844fe327901", url: "http://0.0.0.0:4200/g_d39d5844fe327901")
+  E_0ba9c1548b343870 @join__graph(name: "g_b193b8d539b1f6bd", url: "http://0.0.0.0:4200/g_b193b8d539b1f6bd")
+  E_a2836a98fe35c6b5 @join__graph(name: "g_1bcf0bb0c5625ed7", url: "http://0.0.0.0:4200/g_1bcf0bb0c5625ed7")
+}
+
+type Query @join__type(graph: E_e63426b01e74c808) @join__type(graph: E_0ba9c1548b343870) @join__type(graph: E_a2836a98fe35c6b5) {
+  f_6fd2d027566477e8(a_2ea90ee636339de5: ID!): T_0a7d72663b6a2897 @join__field(graph: E_e63426b01e74c808)
+}
+
+type T_0a7d72663b6a2897 @join__type(graph: E_e63426b01e74c808, key: "f_61470ae6d2052e69") @join__type(graph: E_0ba9c1548b343870, key: "f_61470ae6d2052e69") @join__type(graph: E_a2836a98fe35c6b5, key: "f_61470ae6d2052e69") {
+  f_61470ae6d2052e69: ID!
+  f_8d0d36016ebd1501: String! @join__field(graph: E_e63426b01e74c808)
+  f_547cee5b98c1087f: String! @join__field(graph: E_0ba9c1548b343870) @join__field(graph: E_a2836a98fe35c6b5, external: true)
+  f_76e649c246dd14ce: [String!]! @join__field(graph: E_a2836a98fe35c6b5, requires: "f_547cee5b98c1087f")
+  f_acd4246db2c072de: String! @join__field(graph: E_a2836a98fe35c6b5, requires: "f_547cee5b98c1087f")
+}

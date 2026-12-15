@@ -6,6 +6,8 @@
 //! - `errors`: subgraph errors, nulls stopping at the fragment, authorization
 //! - `fetching`: which subgraph calls run, and when
 //! - `plugins`: plugin hooks with deferred operations
+//! - `regressions`: deferred fields that need a requirement, a context value or a key first, on
+//!   anonymized supergraphs in `regressions/`
 //!
 //! Most tests go through [`Setup`]: the snapshot shows the parts the router sends (one JSON
 //! per line), then every subgraph request, and the merged parts are checked against the same
@@ -26,6 +28,7 @@ mod errors;
 mod fetching;
 mod paths;
 mod plugins;
+mod regressions;
 mod shapes;
 mod transport;
 
