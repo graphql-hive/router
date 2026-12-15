@@ -14,7 +14,7 @@ use super::{
         mapping::{output_items, OutputShape, Selection, StringTemplate},
         ConnectVersion, ConnectorDefinitions,
     },
-    state::supergraph_state::{SchemaDocument, SubgraphName, SupergraphState},
+    state::supergraph_state::{SchemaDocument, SubgraphName, SupergraphField, SupergraphState},
 };
 
 const EVENTS_SPEC: &str = "https://specs.graphql-hive.com/events/";
@@ -147,7 +147,7 @@ impl EventDefinitions {
                 state,
                 *owner,
                 graph_id,
-                definition.inner_type_in(Some(graph_id)),
+                definition,
                 &[&selection.output_shape()],
             )
             .map_err(|reason| fail(&reason))?;
@@ -242,13 +242,30 @@ impl EventDefinitions {
     }
 }
 
+fn matches_list_depth(shape: &OutputShape, depth: usize) -> bool {
+    match shape {
+        OutputShape::Unknown | OutputShape::Null | OutputShape::Missing => true,
+        OutputShape::OneOf(items) => items.iter().all(|item| matches_list_depth(item, depth)),
+        OutputShape::Array(item) => depth > 0 && matches_list_depth(item, depth - 1),
+        _ => depth == 0,
+    }
+}
+
 fn validate_selection(
     state: &SupergraphState,
     owner: u16,
     graph_id: &str,
-    ty: &str,
+    field: &SupergraphField,
     shapes: &[&OutputShape],
 ) -> Result<(), String> {
+    let depth = field.field_type.list_depth();
+    if !shapes.iter().all(|shape| matches_list_depth(shape, depth)) {
+        return Err(format!(
+            "selection for {} must have list depth {depth}",
+            field.name
+        ));
+    }
+    let ty = field.inner_type_in(Some(graph_id));
     let Some(types) = state.possible_types_in_subgraph(ty, graph_id) else {
         return Ok(());
     };
@@ -256,10 +273,28 @@ fn validate_selection(
     for shape in shapes {
         output_items(shape, &mut items);
     }
-    if !types.contains(ty) && items.iter().any(|shape| {
-        matches!(shape, OutputShape::Object(fields) if matches!(fields.get("__typename"), None | Some(OutputShape::Missing | OutputShape::Null)))
-    }) {
-        return Err(format!("selection must map {ty}.__typename"));
+    for item in &items {
+        let OutputShape::Object(fields) = item else {
+            continue;
+        };
+        let Some(typename) = fields.get("__typename") else {
+            if !types.contains(ty) {
+                return Err(format!("selection must map {ty}.__typename"));
+            }
+            continue;
+        };
+        let alternatives = match typename {
+            OutputShape::OneOf(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        if !alternatives.iter().all(|value| {
+            matches!(
+                value,
+                OutputShape::Text | OutputShape::StringLiteral(_) | OutputShape::Unknown
+            )
+        }) {
+            return Err(format!("selection must map {ty}.__typename to a string"));
+        }
     }
     // a passthrough like $ or instrument: $.instrument has no known child fields
     if items.contains(&&OutputShape::Unknown) {
@@ -298,13 +333,7 @@ fn validate_selection(
             if children.is_empty() {
                 return Err(format!("selection cannot produce {member}.{}", field.name));
             }
-            validate_selection(
-                state,
-                owner,
-                graph_id,
-                field.inner_type_in(Some(graph_id)),
-                &children,
-            )?;
+            validate_selection(state, owner, graph_id, field, &children)?;
         }
     }
     Ok(())
@@ -516,6 +545,37 @@ mod tests {
     }
 
     #[test]
+    fn validates_static_list_depth_but_accepts_passthrough_shapes() {
+        let base = read_supergraph(EVENTS);
+        let load = |ty: &str, mapping: &str| {
+            let sdl = base
+                .replace(
+                    "instrumentId: ID!): Quote",
+                    &format!("instrumentId: ID!): {ty}"),
+                )
+                .replace("$.payload { id price }", mapping);
+            Planner::new_from_supergraph(&parse_schema(&sdl), Default::default())
+        };
+        for (ty, mapping, field) in [
+            ("Quote", "[{ id price }]", "quote"),
+            ("[Quote!]!", "id price", "quote"),
+            ("[[Quote]]", "[{ id price }]", "quote"),
+            ("Quote", "id price: [1]", "price"),
+        ] {
+            let error = load(ty, mapping).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("selection for {field} must have list depth")),
+                "{error}"
+            );
+        }
+        load("[[Quote!]!]!", "[[{ id price }]]").unwrap();
+        load("[Quote]", "$").unwrap();
+        load("[Quote]", "$.payload").unwrap();
+    }
+
+    #[test]
     fn checks_concrete_selection_branches_for_unions_and_interfaces() {
         for (abstract_type, implementation) in [
             (
@@ -545,6 +605,14 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Subscription.quote: selection must map Asset.__typename");
+            for value in ["1", "true", "['Stock']"] {
+                let invalid = valid.replace("'Stock'", value);
+                let error =
+                    Planner::new_from_supergraph(&parse_schema(&invalid), Default::default())
+                        .err()
+                        .unwrap();
+                assert_eq!(error.to_string(), "failed to build plan: Internal Error: invalid events declaration: Subscription.quote: selection must map Asset.__typename to a string");
+            }
             let dynamic = valid.replace("'Stock'", "$.type");
             Planner::new_from_supergraph(&parse_schema(&dynamic), Default::default()).unwrap();
         }
