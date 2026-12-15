@@ -21,6 +21,12 @@ mod root;
 mod select;
 mod walk;
 
+use self::defer::DeferWalk;
+use self::escape::{DeepPass, UnitKey};
+use self::requires::ReqSite;
+use self::root::{DeferredRoot, MutationKey};
+use self::walk::{PieceKey, ReplayKey, VariantKey};
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SelectionKind {
     Root,
@@ -524,122 +530,6 @@ fn has_type(possible: &[(TypeId, SubgraphId)], o: TypeId) -> bool {
         .is_some_and(|e| e.0 == o)
 }
 
-/// A nested escape list replayed into a fetch, at a path, under conditions
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ReplayKey {
-    list: u32,
-    path: u32,
-    fetch: u32,
-    conds: u32,
-    ty: TypeId,
-    outer: TypeId,
-}
-
-/// A deep escape `split_deep` could move to a root request: the owners
-/// that could take it there, and those that could take it by an entity
-/// fetch with nothing escaping further (empty: it must move).
-struct DeepCand {
-    roots: Vec<SubgraphId>,
-    entity: Vec<SubgraphId>,
-}
-
-/// How `split_list` treats the deep escapes it meets (see `split_deep`)
-#[derive(Default)]
-enum DeepPass {
-    /// moves each one that can move, to the owner that has a root request already
-    #[default]
-    Greedy,
-    /// moves nothing, records each one that could move. `entity_below`: something stays
-    /// below the root field as an entity fetch anyway
-    Dry {
-        cands: Vec<DeepCand>,
-        entity_below: bool,
-    },
-    /// moves the ones `deep_choose` picked, in the order the dry pass met them
-    Picked(std::vec::IntoIter<Option<SubgraphId>>),
-}
-
-/// What waits on each fetch (`delay_to_batch`), flat.
-struct FetchDependents {
-    start: Vec<u32>,
-    list: Vec<u32>,
-}
-
-impl FetchDependents {
-    fn of(&self, f: u32) -> &[u32] {
-        &self.list[self.start[f as usize] as usize..self.start[f as usize + 1] as usize]
-    }
-}
-
-/// What an entity fetch asks for, as entity reuse compares it (`delay_to_batch`
-/// with reuse on).
-struct ReuseCandidate {
-    /// the first wave it can run in
-    wave: u32,
-    sg: SubgraphId,
-    defer: u32,
-    ty: TypeId,
-    /// a bit per field, for quick misses
-    mask: u64,
-    /// the fields, sorted
-    ids: Vec<u32>,
-    /// the first wave of a fetch it could copy from (`u32::MAX`: none)
-    first: u32,
-    /// right below a root fetch: only those count as sources
-    top: bool,
-}
-
-/// `ReuseCandidate` per fetch, `None` for one without a `conflict` (or more types, object
-/// fields), then the entity fetches per (subgraph, block) of those that have one.
-struct ReuseIndex(
-    Vec<Option<ReuseCandidate>>,
-    FxMap<(SubgraphId, u32), Vec<u32>>,
-);
-
-impl ReuseIndex {
-    /// Does `src` ask for everything `copier` does, on the same type?
-    fn covers(src: &ReuseCandidate, copier: &ReuseCandidate) -> bool {
-        src.sg == copier.sg
-            && src.defer == copier.defer
-            && src.ty == copier.ty
-            && copier.mask & !src.mask == 0
-            && copier.ids.iter().all(|f| src.ids.binary_search(f).is_ok())
-    }
-
-    /// Is the one of `a` and `b` ready first the first fetch the other could
-    /// copy from, right below a root fetch? Then they never share a request.
-    /// Fetches ready in the same wave can't copy from each other: neither is
-    /// in the response before the other goes.
-    fn conflict(&self, a: u32, b: u32) -> bool {
-        let (Some(x), Some(y)) = (&self.0[a as usize], &self.0[b as usize]) else {
-            return false;
-        };
-        let (src, copier) = if x.wave < y.wave { (x, y) } else { (y, x) };
-        src.top && src.wave < copier.wave && src.wave <= copier.first && Self::covers(src, copier)
-    }
-}
-
-/// A mutation root response key: it runs once, where it's first included
-struct MutationKey {
-    key: u32,
-    /// the `@include`/`@skip` of each occurrence
-    occurrences: Vec<Vec<Span>>,
-    /// where it may run: (fetch, node, the field's own directives)
-    places: Vec<(u32, u32, Span)>,
-}
-
-/// A root-level `... @defer` fragment, planned after the rest of the root
-#[derive(Clone)]
-struct DeferredRoot {
-    id: u32,
-    set: u32,
-    /// the directives wrapping it
-    wraps: Vec<Span>,
-    conds: u32,
-    /// the block it's written in
-    parent: u32,
-}
-
 /// A unit placed into an entity fetch by a plain escape (`split_branches`)
 #[derive(Clone, Copy)]
 struct UnitAt {
@@ -804,18 +694,25 @@ struct Clashes {
     memo: FxMap<(u32, u32), bool>,
 }
 
-/// The @requires fetch being planned (`requires_fetch`)
-struct ReqSite {
-    /// parent's node at its position: required leaves already selected there need no provider
-    at: u32,
-    /// and what the parent's @provides gives there: provided required
-    /// fields are selected in the parent instead (`select_sel`)
-    prov: u32,
-    /// `@include`/`@skip` over the field it's for: what's fetched only for
-    /// it (its providers) goes under them too, so nothing's fetched when it's off
-    conds: u32,
-    /// the directives of that field itself
-    dirs: Span,
+impl Clashes {
+    fn needs_second_pass(&self) -> bool {
+        !self.clashed.is_empty()
+    }
+
+    /// The first pass's clashes become the paths the second keeps type conditions in
+    fn begin_second_pass(&mut self) {
+        self.typed = std::mem::take(&mut self.clashed);
+        self.typed_exact = std::mem::take(&mut self.clashed_exact);
+    }
+
+    /// Two fields that can't merge met at plain path `plain`: it and every prefix clashed
+    fn record(&mut self, plain: u32, paths: &Paths) {
+        self.clashed_exact.insert(plain);
+        let mut p = plain;
+        while p != 0 && self.clashed.insert(p) {
+            p = paths.nodes[p as usize].0;
+        }
+    }
 }
 
 /// Fragment replay's bookkeeping
@@ -831,19 +728,16 @@ struct Replays {
     placed: Vec<(u32, SelectionContext, Escape)>,
 }
 
-/// The `@defer` walk
-struct DeferWalk {
-    /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
-    off: u32,
-    /// (inline fragment, plain path) -> block
-    ids: FxMap<(u32, u32), u32>,
-    /// (block, subgraph, path) -> fetch
-    memo: FxMap<(u32, SubgraphId, u32, u32), u32>,
-    /// block the entity fetches made right now go to (see `defer_fetch`)
-    cur: u32,
-    /// The first root fetch of a root-level `... @defer` block, per subgraph
-    roots: FxMap<(SubgraphId, u32), u32>,
-    later: Vec<DeferredRoot>,
+impl Replays {
+    /// sized from the operation: `done` grows with every replay
+    fn for_op(op: &Op) -> Self {
+        Replays {
+            done: FxSet::with_capacity_and_hasher(op.fields.len() * 4, Default::default()),
+            skipped: Vec::new(),
+            filters: Vec::new(),
+            placed: Vec::new(),
+        }
+    }
 }
 
 /// A planned operation: its selection tree, fetches and what printing them and building the
@@ -901,7 +795,7 @@ struct Planner<'s, 'o> {
     extra_ids: FxMap<String, u32>,
     same_field: FxMap<(u32, u32), u32>,
     query_memo: FxMap<(SubgraphId, u32, u32), u32>,
-    unit_memo: FxMap<(u32, SubgraphId, TypeId), (u32, (u32, u32))>,
+    unit_memo: FxMap<UnitKey, (u32, (u32, u32))>,
     /// (written parent field, keyless escape it lifts)
     chains: Vec<(u32, u32)>,
     chain_memo: FxMap<(u32, u32, SubgraphId), u32>,
@@ -913,9 +807,9 @@ struct Planner<'s, 'o> {
     /// escapes recorded with no key: lifted onto their parent field (`lift`)
     keyless: usize,
     deep: DeepPass,
-    piece_memo: FxMap<(u32, SubgraphId, TypeId, u32, u32), (u32, (u32, u32))>,
+    piece_memo: FxMap<PieceKey, (u32, (u32, u32))>,
     same_spread: FxSet<(u32, u32, u32)>,
-    variant_memo: FxMap<(u32, SubgraphId, TypeId, TypeId, u32, u32), u32>,
+    variant_memo: FxMap<VariantKey, u32>,
     /// (other subgraphs that could fetch the object, members left at a union field), see
     /// `child_scope`
     scopes: Vec<(Vec<SubgraphId>, Option<Vec<TypeId>>)>,
@@ -987,8 +881,12 @@ pub fn plan<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>) -> Plan<'s, 'o> {
 /// an entity fetch right below a root fetch isn't moved into a later request
 /// with fetches that could copy from it, so they can (`ReuseIndex::conflict`).
 pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) -> Plan<'s, 'o> {
-    let mut p = Planner {
-        plan: Plan {
+    Planner::new(s, op).build(entity_reuse)
+}
+
+impl<'s, 'o> Plan<'s, 'o> {
+    fn new(s: &'s Schema<'s>, op: &'o Op<'o>) -> Self {
+        Plan {
             s,
             op,
             defers: Vec::new(),
@@ -1008,99 +906,94 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
             alias_bits: alias_bits(s, op),
             defer_ifs: false,
             max_wave: 0,
-        },
-        unit_keys: map_for(op.fields.len() * 6),
-        sel_keys: false,
-        ctx_sels: if s.ctx_args.is_empty() {
-            Vec::new()
-        } else {
-            ctx_sels(s, op)
-        },
-        ctx_sets: Vec::new(),
-        unit_at: Vec::new(),
-        unsplit: FxSet::default(),
-        cur_unit: NONE,
-        from_unit: Vec::new(),
-        s,
-        op,
-        escapes: Vec::new(),
-        apart_sigs: Vec::new(),
-        req_ids: FxMap::default(),
-        set_links: None,
-        unit_root: NONE,
-        extra_ids: FxMap::default(),
-        variant_memo: FxMap::default(),
-        scopes: Vec::new(),
-        narrow_memo: FxMap::default(),
-        branch_memo: FxMap::default(),
-        provs: Vec::new(),
-        prov_ids: FxMap::default(),
-        // sized from the operation: these grow with every replay
-        same_field: map_for(op.fields.len() * 12),
-        unit_memo: FxMap::default(),
-        chains: Vec::new(),
-        chain_memo: FxMap::default(),
-        stashed: FxMap::default(),
-        root_issues: FxMap::default(),
-        keyless: 0,
-        deep: DeepPass::Greedy,
-        piece_memo: FxMap::default(),
-        same_spread: FxSet::default(),
-        fetch_memo: FxMap::default(),
-        query_memo: FxMap::default(),
-        root_memo: FxMap::default(),
-        root_need: Vec::new(),
-        possible: FxMap::default(),
-        possible_pool: Vec::new(),
-        pending: Vec::new(),
-        multi_q: Vec::new(),
-        pends: Vec::new(),
-        rec: Vec::new(),
-        tmp: Vec::new(),
-        mut_keys: Vec::new(),
-        cond_twins: cond_twins(op),
-        apart_at: Vec::new(),
-        apart_owner: NONE,
-        cur_set: NONE,
+        }
+    }
+}
 
-        clash: Clashes::default(),
-        req: ReqSite {
-            at: NONE,
-            prov: NONE,
-            conds: NONE,
-            dirs: (0, 0),
-        },
-        replays: Replays {
-            done: FxSet::with_capacity_and_hasher(op.fields.len() * 4, Default::default()),
-            skipped: Vec::new(),
-            filters: Vec::new(),
-            placed: Vec::new(),
-        },
-        defer_walk: DeferWalk {
-            off: NONE,
-            ids: FxMap::default(),
-            memo: FxMap::default(),
-            cur: NONE,
-            roots: FxMap::default(),
-            later: Vec::new(),
-        },
-    };
-    if !p.ctx_sels.is_empty() {
-        p.mark_ctx_sets();
+impl<'s, 'o> Planner<'s, 'o> {
+    fn new(s: &'s Schema<'s>, op: &'o Op<'o>) -> Self {
+        Planner {
+            plan: Plan::new(s, op),
+            unit_keys: map_for(op.fields.len() * 6),
+            sel_keys: false,
+            ctx_sels: if s.ctx_args.is_empty() {
+                Vec::new()
+            } else {
+                ctx_sels(s, op)
+            },
+            ctx_sets: Vec::new(),
+            unit_at: Vec::new(),
+            unsplit: FxSet::default(),
+            cur_unit: NONE,
+            from_unit: Vec::new(),
+            s,
+            op,
+            escapes: Vec::new(),
+            apart_sigs: Vec::new(),
+            req_ids: FxMap::default(),
+            set_links: None,
+            unit_root: NONE,
+            extra_ids: FxMap::default(),
+            variant_memo: FxMap::default(),
+            scopes: Vec::new(),
+            narrow_memo: FxMap::default(),
+            branch_memo: FxMap::default(),
+            provs: Vec::new(),
+            prov_ids: FxMap::default(),
+            // sized from the operation: these grow with every replay
+            same_field: map_for(op.fields.len() * 12),
+            unit_memo: FxMap::default(),
+            chains: Vec::new(),
+            chain_memo: FxMap::default(),
+            stashed: FxMap::default(),
+            root_issues: FxMap::default(),
+            keyless: 0,
+            deep: DeepPass::Greedy,
+            piece_memo: FxMap::default(),
+            same_spread: FxSet::default(),
+            fetch_memo: FxMap::default(),
+            query_memo: FxMap::default(),
+            root_memo: FxMap::default(),
+            root_need: Vec::new(),
+            possible: FxMap::default(),
+            possible_pool: Vec::new(),
+            pending: Vec::new(),
+            multi_q: Vec::new(),
+            pends: Vec::new(),
+            rec: Vec::new(),
+            tmp: Vec::new(),
+            mut_keys: Vec::new(),
+            cond_twins: cond_twins(op),
+            apart_at: Vec::new(),
+            apart_owner: NONE,
+            cur_set: NONE,
+
+            clash: Clashes::default(),
+            req: ReqSite::default(),
+            replays: Replays::for_op(op),
+            defer_walk: DeferWalk::default(),
+        }
     }
-    p.plan_root();
-    if !p.clash.clashed.is_empty() {
-        p.again();
+
+    /// The whole of planning, in order
+    fn build(mut self, entity_reuse: bool) -> Plan<'s, 'o> {
+        if !self.ctx_sels.is_empty() {
+            self.mark_ctx_sets();
+        }
+        self.plan_root();
+        if self.clash.needs_second_pass() {
+            self.again();
+        }
+        self.split_branches();
+        if !self.apart_at.is_empty() {
+            self.check_apart();
+        }
+        self.compute_waves();
+        self.join_same_place();
+        self.delay_to_batch(entity_reuse);
+        self.join_same_place();
+        self.plan
     }
-    p.split_branches();
-    if !p.apart_at.is_empty() {
-        p.check_apart();
-    }
-    p.compute_waves();
-    p.join_same_place();
-    p.delay_to_batch(entity_reuse);
-    p.join_same_place();
-    p.plan
 }
 
 /// Selections of the @fromContext arguments of fields the operation names.

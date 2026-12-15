@@ -557,7 +557,15 @@ impl<'s, 'o> Planner<'s, 'o> {
         scope: u32,
     ) -> u32 {
         let on = NONE;
-        if let Some(&v) = self.variant_memo.get(&(frag, sg, ty, outer, prov, scope)) {
+        let key = VariantKey {
+            frag,
+            sg,
+            ty,
+            outer,
+            prov,
+            scope,
+        };
+        if let Some(&v) = self.variant_memo.get(&key) {
             self.plan.stats.frag_reused += 1;
             return v;
         }
@@ -588,8 +596,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             empty,
         });
         let v = self.plan.variants.len() as u32 - 1;
-        self.variant_memo
-            .insert((frag, sg, ty, outer, prov, scope), v);
+        self.variant_memo.insert(key, v);
         v
     }
 
@@ -988,13 +995,13 @@ impl<'s, 'o> Planner<'s, 'o> {
         let on = NONE;
         let ctx = !self.ctx_sets.is_empty() && self.ctx_sets[set as usize];
         // the same written content can be a context position in one place and not another
-        let key = (
-            self.op.set_sig[set as usize] | (ctx as u32) << 31,
+        let key = PieceKey {
+            content: self.op.set_sig[set as usize] | (ctx as u32) << 31,
             sg,
             ty,
             prov,
             scope,
-        );
+        };
         if let Some(&p) = self.piece_memo.get(&key) {
             self.plan.stats.pieces_reused += 1;
             return p;
@@ -1073,4 +1080,38 @@ impl<'s, 'o> Planner<'s, 'o> {
         let ret = narrowed.copied().unwrap_or(fdef.ret);
         (path, ret)
     }
+}
+
+/// A nested escape list replayed into a fetch, at a path, under conditions
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ReplayKey {
+    list: u32,
+    path: u32,
+    fetch: u32,
+    conds: u32,
+    ty: TypeId,
+    outer: TypeId,
+}
+
+/// A selection set planned in a subgraph (`set_piece`): the same one again, in the same place,
+/// comes back from `piece_memo` as (root node, escapes)
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PieceKey {
+    /// what's written in it, with the top bit set where it's a context position
+    content: u32,
+    sg: SubgraphId,
+    ty: TypeId,
+    prov: u32,
+    scope: u32,
+}
+
+/// A fragment's copy for a subgraph and position (`variant`), and `variant_memo`'s key
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct VariantKey {
+    frag: u32,
+    sg: SubgraphId,
+    ty: TypeId,
+    outer: TypeId,
+    prov: u32,
+    scope: u32,
 }

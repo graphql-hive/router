@@ -881,12 +881,7 @@ impl<'s, 'o> Planner<'s, 'o> {
                         self.op.fields[e.field.field_id() as usize].name,
                     );
                 }
-                self.clash.clashed_exact.insert(plain);
-                // the path and every prefix
-                let mut p = plain;
-                while p != 0 && self.clash.clashed.insert(p) {
-                    p = self.plan.paths.nodes[p as usize].0;
-                }
+                self.clash.record(plain, &self.plan.paths);
             }
             Some(_) => {}
             None if key != NONE => {
@@ -1411,11 +1406,12 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// (`split_off`), only for units placed by `escape_at` (see `unlifted`).
     fn unit(&mut self, item: Item, sg: SubgraphId, ty: TypeId, split: bool) -> (u32, (u32, u32)) {
         let kind = item.kind();
-        let full = match kind {
+        let content = match kind {
             ItemKind::Field(fid) => self.op.fields[fid as usize].subtree_signature,
             _ => item.encoded(),
         } | if split { 0 } else { 1 << 31 };
-        if let Some(&u) = self.unit_memo.get(&(full, sg, ty)) {
+        let key = UnitKey { content, sg, ty };
+        if let Some(&u) = self.unit_memo.get(&key) {
             return u;
         }
         let root = self.append_node(NONE, SelectionKind::Root);
@@ -1446,7 +1442,7 @@ impl<'s, 'o> Planner<'s, 'o> {
         let start = self.escapes.len() as u32;
         self.escapes.extend(self.rec.drain(mark..));
         let u = (root, (start, self.escapes.len() as u32));
-        self.unit_memo.insert((full, sg, ty), u);
+        self.unit_memo.insert(key, u);
         u
     }
 }
@@ -1507,6 +1503,39 @@ fn deep_cover(cands: &[DeepCand], free: &[SubgraphId]) -> Vec<Option<SubgraphId>
             DeepPick::Entity | DeepPick::Pending => None,
         })
         .collect()
+}
+
+/// A deep escape `split_deep` could move to a root request: the owners
+/// that could take it there, and those that could take it by an entity
+/// fetch with nothing escaping further (empty: it must move).
+pub(super) struct DeepCand {
+    roots: Vec<SubgraphId>,
+    entity: Vec<SubgraphId>,
+}
+
+/// How `split_list` treats the deep escapes it meets (see `split_deep`)
+#[derive(Default)]
+pub(super) enum DeepPass {
+    /// moves each one that can move, to the owner that has a root request already
+    #[default]
+    Greedy,
+    /// moves nothing, records each one that could move. `entity_below`: something stays
+    /// below the root field as an entity fetch anyway
+    Dry {
+        cands: Vec<DeepCand>,
+        entity_below: bool,
+    },
+    /// moves the ones `deep_choose` picked, in the order the dry pass met them
+    Picked(std::vec::IntoIter<Option<SubgraphId>>),
+}
+
+/// What an escape fetches, planned on its own (`unit`), and `unit_memo`'s key
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct UnitKey {
+    /// the field's subtree signature or the item, with the top bit set where it's not split
+    content: u32,
+    sg: SubgraphId,
+    ty: TypeId,
 }
 
 #[cfg(test)]

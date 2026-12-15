@@ -2,6 +2,14 @@
 
 use super::*;
 
+// What makes a root field's owner worse, most first (`root_cost`): an issue planning below it,
+// a field it can't key from there, each subgraph the tree goes to (a request each), an owner
+// that resolves nothing below (a request only to get in), then each deep escape
+const ROOT_ISSUE: usize = 1_000_000_000;
+const ROOT_KEYLESS: usize = 1_000_000;
+const ROOT_SUBGRAPH: usize = 10_000;
+const ROOT_IDLE: usize = 1_000;
+
 impl<'s, 'o> Planner<'s, 'o> {
     pub(super) fn plan_root(&mut self) {
         let op = self.op;
@@ -356,10 +364,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             prov,
             scope,
         );
-        // missing keys first, then an owner that resolves nothing below (a
-        // request only to get in), then how many fields go elsewhere
-        let idle = if self.has_local(root) { 0 } else { 1000 };
-        // then how many subgraphs the whole tree goes to, each a request
+        let idle = !self.has_local(root);
         let mut used = vec![g];
         self.tree_sgs(range, g, &mut used);
         // a piece planned before comes back from its memo without its issues again: use the
@@ -371,9 +376,10 @@ impl<'s, 'o> Planner<'s, 'o> {
         } else {
             self.root_issues.get(&root).copied().unwrap_or(0)
         };
-        let n = (self.keyless_cost(range) + issues * 1000) * 1_000_000
-            + used.len() * 10_000
-            + idle
+        let n = issues * ROOT_ISSUE
+            + self.keyless_cost(range) * ROOT_KEYLESS
+            + used.len() * ROOT_SUBGRAPH
+            + idle as usize * ROOT_IDLE
             + self.deep_escapes(range);
         let new: Vec<PlanningIssue> = self.plan.spots.drain(before..).collect();
         if !new.is_empty() {
@@ -800,4 +806,25 @@ impl<'s, 'o> Planner<'s, 'o> {
         }
         (cand.len() < owners.len()).then(|| cand[0])
     }
+}
+
+/// A mutation root response key: it runs once, where it's first included
+pub(super) struct MutationKey {
+    key: u32,
+    /// the `@include`/`@skip` of each occurrence
+    occurrences: Vec<Vec<Span>>,
+    /// where it may run: (fetch, node, the field's own directives)
+    places: Vec<(u32, u32, Span)>,
+}
+
+/// A root-level `... @defer` fragment, planned after the rest of the root
+#[derive(Clone)]
+pub(super) struct DeferredRoot {
+    id: u32,
+    set: u32,
+    /// the directives wrapping it
+    wraps: Vec<Span>,
+    conds: u32,
+    /// the block it's written in
+    parent: u32,
 }

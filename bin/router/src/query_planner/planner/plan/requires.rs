@@ -272,6 +272,7 @@ impl<'s, 'o> Planner<'s, 'o> {
             .field(e.ty, self.op.fields[e.field.field_id() as usize].name)
             .unwrap();
         let mut seen = vec![(fd, e.sg)];
+        let outer = self.apart_owner;
         if e.pend != NONE && !e.multi {
             let p = self.pends[e.pend as usize];
             self.req.at = if p.node_ty == p.o {
@@ -280,20 +281,15 @@ impl<'s, 'o> Planner<'s, 'o> {
                 self.get_or_append_child(p.node, SelectionKind::On(p.o))
             };
             self.req.prov = p.prov;
-        }
-        let outer = self.apart_owner;
-        if e.pend != NONE && !e.multi {
-            self.apart_owner = self.pends[e.pend as usize].node;
+            self.apart_owner = p.node;
         }
         self.req.conds = e.conds;
         self.req.dirs = self.op.fields[e.field.field_id() as usize].dirs;
         let mut deps = self.providers(c, e.ty, e.rel, fd, e.sg, &mut seen);
-        self.req.at = NONE;
-        self.req.prov = NONE;
+        self.req.clear_parent();
         self.below_parent(c, e, &s.requires[&(fd, e.sg)], &mut deps);
         self.apart_owner = outer;
-        self.req.conds = NONE;
-        self.req.dirs = (0, 0);
+        self.req = ReqSite::default();
         if e.hop {
             // keyed by a hop key: its fields from their providers too
             let sel = &s.ty(e.ty).keys[e.key as usize].sel;
@@ -1011,5 +1007,38 @@ impl<'s, 'o> Plan<'s, 'o> {
     pub fn has_req(&self, fd: u32, sg: SubgraphId) -> bool {
         self.s.fields[fd as usize].flags & F_REQUIRES != 0
             && self.s.requires.contains_key(&(fd, sg))
+    }
+}
+
+/// The @requires fetch being planned (`requires_fetch`)
+pub(super) struct ReqSite {
+    /// parent's node at its position: required leaves already selected there need no provider
+    at: u32,
+    /// and what the parent's @provides gives there: provided required
+    /// fields are selected in the parent instead (`select_sel`)
+    prov: u32,
+    /// `@include`/`@skip` over the field it's for: what's fetched only for
+    /// it (its providers) goes under them too, so nothing's fetched when it's off
+    pub(super) conds: u32,
+    /// the directives of that field itself
+    pub(super) dirs: Span,
+}
+
+impl Default for ReqSite {
+    fn default() -> Self {
+        ReqSite {
+            at: NONE,
+            prov: NONE,
+            conds: NONE,
+            dirs: (0, 0),
+        }
+    }
+}
+
+impl ReqSite {
+    /// The parent's position is for the providers only, not what goes below the parent
+    fn clear_parent(&mut self) {
+        self.at = NONE;
+        self.prov = NONE;
     }
 }

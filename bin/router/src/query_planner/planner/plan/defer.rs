@@ -345,3 +345,31 @@ impl<'s, 'o> Planner<'s, 'o> {
         f
     }
 }
+
+/// The `@defer` walk
+pub(super) struct DeferWalk {
+    /// The `... @defer(if: $v)` being walked as its "off" copy, in the first part (`defer_if`)
+    pub(super) off: u32,
+    /// (inline fragment, plain path) -> block
+    ids: FxMap<(u32, u32), u32>,
+    /// (block, subgraph, path) -> fetch
+    pub(super) memo: FxMap<(u32, SubgraphId, u32, u32), u32>,
+    /// block the entity fetches made right now go to (see `defer_fetch`)
+    pub(super) cur: u32,
+    /// The first root fetch of a root-level `... @defer` block, per subgraph
+    roots: FxMap<(SubgraphId, u32), u32>,
+    pub(super) later: Vec<DeferredRoot>,
+}
+
+impl Default for DeferWalk {
+    fn default() -> Self {
+        DeferWalk {
+            off: NONE,
+            ids: FxMap::default(),
+            memo: FxMap::default(),
+            cur: NONE,
+            roots: FxMap::default(),
+            later: Vec::new(),
+        }
+    }
+}

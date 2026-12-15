@@ -220,8 +220,7 @@ impl<'s, 'o> Planner<'s, 'o> {
     /// fetches are keyed, so they're all reused; only the fetch walk reruns.
     pub(super) fn again(&mut self) {
         self.plan.stats.second_pass = true;
-        self.clash.typed = std::mem::take(&mut self.clash.clashed);
-        self.clash.typed_exact = std::mem::take(&mut self.clash.clashed_exact);
+        self.clash.begin_second_pass();
         // drop the fetches at clashed paths and everything below them
         let n = self.plan.fetches.len();
         let mut dead: Vec<bool> = self
@@ -1135,5 +1134,65 @@ impl<'s, 'o> Planner<'s, 'o> {
             }
         }
         false
+    }
+}
+
+/// What waits on each fetch (`delay_to_batch`), flat.
+pub(super) struct FetchDependents {
+    start: Vec<u32>,
+    list: Vec<u32>,
+}
+
+impl FetchDependents {
+    fn of(&self, f: u32) -> &[u32] {
+        &self.list[self.start[f as usize] as usize..self.start[f as usize + 1] as usize]
+    }
+}
+
+/// What an entity fetch asks for, as entity reuse compares it (`delay_to_batch`
+/// with reuse on).
+pub(super) struct ReuseCandidate {
+    /// the first wave it can run in
+    wave: u32,
+    sg: SubgraphId,
+    defer: u32,
+    ty: TypeId,
+    /// a bit per field, for quick misses
+    mask: u64,
+    /// the fields, sorted
+    ids: Vec<u32>,
+    /// the first wave of a fetch it could copy from (`u32::MAX`: none)
+    first: u32,
+    /// right below a root fetch: only those count as sources
+    top: bool,
+}
+
+/// `ReuseCandidate` per fetch, `None` for one without a `conflict` (or more types, object
+/// fields), then the entity fetches per (subgraph, block) of those that have one.
+pub(super) struct ReuseIndex(
+    Vec<Option<ReuseCandidate>>,
+    FxMap<(SubgraphId, u32), Vec<u32>>,
+);
+
+impl ReuseIndex {
+    /// Does `src` ask for everything `copier` does, on the same type?
+    fn covers(src: &ReuseCandidate, copier: &ReuseCandidate) -> bool {
+        src.sg == copier.sg
+            && src.defer == copier.defer
+            && src.ty == copier.ty
+            && copier.mask & !src.mask == 0
+            && copier.ids.iter().all(|f| src.ids.binary_search(f).is_ok())
+    }
+
+    /// Is the one of `a` and `b` ready first the first fetch the other could
+    /// copy from, right below a root fetch? Then they never share a request.
+    /// Fetches ready in the same wave can't copy from each other: neither is
+    /// in the response before the other goes.
+    fn conflict(&self, a: u32, b: u32) -> bool {
+        let (Some(x), Some(y)) = (&self.0[a as usize], &self.0[b as usize]) else {
+            return false;
+        };
+        let (src, copier) = if x.wave < y.wave { (x, y) } else { (y, x) };
+        src.top && src.wave < copier.wave && src.wave <= copier.first && Self::covers(src, copier)
     }
 }
