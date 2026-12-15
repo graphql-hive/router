@@ -42,12 +42,9 @@ pub(crate) enum EventFormat {
 }
 
 impl EventDefinitions {
-    pub(super) fn load(
+    pub(super) fn subscribe_directive_name(
         document: &SchemaDocument,
-        original: &mut Option<SupergraphState>,
-        connectors: Option<&ConnectorDefinitions>,
-    ) -> Result<Self, String> {
-        let mut events = Self::default();
+    ) -> Result<Option<String>, String> {
         let mut link = None;
         for def in &document.definitions {
             let Definition::SchemaDefinition(schema) = def else {
@@ -64,12 +61,24 @@ impl EventDefinitions {
                 }
             }
         }
-        let Some(link) = link else { return Ok(events) };
+        let Some(link) = link else { return Ok(None) };
         let [alias] = directive_imports(&link.arguments, ["@subscribe"])?;
         let name = alias.unwrap_or_else(|| match argument(&link.arguments, "as") {
             Some(Value::String(namespace)) => format!("{namespace}__subscribe"),
             _ => "events__subscribe".into(),
         });
+        Ok(Some(name))
+    }
+
+    pub(super) fn load(
+        document: &SchemaDocument,
+        original: &mut Option<SupergraphState>,
+        connectors: Option<&ConnectorDefinitions>,
+    ) -> Result<Self, String> {
+        let mut events = Self::default();
+        let Some(name) = Self::subscribe_directive_name(document)? else {
+            return Ok(events);
+        };
         let root = document.subscription_type();
         validate_locations(document, &name, root.map(|ty| ty.name.as_str()))?;
         let Some(root) = root else {

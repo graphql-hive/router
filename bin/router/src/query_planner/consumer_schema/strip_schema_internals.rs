@@ -2,6 +2,7 @@ use graphql_tools::parser::query::Text;
 use graphql_tools::parser::schema::*;
 
 use crate::query_planner::{
+    events::EventDefinitions,
     federation_spec::{
         definitions::{
             ContextFieldValueScalar, CorePurposesEnum, JoinContextArgumentInput,
@@ -22,7 +23,9 @@ use crate::query_planner::{
 };
 
 // directive @inaccessible on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ENUM | ENUM_VALUE | SCALAR | INPUT_OBJECT | INPUT_FIELD_DEFINITION | ARGUMENT_DEFINITION
-pub(crate) struct StripSchemaInternals;
+pub(crate) struct StripSchemaInternals {
+    subscribe: Option<String>,
+}
 
 static DIRECTIVES_TO_STRIP: [&str; 19] = [
     JoinTypeDirective::NAME,
@@ -62,64 +65,23 @@ static DEFINITIONS_TO_STRIP: [&str; 11] = [
 
 impl StripSchemaInternals {
     pub fn strip_schema_internals(schema: &Document<'static, String>) -> Document<'static, String> {
-        let mut transformer = StripSchemaInternals {};
-        let result = transformer
-            .transform_document(schema)
-            .replace_or_else(|| schema.clone());
-
-        result
-    }
-
-    pub(crate) fn filter_directives<'a, T: Text<'a> + Clone>(
-        directives: &Vec<Directive<'a, T>>,
-    ) -> Vec<Directive<'a, T>> {
-        directives
-            .iter()
-            .filter(|d| !DIRECTIVES_TO_STRIP.contains(&d.name.as_ref()))
-            .cloned()
-            .collect()
-    }
-}
-
-impl<'a, T: Text<'a> + Clone> SchemaTransformer<'a, T> for StripSchemaInternals {
-    fn transform_directives(
-        &mut self,
-        directives: &Vec<Directive<'a, T>>,
-    ) -> TransformedValue<Vec<Directive<'a, T>>> {
-        let new_directives = StripSchemaInternals::filter_directives(directives);
-
-        TransformedValue::Replace(new_directives)
-    }
-
-    fn transform_document(
-        &mut self,
-        document: &Document<'a, T>,
-    ) -> TransformedValue<Document<'a, T>> {
-        let new_doc = Document::new(
-            document
+        let mut transformer = Self {
+            subscribe: EventDefinitions::subscribe_directive_name(schema)
+                .ok()
+                .flatten(),
+        };
+        let public = Document::new(
+            schema
                 .definitions
                 .iter()
                 .filter(|def| match def {
                     Definition::DirectiveDefinition(directive) => {
-                        !DIRECTIVES_TO_STRIP.contains(&directive.name.as_ref())
+                        transformer.keep_directive(&directive.name)
                     }
-                    Definition::TypeDefinition(TypeDefinition::Object(obj)) => {
-                        !DEFINITIONS_TO_STRIP.contains(&obj.name.as_ref())
-                    }
-                    Definition::TypeDefinition(TypeDefinition::Interface(interface)) => {
-                        !DEFINITIONS_TO_STRIP.contains(&interface.name.as_ref())
-                    }
-                    Definition::TypeDefinition(TypeDefinition::Union(union)) => {
-                        !DEFINITIONS_TO_STRIP.contains(&union.name.as_ref())
-                    }
-                    Definition::TypeDefinition(TypeDefinition::Enum(enm)) => {
-                        !DEFINITIONS_TO_STRIP.contains(&enm.name.as_ref())
-                    }
-                    Definition::TypeDefinition(TypeDefinition::Scalar(scalar)) => {
-                        !DEFINITIONS_TO_STRIP.contains(&scalar.name.as_ref())
-                    }
-                    Definition::TypeDefinition(TypeDefinition::InputObject(input)) => {
-                        !DEFINITIONS_TO_STRIP.contains(&input.name.as_ref())
+                    Definition::TypeDefinition(ty) => {
+                        !DEFINITIONS_TO_STRIP.contains(&ty.name())
+                            && !(transformer.subscribe.is_some()
+                                && matches!(ty.name(), "EventFormat" | "JSONSelection"))
                     }
                     Definition::TypeExtension(_) => todo!("TypeExtension not implemented"),
                     Definition::SchemaDefinition(_) => true,
@@ -128,7 +90,28 @@ impl<'a, T: Text<'a> + Clone> SchemaTransformer<'a, T> for StripSchemaInternals 
                 .collect(),
         );
 
-        self.default_transform_document(&new_doc)
+        transformer
+            .transform_document(&public)
+            .replace_or_else(|| public)
+    }
+
+    fn keep_directive(&self, name: &str) -> bool {
+        !DIRECTIVES_TO_STRIP.contains(&name) && self.subscribe.as_deref() != Some(name)
+    }
+}
+
+impl<'a, T: Text<'a> + Clone> SchemaTransformer<'a, T> for StripSchemaInternals {
+    fn transform_directives(
+        &mut self,
+        directives: &Vec<Directive<'a, T>>,
+    ) -> TransformedValue<Vec<Directive<'a, T>>> {
+        TransformedValue::Replace(
+            directives
+                .iter()
+                .filter(|d| self.keep_directive(d.name.as_ref()))
+                .cloned()
+                .collect(),
+        )
     }
 }
 
@@ -137,6 +120,47 @@ mod test {
     use insta::assert_debug_snapshot;
 
     use crate::query_planner::utils::parsing::parse_schema;
+
+    #[test]
+    fn strips_linked_event_internals_from_consumer_sdl() {
+        use super::StripSchemaInternals;
+        use crate::query_planner::tests::testkit::read_supergraph;
+
+        let sdl = read_supergraph("src/query_planner/tests/fixtures/events/supergraph.graphql");
+        let public = |sdl: &str| {
+            StripSchemaInternals::strip_schema_internals(&parse_schema(sdl)).to_string()
+        };
+        let aliased = sdl
+            .replace("@subscribe", "@watch")
+            .replace(r#"["@watch"]"#, r#"[{name: "@subscribe", as: "@watch"}]"#);
+        let expected = public(&sdl);
+        assert_eq!(public(&aliased), expected);
+        insta::assert_snapshot!(expected, @r#"
+        schema {
+          query: Query
+          subscription: Subscription
+        }
+
+        type Query {
+          quote(id: ID!): Quote
+        }
+
+        type Quote {
+          id: ID!
+          price: String
+          name: String
+        }
+
+        type Subscription {
+          quote(instrumentId: ID!): Quote
+          updates(ids: [ID!]): Quote
+        }
+        "#);
+        let unrelated = public(&sdl.replace("/events/", "/other/"));
+        assert!(unrelated.contains("directive @subscribe"));
+        assert!(unrelated.contains("enum EventFormat"));
+        assert!(unrelated.contains("scalar JSONSelection"));
+    }
 
     #[test]
     fn test_strip_schema_internals() {
