@@ -199,6 +199,7 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> ValidationRe
         diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
     }
 
+    let by_name: HashMap<_, _> = sources.iter().map(|s| (s.name.as_str(), s)).collect();
     let source_errors = diagnostics.len();
     let mut connectors = Vec::new();
     let mut ids = HashMap::new();
@@ -283,8 +284,12 @@ pub fn validate(schema: &SubgraphSchema, directives: Directives) -> ValidationRe
             schema,
             connector: Some(&connector),
         };
+        let source = connector
+            .source
+            .as_deref()
+            .and_then(|name| by_name.get(name).copied());
         let result = context
-            .connect(&connector, &mut errors)
+            .connect(&connector, source, &mut errors)
             .and_then(|()| schema.selection(&connector, &mut seen));
         errors.extend(result.err());
         diagnostics.extend(errors.into_iter().map(|error| error.at(location.clone())));
