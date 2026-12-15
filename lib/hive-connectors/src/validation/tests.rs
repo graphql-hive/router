@@ -113,6 +113,89 @@ fn declarations_are_located_in_original_order() {
 }
 
 #[test]
+fn mappings_have_phase_specific_inputs_and_results() {
+    for (key, value, expected) in [
+        ("body", "id", "INVALID_BODY"),
+        ("body", "$args.other", "INVALID_BODY"),
+        ("body", "$response.headers.x", "INVALID_BODY"),
+        ("body", "$args.id->unknown", "INVALID_BODY"),
+        ("body", "$args.id->first()", "INVALID_BODY"),
+        ("path", "[{}]", "INVALID_URL_PROPERTY"),
+        ("queryParams", "[1]", "INVALID_URL_PROPERTY"),
+        ("GET", "https://a/{$request.headers.x}", "INVALID_URL"),
+        ("GET", "https://a/{$this.id}", "INVALID_URL"),
+        ("GET", "https://a/{$status}", "INVALID_URL"),
+    ] {
+        let mut http = json!({"GET":"https://a"});
+        http[key] = json!(value);
+        assert_eq!(
+            codes(&schema(), directives(json!({"selection":"$","http":http}))),
+            [expected],
+            "{value}"
+        );
+    }
+    let input = directives(
+        json!({"http":{"GET":"https://a","headers":{"name":"x","value":"{$args}"}},"selection":"$", "errors":{"message":"$status", "extensions":"true"}, "isSuccess":"$status"}),
+    );
+    assert_eq!(
+        codes(&schema(), input),
+        [
+            "INVALID_HEADER",
+            "INVALID_ERRORS_MESSAGE",
+            "INVALID_ERRORS_MESSAGE",
+            "INVALID_IS_SUCCESS"
+        ]
+    );
+    let input = directives(
+        json!({"http":{"GET":"https://a/{$args.id}","body":"$args { id }","path":"[1, 'x']", "queryParams":"q: $context.q", "headers":{"name":"x","value":"{$request.headers.x->first}"}},"selection":"$", "errors":{"message":"$.error", "extensions":"code: $status"}, "isSuccess":"$status->eq(200)"}),
+    );
+    assert!(codes(&schema(), input).is_empty());
+}
+
+#[test]
+fn requestless_and_selection_variables() {
+    for (selection, code) in [
+        ("$args.missing", "UNDEFINED_ARGUMENT"),
+        ("$args.id.x", "UNDEFINED_FIELD"),
+        ("$this.other", "UNDEFINED_FIELD"),
+        ("$batch.id", "INVALID_SELECTION"),
+        ("$unknown", "INVALID_SELECTION"),
+        ("", "INVALID_SELECTION"),
+        ("$", "REQUESTLESS_SELECTION_USES_REQUEST_DATA"),
+        ("result: foo", "REQUESTLESS_SELECTION_USES_REQUEST_DATA"),
+        ("$status", "REQUESTLESS_SELECTION_USES_REQUEST_DATA"),
+        (
+            "$response.headers.x",
+            "REQUESTLESS_SELECTION_USES_REQUEST_DATA",
+        ),
+    ] {
+        assert_eq!(
+            codes(&schema(), directives(json!({"selection":selection}))),
+            [code],
+            "{selection}"
+        );
+    }
+    for selection in [
+        "$args.id",
+        "$args { id }",
+        "$args.id->as($v)->echo($v)",
+        "$request.headers.x->first",
+        "{x: 1}",
+    ] {
+        assert!(
+            codes(&schema(), directives(json!({"selection":selection}))).is_empty(),
+            "{selection}"
+        );
+    }
+    let input =
+        directives(json!({"http":{"GET":"https://a/{$batch.id}"}, "selection":"$this.item"}));
+    assert_eq!(
+        codes(&schema(), input),
+        ["CONNECT_BATCH_AND_THIS", "INVALID_URL"]
+    );
+}
+
+#[test]
 fn transport_structure() {
     for (http, code) in [
         (json!({}), "MISSING_HTTP_METHOD"),

@@ -66,10 +66,38 @@ impl Selection {
 
     /// Collects the paths that this selection may read from its external variables.
     pub fn variable_paths(&self) -> BTreeSet<VariablePath> {
-        let mut reads = Reads::default();
-        let result = reads.expr(&self.0, &None, &None);
+        self.reads(false).paths
+    }
+
+    pub(crate) fn validation_inputs(&self) -> (BTreeSet<VariablePath>, Option<String>) {
+        let reads = self.reads(true);
+        (reads.paths, reads.invalid_method)
+    }
+
+    pub(crate) fn shape_with_variables(
+        &self,
+        mut variables: Vec<(String, OutputShape)>,
+    ) -> OutputShape {
+        shape(&self.0, &Unknown, &Unknown, &mut variables)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(&self.0, Expr::Fields(fields) if fields.is_empty())
+    }
+
+    fn reads(&self, validate: bool) -> Reads {
+        let mut reads = Reads {
+            validate,
+            ..Reads::default()
+        };
+        // the implicit response body has no variable name
+        let root = validate.then(|| VariablePath {
+            variable: String::new(),
+            path: Vec::new(),
+        });
+        let result = reads.expr(&self.0, &root, &root);
         reads.record(result);
-        for observed in reads.observed.into_iter().rev() {
+        while let Some(observed) = reads.observed.pop_last() {
             let read_more = reads
                 .paths
                 .range(observed.clone()..)
@@ -81,7 +109,7 @@ impl Selection {
                 reads.paths.insert(observed);
             }
         }
-        reads.paths
+        reads
     }
 }
 
@@ -389,8 +417,31 @@ fn camel_shape(shape: OutputShape, deep: bool) -> OutputShape {
     }
 }
 
+impl Method {
+    fn accepts(self, args: Option<&[Expr]>) -> bool {
+        use Method::*;
+        let n = args.map_or(0, <[Expr]>::len);
+        match self {
+            First | Last | Size | Entries | Not | JsonParse | JsonStringify | KeysToCamelCase
+            | KeysToCamelCaseDeep | Trim | TrimStart | TrimEnd => args.is_none(),
+            As => {
+                matches!(args.and_then(|a| a.first()), Some(Expr::Path(Head::Variable(_), steps, None)) if steps.is_empty())
+                    && n <= 2
+            }
+            ParseInt => n <= 1,
+            ToString => n == 0,
+            Slice => n <= 2,
+            Split => (1..=2).contains(&n),
+            Match | Add | Sub | Mul | Div | Mod | And | Or => args.is_some(),
+            _ => n == 1,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Reads {
+    validate: bool,
+    invalid_method: Option<String>,
     paths: BTreeSet<VariablePath>,
     observed: BTreeSet<VariablePath>,
     locals: Vec<(String, Option<VariablePath>)>,
@@ -439,12 +490,12 @@ impl Reads {
                         .find(|(var, _)| var == name)
                         .map(|(_, path)| path.clone())
                         .unwrap_or_else(|| {
-                            EXTERNAL_VARIABLES
-                                .contains(&name.as_str())
-                                .then(|| VariablePath {
+                            (self.validate || EXTERNAL_VARIABLES.contains(&name.as_str())).then(
+                                || VariablePath {
                                     variable: name.clone(),
                                     path: Vec::new(),
-                                })
+                                },
+                            )
                         }),
                     Head::Key(key) => dollar.clone().map(|mut path| {
                         path.path.push(key.clone());
@@ -462,6 +513,14 @@ impl Reads {
                         }
                         Step::Optional => {}
                         Step::Method(method, args) => {
+                            if self.validate
+                                && self.invalid_method.is_none()
+                                && !method.accepts(args.as_deref())
+                            {
+                                let name: &'static str = (*method).into();
+                                self.invalid_method =
+                                    Some(format!("invalid arguments for ->{name}"));
+                            }
                             path = self.method(
                                 Some(*method),
                                 args.as_deref().unwrap_or_default(),
@@ -469,7 +528,10 @@ impl Reads {
                                 dollar,
                             );
                         }
-                        Step::UnknownMethod(_, args) => {
+                        Step::UnknownMethod(name, args) => {
+                            if self.validate && self.invalid_method.is_none() {
+                                self.invalid_method = Some(format!("unknown method ->{name}"));
+                            }
                             path = self.method(
                                 None,
                                 args.as_deref().unwrap_or_default(),
