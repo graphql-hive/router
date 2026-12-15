@@ -377,6 +377,33 @@ fn root_owner_that_has_the_requires_input() {
     assert_eq!(got, vec![("b", 0), ("a", 1)]);
 }
 
+const MUTATE_REQUIRES: &str = r#"
+type Query @join__type(graph: A) { q: Int }
+type Mutation @join__type(graph: A) @join__type(graph: B) {
+  touch: Int @join__field(graph: A) @join__field(graph: B)
+  t: T @join__field(graph: A) @join__field(graph: B)
+}
+type T @join__type(graph: A, key: "id") @join__type(graph: B) {
+  id: ID
+  n: Int! @join__field(graph: A, external: true) @join__field(graph: B)
+  name: String! @join__field(graph: A, requires: "parent { n }")
+  parent: T! @join__field(graph: A, external: true) @join__field(graph: B)
+}
+"#;
+
+#[test]
+fn mutation_owner_is_scored_the_same_after_a_look_ahead() {
+    // `touch` looks ahead at `t` and scores its owners, then `t` is scored again: the second
+    // time its pieces are memoized, and A must still count the `parent { n }` it can't get
+    for query in ["mutation { t { name } }", "mutation { touch t { name } }"] {
+        let out = run(MUTATE_REQUIRES, query);
+        assert!(out.errors.is_empty(), "{query}: {:?}", out.errors);
+        assert_eq!(out.spots, 0, "{query}");
+        let got: Vec<(&str, u32)> = out.ops.iter().map(|(s, w, _)| (s.as_str(), *w)).collect();
+        assert_eq!(got, vec![("b", 0), ("a", 1)], "{query}");
+    }
+}
+
 #[test]
 fn requires_from_the_parent() {
     let sdl = SHIPPING.replace(

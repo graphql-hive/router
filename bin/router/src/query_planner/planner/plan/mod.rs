@@ -907,6 +907,9 @@ struct Planner<'s, 'o> {
     chain_memo: FxMap<(u32, u32, SubgraphId), u32>,
     /// spots of units planned only to compare owners (see `unkeyed`)
     stashed: FxMap<u32, Vec<PlanningIssue>>,
+    /// how many issues `root_cost` found planning a piece, by its root node, for when it's
+    /// scored again from the memo
+    root_issues: FxMap<u32, usize>,
     /// escapes recorded with no key: lifted onto their parent field (`lift`)
     keyless: usize,
     deep: DeepPass,
@@ -1038,6 +1041,7 @@ pub fn plan_with<'s, 'o>(s: &'s Schema<'s>, op: &'o Op<'o>, entity_reuse: bool) 
         chains: Vec::new(),
         chain_memo: FxMap::default(),
         stashed: FxMap::default(),
+        root_issues: FxMap::default(),
         keyless: 0,
         deep: DeepPass::Greedy,
         piece_memo: FxMap::default(),

@@ -362,7 +362,16 @@ impl<'s, 'o> Planner<'s, 'o> {
         // then how many subgraphs the whole tree goes to, each a request
         let mut used = vec![g];
         self.tree_sgs(range, g, &mut used);
-        let n = (self.keyless_cost(range) + (self.plan.spots.len() - before) * 1000) * 1_000_000
+        // a piece planned before comes back from its memo without its issues again: use the
+        // count from the first time
+        let found = self.plan.spots.len() - before;
+        let issues = if found > 0 {
+            self.root_issues.insert(root, found);
+            found
+        } else {
+            self.root_issues.get(&root).copied().unwrap_or(0)
+        };
+        let n = (self.keyless_cost(range) + issues * 1000) * 1_000_000
             + used.len() * 10_000
             + idle
             + self.deep_escapes(range);
