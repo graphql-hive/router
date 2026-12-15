@@ -9,3 +9,5 @@ A router embedded in an application (`RouterBuilder`) runs its background work o
 The router thread now stops when the runtime does. The runtime's shutdown waits for it to get there: a millisecond or two when the thread is idle, longer when it's in the middle of something (loading a supergraph, say), and `http.shutdown_timeout` at most.
 
 A router that stops this way doesn't shut down gracefully: its telemetry and usage reports aren't flushed, and the plugins' `on_shutdown` doesn't run. It logs a warning that says so. Call `Router::shutdown` before the runtime stops to get those.
+
+A `Router` that outlives its runtime is shut down, as after `Router::shutdown`: `is_ready()` returns `false` and `execute()` fails with `ExecuteError::ShutDown`, also when it's called from another runtime.

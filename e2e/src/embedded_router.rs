@@ -438,6 +438,25 @@ mod embedded_router_e2e_tests {
             .expect("runtime")
     }
 
+    fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// The router isn't ready and runs nothing anymore, also from a runtime that's alive.
+    fn assert_shut_down(router: &Router) {
+        assert!(!router.is_ready());
+        let result = current_thread_runtime()
+            .block_on(router.execute(ExecutionRequest::new("{ __typename }")));
+        assert!(
+            matches!(result, Err(ExecuteError::ShutDown)),
+            "the operation ran: {:?}",
+            result.map(|response| response.status)
+        );
+    }
+
     /// Stops an application's runtime with a router in it, as when `main` returns without a
     /// call to `Router::shutdown`, once the probe plugin has recorded `started`.
     ///
@@ -467,6 +486,8 @@ mod embedded_router_e2e_tests {
         if let Some(router) = router {
             // the router thread went with the runtime, without the graceful shutdown
             assert!(!happened(name, "shutdown"));
+            // and the router went with its thread
+            assert_shut_down(&router);
             drop(router);
         }
         // nothing holds the router's state anymore: its thread is gone
@@ -490,11 +511,13 @@ mod embedded_router_e2e_tests {
     #[test]
     fn stops_quietly_when_a_current_thread_runtime_stops_under_it() {
         let name = "runtime_stops_current_thread";
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        stops_quietly_with_its_runtime(runtime, config_with_probe(name), name, "ntex_spawn", true);
+        stops_quietly_with_its_runtime(
+            current_thread_runtime(),
+            config_with_probe(name),
+            name,
+            "ntex_spawn",
+            true,
+        );
     }
 
     #[test]
@@ -521,6 +544,38 @@ mod embedded_router_e2e_tests {
             "holds_the_thread",
             true,
         );
+    }
+
+    // The other tests stop the runtime while the supergraph loads. Here the router is ready and
+    // serving, and a clone of it outlives the runtime.
+    #[test]
+    fn is_shut_down_once_its_runtime_stopped() {
+        let name = "shut_down_with_its_runtime";
+        let runtime = multi_thread_runtime();
+        let router = runtime.block_on(async {
+            let router = router_builder(config_with_probe(name))
+                .plugins(probe_plugins())
+                .build()
+                .await
+                .expect("router starts");
+            wait_until_ready(&router).await;
+            let response = router
+                .execute(ExecutionRequest::new("{ __typename }"))
+                .await
+                .expect("executes");
+            assert_eq!(response.status, StatusCode::OK);
+            router
+        });
+        let clone = router.clone();
+        assert!(clone.is_ready());
+
+        drop(runtime);
+
+        assert_shut_down(&router);
+        assert_shut_down(&clone);
+        // nothing is left to stop
+        current_thread_runtime().block_on(router.shutdown());
+        assert!(!happened(name, "shutdown"));
     }
 
     /// Ends an operation from `on_graphql_params` when the request has an `x-block` header.
