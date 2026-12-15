@@ -4,7 +4,10 @@ use graphql_tools::parser::schema::{
     Definition, Directive, EnumValue, Type, TypeDefinition, Value,
 };
 pub(crate) use hive_connectors::SyntheticSubgraph;
-use hive_connectors::{Argument, Expansion, Field, Key, SubgraphSchema, TypeKind};
+use hive_connectors::{
+    schema::{Argument, Field, Key, TypeKind},
+    Expansion, SubgraphSchema,
+};
 
 use crate::query_planner::state::supergraph_state::SchemaDocument;
 
@@ -266,9 +269,12 @@ fn subgraph_schema(
         if declarations.peek().is_none() {
             continue;
         }
-        let mut local = hive_connectors::TypeDefinition::new(kind);
+        let mut local = hive_connectors::schema::TypeDefinition::new(kind);
         for dir in declarations {
-            local.interface_object |= bool_arg(dir, "isInterfaceObject");
+            if bool_arg(dir, "isInterfaceObject") {
+                local.kind = TypeKind::Object;
+                local.interface_object = true;
+            }
             local.extension |= bool_arg(dir, "extension");
             if let Some(key) = string_arg(dir, "key") {
                 local.keys.push(Key {
@@ -353,7 +359,6 @@ fn subgraph_field(origin: &str, dirs: &[Dir], ty: &Type<'static, String>) -> Opt
         external: declaration.is_some_and(|dir| bool_arg(dir, "external")),
         override_from: text("override"),
         override_label: text("overrideLabel"),
-        used_overridden: declaration.is_some_and(|dir| bool_arg(dir, "usedOverridden")),
         overridden: dirs.iter().any(|dir| {
             dir.name == "join__field"
                 && graph_arg(dir) != Some(origin)
@@ -396,6 +401,7 @@ fn rewrite_field(
             .find(|dir| graph_arg(dir) == Some(&metadata.origin_graph))
             .map(|dir| rebase(dir, &schema.graph))
             .unwrap_or_else(|| graph_directive("join__field", &schema.graph));
+        // connector input dependencies are encoded in its entry key, and output coverage comes from the mapping
         rewritten
             .arguments
             .retain(|(name, _)| !matches!(name.as_str(), "requires" | "provides" | "external"));
