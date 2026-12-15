@@ -4,8 +4,10 @@
 
 pub mod mapping;
 mod models;
+mod schema;
 
 pub use models::*;
+pub use schema::*;
 
 /// The Connect specification version linked by a subgraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
