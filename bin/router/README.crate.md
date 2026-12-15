@@ -53,7 +53,7 @@ async fn main() -> Result<(), RouterInitError> {
 
 The router's TLS is [rustls](https://docs.rs/rustls), and the crate has a feature for each of its crypto backends, named as rustls names them:
 
-- `aws-lc-rs`, on by default: AWS-LC, which the router's binary and Docker image use.
+- `aws-lc-rs`, on by default: AWS-LC, which the router's binary and Docker image use. That build has no `ring` in it.
 - `ring`: [`ring`](https://docs.rs/ring). Without the default features, the build has no AWS-LC in it:
 
   ```toml
