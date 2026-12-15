@@ -99,6 +99,33 @@ fn literal_and_key_contexts() {
 }
 
 #[test]
+fn repeated_local_copies_are_bounded() {
+    let mut text = String::from("$->as($a0, {x: 1})");
+    for i in 0..25 {
+        text.push_str(&format!("->as($a{}, {{p: $a{i}, q: $a{i}}})", i + 1));
+    }
+    text.push_str("->echo($a25)");
+    let selection = Selection::parse(&text, V0_4).unwrap();
+    assert_eq!(selection.output_shape(), OutputShape::Unknown);
+    let mut problems = 0;
+    assert_eq!(
+        selection.apply(&Value::Null, &Variables::default(), &mut problems),
+        None
+    );
+    assert!(problems > 0);
+}
+
+#[test]
+fn flat_paths_and_derived_shapes_are_bounded() {
+    for step in [".x", "->map(@)"] {
+        assert!(Selection::parse(&format!("$ {}", step.repeat(5000)), V0_4).is_err());
+    }
+    let text = format!("${}", "->echo([@])".repeat(40));
+    let nested = Selection::parse(&format!("$({text}){}", "->echo([@])".repeat(40)), V0_4).unwrap();
+    assert_eq!(nested.output_shape(), OutputShape::Unknown);
+}
+
+#[test]
 fn bounded_parser_nesting() {
     let text = format!("{}null{}", "[".repeat(200), "]".repeat(200));
     assert!(Selection::parse(&text, V0_4).is_err());

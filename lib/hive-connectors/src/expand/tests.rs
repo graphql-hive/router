@@ -53,6 +53,42 @@ fn expand_one(source: &SubgraphSchema) -> (SyntheticSubgraph, SubgraphSchema) {
 }
 
 #[test]
+fn input_object_chains_do_not_recurse() {
+    let mut source = schema("Query", Some("item"), json!({"selection": "id"}));
+    source
+        .types
+        .get_mut("Query")
+        .unwrap()
+        .fields
+        .get_mut("item")
+        .unwrap()
+        .arguments
+        .insert(
+            "input".into(),
+            crate::schema::Argument {
+                ty: "Input0".into(),
+                default_value: None,
+            },
+        );
+    for i in 0..5000 {
+        let mut ty = object(&[("next", &format!("Input{}", (i + 1) % 5000))]);
+        ty.kind = TypeKind::InputObject;
+        source.types.insert(format!("Input{i}"), ty);
+    }
+    assert!(expand_one(&source).1.types.contains_key("Input4999"));
+}
+
+#[test]
+fn derived_key_paths_have_a_depth_limit() {
+    let selection = format!("$this{}->echo(@{})", ".x".repeat(40), ".x".repeat(40));
+    let source = schema("Item", None, json!({"selection": selection}));
+    let error = Expansion::new(HashSet::new(), HashSet::new())
+        .expand(&source)
+        .unwrap_err();
+    assert!(error.reason.contains("depth limit"));
+}
+
+#[test]
 fn field_connectors_only_contribute_selected_fields() {
     let mut source = schema("Query", Some("items"), json!({"selection": "id name"}));
     source.connectors.push(source.connectors[0].clone());

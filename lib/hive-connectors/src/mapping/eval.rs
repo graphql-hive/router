@@ -47,10 +47,15 @@ impl Selection {
         let mut eval = Eval {
             variables,
             locals: Vec::new(),
+            remaining: 64 * 1024 * 1024,
             problems: 0,
         };
         let value = eval.expr(&self.0, Scope::root(input));
         *problems += eval.problems;
+        if eval.remaining == 0 {
+            *problems += 1;
+            return None;
+        }
         value
     }
 }
@@ -77,7 +82,29 @@ impl<'a> Scope<'a> {
 pub(super) struct Eval<'a> {
     variables: &'a Variables<'a>,
     locals: Vec<(String, Rc<Value>)>,
+    remaining: usize,
     pub(super) problems: usize,
+}
+
+// charge materialized values, including repeated copies of a local and stringified json
+fn charge(value: &Value, remaining: &mut usize, depth: usize) -> bool {
+    *remaining = remaining.saturating_sub(128);
+    if depth > 128 || *remaining == 0 {
+        *remaining = 0;
+        return false;
+    }
+    match value {
+        Value::Array(items) => items.iter().all(|item| charge(item, remaining, depth + 1)),
+        Value::Object(fields) => fields.iter().all(|(key, item)| {
+            *remaining = remaining.saturating_sub(key.len());
+            charge(item, remaining, depth + 1)
+        }),
+        Value::String(s) => {
+            *remaining = remaining.saturating_sub(s.len());
+            *remaining > 0
+        }
+        _ => true,
+    }
 }
 
 impl Eval<'_> {
@@ -86,7 +113,10 @@ impl Eval<'_> {
     }
 
     pub(super) fn expr(&mut self, expr: &Expr, scope: Scope<'_>) -> Option<Value> {
-        match expr {
+        if self.remaining == 0 {
+            return None;
+        }
+        let output = match expr {
             Expr::Literal(value) => Some(value.clone()),
             Expr::Array(items) => Some(Value::Array(
                 items
@@ -125,7 +155,8 @@ impl Eval<'_> {
                 result
             }
             Expr::Path(head, steps, fields) => self.path(head, steps, fields.as_deref(), scope),
-        }
+        }?;
+        charge(&output, &mut self.remaining, 0).then_some(output)
     }
 
     fn path(
@@ -176,6 +207,9 @@ impl Eval<'_> {
                     Step::Method(method, args) => {
                         value =
                             Cow::Owned(self.method(*method, args.as_deref(), scope.at(&value))?);
+                        if !charge(&value, &mut self.remaining, 0) {
+                            return None;
+                        }
                     }
                     Step::UnknownMethod(..) => {
                         self.problems += 1;

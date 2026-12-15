@@ -2,7 +2,7 @@ use serde_json::{Number, Value};
 
 use super::{Coalesce, ConnectVersion, Expr, Head, Member, Selection, Step};
 
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
 
 /// A JSONSelection syntax error at a byte offset in the expression.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -471,6 +471,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             };
+            self.depth(depth + steps.len() + 1)?;
             steps.push(step);
         }
         Ok(steps)
