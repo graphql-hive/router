@@ -13,7 +13,7 @@ use serde::{ser::SerializeMap, Serialize};
 use sonic_rs::Value;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-mod authentication;
+pub(crate) mod authentication;
 pub(crate) mod authorization;
 mod operation;
 pub(crate) mod persisted_documents;

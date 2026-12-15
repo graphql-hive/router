@@ -736,26 +736,15 @@ pub async fn execute_pipeline<'exec>(
         plugin_filter_output = Some(analysis_payload.run_operation_filters()?);
     }
 
-    // Authorization enforcement runs after the analysis stage so that `@policy` decisions taken by a
-    // coprocessor _or_ a plugin are already available in the request context
-    let granted_policies = request_context
-        .read_lock()?
-        .authorization
-        .required_policies
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(policy, granted)| granted.unwrap_or(false).then_some(policy))
-        .collect();
-
+    // Authorization enforcement runs after the analysis stage so that `@policy` decisions and the
+    // authentication state a coprocessor _or_ a plugin set are already in the request context
     let (mut normalize_payload, authorization_errors) = enforce_operation_authorization(
         shared_state.router_config,
         &normalize_payload,
         &supergraph.runtime.authorization,
         &supergraph.snapshot.metadata,
         &variable_payload,
-        &client_request_details.jwt,
-        &granted_policies,
+        request_context,
     )?;
 
     let mut plugin_graphql_errors = Vec::new();

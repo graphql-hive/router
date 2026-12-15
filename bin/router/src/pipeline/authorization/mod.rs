@@ -15,6 +15,7 @@ use crate::executor::projection::defer::DeferPlans;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::executor::request_context::SharedRequestContext;
 use crate::pipeline::authorization::user_auth_context::UserAuthContext;
 use crate::pipeline::error::{ClientPipelineError, PipelineError};
 use crate::pipeline::normalize::GraphQLNormalizationPayload;
@@ -24,7 +25,6 @@ use crate::utils::StrByAddr;
 
 use crate::config::authorization::UnauthorizedMode;
 use crate::config::HiveRouterConfig;
-use crate::executor::execution::client_request_details::JwtRequestDetails;
 use crate::executor::execution::plan::CoerceVariablesPayload;
 use crate::executor::introspection::schema::SchemaMetadata;
 use crate::executor::operation_filter::{OperationFilter, Selection};
@@ -88,10 +88,10 @@ fn unauthorized_error() -> GraphQLError {
 struct AuthorizationChecker<'a, 'op> {
     auth_metadata: &'a AuthorizationMetadata,
     user_context: &'a UserAuthContext,
-    /// When JWT authentication is not configured there is no way for a request to
-    /// authenticate, so `@authenticated`/`@requiresScopes` are not enforced.
+    /// Off when `@authenticated`/`@requiresScopes` aren't enforced
+    /// (`authorization.directives.skip_authentication_rules_without_jwt` without the `jwt` module).
     /// `@policy` is decided outside of the router and stays enforced either way.
-    enforce_jwt_rules: bool,
+    enforce_authentication_rules: bool,
     cache: HashMap<StrByAddr<'op>, bool>,
 }
 
@@ -139,7 +139,7 @@ impl<'op> AuthorizationChecker<'_, 'op> {
     }
 
     fn is_rule_satisfied(&self, rule: &AuthorizationRule) -> bool {
-        if self.enforce_jwt_rules {
+        if self.enforce_authentication_rules {
             if rule.authenticated && !self.user_context.is_authenticated {
                 return false;
             }
@@ -244,18 +244,39 @@ pub fn enforce_operation_authorization(
     auth_metadata: &AuthorizationMetadata,
     schema_metadata: &SchemaMetadata,
     variable_payload: &CoerceVariablesPayload,
-    jwt_request_details: &JwtRequestDetails,
-    granted_policies: &HashSet<String>,
+    // who sent the request (what the `jwt` module found, or what a plugin or a coprocessor set)
+    // and the `@policy` decisions
+    request_context: &SharedRequestContext,
 ) -> Result<(Arc<GraphQLNormalizationPayload>, Vec<AuthorizationError>), PipelineError> {
-    if !router_config.authorization.directives.enabled {
+    if !router_config.authorization.directives.enabled || auth_metadata.is_empty() {
         return Ok((normalized_payload.clone(), vec![]));
     }
 
-    // Without JWT authentication there is nothing to enforce, unless the schema also
-    // carries `@policy` requirements, which are resolved externally.
-    if !router_config.jwt.enabled && !auth_metadata.has_policies() {
+    // opted out of `@authenticated`/`@requiresScopes` without the `jwt` module: only `@policy`,
+    // which is resolved externally, is left to enforce
+    let enforce_authentication_rules = router_config.jwt.enabled
+        || !router_config
+            .authorization
+            .directives
+            .skip_authentication_rules_without_jwt;
+    if !enforce_authentication_rules && !auth_metadata.has_policies() {
         return Ok((normalized_payload.clone(), vec![]));
     }
+
+    // the lock is held only to read these out, not while the operation is filtered
+    let user_context = {
+        let context = request_context.read_lock()?;
+        let granted_policies = context
+            .authorization
+            .required_policies
+            .iter()
+            .flatten()
+            .filter_map(|(policy, granted)| (*granted == Some(true)).then_some(policy.as_str()));
+        context
+            .authentication
+            .user_auth_context(auth_metadata)
+            .with_granted_policies(granted_policies, auth_metadata)
+    };
 
     let span = GraphQLAuthorizeSpan::new();
     let _guard = span.span.enter();
@@ -268,9 +289,8 @@ pub fn enforce_operation_authorization(
         auth_metadata,
         schema_metadata,
         variable_payload,
-        jwt_request_details,
-        granted_policies,
-        router_config.jwt.enabled,
+        &user_context,
+        enforce_authentication_rules,
         reject_mode,
     )?;
 
@@ -301,21 +321,15 @@ pub fn apply_authorization_to_operation(
     auth_metadata: &AuthorizationMetadata,
     schema_metadata: &SchemaMetadata,
     variable_payload: &CoerceVariablesPayload,
-    jwt_request_details: &JwtRequestDetails,
-    // The `@policy` policies granted for this request by a coprocessor or a plugin.
-    granted_policies: &HashSet<String>,
-    // When JWT authentication is not configured there is no way for a request to
-    // authenticate, so `@authenticated`/`@requiresScopes` are not enforced.
-    // `@policy` is decided outside of the router and stays enforced either way.
-    enforce_jwt_rules: bool,
+    // who sent the request, and the `@policy` policies a coprocessor or a plugin granted
+    user_context: &UserAuthContext,
+    // `false` skips `@authenticated`/`@requiresScopes`; `@policy` stays enforced either way.
+    enforce_authentication_rules: bool,
     reject_mode: bool,
 ) -> Result<AuthorizationDecision, PipelineError> {
     if auth_metadata.is_empty() {
         return Ok(AuthorizationDecision::NoChange);
     }
-
-    let user_context = UserAuthContext::from_jwt(jwt_request_details, auth_metadata)
-        .with_granted_policies(granted_policies.iter().map(String::as_str), auth_metadata);
 
     // Early exit if authenticated users satisfy all rules
     if user_context.is_authenticated
@@ -331,8 +345,8 @@ pub fn apply_authorization_to_operation(
 
     let mut checker = AuthorizationChecker {
         auth_metadata,
-        user_context: &user_context,
-        enforce_jwt_rules,
+        user_context,
+        enforce_authentication_rules,
         cache: HashMap::default(),
     };
 

@@ -23,31 +23,35 @@ pub struct UserAuthContext {
 }
 
 impl UserAuthContext {
-    /// Creates a context from JWT details. Unknown scopes are silently ignored.
-    pub fn new(
+    /// Creates a context from who sent the request: what the `jwt` module found, or what a
+    /// plugin or a coprocessor set. Unknown scopes are silently ignored.
+    pub fn new<'a>(
         is_authenticated: bool,
-        scopes_from_jwt: &[String],
+        scopes: impl IntoIterator<Item = &'a str>,
         auth_metadata: &AuthorizationMetadata,
     ) -> Self {
         Self {
             is_authenticated,
-            scope_ids: scopes_from_jwt
-                .iter()
+            scope_ids: scopes
+                .into_iter()
                 .filter_map(|s| auth_metadata.scopes.get(s))
                 .collect(),
             granted_policy_ids: HashSet::default(),
         }
     }
 
+    /// Creates a context from what the `jwt` module found
     pub fn from_jwt(
         jwt_request_details: &JwtRequestDetails,
         auth_metadata: &AuthorizationMetadata,
     ) -> Self {
         match jwt_request_details {
-            JwtRequestDetails::Authenticated { scopes, .. } => {
-                Self::new(true, scopes.as_deref().unwrap_or(&[]), auth_metadata)
-            }
-            JwtRequestDetails::Unauthenticated => Self::new(false, &[], auth_metadata),
+            JwtRequestDetails::Authenticated { scopes, .. } => Self::new(
+                true,
+                scopes.iter().flatten().map(String::as_str),
+                auth_metadata,
+            ),
+            JwtRequestDetails::Unauthenticated => Self::new(false, [], auth_metadata),
         }
     }
 
